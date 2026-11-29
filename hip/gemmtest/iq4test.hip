@@ -421,9 +421,9 @@ static bool test_moe_down(uint dn_type, uint nr, uint pad1) {
         reff[r] = arena[res_off + r] + (yyf + convf) * 0.4472135954999579;
     }
     bool ok = true;
-    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down type %u rows/wave %u %s", dn_type, nr, pad1 ? "fp32-x (strict)" : "int8-x");
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down type %u rows/wave %u %s", dn_type, nr, pad1 ? "fp32-x (exact)" : "int8-x");
     report(buf, rel_err(got.data(), (pad1 ? reff : ref).data(), E), 3e-5, ok);
-    { double qe = 0, qs = 0;
+    if (!pad1) { double qe = 0, qs = 0;      // only meaningful when the kernel staged int8 activations
       for (uint r = 0; r < E; r++) { qe = std::max(qe, fabs(ref[r] - reff[r])); qs = std::max(qs, fabs(reff[r])); }
       printf("      int8-activation quantisation error vs fp32 activations: %.2e\n", qe / (qs + 1e-30)); }
     TimeIt tt; tt.run(f, E / nr / 4, 1, 128, args, 20);
@@ -449,7 +449,8 @@ int main() {
     printf("\nexperts\n");
     ok &= test_moe_gu(23);                   // IQ4_XS gate+up
     ok &= test_moe_gu(12);                   // Q4_K regression partner
-    ok &= test_moe_down(20, 4, 0);           // IQ4_NL, default: 4 rows/wave + int8 activations
+    ok &= test_moe_down(20, 4, 0);           // IQ4_NL, INK_DN_I8=1: 4 rows/wave + int8 activations
+    ok &= test_moe_down(20, 4, 1);           // IQ4_NL, the in-situ default: 4 rows/wave + fp32 activations
     ok &= test_moe_down(20, 8, 1);           // IQ4_NL, INK_STRICT_PARITY: 8 rows/wave + fp32 activations
     ok &= test_moe_down(20, 8, 0);           // IQ4_NL, 8 rows/wave + int8 activations
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
