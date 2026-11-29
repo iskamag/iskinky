@@ -776,6 +776,17 @@ pub enum Mode {
     All,
 }
 
+/// What to do with a layer that has only one of its two expert tensors in host RAM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Partial {
+    /// leave that layer on the GPU
+    Off,
+    /// run its whole FFN here, after copying the missing tensor to host RAM at load (~380 MiB, one tensor)
+    Adopt,
+    /// split it: the host half here, the other half on the GPU (needs the GPU dispatch geometry below)
+    Half,
+}
+
 /// Which halves of a layer's expert FFN the CPU can take (see `CpuMoe::sides`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoeSide {
@@ -796,6 +807,8 @@ pub struct CpuMoe {
     host: (usize, usize), // pinned host weight range
     /// (gu, dn) device address pair -> (gu, dn) host copy, for `Mode::All`
     copies: Vec<((u64, u64), (usize, usize))>,
+    /// pinned host copies of adopted expert tensors (kept alive and unswappable for the whole run)
+    adopted: Vec<crate::hip::Buf>,
     /// pinned staging: the FFN input, the 2*TOPK selection words, the result, and the intermediate
     stage: [crate::hip::Buf; 4],
     xh: Vec<f32>,
@@ -809,8 +822,11 @@ pub struct CpuMoe {
     actq: Vec<i8>,
     /// the activation arena of the current call (device pointer, set by each entry point)
     arena: *mut std::ffi::c_void,
-    /// take a layer whose only one expert tensor is host-resident (`INK_CPU_MOE_PARTIAL=0` opts out)
-    partial: bool,
+    /// how to treat a layer whose only one expert tensor is host-resident:
+    /// `INK_CPU_MOE_PARTIAL=0` leaves it to the GPU, `=half` splits the FFN across both engines (faster,
+    /// but the GPU half is a copy of the dispatch in `Engine::layer`, so it must follow that geometry),
+    /// unset copies the missing tensor into host RAM at load and runs the whole FFN here.
+    partial: Partial,
     ran: u64,
 }
 
@@ -848,6 +864,7 @@ impl CpuMoe {
             mode,
             host: (host_base as usize, host_bytes),
             copies: Vec::new(),
+            adopted: Vec::new(),
             stage: [gpu.buffer_host(E * 4), gpu.buffer_host(2 * TOPK * 4), gpu.buffer_host(E * 4), gpu.buffer_host(TOPK * FF * 4)],
             xh: vec![0.0; E],
             selh: vec![0.0; 2 * TOPK],
@@ -859,7 +876,13 @@ impl CpuMoe {
             actd: vec![0.0; TOPK * FF / QK8],
             actq: vec![0; TOPK * FF],
             arena: std::ptr::null_mut(),
-            partial: std::env::var("INK_CPU_MOE_PARTIAL").as_deref() != Ok("0"),
+            // Off by default: a half-tiered layer is worth ~1.5 tok/s in the `half` split, and the
+            // whole-FFN `adopt` variant measured a wash, so neither belongs in the default path.
+            partial: match std::env::var("INK_CPU_MOE_PARTIAL").ok().as_deref() {
+                Some("adopt") => Partial::Adopt,
+                Some("half") => Partial::Half,
+                _ => Partial::Off,
+            },
             ran: 0,
         })
     }
@@ -892,8 +915,8 @@ impl CpuMoe {
     pub fn sides(&self, gu: u64, dn: u64) -> MoeSide {
         match (self.host_ptr(gu), self.host_ptr(dn), self.partial) {
             (Some(_), Some(_), _) => MoeSide::Both,
-            (Some(_), None, true) => MoeSide::Gu,
-            (None, Some(_), true) => MoeSide::Dn,
+            (Some(_), None, Partial::Half) => MoeSide::Gu,
+            (None, Some(_), Partial::Half) => MoeSide::Dn,
             _ => MoeSide::None,
         }
     }
@@ -903,6 +926,45 @@ impl CpuMoe {
         match (self.host_ptr(gu), self.host_ptr(dn)) {
             (Some(g), Some(d)) => Some((g, d)),
             _ => None,
+        }
+    }
+
+    /// Make a half-tiered layer whole: for every layer with exactly one expert tensor in host RAM, copy
+    /// the other one into host RAM too (once, at load) and register the pair, so the layer's FFN runs
+    /// entirely on the CPU. `tensors` is `(gu, dn, whole gu bytes, whole dn bytes)`.
+    pub fn adopt_partial(&mut self, gpu: &crate::hip::Gpu, tensors: &[(u64, u64, usize, usize)], stream: crate::hip::Stream) {
+        if self.partial != Partial::Adopt || self.mode == Mode::Off {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut bytes = 0usize;
+        let mut layers = 0usize;
+        for &(g, d, gb, db) in tensors {
+            let (hg, hd) = (self.host_ptr(g), self.host_ptr(d));
+            let (src, len, is_gu) = match (hg, hd) {
+                (Some(_), Some(_)) | (None, None) => continue,
+                (None, Some(_)) => (g, gb, true),
+                (Some(_), None) => (d, db, false),
+            };
+            // pinned: pageable memory of this size can be swapped out, and the first pass over it then
+            // costs seconds (measured 8.7 s for one 380 MiB tensor on this box)
+            let buf = gpu.buffer_host(len.max(16));
+            unsafe {
+                chk_hip(hipMemcpyAsync(buf.dev_ptr(), src as *const std::ffi::c_void, len, D2H, stream), "cpu_moe adopt D2H");
+                chk_hip(hipStreamSynchronize(stream), "cpu_moe adopt sync");
+            }
+            let ptr = buf.dev_ptr() as usize;
+            let (gp, dp) = if is_gu { (ptr, self.host_ptr(d).unwrap()) } else { (self.host_ptr(g).unwrap(), ptr) };
+            self.copies.push(((g, d), (gp, dp)));
+            self.adopted.push(buf);
+            bytes += len;
+            layers += 1;
+        }
+        if layers > 0 {
+            eprintln!(
+                "[inkling] CPU MoE: adopted {} half-tiered layer(s), {:.2} GiB copied to host RAM in {:.0} ms",
+                layers, bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64() * 1e3
+            );
         }
     }
 
