@@ -2351,7 +2351,10 @@ impl Engine {
     fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
-        for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(128); }
+        // rows per block: the legacy FMA kernel covers 64, the fdot2 kernels 128. The tile_start step has to
+        // match whichever kernel this dispatch goes to, or the two disagree about which rows a block owns.
+        let rowmul = if self.pf_legacy || self.tensor { 64 } else { 128 };
+        for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(rowmul); }
         let k = if self.tensor { "k_gemm_t" } else if self.pf_legacy { "k_gemm" } else { "k_gemm_p" };
         self.go(e, cls, k, &a, (tiles as usize, t.div_ceil(32), 1), 128);
     }
@@ -2843,6 +2846,8 @@ impl Engine {
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
         let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { "k_moe_gemm_p" };
+        // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 or 128 for down
+        let (gux, dnx) = if self.pf_legacy || self.tensor { (FF / 32, E / 64) } else { (FF / 64, E / 128) };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
@@ -2930,17 +2935,17 @@ impl Engine {
                     wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles,
                     ntiles_off: b.ntiles, out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
                 };
-                self.go(e, C_DOWN, mg, &dn, (E / 128, max_tiles, 1), 128);
+                self.go(e, C_DOWN, mg, &dn, (dnx, max_tiles, 1), 128);
             }
             self.rebind_base(e);
         } else {
-        self.go(e, C_GU, mg, &gu, (FF / 64, max_tiles, 1), 128);
+        self.go(e, C_GU, mg, &gu, (gux, max_tiles, 1), 128);
         let dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
-        self.go(e, C_DOWN, mg, &dn, (E / 128, max_tiles, 1), 128);
+        self.go(e, C_DOWN, mg, &dn, (dnx, max_tiles, 1), 128);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
