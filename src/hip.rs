@@ -303,6 +303,13 @@ impl Gpu {
         let sym = unsafe { dlsym(self.lib, c"ink_hgemm".as_ptr()) };
         assert!(!sym.is_null(), "ink_hgemm missing from the kernel module");
         let f: F = unsafe { std::mem::transmute(sym) };
+        if std::env::var("INK_TIME_BLAS").is_ok() {
+            let t0 = std::time::Instant::now();
+            let st = f(w_f16, x_f16, c_f32, rows as c_int, tokens as c_int, k as c_int, ldc as c_int, self.stream);
+            self.sync();
+            eprintln!("[blas] {rows}x{tokens}x{k} ldc={ldc}: {:.2} ms (st {st})", t0.elapsed().as_secs_f64() * 1e3);
+            return;
+        }
         let st = f(w_f16, x_f16, c_f32, rows as c_int, tokens as c_int, k as c_int, ldc as c_int, self.stream);
         assert_eq!(st, 0, "rocblas_gemm_ex failed ({st})");
     }

@@ -2140,7 +2140,10 @@ impl Engine {
 
     /// fp16 weights + fp16 activations + rocBLAS gemm, one call per (segment, row block)
     fn gemm_blas(&self, e: &Enc, segs: &[GSeg], t: usize) {
-        const WROWS: usize = 4096;              // rows of fp16 weights per staging pass
+        const WROWS: usize = 4096;
+        if std::env::var("INK_TIME_BLAS").is_ok() {
+            eprintln!("[blas] enter t={t} segs={} {}", segs.len(), segs.iter().map(|s| format!("{}x{}x{}@{}", s.nrows, s.k, s.wtype, s.out_off)).collect::<Vec<_>>().join(","));
+        }              // rows of fp16 weights per staging pass
         let kmax = segs.iter().map(|s| s.k as usize).max().unwrap_or(1);
         // scratch: one fp16 activation slab per distinct input (at most 3), and the weight tile
         let xslab = t * kmax * 2;
@@ -2159,8 +2162,12 @@ impl Engine {
             let off = match converted.iter().find(|c| (c.0, c.1) == (s.in_off, s.k)) {
                 Some(c) => c.2,
                 None => {
+                    if std::env::var("INK_TIME_BLAS").is_ok() { eprintln!("[blas] conv in_off={} k={} slab={}", s.in_off, s.k, slab); }
+                    // convert the activation tile straight into the fp16 scratch: bind it as A for k_tohalf
                     let o = slab.min(2) * xslab;
-                    self.tohalf_x(e, crate::engine::C_QKV, s.in_off, E, (o / 2) as u32, s.k as usize, s.k as usize, t, None, false);
+                    e.buf(xg, 0, 2);
+                    self.tohalf_x(e, crate::engine::C_QKV, s.in_off, E, (o / 4) as u32, s.k as usize, s.k as usize, t, None, false);
+                    e.buf(&self.act.borrow(), 0, 2);
                     converted.push((s.in_off, s.k, o));
                     slab += 1;
                     let _ = key;
