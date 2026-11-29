@@ -356,7 +356,7 @@ static bool test_moe_gu(uint gu_type) {
 }
 
 // ------------------------------------------------------------------------------------ k_moe_down
-static bool test_moe_down(uint dn_type, uint nr) {
+static bool test_moe_down(uint dn_type, uint nr, uint pad1) {
     const uint NEXP_T = 8;
     const uint rb = dn_type == 20 ? FF / 32 * 18 : FF / 32 * 34;
     std::vector<uchar> row, dn;
@@ -379,7 +379,7 @@ static bool test_moe_down(uint dn_type, uint nr) {
     a.sel_off = sel_o; a.x_off = x_off; a.act_off = act_off; a.out_off = out_off; a.res_off = (int) res_off;
     a.dn_lo = (uint) (uintptr_t) dW; a.dn_hi = (uint) ((uintptr_t) dW >> 32); a.dn_expert_bytes = E * rb; a.dn_row_bytes = rb;
     a.dn_type = dn_type; a.beta = 4.0f; a.lbeta = 25.0f; a.convw_off = 0; a.cs_off = 0; a.wscale = 1.0f; a.eps = 1e-6f;
-    a.pad0 = nr;
+    a.pad0 = nr; a.pad1 = pad1;
     void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
     void * args[6] = { &dW, &dPB, &dA, &dA, &dCS, &dArgs };
     hipFunction_t f = fn((const void *) k_moe_down);
@@ -387,24 +387,45 @@ static bool test_moe_down(uint dn_type, uint nr) {
     hipDeviceSynchronize();
     std::vector<float> got(E); hipMemcpy(got.data(), (char *) dA + out_off * 4, E * 4, hipMemcpyDeviceToHost);
 
-    std::vector<double> ref(E), y(FF);
+    // IQ4_NL now runs on int8-staged activations (q8 style: d = max|x|/127 per 32 values), so the
+    // reference quantizes them the same way; the distance to the fp32-activation answer is printed.
+    const uint NB = TOPK * FF / 32;
+    std::vector<int> qa(TOPK * FF); std::vector<double> da(NB);
+    for (uint b = 0; b < NB; b++) {
+        float mx = 0;
+        for (uint i = 0; i < 32; i++) mx = std::max(mx, fabsf(arena[act_off + b * 32 + i]));
+        const float d = mx > 0 ? mx / 127.0f : 0.0f;
+        da[b] = d;
+        const float inv = mx > 0 ? 127.0f / mx : 0.0f;
+        for (uint i = 0; i < 32; i++) qa[b * 32 + i] = (int) lrintf(arena[act_off + b * 32 + i] * inv);
+    }
+    std::vector<double> ref(E), reff(E), y(FF);
     for (uint r = 0; r < E; r++) {
-        double yy = 0;
+        double yy = 0, yyf = 0;
         for (uint k = 0; k < TOPK; k++) {
             const double wk = arena[sel_o + TOPK + k];
             const uint e = (uint) arena[sel_o + k];
             deq_ref(dn.data() + ((size_t) e * E + r) * rb, dn_type, FF, y.data());
-            double dot = 0;
-            for (uint j = 0; j < FF; j++) dot += y[j] * (double) arena[act_off + k * FF + j];
-            yy += wk * dot;
+            double dot = 0, dotf = 0;
+            for (uint j = 0; j < FF; j++) {
+                const uint blk = k * (FF / 32) + j / 32;
+                dot += y[j] * da[blk] * (double) qa[blk * 32 + (j % 32)];
+                dotf += y[j] * (double) arena[act_off + k * FF + j];
+            }
+            yy += wk * dot; yyf += wk * dotf;
         }
         const float * w = &convw[r * 4];
         const double conv = w[0] * cs0[r * 3] + w[1] * cs0[r * 3 + 1] + w[2] * cs0[r * 3 + 2] + w[3] * yy;
         ref[r] = arena[res_off + r] + (yy + conv) * 0.4472135954999579;
+        const double convf = w[0] * cs0[r * 3] + w[1] * cs0[r * 3 + 1] + w[2] * cs0[r * 3 + 2] + w[3] * yyf;
+        reff[r] = arena[res_off + r] + (yyf + convf) * 0.4472135954999579;
     }
     bool ok = true;
-    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down type %u rows/wave %u", dn_type, nr);
-    report(buf, rel_err(got.data(), ref.data(), E), 3e-5, ok);
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down type %u rows/wave %u %s", dn_type, nr, pad1 ? "fp32-x (strict)" : "int8-x");
+    report(buf, rel_err(got.data(), (pad1 ? reff : ref).data(), E), 3e-5, ok);
+    { double qe = 0, qs = 0;
+      for (uint r = 0; r < E; r++) { qe = std::max(qe, fabs(ref[r] - reff[r])); qs = std::max(qs, fabs(reff[r])); }
+      printf("      int8-activation quantisation error vs fp32 activations: %.2e\n", qe / (qs + 1e-30)); }
     TimeIt tt; tt.run(f, E / nr / 4, 1, 128, args, 20);
     printf("      %.1f GB/s, %.1f GMAC/s (%.3f ms, %u experts x 2304 rows x 1152)\n", tt.gbs((size_t) NEXP_T * E * rb),
            tt.gmac((double) NEXP_T * E * FF), tt.best, NEXP_T);
@@ -428,8 +449,9 @@ int main() {
     printf("\nexperts\n");
     ok &= test_moe_gu(23);                   // IQ4_XS gate+up
     ok &= test_moe_gu(12);                   // Q4_K regression partner
-    ok &= test_moe_down(20, 4);              // IQ4_NL, default rows/wave
-    ok &= test_moe_down(20, 8);              // IQ4_NL, INK_STRICT_PARITY rows/wave
+    ok &= test_moe_down(20, 4, 0);           // IQ4_NL, default: 4 rows/wave + int8 activations
+    ok &= test_moe_down(20, 8, 1);           // IQ4_NL, INK_STRICT_PARITY: 8 rows/wave + fp32 activations
+    ok &= test_moe_down(20, 8, 0);           // IQ4_NL, 8 rows/wave + int8 activations
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
 }

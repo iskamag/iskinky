@@ -2246,9 +2246,15 @@ impl Engine {
         } else {
             // hip_dec.hip: 2 expert columns (4 rows) per wave, 4 waves per block
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            // hip_dec.hip: rows per wave in MoeArgs.pad0 (4 default / 8 strict); 4 waves per block
+            // hip_dec.hip: rows per wave in MoeArgs.pad0 (4 default / 8 strict); 4 waves per block.
+            // pad1 = 1 asks k_moe_down for the exact fp32-activation IQ4_NL dot. Staging the TOPK
+            // experts' SiTU activations as int8 (sdot4) is 1.7x the GB/s in hip/gemmtest (449 vs 224,
+            // 799 vs 398 GMAC/s) but its ~3e-3 activation error flips token 15 of the
+            // "The capital of France is" gate, so the exact dot is the default and the staged one is
+            // opt-in with INK_DN_I8=1 (and never used by INK_STRICT_PARITY=1).
             let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
-            let ma = MoeArgs { pad: [dn_rw, 0, 0], ..ma };
+            let dn_exact: u32 = (strict_parity() || std::env::var("INK_DN_I8").is_err()) as u32;
+            let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
         self.last_out.set(out); self.last_mid.set(mid);

@@ -357,6 +357,20 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
 #define DN_RW 8        // maximum rows per wave; the engine picks 4 (default) or 8 (INK_STRICT_PARITY)
 #define DN_MAX 8
 
+// IQ4_NL against staged int8 activations: eight sdot4 per 32 weights (the codebook lookup still has
+// to be done per row, but the activation side is free and 4x smaller than the fp32 xv[8]).
+__device__ __forceinline__ float dn_row_iq4nl_i8(const uchar * rowp, int b, const signed char * xb, float xs) {
+    const uchar * bq = rowp + b * 18;
+    int isum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+        isum = __builtin_amdgcn_sdot4(iq4_lut16((int)(u & 0x0F0F0F0Fu)), *(const int *)(xb + 4 * i), isum, false);
+        isum = __builtin_amdgcn_sdot4(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu)), *(const int *)(xb + 16 + 4 * i), isum, false);
+    }
+    return (float)*(const h16 *)bq * xs * (float)isum;
+}
+
 __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, const v4f (&xv)[8]) {
     float sum = 0;
     if (type == 8) {
@@ -406,17 +420,43 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
     const uint row0 = (blockIdx.x * nw + sg) * nr;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_MAX] = {};
+    // IQ4_NL: the SiTU activations of the TOPK experts (36 KB of fp32) are read once per workgroup and
+    // every 32-value block is touched by many rows, so stage them as int8 (36 KB -> 9 KB) + one scale
+    // per block, exactly as k_mv does for Q8_0. The nibble codebook still has to be looked up per row.
+    __shared__ signed char x8[TOPK * FF];
+    __shared__ float xs[TOPK * FF / 32];
+    const bool iq8 = a.dn_type == 20 && a.pad1 == 0;   // pad1 = INK_STRICT_PARITY (exact fp32 activations)
+    if (iq8) {
+        const float * xsrc = A + a.act_off;
+        for (uint b = threadIdx.x; b < TOPK * FF / 32; b += blockDim.x) {
+            float mx = 0;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(xsrc[b * 32 + i]));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            xs[b] = mx > 0.0f ? mx / 127.0f : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) x8[b * 32 + i] = (signed char) min(max(__float2int_rn(xsrc[b * 32 + i] * inv), -127), 127);
+        }
+        __syncthreads();
+    }
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const float wk = A[a.sel_off + TOPK + k];
+        const int e = (int)A[a.sel_off + k];
+        const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
+        if (iq8) {
+            const signed char * xb = x8 + f * 32;
+            const float xsc = xs[f];
+            for (uint r = 0; r < nr; r++)
+                acc[r] += wk * dn_row_iq4nl_i8(eb + (ulong)(row0 + r) * a.dn_row_bytes, b, xb, xsc);
+        } else {
         const v4f * xp = (const v4f *)(A + a.act_off + k * FF + b * 32);
         v4f xv[8];
         #pragma unroll
         for (int i = 0; i < 8; i++) xv[i] = xp[i];      // one 32-weight block, reused by every row
-        const float wk = A[a.sel_off + TOPK + k];
-        const int e = (int)A[a.sel_off + k];
-        const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
         for (uint r = 0; r < nr; r++)
             acc[r] += wk * dn_row(eb + (ulong)(row0 + r) * a.dn_row_bytes, a.dn_type, b, xv);
+        }
     }
     for (uint r = 0; r < nr; r++) {
         const float y = simd_sum(acc[r]);
