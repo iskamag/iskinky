@@ -279,6 +279,6 @@ Two consequences. The MoE kernels are finished: they stream at DRAM peak, so no 
 on a 60-CU card) and the rest is cold-weight bandwidth, because 11.75 MB of qkv weights are evicted between
 layers by the MoE's 46 MB and lm_head's 380 MB.
 
-Getting to 60 tok/s therefore does not come from kernels: it comes from a quantization that fits VRAM outright
-(zero tier -> the CPU branch disappears, -2.9 ms, and the cold reads shrink with the format). `docs/quant-study.md`
-has the candidates and what each would cost in new kernels.
+Getting to 60 tok/s therefore does not come from a smaller format: it comes from one that fits VRAM outright
+(zero tier -> the CPU branch disappears, -2.9 ms, and the cold reads shrink with the format). Done: the
+IQ4_XS file (`docs/iq4-xs-kernels.md`) is 14.03 GiB, zero tier, and measures 67 tok/s decode / 445 tok/s prefill.
