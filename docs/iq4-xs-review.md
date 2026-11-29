@@ -1,6 +1,6 @@
 # Review: `iq4-kernels` (tip `9f2d47a`, base `rocm@80dab0d`) -- cleanliness and claim audit
 
-Reviewer branch: **`iq4-review`**, four commits on top of `9f2d47a` (docs, build hygiene, dead code,
+Reviewer branch: **`iq4-review`**, six commits on top of `9f2d47a` (docs, build hygiene, dead code,
 tests -- no kernel and no throughput change). Nothing rebased, merged or rewritten.
 
 **Verdict: merge-ready**, with three corrections now in `docs/iq4-xs-kernels.md` and two conditions
@@ -31,9 +31,9 @@ re-ran (see "contention" below).
 | type census | Q8_0 178 / IQ4_NL 24 / IQ4_XS 24 / F32 478 tensors | identical, 1.556 / 4.271 / 8.068 / 0.137 GiB | same |
 | raw continuation, top-1 logit | ` Paris`, `152717` @ 46.8682 | identical | `--raw -n 1` with `INK_DUMP_LOGITS=1` |
 | Q4_K_M baseline | 104.5 prefill / 50.0 decode | 103.0, 104.3 (92.5 outlier) / 51.0, 51.3 (36.2) | same bench, other model |
-| harness `hip/gemmtest/iq4test.hip` | table of 10 kernels | **`ALL OK`**, 12/12 within tolerance | build+run commands in the doc |
+| harness `hip/gemmtest/iq4test.hip` | table of 10 kernels | **`ALL OK`**, 13/13 checks within tolerance (12 before I added the 4-row fp32 case) | build+run commands in the doc |
 | `54538c3..9bdb861` do not build | flagged by the author | `54538c3`, `49e04b5`, `9bdb861` all exit 101, 11 x `error[E0063]: missing field ty in initializer of engine::EmbedArgs`; `3aa6b2a`, `9f2d47a` build | `cargo build --release` at each rev |
-| build warnings | not stated | 20 lib warnings, byte-identical set to `rocm@80dab0d` (diffed the two build logs); 1 build-script warning, now removed | both builds |
+| build warnings | not stated | 20 lib warnings, byte-identical set to `rocm@80dab0d` (diffed the two build logs); the build script's one diagnostic (`unused variable: hip`) is gone, leaving only its intentional `warning: inkling@0.1.0: building HIP kernels for gfx1030` banner | both builds |
 
 ### Did not reproduce -- the valuable part
 
@@ -80,6 +80,8 @@ decode 60.9 -> 58.5). The claims a merge decision rests on -- the gates, the zer
     ac055a8  build: drop the unused `hip` binding (the one build-script warning)
     0a496c1  iq4test: cover the 4-rows/wave fp32-activation down dot, and label the two paths correctly
     28ed899  docs: correct the IQ4_XS handover where it did not survive re-measurement ...
+    7b31c30  docs: review of the IQ4_XS branch -- what reproduced, what did not, and the conditions
+    1d02283  docs: spell out every INK_MV_NR failure mode
 
 * `Engine::info()` had `let _ = (type_block, self.n_vocab);` to silence an unused import, and printed the
   model size through `{}` on a byte count (`model 15.079901152 (704 tensors, ...)`). Now `model 14.04 GiB,
