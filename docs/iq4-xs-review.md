@@ -148,7 +148,7 @@ intersect: the stat is identical against both bases. No debug prints, no committ
 timing-only path outside an env flag, no stale generated file; `build.rs`'s `rerun-if-changed` covers
 exactly the five inputs of the include graph (verified against the `#include` lines, not the comment).
 
-## Contention, and why I quote three runs
+## Contention, and why I quote three runs -- plus one slip of mine
 
 Two runs in this audit came out 10-30% slow and did not repeat: prefill 878/chunk 512 at 311.9 (then
 398.4 / 398.7), prefill 878/chunk 1024 at 407.8 / 412.0 (then 444.1 x3), decode with `INK_DN_I8` at 49.8
@@ -156,3 +156,9 @@ Two runs in this audit came out 10-30% slow and did not repeat: prefill 878/chun
 but another agent's job queued or running between my runs -- the lock serialises the card, not the
 machine's page cache or its other CPU work. Every "does not reproduce" above was re-run three times
 before it was written down; every number a reader might act on has a range, not a single run.
+
+**One slip of mine, disclosed:** at 22:14Z I ran one `cargo build` + `inkling info` (a 14 GiB VRAM load)
+*without* `flock`, to check a formatting change. It exited 0 and no run of mine was affected, but if the
+other agent had a benchmark on the card in that window, that run of theirs is suspect. If you are reading
+this because a number from that minute looks wrong: that is why. Everything in the tables above is from a
+locked run before or after it.
