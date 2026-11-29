@@ -80,8 +80,11 @@ decode 60.9 -> 58.5). The claims a merge decision rests on -- the gates, the zer
     ac055a8  build: drop the unused `hip` binding (the one build-script warning)
     0a496c1  iq4test: cover the 4-rows/wave fp32-activation down dot, and label the two paths correctly
     28ed899  docs: correct the IQ4_XS handover where it did not survive re-measurement ...
-    7b31c30  docs: review of the IQ4_XS branch -- what reproduced, what did not, and the conditions
     1d02283  docs: spell out every INK_MV_NR failure mode
+    7b31c30  docs: review of the IQ4_XS branch -- what reproduced, what did not, and the conditions
+    90cb938  docs: correct the commit list and the harness check count in the review note
+    5ed0675  docs: mark the two sections the review did not re-run, and fix the heading spacing
+    55411a8  docs: disclose the one unlocked load in the review note's contention section
 
 * `Engine::info()` had `let _ = (type_block, self.n_vocab);` to silence an unused import, and printed the
   model size through `{}` on a byte count (`model 15.079901152 (704 tensors, ...)`). Now `model 14.04 GiB,
@@ -117,8 +120,8 @@ decode 60.9 -> 58.5). The claims a merge decision rests on -- the gates, the zer
 
 ## Left alone on purpose
 
-* **Kernels and throughput.** No `.hip` file touched, no launch geometry, no default changed. The
-  prefill GEMM belongs to the agent on `prefill-gemm`.
+* **Kernels and throughput.** No engine `.hip` touched (only the test harness `hip/gemmtest/iq4test.hip`),
+  no launch geometry, no default changed. The prefill GEMM belongs to the agent on `prefill-gemm`.
 * **`INK_DUMP_TOKENS=1` dumps only the first token** on the greedy path (`src/session.rs`: the pipelined
   loop never prints). Pre-existing on `rocm`, unrelated to this branch, and fixing it is a code change --
   but it is why a reviewer cannot diff this branch's token streams directly, and it is documented in
