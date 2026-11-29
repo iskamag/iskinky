@@ -190,7 +190,7 @@ __device__ __forceinline__ void dot_bf16( const uchar * const * w, int K,  const
 
 
 
-struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
+struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; uint ty; float eps; };   // ty: ggml type of token_embd (hook: hip/gen.py)
 
 
 
@@ -313,6 +313,7 @@ struct MoeArgs {
     uint logits_off, bias_off, sel_off, x_off;
     int  norm_off, ss_off, ss_n; float eps;
     uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes;
+    uint gu_type;   // ggml type of ffn_gate_up_exps (hook: hip/gen.py)
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
@@ -398,7 +399,12 @@ __device__ __forceinline__ void deq16_q4k( const uchar * row, uint k0,  h16 * ou
     o[3] = mk_v4h(fma(mk_v4f(nib4((v.w >> sh) & 0x0F0F0F0Fu)), df, -mf));
 }
 
+// IQ4 dequantizers: defined in the hand-written src/hip_iq4.hip, included at the end (hook: hip/gen.py)
+__device__ __forceinline__ void deq16_iq4nl( const uchar * row, uint k0,  h16 * out);
+__device__ __forceinline__ void deq16_iq4xs( const uchar * row, uint k0,  h16 * out);
 __device__ __forceinline__ void deq16( const uchar * row, uint wtype, uint k0,  h16 * out) {
+    if (wtype == 23) { deq16_iq4xs(row, k0, out); return; }
+    if (wtype == 20) { deq16_iq4nl(row, k0, out); return; }
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
     if (wtype == 8) {           
          const block_q8_0 * b = ( const block_q8_0 *) row + k0 / 32;
@@ -674,10 +680,12 @@ struct CtrlGfArgs { uint T, njobs, pad0, pad1; CtrlGfJob job[4]; };
 
 
 
+__device__ __forceinline__ void k_embed_q8(const uchar * row, const uchar * PB, float * A, const EmbedArgs & a, uint slot, ushort tid, ushort sg, ushort lane, float * sh);   // hook: hip/gen.py
 __device__ __forceinline__ void k_embed_impl(const uchar * W, const uchar * PB, float * A, EmbedArgs & a, const int * toks, uint tok, ushort tid, ushort sg, ushort lane) {
     __shared__ float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
+    if (a.ty == 8) { k_embed_q8(W + off, PB, A, a, tok, tid, sg, lane, sh); return; }   // hook: hip/gen.py
      const block_q4_K * row = ( const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
@@ -1964,6 +1972,9 @@ extern "C" __global__ void k_tohalf(void * __b0, void * __b1, void * __b2, void 
     ushort tid = ((ushort)threadIdx.x);
     k_tohalf_impl(A, a, tgp, tid);
 }
+
+// hand-written IQ4/Q8_0 dequantizers and the Q8_0 embedding row (see hip/gen.py hooks)
+#include "hip_iq4.hip"
 
 // hand-written decode kernels (see hip/README.md)
 #include "hip_dec.hip"

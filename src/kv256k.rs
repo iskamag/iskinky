@@ -855,6 +855,7 @@ impl MoEOptBench {
 
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            ty: eng.tok_embd.ty,
             norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
         };
         enc_go(eng, &e, skip, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
@@ -1093,6 +1094,7 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
             e.buf(&kv.swa, 0, 3); e.buf(cs_buf, 0, 4); e.buf(&toks_in, 0, 6); e.buf(&meta, 0, 7);
             let ea = EmbedArgs {
                 emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+                ty: eng.tok_embd.ty,
                 norm_off: eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: eng.eps,
             };
             enc_go(eng, &e, 0, C_EMBED, "k_embed", &ea, (b_chk, 1, 1), 256);
@@ -3331,6 +3333,7 @@ impl<'a> Kv256kPool<'a> {
             let da = &self.da;
             let ea = EmbedArgs {
                 emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
+                ty: self.eng.tok_embd.ty,
                 norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
             };
             enc_go(self.eng, &e, 0, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
@@ -3719,6 +3722,7 @@ impl<'a> Kv256kPool<'a> {
             let da = &self.da;
             let ea = EmbedArgs {
                 emb_lo: self.eng.tok_embd.off as u32,
+                ty: self.eng.tok_embd.ty,
                 emb_hi: (self.eng.tok_embd.off >> 32) as u32,
                 row_bytes: self.eng.tok_embd.row_bytes,
                 norm_off: self.eng.tok_norm,
@@ -4131,6 +4135,7 @@ impl<'a> Kv256kPool<'a> {
         let da = &self.da;
         let ea = EmbedArgs {
             emb_lo: self.eng.tok_embd.off as u32, emb_hi: (self.eng.tok_embd.off >> 32) as u32, row_bytes: self.eng.tok_embd.row_bytes,
+            ty: self.eng.tok_embd.ty,
             norm_off: self.eng.tok_norm, out0: da.vec(0), out1: da.vec(0), tok_index: 0, eps: self.eng.eps,
         };
         enc_go(self.eng, &e, skip, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);

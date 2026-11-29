@@ -1739,6 +1739,7 @@ fn run_offloaded_body(
     be.bind_batch(&enc, 0, 0);
     let ea = EmbedArgs {
         emb_lo: eng.tok_embd.off as u32,
+        ty: eng.tok_embd.ty,
         emb_hi: (eng.tok_embd.off >> 32) as u32,
         row_bytes: eng.tok_embd.row_bytes,
         norm_off: eng.tok_norm,
@@ -2108,6 +2109,7 @@ pub fn step_hot_cold_tokens(
     be.bind_batch(&enc, 0, 0);
     let ea = EmbedArgs {
         emb_lo: eng.tok_embd.off as u32,
+        ty: eng.tok_embd.ty,
         emb_hi: (eng.tok_embd.off >> 32) as u32,
         row_bytes: eng.tok_embd.row_bytes,
         norm_off: eng.tok_norm,
@@ -2492,6 +2494,7 @@ pub fn run_macro_batch_bench(
                 let b_len = (b_macro - b_start).min(b_micro);
                 let ea = EmbedArgs {
                     emb_lo: eng.tok_embd.off as u32,
+                    ty: eng.tok_embd.ty,
                     emb_hi: (eng.tok_embd.off >> 32) as u32,
                     row_bytes: eng.tok_embd.row_bytes,
                     norm_off: eng.tok_norm,

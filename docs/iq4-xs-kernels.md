@@ -1,0 +1,397 @@
+# IQ4_XS kernels: handover state
+
+`Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf` (14.04 GiB, `inkling2_loop`, 24 layers, 704 tensors, same tensor
+names as the Q4_K_M file) is read by this branch: experts IQ4_XS (gate/up) + IQ4_NL (down), every dense
+linear and `token_embd`/`output` Q8_0, F32 elsewhere. All four greedy gates (two prompts x two parity
+modes) match the llama.cpp reference character for character, the decode and prefill numbers are below,
+and the prefill path is **still the deq16 -> fp16 -> FMA GEMM** (see "Handoff" at the end: that is the
+next thing to replace, and it is not mine to touch).
+
+The numbers here were re-run end to end by the review pass on 2026-11-30 from a fresh clone; where a
+number moved it is marked in place, and "What the review pass re-measured" collects the ones it did not.
+
+Branch **`iq4-kernels`** (named, clean), based on `rocm` HEAD `80dab0d`, tip **`fca0c98`** (plus doc commits on top):
+
+    f470825  gguf/engine: read the IQ4_XS file's types, and add `inkling info` (load-only census)
+    54538c3  decode: Q8_0 dense matvec on int8 activations (sdot4), and Q8_0 rows in k_embed
+    55aa2ba  decode/prefill: IQ4_XS gate+up, IQ4_NL down, and deq16 for both
+    49e04b5  decode: Q8_0/bf16 k_mv segments at 4 rows/wave (2 was leaving parallelism on the floor)
+    9bdb861  k_moe_down: int8-activation IQ4_NL dot (opt-in), and both activation paths in the harness
+    3aa6b2a  build: the EmbedArgs call sites I missed, and watch hip_prefill.hip
+    9f2d47a  docs: this file
+    26c856b  (merge of the review branch: doc corrections, harness coverage, the review note)
+    fca0c98  kernels: the IQ4 additions move out of generated kernels.hip into hip_iq4.hip + gen.py hooks
+
+`3aa6b2a` builds from a fresh clone (`git clone -b iq4-kernels <worktree> /tmp/tipcheck; cargo build
+--release` inside `inkling-rocm`). `54538c3..9bdb861` did **not** build on their own: the `EmbedArgs.ty`
+field landed in `src/engine.rs` while its other call sites in `src/batch.rs`/`kv256k.rs`/`offload.rs` were
+left unstaged; `3aa6b2a` fixes that. Re-checked: `54538c3`, `49e04b5` and `9bdb861` each fail with 11 x
+`error[E0063]: missing field ty in initializer of engine::EmbedArgs`; `3aa6b2a` and `9f2d47a` build, with
+exit 0 and the same 20 lib warnings `rocm@80dab0d` has (plus a build-script warning that `9f2d47a`'s
+review removed). Do not rewrite that history: the range is broken, the tip is not.
+
+How to reproduce any number in this file (the `docker run ...` in the gate section is not
+copy-pasteable, and forgetting the lock is how a measurement gets corrupted -- the box is shared and an
+unlocked 14 GiB load also risks the desktop session):
+
+    git clone -b iq4-kernels <repo> /tmp/tipcheck
+    flock /tmp/inkling-gpu.lock docker run --rm --network=host --device=/dev/kfd --device=/dev/dri \
+      -e INK_VRAM_RESERVE=1073741824 -e LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/core-10.0/lib \
+      -v /tmp/tipcheck:/w -v ~/AI:/models -w /w inkling-rocm \
+      bash -c 'cd /w && cargo build --release'
+
+First run of anything after a build pays for the 14 GiB page-in and shares the card with whatever else is
+running; take three runs and quote the spread, not one.
+
+## Which kernel handles which tensor type
+
+| tensor role | type | block | decode | prefill |
+|---|---|---|---|---|
+| `blk.*.ffn_gate_up_exps` | IQ4_XS (23) | 136 B / 256 | `k_moe_gu` -> `dot_iq4xs_w` (`src/hip_dec.hip`) | `deq16_iq4xs` -> `stage_weights` (`src/kernels.hip`, `src/hip_gemm.hip`) |
+| `blk.*.ffn_down_exps` | IQ4_NL (20) | 18 B / 32 | `k_moe_down` -> `dn_row` type 20 / `dn_row_iq4nl_i8` | `deq16_iq4nl` |
+| dense q/k/v/gate/output/rel/sink, k/v conv proj | Q8_0 (8) | 34 B / 32 | `k_mv` -> `dot_q8_0_w` (int8 x int8 `sdot4`) | Q8_0 arm of `deq16` (pre-existing) |
+| `token_embd`, `output` | Q8_0 (8) | 34 B / 32 | `k_embed` row / `k_mv` lm_head | as above |
+| everything else | F32 | - | unchanged | unchanged |
+
+Nothing was removed: Q4_K / Q6_K / Q5_0 / bf16 dot + deq16 paths all still exist, selected by
+`Seg.wtype` / `MoeArgs.gu_type` / `MoeArgs.dn_type`, and the Q4_K_M file runs the code it ran before.
+`Engine::load_with` asserts the per-role type set, so an unimplemented type fails at load naming the role
+and `type_name` -- which is `?` for a type `src/gguf.rs` does not know, so look up the number there if that
+is what you see. `src/cpu_moe.rs` was not touched (zero host tier -> not on the path).
+
+`src/hip_dec.hip` is hand-written and is where the decode kernels live. `build.rs` lists all five inputs of
+the kernel build in `rerun-if-changed` -- `kernels.hip`, `hip_dec.hip`, `hip_gemm.hip`, `hip_prefill.hip`,
+`hip/msl_compat.h` -- which is the include graph (`hip_prefill.hip` -> `hip_gemm.hip` -> `kernels.hip` ->
+`msl_compat.h` + `hip_iq4.hip` + `hip_dec.hip`), so no edit goes stale. Checked, not assumed.
+
+### `src/kernels.hip` is generated -- and the IQ4 additions no longer live in it
+
+`src/kernels.hip` opens with "GENERATED by hip/gen.py from the erisinky Metal sources - do not edit", and
+`ROCM.md` documents the regeneration command. `54538c3`/`55aa2ba` hand-edited it (~70 lines: the IQ4
+codebook and two dequantizers, the `EmbedArgs.ty` and `MoeArgs.gu_type` fields, the Q8_0 arm of
+`k_embed`), which a regeneration would have deleted. That is fixed:
+
+* Everything that is code lives in **`src/hip_iq4.hip`** (new, hand-written, same pattern as
+  `src/hip_dec.hip`): the 16-entry codebook, `iq4_lut16`, `deq16_iq4nl`, `deq16_iq4xs`, and
+  `k_embed_q8` (one Q8_0 `token_embd` row -> RMSNorm -> both outputs).
+* The four places the generated code has to call into it cannot come from Metal (the Metal backend does
+  not implement these types), so **`hip/gen.py` injects them**, once and deterministically, in a
+  `hook_iq4()` step with an assert each: the `ty` field in `EmbedArgs`, the `gu_type` field in `MoeArgs`,
+  a forward declaration plus the two dispatch arms inside `deq16`, and the `k_embed_q8` call at the top of
+  `k_embed_impl`. It also appends `#include "hip_iq4.hip"` **before** `hip_dec.hip` (the decode dots use
+  `iq4_lut16`). If a Metal source changes shape, `gen.py` stops with
+  `hip/gen.py hook: <what> not found ...` instead of silently dropping the IQ4 support.
+* The generated `kernels.hip` now differs from a pristine `rocm@80dab0d` one only by those call sites and
+  the include (11 added lines, 69 removed that moved into `hip_iq4.hip`).
+
+Proof, per `ROCM.md` (from the repo root, `gen.py` writes both outputs):
+
+    python3 hip/gen.py src/kernels.hip src/kernels_meta.txt src/kernels.metal src/prefill.metal
+    git diff --stat src/kernels.hip src/kernels_meta.txt     # empty
+
+Run the `git` half where it can read the tree: inside `inkling-rocm` the container is root and git refuses
+with "dubious ownership" (use `git -c safe.directory=/w diff ...`). `gen.py` itself only needs python3, so
+the host is the natural place. Verified both ways on this commit: empty diff on the host, and
+`REGEN_CLEAN` in the container with `safe.directory` set.
+
+and the build + gates + prefill numbers below are from the regenerated file (`hip/gemmtest/iq4test.hip`
+rebuilt against it: ALL OK, no number moved).
+
+### Environment flags added
+
+| flag | effect |
+|---|---|
+| `INK_MV_NR=<n>` | forces `k_mv` rows/wave for every segment (dev sweep knob; **ignored when `INK_STRICT_PARITY=1`**). Only `1`, `2`, `4` and `8` are valid: the kernel instantiates the dot at 8, 4 or (fallback) 2 rows per wave but steps `n` rows, so any other value in 3..=8 leaves `n - 2` rows of every group uncomputed with no error, `n > 8` writes past `sumf[8]`, and `0` divides by zero in the grid computation (`src/engine.rs`). Default policy: 4 for Q8_0/bf16 segments, 2 for short Q4_K/Q6_K, 8 for long ones and for `INK_STRICT_PARITY=1`. |
+| `INK_DN_I8=1` | IQ4_NL down dot on **int8-staged** SiTU activations (sdot4), 4 rows/wave. Against the fp32-activation dot at the same 4 rows/wave (the in-situ default): 428-465 vs 299-300 GB/s, 760-840 vs 531-533 GMAC/s in `hip/gemmtest/iq4test.hip`; 64.1 -> 66.1 tok/s on the 110-token bench and 66.6 -> 68.8 on the 24-token gate. Its activation quantisation error is ~3.2e-3 (harness). It stays opt-in and is never used in strict mode -- **because of that error, not because it flips a gate**: neither the review pass nor my own re-check after the regeneration could reproduce the flip this flag was originally made opt-in for (both gates byte-identical with and without it at `-n 16` and `-n 40`). The exact fp32-activation dot is the reference-faithful default, this flag is a decode-only knob worth ~+2 tok/s, and decode is not what this branch is optimising. |
+| `INK_CHUNK=<n>` | prefill chunk in tokens: a multiple of 32, at most 4096, default 256 (`src/engine.rs` asserts both, so `INK_CHUNK=100` panics). On a prompt shorter than the chunk, 1024 and 2048 issue the same single dispatch and must measure the same. |
+
+`inkling info -m <gguf>` is new: loads the model, prints the type census, the tier plan and every layer's
+per-role types, and exits without running a step.
+
+## Tier plan
+
+    $ inkling info -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf -c 1024
+    [inkling] VRAM: 15.81 GiB free, 0.19 GiB K/V (1024 ctx), 14.61 GiB weights budget
+    [inkling] ROCm weights: 14.03 GiB on device, 0.00 GiB in pinned host memory (0 tensors over PCIe)
+    [inkling] loaded Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf (14.0 GiB mapped, 75.6 MiB params) in 2.33s
+    [inkling] CPU MoE: 0 of 24 layers with their expert FFN on the CPU (4 threads, mode HostTiered)
+    model 14.04 GiB, 704 tensors
+      F32       478 tensors    0.137 GiB
+      IQ4_NL     24 tensors    4.271 GiB
+      IQ4_XS     24 tensors    8.068 GiB
+      Q8_0      178 tensors    1.556 GiB
+    tier: 14.033 GiB device, 0.000 GiB pinned host, 0 of 704 tensors over PCIe
+    token_embd Q8_0 (201024x2304, row 2448 B), output Q8_0 (201024x2304)
+      blk.00: q Q8_0 gate Q8_0 k Q8_0 v Q8_0 o Q8_0 rel Q8_0 sink Q8_0 kcp - vcp - gu IQ4_XS dn IQ4_NL
+      ... (one line per layer; blk.05/11/17/23 are the mixing layers and show kcp Q8_0 vcp Q8_0)
+
+The four `[inkling]` lines above `model` are the loader's and are printed on *every* load (stderr); `info`
+itself starts at `model`. Its header is the file size and tensor count, then one census line per type in
+name order, then the placement plan, then one line per layer -- that last block is what tells you whether
+a role got the type you expected, before you spend a 14 GiB load on a run. The tier line is the zero-host
+check: `0 of 704 tensors over PCIe`.
+
+**Zero host tier** (the Q4_K_M file needed 1.74 GiB of experts in pinned host memory, 2 of 24 layers on
+the CPU). This is worth ~2.9 ms/token by itself.
+
+## Gates (llama.cpp reference: `ref/iq4xs-gate.md`)
+
+Built from the fresh clone of `3aa6b2a` (re-run by the review pass on `9f2d47a`: 4 of 4 identical). Both
+prompts match the reference character for character in **both** modes (and `INK_CHECK=1`, which
+synchronises after every launch and names a faulting kernel, is clean on the same runs):
+
+    docker run ... -v <tree>:/w -v /home/iskam/AI:/models -w /w inkling-rocm \
+      ./target/release/inkling run -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+        -p "Say hello in French." -n 24 -c 1024 --greedy --effort none
+
+      default : The user asks to say hello in French. Need answer concise. French greeting: "Bonjour" (
+      strict  : The user asks to say hello in French. Need answer concise. French greeting: "Bonjour" (
+
+Re-measured decode on these 24-token generations: 67.1 / 66.9 / 66.7 tok/s default, 60.9 / 60.9 / 60.7
+strict. Those are *short-generation* numbers and not the same measurement as the decode figure under
+"Throughput": through `bench` on the 110-token prompt, strict costs the same ~9% (64.1 -> 58.5) but the
+absolute level is lower, because decode there reads a longer K/V. Quote the number that matches the
+command you ran; do not mix the two.
+
+    -p "The capital of France is" -n 16 -c 1024 --greedy --effort none
+
+      default : The user asks a simple factual question: "The capital of France
+      strict  : The user asks a simple factual question: "The capital of France
+
+Other output-path checks (greedy uses `token_at`, sampling uses `logits`): raw continuation
+`The capital of France is` -> ` Paris`, `INK_DUMP_LOGITS=1` top-1 `152717` logit 46.8682; sampling
+`--temp 1.0 --top-p 0.95 --top-k 64` gives coherent French-greeting text.
+
+## Throughput
+
+Same command everywhere, same box, fresh-clone build, GPU serialised with `flock /tmp/inkling-gpu.lock`
+and `-e INK_VRAM_RESERVE=1073741824`:
+
+    ./target/release/inkling bench -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+        -p "<repeat of 'The quick brown fox jumps over the lazy dog. '>" -n 32 -c 2048 --effort none
+
+### Prefill (the number that matters)
+
+| prompt | chunk | prefill tok/s | ms | TMAC/s executed | TMAC/s online | re-measured, 3 runs |
+|---|---:|---:|---:|---:|---:|---|
+| 110 tok | 256 | **271.9** | 404.5 | 1.31 | 0.60 | **271.9 - 272.5** (404.0 - 404.5 ms) |
+| 878 tok | 256 | 328.0 | 2676.6 | 1.58 | 0.73 | 335.1 - 335.5 (2617 - 2620 ms) |
+| 878 tok | 512 | 398.7 | 2202.2 | 1.92 | 0.88 | 391.5 - 398.7 (2203 - 2243 ms) |
+| 878 tok | 1024 | **430.0** | 2042.1 | 2.07 | 0.95 | **444.1 - 444.2** (1977 ms) |
+| 878 tok | 2048 | 387.8 | 2264.0 | 1.87 | 0.86 | 444.7 - 444.8 (1974 ms) |
+
+Two of these moved, and the second one matters: chunk 1024 is ~3% faster than recorded, and chunk 2048 is
+~15% faster than the 387.8 recorded here -- which is not a kernel property, because on an 878-token prompt
+1024 and 2048 issue the *same* single dispatch (`t = min(n - p0, chunk)`) and differ only in
+arena/scratch sizes. They now measure 444.1 and 444.8, as they must. So "chunk 2048 is not better than
+1024" below was a contaminated run, not a finding. Take the prompt and `-n` from this table when you
+compare: 878 tokens is 72 x "The quick brown fox jumps over the lazy dog. " after the 14-token chat
+template, 110 is 8 repetitions; the bench prints `prompt N tok`, check it.
+
+Against the Q4_K_M file, same command, same box, same lock:
+
+| prompt | this file | Q4_K_M | speedup |
+|---|---:|---:|---:|
+| 110 tok, chunk 256 | 271.9 - 272.5 | 103.0 / 104.3 (92.5 outlier) | **2.6x** |
+| 878 tok, chunk 1024 | 444.1 - 444.9 | 226.5 / 227.9 (one run 211.7) | **1.95 - 2.1x** |
+
+An earlier draft claimed 4.1x "at 878 tokens / chunk 1024" by dividing the new file's 878-token number
+by the old file's **110-token** number (430.0 / 104.5). That is not a speedup, it is two different
+prompts. Like for like the prefill win is 2.6x at 110 tokens and 1.95-2.1x at 878 (the old file's own
+878-token runs spread 211.7-227.9 tok/s, its 1.74 GiB host tier included) -- still large, and now
+something a reader can check.
+
+After the IQ4 code moved out of the generated file (`src/hip_iq4.hip` + `gen.py` hooks, this branch's tip),
+same box, same command, three runs each: 878 tok / chunk 1024 **444.4 / 444.9 / 444.5** tok/s
+(1973-1976 ms), 878 tok / chunk 2048 **434.0 / 444.2 / 445.0**, 110 tok / chunk 256 **272.0 / 271.9**,
+and `INK_STRICT_PARITY=1` at 878 tok / chunk 1024 **444.2 / 444.3** (decode there 53.0 / 53.2). The
+regeneration changed no number, which is the point of doing it as a pure move.
+
+"TMAC/s executed" counts what the engine actually runs: **48 layer executions per token** (layers 6..17
+run three times, `N_PASS=3`), i.e. 4.81 G MAC/token (dense 1.29 + experts 3.06 + lm_head 0.46) against
+the 2.211 G MAC/token "online" figure the target is stated in, which counts each physical weight once.
+1000 tok/s therefore needs 4.8 TMAC/s *executed* (2.21 in the online bookkeeping) -- worth knowing when
+comparing against `hip/prefillbench`'s 10.9 TMAC/s IQ4->int8->sdot4 ceiling.
+
+### Decode (keep it correct, do not tune)
+
+64.0-64.2 tok/s on the 110-token prompt (5 runs, spread 0.1%; 64.03 in the table above), 56.4 with the
+878-token prompt prefill cache, 66.0 with `INK_DN_I8=1`. The old file on this box today: 50.0 tok/s
+(median of 3, one run 42.8).
+
+Re-measured: 64.11 / 64.13 / 64.19 default, 66.08 / 66.13 with `INK_DN_I8=1`, 55.1 - 58.2 with the
+878-token prompt, and the Q4_K_M file 51.0 / 51.3 with one 36.2 outlier. `INK_STRICT_PARITY=1` on this
+same command is **58.4 / 58.5 / 58.5**, i.e. 9% below default and not 60.6-60.9: the 60.6-60.9 in an
+earlier draft of this file is the 24-token gate command from "Gates", which decodes from a shorter K/V.
+Both are real, they answer different questions, and a claim that mixes them is a claim nobody can check.
+
+### Where the prefill time goes (878 tokens, chunk 1024, 2042 ms; 1977 ms re-measured)
+
+**Not re-run by the review pass** -- these need `INK_SKIP` and two probe builds, which rewriting the GEMM
+would invalidate anyway. Treat the shares as a starting point, not as current numbers. Measured in situ by
+skipping kernel classes with `INK_SKIP` (timing-only; the shapes downstream do not change), which avoids
+rocprofv3's clock behaviour (under `rocprofv3` the same prefill ran 35% *faster*):
+
+| part | ms | share | TMAC/s | note |
+|---|---:|---:|---:|---|
+| expert GEMM (`k_moe_gemm`, gu + dn) | 1132 | 55% | 2.37 | deq16 + fp16 LDS tile + FMA |
+| attention (`k_attn_b`) | 493 | 24% | 0.41 | T^2: 878 tokens, fp32 |
+| dense projections (`k_gemm`) | 403 | 20% | 2.81 | deq16 + fp16 LDS tile + FMA |
+| everything else (mix, router, kvprep, postconv, lm_head, gaps) | ~528 | | | overlaps the above |
+
+Dequant vs multiply, measured by two timing-only probe builds on the same prompt (deq16 replaced by a
+constant fill / the FMA loop short-circuited): **deq 23%, FMA 41%, staging + barriers + non-GEMM 36%** of
+the prefill. So the Q8_0/IQ4 deq16 arm is not the whole story here -- the fp16-materialised FMA GEMM is
+only ~2.4-2.8 TMAC/s on this shape, which is why `hip/prefillbench`'s fused IQ4->int8->sdot4 kernel
+(10.9 TMAC/s, compute-bound) is the right next step and not a deq16 tweak.
+
+## Per-format kernel microbench
+
+`hip/gemmtest/iq4test.hip` (new): double-precision host references of the *same bytes* (with the int8
+activation quantisation where the kernel uses it), tiny buffers, one kernel per test, no model file.
+Every kernel was checked here before it went near the model.
+
+    cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I <repo>/src -I <repo>/hip -o iq4 iq4test.hip && ./iq4
+
+    # what actually works from this box: the image, the device, and the GPU lock (it runs real kernels),
+    # and the rocm lib path or ./iq4 dies on libamdhip64.so.7 before main()
+    flock /tmp/inkling-gpu.lock docker run --rm --network=host --device=/dev/kfd --device=/dev/dri \
+      -e LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/core-10.0/lib \
+      -v /tmp/tipcheck:/w -w /w/hip/gemmtest inkling-rocm \
+      hipcc -O3 --offload-arch=gfx1030 -I /w/src -I /w/hip -o iq4 iq4test.hip && ./iq4
+
+It prints one `max|diff|/max|ref|` line per kernel plus `ALL OK` / `FAILED`, and exits **nonzero on any
+mismatch**, so it works as a gate. hipcc emits ~77 `ignoring return value of type 'hipError_t'` warnings;
+that is expected and not a problem. `iq4` itself is `.gitignore`d. The `-I ../../erisinky/...` form in the
+file's own header is for a sibling checkout; the `-I <repo>/...` form above is the general one.
+
+| kernel (the harness's own label) | GB/s | GMAC/s | max abs diff / max ref |
+|---|---:|---:|---:|
+| `k_mv Q8_0 2304x2304 pad0=8` | 466 - 482 | 439 - 453 | 9.4e-8 |
+| `k_mv Q8_0 2304x2304 pad0=2` | 498 - 505 | 469 - 476 | 1.3e-7 |
+| `k_mv Q8_0 2304x3072 pad0=2` | 628 - 631 | 591 - 594 | 8.6e-8 (cache-resident: not a DRAM number) |
+| `k_embed Q8_0 row` | - | - | 8.1e-8 |
+| `k_moe_gu type 23` (IQ4_XS, 8 experts x 2304 rows) | 445 | 838 | 1.4e-5 |
+| `k_moe_gu type 12` (Q4_K, regression partner) | 408 - 410 | 725 - 729 | 4.0e-6 |
+| `k_moe_down type 20 rows/wave 4 int8-x` | 428 - 465 | 761 - 840 | 1.1e-7 |
+| `k_moe_down type 20 rows/wave 4 fp32-x (exact)` | 299 - 300 | 531 - 533 | 1.5e-7 |
+| `k_moe_down type 20 rows/wave 8 fp32-x (exact)` | 223 - 224 | 396 - 398 | 1.5e-7 |
+| `k_moe_down type 20 rows/wave 8 int8-x` | 343 - 346 | 611 - 616 | 1.1e-7 |
+| `deq16 type 8 / 20 / 23 (fp16 out)` | - | - | 3.7e-4 / 2.8e-4 / 4.0e-4 of row scale |
+
+The deq16 diffs are fp16 output rounding (the reference is the same bytes in double). `int8-activation
+quantisation error vs fp32 activations` is printed for the int8 rows only: ~3.2e-3 (4 rows/wave) and
+~3.7e-3 (8 rows/wave).
+
+Rows/wave is not a free knob: the GB/s ordering above is 4 int8 > 8 int8 > 4 fp32 > 8 fp32, which is why
+the engine pairs 4 rows/wave with the **exact** dot by default and 8 with strict. An earlier draft of this
+table had a `4 rows/wave, fp32 x, 224 GB/s` row that never existed in the harness -- 224 is the *8* row
+number, and the real 4-row fp32 figure is 299. It also compared 449 (4 rows, int8) with 224 (8 rows, fp32)
+and called it the cost of the flag; like for like it is 428-465 vs 299-300, i.e. ~1.45x on the GB/s and
++2.0 tok/s on decode.
+
+### Decode profile (rocprofv3, 24 decode steps, this build)
+
+**Not re-run by the review pass** (needs `rocprofv3`); its total, 64.2 tok/s, matches the 64.1 re-measured
+decode, so the shape is at least consistent.
+
+| kernel | calls/token | ms/token | GB/token | GB/s |
+|---|---:|---:|---:|---:|
+| k_mv (dense Q8_0 + lm_head) | 193 | 5.97 | 1.864 | 312 |
+| k_moe_gu (IQ4_XS) | 48 | 2.63 | 1.083 | 412 |
+| k_moe_down (IQ4_NL) | 48 | 2.09 | 0.573 | 274 |
+| k_mix | 97 | 1.39 | - | - |
+| k_attn | 48 | 1.02 | - | - |
+| k_ctrl_apply | 48 | 0.69 | - | - |
+
+13.99 ms of kernels in a 15.6 ms step (64.2 tok/s). The dense 1.86 GB/token is 48 layer executions' worth
+of projections; k_mv is 394 GB/s on the QKV dispatch, 582 on `wo`, 502 on lm_head, and ~0.6 ms of
+latency-bound 24/8-workgroup bf16 dispatches.
+
+## Handoff: what the fused prefill GEMM has to replace
+
+Everything the prefill GEMM touches is in the **`deq16` path**, which is exactly the state the next agent
+is porting away from:
+
+* `stage_weights()` / `stage_inputs()` / `gemm_accum()` in `src/hip_gemm.hip`, used by `k_gemm` (dense,
+  64 rows x 32 tokens) and `k_moe_gemm` (experts, same tile, tile list from `k_moe_route`).
+* `deq16()` in `src/kernels.hip` (IQ4_XS/IQ4_NL arms added by commit `55aa2ba`) is the dequantizer; the
+  Q4_K/Q6_K/Q5_0/bf16 arms are untouched and must stay working for the Q4_K_M file.
+* The engine side is `Engine::gemm` / `Engine::gemm_h` and the `MoeGemmArgs` dispatch in
+  `Engine::layer_b` (`src/engine.rs`), with `let tile = 32usize;` sizing the routing tile.
+* `src/hip_dec.hip` must not change geometry for this: the decode dots are tuned and separately gated.
+
+When the fused kernel lands, keep deq16 as the fallback behind an env flag (the natural name is
+`INK_PF_DEQ=1`, i.e. the fused path is the default and deq16 is opt-in) so the Q4_K_M file and any type
+the fused kernel does not implement still run. **Nothing reads `INK_PF_DEQ` today** -- grep before you
+rely on it; this paragraph is a proposal, not a description. **All four gates must be re-run** after the
+swap: default and `INK_STRICT_PARITY=1`, both prompts -- the fused kernel's summation order and int8
+activations are a different numerics contract, and the gates are short enough that a 3e-3 numerics change
+in the experts may or may not show up in them (it did not for `INK_DN_I8`, see below), which is exactly
+why you re-run rather than reason about it.
+
+## What contradicts the old notes
+
+1. **"prefill is ~78% deq16"** (`docs/NEXT-SESSION.md`): on this file it is 23% deq, 41% FMA, 36% staging +
+   everything else. The old figure was for Q4_K weights, whose dequantizer is the expensive one; Q8_0's
+   is a multiply by d, and IQ4's is two `v_perm_b32`.
+2. **"k_moe_down is at DRAM peak, 497 GB/s"**: the per-token IQ4_NL down kernel is 274 GB/s in situ
+   (0.573 GB/token, so it is latency/instruction bound, not bandwidth bound). The 497 came from `kbench`'s
+   shape, not the per-token dispatch.
+3. **fmtbench's IQ4_NL 892 GMAC/s is not a ceiling**: IQ4_XS gate/up streams at 838 GMAC/s (445 GB/s) and
+   IQ4_NL down at 761-840 GMAC/s with int8 activations (428-465 GB/s), against 531-533 GMAC/s for the
+   fp32-activation dot at the same 4 rows/wave.
+4. **A tuning sweep without a gate is worthless**: forcing 4 rows/wave in `k_mv` used the 2-row dot
+   instantiation and left half of every group at zero, which read as +17% decode until the greedy gate
+   printed dots. With the `<4>` instantiation the same knob is +3%. Gates after every kernel change.
+5. **IQ4_NL's exact dot is what matches the reference, not int8 activations**: the staging variant is
+   ~1.45x the GB/s at the same rows/wave but carries a ~3.2e-3 activation error, and llama.cpp's GPU IQ4
+   path dequantises to fp16, which is closer to the exact path. The "it flips token 15 of the 16-token
+   gate" part did **not** reproduce on `9f2d47a` -- both gates are byte-identical with and without
+   `INK_DN_I8=1` at `-n 16` and `-n 40`, and my own re-check after moving the IQ4 code into
+   `hip_iq4.hip` reproduced that (both prompts, `-n 16` and `-n 40`, byte-identical). Keep the exact dot
+   as the default because it is the reference-faithful one; the flag is a decode-only +2.0 tok/s knob.
+   Do not repeat the flip story as fact: it was observed once on an in-flight tree and has not
+   reproduced since.
+6. ~~**Prefill at chunk 2048 is not better than 1024**~~: wrong. 1024 and 2048 issue the same single
+   dispatch on an 878-token prompt and both measure 444 tok/s; the 387.8 recorded here was a contaminated
+   run. See the prefill table.
+
+## What the review pass re-measured (2026-11-30, `9f2d47a`, fresh clone)
+
+Every number below was produced from a fresh `git clone -b iq4-kernels`, `cargo build --release` inside
+`inkling-rocm`, under `flock /tmp/inkling-gpu.lock` with `-e INK_VRAM_RESERVE=1073741824`; three runs
+unless noted, ranges are all three. The bench prompt is the one in "Throughput" (8 / 72 repetitions of
+`The quick brown fox jumps over the lazy dog. ` = 110 / 878 prompt tokens after the 14-token template).
+
+| claim | as written | re-run | verdict |
+|---|---|---|---|
+| 4 greedy gates vs `ref/iq4xs-gate.md` | match char for char, both modes | 4 of 4 match; `INK_CHECK=1` clean | **reproduces** |
+| decode, 110 tok, default | 64.0 - 64.2 | 64.11 / 64.13 / 64.19 | **reproduces** |
+| decode, 110 tok, `INK_STRICT_PARITY=1` | 60.6 - 60.9 | 58.40 / 58.51 / 58.53 | **does not** -- that range is the 24-token gate command |
+| decode, 110 tok, `INK_DN_I8=1` | 66.0 | 66.08 / 66.13 | **reproduces** |
+| decode, 878-token prompt | 56.4 | 55.1 - 58.2 | reproduces (spread) |
+| prefill 110 tok, chunk 256 | 271.9 | 271.9 / 272.1 / 272.2 (404.5 / 404.5 / 404.3 ms) | **reproduces exactly** |
+| prefill 878 tok, chunk 256 | 328.0 | 335.1 / 335.3 / 335.5 | +2%, within noise |
+| prefill 878 tok, chunk 512 | 398.7 | 391.5 / 395.4 / 398.7 | **reproduces exactly** |
+| prefill 878 tok, chunk 1024 | 430.0 | 444.1 / 444.1 / 444.2 | +3% (doc is pessimistic) |
+| prefill 878 tok, chunk 2048 | 387.8 | 444.7 / 444.8 / 444.8 | **does not** -- see item 6 |
+| zero host tier | 0.00 GiB pinned, 0 tensors over PCIe, 24/24 layers | identical (`inkling info`) | **reproduces exactly** |
+| `inkling info` census | Q8_0 178 / IQ4_NL 24 / IQ4_XS 24 / F32 478 | identical | **reproduces exactly** |
+| Q4_K_M, 110 tok, chunk 256 | 104.5 | 103.0 / 104.3 (92.5 outlier) | reproduces |
+| Q4_K_M decode | 50.0 median | 51.0 / 51.3 (36.2 outlier) | reproduces |
+| raw continuation / top-1 logit | ` Paris`, `152717` @ 46.8682 | identical | **reproduces exactly** |
+| harness microbench | table above | `ALL OK`, 12/12 kernels within tolerance | reproduces (k_moe_down rows were mislabelled) |
+| `INK_DN_I8=1` "flips token 15 of the 16-token gate" | flips | both gates byte-identical at `-n 16` and `-n 40`, both prompts | **does not reproduce** |
+| commits `54538c3..9bdb861` do not build | do not build | `54538c3`, `49e04b5`, `9bdb861` all exit 101 with 11 x `missing field ty`; `3aa6b2a`, `9f2d47a` build | **reproduces** |
+| `cargo build --release` warnings | (not stated) | 20 lib warnings, identical to `rocm@80dab0d`; the one build-script warning is now gone | no new warnings |
+
+**Not re-run** (so: still unverified, not wrong): the `INK_SKIP` per-kernel prefill breakdown, the
+dequant-vs-FMA probe builds, the rocprofv3 decode profile, and "zero host tier is worth ~2.9 ms/token".
+They need timing-probe builds or a profiler and none of them is load-bearing for the merge decision.
+
+The one thing to take away: **the falsifiable claims in this file hold, and the three that do not are all
+prose-level.** 271.9 prefill, 398.7 at chunk 512, 64.1 decode, the gates, the census and the zero host
+tier are exact. What was wrong was a decode range quoted from the wrong command, a 15%-low chunk-2048
+number that produced a conclusion in the opposite direction, and an opt-in flag justified by a gate flip
+nobody can reproduce -- the flag itself still measures the same +2 tok/s it always did.

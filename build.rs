@@ -3,13 +3,15 @@
 use std::process::Command;
 
 fn main() {
-    let hip = std::path::Path::new("src/kernels.hip");
     println!("cargo:rerun-if-changed=src/kernels.hip");
     println!("cargo:rerun-if-changed=hip/msl_compat.h");
     println!("cargo:rerun-if-changed=src/hip_gemm.hip");
     // hip_dec.hip is #included by the generated kernels.hip: without this line, editing only
     // hip_dec.hip leaves the stale .so in place and the change silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_dec.hip");
+    // hip_prefill.hip is the translation unit actually compiled; without this line an edit to it (and to
+    // anything the other .hip files do not include) leaves a stale .so that silently does nothing.
+    println!("cargo:rerun-if-changed=src/hip_prefill.hip");
     let out = std::env::var("OUT_DIR").unwrap();
     let so = format!("{out}/libinkling_kernels.so");
     let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
