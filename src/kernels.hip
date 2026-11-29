@@ -190,7 +190,7 @@ __device__ __forceinline__ void dot_bf16( const uchar * const * w, int K,  const
 
 
 
-struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index, ty; float eps; };
+struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; uint ty; float eps; };   // ty: ggml type of token_embd (hook: hip/gen.py)
 
 
 
@@ -313,7 +313,7 @@ struct MoeArgs {
     uint logits_off, bias_off, sel_off, x_off;
     int  norm_off, ss_off, ss_n; float eps;
     uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes;
-    uint gu_type;
+    uint gu_type;   // ggml type of ffn_gate_up_exps (hook: hip/gen.py)
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
@@ -399,64 +399,13 @@ __device__ __forceinline__ void deq16_q4k( const uchar * row, uint k0,  h16 * ou
     o[3] = mk_v4h(fma(mk_v4f(nib4((v.w >> sh) & 0x0F0F0F0Fu)), df, -mf));
 }
 
-// --- IQ4 codebook (llama.cpp kvalues_iq4nl): a nibble indexes 16 non-uniform int8 values -----------
-__device__ __constant__ signed char KV_IQ4NL[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
-
-// four nibble bytes -> four int8 codebook entries. v_perm_b32's 8-byte window is {2nd arg bytes 0..3,
-// 1st arg bytes 4..7} and selectors must be 0..7, so two perms cover the 16-entry table in 4-byte halves
-// and the top bit of each nibble selects between them.
-__device__ __forceinline__ int iq4_lut16(int idx) {
-    const int T0 = *(const int *)(KV_IQ4NL + 0), T1 = *(const int *)(KV_IQ4NL + 4);
-    const int T2 = *(const int *)(KV_IQ4NL + 8), T3 = *(const int *)(KV_IQ4NL + 12);
-    const int i3 = idx & 0x07070707;
-    const int c_lo = (int)__builtin_amdgcn_perm(T1, T0, i3);
-    const int c_hi = (int)__builtin_amdgcn_perm(T3, T2, i3);
-    const int t = (idx >> 3) & 0x01010101;
-    const int mask = (t << 8) - t;
-    return (c_hi & mask) | (c_lo & ~mask);
-}
-
-// IQ4_NL: 18 B / 32 values = fp16 d + 16 packed nibbles; value j = d * KV[qs[j] & 15],
-// value j+16 = d * KV[qs[j] >> 4]. k0 % 32 is 0 (low nibbles) or 16 (high nibbles), 16 values per call.
-__device__ __forceinline__ void deq16_iq4nl( const uchar * row, uint k0,  h16 * out) {
-    const uchar * b = row + (k0 / 32) * 18;
-    const float d = (float)*(const h16 *)b;
-    const bool hi = (k0 % 32) != 0;
-    const uchar * qs = b + 2;
-     v4h * o = ( v4h *) out;
-    #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
-        const uint nib = hi ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
-        o[i] = mk_v4h(as_type<v4c>(iq4_lut16((int)nib))) * mk_v4h((h16)d);
-    }
-}
-
-// IQ4_XS: 136 B / 256 values = fp16 d, u16 scales_h, u8 scales_l[4], 128 B qs; eight 32-value sub-blocks,
-// sub-block ib scale = d * (((scales_l[ib/2] >> 4*(ib%2)) & 15) | (((scales_h >> 2*ib) & 3) << 4) - 32).
-// k0 % 32 is 0 or 16 within a sub-block, so the 16 values are one nibble plane of 16 qs bytes.
-__device__ __forceinline__ void deq16_iq4xs( const uchar * row, uint k0,  h16 * out) {
-    const uchar * b = row + (k0 / 256) * 136;
-    const uint w = k0 % 256, ib = w / 32;
-    const uint sl = (uint)b[4 + (ib >> 1)];
-    const uint sh = *(const ushort *)(b + 2);
-    const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
-    const float d = (float)*(const h16 *)b * (float)(ls - 32);
-    const uchar * qs = b + 8 + 16 * ib;
-    const bool hi = (w % 32) != 0;
-     v4h * o = ( v4h *) out;
-    #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
-        const uint nib = hi ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
-        o[i] = mk_v4h(as_type<v4c>(iq4_lut16((int)nib))) * mk_v4h((h16)d);
-    }
-}
-
+// IQ4 dequantizers: defined in the hand-written src/hip_iq4.hip, included at the end (hook: hip/gen.py)
+__device__ __forceinline__ void deq16_iq4nl( const uchar * row, uint k0,  h16 * out);
+__device__ __forceinline__ void deq16_iq4xs( const uchar * row, uint k0,  h16 * out);
 __device__ __forceinline__ void deq16( const uchar * row, uint wtype, uint k0,  h16 * out) {
-    if (wtype == 12) { deq16_q4k(row, k0, out); return; }
     if (wtype == 23) { deq16_iq4xs(row, k0, out); return; }
     if (wtype == 20) { deq16_iq4nl(row, k0, out); return; }
+    if (wtype == 12) { deq16_q4k(row, k0, out); return; }
     if (wtype == 8) {           
          const block_q8_0 * b = ( const block_q8_0 *) row + k0 / 32;
         const h16 d = b->d;
@@ -731,23 +680,15 @@ struct CtrlGfArgs { uint T, njobs, pad0, pad1; CtrlGfJob job[4]; };
 
 
 
+__device__ __forceinline__ void k_embed_q8(const uchar * row, const uchar * PB, float * A, const EmbedArgs & a, uint slot, ushort tid, ushort sg, ushort lane, float * sh);   // hook: hip/gen.py
 __device__ __forceinline__ void k_embed_impl(const uchar * W, const uchar * PB, float * A, EmbedArgs & a, const int * toks, uint tok, ushort tid, ushort sg, ushort lane) {
     __shared__ float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
+    if (a.ty == 8) { k_embed_q8(W + off, PB, A, a, tok, tid, sg, lane, sh); return; }   // hook: hip/gen.py
+     const block_q4_K * row = ( const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
-    if (a.ty == 8) {
-        // Q8_0 row (34 B / 32 values): the 256 threads cover the 2304 = 9 * 256 values, one int8 each
-        const uchar * row = W + off;
-        for (int k = 0; k < 9; k++) {
-            const int i = tid + k * 256;
-            const uchar * b = row + (i >> 5) * 34;
-            v[k] = (float)*(const h16 *)b * (float)(int)*(const signed char *)(b + 2 + (i & 31));
-            ss += v[k] * v[k];
-        }
-    } else {
-     const block_q4_K * row = ( const block_q4_K *) (W + off);
     for (int k = 0; k < 9; k++) {
         const int j = tid, pair = j / 64, l = j % 64;
          const block_q4_K & b = row[k];
@@ -758,7 +699,6 @@ __device__ __forceinline__ void k_embed_impl(const uchar * W, const uchar * PB, 
         scale_min_k4(sub, b.scales, sc, m);
         v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
         ss += v[k] * v[k];
-    }
     }
     ss = tg_sum(ss, sh, sg, lane, 8);
     const float r = rsqrt(ss / E + a.eps);
@@ -2032,6 +1972,9 @@ extern "C" __global__ void k_tohalf(void * __b0, void * __b1, void * __b2, void 
     ushort tid = ((ushort)threadIdx.x);
     k_tohalf_impl(A, a, tgp, tid);
 }
+
+// hand-written IQ4/Q8_0 dequantizers and the Q8_0 embedding row (see hip/gen.py hooks)
+#include "hip_iq4.hip"
 
 // hand-written decode kernels (see hip/README.md)
 #include "hip_dec.hip"
