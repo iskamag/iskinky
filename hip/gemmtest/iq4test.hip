@@ -632,11 +632,11 @@ static bool test_gemm_p(uint wtype, uint K, uint T, uint ROWS, uint nseg2) {
     GemmArgs a = {};
     a.nseg = nseg2 ? 2 : 1; a.T = T;
     a.seg[0] = GSeg{ 0, 0, rb, wtype, ROWS, K, 0, A_X, A_OUT, ROWS_ALL, 0, 0 };
-    if (nseg2) a.seg[1] = GSeg{ ROWS * rb, 0, rb, wtype, nseg2, K, ROWS / 64, A_X, A_OUT + ROWS, ROWS_ALL, 0, 0 };
+    if (nseg2) a.seg[1] = GSeg{ ROWS * rb, 0, rb, wtype, nseg2, K, (ROWS + 127) / 128, A_X, A_OUT + ROWS, ROWS_ALL, 0, 0 };
     hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
     hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
     void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
-    const uint gx = (ROWS + nseg2 + 63) / 64, gy = (T + 31) / 32;
+    const uint gx = (ROWS + nseg2 + 127) / 128, gy = (T + 31) / 32;
     TimeIt tt;
     tt.run(fn((const void *) k_gemm_p), gx, gy, 128, args, 20);
     if (hipDeviceSynchronize()) { printf("  k_gemm_p type %u: launch failed\n", wtype); return false; }
@@ -698,7 +698,7 @@ static bool test_moe_p(uint wtype, uint situ, uint cnt, uint legacy) {
     a.out_off = A_OUT; a.ldo = ldo; a.situ = situ; a.beta = 4.0f; a.lbeta = 4.0f;
     hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
     void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
-    const uint gx = situ ? FF / 32 : E / 64;
+    const uint gx = legacy ? (situ ? FF / 32 : E / 64) : (situ ? FF / 64 : E / 128);
     TimeIt tt;
     tt.run(fn(legacy ? (const void *) k_moe_gemm : (const void *) k_moe_gemm_p), gx, 1, 128, args, 20);
     if (hipDeviceSynchronize()) { printf("  k_moe_gemm_p type %u situ %u: launch failed\n", wtype, situ); return false; }
@@ -769,7 +769,7 @@ static bool test_gemm_p6(uint wtype) {
     uint wo = 0, tiles = 0;
     for (int s = 0; s < 6; s++) {
         a.seg[s] = GSeg{ wo, 0, rb, wtype, rows[s], K, tiles, A_X, out_off[s], rows[s], 0, 0 };
-        wo += rows[s] * rb; tiles += (rows[s] + 63) / 64;
+        wo += rows[s] * rb; tiles += (rows[s] + 127) / 128;
     }
     hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
     void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
@@ -835,7 +835,7 @@ int main(int argc, char ** argv) {
     printf("\nfp16 prefill GEMM (k_gemm_p / k_moe_gemm_p, prefillbench schedule)\n");
     ok &= test_gemm_p(8, 256, 32, 128, 0);    // 2 row tiles, full 32-token tile
     ok &= test_gemm_p(8, 384, 17, 64, 0);     // 3 K tiles, a partial token tile (live 17)
-    ok &= test_gemm_p(23, 2304, 32, 64, 64);  // IQ4_XS, real K, two segments (tile_start)
+    ok &= test_gemm_p(23, 2304, 32, 128, 128); // IQ4_XS, real K, two segments (tile_start)
     ok &= test_gemm_p(30, 2304, 32, 128, 0);   // the bf16 router GEMM (NEXP x E)
     ok &= test_gemm_p6(8);                    // the real six-segment qkv list
     ok &= test_moe_p(20, 0, 5, 0);            // IQ4_NL down, 5 assignments

@@ -243,32 +243,32 @@ extern "C" __global__ void k_moe_gemm(void * __b0, void * __b1, void * __b2, voi
 //
 // Same numerics as before up to fp32 reassociation (fdot2 adds each product pair into one fp32
 // accumulator where the FMA form kept four per output and summed them at the end).
-#define PNROW 64
+#define PNROW 128          // rows per block (= 4 waves x 4 lanes x 8 rows)
+#define PNP   8            // rows per lane
 #define PNQ   4
 #define PMQ   8
-#define PKC   128
+#define PNCOL 32           // token columns per block (4 per lane)
+#define PKC   64           // halves of K staged per tile: 128 rows x 64 halves = 16 KB
 #define PKCS  (PKC / 8)
 #define PT    128
 
-template<int PM> struct PfStage {
-    static constexpr int MW = PMQ * PM;
+struct PfStage {
     int4 w[PNROW * PKCS];      // [kstep][block row], 8 halves each
-    int4 a[MW * PKCS];         // [kstep][token column]
-    float sc[32 * MW];         // gate half of the SiTU tile
+    int4 a[PNCOL * PKCS];      // [kstep][token column]
+    float sc[64 * PNCOL];      // gate half of the SiTU tile
 };
 
 __device__ __forceinline__ float fdot2(v2h a, v2h b, float c) { return __builtin_amdgcn_fdot2(a, b, c, false); }
 
-// block row R -> weight row: the SiTU tile holds 32 gate rows and, `gap` rows further down the
-// expert's weight block, the 32 up rows that pair with them
+// block row R -> weight row of the expert: the SiTU tile holds `split` gate rows and, `gap` rows further
+// down the expert's weight block, the `split` up rows that pair with them
 __device__ __forceinline__ uint prow(uint R, uint row0, uint split, uint gap) {
     return R < split ? row0 + R : row0 + R + gap;
 }
 
 // dequantise the PKC-half weight tile of the block's PNROW rows: 16 consecutive k of one row land in
 // the two 16-byte LDS units of that kstep pair
-template<int PM>
-__device__ __forceinline__ void pstage_w(PfStage<PM> & S, uint tid, const uchar * wb, uint row0, uint nrows,
+__device__ __forceinline__ void pstage_w(PfStage & S, uint tid, const uchar * wb, uint row0, uint nrows,
                                          uint row_bytes, uint wtype, uint split, uint gap, uint k0, uint K) {
     constexpr int C = PKC / 16;
     for (int t = tid; t < PNROW * C; t += PT) {
@@ -287,11 +287,10 @@ __device__ __forceinline__ void pstage_w(PfStage<PM> & S, uint tid, const uchar 
 
 // stage the tile's token columns: column `col` is row `as0 + col` of `base`, or `perm[as0 + col]` when
 // the rows are gathered assignments; columns past `live` stay zero
-template<int PM>
-__device__ __forceinline__ void pstage_x(PfStage<PM> & S, uint tid, const float * base, uint stride, uint koff,
+__device__ __forceinline__ void pstage_x(PfStage & S, uint tid, const float * base, uint stride, uint koff,
                                          uint kx, uint live, const uint * perm, uint as0) {
-    constexpr int MW = PMQ * PM, C = PKC / 16;
-    for (int t = tid; t < MW * C; t += PT) {
+    constexpr int C = PKC / 16;
+    for (int t = tid; t < PNCOL * C; t += PT) {
         const uint col = (uint) t / C, kk = (uint) (t % C) * 16;
         __attribute__((aligned(16))) h16 tmp[16];
         if (col < live) {
@@ -300,28 +299,26 @@ __device__ __forceinline__ void pstage_x(PfStage<PM> & S, uint tid, const float 
             for (int i = 0; i < 16; i++) tmp[i] = (h16) (koff + kk + i < kx ? row[kk + i] : 0.0f);
         } else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         const uint ks = kk / 8;
-        *(int4 *) &S.a[(ks + 0) * MW + col] = *(const int4 *) tmp;
-        *(int4 *) &S.a[(ks + 1) * MW + col] = *(const int4 *) (tmp + 8);
+        *(int4 *) &S.a[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
+        *(int4 *) &S.a[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
     }
 }
 
-// the unrolled K loop over the staged tile: 4 rows x PM columns per lane, every reduction in-lane
-template<int PM>
-__device__ __forceinline__ void pgemm_tile(PfStage<PM> & S, uint nloc0, uint mloc0, float acc[4][PM]) {
-    constexpr int MW = PMQ * PM;
+// the unrolled K loop over the staged tile: PNP rows x 4 columns per lane, every reduction in-lane
+__device__ __forceinline__ void pgemm_tile(PfStage & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
     const int4 * wp = S.w + nloc0;
     const int4 * ap = S.a + mloc0;
     #pragma unroll
     for (int ks = 0; ks < PKCS; ks++) {
-        int4 wv[4], av[PM];
+        int4 wv[PNP], av[4];
         #pragma unroll
-        for (int i = 0; i < 4; i++) wv[i] = wp[ks * PNROW + PNQ * i];
+        for (int i = 0; i < PNP; i++) wv[i] = wp[ks * PNROW + PNQ * i];
         #pragma unroll
-        for (int j = 0; j < PM; j++) av[j] = ap[ks * MW + PMQ * j];
+        for (int j = 0; j < 4; j++) av[j] = ap[ks * PNCOL + PMQ * j];
         #pragma unroll
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < PNP; i++)
             #pragma unroll
-            for (int j = 0; j < PM; j++) {
+            for (int j = 0; j < 4; j++) {
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].x, *(const v2h *) &av[j].x, acc[i][j]);
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].y, *(const v2h *) &av[j].y, acc[i][j]);
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].z, *(const v2h *) &av[j].z, acc[i][j]);
@@ -331,42 +328,43 @@ __device__ __forceinline__ void pgemm_tile(PfStage<PM> & S, uint nloc0, uint mlo
 }
 
 // ------------------------------------------------------------------------------------ k_gemm_p
-// Same ABI, tile grid and segment list as k_gemm (64 rows x 32 tokens per block, 128 threads).
+// Same ABI and segment list as k_gemm; 128 rows x 32 tokens per block now, so each token's activation
+// tile is read by half as many blocks.
 extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     const uchar * W = (const uchar *) __b0;
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
     const GemmArgs & args = *(const GemmArgs *) __b5;
-    __shared__ PfStage<4> S;
+    __shared__ PfStage S;
 
     uint si = 0;
     while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tile_start) si++;
     const GSeg & G = args.seg[si];
     const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const uint nq = lane % PNQ, mq = lane / PNQ;
-    const uint nloc0 = wave * (PNQ * 4) + nq, mloc0 = mq;
-    const uint row0 = (blockIdx.x - G.tile_start) * PNROW, tok0 = blockIdx.y * (PMQ * 4);
+    const uint nloc0 = wave * (PNQ * PNP) + nq, mloc0 = mq;
+    const uint row0 = (blockIdx.x - G.tile_start) * PNROW, tok0 = blockIdx.y * PNCOL;
     const uint T = args.T, K = G.K;
     const uchar * wb = (G.wsrc ? PB : W) + (ulong(G.w_hi) << 32 | G.w_lo);
     const uint Kx = G.in2 ? K / 2 : K;
     const float * xin = A + G.in_off, * xin2 = G.in2 ? A + G.in2 : nullptr;
-    const uint live = (T > tok0 && T - tok0 < PMQ * 4) ? T - tok0 : PMQ * 4;
+    const uint live = (T > tok0 && T - tok0 < PNCOL) ? T - tok0 : PNCOL;
 
-    float acc[4][4];
+    float acc[PNP][4];
     #pragma unroll
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0; k0 < K; k0 += PKC) {
-        pstage_w<4>(S, tid, wb, row0, G.nrows, G.row_bytes, G.wtype, PNROW, 0, k0, K);
+        pstage_w(S, tid, wb, row0, G.nrows, G.row_bytes, G.wtype, PNROW, 0, k0, K);
         const bool second = xin2 && k0 >= Kx;
-        pstage_x<4>(S, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
+        pstage_x(S, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
         __syncthreads();
-        if (mloc0 < live) pgemm_tile<4>(S, nloc0, mloc0, acc);
+        if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
         __syncthreads();
     }
 
     #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < PNP; i++) {
         const uint r = row0 + nloc0 + PNQ * i;
         if (r >= G.nrows) continue;
         #pragma unroll
@@ -378,12 +376,13 @@ extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __
 }
 
 // -------------------------------------------------------------------------------- k_moe_gemm_p
-// Same ABI and tile list as k_moe_gemm (64 rows x up to 32 assignments per block, 128 threads).
+// Same ABI and tile list as k_moe_gemm: 128 rows x up to 32 assignments per block (the SiTU tile is 64
+// gate rows and the 64 up rows that pair with them, so grid.x is FF/64).
 extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     const uchar * W = (const uchar *) __b0;
     float * A = (float *) __b2;
     const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
-    __shared__ PfStage<4> S;
+    __shared__ PfStage S;
 
     const uint ntiles = as_type<uint>(A[a.ntiles_off]);
     if (blockIdx.y >= ntiles) return;
@@ -392,51 +391,52 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void 
     const uint * perm = a.gather ? (const uint *) (A + a.perm_off) : nullptr;
     const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const uint nq = lane % PNQ, mq = lane / PNQ;
-    const uint nloc0 = wave * (PNQ * 4) + nq, mloc0 = mq;
+    const uint nloc0 = wave * (PNQ * PNP) + nq, mloc0 = mq;
     const uint i0 = blockIdx.x;
     const uchar * ebase = (const uchar *) (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
-    const uint row0 = a.situ ? i0 * 32 : i0 * PNROW;
-    const uint split = a.situ ? 32 : PNROW, gap = a.situ ? FF - 32 : 0;
-    const uint live = cnt < PMQ * 4 ? cnt : PMQ * 4;
+    const uint half = PNROW / 2;                          // 64 gate rows + 64 up rows when situ
+    const uint row0 = a.situ ? i0 * half : i0 * PNROW;
+    const uint split = a.situ ? half : PNROW, gap = a.situ ? FF - half : 0;
+    const uint live = cnt < PNCOL ? cnt : PNCOL;
 
-    float acc[4][4];
+    float acc[PNP][4];
     #pragma unroll
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0; k0 < a.K; k0 += PKC) {
-        pstage_w<4>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        pstage_x<4>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        pstage_w(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+        pstage_x(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
-        if (mloc0 < live) pgemm_tile<4>(S, nloc0, mloc0, acc);
+        if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
         __syncthreads();
     }
 
     if (a.situ) {
-        // gate rows (block rows < 32) hand their tile to the up rows (block rows 32..63) through S.sc
+        // gate rows (block rows < half) hand their tile to the up rows through S.sc
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < PNP; i++) {
             const uint R = nloc0 + PNQ * i;
-            if (R >= 32) continue;
+            if (R >= half) continue;
             #pragma unroll
-            for (int j = 0; j < 4; j++) S.sc[R * (PMQ * 4) + mloc0 + PMQ * j] = acc[i][j];
+            for (int j = 0; j < 4; j++) S.sc[R * PNCOL + mloc0 + PMQ * j] = acc[i][j];
         }
         __syncthreads();
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < PNP; i++) {
             const uint R = nloc0 + PNQ * i;
-            if (R < 32) continue;
+            if (R < half) continue;
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 const uint m = mloc0 + PMQ * j;
                 if (m >= cnt) continue;
-                const float gt = S.sc[(R - 32) * (PMQ * 4) + m], up = acc[i][j];
+                const float gt = S.sc[(R - half) * PNCOL + m], up = acc[i][j];
                 const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
-                A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * 32 + (R - 32)] = act;
+                A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + (R - half)] = act;
             }
         }
     } else {
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < PNP; i++) {
             const uint col = row0 + nloc0 + PNQ * i;
             #pragma unroll
             for (int j = 0; j < 4; j++) {
