@@ -404,6 +404,8 @@ pub struct Engine {
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
     /// expert weights that did not fit in VRAM (pinned host memory, read over PCIe by the MoE kernels)
     pub whost: Buf,
+    /// CPU expert FFN for the host-tiered experts (`None` when INK_CPU_MOE=0 or the CPU lacks AVX2)
+    pub cpu_moe: std::cell::RefCell<Option<crate::cpu_moe::CpuMoe>>,
     /// fp16 staging for the rocBLAS prefill path: the dequantized weight tile and the activation tile
     xg: std::cell::RefCell<Option<Buf>>, wg: std::cell::RefCell<Option<Buf>>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
@@ -562,6 +564,29 @@ impl Engine {
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        // ---- CPU expert path: the host-tiered experts' weights are in pinned host memory, so the FFN
+        // for those layers can be computed where the bytes already are (see src/cpu_moe.rs) instead of
+        // being pulled over PCIe by k_moe_gu/k_moe_down.
+        let mut cpu_moe = crate::cpu_moe::CpuMoe::new(&gpu, whost.dev_ptr() as u64, whost.length());
+        if let Some(cm) = cpu_moe.as_mut() {
+            if cm.mode() == crate::cpu_moe::Mode::All {
+                let ts: Vec<(u64, u64, usize, usize)> = layers
+                    .iter()
+                    .map(|l| (l.gu.off, l.dn.off, l.gu.expert_bytes as usize * NEXP, l.dn.expert_bytes as usize * NEXP))
+                    .collect();
+                cm.copy_experts_to_host(&ts, gpu.stream());
+            }
+            if std::env::var("INK_CPU_MOE_BENCH").is_ok() {
+                for l in layers.iter() {
+                    if let Some((gu, _dn)) = cm.expert_ptrs(l.gu.off, l.dn.off) {
+                        crate::cpu_moe::selfbench(gu, l.gu.row_bytes as usize);
+                        break;
+                    }
+                }
+            }
+            let n_host = layers.iter().filter(|l| cm.expert_ptrs(l.gu.off, l.dn.off).is_some()).count();
+            eprintln!("[inkling] CPU MoE: {} of {} layers on the host ({} threads, mode {:?})", n_host, N_PHYS, cm.nthreads(), cm.mode());
+        }
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
@@ -583,7 +608,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, xg: Default::default(), wg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), wg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
@@ -1797,7 +1822,7 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            tg += s.nrows.div_ceil(16);   // hip_dec.hip: 16 rows per workgroup
+            tg += s.nrows.div_ceil(64);   // hip_dec.hip: 16 rows per workgroup
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
@@ -2099,7 +2124,13 @@ impl Engine {
             eprintln!("[dbg] ip={ip} gu={:#x} dn={:#x} ebytes={} sel={:?} w={:?} x={:?}", l.gu.off, l.dn.off, l.gu.expert_bytes, selv, wv, xv);
         }
         let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
-        if moe_lora {
+        // ---- host-tiered experts: the weights are in pinned host RAM already, so compute the whole branch
+        // there (src/cpu_moe.rs) and leave the GPU only the short-conv epilogue. 9 KiB down + 9 KiB up
+        // instead of ~46 MiB of expert weights per layer.
+        let cpu_experts = if moe_lora { None } else { self.cpu_moe.borrow().as_ref().and_then(|c| c.expert_ptrs(l.gu.off, l.dn.off)) };
+        if let Some((gu, dn)) = cpu_experts {
+            self.moe_cpu(e, &ma, gu, dn, l.gu.row_bytes as usize, l.dn.row_bytes as usize, l.dn.ty == T_Q8_0);
+        } else if moe_lora {
             let p_ref = self.persona.borrow();
             let p = p_ref.as_ref().unwrap();
             p.encode_moe_a_dec(self, e, ip, false, sel, x_off, ar.plora_tmp);
@@ -2125,6 +2156,61 @@ impl Engine {
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
+    }
+
+    /// The expert FFN of one decode step on the CPU (see `cpu_moe`): stage the FFN input plus the routing
+    /// down, compute gate/up -> SiTU -> down -> weighted sum on the host, push the result back and let
+    /// `k_postconv_b` + `k_state_upd` do the short-conv post-epilogue, the residual and the conv-state
+    /// update (the same pair the batched path uses, so the conv state never leaves the device).
+    fn moe_cpu(&self, e: &Enc, ma: &MoeArgs, gu: usize, dn: usize, gu_row: usize, dn_row: usize, dn_q8: bool) {
+        let ar = self.ar;
+        let (x_off, sel_off) = (ma.x_off, ma.sel_off);
+        let (res_off, out_off, cs_off, convw_off) = (ma.res_off, ma.out_off, ma.cs_off, ma.convw_off);
+        // INK_CPU_MOE_CHECK: run the two GPU kernels on this layer too, then restore the conv state and
+        // run the CPU branch, so the two can be compared value for value.
+        let check = std::env::var("INK_CPU_MOE_CHECK").is_ok();
+        let mut ref_y: Vec<f32> = Vec::new();
+        if check {
+            let stream = self.gpu.stream();
+            let actp = self.act.borrow().dev_ptr();
+            let csp = self.cs.dev_ptr();
+            let mut cs_before = vec![0.0f32; 3 * E];
+            unsafe {
+                crate::cpu_moe::dev_to_host(stream, (csp as *const u8).add(cs_off as usize * 4), &mut cs_before);
+                // keep in step with the GPU dispatch in `layer` (this is the reference the check compares to)
+                self.go(e, C_DOWN, "k_moe_gu", ma, (FF / 4, TOPK, 1), 128);
+                self.go(e, C_DOWN, "k_moe_down", ma, (E / 32, 1, 1), 128);
+                ref_y.resize(E, 0.0);
+                crate::cpu_moe::dev_to_host(stream, (actp as *const u8).add(out_off as usize * 4), &mut ref_y);
+                crate::cpu_moe::host_to_dev(stream, (csp as *mut u8).add(cs_off as usize * 4), &cs_before);
+            }
+        }
+        {
+            let act = self.act.borrow();
+            let mut cm = self.cpu_moe.borrow_mut();
+            let cm = cm.as_mut().unwrap();
+            let y = cm.layer(self.gpu.stream(), act.dev_ptr(), x_off, sel_off, gu, gu_row, dn, dn_row, dn_q8, ma.beta, ma.lbeta);
+            // the weighted expert output lands in the arena's expert scratch (the area k_moe_gu writes)
+            let dst = unsafe { (act.dev_ptr() as *mut u8).add(ar.act as usize * 4) };
+            unsafe { crate::cpu_moe::upload(self.gpu.stream(), dst, y.as_ptr(), y.len() * 4); }
+        }
+        let cv = ConvBArgs { y_off: ar.act, ldy: E as u32, res_off: res_off as u32, out_off, cs_off, convw_off, has_res: 1, pad: 0 };
+        self.go(e, C_DOWN, "k_postconv_b", &cv, (E / 256, 1, 1), 256);
+        let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off, nch: E as u32, t: 1, pad: [0; 3] };
+        self.go(e, C_DOWN, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        if check && !ref_y.is_empty() {
+            let stream = self.gpu.stream();
+            let actp = self.act.borrow().dev_ptr();
+            let mut got = vec![0.0f32; E];
+            unsafe { crate::cpu_moe::dev_to_host(stream, (actp as *const u8).add(out_off as usize * 4), &mut got) };
+            let (mut mx, mut scale) = (0.0f32, 0.0f32);
+            for i in 0..E {
+                let d = (got[i] - ref_y[i]).abs();
+                if d > mx { mx = d; }
+                scale = scale.max(ref_y[i].abs());
+            }
+            eprintln!("[cpu_moe check] out {out_off}: max |cpu - gpu| = {mx:.3e} over |y|max {scale:.3} (rel {:.2e})", mx / scale.max(1e-9));
+        }
     }
 
     // ======================================================================== batched prefill
