@@ -1797,7 +1797,7 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            tg += s.nrows.div_ceil(8);
+            tg += s.nrows.div_ceil(16);   // hip_dec.hip: 16 rows per workgroup
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
@@ -2118,8 +2118,10 @@ impl Engine {
             e.dispatch((E / 4, 1, 1), 64);
             e.barrier();
         } else {
+            // hip_dec.hip: 2 expert columns (4 rows) per wave, 4 waves per block
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            // hip_dec.hip: 8 rows per wave, 4 waves per block
+            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 32, 1, 1), 128);
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out

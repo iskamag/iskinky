@@ -1,14 +1,11 @@
 k_embed
 k_mix
-k_mv
 k_norm
 k_ctrl_down
 k_ctrl_apply
 k_attn
 k_attn_combine
 k_topk
-k_moe_gu
-k_moe_down
 k_argmax1
 k_argmax2
 k_topk_b

@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels.hip");
     println!("cargo:rerun-if-changed=../hip/msl_compat.h");
     println!("cargo:rerun-if-changed=src/hip_gemm.hip");
+    println!("cargo:rerun-if-changed=src/hip_dec.hip");
     let out = std::env::var("OUT_DIR").unwrap();
     let so = format!("{out}/libinkling_kernels.so");
     let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());

@@ -1,0 +1,313 @@
+#pragma once
+// Hand-written decode kernels for the ROCm port (gfx1030, wave32, 64 KiB LDS/workgroup).
+//
+// These replace three mechanically translated Metal kernels, with the *same* numerics (same
+// dequantization, fp32 accumulation, same epilogues) and the same buffer-slot ABI, but organised
+// around what the card is good at. `hip/gen.py` appends `#include "hip_dec.hip"` to the generated
+// kernels, so the Metal-derived layouts (block_q4_K, block_q6_K, block_q8_0, block_q5_0), the
+// argument structs (Seg, MvArgs, MoeArgs) and the shared helpers (mv_epilogue, topk_sg, last_tg,
+// simd_*, h16) are already in scope here.
+//
+// Why the layouts below: a decode step is 2.2 GiB of weight reads against ~4 ms of DRAM time, so the
+// only thing that matters is fetching the quantized weights at full bandwidth. The translated kernels
+// give each lane 1/4 of a superblock's activations and read the nibbles as four 2-byte loads per
+// 8 bytes, which leaves the L1/L2 to coalesce; here each lane owns one 32-bit word of `qs` per
+// superblock, so a weight fetch is a single fully coalesced 128-byte wave transaction per superblock
+// per row, and the per-row activation vector is read as float4 (and reused across the rows a wave
+// owns).
+//
+//   k_mv        segmented matvec: segments of Q4_K / Q6_K / bf16 rows, optional post-conv epilogue,
+//               optional fused router top-k. 16 rows per 128-thread workgroup (4 per wave).
+//   k_moe_gu    gate+up for TOPK routed experts, Q4_K, SiTU. 2 columns (4 rows) per wave.
+//   k_moe_down  down projection of TOPK experts (Q8_0/Q5_0) + top-k weighted sum, post-conv and
+//               residual. 4 rows per wave, all TOPK experts in every row pass.
+
+// ------------------------------------------------------------------------------------------------
+// Q4_K superblock = 144 B: d(f16) dmin(f16) scales[12] qs[128]  -> 256 weights.
+// `qs` is consumed in eight 32-byte groups; byte o of group g holds weight g*64+o in its low nibble
+// and weight g*64+32+o in its high nibble, with a 6-bit (scale, min) pair per 32 weights.
+//
+// Lane l of a wave owns qs word l = bytes 4l..4l+3, i.e. g = l/8, q = 4*(l%8):
+//   low nibbles  -> weights g*64 + q + 0..3          (activation xa)
+//   high nibbles -> weights g*64 + 32 + q + 0..3     (activation xb)
+// which is exactly the (sc[2g], min[2g]) and (sc[2g+1], min[2g+1]) pair, so one lane needs four
+// 6-bit fields of the superblock header and nothing else.
+
+// 6-bit (scale, min) of the two sub-blocks a lane needs, branchlessly: `hi ? .. : ..` is a select,
+// not a divergent branch (lanes 0-15 of a wave take the other path than 16-31, and a branch here
+// costs the whole wave a re-convergence on every superblock of every row).
+__device__ __forceinline__ void k4_scale_min_pair(uint g, const uchar * s, float & sc0, float & m0, float & sc1, float & m1) {
+    const uint j = 2 * g;                       // sub-blocks 2g (low nibbles) and 2g+1 (high nibbles)
+    const bool hi = j >= 4;
+    const uint a = *(const ushort *)(s + (hi ? j + 4 : j));      // scale bytes of both sub-blocks
+    const uint b = *(const ushort *)(s + (hi ? j - 4 : j + 4));  // scale high bits / min bytes
+    const uint c = *(const ushort *)(s + j);                     // min high bits (only the `hi` form)
+    const uint l0 = a & 0x3Fu, l1 = (a >> 8) & 0x3Fu, n0 = b & 0x3Fu, n1 = (b >> 8) & 0x3Fu;
+    const uint h0 = (a & 0xFu) | ((b & 0xC0u) >> 2), h1 = ((a >> 8) & 0xFu) | (((b >> 8) & 0xC0u) >> 2);
+    const uint h2 = ((a >> 4) & 0xFu) | ((c & 0xC0u) >> 2), h3 = ((a >> 12) & 0xFu) | (((c >> 8) & 0xC0u) >> 2);
+    sc0 = (float)(hi ? h0 : l0);
+    sc1 = (float)(hi ? h1 : l1);
+    m0  = (float)(hi ? h2 : n0);
+    m1  = (float)(hi ? h3 : n1);
+}
+
+// x . (four packed nibbles): one lane's share of a 32-weight sub-block
+__device__ __forceinline__ float nib_dot(v4f x, uint q) {
+    return x.x * (float)(q & 0xFu)
+         + x.y * (float)((q >> 8) & 0xFu)
+         + x.z * (float)((q >> 16) & 0xFu)
+         + x.w * (float)((q >> 24) & 0xFu);
+}
+
+template <int NR>
+__device__ __forceinline__ void dot_q4k_w(const uchar * const * wp, int nb, const float * x, uint lane, float * acc) {
+    const uint g = lane >> 3, q = (lane & 7u) << 2;
+    for (int ib = 0; ib < nb; ib++) {
+        const float * xs = x + ib * 256 + g * 64 + q;
+        const v4f xa = *(const v4f *)xs;              // weights g*64 + q + 0..3
+        const v4f xb = *(const v4f *)(xs + 32);       // weights g*64 + 32 + q + 0..3
+        const float sa = xa.x + xa.y + xa.z + xa.w;
+        const float sb = xb.x + xb.y + xb.z + xb.w;
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 144;
+            const uint u = *(const uint *)(b + 16 + 4 * lane);
+            const float d = (float)*(const h16 *)b, dm = (float)*(const h16 *)(b + 2);
+            float sc0, m0, sc1, m1;
+            k4_scale_min_pair(g, b + 4, sc0, m0, sc1, m1);
+            const float lo = nib_dot(xa, u & 0x0f0f0f0fu);
+            const float hi = nib_dot(xb, (u >> 4) & 0x0f0f0f0fu);
+            acc[r] += d * (sc0 * lo + sc1 * hi) - dm * (m0 * sa + m1 * sb);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Q6_K superblock = 210 B: ql[128] qh[64] scales[16](i8) d(f16)  -> 256 weights, two 128-weight
+// halves. In each half, ql byte l (l = 0..31) contributes four weights, at positions l, l+32, l+64,
+// l+96, scaled by the int8 scales[l/16], [l/16 + 2], [+4], [+6] and with 2 qh bits added to each.
+//
+// Lane l takes the two l-values 2*(l%16), 2*(l%16)+1 of half l/16: three 16-bit ql/qh loads (the
+// wave covers the whole 128-byte ql of a superblock in one transaction) and four float2 activation
+// loads, for 8 weights.
+
+template <int NR>
+__device__ __forceinline__ void dot_q6k_w(const uchar * const * wp, int nb, const float * x, uint lane, float * acc) {
+    const uint h = lane >> 4, j = lane & 15u, k = 2 * j;
+    for (int ib = 0; ib < nb; ib++) {
+        const float * xs = x + ib * 256 + h * 128;
+        const v2f x0 = *(const v2f *)(xs + k);
+        const v2f x1 = *(const v2f *)(xs + 32 + k);
+        const v2f x2 = *(const v2f *)(xs + 64 + k);
+        const v2f x3 = *(const v2f *)(xs + 96 + k);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 210;
+            const uint qa = *(const ushort *)(b + 64 * h + k);          // ql[k], ql[k+1]
+            const uint qb = *(const ushort *)(b + 64 * h + 32 + k);     // ql[k+32], ql[k+33]
+            const uint qh = *(const ushort *)(b + 128 + 32 * h + k);    // qh[k], qh[k+1]
+            const uchar * sc = b + 192 + 8 * h;      // 8 scale bytes per 128-weight half
+            const uint is = j >> 3;
+            const float s0 = (float)(signed char)sc[is], s1 = (float)(signed char)sc[is + 2];
+            const float s2 = (float)(signed char)sc[is + 4], s3 = (float)(signed char)sc[is + 6];
+            const float d = (float)*(const h16 *)(b + 208);
+            float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const uint ql0 = (qa >> (8 * i)) & 0xFFu, ql1 = (qb >> (8 * i)) & 0xFFu, hb = (qh >> (8 * i)) & 0xFFu;
+                const float v0 = (float)(int)((ql0 & 0xFu) | ((hb & 0x03u) << 4)) - 32.0f;
+                const float v1 = (float)(int)((ql1 & 0xFu) | ((hb & 0x0Cu) << 2)) - 32.0f;
+                const float v2 = (float)(int)((ql0 >> 4)   | (hb & 0x30u))       - 32.0f;
+                const float v3 = (float)(int)((ql1 >> 4)   | ((hb & 0xC0u) >> 2)) - 32.0f;
+                const float e0 = i ? x0.y : x0.x, e1 = i ? x1.y : x1.x;
+                const float e2 = i ? x2.y : x2.x, e3 = i ? x3.y : x3.x;
+                t0 += e0 * v0; t1 += e1 * v1; t2 += e2 * v2; t3 += e3 * v3;
+            }
+            acc[r] += d * (s0 * t0 + s1 * t1 + s2 * t2 + s3 * t3);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// bf16 rows (wtype 30, the parameter buffer): 256 values per wave step, 8 per lane, as two 16-byte
+// weight loads and two float4 activation loads -- the same shape as the Metal dot_bf16.
+template <int NR>
+__device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, const float * x, uint lane, float * acc) {
+    for (int i = lane * 8; i < K; i += 256) {
+        const v4f xa = *(const v4f *)(x + i), xb = *(const v4f *)(x + i + 4);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const v4us a = *(const v4us *)(wp[r] + 2 * i);
+            const v4us b = *(const v4us *)(wp[r] + 2 * i + 8);
+            const v4f wa = mk_v4f(as_type<float>(uint(a.x) << 16), as_type<float>(uint(a.y) << 16),
+                                  as_type<float>(uint(a.z) << 16), as_type<float>(uint(a.w) << 16));
+            const v4f wb = mk_v4f(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                                  as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+            acc[r] += dot(xa, wa) + dot(xb, wb);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup.
+#define DMV_NSG  4
+#define DMV_NR 4
+#define DMV_ROWS (DMV_NSG * DMV_NR)
+
+extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __b3,
+                                void * __b4, void * __b5, void * __b6, void * __b7) {
+    const uchar * W = (const uchar *)__b0;
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    float * CS = (float *)__b4;
+    MvArgs & args = *(MvArgs *)__b5;
+    atomic_uint * CTR = (atomic_uint *)__b7;
+    __shared__ uint flag;
+    const uint tg = blockIdx.x, ntg = gridDim.x;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+
+    uint si = 0;
+    while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
+    Seg & S = args.seg[si];
+    const uint row0 = (tg - S.tg_start) * DMV_ROWS + sg * DMV_NR;
+    if (row0 < S.nrows) {
+        const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+        const uchar * base = (S.wtype == 30) ? PB : W;
+        const uchar * wp[DMV_NR];
+        #pragma unroll
+        for (int rr = 0; rr < DMV_NR; rr++)
+            wp[rr] = base + wbase + (ulong)(row0 + rr < S.nrows ? row0 + rr : S.nrows - 1) * S.row_bytes;
+        float sumf[DMV_NR] = {};
+        const float * x = A + S.in_off;
+        if (S.wtype == 12) dot_q4k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
+        else if (S.wtype == 14) dot_q6k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
+        else dot_bf16_w<DMV_NR>(wp, S.K, x, lane, sumf);
+        if (S.epi == 2) {
+            // fp16 output, rows (row0, row0+1) and (row0+2, row0+3) as half2 pairs
+            h16 * oh = (h16 *)(A + S.out_off);
+            #pragma unroll
+            for (int p = 0; p < DMV_NR; p += 2) {
+                const float y0 = simd_sum(sumf[p]), y1 = simd_sum(sumf[p + 1]);
+                if (lane == 0) {
+                    if (row0 + p + 1 < S.nrows) *(v2h *)(oh + row0 + p) = mk_v2h((h16)y0, (h16)y1);
+                    else if (row0 + p < S.nrows) oh[row0 + p] = (h16)y0;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int rr = 0; rr < DMV_NR; rr++) {
+                const float y = simd_sum(sumf[rr]);
+                if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
+            }
+        }
+    }
+    // fused router top-k, once per step (the last workgroup of the dispatches that asked for it)
+    if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
+        topk_sg(A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+}
+
+// ------------------------------------------------------------------------------------------------
+// fused expert gate+up (Q4_K) + SiTU. One wave per 2 columns: rows i and i+1 of `gate_up` are the
+// gate halves, rows FF+i and FF+i+1 the up halves; activations are read once per column pair.
+#define GU_COLS 1
+
+__device__ __forceinline__ float situ(float gt, float up, const MoeArgs & a) {
+    return a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+}
+
+extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    const MoeArgs & a = *(const MoeArgs *)__b5;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const uint k = blockIdx.y;
+    const int e = (int)A[a.sel_off + k];
+    const uint i0 = (blockIdx.x * nw + sg) * GU_COLS;
+    if (i0 >= FF) return;
+    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong)e * a.gu_expert_bytes;
+    const uchar * wp[2 * GU_COLS];
+    #pragma unroll
+    for (int c = 0; c < GU_COLS; c++) {
+        const uint col = (i0 + c < FF) ? i0 + c : FF - 1;
+        wp[c] = (const uchar *)base + (ulong)col * a.gu_row_bytes;
+        wp[GU_COLS + c] = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
+    }
+    float acc[2 * GU_COLS] = {};
+    dot_q4k_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
+    #pragma unroll
+    for (int c = 0; c < GU_COLS; c++) {
+        const float gt = simd_sum(acc[c]), up = simd_sum(acc[GU_COLS + c]);
+        if (lane == 0 && i0 + c < FF) A[a.act_off + k * FF + i0 + c] = situ(gt, up, a);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// expert down projection (Q8_0 / Q5_0) + top-k weighted sum + post-conv + residual.
+// A wave owns DN_RW output rows and walks all TOPK experts x 36 32-weight blocks (288 = 9*32 items),
+// so the activation block of one (expert, block) is loaded once for DN_RW rows (the translated kernel
+// reloads it per 2 rows). Block 34 B / 22 B reads are 16-byte chunks, as in the Metal down_rows.
+#define DN_RW 8
+
+__device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, const v4f (&xv)[8]) {
+    float sum = 0;
+    if (type == 8) {
+        const uchar * bq = rowp + b * 34;
+        const p_c4 * q = (const p_c4 *)(bq + 2);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) sum += dot(xv[i], mk_v4f(mk_v4c(q[i])));
+        sum *= (float)*(const h16 *)bq;
+    } else {
+        const uchar * bq = rowp + b * 22;
+        const uint qh = *(const uint *)(bq + 2);
+        const p_uc4 * qs = (const p_uc4 *)(bq + 6);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const v4uc q = mk_v4uc(qs[i]);
+            const uint hl = qh >> (4 * i), hh = qh >> (4 * i + 16);
+            const v4f lo = mk_v4f(mk_v4i(mk_v4u(q & 0x0Fu) |
+                          (mk_v4u(hl & 1u, (hl >> 1) & 1u, (hl >> 2) & 1u, (hl >> 3) & 1u) << 4))) - 16.0f;
+            const v4f hi = mk_v4f(mk_v4i(mk_v4u(q >> 4) |
+                          (mk_v4u(hh & 1u, (hh >> 1) & 1u, (hh >> 2) & 1u, (hh >> 3) & 1u) << 4))) - 16.0f;
+            sum += dot(xv[i], lo) + dot(xv[4 + i], hi);
+        }
+        sum *= (float)*(const h16 *)bq;
+    }
+    return sum;
+}
+
+extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    float * CS = (float *)__b4;
+    const MoeArgs & a = *(const MoeArgs *)__b5;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const uint row0 = (blockIdx.x * nw + sg) * DN_RW;
+    const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    float acc[DN_RW] = {};
+    for (int s = 0; s < 9; s++) {
+        const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const v4f * xp = (const v4f *)(A + a.act_off + k * FF + b * 32);
+        v4f xv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) xv[i] = xp[i];      // one 32-weight block, reused by every row
+        const float wk = A[a.sel_off + TOPK + k];
+        const int e = (int)A[a.sel_off + k];
+        const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
+        #pragma unroll
+        for (int r = 0; r < DN_RW; r++)
+            acc[r] += wk * dn_row(eb + (ulong)(row0 + r) * a.dn_row_bytes, a.dn_type, b, xv);
+    }
+    #pragma unroll
+    for (int r = 0; r < DN_RW; r++) {
+        const float y = simd_sum(acc[r]);
+        if (lane == 0) {
+            const uint row = row0 + r;
+            if (row >= E) continue;
+            float * h = CS + a.cs_off + row * 3;
+            const float * w = (const float *)(PB + a.convw_off) + row * 4;
+            const float h0 = h[0], h1 = h[1], h2 = h[2];
+            const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+            h[0] = h1; h[1] = h2; h[2] = y;
+            A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+        }
+    }
+}
