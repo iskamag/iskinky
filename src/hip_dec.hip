@@ -36,12 +36,13 @@
 // 6-bit (scale, min) of the two sub-blocks a lane needs, branchlessly: `hi ? .. : ..` is a select,
 // not a divergent branch (lanes 0-15 of a wave take the other path than 16-31, and a branch here
 // costs the whole wave a re-convergence on every superblock of every row).
-__device__ __forceinline__ void k4_scale_min_pair(uint g, const uchar * s, float & sc0, float & m0, float & sc1, float & m1) {
+__device__ __forceinline__ void k4_scale_min_pair(uint g, uint hy, uint hz, uint hw, float & sc0, float & m0, float & sc1, float & m1) {
     const uint j = 2 * g;                       // sub-blocks 2g (low nibbles) and 2g+1 (high nibbles)
     const bool hi = j >= 4;
-    const uint a = *(const ushort *)(s + (hi ? j + 4 : j));      // scale bytes of both sub-blocks
-    const uint b = *(const ushort *)(s + (hi ? j - 4 : j + 4));  // scale high bits / min bytes
-    const uint c = *(const ushort *)(s + j);                     // min high bits (only the `hi` form)
+    const uint sh = 8 * (j & 3u);               // scales[0..3] -> hy, [4..7] -> hz, [8..11] -> hw
+    const uint a = ((hi ? hw : hy) >> sh) & 0xFFFFu;             // scale bytes of both sub-blocks
+    const uint b = ((hi ? hy : hz) >> sh) & 0xFFFFu;             // scale high bits / min bytes
+    const uint c = (hz >> sh) & 0xFFFFu;                         // min high bits (only the `hi` form)
     const uint l0 = a & 0x3Fu, l1 = (a >> 8) & 0x3Fu, n0 = b & 0x3Fu, n1 = (b >> 8) & 0x3Fu;
     const uint h0 = (a & 0xFu) | ((b & 0xC0u) >> 2), h1 = ((a >> 8) & 0xFu) | (((b >> 8) & 0xC0u) >> 2);
     const uint h2 = ((a >> 4) & 0xFu) | ((c & 0xC0u) >> 2), h3 = ((a >> 12) & 0xFu) | (((c >> 8) & 0xC0u) >> 2);
@@ -71,10 +72,12 @@ __device__ __forceinline__ void dot_q4k_w(const uchar * const * wp, int nb, cons
         #pragma unroll
         for (int r = 0; r < NR; r++) {
             const uchar * b = wp[r] + ib * 144;
+            const uint4 h = *(const uint4 *)b;                      // d, dmin, scales[12] in one load
             const uint u = *(const uint *)(b + 16 + 4 * lane);
-            const float d = (float)*(const h16 *)b, dm = (float)*(const h16 *)(b + 2);
+            const h16 dh = as_type<h16>((ushort)(h.x & 0xFFFFu)), dmh = as_type<h16>((ushort)(h.x >> 16));
+            const float d = (float)dh, dm = (float)dmh;
             float sc0, m0, sc1, m1;
-            k4_scale_min_pair(g, b + 4, sc0, m0, sc1, m1);
+            k4_scale_min_pair(g, h.y, h.z, h.w, sc0, m0, sc1, m1);
             const float lo = nib_dot(xa, u & 0x0f0f0f0fu);
             const float hi = nib_dot(xb, (u >> 4) & 0x0f0f0f0fu);
             acc[r] += d * (sc0 * lo + sc1 * hi) - dm * (m0 * sa + m1 * sb);
