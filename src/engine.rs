@@ -167,6 +167,9 @@ pub(crate) struct MoeArgs {
 struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub perm_off: u32, pub gather: u32, pub src_stride: u32, pub dst_stride: u32 }
+/// f32 rows of the arena -> fp16 rows of a separate buffer (k_f32_to_f16: the destination is its own buffer slot)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct F2HArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub src_stride: u32, pub dst_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct HSeg { pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32, pub nrows: u32, pub k: u32, pub tile_start: u32, pub xh_off: u32, pub out_off: u32, pub ldo: u32, pub wsrc: u32, pub hout: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1295,6 +1298,7 @@ impl Engine {
         true
     }
     pub fn token_at(&self, i: usize) -> u32 {
+        // `contents_ro_range` returns the base of the host shadow; the value lives at index i
         let t = &self.toks;
         let p = t.contents_ro_range(i * 4, 4);
         unsafe { *((p.as_ptr() as *const u8).add(i * 4) as *const i32) as u32 }
@@ -1793,7 +1797,7 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            tg += s.nrows.div_ceil(8);
+            tg += s.nrows.div_ceil(16);   // hip_dec.hip: 16 rows per workgroup
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
@@ -2114,8 +2118,10 @@ impl Engine {
             e.dispatch((E / 4, 1, 1), 64);
             e.barrier();
         } else {
-            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
+            // hip_dec.hip: 2 expert columns (4 rows) per wave, 4 waves per block
+            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 8, TOPK, 1), 128);
+            // hip_dec.hip: 4 rows per wave, 4 waves per block
+            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 16, 1, 1), 128);
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
@@ -2124,10 +2130,12 @@ impl Engine {
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        // ---- ROCm/gfx1030: rocBLAS has tuned fp16 kernels here (measured 9.8 TFLOP/s against
-        // 0.6 TFLOP/s for the hand-written FMA GEMM), so dequantize the weight tile to fp16 once and
-        // let rocBLAS do the multiply. Small batches (decode) stay on the quantized matvec.
-        if t >= 8 && std::env::var("INK_NO_BLAS").is_err() && segs.iter().all(|s| s.in2 == 0) {
+        // ---- rocBLAS dense path, opt-in with INK_BLAS=1 only. It stages the weight and activation tiles
+        // as fp16 and calls rocBLAS, but on gfx1030 with ROCm 10.0 rocBLAS has tuned kernels only for
+        // f16-in/f16-out with *f16* accumulation (too coarse at K=2304) and its f32-output path drops into
+        // fallback kernels that fault on dispatch, so the hand-written FMA kernels are the default prompt
+        // path. The staging itself is validated by hip/gemmtest/rocblas.hip; see hip/README.md.
+        if t >= 8 && std::env::var("INK_BLAS").as_deref() == Ok("1") && segs.iter().all(|s| s.in2 == 0) {
             self.gemm_blas(e, segs, t);
             return;
         }
@@ -2162,11 +2170,19 @@ impl Engine {
                 Some(c) => c.2,
                 None => {
                     if std::env::var("INK_TIME_BLAS").is_ok() { eprintln!("[blas] conv in_off={} k={} slab={}", s.in_off, s.k, slab); }
-                    // convert the activation tile straight into the fp16 scratch: bind it as A for k_tohalf
+                    // activation tile -> fp16 scratch. k_tohalf reads and writes the arena (slot 2), so it cannot
+                    // stage into scratch; k_f32_to_f16 takes the destination as its own buffer slot (3).
                     let o = slab.min(2) * xslab;
-                    e.buf(xg, 0, 2);
-                    self.tohalf_x(e, crate::engine::C_QKV, s.in_off, E, (o / 4) as u32, s.k as usize, s.k as usize, t, None, false);
+                    let fa = F2HArgs { src_off: s.in_off, dst_off: (o / 2) as u32, k: s.k, rows: t as u32,
+                                       src_stride: E as u32, dst_stride: s.k };
+                    e.pso(&self.gpu.pso("k_f32_to_f16"));
+                    e.buf(&self.w, 0, 0);
+                    e.buf(&self.pb, 0, 1);
                     e.buf(&self.act.borrow(), 0, 2);
+                    e.buf(xg, 0, 3);
+                    e.bytes(&fa, 5);
+                    e.dispatch((((s.k as usize) / 4).div_ceil(256).max(1), t, 1), 256);
+                    e.barrier();
                     converted.push((s.in_off, s.k, o));
                     slab += 1;
                     let _ = key;
