@@ -8,7 +8,9 @@
 **Inkling 2 Mini** (`inkling2_loop`: 26.4B total / ~3.4B active MoE). This is a port of its dense
 single-stream engine (prefill + decode + sampling) to **ROCm/HIP**, so it runs on an AMD GPU.
 
-Measured on: **Radeon RX 6800 XT** (gfx1030, Navi 21, 16 GiB), Ryzen host, Linux 7.2, ROCm 10.0.
+Measured on: an **RX 6800-class gfx1030** card (HIP reports 30 multiprocessors = 60 SIMD32, 16368 MiB;
+spec-sheet peaks are 55-70% of the 4608-lane/2.25 GHz figures, so quote the co-measured ceilings in
+`hip/prefillbench/VERDICT.md`, not datasheet numbers), Ryzen host, Linux 7.2, ROCm 10.0.
 
 | | this port (RX 6800 XT) | upstream (M5 Pro, 48 GB) | llama.cpp on the same card |
 |---|---:|---:|---:|
@@ -175,8 +177,13 @@ through PCIe, so the CPU is only ~1.4x faster per tiered layer. Putting *every* 
 * `hip/gemmtest/test.hip` validates `k_gemm` against a naive per-output reference for Q4_K, Q6_K,
   Q8_0, Q5_0 and BF16 (max rel. error < 6e-3, i.e. fp16 staging), including partial row/token tiles.
 * `hip/gemmtest/argmax.hip`, `probe2.hip`: the greedy argmax and the wave intrinsics.
-* `docs/dispatch-plan.md`: the decode step's launch inventory (which kernel is which
-  launch shape, the GB/s of each `k_mv` segment class, and why `k_mix` stays a launch of its own).
+* Decode launch inventory (formerly `docs/dispatch-plan.md`, folded in here because that is all of it worth
+  keeping): 200 dispatches/token, kernels summing to 20.3 ms of a 23.4 ms step at `57506ee`. The per-launch
+  floor is ~2.5-4 us (`k_state_upd` at 2.6 us), **not** 11.6, so the cost is the dispatch *count*, not the
+  launch path. `k_mix` (1.38 ms, 97 dispatches) is a single 768-thread block = 24 waves on one CU, 1.7% of
+  the card: latency-bound by construction, which is why folding it into the router's `k_mv` is the only fix
+  worth doing there. `k_attn` is prologue-bound at short context -- sweeping splits 2/4/8/12/16 gives
+  45.39/45.39/44.88/45.12/44.70 tok/s, so do not "add blocks" to it.
 
 ## Bugs found while porting (all are Metal assumptions that HIP does not share)
 
