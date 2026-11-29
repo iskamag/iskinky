@@ -3,7 +3,6 @@
 use std::process::Command;
 
 fn main() {
-    let hip = std::path::Path::new("src/kernels.hip");
     println!("cargo:rerun-if-changed=src/kernels.hip");
     println!("cargo:rerun-if-changed=hip/msl_compat.h");
     println!("cargo:rerun-if-changed=src/hip_gemm.hip");
