@@ -48,6 +48,13 @@ features built on them: `batch`, `bench-256k`/`needle-10m` (`Kv256kPool`), `kv-s
 K/V tier (`--kv-disk`, `F_NOCACHE`). Those commands panic with a "kernel not part of the ROCm build"
 message instead of running.
 
+## Model file
+
+The weights live at `~/AI/LMStudio-Inkling-2-Mini-Q4_K_M.gguf` (16.3 GiB). The commands below mount that
+directory as `/models`, e.g.
+
+    docker run ... -v ~/AI:/models ... inkling /models/LMStudio-Inkling-2-Mini-Q4_K_M.gguf ...
+
 ## Build & run
 
 ```sh
