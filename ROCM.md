@@ -168,6 +168,8 @@ through PCIe, so the CPU is only ~1.4x faster per tiered layer. Putting *every* 
 * `hip/gemmtest/test.hip` validates `k_gemm` against a naive per-output reference for Q4_K, Q6_K,
   Q8_0, Q5_0 and BF16 (max rel. error < 6e-3, i.e. fp16 staging), including partial row/token tiles.
 * `hip/gemmtest/argmax.hip`, `probe2.hip`: the greedy argmax and the wave intrinsics.
+* `docs/dispatch-plan.md`: the decode step's launch inventory (which kernel is which
+  launch shape, the GB/s of each `k_mv` segment class, and why `k_mix` stays a launch of its own).
 
 ## Bugs found while porting (all are Metal assumptions that HIP does not share)
 
