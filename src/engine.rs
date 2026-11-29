@@ -525,10 +525,21 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
-            assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
+            // Per-role weight types. The kernels dispatch on `ty` (hip_dec.hip: dot_q4k_w / dot_q6k_w /
+            // dot_q8_0_w / dot_iq4xs_w / dot_iq4nl_w, prefill deq16), so this is the list of types the
+            // build actually implements -- not just the ones the Q4_K_M file happens to use.
+            //   Q4_K_M file: gu Q4_K, dn Q8_0/Q5_0, dense Q4_K, output Q6_K
+            //   IQ4_XS file: gu IQ4_XS, dn IQ4_NL, dense Q8_0,  output Q8_0
+            assert!(matches!(layer.gu.ty, T_Q4_K | T_IQ4_XS), "gu type {} (k_moe_gu has Q4_K and IQ4_XS dots)", type_name(layer.gu.ty));
+            assert!(matches!(layer.dn.ty, T_Q8_0 | T_Q5_0 | T_IQ4_NL), "dn type {} (k_moe_down has Q8_0, Q5_0 and IQ4_NL dots)", type_name(layer.dn.ty));
+            for (w, role) in [(&layer.wq, "attn_q"), (&layer.wgate, "attn_gate"), (&layer.wk, "attn_k"),
+                              (&layer.wo, "attn_output"), (&layer.wrel, "attn_rel"), (&layer.wsink, "attn_sink_proj")] {
+                assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {} (k_mv has Q4_K and Q8_0 dots)", type_name(w.ty));
+            }
+            assert!(matches!(layer.wv.ty, T_Q4_K | T_Q6_K | T_Q8_0), "attn_v type {}", type_name(layer.wv.ty));
+            for (w, role) in [(layer.kconvp.as_ref(), "attn_k_conv_proj"), (layer.vconvp.as_ref(), "attn_v_conv_proj")] {
+                if let Some(w) = w { assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {}", type_name(w.ty)); }
+            }
             layers.push(layer);
         }
         let mut loops = Vec::new();
@@ -548,8 +559,8 @@ impl Engine {
         let output_res_query = pb.f32(&g, "output_res_query.weight");
         let tok_embd = qw(&g, "token_embd.weight");
         let output = qw(&g, "output.weight");
-        assert_eq!(tok_embd.ty, T_Q4_K);
-        assert_eq!(output.ty, T_Q6_K);
+        assert!(matches!(tok_embd.ty, T_Q4_K | T_Q8_0), "token_embd type {} (k_embed has Q4_K and Q8_0 rows)", type_name(tok_embd.ty));
+        assert!(matches!(output.ty, T_Q6_K | T_Q8_0), "output type {} (k_mv has Q6_K and Q8_0 dots)", type_name(output.ty));
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
@@ -1464,6 +1475,35 @@ impl Engine {
                   self.w.length() as f64 / (1u64 << 30) as f64, self.whost.length() as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
+    /// loader-only report: the weight type census and the placement plan, no step is run.
+    pub fn info(&self) {
+        use crate::gguf::{type_name, type_block};
+        let mut census: std::collections::BTreeMap<&'static str, (usize, u64)> = Default::default();
+        for t in self.g.tensors.values() {
+            let e = census.entry(type_name(t.ty)).or_default();
+            e.0 += 1; e.1 += t.nbytes;
+        }
+        println!("model {} ({} tensors, {:.3} GiB)", self.g.file_len as f64 / 1e9, self.g.tensors.len(), self.g.file_len as f64 / (1u64 << 30) as f64);
+        for (name, (n, bytes)) in &census {
+            println!("  {name:8} {n:4} tensors {:8.3} GiB", *bytes as f64 / (1u64 << 30) as f64);
+        }
+        if let Some((dev, host, nhost, nten)) = crate::tier::stats() {
+            println!("tier: {:.3} GiB device, {:.3} GiB pinned host, {nhost} of {nten} tensors over PCIe",
+                     dev as f64 / (1u64 << 30) as f64, host as f64 / (1u64 << 30) as f64);
+        }
+        let n = |w: &QW| type_name(w.ty);
+        println!("token_embd {} ({}x{}, row {} B), output {} ({}x{})",
+                 n(&self.tok_embd), self.tok_embd.rows, self.tok_embd.k, self.tok_embd.row_bytes,
+                 n(&self.output), self.output.rows, self.output.k);
+        for (i, l) in self.layers.iter().enumerate() {
+            println!("  blk.{i:02}: q {} gate {} k {} v {} o {} rel {} sink {} kcp {} vcp {} gu {} dn {}",
+                     n(&l.wq), n(&l.wgate), n(&l.wk), n(&l.wv), n(&l.wo), n(&l.wrel), n(&l.wsink),
+                     l.kconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"),
+                     l.vconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"), n(&l.gu), n(&l.dn));
+        }
+        let _ = (type_block, self.n_vocab);
+    }
+
     /// raw GPU read bandwidth over the mapped weights
     pub fn bw_weights(&self) {
         #[repr(C)] #[derive(Clone, Copy)]
@@ -1837,7 +1877,7 @@ impl Engine {
     }
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
-        debug_assert!(w.ty == T_Q4_K || w.ty == T_Q6_K);
+        debug_assert!(matches!(w.ty, T_Q4_K | T_Q6_K | T_Q8_0));
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }

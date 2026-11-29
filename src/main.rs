@@ -24,6 +24,7 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
+  info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -632,6 +633,7 @@ fn main() {
                          eng.kbench_down(n, nr * nsg, 32 * nsg, 8), eng.kbench_down(n, nr * nsg, 32 * nsg, 6));
             }
         }
+        "info" => { let eng = Engine::load(&o.model, o.ctx); eng.info(); }
         "run" => run(&o),
         "chat" => chat(&o),
         "multistream" => run_multistream(&o),
