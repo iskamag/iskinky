@@ -800,6 +800,7 @@ impl<'a> BatchEngine<'a> {
         // 1. Embedding -> vec(0)
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            ty: eng.tok_embd.ty,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
@@ -1304,6 +1305,7 @@ impl<'a> BatchEngine<'a> {
         let d = self.da;
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            ty: eng.tok_embd.ty,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (t_tot, 1, 1), 256);
@@ -1876,6 +1878,7 @@ impl<'a> BatchEngine<'a> {
         self.bind_batch(&e, 0, 0);
         let ea = EmbedArgs {
             emb_lo: eng.tok_embd.off as u32, emb_hi: (eng.tok_embd.off >> 32) as u32, row_bytes: eng.tok_embd.row_bytes,
+            ty: eng.tok_embd.ty,
             norm_off: eng.tok_norm, out0: d.vec(0), out1: d.vec(0), tok_index: 0, eps: eng.eps,
         };
         self.go(&e, C_EMBED, "k_embed", &ea, (b_len, 1, 1), 256);
