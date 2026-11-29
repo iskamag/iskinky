@@ -12,13 +12,14 @@ Measured on: **Radeon RX 6800 XT** (gfx1030, Navi 21, 16 GiB), Ryzen host, Linux
 
 | | this port (RX 6800 XT) | upstream (M5 Pro, 48 GB) | llama.cpp on the same card |
 |---|---:|---:|---:|
-| decode | **53 tok/s** (176 tok ctx; 47 with `INK_STRICT_PARITY=1`) | 63 tok/s | 7.2 tok/s (`-ngl 20`, 4 layers on CPU) |
+| decode | **51.2 tok/s** (3 consecutive runs: 51.07 / 51.24 / 51.25, 176 tok ctx; 45 with `INK_STRICT_PARITY=1`, 45.6 with `INK_CPU_MOE=0`) | 63 tok/s | 7.2 tok/s (`-ngl 20`, 4 layers on CPU) |
 | prefill | **104 tok/s** (112-token prompt, chunk 256); **133 / 168 / 202 tok/s** for an 856-token prompt at chunk 128 / 256 / 512 (~160-218 at chunk 1024, it depends on what else is on the card) | 2200 tok/s | 14.3 tok/s (same partial offload) |
 | weights resident | 14.53 GiB VRAM + 1.74 GiB pinned host | 16.3 GiB unified | 16.4 GiB (does not fit: OOM at `-ngl 99`) |
 | greedy parity | identical tokens to llama.cpp with `INK_STRICT_PARITY=1` (default: same first-step logits, sane sampling) | -- | reference |
 
 The card has 16 GiB and the Q4_K_M model is 16.3 GiB, so **the weights do not fit**: the port tiers
-whatever overflows (`src/tier.rs`) into pinned host memory. Only the 8 routed experts of a token are
+whatever overflows (`src/tier.rs`) into pinned host memory, and the two layers whose experts end up there
+run their expert FFN on the CPU instead (`src/cpu_moe.rs`, AVX2) so that traffic never crosses the bus. Only the 8 routed experts of a token are
 read per step, so a tiered expert tensor costs 1/16 of its size per token -- 1.74 GiB of tiered
 experts is ~110 MiB/token of PCIe traffic. Non-expert tensors (attention, embeddings, lm_head,
 ~1 GiB) always stay in VRAM.
@@ -249,3 +250,26 @@ the tile).
   and fixed in 12d5b14. Any timing or parity run made between 0568b36 and 12d5b14 is invalid.
 * When a kernel faults, validate new kernels on tiny buffers first (`hip/gemmtest`) and run with
   `INK_CHECK=1`; a faulting kernel poisons the queue and the desktop session shares this card.
+
+
+## Where the remaining decode time goes (19.6 ms/token at 51 tok/s)
+
+rocprofv3, 30 decode steps, ctx 1024, with the CPU branch on:
+
+| | ms/token | note |
+|---|---:|---|
+| `k_mv` | 5.59 | attention projections + lm_head; qkv 257 GB/s, wo 187, lm_head 395, router 46 |
+| `k_moe_gu` | 4.32 | 46 of 48 executions device-resident at **420 GB/s = DRAM peak** |
+| `k_moe_down` | 2.19 | 48 x 45.6 us for 22.6 MB = **497 GB/s = DRAM peak** |
+| `k_mix` + `k_ctrl_apply` + `k_attn` + combine | 3.02 | small kernels, ~200 dispatches, latency-bound |
+| GPU total | 15.15 | |
+| host gap | 4.5 | mostly the two CPU-served layers (2 x ~1.45 ms) plus staging and the logits readback |
+
+Two consequences. The MoE kernels are finished: they stream at DRAM peak, so no amount of tuning helps there.
+`k_mv` is structural - ~1.3 ms of it is the dispatch floor of the tiny 128-768-row segments (4-24 workgroups
+on a 60-CU card) and the rest is cold-weight bandwidth, because 11.75 MB of qkv weights are evicted between
+layers by the MoE's 46 MB and lm_head's 380 MB.
+
+Getting to 60 tok/s therefore does not come from kernels: it comes from a quantization that fits VRAM outright
+(zero tier -> the CPU branch disappears, -2.9 ms, and the cold reads shrink with the format). `docs/quant-study.md`
+has the candidates and what each would cost in new kernels.
