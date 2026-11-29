@@ -1297,14 +1297,13 @@ impl Engine {
     pub fn token_at(&self, i: usize) -> u32 {
         let t = &self.toks;
         let p = t.contents_ro_range(i * 4, 4);
-        unsafe { *(p.as_ptr() as *const i32) as u32 }
+        unsafe { *((p.as_ptr() as *const u8).add(i * 4) as *const i32) as u32 }
     }
     pub fn logits(&self) -> &[f32] {
         // ROCm: pull only the logits range out of the arena (a whole-buffer sync would copy 4.5 MiB
         // and re-upload it on the next launch, and the sampler reads this every token)
         let a = self.act.borrow();
         let off = self.ar.logits as usize * 4;
-        a.cleared_down();
         let p = a.contents_ro_range(off, self.n_vocab * 4);
         unsafe { std::slice::from_raw_parts((p.as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }

@@ -166,6 +166,7 @@ impl Buf {
         let s = self.shadow_ptr();
         if self.dirty_down.get() {
             unsafe { chk(hipMemcpy((s as *mut u8).add(byte_off) as *mut c_void, (self.dev_ptr() as *const u8).add(byte_off) as *const c_void, len, HIP_MEMCPY_D2H), "contents_ro_range D2H") };
+            self.dirty_down.set(false);
         }
         NonNull::new(s).unwrap()
     }
