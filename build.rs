@@ -5,7 +5,7 @@ use std::process::Command;
 fn main() {
     let hip = std::path::Path::new("src/kernels.hip");
     println!("cargo:rerun-if-changed=src/kernels.hip");
-    println!("cargo:rerun-if-changed=../hip/msl_compat.h");
+    println!("cargo:rerun-if-changed=hip/msl_compat.h");
     println!("cargo:rerun-if-changed=src/hip_gemm.hip");
     println!("cargo:rerun-if-changed=src/hip_dec.hip");
     let out = std::env::var("OUT_DIR").unwrap();
@@ -13,7 +13,7 @@ fn main() {
     let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
     let mut cmd = Command::new(std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".into()));
     cmd.arg(format!("--offload-arch={arch}"))
-        .args(["-O3", "-shared", "-fPIC", "-I", "../hip", "-I", "/opt/rocm/include"])
+        .args(["-O3", "-shared", "-fPIC", "-I", "hip", "-I", "/opt/rocm/include"])
         .args(["-L", "/opt/rocm/lib", "-lrocblas", "-Wl,-rpath,/opt/rocm/lib"])
         .arg("src/hip_prefill.hip").args(["-o", &so]);
     println!("cargo:warning=building HIP kernels for {arch}");

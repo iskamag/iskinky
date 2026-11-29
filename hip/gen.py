@@ -1,0 +1,249 @@
+
+#!/usr/bin/env python3
+"""Translate the Metal Shading Language kernels of erisinky into HIP.
+
+MSL is clang C++ with vector extensions, so the kernel bodies are reused verbatim: the
+translation is (a) type/address-space renames, (b) an impl function plus an `extern "C"
+__global__` wrapper per kernel that unpacks Metal's buffer-slot bindings, and (c) a
+compatibility header (msl_compat.h) providing MSL vectors, simd_* collectives and atomics.
+
+Kernels that use Metal-only matrix hardware (simdgroup_matrix / MetalPerformancePrimitives)
+are skipped: the ROCm port provides its own k_gemm / k_moe_gemm in hip_gemm.hip.
+"""
+import os, re, sys
+
+BUILTIN = {
+    "threadgroup_position_in_grid": {
+        "uint":  "blockIdx.x",
+        "uint2": "mk_v2u(blockIdx.x, blockIdx.y)",
+        "uint3": "mk_v3u(blockIdx.x, blockIdx.y, blockIdx.z)",
+    },
+    "thread_index_in_threadgroup": {"ushort": "((ushort)threadIdx.x)", "uint": "((uint)threadIdx.x)"},
+    "simdgroup_index_in_threadgroup": {"ushort": "((ushort)(threadIdx.x >> 5))", "uint": "((uint)(threadIdx.x >> 5))"},
+    "thread_index_in_simdgroup": {"ushort": "((ushort)(threadIdx.x & 31))", "uint": "((uint)(threadIdx.x & 31))"},
+    "threadgroups_per_grid": {
+        "uint":  "gridDim.x",
+        "uint2": "mk_v2u(gridDim.x, gridDim.y)",
+        "uint3": "mk_v3u(gridDim.x, gridDim.y, gridDim.z)",
+    },
+    "simdgroups_per_threadgroup": {"ushort": "((ushort)(blockDim.x >> 5))", "uint": "((uint)(blockDim.x >> 5))"},
+    "thread_position_in_grid": {
+        "uint": "((uint)(blockIdx.x * blockDim.x + threadIdx.x))",
+        "uint2": "mk_v2u(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y)",
+        "uint3": "mk_v3u(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y, blockIdx.z * blockDim.z + threadIdx.z)",
+    },
+    "threads_per_threadgroup": {
+        "uint": "((uint)blockDim.x)",
+        "uint2": "mk_v2u(blockDim.x, blockDim.y)",
+        "uint3": "mk_v3u(blockDim.x, blockDim.y, blockDim.z)",
+    },
+}
+
+RENAME = [
+    ("packed_char4", "p_c4"), ("packed_uchar4", "p_uc4"), ("packed_ushort4", "p_us4"),
+    ("packed_ushort3", "p_us3"), ("packed_uint3", "p_u3"),
+    ("half2", "v2h"), ("half4", "v4h"), ("half", "h16"),
+    ("float2", "v2f"), ("float3", "v3f"), ("float4", "v4f"),
+    ("uint4", "v4u"), ("int4", "v4i"), ("uint2", "v2u"), ("uint3", "v3u"), ("int2", "v2i"),
+    ("char4", "v4c"), ("uchar4", "v4uc"), ("ushort4", "v4us"),
+]
+CTOR = ["v4f", "v2f", "v3f", "v4h", "v2h", "v4u", "v4i", "v4c", "v4uc", "v4us"]
+
+# kernels that need Metal matrix hardware; the port implements k_gemm/k_moe_gemm itself
+# decode kernels the ROCm port implements by hand (src/hip_dec.hip); excluded from the translation
+# so the generated module does not export a second, slower copy under the same name
+REPLACED = ("k_mv", "k_moe_gu", "k_moe_down")
+
+SKIP_MARKERS = ("simdgroup_", "matmul2d", "tensor<", "mpp::", "GemmOp", "dextents", "array<", "execution_simdgroups", "HSeg", "MoeGemmHArgs", "GemmHArgs")
+
+# weight bases are absolute pointers in the ROCm port (see tier.rs): drop the `W +` offset arithmetic
+PATCHES = [
+    ("W + base + ", "(const uchar *)base + "),
+    ("down_rows(W + base + ", "down_rows((const uchar *)base + "),
+    ("W + (ulong(a.w_hi) << 32 | a.w_lo)", "(const uchar *)(ulong(a.w_hi) << 32 | a.w_lo)"),
+]
+
+
+# Metal-only artifacts (matrix helpers) that must be dropped from the top level
+EXTRA_INSTS = {
+    "k_mix_b": [(f"k_mix_b_{ns}_{nq}", f"{ns}, {nq}, false") for ns in range(1, 7) for nq in (1, 3, 4)]
+              + [("k_mix_b_id", "1, 1, true")],
+}
+
+
+def scrub_metal_only(text):
+    """Drop top-level declarations that need Metal's matrix hardware (replaced by hand-written HIP)."""
+    out, lines, i = [], text.splitlines(True), 0
+    while i < len(lines):
+        if any(m in lines[i] for m in SKIP_MARKERS):
+            j, bal, brace = i, 0, False
+            while j < len(lines):
+                code = lines[j].split("//")[0]
+                for ch in code:
+                    if ch == '{':
+                        bal += 1; brace = True
+                    elif ch == '}':
+                        bal -= 1
+                j += 1
+                if brace:
+                    if bal <= 0:
+                        break
+                elif code.rstrip().endswith(';'):
+                    break
+            i = j
+            continue
+        out.append(lines[i]); i += 1
+    return "".join(out)
+
+
+def split_params(s):
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch in "([{": depth += 1
+        elif ch in ")]}": depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur); cur = ""
+        else:
+            cur += ch
+    if cur.strip(): out.append(cur)
+    return [p.strip() for p in out]
+
+
+def strip_addr(t):
+    for w in ("device", "constant", "threadgroup", "thread"):
+        t = re.sub(r'\b' + w + r'\b', ' ', t)
+    return " ".join(t.split())
+
+
+def parse_params(name, params):
+    """-> (typed param list, [(slot, local decl, arg name)], [builtin decls])"""
+    typed, locals_, args, builtins = [], [], [], []
+    nbuf = 1
+    for p in params:
+        m = re.match(r'^(.*?)\b(\w+)\s*(?:\[\[(.*?)\]\])?\s*$', p, re.S)
+        ty, nm, attr = m.group(1).strip(), m.group(2), (m.group(3) or "").strip()
+        ty_c = strip_addr(ty)
+        if ty_c[:1].isdigit() or ty_c.startswith("<"):
+            ty_c = ty  # template value parameter (rare)
+        typed.append(f"{ty_c} {nm}")
+        args.append(nm)
+        if attr.startswith("buffer("):
+            idx = int(attr[7:-1])
+            nbuf = max(nbuf, idx + 1)
+            if ty_c.endswith("&"):
+                base = ty_c[:-1].strip()
+                locals_.append(f"    {base} & {nm} = *({base} *)__b{idx};")
+            else:
+                locals_.append(f"    {ty_c} {nm} = ({ty_c})__b{idx};")
+        else:
+            key = attr.split(",")[0].strip()
+            if key not in BUILTIN or ty_c not in BUILTIN[key]:
+                raise SystemExit(f"no mapping for '{ty_c}' '{key}' in kernel {name}")
+            locals_.append(f"    {ty_c} {nm} = {BUILTIN[key][ty_c]};")
+    return typed, locals_, args, nbuf
+
+
+def rewrite(src):
+    s = src
+    s = re.sub(r'^\s*#include\s+<(metal_stdlib|metal_tensor|MetalPerformancePrimitives/[^>]*)>\s*$', '', s, flags=re.M)
+    s = re.sub(r'^\s*using namespace metal;\s*$', '', s, flags=re.M)
+    s = re.sub(r'\[\[(buffer|threadgroup_position_in_grid|thread_index_in_threadgroup|simdgroup_index_in_threadgroup|thread_index_in_simdgroup|threadgroups_per_grid|simdgroups_per_threadgroup|thread_position_in_grid|threads_per_threadgroup)[^\]]*\]\]', '', s)
+    s = re.sub(r'(?m)^(\s*)threadgroup\b', r'\1__shared__', s)
+    s = re.sub(r';\s*threadgroup\b', '; __shared__', s)
+    s = re.sub(r'\bthreadgroup\b', '', s)
+    s = re.sub(r'\b(device|constant|thread)\b', '', s)
+    s = re.sub(r'\bmem_flags::mem_threadgroup\b', '0', s)
+    s = re.sub(r'\bmem_flags::mem_device\b', '0', s)
+    s = re.sub(r'\bmemory_order_\w+\b', '0', s)
+    s = re.sub(r'atomic_thread_fence\([^;]*?\)', '__threadfence()', s)
+    s = re.sub(r'(?m)^#define MIXB\b.*$', '', s)
+    s = re.sub(r'(?m)^MIXB\(.*$', '', s)
+    s = re.sub(r'\b(\d+\.\d*|\d*\.\d+|\d+)h\b', r'\1f16', s)
+    for a, b in RENAME:
+        s = re.sub(r'\b' + a + r'\b', b, s)
+    s = re.sub(r'\binline\b', '__device__ __forceinline__', s)
+    for t in CTOR:
+        s = re.sub(r'(?<![>\w])' + t + r'\s*\(', f'mk_{t}(', s)
+    for a, b in PATCHES:
+        s = s.replace(a, b)
+    return s
+
+
+def transpile(files):
+    text = "".join(open(f).read() for f in files)
+    text = re.sub(r'/\*.*?\*/', lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    text = re.sub(r'//[^\n]*', '', text)
+    # host_name instantiation lines are replaced by generated wrappers (strip before computing offsets)
+    text = re.sub(r'template\s*\[\[host_name\("[^"]*"\)\]\]\s*kernel\s+void[^;]*;', '', text)
+    # collect kernel definitions (optionally templated)
+    defs = []
+    for m in re.finditer(r'(template\s*<[^>]*>\s*)?\bkernel\s+void\s+(\w+)\s*\(', text):
+        name = m.group(2)
+        i = m.end(); depth = 1
+        while depth:
+            if text[i] == '(': depth += 1
+            elif text[i] == ')': depth -= 1
+            i += 1
+        params = split_params(text[m.end():i - 1])
+        j = text.index('{', i); depth = 1; k = j + 1
+        while depth:
+            if text[k] == '{': depth += 1
+            elif text[k] == '}': depth -= 1
+            k += 1
+        defs.append((m.start(), k, name, (m.group(1) or "").strip(), params, text[j + 1:k - 1]))
+    skipped = {n for (_, _, n, _, _, body) in defs if any(s in body for s in SKIP_MARKERS)}
+    # replaced by hand-written HIP in src/hip_dec.hip (same buffer-slot ABI, same numerics)
+    skipped |= {n for (_, _, n, _, _, _) in defs if n in REPLACED}
+    insts = {}
+    for m in re.finditer(r'template\s*\[\[host_name\("(\w+)"\)\]\]\s*kernel\s+void\s+(\w+)\s*<([^>]*)>\s*\(', text):
+        insts.setdefault(m.group(2), []).append((m.group(1), m.group(3)))
+    for base, lst in EXTRA_INSTS.items():
+        insts0 = insts.setdefault(base, [])
+        for item in lst:
+            if item not in insts0:
+                insts0.append(item)
+    pieces, impls, wrappers = [], [], []
+    pos = 0
+    for (start, end, name, tpl, params, body) in defs:
+        pieces.append(text[pos:start])
+        pos = end
+        typed, locals_, args, nbuf = parse_params(name, params)
+        sig = ", ".join(typed)
+        out_t = (tpl + " ") if tpl else ""
+        if name in skipped:
+            impls.append(f"// skipped (Metal matrix hardware): {name}\n")
+            continue
+        impls.append(f"{out_t}__device__ __forceinline__ void {name}_impl({sig}) {{{body}}}")
+        w_sig = ", ".join(f"void * __b{i}" for i in range(nbuf))
+        if tpl:
+            for host, targs in insts.get(name, []):
+                call = f'    {name}_impl<{targs}>({", ".join(args)});'
+                wrappers.append(f'extern "C" __global__ void {host}({w_sig}) {{\n' + "\n".join(locals_) + "\n" + call + "\n}\n")
+        else:
+            call = f'    {name}_impl({", ".join(args)});'
+            wrappers.append(f'extern "C" __global__ void {name}({w_sig}) {{\n' + "\n".join(locals_) + "\n" + call + "\n}\n")
+    pieces.append(text[pos:])
+    shipped = []
+    for (_, _, name, tpl, _, _) in defs:
+        if name in skipped:
+            continue
+        if tpl:
+            shipped += [h for (h, _) in insts.get(name, [])]
+        else:
+            shipped.append(name)
+    merged = '#pragma once\n#include "msl_compat.h"\n// GENERATED by hip/gen.py from the erisinky Metal sources - do not edit.\n' \
+             + scrub_metal_only("".join(pieces)) + "\n" + "\n".join(impls) + "\n" + "\n".join(wrappers)
+    # hand-written replacements, included last so they see the translated structs and helpers
+    if os.path.exists(os.path.join(os.path.dirname(outs), "hip_dec.hip")):
+        merged += '\n// hand-written decode kernels (see hip/README.md)\n#include "hip_dec.hip"\n'
+    return rewrite(merged), shipped, skipped
+
+
+if __name__ == "__main__":
+    outs = sys.argv[1]; meta = sys.argv[2]; files = sys.argv[3:]
+    src, shipped, skipped = transpile(files)
+    open(outs, "w").write(src)
+    with open(meta, "w") as fh:
+        for n in shipped:
+            fh.write(n + "\n")
+    print(f"wrote {outs}: {len(shipped)} kernels shipped, {len(skipped)} skipped ({', '.join(sorted(skipped))})")
