@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -273,7 +273,10 @@ pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pu
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
     let rb = t.row_bytes();
-    QW { off: t.file_off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+    // ROCm: the port places weights itself (VRAM + pinned-host overflow), so offsets/addresses come
+    // from the tier plan; without a plan (Metal) the tensor's offset in the mapped file is used.
+    let off = crate::tier::offset_of(name).unwrap_or(t.file_off);
+    QW { off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
 }
 
 pub struct Layer {
@@ -393,6 +396,8 @@ pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// expert weights that did not fit in VRAM (pinned host memory, read over PCIe by the MoE kernels)
+    pub whost: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -443,6 +448,18 @@ impl Engine {
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+
+        // ---- ROCm weight placement. The GGUF is 16.2 GiB and the card has 16 GiB: whatever does not
+        // fit goes to pinned host memory (the MoE experts, read over PCIe only for the 8 routed
+        // experts per token). Must happen before any `qw()` reads an offset.
+        let kvb0 = if kv8 { 1 } else { 2 };
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
+        assert!(chunk % 32 == 0 && chunk <= 4096);
+        let gpu = Gpu::new("", crate::hip::kernels_manifest());
+        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0);
+        let mut pl = crate::tier::plan(&g, budget);
+        let (w, whost) = gpu.load_weights(&g, &mut pl);
+        crate::tier::set_plan(pl);
 
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::new();
@@ -511,17 +528,12 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
-        let kvb = if kv8 { 1 } else { 2 };
-        let gpu = Gpu::new(&src, KERNELS);
-        let w = gpu.buffer_nocopy(g.map, g.map_len);
+        let kvb = kvb0;
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
         let pbuf = gpu.buffer_with(&pb.data);
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
-        assert!(chunk % 32 == 0 && chunk <= 4096);
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
@@ -547,7 +559,7 @@ impl Engine {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), crate::hip::F_NOCACHE, 1); }
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
@@ -563,10 +575,12 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk,
+            // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
+            // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
+            tensor: false, hgemm: false,
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
@@ -1361,22 +1375,13 @@ impl Engine {
     /// touch every page of the mapped model from the GPU once (wires the GPU page mappings: avoids first-use
     /// page-fault stalls when a rarely used expert is hit for the first time mid-generation)
     pub fn warm(&self) {
-        #[repr(C)] #[derive(Clone, Copy)]
-        struct TouchArgs { lo: u32, hi: u32, n16: u32, pad: u32 }
+        // ROCm: the weights were copied to device/pinned host memory at load time, so there is no
+        // demand paging to pre-fault. Reading the device buffers once through the stream is enough to
+        // settle the driver (and to make the first step's timing honest).
         let t0 = std::time::Instant::now();
-        let chunk = 1usize << 30;
-        let mut off = 0usize;
-        let cb = self.gpu.cmd();
-        let e = Enc::new(&cb); self.bind(&e);
-        e.pso(&self.gpu.pso("k_touch"));
-        while off < self.g.file_len {
-            let n = chunk.min(self.g.file_len - off) / 16;
-            let ta = TouchArgs { lo: off as u32, hi: (off >> 32) as u32, n16: n as u32, pad: 0 };
-            e.bytes(&ta, 5); e.dispatch((4096, 1, 1), 256);
-            off += chunk;
-        }
-        e.end(); cb.commit(); cb.waitUntilCompleted();
-        eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
+        self.gpu.sync();
+        eprintln!("[inkling] ROCm weights resident ({:.1} GiB device, {:.1} GiB host) in {:.2?}",
+                  self.w.length() as f64 / (1u64 << 30) as f64, self.whost.length() as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
     /// raw GPU read bandwidth over the mapped weights
@@ -1605,7 +1610,7 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
+
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
                  self.gpu.dev.name(),
                  self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
@@ -2068,6 +2073,13 @@ impl Engine {
             convw_off: l.ffn_post_conv, pad: [0; 3],
         };
         // ---- experts
+        #[cfg(debug_moe)]
+        {
+            let selv: Vec<i32> = self.act.borrow().read_at::<f32>((sel as usize) * 4, 8).iter().map(|f| *f as i32).collect();
+            let wv: Vec<f32> = self.act.borrow().read_at::<f32>((sel as usize + 8) * 4, 4);
+            let xv: Vec<f32> = self.act.borrow().read_at::<f32>((x_off as usize) * 4, 4);
+            eprintln!("[dbg] ip={ip} gu={:#x} dn={:#x} ebytes={} sel={:?} w={:?} x={:?}", l.gu.off, l.dn.off, l.gu.expert_bytes, selv, wv, xv);
+        }
         let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
         if moe_lora {
             let p_ref = self.persona.borrow();

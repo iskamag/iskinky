@@ -8,7 +8,7 @@
 
 use crate::engine::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

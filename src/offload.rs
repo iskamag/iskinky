@@ -21,10 +21,8 @@ use crate::engine::{
     C_WO, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::metal::{Buf, CmdBuf, Enc, Gpu, Pso};
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCompileOptions, MTLDevice, MTLLanguageVersion, MTLLibrary, MTLMathMode,
-};
+
+
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -397,23 +395,22 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
 /// Measure process physical footprint (`proc_pid_rusage`) AND exact mmap residency (`mincore`) split into
 /// pinned (dense + resident layers) vs offloaded expert tensors.
 pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
-    let phys_footprint_mib = unsafe {
-        let mut ri: libc::rusage_info_v4 = std::mem::zeroed();
-        let rc = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V4,
-            &mut ri as *mut _ as *mut libc::rusage_info_t,
-        );
-        if rc == 0 {
-            ri.ri_phys_footprint as f64 / 1048576.0
-        } else {
-            0.0
-        }
+    // proc_pid_rusage is macOS-only; on Linux fall back to /proc/self/statm resident pages
+    let phys_footprint_mib = {
+        let mut buf = String::new();
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/proc/self/statm") {
+            let _ = f.read_to_string(&mut buf);
+            let mut it = buf.split_whitespace();
+            let _size: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let res: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            res as f64 * 4096.0 / 1048576.0
+        } else { 0.0 }
     };
 
     let page = os_page_size();
     let n_pages = eng.g.map_len / page;
-    let mut vec: Vec<libc::c_char> = vec![0; n_pages];
+    let mut vec: Vec<libc::c_uchar> = vec![0; n_pages];
     let rc = unsafe { libc::mincore(eng.g.map as *mut c_void, n_pages * page, vec.as_mut_ptr()) };
     if rc != 0 {
         return RamStats { phys_footprint_mib, ..Default::default() };
@@ -493,7 +490,7 @@ fn open_nocache_file(path: &Path) -> std::io::Result<File> {
     #[cfg(target_os = "macos")]
     unsafe {
         let fd = file.as_raw_fd();
-        if libc::fcntl(fd, libc::F_NOCACHE, 1) != 0 {
+        if libc::fcntl(fd, crate::hip::F_NOCACHE, 1) != 0 {
             eprintln!("[offload] warning: fcntl(F_NOCACHE, 1) failed: {}", std::io::Error::last_os_error());
         }
         if libc::fcntl(fd, libc::F_RDAHEAD, 0) != 0 {
@@ -2214,26 +2211,9 @@ struct MacroPackKernels {
 }
 
 impl MacroPackKernels {
-    fn compile(gpu: &Gpu) -> Self {
-        let opts = MTLCompileOptions::new();
-        opts.setMathMode(MTLMathMode::Fast);
-        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
-        let lib = gpu
-            .dev
-            .newLibraryWithSource_options_error(&NSString::from_str(MACRO_PACK_METAL_SRC), Some(&opts))
-            .unwrap_or_else(|e| panic!("MacroPack Metal compile failed:\n{}", e.localizedDescription()));
-        let make = |name: &str| {
-            let f = lib
-                .newFunctionWithName(&NSString::from_str(name))
-                .unwrap_or_else(|| panic!("kernel {name} missing"));
-            gpu.dev
-                .newComputePipelineStateWithFunction_error(&f)
-                .unwrap_or_else(|e| panic!("pso {name}: {}", e.localizedDescription()))
-        };
-        MacroPackKernels {
-            pack_f32_to_f16: make("k_pack_f32_to_f16"),
-            unpack_f16_to_f32: make("k_unpack_f16_to_f32"),
-        }
+    fn compile(_gpu: &Gpu) -> Self {
+        // upstream compiles this Metal source at run time; the ROCm port ships pre-compiled kernels only
+        panic!("MacroPack mode C compiles Metal source at run time and is not part of the ROCm port")
     }
 
     #[inline]

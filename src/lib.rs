@@ -1,10 +1,12 @@
 pub mod batch;
 pub mod engine;
 pub mod gguf;
+pub mod hip;
 pub mod kv256k;
 pub mod kv_probe;
 pub mod kv_share;
 pub mod metal;
+pub mod tier;
 pub mod multistream;
 pub mod offload;
 pub mod persona;

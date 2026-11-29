@@ -8,7 +8,7 @@ use crate::engine::{
     NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::metal::{Buf, Enc};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+
 use std::collections::HashMap;
 use std::time::Instant;
 

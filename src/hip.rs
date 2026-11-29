@@ -1,0 +1,484 @@
+//! HIP (AMD ROCm) compute backend for the inkling engine -- the ROCm counterpart of `metal.rs`.
+//!
+//! The Metal backend leaks through to the engine in only a few ways, all preserved here:
+//!
+//! * buffers are handles whose `contents()` the CPU can read *and* write (Metal's shared storage),
+//! * kernels are launched by *buffer slot index* (`setBuffer`/`setBytes`),
+//! * dispatches recorded on one encoder run in order.
+//!
+//! HIP device memory is not CPU-accessible, so `Buffer` keeps a host shadow: `contents()` pulls the
+//! device copy down (and marks the shadow dirty for upload), and every launch first pushes dirty
+//! shadows up. Kernels themselves are pre-compiled into a shared object (see `build.rs`) and found
+//! by symbol name, which keeps Metal's kernel-name lookup unchanged.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::ptr::{null_mut, NonNull};
+
+/// macOS F_NOCACHE (the disk K/V tier is a Metal-platform feature; on Linux this is a no-op flag)
+pub const F_NOCACHE: c_int = 0;
+
+pub type Stream = *mut c_void;
+pub type HipFunction = *mut c_void;
+
+#[link(name = "amdhip64")]
+extern "C" {
+    fn hipGetDeviceCount(n: *mut c_int) -> c_int;
+    fn hipSetDevice(d: c_int) -> c_int;
+    fn hipMalloc(p: *mut *mut c_void, n: usize) -> c_int;
+    fn hipFree(p: *mut c_void) -> c_int;
+    fn hipHostMalloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
+    fn hipHostFree(p: *mut c_void) -> c_int;
+    fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
+    fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
+    fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
+    fn hipStreamCreate(s: *mut Stream) -> c_int;
+    fn hipStreamSynchronize(s: Stream) -> c_int;
+    fn hipDeviceSynchronize() -> c_int;
+    fn hipGetFuncBySymbol(f: *mut HipFunction, sym: *const c_void) -> c_int;
+    fn hipModuleLaunchKernel(
+        f: HipFunction, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
+        shared: u32, s: Stream, args: *mut *mut c_void, extra: *mut c_void,
+    ) -> c_int;
+    fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+    fn hipMemset(p: *mut c_void, val: c_int, n: usize) -> c_int;
+    fn hipGetErrorString(e: c_int) -> *const c_char;
+}
+
+thread_local! { static CHECK: Cell<bool> = Cell::new(false); }
+static KERNEL_NAMES: std::sync::OnceLock<std::sync::Mutex<HashMap<usize, String>>> = std::sync::OnceLock::new();
+
+fn kernel_names() -> &'static std::sync::Mutex<HashMap<usize, String>> {
+    KERNEL_NAMES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn name_of(f: HipFunction) -> String {
+    kernel_names().lock().unwrap().get(&(f as usize)).cloned().unwrap_or_else(|| "?".into())
+}
+
+const HIP_MEMCPY_H2D: c_int = 1;
+const HIP_MEMCPY_D2H: c_int = 2;
+const HIP_HOST_MALLOC_DEFAULT: u32 = 0;
+
+fn chk(e: c_int, what: &str) {
+    if e != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(hipGetErrorString(e)) }.to_string_lossy().into_owned();
+        panic!("HIP error in {what}: {msg} ({e})");
+    }
+}
+
+/// free and total device memory, bytes
+pub fn mem_info() -> (usize, usize) {
+    let (mut f, mut t) = (0usize, 0usize);
+    unsafe { chk(hipMemGetInfo(&mut f, &mut t), "hipMemGetInfo") };
+    (f, t)
+}
+
+/// Kernel name -> (host symbol table compiled by build.rs)
+pub fn kernels_manifest() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        include_str!("kernels_meta.txt").lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect()
+    })
+}
+
+// ------------------------------------------------------------------------------------ buffers
+
+enum Storage {
+    Device(*mut c_void),
+    Pinned(*mut c_void),
+}
+
+pub struct Buf {
+    len: usize,
+    st: Storage,
+    /// host shadow (allocated on first `contents()`), pinned so copies are fast
+    shadow: RefCell<Option<*mut c_void>>,
+    dirty_up: Cell<bool>,
+    dirty_down: Cell<bool>,
+}
+
+unsafe impl Send for Buf {}
+unsafe impl Sync for Buf {}
+
+impl Buf {
+    fn new_dev(len: usize) -> Buf {
+        let mut p: *mut c_void = null_mut();
+        unsafe {
+            chk(hipMalloc(&mut p, len.max(16)), "hipMalloc");
+            // Metal hands out zero-filled buffers and the engine relies on it (device-wide counters,
+            // K/V cache, embeddings of unused slots); hipMalloc memory is undefined.
+            chk(hipMemset(p, 0, len.max(16)), "hipMemset");
+        }
+        Buf { len, st: Storage::Device(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
+    }
+    fn new_pinned(len: usize) -> Buf {
+        let mut p: *mut c_void = null_mut();
+        unsafe {
+            chk(hipHostMalloc(&mut p, len.max(16), HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc");
+            chk(hipMemset(p, 0, len.max(16)), "hipMemset(host)");
+        }
+        Buf { len, st: Storage::Pinned(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
+    }
+    pub fn length(&self) -> usize { self.len }
+    pub fn dev_ptr(&self) -> *mut c_void {
+        match self.st { Storage::Device(p) | Storage::Pinned(p) => p }
+    }
+    fn shadow_ptr(&self) -> *mut c_void {
+        let mut s = self.shadow.borrow_mut();
+        if s.is_none() {
+            let mut p: *mut c_void = null_mut();
+            unsafe { chk(hipHostMalloc(&mut p, self.len.max(16), HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(shadow)") };
+            *s = Some(p);
+        }
+        s.unwrap()
+    }
+    /// CPU view of the buffer. Pulls the device copy down first when the GPU wrote it, and marks the
+    /// shadow for upload before the next launch (Metal's shared storage, emulated with a staging copy).
+    pub fn contents(&self) -> NonNull<c_void> {
+        let s = self.shadow_ptr();
+        if self.dirty_down.get() {
+            unsafe { chk(hipMemcpy(s, self.dev_ptr(), self.len, HIP_MEMCPY_D2H), "contents D2H") };
+            self.dirty_down.set(false);
+        }
+        self.dirty_up.set(true);
+        NonNull::new(s).unwrap()
+    }
+    fn upload_if_dirty(&self) {
+        if self.dirty_up.get() {
+            unsafe { chk(hipMemcpy(self.dev_ptr(), self.shadow_ptr(), self.len, HIP_MEMCPY_H2D), "upload shadow") };
+            self.dirty_up.set(false);
+        }
+    }
+    /// device-written since the last `contents()` call
+    pub fn sync_down(&self) {
+        if self.dirty_down.get() {
+            let s = self.shadow_ptr();
+            unsafe { chk(hipMemcpy(s, self.dev_ptr(), self.len, HIP_MEMCPY_D2H), "sync D2H") };
+            self.dirty_down.set(false);
+            self.dirty_up.set(true);
+        }
+    }
+    pub fn read_at<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
+        let p = self.contents().as_ptr() as *const u8;
+        unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(s) = *self.shadow.borrow() { let _ = hipHostFree(s); }
+            match self.st {
+                Storage::Device(p) => { let _ = hipFree(p); }
+                Storage::Pinned(p) => { let _ = hipHostFree(p); }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------- kernels
+
+/// handle for device-level queries (Metal's MTLDevice.use in the engine's probes)
+#[derive(Clone, Copy, Default)]
+pub struct Dev;
+
+impl Dev {
+    pub fn name(&self) -> String {
+        let (_, total) = mem_info();
+        format!("AMD HIP device {} ({:.1} GiB)", std::env::var("HSA_OVERRIDE_GFX_VERSION").unwrap_or_else(|_| "gfx1030".into()), total as f64 / (1u64 << 30) as f64)
+    }
+    pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
+    pub fn maxBufferLength(&self) -> u64 { mem_info().1 as u64 }
+}
+
+#[derive(Clone, Copy)]
+pub struct Pso { pub f: HipFunction, pub nargs: u32 }
+
+/// Metal's `setBytes` copies the bytes into the command buffer; HIP passes the argument by value, so
+/// the kernel would receive a host stack address it cannot dereference. Every inline argument is
+/// therefore staged in pinned (device-visible) host memory and the kernel gets that address.
+struct Stage {
+    ptr: *mut c_void,
+    slots: usize,
+    used: Cell<usize>,
+}
+
+impl Stage {
+    fn new(slots: usize, slot_bytes: usize) -> Stage {
+        let mut p: *mut c_void = null_mut();
+        unsafe { chk(hipHostMalloc(&mut p, slots * slot_bytes, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(stage)") };
+        Stage { ptr: p, slots, used: Cell::new(0) }
+    }
+    fn counters(&self, slot_bytes: usize) -> (usize, usize) { (self.slots, slot_bytes) }
+}
+
+#[derive(Clone)]
+pub struct CmdBuf {
+    pub stream: Stream,
+    t0: std::time::Instant,
+    t1: std::rc::Rc<Cell<Option<f64>>>,
+    stage: std::rc::Rc<Stage>,
+    stage_slot: usize,
+}
+
+impl CmdBuf {
+    /// dispatches go straight to the stream, so there is nothing to submit
+    pub fn commit(&self) {}
+    pub fn wait_until_completed(&self) {
+        unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") };
+        if self.t1.get().is_none() { self.t1.set(Some(self.t0.elapsed().as_secs_f64())); }
+    }
+    pub fn waitUntilCompleted(&self) { self.wait_until_completed() }
+    pub fn status(&self) -> i32 { 4 }
+    /// GPU timestamps in seconds (Metal's CAMetalCommandBuffer.GPUStartTime/GPUEndTime). HIP exposes
+    /// no per-launch timestamps through the runtime API, so this is wall time between the recording
+    /// of the command buffer and its completion.
+    pub fn GPUStartTime(&self) -> f64 { self.t0.elapsed().as_secs_f64() - self.t1.get().unwrap_or(0.0) }
+    pub fn GPUEndTime(&self) -> f64 { self.t1.get().unwrap_or_else(|| self.t0.elapsed().as_secs_f64()) }
+}
+
+pub struct Gpu {
+    pub dev: Dev,
+    stream: Stream,
+    lib: *mut c_void,
+    fns: RefCell<HashMap<String, Pso>>,
+    stage: std::rc::Rc<Stage>,
+}
+
+unsafe impl Send for Gpu {}
+unsafe impl Sync for Gpu {}
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+const RTLD_NOW: c_int = 2;
+const RTLD_GLOBAL: c_int = 0x100;
+
+impl Gpu {
+    /// `src` (the Metal library text) is ignored on ROCm: kernels come pre-compiled from build.rs,
+    /// located through `INK_KERNELS` (set by the build script) or the environment at run time.
+    pub fn new(_src: &str, kernels: &[&str]) -> Gpu {
+        unsafe {
+            let mut n = 0;
+            chk(hipGetDeviceCount(&mut n), "hipGetDeviceCount");
+            assert!(n > 0, "no HIP device");
+            chk(hipSetDevice(0), "hipSetDevice");
+            let mut stream: Stream = null_mut();
+            chk(hipStreamCreate(&mut stream), "hipStreamCreate");
+            CHECK.with(|c| c.set(std::env::var("INK_CHECK").is_ok()));
+            let path = std::env::var("INK_KERNELS").ok()
+                .or_else(|| option_env!("INK_KERNELS_SO").map(|s| s.to_string()))
+                .unwrap_or_else(|| "libinkling_kernels.so".to_string());
+            let c = CString::new(path.clone()).unwrap();
+            let lib = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+            if lib.is_null() {
+                let e = dlerror();
+                let msg = if e.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };
+                panic!("cannot load ROCm kernels from {path}: {msg}");
+            }
+            let g = Gpu { dev: Dev, stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(4096, 1024)) };
+            for k in kernels { g.pso(k); }
+            g
+        }
+    }
+
+    pub fn pso(&self, name: &str) -> Pso {
+        if let Some(p) = self.fns.borrow().get(name) { return *p; }
+        let c = CString::new(name).unwrap();
+        let sym = unsafe { dlsym(self.lib, c.as_ptr()) };
+        if sym.is_null() {
+            panic!("kernel {name} is not part of the ROCm build (Metal-only kernel?): see hip/gen.py exclusions");
+        }
+        let mut f: HipFunction = null_mut();
+        chk(unsafe { hipGetFuncBySymbol(&mut f, sym) }, name);
+        let p = Pso { f, nargs: 0 };
+        kernel_names().lock().unwrap().insert(f as usize, name.to_string());
+        self.fns.borrow_mut().insert(name.to_string(), p);
+        p
+    }
+
+    pub fn buffer(&self, len: usize) -> Buf { Buf::new_dev(len) }
+    /// host-pinned buffer: the GPU reads it over PCIe, the CPU sees it directly (used for small,
+    /// host-touched state: token table, counters, conv state)
+    pub fn buffer_host(&self, len: usize) -> Buf { Buf::new_pinned(len) }
+    pub fn buffer_with(&self, data: &[u8]) -> Buf {
+        let b = self.buffer(data.len());
+        if !data.is_empty() {
+            unsafe { chk(hipMemcpy(b.dev_ptr(), data.as_ptr() as *const c_void, data.len(), HIP_MEMCPY_H2D), "buffer_with") };
+        }
+        b
+    }
+    /// register page-aligned host memory for the GPU (zero copy). The ROCm port uses it for weights
+    /// that do not fit in VRAM instead of a staging buffer.
+    pub fn buffer_nocopy(&self, ptr: *mut u8, len: usize) -> Buf {
+        unsafe { chk(hipHostRegister(ptr as *mut c_void, len, 0), "hipHostRegister") };
+        let mut p: *mut c_void = null_mut();
+        unsafe { chk(hipHostMalloc(&mut p, len, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(nocopy)") };
+        Buf { len, st: Storage::Pinned(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
+    }
+    pub fn cmd(&self) -> CmdBuf {
+        CmdBuf { stream: self.stream, t0: std::time::Instant::now(), t1: std::rc::Rc::new(Cell::new(None)),
+                 stage: self.stage.clone(), stage_slot: 1024 }
+    }
+    pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
+    pub fn stream(&self) -> Stream { self.stream }
+    pub fn sync(&self) { unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") } }
+}
+
+// -------------------------------------------------------------------------------------- weights
+
+impl Gpu {
+    /// Copy the GGUF tensors into the buffers `plan()` chose: one device buffer for the tensors that
+    /// fit in VRAM, one host-pinned buffer for the expert overflow (read over PCIe by the MoE
+    /// kernels). Returns the device buffer (bound as `W`) and the host buffer, which the engine keeps
+    /// alive for the lifetime of the model.
+    pub fn load_weights(&self, g: &crate::gguf::Gguf, pl: &mut crate::tier::Weights) -> (Buf, Buf) {
+        let dev = self.buffer(pl.dev_bytes.max(16));
+        let host = self.buffer_host(pl.host_bytes.max(16));
+        pl.install(dev.dev_ptr() as u64, host.dev_ptr() as u64);
+        let (mut d, mut h, mut nb) = (0usize, 0usize, 0usize);
+        for t in pl.tensors.iter() {
+            let src = unsafe { g.map.add(t.file_off as usize) };
+            let n = t.bytes as usize;
+            match t.tier {
+                crate::tier::Tier::Device => unsafe {
+                    chk(hipMemcpy((dev.dev_ptr() as *mut u8).add(t.off as usize) as *mut c_void, src as *const c_void, n, HIP_MEMCPY_H2D), "weights H2D");
+                    d += n;
+                },
+                crate::tier::Tier::Host => unsafe {
+                    std::ptr::copy_nonoverlapping(src, (host.dev_ptr() as *mut u8).add(t.off as usize), n);
+                    h += n; nb += 1;
+                },
+            }
+        }
+        self.sync();
+        eprintln!("[inkling] ROCm weights: {:.2} GiB on device, {:.2} GiB in pinned host memory ({} tensors over PCIe)",
+                  d as f64 / (1u64 << 30) as f64, h as f64 / (1u64 << 30) as f64, nb);
+        (dev, host)
+    }
+}
+
+/// Bytes available for weights: VRAM minus the K/V cache, activations and driver overhead.
+pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize) -> usize {
+    use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
+    let (free, _total) = mem_info();
+    let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
+    let n_full = N_SLOT - n_swa;
+    let kv = (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb);
+    // decode arena (~4.5 MiB) + batch arena (~250 B/token) + runtime overhead
+    let act = 8 << 20;
+    let batch = chunk * 1024;
+    let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
+    let budget = free.saturating_sub(kv + act + batch + reserve);
+    let _ = (N_PHYS, LOOP_START, LOOP_END, E);
+    eprintln!("[inkling] VRAM: {:.2} GiB free, {:.2} GiB K/V ({max_ctx} ctx), {:.2} GiB weights budget",
+              free as f64 / (1u64 << 30) as f64, kv as f64 / (1u64 << 30) as f64, budget as f64 / (1u64 << 30) as f64);
+    budget
+}
+
+// ------------------------------------------------------------------------------------- encoder
+
+#[derive(Clone, Copy)]
+struct Bind { ptr: *mut c_void, size: usize, buf: *const Buf }
+
+pub struct Enc {
+    stream: Stream,
+    binds: RefCell<[Option<Bind>; 12]>,
+    pso: Cell<Option<Pso>>,
+    stage: std::rc::Rc<Stage>,
+    slot: usize,
+}
+
+impl Enc {
+    pub fn new(cb: &CmdBuf) -> Enc {
+        Enc { stream: cb.stream, binds: RefCell::new([None; 12]), pso: Cell::new(None), stage: cb.stage.clone(), slot: cb.stage_slot }
+    }
+    pub fn pso(&self, p: &Pso) { self.pso.set(Some(*p)); }
+    pub fn buf(&self, b: &Buf, off: usize, idx: usize) {
+        let ptr = unsafe { (b.dev_ptr() as *mut u8).add(off) } as *mut c_void;
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr, size: 8, buf: b as *const Buf });
+    }
+    fn stage_blob(&self, src: *const u8, len: usize) -> *mut c_void {
+        assert!(len <= self.slot, "inline kernel argument of {len} bytes exceeds the {}-byte staging slot", self.slot);
+        let mut used = self.stage.used.get();
+        if used >= self.stage.slots {
+            // reuse only after everything already queued has run
+            unsafe { chk(hipStreamSynchronize(self.stream), "stage sync") };
+            used = 0;
+        }
+        self.stage.used.set(used + 1);
+        let dst = unsafe { (self.stage.ptr as *mut u8).add(used * self.slot) };
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        dst as *mut c_void
+    }
+    pub fn bytes<T>(&self, v: &T, idx: usize) {
+        let p = self.stage_blob(v as *const T as *const u8, std::mem::size_of::<T>());
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, size: 8, buf: null_mut() });
+    }
+    pub fn bytes_slice<T>(&self, v: &[T], idx: usize) {
+        let len = std::mem::size_of_val(v);
+        let p = self.stage_blob(v.as_ptr() as *const u8, len);
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, size: 8, buf: null_mut() });
+    }
+    /// stream-ordered launches need no explicit barrier
+    pub fn barrier(&self) {}
+
+    fn launch(&self, grid: (usize, usize, usize), tg: usize) {
+        let Some(p) = self.pso.get() else { panic!("dispatch without a pipeline state") };
+        let binds = self.binds.borrow();
+        let n = binds.iter().rposition(|b| b.is_some()).map(|i| i + 1).unwrap_or(0);
+        let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(n);
+        for i in 0..n {
+            match &binds[i] {
+                Some(b) => {
+                    if !b.buf.is_null() {
+                        unsafe { (*b.buf).upload_if_dirty(); }
+                    }
+                    ptrs.push(b.ptr);
+                }
+                None => panic!("kernel argument slot {i} is not bound"),
+            }
+        }
+        let mut args: Vec<*mut c_void> = ptrs.iter_mut().map(|p| p as *mut *mut c_void as *mut c_void).collect();
+        let e = unsafe {
+            hipModuleLaunchKernel(p.f, grid.0 as u32, grid.1 as u32, grid.2 as u32, tg as u32, 1, 1, 0, self.stream,
+                                  args.as_mut_ptr(), null_mut())
+        };
+        chk(e, "hipModuleLaunchKernel");
+        if CHECK.with(|c| c.get()) {
+            // INK_CHECK: turn a faulting kernel into an immediate, named error instead of a poisoned queue
+            let s = unsafe { hipStreamSynchronize(self.stream) };
+            if s != 0 {
+                let msg = unsafe { std::ffi::CStr::from_ptr(hipGetErrorString(s)) }.to_string_lossy().into_owned();
+                panic!("kernel {} failed: {msg} (grid {:?}, block {tg})", name_of(p.f), grid);
+            }
+        }
+        drop(binds);
+        let binds = self.binds.borrow();
+        for b in binds.iter().flatten() {
+            if !b.buf.is_null() { unsafe { (*b.buf).dirty_down.set(true); } }
+        }
+    }
+
+    pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
+        self.launch(grid, tg);
+    }
+
+    /// grid size read from 3 u32 in device memory (written by an earlier kernel). Metal reads it on
+    /// the GPU; HIP has no indirect launch, so the port round-trips the 12 bytes through pinned host
+    /// memory (a device-wide sync point, once per dispatch).
+    pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
+        b.sync_down();
+        let p = b.contents().as_ptr() as *const u32;
+        let g = unsafe { (std::ptr::read_volatile(p.add(off / 4)), std::ptr::read_volatile(p.add(off / 4 + 1)), std::ptr::read_volatile(p.add(off / 4 + 2))) };
+        if g.0 == 0 || g.1 == 0 { return; }
+        self.launch((g.0 as usize, g.1 as usize, g.2.max(1) as usize), tg);
+    }
+
+    pub fn end(self) {}
+}

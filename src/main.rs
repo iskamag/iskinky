@@ -5,7 +5,7 @@ use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_US
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
@@ -523,53 +523,7 @@ fn main() {
                     l.swa as u8, eff[0], eff[51], eff[256], eff[512], eff[1023]);
             }
         }
-        "lazytest" => {
-            // dev: does a no-copy Metal buffer over anonymous memory commit pages only when they are touched, and what does
-            // the GPU's first touch of a page cost?
-            let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_w(device uint * B [[buffer(0)]], constant uint2 & a [[buffer(1)]], uint gid [[thread_position_in_grid]]) { B[a.x + gid * a.y] += gid + 1; }\n";
-            let gpu = metal::Gpu::new(src, &["k_w"]);
-            let foot = || unsafe { let mut ri: libc::rusage_info_v4 = std::mem::zeroed(); libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t); ri.ri_phys_footprint as f64 / 1048576.0 };
-            let len = 1usize << 30;
-            let f0 = foot();
-            let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) } as *mut u8;
-            let buf = gpu.buffer_nocopy(ptr, len);
-            println!("footprint: start {f0:.1} MiB, after wrapping 1 GiB of untouched memory {:.1} MiB", foot());
-            let run = |first: u32, stride: u32, n: usize| {
-                let cb = gpu.cmd(); let e = metal::Enc::new(&cb);
-                e.pso(&gpu.pso("k_w")); e.buf(&buf, 0, 0); e.bytes(&[first, stride], 1);
-                e.dispatch((n.div_ceil(64), 1, 1), 64); e.end();
-                let t = std::time::Instant::now(); cb.commit(); cb.waitUntilCompleted(); t.elapsed().as_secs_f64() * 1e3
-            };
-            let mib = |m: usize| (m << 18) as u32;      // MiB -> uint index
-            let rd = |m: usize| unsafe { *(ptr.add(m << 20) as *const u32) };
-            let mut last = foot();
-            // pages of the mapping that physically exist (the footprint ledger does not see pages only the GPU has touched)
-            let resident = || { let mut v = vec![0i8; len / 16384]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr()); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * 16384.0 / 1048576.0 };
-            let mut lastr = resident();
-            let mut step = |what: &str, ms: f64| { let (f, r) = (foot(), resident()); println!("{what}: {ms:.2} ms, footprint {:+.2} MiB (now {f:.1}), resident in the mapping {:+.2} MiB (now {r:.1})", f - last, r - lastr); last = f; lastr = r; };
-            step("GPU writes one word at 0", run(0, 1, 1));
-            step("GPU writes one word at 0 again", run(0, 1, 1));
-            step("GPU writes one word at 1 MiB", run(mib(1), 1, 1));
-            step("GPU writes one word at 100 MiB", run(mib(100), 1, 1));
-            step("GPU writes one word at 101 MiB", run(mib(101), 1, 1));
-            step("GPU writes one word at 132 MiB", run(mib(132), 1, 1));
-            step("GPU writes one word at 164 MiB", run(mib(164), 1, 1));
-            step("GPU writes 4 MiB dense at 200 MiB", run(mib(200), 1, 1 << 20));
-            step("GPU writes 4 MiB dense at 200 MiB again", run(mib(200), 1, 1 << 20));
-            step("GPU writes 32 MiB dense at 300 MiB", run(mib(300), 1, 8 << 20));
-            step("GPU writes 32 MiB dense at 300 MiB again", run(mib(300), 1, 8 << 20));
-            for i in 0..2048usize { unsafe { *ptr.add((400 << 20) + i * 16384) = 1; } }
-            step("CPU touches 32 MiB at 400 MiB", 0.0);
-            step("GPU writes 32 MiB dense at 400 MiB (CPU-touched)", run(mib(400), 1, 8 << 20));
-            step("GPU writes 32 MiB dense at 400 MiB again", run(mib(400), 1, 8 << 20));
-            println!("readback: {} {} {} {} (expect 2 1 1 2)", rd(0), rd(1), rd(100), rd(200));
-            // one fresh page per dispatch
-            let mut tf = 0.0; let mut tw = 0.0;
-            for i in 0..200u32 { tf += run(mib(600) + i * 4096, 1, 64); }
-            for i in 0..200u32 { tw += run(mib(600) + i * 4096, 1, 64); }
-            step("200 dispatches, one fresh page each", tf);
-            println!("per dispatch: fresh page {:.1} us, touched page {:.1} us", tf * 5.0, tw * 5.0);
-        }
+        "lazytest" => println!("lazytest is a Metal-only experiment (no-copy buffer page commit); not part of the ROCm port"),
         "kvprune" => {
             // dev: what does evicting far keys of the full-attention layers cost? Prefill the prompt, decode -n tokens with the
             // whole cache (the reference), then decode the same tokens again with only a share of the far keys kept.

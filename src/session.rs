@@ -4,7 +4,7 @@ use crate::engine::Engine;
 use crate::metal::CmdBuf;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::MTLCommandBuffer;
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,17 @@ impl<'a> Session<'a> {
         let eng = self.eng;
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
+        let dump = std::env::var("INK_DUMP_TOKENS").is_ok();
+        if std::env::var("INK_DUMP_LOGITS").is_ok() {
+            let lg = eng.logits();
+            let mut idx: Vec<usize> = (0..lg.len()).collect();
+            idx.sort_unstable_by(|&a, &b| lg[b].partial_cmp(&lg[a]).unwrap());
+            let top: Vec<String> = idx.iter().take(8).map(|&i| format!("{i}:{:.4}", lg[i])).collect();
+            eprintln!("[logits] n={} min={:.4} max={:.4} top8 {}", lg.len(), lg.iter().cloned().fold(f32::INFINITY, f32::min),
+                      lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max), top.join(" "));
+        }
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        if dump { eprintln!("[tok] {}", tok); }
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
         if sampler.greedy() {
@@ -121,6 +131,7 @@ impl<'a> Session<'a> {
                 eng.step(self.n_past, true, false).waitUntilCompleted();
                 self.n_past += 1;
                 tok = sampler.sample(eng.logits());
+                if dump { eprintln!("[tok] {}", tok); }
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
             }

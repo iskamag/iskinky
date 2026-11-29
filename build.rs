@@ -1,0 +1,23 @@
+//! Compile the HIP kernels (generated from the Metal sources by hip/gen.py) into a shared object
+//! and hand its path to the binary, which resolves the kernels with hipGetFuncBySymbol.
+use std::process::Command;
+
+fn main() {
+    let hip = std::path::Path::new("src/kernels.hip");
+    println!("cargo:rerun-if-changed=src/kernels.hip");
+    println!("cargo:rerun-if-changed=../hip/msl_compat.h");
+    println!("cargo:rerun-if-changed=src/hip_gemm.hip");
+    let out = std::env::var("OUT_DIR").unwrap();
+    let so = format!("{out}/libinkling_kernels.so");
+    let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
+    let mut cmd = Command::new(std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".into()));
+    cmd.arg(format!("--offload-arch={arch}")).args(["-O3", "-shared", "-fPIC", "-I", "../hip", "-I", "/opt/rocm/include"])
+        .arg("src/hip_gemm.hip").args(["-o", &so]);
+    println!("cargo:warning=building HIP kernels for {arch}");
+    let st = cmd.status().expect("hipcc not found (set HIPCC or run inside the rocm image)");
+    assert!(st.success(), "hipcc failed to build the kernels");
+    println!("cargo:rustc-env=INK_KERNELS_SO={so}");
+    // link the HIP runtime and load it at run time without LD_LIBRARY_PATH gymnastics
+    println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
+}

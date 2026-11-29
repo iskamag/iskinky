@@ -13,7 +13,7 @@ use crate::batch::{BatchEngine, PagedKvPool, KV_BLK, SWA_RING_BLKS};
 use crate::engine::*;
 use crate::metal::*;
 use crate::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLDevice};
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -105,6 +105,20 @@ struct RusageInfoV4 {
     ri_runnable_time: u64,
 }
 
+#[cfg(not(target_os = "macos"))]
+unsafe fn proc_pid_rusage(_pid: libc::c_int, _flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int {
+    // Linux stand-in: report the resident set size instead of Darwin's physical footprint ledger.
+    let mut resident: u64 = 0;
+    if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
+        if let Some(v) = s.split_whitespace().nth(1) { resident = v.parse::<u64>().unwrap_or(0) * 4096; }
+    }
+    let info = buffer as *mut RusageInfoV4;
+    (*info).ri_phys_footprint = resident;
+    (*info).ri_lifetime_max_phys_footprint = resident;
+    0
+}
+
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::c_void) -> libc::c_int;
 }
@@ -139,7 +153,7 @@ fn open_nocache_temp_file(tag: &str) -> Result<File, String> {
         .truncate(true)
         .open(&path)
         .map_err(|e| format!("open nocache temp file {}: {e}", path.display()))?;
-    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), crate::hip::F_NOCACHE, 1) };
     let _ = std::fs::remove_file(&path); // immediately unlinked: guaranteed cleanup on exit/crash
     if rc < 0 {
         return Err(format!("fcntl(F_NOCACHE) failed on {}", path.display()));
