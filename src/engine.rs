@@ -647,7 +647,11 @@ impl Engine {
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
-            sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            // the last split of each kv group fuses the combine + output gate into `k_attn`; a separate
+            // `k_attn_combine` dispatch per layer execution (48/token, 4.3 us) is pure dispatch count.
+            // `INK_FUSE_COMB=0` brings the separate pass back (it sums the partials in a different order).
+            sep_comb: matches!(std::env::var("INK_FUSE_COMB").as_deref(), Ok("0")),
+            sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
