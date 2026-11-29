@@ -1,0 +1,13 @@
+# instructions retired in the inner loop of kgemm<fmt,NP,MP>, counted from the gfx1030 ISA
+# (hipcc --offload-arch=gfx1030 -O3 -S). One loop body = one 32-k block per lane;
+# MACs per body = 32*NP*MP.  'exact' = the dot-instruction count equals NP*MP*PER(fmt),
+# so the extracted body really is one block (otherwise the compiler restructured it).
+variant tile dot_instrs_in_body expected instr_per_block MAC_per_instr instr_per_weight lds_ops exact
+a2 f16 pk_fma          4x8    128   512      229      4.47      1.79   12 NO(128)
+a2 f16 pk_fma          4x4     64   256      125      4.10      0.98    8 NO(64)
+b  int4->f16 pk_fma    4x8    512   512     1097      0.93      8.57   42 yes
+b  int4->f16 pk_fma    4x4    256   256      655      0.78      5.12   24 yes
+b  int4->f16 pk_fma    2x4    128   128      355      0.72      5.55   21 yes
+d1 q4_0 dot8           4x8    128   128      293      3.49      2.29   18 yes
+d1 q4_0 dot8           4x4     64    64      168      3.05      1.31   12 yes
+d1 q4_0 dot8           2x4     32    32       99      2.59      1.55    9 yes
