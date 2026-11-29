@@ -255,6 +255,7 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
         float sumf[DMV_NR] = {};
         const float * x = A + S.in_off;
         if (nr == DMV_NR) mv_dot<DMV_NR>(S, wp, x, xq, xd, lane, sumf);
+        else if (nr == 4) mv_dot<4>(S, wp, x, xq, xd, lane, sumf);
         else mv_dot<2>(S, wp, x, xq, xd, lane, sumf);
         if (S.epi == 2) {
             // fp16 output, rows (row0, row0+1) and (row0+2, row0+3) as half2 pairs

@@ -1900,8 +1900,18 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card
-            let nr: u32 = if strict || s.nrows >= 16384 { 8 } else { 2 };
+            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card.
+            // A Q8_0 segment also stages its activation vector as int8 once per workgroup, so 4 rows/wave
+            // amortises that staging over twice the rows of the 2-row setting the Q4_K segments use
+            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
+            // INK_MV_NR forces one value for every segment (dev knob for that sweep).
+            let nr: u32 = match std::env::var("INK_MV_NR").ok().and_then(|v| v.parse().ok()) {
+                Some(v) if !strict => v,
+                _ if strict => 8,
+                _ if s.wtype == T_Q8_0 || s.wtype == T_BF16 => 4,
+                _ if s.nrows >= 16384 => 8,
+                _ => 2,
+            };
             a.seg[i].pad[0] = if strict { 0 } else { nr };      // 0 = the kernel's default (8)
             tg += s.nrows.div_ceil(4 * nr);
         }
