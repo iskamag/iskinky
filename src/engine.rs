@@ -592,10 +592,9 @@ impl Engine {
                 cm.adopt_partial(&gpu, &ts, gpu.stream());
             }
             let n_both = layers.iter().filter(|l| cm.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both).count();
-            let n_half = layers.iter().filter(|l| matches!(cm.sides(l.gu.off, l.dn.off), crate::cpu_moe::MoeSide::Gu | crate::cpu_moe::MoeSide::Dn)).count();
             eprintln!(
-                "[inkling] CPU MoE: {} layer(s) with both expert tensors in host RAM + {} with one, of {} ({} threads, mode {:?})",
-                n_both, n_half, N_PHYS, cm.nthreads(), cm.mode()
+                "[inkling] CPU MoE: {} of {} layers with their expert FFN on the CPU ({} threads, mode {:?})",
+                n_both, N_PHYS, cm.nthreads(), cm.mode()
             );
             if std::env::var("INK_CPU_MOE_TRACE").is_ok() {
                 for (i, l) in layers.iter().enumerate() {
@@ -2151,8 +2150,8 @@ impl Engine {
         } else {
             self.cpu_moe.borrow().as_ref().map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off))
         };
-        if cpu_side != crate::cpu_moe::MoeSide::None {
-            self.moe_cpu(e, &ma, cpu_side, l);
+        if cpu_side == crate::cpu_moe::MoeSide::Both {
+            self.moe_cpu(e, &ma, l);
         } else if moe_lora {
             let p_ref = self.persona.borrow();
             let p = p_ref.as_ref().unwrap();
@@ -2181,20 +2180,12 @@ impl Engine {
         out
     }
 
-    /// The expert FFN of one decode step on the CPU (see `cpu_moe`), for whichever halves of the layer
-    /// have their weights in pinned host memory:
-    ///
-    ///   Both  the whole branch here; the GPU only does the short-conv epilogue + residual (`k_postconv_b`
-    ///         and `k_state_upd`, the pair the batched path uses) so the conv state never leaves the device;
-    ///   Gu    gate/up + SiTU here, the down projection on the GPU from VRAM (its weights never leave it);
-    ///   Dn    gate/up on the GPU from VRAM, the down projection here.
-    ///
-    /// Either way the tiered tensor is read from host RAM by a CPU core instead of being streamed over PCIe
-    /// by a kernel: ~19 GB/s over the bus against ~32 GB/s from the memory controllers.
-    fn moe_cpu(&self, e: &Enc, ma: &MoeArgs, side: crate::cpu_moe::MoeSide, l: &Layer) {
+    /// The expert FFN of one decode step on the CPU (see `cpu_moe`): the branch itself runs on the host
+    /// and the GPU only does the short-conv epilogue and the residual (`k_postconv_b` + `k_state_upd`,
+    /// the pair the batched path already uses), so the conv state never leaves the device. This issues no
+    /// GPU expert dispatch of its own: the geometry of `k_moe_gu`/`k_moe_down` lives in `layer` alone.
+    fn moe_cpu(&self, e: &Enc, ma: &MoeArgs, l: &Layer) {
         let ar = self.ar;
-        let (x_off, sel_off) = (ma.x_off, ma.sel_off);
-        let (res_off, out_off, cs_off, convw_off) = (ma.res_off, ma.out_off, ma.cs_off, ma.convw_off);
         let gu_row = l.gu.row_bytes as usize;
         let dn_row = l.dn.row_bytes as usize;
         let dn_q8 = l.dn.ty == T_Q8_0;
@@ -2202,90 +2193,17 @@ impl Engine {
         let act = self.act.borrow();
         let arena = act.dev_ptr();
         let yd = unsafe { (arena as *mut u8).add(ar.act as usize * 4) };
-        // INK_CPU_MOE_CHECK: run the two GPU kernels for this layer too and compare (full-branch layers only)
-        let check = side == crate::cpu_moe::MoeSide::Both && std::env::var("INK_CPU_MOE_CHECK").is_ok();
-        let mut ref_y: Vec<f32> = Vec::new();
-        if check {
-            let csp = self.cs.dev_ptr();
-            let mut cs_before = vec![0.0f32; 3 * E];
-            unsafe {
-                crate::cpu_moe::dev_to_host(stream, (csp as *const u8).add(cs_off as usize * 4), &mut cs_before);
-                self.moe_gpu_experts(e, ma);
-                ref_y.resize(E, 0.0);
-                crate::cpu_moe::dev_to_host(stream, (arena as *const u8).add(out_off as usize * 4), &mut ref_y);
-                crate::cpu_moe::host_to_dev(stream, (csp as *mut u8).add(cs_off as usize * 4), &cs_before);
-            }
-        }
-        {
-            let mut cm = self.cpu_moe.borrow_mut();
-            let cm = cm.as_mut().unwrap();
-            match side {
-                crate::cpu_moe::MoeSide::Both => {
-                    // the host addresses, which for an adopted half-tiered layer is our own copy of the tensor
-                    let (gp, dp) = cm.expert_ptrs(l.gu.off, l.dn.off).unwrap();
-                    let y = cm.layer(stream, arena, x_off, sel_off, gp, gu_row, dp, dn_row, dn_q8, ma.beta, ma.lbeta);
-                    unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
-                    self.moe_postconv(e, ma);
-                }
-                crate::cpu_moe::MoeSide::Gu => {
-                    let mut ref_act: Vec<f32> = Vec::new();
-                    if std::env::var("INK_CPU_MOE_CHECK").is_ok() {
-                        // the GPU's gate/up for the same layer, to compare the CPU intermediate against
-                        self.go(e, C_GU, "k_moe_gu", ma, (FF / 4, TOPK, 1), 128);
-                        ref_act.resize(TOPK * FF, 0.0);
-                        unsafe { crate::cpu_moe::dev_to_host(stream, (arena as *const u8).add(ar.act as usize * 4), &mut ref_act) };
-                    }
-                    let a = cm.layer_gu(stream, arena, x_off, sel_off, l.gu.off as usize, gu_row, ma.beta, ma.lbeta);
-                    if !ref_act.is_empty() {
-                        let (mut mx, mut scale) = (0.0f32, 0.0f32);
-                        for i in 0..TOPK * FF {
-                            mx = mx.max((a[i] - ref_act[i]).abs());
-                            scale = scale.max(ref_act[i].abs());
-                        }
-                        eprintln!("[cpu_moe check gu] max |cpu - gpu| = {mx:.3e} over |act|max {scale:.3} (rel {:.2e})", mx / scale.max(1e-9));
-                    }
-                    unsafe { crate::cpu_moe::upload(stream, yd, a.as_ptr(), a.len() * 4) };
-                    // the down projection stays on the GPU (device-resident dn); this dispatch must keep the
-                    // geometry of the matching call in `layer` above
-                    self.go(e, C_DOWN, "k_moe_down", ma, (E / 32, 1, 1), 128);
-                }
-                crate::cpu_moe::MoeSide::Dn => {
-                    // gate/up on the GPU (device-resident gu) fills act, then the down projection runs here
-                    self.go(e, C_GU, "k_moe_gu", ma, (FF / 4, TOPK, 1), 128);
-                    let y = cm.layer_dn(stream, arena, ma.act_off, sel_off, l.dn.off as usize, dn_row, dn_q8);
-                    unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
-                    self.moe_postconv(e, ma);
-                }
-                crate::cpu_moe::MoeSide::None => unreachable!(),
-            }
-        }
-        if check && !ref_y.is_empty() {
-            let mut got = vec![0.0f32; E];
-            unsafe { crate::cpu_moe::dev_to_host(stream, (arena as *const u8).add(out_off as usize * 4), &mut got) };
-            let (mut mx, mut scale) = (0.0f32, 0.0f32);
-            for i in 0..E {
-                mx = mx.max((got[i] - ref_y[i]).abs());
-                scale = scale.max(ref_y[i].abs());
-            }
-            eprintln!("[cpu_moe check] out {out_off}: max |cpu - gpu| = {mx:.3e} over |y|max {scale:.3} (rel {:.2e})", mx / scale.max(1e-9));
-        }
-        let _ = (res_off, convw_off);
-    }
-
-    /// The short-conv post-epilogue plus the conv-state update that consumes the expert sum in the arena
-    /// (the tail `k_moe_down` would have run), so the conv state stays on the device.
-    fn moe_postconv(&self, e: &Enc, ma: &MoeArgs) {
-        let ar = self.ar;
+        let mut cm = self.cpu_moe.borrow_mut();
+        let cm = cm.as_mut().unwrap();
+        // the host addresses (for an adopted half-tiered layer that is our own copy of the tensor)
+        let (gp, dp) = cm.expert_ptrs(l.gu.off, l.dn.off).unwrap();
+        let y = cm.layer(stream, arena, ma.x_off, ma.sel_off, gp, gu_row, dp, dn_row, dn_q8, ma.beta, ma.lbeta);
+        unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
+        drop(cm);
         let cv = ConvBArgs { y_off: ar.act, ldy: E as u32, res_off: ma.res_off as u32, out_off: ma.out_off, cs_off: ma.cs_off, convw_off: ma.convw_off, has_res: 1, pad: 0 };
         self.go(e, C_DOWN, "k_postconv_b", &cv, (E / 256, 1, 1), 256);
         let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off: ma.cs_off, nch: E as u32, t: 1, pad: [0; 3] };
         self.go(e, C_DOWN, "k_state_upd", &su, (E / 256, 1, 1), 256);
-    }
-
-    /// The two GPU expert kernels for one layer (the reference of INK_CPU_MOE_CHECK; geometry as in `layer`).
-    fn moe_gpu_experts(&self, e: &Enc, ma: &MoeArgs) {
-        self.go(e, C_GU, "k_moe_gu", ma, (FF / 4, TOPK, 1), 128);
-        self.go(e, C_DOWN, "k_moe_down", ma, (E / 32, 1, 1), 128);
     }
 
     // ======================================================================== batched prefill

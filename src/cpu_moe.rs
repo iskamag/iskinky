@@ -777,14 +777,17 @@ pub enum Mode {
 }
 
 /// What to do with a layer that has only one of its two expert tensors in host RAM.
+///
+/// Splitting such a layer across both engines (host half here, the other half on the GPU) measured
+/// ~+1.5 tok/s, but it has to issue the k_moe_down dispatch itself, and that geometry now depends on
+/// `MoeArgs::pad[0]` / `strict_parity` in `Engine::layer`. Two sources for one launch is how a tree ends
+/// up 20x slow, so it is not here: this module issues no GPU expert dispatch of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Partial {
-    /// leave that layer on the GPU
+    /// leave that layer on the GPU (default: exactly the behaviour before this was added)
     Off,
     /// run its whole FFN here, after copying the missing tensor to host RAM at load (~380 MiB, one tensor)
     Adopt,
-    /// split it: the host half here, the other half on the GPU (needs the GPU dispatch geometry below)
-    Half,
 }
 
 /// Which halves of a layer's expert FFN the CPU can take (see `CpuMoe::sides`).
@@ -794,10 +797,6 @@ pub enum MoeSide {
     None,
     /// both are host-resident: the whole FFN runs here
     Both,
-    /// only `gu` is host-resident: gate/up + SiTU here, the down projection on the GPU (from VRAM)
-    Gu,
-    /// only `dn` is host-resident: the gate/up on the GPU (from VRAM), the down projection here
-    Dn,
 }
 
 pub struct CpuMoe {
@@ -880,7 +879,6 @@ impl CpuMoe {
             // whole-FFN `adopt` variant measured a wash, so neither belongs in the default path.
             partial: match std::env::var("INK_CPU_MOE_PARTIAL").ok().as_deref() {
                 Some("adopt") => Partial::Adopt,
-                Some("half") => Partial::Half,
                 _ => Partial::Off,
             },
             ran: 0,
@@ -915,8 +913,6 @@ impl CpuMoe {
     pub fn sides(&self, gu: u64, dn: u64) -> MoeSide {
         match (self.host_ptr(gu), self.host_ptr(dn), self.partial) {
             (Some(_), Some(_), _) => MoeSide::Both,
-            (Some(_), None, Partial::Half) => MoeSide::Gu,
-            (None, Some(_), Partial::Half) => MoeSide::Dn,
             _ => MoeSide::None,
         }
     }
