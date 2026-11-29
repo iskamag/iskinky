@@ -8,7 +8,7 @@
 //
 // Covered: k_mv's Q8_0 dot (int8-activation/sdot4), k_embed's Q8_0 row, deq16 for Q8_0/IQ4_NL/IQ4_XS
 // (the prefill dequantizer), k_moe_gu's IQ4_XS dot and k_moe_down's IQ4_NL dot.
-#include "kernels.hip"
+#include "hip_gemm.hip"   // also brings the Hip4 int8 prefill GEMMs (k_quant8/k_gemm_q/k_moe_gemm_q)
 #include <vector>
 #include <cstdio>
 #include <cstring>
@@ -433,7 +433,139 @@ static bool test_moe_down(uint dn_type, uint nr, uint pad1) {
     return ok;
 }
 
+
+// ================================================================================================
+// int8 prefill GEMM: k_quant8 + k_gemm_q (dense) + k_moe_gemm_q (experts, gate+up and down).
+// Reference: double-precision dot of the SAME quantized bytes (deq_ref) against the int8 activation
+// values the quantiser produces, so a packing bug cannot hide behind a tolerance.
+
+// quantise one [rows][k] f32 slab exactly as k_quant8 does; returns int8 codes + per-32 scales
+static void quant8_ref(const std::vector<float> & x, uint rows, uint k, std::vector<signed char> & q, std::vector<float> & d) {
+    q.assign((size_t) rows * k, 0); d.assign((size_t) rows * (k / 32), 0.0f);
+    for (uint r = 0; r < rows; r++) for (uint b = 0; b < k / 32; b++) {
+        float mx = 0;
+        for (uint i = 0; i < 32; i++) mx = std::max(mx, fabsf(x[(size_t) r * k + b * 32 + i]));
+        const float inv = mx > 0 ? 127.0f / mx : 0.0f;
+        d[(size_t) r * (k / 32) + b] = mx > 0 ? mx / 127.0f : 0.0f;
+        for (uint i = 0; i < 32; i++) q[(size_t) r * k + b * 32 + i] = (signed char) std::min(std::max((int) lrintf(x[(size_t) r * k + b * 32 + i] * inv), -127), 127);
+    }
+}
+
+static bool test_gemm_q(uint wtype) {
+    const uint ROWS = 128, K = 256, T = 32;
+    const uint rb = wtype == 8 ? 34 * K / 32 : (wtype == 20 ? 18 * K / 32 : 136 * K / 256);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) ROWS * K);
+    for (uint r = 0; r < ROWS; r++) deq_ref(rows.data() + (size_t) r * rb, wtype, K, &wd[(size_t) r * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    std::vector<signed char> qx; std::vector<float> dx;
+    quant8_ref(x, T, K, qx, dx);
+
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc((size_t) (T * ROWS + 64) * 4);
+    void * dQ = dev_alloc((size_t) T * K), * dQS = dev_alloc((size_t) T * (K / 32) * 4);
+    void * dArg = dev_alloc(sizeof(QGemmArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dQ, qx.data(), (size_t) T * K, hipMemcpyHostToDevice);
+    hipMemcpy(dQS, dx.data(), (size_t) T * (K / 32) * 4, hipMemcpyHostToDevice);
+    hipMemset(dA, 0, (size_t) (T * ROWS + 64) * 4);
+    QGemmArgs a = {};
+    a.nseg = 1; a.t = T;
+    a.seg[0] = QSeg { 0, 0, rb, wtype, ROWS, K, 0, 0, 0, 0, ROWS, 0 };
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+
+    void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_gemm_q), ROWS / 64, (T + 31) / 32, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_gemm_q type %u: launch failed\n", wtype); return false; }
+    std::vector<float> got((size_t) T * ROWS);
+    hipMemcpy(got.data(), dA, got.size() * 4, hipMemcpyDeviceToHost);
+    std::vector<double> ref(got.size(), 0.0);
+    for (uint t = 0; t < T; t++) for (uint r = 0; r < ROWS; r++) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t) r * K + k] * (double) dx[(size_t) t * (K / 32) + k / 32] * (double) qx[(size_t) t * K + k];
+        ref[(size_t) t * ROWS + r] = s;
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_gemm_q type %u (int8 x int8, 2 row tiles)", wtype);
+    report(buf, rel_err(got.data(), ref.data(), got.size()), 3e-6, ok);
+    hipFree(dW); hipFree(dA); hipFree(dQ); hipFree(dQS); hipFree(dArg);
+    return ok;
+}
+
+// gate+up (situ) and down through k_moe_gemm_q, real FF/E geometry, one expert, one tile
+static bool test_moe_q(uint wtype, uint situ, uint cnt) {
+    const uint K = situ ? E : FF, ROWS = situ ? 2 * FF : E, T = 8;
+    const uint rb = wtype == 8 ? 34 * K / 32 : (wtype == 20 ? 18 * K / 32 : 136 * K / 256);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) ROWS * K);
+    for (uint r = 0; r < ROWS; r++) deq_ref(rows.data() + (size_t) r * rb, wtype, K, &wd[(size_t) r * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    std::vector<signed char> qx; std::vector<float> dx;
+    quant8_ref(x, T, K, qx, dx);
+
+    // arena: [ntiles | tiles | perm | out]
+    const uint A_NT = 0, A_TL = 4, A_PM = 4 + 8, A_OUT = 4 + 8 + 32;
+    const uint out_rows = situ ? cnt : cnt, ldo = situ ? FF : E;
+    const size_t arena = A_OUT + (size_t) out_rows * ldo + 64;
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4);
+    void * dQ = dev_alloc((size_t) T * K), * dQS = dev_alloc((size_t) T * (K / 32) * 4);
+    void * dArg = dev_alloc(sizeof(QMoeArgs));
+    hipMemset(dA, 0, arena * 4);
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dQ, qx.data(), (size_t) T * K, hipMemcpyHostToDevice);
+    hipMemcpy(dQS, dx.data(), (size_t) T * (K / 32) * 4, hipMemcpyHostToDevice);
+    uint nt = 1, tl[4] = { 0, 0, cnt, 0 };
+    std::vector<uint> pm(cnt);                       // one permutation entry per staged assignment
+    for (uint i = 0; i < cnt; i++) pm[i] = (i * 5) % T;
+    hipMemcpy((char *) dA + A_NT * 4, &nt, 4, hipMemcpyHostToDevice);
+    hipMemcpy((char *) dA + A_TL * 4, tl, 16, hipMemcpyHostToDevice);
+    hipMemcpy((char *) dA + A_PM * 4, pm.data(), cnt * 4, hipMemcpyHostToDevice);
+    QMoeArgs a = {};
+    const ulong wa = (ulong) dW;                       // the MoE kernels take the weight base as a raw address
+    a.w_lo = (uint) (wa & 0xFFFFFFFFull); a.w_hi = (uint) (wa >> 32);
+    a.expert_bytes = (uint) rows.size(); a.row_bytes = rb; a.wtype = wtype; a.nrows = ROWS; a.k = K;
+    a.q_off = 0; a.s_off = 0; a.gather = 1; a.perm_off = A_PM; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+    a.out_off = A_OUT; a.ldo = ldo; a.situ = situ; a.beta = 4.0f; a.lbeta = 4.0f;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+    const uint gx = situ ? FF / 32 : E / 64;
+    printf("      [probe] type %u situ %u cnt %u gx %u K %u rows %u ldo %u arena %zu dW %zu\n",
+           wtype, situ, cnt, gx, K, ROWS, ldo, arena * 4, rows.size());
+    hipModuleLaunchKernel(fn((const void *) k_moe_gemm_q), gx, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_gemm_q type %u situ %u: launch failed\n", wtype, situ); return false; }
+    std::vector<float> got((size_t) cnt * ldo);
+    hipMemcpy(got.data(), (char *) dA + A_OUT * 4, got.size() * 4, hipMemcpyDeviceToHost);
+
+    auto dot = [&](uint trow, uint r) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t) r * K + k] * (double) dx[(size_t) trow * (K / 32) + k / 32] * (double) qx[(size_t) trow * K + k];
+        return s;
+    };
+    auto sigm = [](double v) { return 1.0 / (1.0 + exp(-v)); };
+    std::vector<double> ref(got.size(), 0.0);
+    for (uint asg = 0; asg < cnt; asg++) {
+        const uint trow = pm[asg];
+        if (situ) {
+            for (uint c = 0; c < FF; c++) {
+                const double g = dot(trow, c), u = dot(trow, FF + c);
+                ref[(size_t) asg * FF + c] = 4.0 * tanh(g / 4.0) * sigm(g) * (4.0 * tanh(u / 4.0));
+            }
+        } else {
+            for (uint c = 0; c < E; c++) ref[(size_t) asg * ldo + c] = dot(trow, c);
+        }
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_gemm_q %s type %u (cnt %u)", situ ? "gate+up+SiTU" : "down", wtype, cnt);
+    report(buf, rel_err(got.data(), ref.data(), got.size()), situ ? 3e-5 : 3e-6, ok);
+    hipFree(dW); hipFree(dA); hipFree(dQ); hipFree(dQS); hipFree(dArg);
+    return ok;
+}
+
 int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
     printf("device: %s (%d CUs)\n", prop.name, prop.multiProcessorCount);
     bool ok = true;
@@ -452,6 +584,14 @@ int main() {
     ok &= test_moe_down(20, 4, 0);           // IQ4_NL, default: 4 rows/wave + int8 activations
     ok &= test_moe_down(20, 8, 1);           // IQ4_NL, INK_STRICT_PARITY: 8 rows/wave + fp32 activations
     ok &= test_moe_down(20, 8, 0);           // IQ4_NL, 8 rows/wave + int8 activations
+    printf("\nint8 prefill GEMM (k_quant8 + k_gemm_q / k_moe_gemm_q)\n");
+    ok &= test_gemm_q(8);
+    ok &= test_gemm_q(20);
+    ok &= test_gemm_q(23);
+    ok &= test_moe_q(20, 0, 5);              // IQ4_NL down
+    ok &= test_moe_q(8, 0, 32);              // Q8_0 down through the same kernel
+    ok &= test_moe_q(23, 1, 5);              // IQ4_XS gate+up + SiTU, a 5-assignment tile
+    ok &= test_moe_q(23, 1, 32);             // ... a full 32-assignment tile
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
 }

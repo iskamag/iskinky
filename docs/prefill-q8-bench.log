@@ -1,0 +1,7 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 32.00s
+chunk  256 deq16  prompt  1333 tok:   4358.3 ms    305.9 tok/s | decode   32 tok:    536.4 ms   59.66 tok/s
+chunk  256 int8   prompt  1333 tok:  10646.9 ms    125.2 tok/s | decode   32 tok:    532.6 ms   60.08 tok/s
+chunk  512 deq16  prompt  1333 tok:   3602.9 ms    370.0 tok/s | decode   32 tok:    540.8 ms   59.17 tok/s
+chunk  512 int8   prompt  1333 tok:   8648.3 ms    154.1 tok/s | decode   32 tok:    541.5 ms   59.10 tok/s
+chunk 1024 deq16  prompt  1333 tok:   3736.4 ms    356.8 tok/s | decode   32 tok:    555.0 ms   57.66 tok/s
+chunk 1024 int8   prompt  1333 tok:   7911.9 ms    168.5 tok/s | decode   32 tok:    555.7 ms   57.59 tok/s

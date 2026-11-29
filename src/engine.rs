@@ -204,6 +204,21 @@ pub(crate) struct CtrlGfArgs { pub t: u32, pub njobs: u32, pub pad: [u32; 2], pu
 pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+/// int8 prefill GEMM (k_gemm_q): the same segments, but the activation slab is int8 + per-32-block scales
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32,
+              q_in: u32, s_in: u32, out_off: u32, ldo: u32, wsrc: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QGemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [QSeg; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QMoeArgs {
+    w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, q_off: u32, s_off: u32,
+    gather: u32, perm_off: u32, tiles_off: u32, ntiles_off: u32, out_off: u32, ldo: u32, situ: u32, pad: u32,
+    beta: f32, lbeta: f32, pad2: [f32; 2],
+}
+/// f32 rows -> int8 + one fp32 scale per 32 values (k_quant8), the quantiser hip_dec.hip's int8 dots use
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuantArgs { src_off: u32, src_stride: u32, rows: u32, k: u32, dst_off: u32, dst_stride: u32, s_off: u32, s_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeGemmArgs {
     w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
@@ -423,6 +438,11 @@ pub struct Engine {
     pub cpu_moe: std::cell::RefCell<Option<crate::cpu_moe::CpuMoe>>,
     /// fp16 staging for the rocBLAS prefill path: the dequantized weight tile and the activation tile
     xg: std::cell::RefCell<Option<Buf>>, wg: std::cell::RefCell<Option<Buf>>,
+    /// int8 staging for the fused prefill GEMM (k_quant8 + k_gemm_q / k_moe_gemm_q): the quantised
+    /// activation slabs and their per-32-block scales
+    qg: std::cell::RefCell<Option<Buf>>, qsg: std::cell::RefCell<Option<Buf>>,
+    /// int8 prefill GEMMs are the default; INK_PF_DEQ=1 (or INK_STRICT_PARITY=1) keeps the deq16 path
+    pf_q8: bool,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -652,12 +672,19 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), wg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), wg: Default::default(), qg: Default::default(), qsg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
+            // the fused int8 GEMM (k_gemm_q) is the prefill default; INK_PF_DEQ=1 restores the deq16
+            // fp16 path, and INK_STRICT_PARITY=1 keeps it too (the int8 activation quantisation has a
+            // ~3e-3 error, the same trade-off the decode side resolves with its own strict setting).
+            // opt-in: int8 prefill activations shift the logits by ~0.3 and one greedy gate was seen to
+            // flip (docs/prefill-q8-gemm.md), so the exact deq16 path stays the default like the decode
+            // side's INK_DN_I8. INK_PF_Q8=1 turns the fused GEMM on; INK_PF_DEQ=1 is an explicit no-op.
+            pf_q8: std::env::var("INK_PF_Q8").is_ok() && std::env::var("INK_PF_DEQ").is_err(),
             // the last split of each kv group fuses the combine + output gate into `k_attn`; a separate
             // `k_attn_combine` dispatch per layer execution (48/token, 4.3 us) is pure dispatch count.
             // `INK_FUSE_COMB=0` brings the separate pass back (it sums the partials in a different order).
@@ -2299,10 +2326,100 @@ impl Engine {
             self.gemm_blas(e, segs, t);
             return;
         }
+        // ---- fused int8 path (default): 4-bit / Q8_0 segments go to k_gemm_q, anything else (bf16, Q4_K,
+        // Q5_0, split inputs) keeps the fp16 kernel, so both paths stay exercised in the same build
+        if self.pf_q8 && t >= 2 && segs.iter().any(|s| Self::q8_seg(s)) {
+            let qs: Vec<GSeg> = segs.iter().copied().filter(|s| Self::q8_seg(s)).collect();
+            let rest: Vec<GSeg> = segs.iter().copied().filter(|s| !Self::q8_seg(s)).collect();
+            self.gemm_q(e, cls, &qs, t);
+            if rest.is_empty() { return; }
+            self.gemm_f16(e, cls, &rest, t);
+            return;
+        }
+        self.gemm_f16(e, cls, segs, t);
+    }
+
+    /// segments the int8 GEMM can take: 4-bit or Q8_0 weights, a full-K row, no split input
+    fn q8_seg(s: &GSeg) -> bool { s.in2 == 0 && s.k % 64 == 0 && Self::q8_type(s.wtype) }
+    /// weight types k_gemm_q / k_moe_gemm_q expand to int8 (the rest stay on deq16 + fp16 FMA)
+    fn q8_type(ty: u32) -> bool { matches!(ty, T_Q8_0 | T_IQ4_NL | T_IQ4_XS) }
+
+    fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
         self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+    }
+
+    /// Hand the buffer slots the int8 path borrows back to their layer bindings: buffer bindings live
+    /// on the command buffer and survive a dispatch, so a kernel that reads slot 3 (K/V) or slot 4
+    /// (conv state) after a GEMM would otherwise read the int8 scratch (an illegal access on the first
+    /// prefill). Same discipline as gemm_blas's hand-back of slot 2.
+    fn rebind_base(&self, e: &Enc) {
+        if let Some(p) = self.persona.borrow().as_ref() { e.buf(&p.pb_live, 0, 1); } else { e.buf(&self.pb, 0, 1); }
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+        e.buf(&self.cs, 0, 4);
+    }
+
+    /// 128-thread int8 quantiser over a [rows][k] f32 slab of the arena (k_quant8)
+    #[allow(clippy::too_many_arguments)]
+    fn quant8(&self, e: &Enc, qg: &Buf, sgd: &Buf, a: &QuantArgs, rows: usize, k: usize) {
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(qg, 0, 3);
+        e.buf(sgd, 0, 4);
+        e.bytes(a, 5);
+        e.dispatch(((k / 32).div_ceil(128).max(1), rows, 1), 128);
+        e.barrier();
+    }
+
+    fn ensure_q_scratch(&self, qbytes: usize, sbytes: usize) {
+        let mut q = self.qg.borrow_mut();
+        if q.as_ref().map_or(true, |b| b.length() < qbytes) { *q = Some(self.gpu.buffer(qbytes.max(1 << 20))); }
+        let mut s = self.qsg.borrow_mut();
+        if s.as_ref().map_or(true, |b| b.length() < sbytes) { *s = Some(self.gpu.buffer(sbytes.max(1 << 18))); }
+    }
+
+    /// dense int8 GEMM: quantise each distinct (input, k) slab, then one k_gemm_q over the segments
+    fn gemm_q(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let mut slabs: Vec<(u32, u32, u32, u32)> = Vec::new();     // (in_off, k, q_off bytes, s_off floats)
+        let (mut qb, mut sb) = (0usize, 0usize);
+        for s in segs {
+            if slabs.iter().any(|x| x.0 == s.in_off && x.1 == s.k) { continue; }
+            slabs.push((s.in_off, s.k, qb as u32, sb as u32));
+            qb += (t * s.k as usize + 63) & !63;
+            sb += (t * (s.k as usize / 32) + 15) & !15;
+        }
+        self.ensure_q_scratch(qb, sb * 4);
+        let qg = self.qg.borrow();
+        let qg = qg.as_ref().unwrap();
+        let sgd = self.qsg.borrow();
+        let sgd = sgd.as_ref().unwrap();
+        for &(in_off, k, q_off, s_off) in slabs.iter() {
+            let a = QuantArgs { src_off: in_off, src_stride: k, rows: t as u32, k, dst_off: q_off, dst_stride: k, s_off, s_stride: k / 32 };
+            self.quant8(e, qg, sgd, &a, t, k as usize);
+        }
+        let mut a = QGemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+        let mut tiles = 0u32;
+        for (i, sg) in segs.iter().enumerate() {
+            let sl = slabs.iter().find(|x| x.0 == sg.in_off && x.1 == sg.k).unwrap();
+            a.seg[i] = QSeg { w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
+                              k: sg.k, tile_start: tiles, q_in: sl.2, s_in: sl.3, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc };
+            tiles += sg.nrows.div_ceil(64);
+        }
+        e.pso(&self.gpu.pso("k_gemm_q"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(qg, 0, 3);
+        e.buf(sgd, 0, 4);
+        e.bytes(&a, 5);
+        e.dispatch((tiles as usize, t.div_ceil(32), 1), 128);
+        e.barrier();
+        self.rebind_base(e);
     }
 
     /// fp16 weights + fp16 activations + rocBLAS gemm, one call per (segment, row block)
@@ -2768,6 +2885,49 @@ impl Engine {
                 }
                 e.barrier();
             }
+        } else if self.pf_q8 && Self::q8_type(l.gu.ty) && Self::q8_type(l.dn.ty) {
+            // int8 experts: quantise the FFN input slab, gate+up, quantise the SiTU tile, down. The two
+            // quantisations are 32-value max/127 blocks (k_quant8), so the whole expert FFN never
+            // materialises an fp16 weight, and both GEMMs are 4 MAC/instr sdot4.
+            let nass = n * TOPK;
+            let qgu = (tt as usize * E + 63) & !63;
+            let sgu = (tt as usize * (E / 32) + 15) & !15;
+            let qdn = (nass * FF + 63) & !63;
+            let sdn = (nass * (FF / 32) + 15) & !15;
+            self.ensure_q_scratch(qgu + qdn, (sgu + sdn) * 4);
+            let qg = self.qg.borrow();
+            let qg = qg.as_ref().unwrap();
+            let sgd = self.qsg.borrow();
+            let sgd = sgd.as_ref().unwrap();
+            let qa = QuantArgs { src_off: x, src_stride: es, rows: tt, k: es, dst_off: 0, dst_stride: es, s_off: 0, s_stride: es / 32 };
+            self.quant8(e, qg, sgd, &qa, tt as usize, E);
+            let gq = QMoeArgs {
+                w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32,
+                row_bytes: l.gu.row_bytes, wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, q_off: 0, s_off: 0,
+                gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.act, ldo: FF as u32,
+                situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+            };
+            self.go(e, C_GU, "k_moe_gemm_q", &gq, (FF / 32, max_tiles, 1), 128);
+            if std::env::var("INK_PF_Q8_DN").as_deref() != Ok("0") {
+            let qa = QuantArgs { src_off: b.act, src_stride: FF as u32, rows: nass as u32, k: FF as u32,
+                                 dst_off: qgu as u32, dst_stride: FF as u32, s_off: sgu as u32, s_stride: (FF / 32) as u32 };
+            self.quant8(e, qg, sgd, &qa, nass, FF);
+            let dq = QMoeArgs {
+                w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32,
+                row_bytes: l.dn.row_bytes, wtype: l.dn.ty, nrows: es, k: FF as u32, q_off: qgu as u32, s_off: sgu as u32,
+                gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.yd, ldo: es,
+                situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+            };
+            self.go(e, C_DOWN, "k_moe_gemm_q", &dq, (E / 64, max_tiles, 1), 128);
+            } else {
+                let dn = MoeGemmArgs {
+                    w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+                    wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles,
+                    ntiles_off: b.ntiles, out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+                };
+                self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);
+            }
+            self.rebind_base(e);
         } else {
         self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
         let dn = MoeGemmArgs {

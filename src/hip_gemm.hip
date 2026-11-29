@@ -222,3 +222,297 @@ extern "C" __global__ void k_moe_gemm(void * __b0, void * __b1, void * __b2, voi
         }
     }
 }
+
+// ================================================================================================
+// int8 weight x int8 activation prefill GEMM (V_DOT4_I32_I8), the fused counterpart of k_gemm /
+// k_moe_gemm.  Same tile geometry, same thread mapping, same output contract as the fp16 kernels
+// above, so a segment list can be split between them and the fallback stays bit-identical:
+//
+//   k_gemm_q      one block per (64-row tile of a segment, 32-token tile), 128 threads
+//   k_moe_gemm_q  one block per (64-row tile, entry of the expert tile list), 128 threads
+//
+// A thread keeps 8 rows x 2 tokens, but the k loop now runs `sdot4`: 8 rows x 2 tokens x 8 dwords =
+// 128 dot instructions per 32-k block for 512 MACs (4 MAC/instr; the fp16 kernel needs ~2.2
+// instructions per MAC because it converts every half to fp32 first).  Weights are expanded to int8
+// once per tile through the 16-entry IQ4 codebook (2 v_perm + a byte blend per 4 nibbles) and the
+// per-32-block scale is applied to the int32 block sum, so no fp16 weight ever materialises:
+// measured 10.9 TMAC/s at K/N = 2304/2304 M=256 on this card (hip/prefillbench, variant c) against
+// ~0.3 TMAC/s for the fp16 FMA path.
+//
+// Weights and activations are int8 in LDS, 64-byte rows, swizzled in 8-byte groups (the width of one
+// uint2 read): a warp's 8 weight rows are 8 rows apart (512 B) and would all land on the same bank,
+// so the group index is XORed with the row group; the activation tile's rows are 2 apart, so its key
+// is the row.  Both make a wave's read 8 distinct 8-byte groups = no conflict.
+#define GBK8 64
+#define QNB  2                                  /* 32-k blocks per GBK8 step */
+
+// mirrors QSeg / QGemmArgs / QMoeArgs in engine.rs
+struct QSeg { uint w_lo, w_hi, row_bytes, wtype, nrows, k, tile_start, q_in, s_in, out_off, ldo, wsrc; };
+struct QGemmArgs { uint nseg, t, pad[2]; QSeg seg[10]; };
+struct QMoeArgs {
+    uint w_lo, w_hi, expert_bytes, row_bytes, wtype, nrows, k, q_off, s_off,
+         gather, perm_off, tiles_off, ntiles_off, out_off, ldo, situ, pad;
+    float beta, lbeta; float pad2[2];
+};
+
+struct QStage {
+    signed char sa[GBM * GBK8];                 /* int8 weights, 64 rows x 64 k */
+    signed char sb[GBN * GBK8];                 /* int8 activations, 32 tokens x 64 k */
+    float sad[GBM * QNB];                       /* weight block scales */
+    float sxd[GBN * QNB];                       /* activation block scales */
+    float sc[GBN * GBM];                        /* tile of the MoE GEMM (gate/up pairing) */
+};
+
+__device__ __forceinline__ uint qwoff(uint row, uint k) {
+    return row * GBK8 + ((((k >> 3) ^ ((row >> 3) & 7)) & 7) << 3) + (k & 7);
+}
+__device__ __forceinline__ uint qxoff(uint row, uint k) {
+    return row * GBK8 + ((((k >> 3) ^ (row & 7)) & 7) << 3) + (k & 7);
+}
+
+// one 32-value block of a quantized row -> 32 int8 values (scale factored out) and its scale.
+// The scale of IQ4_XS is d * (ls - 32), exactly as deq16_iq4xs computes it.
+__device__ __forceinline__ float dq8_block(const uchar * row, uint wtype, uint k0, signed char * o) {
+    if (wtype == 20) {                                        // IQ4_NL: 18 B / 32 values
+        const uchar * b = row + (k0 / 32) * 18;
+        const uchar * qs = b + 2;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
+            int lo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+            int hi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+            __builtin_memcpy(o + 4 * i, &lo, 4);
+            __builtin_memcpy(o + 16 + 4 * i, &hi, 4);
+        }
+        return (float) *(const h16 *) b;
+    }
+    if (wtype == 23) {                                        // IQ4_XS: 136 B / 256, 8 x 32
+        const uchar * b = row + (k0 / 256) * 136;
+        const uint ib = (k0 % 256) / 32;
+        const uint sl = (uint) b[4 + (ib >> 1)];
+        const uint sh = *(const ushort *) (b + 2);
+        const int ls = (int) (((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+        const uchar * qs = b + 8 + 16 * ib;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
+            int lo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+            int hi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+            __builtin_memcpy(o + 4 * i, &lo, 4);
+            __builtin_memcpy(o + 16 + 4 * i, &hi, 4);
+        }
+        return (float) *(const h16 *) b * (float) (ls - 32);
+    }
+    if (wtype == 8) {                                         // Q8_0: 34 B / 32 values
+        const uchar * b = row + (k0 / 32) * 34;
+        __builtin_memcpy(o, b + 2, 32);
+        return (float) *(const h16 *) b;
+    }
+    for (int i = 0; i < 32; i++) o[i] = 0;                    // unsupported type: caller falls back
+    return 0.0f;
+}
+
+__device__ __forceinline__ bool q8_type(uint wtype) { return wtype == 20 || wtype == 23 || wtype == 8; }
+
+// stage 32 int8 weights (one 32-value block) of `row` at column k0, and its scale
+__device__ __forceinline__ void stage_w8(QStage & S, uint row, uint h, const uchar * wrow, uint wtype, uint k0, bool valid) {
+    signed char tmp[32];
+    const float d = dq8_block(wrow, wtype, k0, tmp);
+    S.sad[row * QNB + h] = valid ? d : 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; g++) {
+        uint2 v;
+        if (valid) { v.x = *(const uint *) (tmp + 8 * g); v.y = *(const uint *) (tmp + 8 * g + 4); }
+        else { v.x = 0; v.y = 0; }
+        __builtin_memcpy(S.sa + qwoff(row, k0 + 8 * g), &v, 8);
+    }
+}
+
+// stage 16 int8 activations of one token row at column k0
+__device__ __forceinline__ void stage_x8(QStage & S, uint t, const signed char * qrow, uint k0) {
+    uint2 v;
+    __builtin_memcpy(&v, qrow + k0, 8);
+    __builtin_memcpy(S.sb + qxoff(t, k0), &v, 8);
+    __builtin_memcpy(&v, qrow + k0 + 8, 8);
+    __builtin_memcpy(S.sb + qxoff(t, k0 + 8), &v, 8);
+}
+
+// 16 scalar fp32 accumulators per thread; the int32 sum of each 32-k block is scaled and added once
+__device__ __forceinline__ void gemm_accum_q(const QStage & S, uint tid, uint live, float qacc[2][8]) {
+    const uint rg = tid % 8, tg = tid / 8;
+    const uint r0 = rg * 8, t0 = tg * 2;
+    if (t0 >= live) return;
+    const bool two = t0 + 1 < live;
+    #pragma unroll
+    for (uint h = 0; h < QNB; h++) {
+        int ia0[8], ia1[8];
+        #pragma unroll
+        for (int r = 0; r < 8; r++) { ia0[r] = 0; ia1[r] = 0; }
+        #pragma unroll
+        for (uint k4 = 0; k4 < 8; k4++) {
+            const uint kk = h * 32 + k4 * 4;
+            int x0 = 0, x1 = 0;
+            __builtin_memcpy(&x0, S.sb + qxoff(t0, kk), 4);
+            if (two) __builtin_memcpy(&x1, S.sb + qxoff(t0 + 1, kk), 4);
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int w;
+                __builtin_memcpy(&w, S.sa + qwoff(r0 + r, kk), 4);
+                ia0[r] = __builtin_amdgcn_sdot4(w, x0, ia0[r], false);
+                if (two) ia1[r] = __builtin_amdgcn_sdot4(w, x1, ia1[r], false);
+            }
+        }
+        const float xd0 = S.sxd[t0 * QNB + h];
+        const float xd1 = two ? S.sxd[(t0 + 1) * QNB + h] : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            const float wd = S.sad[(r0 + r) * QNB + h];
+            qacc[0][r] += (float) ia0[r] * wd * xd0;
+            if (two) qacc[1][r] += (float) ia1[r] * wd * xd1;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ k_gemm_q
+// Same ABI as k_gemm (0 = weights, 2 = activation arena, 5 = args) plus 3 = int8 activation slab,
+// 4 = its per-32-block scales.  q_in/s_in in a QSeg are byte/float offsets into those two.
+extern "C" __global__ void k_gemm_q(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *) __b0;
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
+    const QGemmArgs & args = *(const QGemmArgs *) __b5;
+    __shared__ QStage S;
+
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tile_start) si++;
+    const QSeg & G = args.seg[si];
+    const uint tid = threadIdx.x;
+    const uint r0 = (blockIdx.x - G.tile_start) * GBM, t0 = blockIdx.y * GBN;
+    const uint T = args.t, K = G.k;
+    const uchar * wb = (G.wsrc ? PB : W) + (ulong(G.w_hi) << 32 | G.w_lo);
+    const signed char * qb = Q + G.q_in;
+    const float * sb = QS + G.s_in;
+    const uint nb = K / 32;
+    float qacc[2][8];
+    for (int t = 0; t < 2; t++) for (int r = 0; r < 8; r++) qacc[t][r] = 0.0f;
+
+    for (uint k0 = 0; k0 < K; k0 += GBK8) {
+        const uint wr = tid / 2, wh = tid % 2;
+        const bool wvalid = (r0 + wr) < G.nrows;
+        const uchar * wrow = wb + (ulong) (wvalid ? r0 + wr : G.nrows - 1) * G.row_bytes;
+        stage_w8(S, wr, wh, wrow, G.wtype, k0 + 32 * wh, wvalid);
+        const uint xt = tid / 4, xk = (tid % 4) * 16;
+        if (t0 + xt < T) stage_x8(S, xt, qb + (ulong) (t0 + xt) * K, k0 + xk);
+        else for (int g = 0; g < 16; g++) S.sb[qxoff(xt, k0 + xk + g)] = 0;
+        if (tid < GBN * QNB) {
+            const uint t = tid / QNB, h = tid % QNB;
+            S.sxd[tid] = (t0 + t < T) ? sb[(ulong) (t0 + t) * nb + k0 / 32 + h] : 0.0f;
+        }
+        __syncthreads();
+        gemm_accum_q(S, tid, T - t0 < GBN ? T - t0 : GBN, qacc);
+        __syncthreads();
+    }
+    const uint rg = tid % 8, tg = tid / 8;
+    for (int t = 0; t < 2; t++) {
+        for (int r = 0; r < 8; r++) {
+            const uint tok = t0 + tg * 2 + t, row = r0 + rg * 8 + r;
+            if (tok < T && row < G.nrows) A[G.out_off + (ulong) tok * G.ldo + row] = qacc[t][r];
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------- k_moe_gemm_q
+extern "C" __global__ void k_moe_gemm_q(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *) __b0;
+    float * A = (float *) __b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
+    const QMoeArgs & a = *(const QMoeArgs *) __b5;
+    __shared__ QStage S;
+
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (blockIdx.y >= ntiles) return;
+    const uint * tl = (const uint *) (A + a.tiles_off) + blockIdx.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    const uint * perm = (const uint *) (A + a.perm_off);
+    const uint tid = threadIdx.x;
+    const uint i0 = blockIdx.x;
+    const uchar * ebase = (const uchar *) (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const uint wr = tid / 2;
+    const uint row = a.situ ? (wr < 32 ? i0 * 32 + wr : FF + i0 * 32 + (wr - 32)) : i0 * GBM + wr;
+    const uint nb = a.k / 32;
+
+    float qacc[2][8];
+    for (int t = 0; t < 2; t++) for (int r = 0; r < 8; r++) qacc[t][r] = 0.0f;
+
+    for (uint k0 = 0; k0 < a.k; k0 += GBK8) {
+        stage_w8(S, wr, tid % 2, ebase + (ulong) row * a.row_bytes, a.wtype, k0 + 32 * (tid % 2), true);
+        const uint xt = tid / 4, xk = (tid % 4) * 16;
+        if (xt < cnt) {
+            const uint arow = as0 + xt;
+            const uint xsrc = a.gather ? perm[arow] : arow;
+            stage_x8(S, xt, Q + a.q_off + (ulong) xsrc * a.k, k0 + xk);
+        } else for (int g = 0; g < 16; g++) S.sb[qxoff(xt, k0 + xk + g)] = 0;
+        if (tid < GBN * QNB) {
+            const uint t = tid / QNB, h = tid % QNB;
+            uint src = 0xFFFFFFFFu;
+            if (t < cnt) src = a.gather ? perm[as0 + t] : as0 + t;
+            S.sxd[tid] = (src != 0xFFFFFFFFu) ? QS[a.s_off + (ulong) src * nb + k0 / 32 + h] : 0.0f;
+        }
+        __syncthreads();
+        gemm_accum_q(S, tid, cnt, qacc);
+        __syncthreads();
+    }
+
+    const uint rg = tid % 8, tg = tid / 8;
+    if (a.situ) {
+        float * sc = S.sc;
+        for (int t = 0; t < 2; t++) {
+            const uint asg = tg * 2 + t;
+            if (asg >= GBN) continue;
+            for (int r = 0; r < 8; r++) sc[asg * GBM + rg * 8 + r] = qacc[t][r];
+        }
+        __syncthreads();
+        for (uint i = tid; i < GBN * 32; i += 128) {
+            const uint t = i / 32, col = i % 32;
+            if (t < cnt) {
+                const float gt = sc[t * GBM + col], up = sc[t * GBM + 32 + col];
+                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                A[a.out_off + (ulong) (as0 + t) * a.ldo + i0 * 32 + col] = act;
+            }
+        }
+    } else {
+        for (int t = 0; t < 2; t++) {
+            for (int r = 0; r < 8; r++) {
+                const uint asg = tg * 2 + t;
+                const uint col = i0 * GBM + rg * 8 + r;
+                if (asg < cnt) A[a.out_off + (ulong) (as0 + asg) * a.ldo + col] = qacc[t][r];
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ k_quant8
+// f32 rows of the arena -> int8 rows + one fp32 scale per 32 values, the same q8_1-style
+// quantisation hip_dec.hip uses for its int8 dots (d = max|x| / 127, round to nearest).  One thread
+// per 32-value block.
+struct QuantArgs { uint src_off, src_stride, rows, k, dst_off, dst_stride, s_off, s_stride; };
+
+extern "C" __global__ void k_quant8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const float * A = (const float *) __b2;
+    signed char * Q = (signed char *) __b3;
+    float * QS = (float *) __b4;
+    const QuantArgs & a = *(const QuantArgs *) __b5;
+    const uint b = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint r = blockIdx.y;
+    if (r >= a.rows || b >= a.k / 32) return;
+    const float * x = A + a.src_off + (ulong) r * a.src_stride + b * 32;
+    float mx = 0.0f;
+    for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(x[i]));
+    const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+    QS[a.s_off + (ulong) r * a.s_stride + b] = mx > 0.0f ? mx / 127.0f : 0.0f;
+    signed char * q = Q + a.dst_off + (ulong) r * a.dst_stride + b * 32;
+    for (int i = 0; i < 32; i++) q[i] = (signed char) min(max(__float2int_rn(x[i] * inv), -127), 127);
+}
