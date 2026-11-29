@@ -599,8 +599,12 @@ impl Engine {
                     }
                 }
             }
-            let n_host = layers.iter().filter(|l| cm.expert_ptrs(l.gu.off, l.dn.off).is_some()).count();
-            eprintln!("[inkling] CPU MoE: {} of {} layers on the host ({} threads, mode {:?})", n_host, N_PHYS, cm.nthreads(), cm.mode());
+            let n_both = layers.iter().filter(|l| cm.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both).count();
+            let n_half = layers.iter().filter(|l| matches!(cm.sides(l.gu.off, l.dn.off), crate::cpu_moe::MoeSide::Gu | crate::cpu_moe::MoeSide::Dn)).count();
+            eprintln!(
+                "[inkling] CPU MoE: {} layer(s) with both expert tensors in host RAM + {} with one, of {} ({} threads, mode {:?})",
+                n_both, n_half, N_PHYS, cm.nthreads(), cm.mode()
+            );
             if std::env::var("INK_CPU_MOE_TRACE").is_ok() {
                 for (i, l) in layers.iter().enumerate() {
                     let g = cm.sides(l.gu.off, l.dn.off);
