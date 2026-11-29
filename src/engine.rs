@@ -1477,13 +1477,13 @@ impl Engine {
 
     /// loader-only report: the weight type census and the placement plan, no step is run.
     pub fn info(&self) {
-        use crate::gguf::{type_name, type_block};
+        use crate::gguf::type_name;
         let mut census: std::collections::BTreeMap<&'static str, (usize, u64)> = Default::default();
         for t in self.g.tensors.values() {
             let e = census.entry(type_name(t.ty)).or_default();
             e.0 += 1; e.1 += t.nbytes;
         }
-        println!("model {} ({} tensors, {:.3} GiB)", self.g.file_len as f64 / 1e9, self.g.tensors.len(), self.g.file_len as f64 / (1u64 << 30) as f64);
+        println!("model {:.2} GiB, {} tensors", self.g.file_len as f64 / (1u64 << 30) as f64, self.g.tensors.len());
         for (name, (n, bytes)) in &census {
             println!("  {name:8} {n:4} tensors {:8.3} GiB", *bytes as f64 / (1u64 << 30) as f64);
         }
@@ -1501,7 +1501,6 @@ impl Engine {
                      l.kconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"),
                      l.vconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"), n(&l.gu), n(&l.dn));
         }
-        let _ = (type_block, self.n_vocab);
     }
 
     /// raw GPU read bandwidth over the mapped weights
