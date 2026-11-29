@@ -160,6 +160,17 @@ impl Buf {
             self.dirty_up.set(true);
         }
     }
+    /// Bring just one range down from the device (the sampling path reads ~800 KiB of logits, not the
+    /// whole 4.5 MiB arena) and leave nothing marked for upload: the host only reads it.
+    pub fn contents_ro_range(&self, byte_off: usize, len: usize) -> NonNull<c_void> {
+        let s = self.shadow_ptr();
+        if self.dirty_down.get() {
+            unsafe { chk(hipMemcpy((s as *mut u8).add(byte_off) as *mut c_void, (self.dev_ptr() as *const u8).add(byte_off) as *const c_void, len, HIP_MEMCPY_D2H), "contents_ro_range D2H") };
+        }
+        NonNull::new(s).unwrap()
+    }
+    /// the device copy is up to date as far as the host is concerned
+    pub fn cleared_down(&self) { self.dirty_down.set(false); }
     pub fn read_at<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
         let p = self.contents().as_ptr() as *const u8;
         unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }
@@ -284,6 +295,16 @@ impl Gpu {
             for k in kernels { g.pso(k); }
             g
         }
+    }
+
+    /// rocBLAS fp16 GEMM (f32 accumulate) for the prefill dense path: C[t][r] = sum_k B[t][k]*A[r][k]
+    pub fn hgemm(&self, w_f16: *const c_void, x_f16: *const c_void, c_f32: *mut c_void, rows: usize, tokens: usize, k: usize, ldc: usize) {
+        type F = extern "C" fn(*const c_void, *const c_void, *mut c_void, c_int, c_int, c_int, c_int, *mut c_void) -> c_int;
+        let sym = unsafe { dlsym(self.lib, c"ink_hgemm".as_ptr()) };
+        assert!(!sym.is_null(), "ink_hgemm missing from the kernel module");
+        let f: F = unsafe { std::mem::transmute(sym) };
+        let st = f(w_f16, x_f16, c_f32, rows as c_int, tokens as c_int, k as c_int, ldc as c_int, self.stream);
+        assert_eq!(st, 0, "rocblas_gemm_ex failed ({st})");
     }
 
     pub fn pso(&self, name: &str) -> Pso {

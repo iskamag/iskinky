@@ -141,6 +141,9 @@ struct AttnArgs {
     sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
+struct DeqArgs { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, rows: u32, k: u32, src_row0: u32, dst_stride: u32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
@@ -398,6 +401,8 @@ pub struct Engine {
     pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
     /// expert weights that did not fit in VRAM (pinned host memory, read over PCIe by the MoE kernels)
     pub whost: Buf,
+    /// fp16 staging for the rocBLAS prefill path: the dequantized weight tile and the activation tile
+    xg: std::cell::RefCell<Option<Buf>>, wg: std::cell::RefCell<Option<Buf>>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -575,7 +580,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, xg: Default::default(), wg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
@@ -1289,9 +1294,19 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn token_at(&self, i: usize) -> u32 {
+        let t = &self.toks;
+        let p = t.contents_ro_range(i * 4, 4);
+        unsafe { *(p.as_ptr() as *const i32) as u32 }
+    }
     pub fn logits(&self) -> &[f32] {
-        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+        // ROCm: pull only the logits range out of the arena (a whole-buffer sync would copy 4.5 MiB
+        // and re-upload it on the next launch, and the sampler reads this every token)
+        let a = self.act.borrow();
+        let off = self.ar.logits as usize * 4;
+        a.cleared_down();
+        let p = a.contents_ro_range(off, self.n_vocab * 4);
+        unsafe { std::slice::from_raw_parts((p.as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
 
     /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
@@ -2109,10 +2124,86 @@ impl Engine {
 
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        // ---- ROCm/gfx1030: rocBLAS has tuned fp16 kernels here (measured 9.8 TFLOP/s against
+        // 0.6 TFLOP/s for the hand-written FMA GEMM), so dequantize the weight tile to fp16 once and
+        // let rocBLAS do the multiply. Small batches (decode) stay on the quantized matvec.
+        if t >= 8 && std::env::var("INK_NO_BLAS").is_err() && segs.iter().all(|s| s.in2 == 0) {
+            self.gemm_blas(e, segs, t);
+            return;
+        }
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
         self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+    }
+
+    /// fp16 weights + fp16 activations + rocBLAS gemm, one call per (segment, row block)
+    fn gemm_blas(&self, e: &Enc, segs: &[GSeg], t: usize) {
+        const WROWS: usize = 4096;              // rows of fp16 weights per staging pass
+        let kmax = segs.iter().map(|s| s.k as usize).max().unwrap_or(1);
+        // scratch: one fp16 activation slab per distinct input (at most 3), and the weight tile
+        let xslab = t * kmax * 2;
+        let wbytes = WROWS * kmax * 2;
+        let need_x = 3 * xslab;
+        self.ensure_gemm_scratch(need_x, wbytes);
+        let xg = self.xg.borrow();
+        let xg = xg.as_ref().unwrap();
+        let wg = self.wg.borrow();
+        let wg = wg.as_ref().unwrap();
+        let mut converted: Vec<(u32, u32, usize)> = Vec::new();   // (in_off, k, slab)
+        let mut slab = 0usize;
+        for s in segs {
+            // activation tile -> fp16, once per (input, k)
+            let key = (s.in_off, s.k, t as u32);
+            let off = match converted.iter().find(|c| (c.0, c.1) == (s.in_off, s.k)) {
+                Some(c) => c.2,
+                None => {
+                    let o = slab.min(2) * xslab;
+                    self.tohalf_x(e, crate::engine::C_QKV, s.in_off, E, (o / 2) as u32, s.k as usize, s.k as usize, t, None, false);
+                    converted.push((s.in_off, s.k, o));
+                    slab += 1;
+                    let _ = key;
+                    o
+                }
+            };
+            let _ = off;
+        }
+        e.barrier();
+        // weights -> fp16 tile, then gemm per row block
+        let mut slab_used = 0usize;
+        for s in segs {
+            let kb = s.k as usize;
+            let xoff = converted.iter().find(|c| (c.0, c.1) == (s.in_off, s.k)).unwrap().2;
+            let mut r0 = 0usize;
+            while r0 < s.nrows as usize {
+                let rows = WROWS.min(s.nrows as usize - r0);
+                let a = DeqArgs { w_lo: s.w_lo, w_hi: s.w_hi, row_bytes: s.row_bytes, wtype: s.wtype,
+                                  rows: rows as u32, k: kb as u32, src_row0: r0 as u32, dst_stride: kb as u32 };
+                e.pso(&self.gpu.pso("k_deq_f16"));
+                e.buf(&self.w, 0, 0);
+                e.buf(&self.pb, 0, 1);
+                e.buf(wg, 0, 2);
+                e.bytes(&a, 5);
+                e.dispatch(((kb / 16).div_ceil(256).max(1), rows, 1), 256);
+                e.barrier();
+                let c = unsafe { (self.act.borrow().dev_ptr() as *mut u8).add(s.out_off as usize * 4 + r0 * 4) } as *mut std::ffi::c_void;
+                self.gpu.hgemm(wg.dev_ptr(), unsafe { (xg.dev_ptr() as *const u8).add(xoff) } as *const std::ffi::c_void,
+                               c, rows, t, kb, s.ldo as usize);
+                let _ = slab_used;
+                r0 += rows;
+            }
+        }
+        // hand buffer slot 2 back to the activation arena
+        e.buf(&self.act.borrow(), 0, 2);
+        e.barrier();
+    }
+
+    fn ensure_gemm_scratch(&self, xbytes: usize, wbytes: usize) {
+        let mut xg = self.xg.borrow_mut();
+        if xg.as_ref().map_or(true, |b| b.length() < xbytes) { *xg = Some(self.gpu.buffer(xbytes.max(1 << 20))); }
+        let mut wg = self.wg.borrow_mut();
+        if wg.as_ref().map_or(true, |b| b.length() < wbytes) { *wg = Some(self.gpu.buffer(wbytes.max(1 << 20))); }
     }
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token

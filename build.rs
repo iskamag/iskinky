@@ -11,13 +11,16 @@ fn main() {
     let so = format!("{out}/libinkling_kernels.so");
     let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
     let mut cmd = Command::new(std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".into()));
-    cmd.arg(format!("--offload-arch={arch}")).args(["-O3", "-shared", "-fPIC", "-I", "../hip", "-I", "/opt/rocm/include"])
-        .arg("src/hip_gemm.hip").args(["-o", &so]);
+    cmd.arg(format!("--offload-arch={arch}"))
+        .args(["-O3", "-shared", "-fPIC", "-I", "../hip", "-I", "/opt/rocm/include"])
+        .args(["-L", "/opt/rocm/lib", "-lrocblas", "-Wl,-rpath,/opt/rocm/lib"])
+        .arg("src/hip_prefill.hip").args(["-o", &so]);
     println!("cargo:warning=building HIP kernels for {arch}");
     let st = cmd.status().expect("hipcc not found (set HIPCC or run inside the rocm image)");
     assert!(st.success(), "hipcc failed to build the kernels");
     println!("cargo:rustc-env=INK_KERNELS_SO={so}");
     // link the HIP runtime and load it at run time without LD_LIBRARY_PATH gymnastics
     println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+    println!("cargo:rustc-link-lib=dylib=rocblas");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
 }
