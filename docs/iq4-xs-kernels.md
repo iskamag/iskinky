@@ -89,6 +89,11 @@ Proof, per `ROCM.md` (from the repo root, `gen.py` writes both outputs):
     python3 hip/gen.py src/kernels.hip src/kernels_meta.txt src/kernels.metal src/prefill.metal
     git diff --stat src/kernels.hip src/kernels_meta.txt     # empty
 
+Run the `git` half where it can read the tree: inside `inkling-rocm` the container is root and git refuses
+with "dubious ownership" (use `git -c safe.directory=/w diff ...`). `gen.py` itself only needs python3, so
+the host is the natural place. Verified both ways on this commit: empty diff on the host, and
+`REGEN_CLEAN` in the container with `safe.directory` set.
+
 and the build + gates + prefill numbers below are from the regenerated file (`hip/gemmtest/iq4test.hip`
 rebuilt against it: ALL OK, no number moved).
 
@@ -188,11 +193,12 @@ Against the Q4_K_M file, same command, same box, same lock:
 | prompt | this file | Q4_K_M | speedup |
 |---|---:|---:|---:|
 | 110 tok, chunk 256 | 271.9 - 272.5 | 103.0 / 104.3 (92.5 outlier) | **2.6x** |
-| 878 tok, chunk 1024 | 444.1 | 226.5 / 227.9 | **1.95x** |
+| 878 tok, chunk 1024 | 444.1 - 444.9 | 226.5 / 227.9 (one run 211.7) | **1.95 - 2.1x** |
 
 An earlier draft claimed 4.1x "at 878 tokens / chunk 1024" by dividing the new file's 878-token number
 by the old file's **110-token** number (430.0 / 104.5). That is not a speedup, it is two different
-prompts. Like for like the prefill win is 2.6x at 110 tokens and 1.95x at 878 -- still large, and now
+prompts. Like for like the prefill win is 2.6x at 110 tokens and 1.95-2.1x at 878 (the old file's own
+878-token runs spread 211.7-227.9 tok/s, its 1.74 GiB host tier included) -- still large, and now
 something a reader can check.
 
 After the IQ4 code moved out of the generated file (`src/hip_iq4.hip` + `gen.py` hooks, this branch's tip),
