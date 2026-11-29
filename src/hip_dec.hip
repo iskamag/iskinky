@@ -279,7 +279,41 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
 }
 
 // ------------------------------------------------------------------------------------------------
-// fused expert gate+up (Q4_K) + SiTU. One wave per 2 columns: rows i and i+1 of `gate_up` are the
+// IQ4_XS rows (136 B / 256 values, hip_dec.hip's k_moe_gu variant).
+//
+// Header: fp16 d, u16 scales_h, u8 scales_l[4], then 128 B qs. Eight 32-value sub-blocks; sub-block ib
+// is scaled by d * (ls(ib) - 32) and its 16 qs bytes hold value j in the low nibble and value j+16 in
+// the high one, both through the 16-entry codebook (see deq16_iq4xs for the layout).
+//
+// Lane l owns qs bytes 4l..4l+3 = sub-block ib = l/4, columns j = 4*(l%4)..+3, so it needs the four
+// activations x[ib*32 + j .. +3] (low nibbles) and x[ib*32 + 32/2 + j .. +3] (high nibbles): two float4
+// loads that every row of the wave reuses. Per 8 weights a row costs one 8-byte header load, one qs
+// dword, two codebook lookups and eight fp32 FMAs, i.e. ~3 instructions per weight against a 16
+// instruction/weight budget at DRAM peak (IQ4_XS is 0.531 B/weight).
+template <int NR>
+__device__ __forceinline__ void dot_iq4xs_w(const uchar * const * wp, int nb, const float * x, uint lane, float * acc) {
+    const uint ib = lane >> 2, j = (lane & 3u) << 2;
+    for (int b = 0; b < nb; b++) {
+        const float * xs = x + b * 256 + ib * 32 + j;
+        const v4f xa = *(const v4f *) xs;              // weights ib*32 + j + 0..3
+        const v4f xb = *(const v4f *) (xs + 16);       // weights ib*32 + 16 + j + 0..3
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * blk = wp[r] + b * 136;
+            const uint2 h = *(const uint2 *) blk;                          // d | scales_h, scales_l
+            const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
+            const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
+            uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
+            const float lo = dot(xa, mk_v4f(as_type<v4c>(iq4_lut16((int)(u & 0x0F0F0F0Fu)))));
+            const float hi = dot(xb, mk_v4f(as_type<v4c>(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu)))));
+            acc[r] += d * (lo + hi);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// fused expert gate+up (Q4_K or IQ4_XS) + SiTU. One wave per 2 columns: rows i and i+1 of `gate_up` are the
 // gate halves, rows FF+i and FF+i+1 the up halves; activations are read once per column pair.
 #define GU_COLS 1
 
@@ -304,7 +338,9 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
         wp[GU_COLS + c] = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
     }
     float acc[2 * GU_COLS] = {};
-    dot_q4k_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
+    // one type per tensor, so the branch is uniform across the whole dispatch
+    if (a.gu_type == 23) dot_iq4xs_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
+    else dot_q4k_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
     #pragma unroll
     for (int c = 0; c < GU_COLS; c++) {
         const float gt = simd_sum(acc[c]), up = simd_sum(acc[GU_COLS + c]);
@@ -313,7 +349,7 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
 }
 
 // ------------------------------------------------------------------------------------------------
-// expert down projection (Q8_0 / Q5_0) + top-k weighted sum + post-conv + residual.
+// expert down projection (Q8_0 / Q5_0 / IQ4_NL) + top-k weighted sum + post-conv + residual.
 // A wave owns DN_RW output rows and walks all TOPK experts x 36 32-weight blocks (288 = 9*32 items),
 // so the activation block of one (expert, block) is loaded once for DN_RW rows (the translated kernel
 // reloads it per 2 rows). Block 34 B / 22 B reads are 16-byte chunks, as in the Metal down_rows.
@@ -327,6 +363,18 @@ __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, co
         const p_c4 * q = (const p_c4 *)(bq + 2);
         #pragma unroll
         for (int i = 0; i < 8; i++) sum += dot(xv[i], mk_v4f(mk_v4c(q[i])));
+        sum *= (float)*(const h16 *)bq;
+    } else if (type == 20) {
+        // IQ4_NL: 18 B / 32 values = fp16 d + 16 packed nibbles; j and j+16 come from one qs byte
+        // (low/high nibble), and xv[i] / xv[4 + i] are the matching four activations.
+        const uchar * bq = rowp + b * 18;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+            const v4f lo = mk_v4f(as_type<v4c>(iq4_lut16((int)(u & 0x0F0F0F0Fu))));
+            const v4f hi = mk_v4f(as_type<v4c>(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu))));
+            sum += dot(xv[i], lo) + dot(xv[4 + i], hi);
+        }
         sum *= (float)*(const h16 *)bq;
     } else {
         const uchar * bq = rowp + b * 22;

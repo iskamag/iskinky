@@ -1,0 +1,435 @@
+
+// Isolated checks for the IQ4_XS-file kernels in src/hip_dec.hip / src/kernels.hip, against
+// double-precision host references of the *same bytes*. No model file, tiny buffers, one kernel per
+// test; a kernel that disagrees here must not be wired into the engine.
+//
+//   cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../erisinky/src -I ../../erisinky/hip -o iq4 iq4test.hip
+//   ./iq4        (or, in the container, with -I /w/src -I /w/hip)
+//
+// Covered: k_mv's Q8_0 dot (int8-activation/sdot4), k_embed's Q8_0 row, deq16 for Q8_0/IQ4_NL/IQ4_XS
+// (the prefill dequantizer), k_moe_gu's IQ4_XS dot and k_moe_down's IQ4_NL dot.
+#include "kernels.hip"
+#include <vector>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
+
+static uint rng = 987654321u;
+static uint rnd() { rng = rng * 1664525u + 1013904223u; return rng >> 8; }
+static float frnd() { return (float)(rnd() % 2000) / 1000.0f - 1.0f; }
+
+// one quantized row of K weights in the given layout, with plausible (random) code bytes
+static void make_row(std::vector<uchar> & dst, uint wtype, uint k) {
+    if (wtype == 23) {                                     // IQ4_XS: 136 B / 256
+        dst.resize(k / 256 * 136);
+        for (uint b = 0; b < k / 256; b++) {
+            uchar * p = dst.data() + b * 136;
+            *(h16 *) p = (h16) 0.01f;
+            *(ushort *) (p + 2) = (ushort) rnd();           // scales_h
+            for (int i = 0; i < 4; i++) p[4 + i] = (uchar) rnd();   // scales_l
+            for (int i = 0; i < 128; i++) p[8 + i] = (uchar) rnd();
+        }
+    } else if (wtype == 20) {                              // IQ4_NL: 18 B / 32
+        dst.resize(k / 32 * 18);
+        for (uint b = 0; b < k / 32; b++) {
+            uchar * p = dst.data() + b * 18;
+            *(h16 *) p = (h16) 0.02f;
+            for (int i = 0; i < 16; i++) p[2 + i] = (uchar) rnd();
+        }
+    } else if (wtype == 8) {                               // Q8_0: 34 B / 32
+        dst.resize(k / 32 * 34);
+        for (uint b = 0; b < k / 32; b++) {
+            uchar * p = dst.data() + b * 34;
+            *(h16 *) p = (h16) 0.01f;
+            for (int i = 0; i < 32; i++) p[2 + i] = (uchar) rnd();
+        }
+    } else if (wtype == 12) {                              // Q4_K (k_moe_gu regression partner)
+        dst.resize(k / 256 * 144);
+        for (uint b = 0; b < k / 256; b++) {
+            uchar * p = dst.data() + b * 144;
+            *(h16 *) p = (h16) 0.011f;
+            *(h16 *) (p + 2) = (h16) 0.007f;
+            for (int i = 0; i < 12; i++) p[4 + i] = (uchar) (rnd() & 63);
+            for (int i = 0; i < 128; i++) p[16 + i] = (uchar) rnd();
+        }
+    } else { fprintf(stderr, "make_row: bad type %u\n", wtype); exit(2); }
+}
+
+static const int8_t KVT[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+// double-precision dequantization of one row (the ground truth for every test below)
+static void deq_ref(const uchar * row, uint wtype, uint k, double * y) {
+    if (wtype == 8) {
+        for (uint b = 0; b < k / 32; b++) {
+            const uchar * p = row + b * 34;
+            const double d = (double) *(const h16 *) p;
+            for (int i = 0; i < 32; i++) y[b * 32 + i] = d * (double) ((const signed char *) (p + 2))[i];
+        }
+    } else if (wtype == 20) {
+        for (uint b = 0; b < k / 32; b++) {
+            const uchar * p = row + b * 18;
+            const double d = (double) *(const h16 *) p;
+            for (int i = 0; i < 16; i++) {
+                y[b * 32 + i] = d * (double) KVT[p[2 + i] & 15];
+                y[b * 32 + 16 + i] = d * (double) KVT[p[2 + i] >> 4];
+            }
+        }
+    } else if (wtype == 23) {
+        for (uint b = 0; b < k / 256; b++) {
+            const uchar * p = row + b * 136;
+            const double d = (double) *(const h16 *) p;
+            const uint sh = *(const ushort *) (p + 2);
+            for (uint ib = 0; ib < 8; ib++) {
+                const int ls = (int) (((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((sh >> (2 * ib)) & 3u) << 4));
+                const double dl = d * (double) (ls - 32);
+                for (int i = 0; i < 16; i++) {
+                    y[b * 256 + ib * 32 + i] = dl * (double) KVT[p[8 + 16 * ib + i] & 15];
+                    y[b * 256 + ib * 32 + 16 + i] = dl * (double) KVT[p[8 + 16 * ib + i] >> 4];
+                }
+            }
+        }
+    } else if (wtype == 12) {
+        for (uint b = 0; b < k / 256; b++) {
+            const uchar * p = row + b * 144;
+            const double d = (double) *(const h16 *) p, dm = (double) *(const h16 *) (p + 2);
+            for (int j = 0; j < 4; j++) {
+                double s0, m0, s1, m1;
+                auto sm = [&](int jj, double & sc, double & mm) {
+                    if (jj < 4) { sc = (double) (p[4 + jj] & 63); mm = (double) (p[8 + jj] & 63); }
+                    else { sc = (double) ((p[8 + jj] & 0xF) | ((p[jj] >> 6) << 4)); mm = (double) ((p[8 + jj] >> 4) | ((p[4 + jj] >> 6) << 4)); }
+                };
+                sm(2 * j, s0, m0); sm(2 * j + 1, s1, m1);
+                for (int l = 0; l < 32; l++) {
+                    const int lo = p[16 + 32 * j + l] & 15, hi = p[16 + 32 * j + l] >> 4;
+                    y[b * 256 + j * 64 + l] = d * s0 * lo - dm * m0;
+                    y[b * 256 + j * 64 + 32 + l] = d * s1 * hi - dm * m1;
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "deq_ref: bad type %u\n", wtype);
+    }
+}
+
+static void * dev_alloc(size_t n) { void * p = nullptr; if (hipMalloc(&p, n)) { printf("hipMalloc(%zu) failed\n", n); exit(1); } return p; }
+static hipFunction_t fn(const void * sym) { hipFunction_t f = nullptr; if (hipGetFuncBySymbol(&f, sym)) { printf("symbol lookup failed\n"); exit(1); } return f; }
+
+struct TimeIt {
+    double best = 1e30;
+    void run(hipFunction_t f, uint gx, uint gy, uint bx, void ** args, int reps) {
+        for (int i = 0; i < reps; i++) hipModuleLaunchKernel(f, gx, gy, 1, bx, 1, 1, 0, nullptr, args, nullptr);
+        hipDeviceSynchronize();
+        hipEvent_t e0, e1; hipEventCreate(&e0); hipEventCreate(&e1);
+        hipEventRecord(e0);
+        for (int i = 0; i < reps; i++) hipModuleLaunchKernel(f, gx, gy, 1, bx, 1, 1, 0, nullptr, args, nullptr);
+        hipEventRecord(e1); hipEventSynchronize(e1);
+        float ms = 0; hipEventElapsedTime(&ms, e0, e1);
+        best = std::min(best, (double) ms / reps);
+        hipEventDestroy(e0); hipEventDestroy(e1);
+    }
+    double gbs(size_t bytes) const { return (double) bytes / (best * 1e-3) / 1e9; }
+    double gmac(size_t macs) const { return (double) macs / (best * 1e-3) / 1e9; }
+};
+
+static void report(const char * what, double rel, double limit, bool & ok) {
+    const bool good = rel <= limit;
+    printf("  %-34s max|diff|/max|ref| = %.2e  %s\n", what, rel, good ? "ok" : "MISMATCH");
+    ok &= good;
+}
+
+static double rel_err(const float * got, const double * ref, size_t n) {
+    double scale = 0, ma = 0;
+    for (size_t i = 0; i < n; i++) scale = std::max(scale, fabs(ref[i]));
+    for (size_t i = 0; i < n; i++) ma = std::max(ma, fabs((double) got[i] - ref[i]));
+    return ma / (scale + 1e-30);
+}
+
+// ------------------------------------------------------------------------------------ k_mv, Q8_0
+// The Q8_0 dot runs on int8 activations (q8_1 style: d = max|x|/127, q = round(x/d)), so the reference
+// quantizes the same way; the distance to the fp32-activation dot is printed for information.
+static void quant_x8(const std::vector<float> & x, std::vector<int> & qx, std::vector<double> & dx) {
+    const uint nb = (uint) x.size() / 32;
+    qx.assign(x.size(), 0); dx.assign(nb, 0);
+    for (uint b = 0; b < nb; b++) {
+        float mx = 0;
+        for (uint i = 0; i < 32; i++) mx = std::max(mx, fabsf(x[b * 32 + i]));
+        const float d = mx > 0 ? mx / 127.0f : 0.0f;
+        dx[b] = (double) d;
+        const float inv = mx > 0 ? 127.0f / mx : 0.0f;
+        for (uint i = 0; i < 32; i++) qx[b * 32 + i] = (int) lrintf(x[b * 32 + i] * inv);
+    }
+}
+
+static bool test_mv_q8_0(uint K, uint ROWS, uint pad0) {
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, 8, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<float> x(K);
+    for (auto & v : x) v = (float) (h16) frnd();
+
+    const uint x_off = 0, out_off = K;
+    std::vector<float> arena(out_off + ROWS + 8, 0.f);
+    memcpy(arena.data() + x_off, x.data(), K * 4);
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena.size() * 4), * dCS = dev_alloc(64), * dCTR = dev_alloc(4), * dPB = dev_alloc(4096);
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, arena.data(), arena.size() * 4, hipMemcpyHostToDevice);
+    hipMemset(dPB, 0, 4096); hipMemset(dCS, 0, 64); hipMemset(dCTR, 0, 4);
+
+    Seg seg; memset(&seg, 0, sizeof seg);
+    seg = Seg{ 0, 0, K / 32 * 34, 8, ROWS, K, 0, x_off, -1, -1, -1, 0, out_off, 0, -1, 0, 0, 0, 0, 0 };
+    seg.pad0 = pad0;
+    MvArgs a; memset(&a, 0, sizeof a); a.nseg = 1; a.seg[0] = seg;
+    void * dArgs = dev_alloc(sizeof a);
+    hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[8] = { &dW, &dPB, &dA, &dA, &dCS, &dArgs, &dA, &dCTR };
+    hipFunction_t f = fn((const void *) k_mv);
+
+    hipMemset((char *) dA + out_off * 4, 0, ROWS * 4);
+    const uint tgs = (ROWS + 4 * pad0 - 1) / (4 * pad0);
+    hipModuleLaunchKernel(f, tgs, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    std::vector<float> got(ROWS);
+    hipMemcpy(got.data(), (char *) dA + out_off * 4, ROWS * 4, hipMemcpyDeviceToHost);
+
+    std::vector<int> qx; std::vector<double> dx;
+    quant_x8(x, qx, dx);
+    std::vector<double> ref(ROWS, 0), reff(ROWS, 0);
+    for (uint r = 0; r < ROWS; r++) {
+        const uchar * rp = rows.data() + (size_t) r * (K / 32 * 34);
+        double acc = 0, accf = 0;
+        for (uint b = 0; b < K / 32; b++) {
+            const uchar * p = rp + b * 34;
+            const double d = (double) *(const h16 *) p;
+            long isum = 0;
+            for (uint i = 0; i < 32; i++) isum += (long) ((const signed char *) (p + 2))[i] * qx[b * 32 + i];
+            acc += d * dx[b] * (double) isum;
+            for (uint i = 0; i < 32; i++) accf += d * (double) ((const signed char *) (p + 2))[i] * (double) x[b * 32 + i];
+        }
+        ref[r] = acc; reff[r] = accf;
+    }
+    char buf[128]; snprintf(buf, sizeof buf, "k_mv Q8_0 %ux%u pad0=%u", ROWS, K, pad0);
+    bool ok = true;
+    report(buf, rel_err(got.data(), ref.data(), ROWS), 3e-5, ok);
+    double qe = 0, qs = 0;
+    for (uint r = 0; r < ROWS; r++) { qe = std::max(qe, fabs(ref[r] - reff[r])); qs = std::max(qs, fabs(reff[r])); }
+    printf("      int8-activation quantisation error vs fp32 x: %.2e (not a bug: the cost of sdot4)\n", qe / (qs + 1e-30));
+
+    TimeIt tt; tt.run(f, tgs, 1, 128, args, 50);
+    printf("      %.1f GB/s of Q8_0 rows, %.1f GMAC/s  (%.3f ms per %u rows x %u)\n",
+           tt.gbs(rows.size()), tt.gmac((double) ROWS * K), tt.best, ROWS, K);
+    hipFree(dW); hipFree(dA); hipFree(dCS); hipFree(dCTR); hipFree(dPB); hipFree(dArgs);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------ k_embed, Q8_0
+static bool test_embed_q8_0(uint K, uint NEMB) {
+    const uint tok = NEMB - 2;
+    std::vector<uchar> row, emb;
+    for (uint r = 0; r < NEMB; r++) { make_row(row, 8, K); emb.insert(emb.end(), row.begin(), row.end()); }
+    std::vector<float> pw(K); for (auto & v : pw) v = 0.5f + 0.5f * fabsf(frnd());
+    const uint norm_off = 0, out_off = 0;
+    void * dW = dev_alloc(emb.size()), * dPB = dev_alloc(K * 4 + 64), * dA = dev_alloc(8 * E * 4), * dT = dev_alloc(64);
+    hipMemcpy(dW, emb.data(), emb.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dPB, pw.data(), K * 4, hipMemcpyHostToDevice);
+    hipMemset(dA, 0, 8 * E * 4);
+    int toks[2] = { (int) tok, 0 };
+    hipMemcpy(dT, toks, sizeof toks, hipMemcpyHostToDevice);
+    // k_embed writes A[out0 + tok*E + i] with E = 2304 values and reads 9 * 256 of them
+    EmbedArgs a; memset(&a, 0, sizeof a);
+    a.emb_lo = 0; a.emb_hi = 0; a.row_bytes = K / 32 * 34; a.norm_off = norm_off;
+    a.out0 = 0; a.out1 = 0; a.tok_index = 0; a.ty = 8; a.eps = 1e-6f;
+    void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[7] = { &dW, &dPB, &dA, &dA, &dA, &dArgs, &dT };
+    hipFunction_t f = fn((const void *) k_embed);
+    hipModuleLaunchKernel(f, 1, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    // k_embed reads row toks[tok_index + blockIdx.x] and writes A[out0 + blockIdx.x * E]: block 0 here
+    std::vector<float> got(K); hipMemcpy(got.data(), (char *) dA, K * 4, hipMemcpyDeviceToHost);
+
+    std::vector<double> y(K); deq_ref(emb.data() + (size_t) tok * (K / 32 * 34), 8, K, y.data());
+    double ss = 0; for (uint i = 0; i < K; i++) ss += y[i] * y[i];
+    const double r = 1.0 / sqrt(ss / E + 1e-6);
+    std::vector<double> ref(K); for (uint i = 0; i < K; i++) ref[i] = y[i] * r * pw[i];
+    bool ok = true;
+    report("k_embed Q8_0 row", rel_err(got.data(), ref.data(), K), 3e-5, ok);
+    hipFree(dW); hipFree(dPB); hipFree(dA); hipFree(dT); hipFree(dArgs);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------ deq16 (prefill)
+struct DeqProbeArgs { uint w_lo, w_hi, row_bytes, wtype, rows, k, src_row0, dst_stride; };
+__global__ void k_deq_probe(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *) __b0;
+    h16 * D = (h16 *) __b2;
+    const DeqProbeArgs & a = *(const DeqProbeArgs *) __b5;
+    const uint row = blockIdx.y;
+    if (row >= a.rows) return;
+    const uchar * src = W + (ulong) (a.src_row0 + row) * a.row_bytes;
+    const uint k0 = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
+    if (k0 >= a.k) return;
+    deq16(src, a.wtype, k0, D + (ulong) row * a.dst_stride + k0);
+}
+
+static bool test_deq16(uint wtype, uint K, uint ROWS) {
+    std::vector<uchar> row, rows;
+    const uint rb = wtype == 23 ? K / 256 * 136 : (wtype == 20 ? K / 32 * 18 : K / 32 * 34);
+    for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    void * dW = dev_alloc(rows.size()), * dD = dev_alloc((size_t) ROWS * K * 2);
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemset(dD, 0, (size_t) ROWS * K * 2);
+    DeqProbeArgs a; memset(&a, 0, sizeof a);
+    a.row_bytes = rb; a.wtype = wtype; a.rows = ROWS; a.k = K; a.dst_stride = K;
+    void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dD, &dD, &dD, &dD, &dArgs };
+    hipFunction_t f = fn((const void *) k_deq_probe);
+    const uint thr = 16, gx = (K / 16 + thr - 1) / thr;
+    hipModuleLaunchKernel(f, gx, ROWS, 1, thr, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    std::vector<h16> got((size_t) ROWS * K); hipMemcpy(got.data(), dD, (size_t) ROWS * K * 2, hipMemcpyDeviceToHost);
+    double worst = 0, scale = 0;
+    for (uint r = 0; r < ROWS; r++) {
+        std::vector<double> y(K); deq_ref(rows.data() + (size_t) r * rb, wtype, K, y.data());
+        for (uint i = 0; i < K; i++) { scale = std::max(scale, fabs(y[i])); worst = std::max(worst, fabs((double) got[(size_t) r * K + i] - y[i])); }
+    }
+    char buf[96]; snprintf(buf, sizeof buf, "deq16 type %u (fp16 out)", wtype);
+    // fp16 rounding of the output is the only difference allowed: <= 2^-11 of the row scale
+    const double rel = worst / (scale + 1e-30);
+    bool ok = true;
+    report(buf, rel, 1.0 / 2048.0 + 1e-6, ok);
+    TimeIt tt; tt.run(f, gx, ROWS, thr, args, 20);
+    printf("      %.1f GB/s of %u rows x %u (%u values)\n", tt.gbs((size_t) ROWS * K * 2), ROWS, K, ROWS * K);
+    hipFree(dW); hipFree(dD); hipFree(dArgs);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------ k_moe_gu
+static bool test_moe_gu(uint gu_type) {
+    const uint NEXP_T = 8;
+    const uint rb = gu_type == 23 ? E / 256 * 136 : E / 256 * 144;
+    std::vector<uchar> row, gu;
+    for (uint e = 0; e < NEXP_T; e++)
+        for (uint r = 0; r < 2 * FF; r++) { make_row(row, gu_type, E); gu.insert(gu.end(), row.begin(), row.end()); }
+    const uint x_off = 0, sel_o = E, act_off = sel_o + 16, out_off = act_off + NEXP_T * FF, res_off = out_off + E;
+    std::vector<float> arena(res_off + E, 0.f);
+    for (uint i = 0; i < E; i++) arena[x_off + i] = (float) (h16) frnd();
+    for (uint k = 0; k < NEXP_T; k++) { arena[sel_o + k] = (float) k; arena[sel_o + TOPK + k] = 0.125f; }
+    void * dW = dev_alloc(gu.size()), * dA = dev_alloc(arena.size() * 4), * dCS = dev_alloc(E * 3 * 4), * dPB = dev_alloc(E * 16);
+    hipMemcpy(dW, gu.data(), gu.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, arena.data(), arena.size() * 4, hipMemcpyHostToDevice);
+    hipMemset(dCS, 0, E * 3 * 4); hipMemset(dPB, 0, E * 16);
+    MoeArgs a; memset(&a, 0, sizeof a);
+    a.sel_off = sel_o; a.x_off = x_off; a.act_off = act_off; a.out_off = out_off; a.res_off = (int) res_off;
+    a.gu_lo = (uint) (uintptr_t) dW; a.gu_hi = (uint) ((uintptr_t) dW >> 32); a.gu_expert_bytes = 2 * FF * rb; a.gu_row_bytes = rb;
+    a.gu_type = gu_type; a.dn_type = 0; a.beta = 4.0f; a.lbeta = 25.0f; a.wscale = 1.0f; a.eps = 1e-6f;
+    void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dPB, &dA, &dA, &dCS, &dArgs };
+    hipFunction_t f = fn((const void *) k_moe_gu);
+    hipMemset((char *) dA + act_off * 4, 0, NEXP_T * FF * 4);
+    hipModuleLaunchKernel(f, FF / 4, NEXP_T, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    std::vector<float> got(NEXP_T * FF); hipMemcpy(got.data(), (char *) dA + act_off * 4, NEXP_T * FF * 4, hipMemcpyDeviceToHost);
+
+    // reference: gate/up dots in double against the same fp32 activations, SiTU in double
+    std::vector<double> ref(NEXP_T * FF);
+    std::vector<double> y(E), yg(E);
+    for (uint k = 0; k < NEXP_T; k++) {
+        const double wk = arena[sel_o + TOPK + k];
+        const uchar * eb = gu.data() + (size_t) k * 2 * FF * rb;
+        for (uint i = 0; i < FF; i++) {
+            deq_ref(eb + (size_t) i * rb, gu_type, E, yg.data());
+            deq_ref(eb + (size_t) (FF + i) * rb, gu_type, E, y.data());
+            double gt = 0, up = 0;
+            for (uint j = 0; j < E; j++) { gt += yg[j] * arena[x_off + j]; up += y[j] * arena[x_off + j]; }
+            const double beta = 4.0, lbeta = 25.0;
+            ref[k * FF + i] = beta * tanh(gt / beta) / (1.0 + exp(-gt)) * (lbeta * tanh(up / lbeta));
+        }
+        (void) wk;
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_gu type %u (gate+up+SiTU)", gu_type);
+    report(buf, rel_err(got.data(), ref.data(), NEXP_T * FF), 3e-5, ok);
+    TimeIt tt; tt.run(f, FF / 4, NEXP_T, 128, args, 20);
+    const size_t bytes = (size_t) NEXP_T * 2 * FF * rb;
+    printf("      %.1f GB/s, %.1f GMAC/s (%.3f ms for %u experts x 2304 rows)\n", tt.gbs(bytes), tt.gmac((double) NEXP_T * 2 * FF * E), tt.best, NEXP_T);
+    hipFree(dW); hipFree(dA); hipFree(dCS); hipFree(dPB); hipFree(dArgs);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------ k_moe_down
+static bool test_moe_down(uint dn_type, uint nr) {
+    const uint NEXP_T = 8;
+    const uint rb = dn_type == 20 ? FF / 32 * 18 : FF / 32 * 34;
+    std::vector<uchar> row, dn;
+    for (uint e = 0; e < NEXP_T; e++)
+        for (uint r = 0; r < E; r++) { make_row(row, dn_type, FF); dn.insert(dn.end(), row.begin(), row.end()); }
+    const uint x_off = 0, sel_o = E, act_off = sel_o + 16, out_off = act_off + NEXP_T * FF, res_off = out_off + E;
+    std::vector<float> arena(res_off + E, 0.f);
+    for (uint i = 0; i < E; i++) arena[x_off + i] = (float) (h16) frnd();
+    for (uint k = 0; k < NEXP_T; k++) { arena[sel_o + k] = (float) k; arena[sel_o + TOPK + k] = 0.125f * (float) (k + 1); }
+    for (uint i = 0; i < NEXP_T * FF; i++) arena[act_off + i] = (float) (h16) frnd();
+    for (uint i = 0; i < E; i++) arena[res_off + i] = (float) (h16) frnd();
+    std::vector<float> convw(E * 4); for (auto & v : convw) v = frnd() * 0.1f;
+    std::vector<float> cs0(E * 3); for (auto & v : cs0) v = frnd() * 0.1f;
+    void * dW = dev_alloc(dn.size()), * dA = dev_alloc(arena.size() * 4), * dCS = dev_alloc(E * 3 * 4), * dPB = dev_alloc(E * 16);
+    hipMemcpy(dW, dn.data(), dn.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, arena.data(), arena.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dCS, cs0.data(), E * 3 * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dPB, convw.data(), E * 16, hipMemcpyHostToDevice);
+    MoeArgs a; memset(&a, 0, sizeof a);
+    a.sel_off = sel_o; a.x_off = x_off; a.act_off = act_off; a.out_off = out_off; a.res_off = (int) res_off;
+    a.dn_lo = (uint) (uintptr_t) dW; a.dn_hi = (uint) ((uintptr_t) dW >> 32); a.dn_expert_bytes = E * rb; a.dn_row_bytes = rb;
+    a.dn_type = dn_type; a.beta = 4.0f; a.lbeta = 25.0f; a.convw_off = 0; a.cs_off = 0; a.wscale = 1.0f; a.eps = 1e-6f;
+    a.pad0 = nr;
+    void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dPB, &dA, &dA, &dCS, &dArgs };
+    hipFunction_t f = fn((const void *) k_moe_down);
+    hipModuleLaunchKernel(f, E / nr / 4, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    std::vector<float> got(E); hipMemcpy(got.data(), (char *) dA + out_off * 4, E * 4, hipMemcpyDeviceToHost);
+
+    std::vector<double> ref(E), y(FF);
+    for (uint r = 0; r < E; r++) {
+        double yy = 0;
+        for (uint k = 0; k < TOPK; k++) {
+            const double wk = arena[sel_o + TOPK + k];
+            const uint e = (uint) arena[sel_o + k];
+            deq_ref(dn.data() + ((size_t) e * E + r) * rb, dn_type, FF, y.data());
+            double dot = 0;
+            for (uint j = 0; j < FF; j++) dot += y[j] * (double) arena[act_off + k * FF + j];
+            yy += wk * dot;
+        }
+        const float * w = &convw[r * 4];
+        const double conv = w[0] * cs0[r * 3] + w[1] * cs0[r * 3 + 1] + w[2] * cs0[r * 3 + 2] + w[3] * yy;
+        ref[r] = arena[res_off + r] + (yy + conv) * 0.4472135954999579;
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down type %u rows/wave %u", dn_type, nr);
+    report(buf, rel_err(got.data(), ref.data(), E), 3e-5, ok);
+    TimeIt tt; tt.run(f, E / nr / 4, 1, 128, args, 20);
+    printf("      %.1f GB/s, %.1f GMAC/s (%.3f ms, %u experts x 2304 rows x 1152)\n", tt.gbs((size_t) NEXP_T * E * rb),
+           tt.gmac((double) NEXP_T * E * FF), tt.best, NEXP_T);
+    hipFree(dW); hipFree(dA); hipFree(dCS); hipFree(dPB); hipFree(dArgs);
+    return ok;
+}
+
+int main() {
+    hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
+    printf("device: %s (%d CUs)\n", prop.name, prop.multiProcessorCount);
+    bool ok = true;
+    printf("\nk_mv / k_embed: Q8_0 with int8 activations (sdot4)\n");
+    ok &= test_mv_q8_0(E, 2304, 8);          // lm_head-like long segment, 8 rows/wave
+    ok &= test_mv_q8_0(E, 2304, 2);          // short per-layer segments, 2 rows/wave
+    ok &= test_mv_q8_0(3072, 2304, 2);       // attn_output: K = 3072
+    ok &= test_embed_q8_0(E, 8);
+    printf("\nprefill deq16 (weight -> fp16)\n");
+    ok &= test_deq16(8, E, 9);
+    ok &= test_deq16(20, E, 9);
+    ok &= test_deq16(23, E, 9);
+    printf("\nexperts\n");
+    ok &= test_moe_gu(23);                   // IQ4_XS gate+up
+    ok &= test_moe_gu(12);                   // Q4_K regression partner
+    ok &= test_moe_down(20, 4);              // IQ4_NL, default rows/wave
+    ok &= test_moe_down(20, 8);              // IQ4_NL, INK_STRICT_PARITY rows/wave
+    printf("\n%s\n", ok ? "ALL OK" : "FAILED");
+    return ok ? 0 : 1;
+}

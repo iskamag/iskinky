@@ -399,8 +399,64 @@ __device__ __forceinline__ void deq16_q4k( const uchar * row, uint k0,  h16 * ou
     o[3] = mk_v4h(fma(mk_v4f(nib4((v.w >> sh) & 0x0F0F0F0Fu)), df, -mf));
 }
 
+// --- IQ4 codebook (llama.cpp kvalues_iq4nl): a nibble indexes 16 non-uniform int8 values -----------
+__device__ __constant__ signed char KV_IQ4NL[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+// four nibble bytes -> four int8 codebook entries. v_perm_b32's 8-byte window is {2nd arg bytes 0..3,
+// 1st arg bytes 4..7} and selectors must be 0..7, so two perms cover the 16-entry table in 4-byte halves
+// and the top bit of each nibble selects between them.
+__device__ __forceinline__ int iq4_lut16(int idx) {
+    const int T0 = *(const int *)(KV_IQ4NL + 0), T1 = *(const int *)(KV_IQ4NL + 4);
+    const int T2 = *(const int *)(KV_IQ4NL + 8), T3 = *(const int *)(KV_IQ4NL + 12);
+    const int i3 = idx & 0x07070707;
+    const int c_lo = (int)__builtin_amdgcn_perm(T1, T0, i3);
+    const int c_hi = (int)__builtin_amdgcn_perm(T3, T2, i3);
+    const int t = (idx >> 3) & 0x01010101;
+    const int mask = (t << 8) - t;
+    return (c_hi & mask) | (c_lo & ~mask);
+}
+
+// IQ4_NL: 18 B / 32 values = fp16 d + 16 packed nibbles; value j = d * KV[qs[j] & 15],
+// value j+16 = d * KV[qs[j] >> 4]. k0 % 32 is 0 (low nibbles) or 16 (high nibbles), 16 values per call.
+__device__ __forceinline__ void deq16_iq4nl( const uchar * row, uint k0,  h16 * out) {
+    const uchar * b = row + (k0 / 32) * 18;
+    const float d = (float)*(const h16 *)b;
+    const bool hi = (k0 % 32) != 0;
+    const uchar * qs = b + 2;
+     v4h * o = ( v4h *) out;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
+        const uint nib = hi ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
+        o[i] = mk_v4h(as_type<v4c>(iq4_lut16((int)nib))) * mk_v4h((h16)d);
+    }
+}
+
+// IQ4_XS: 136 B / 256 values = fp16 d, u16 scales_h, u8 scales_l[4], 128 B qs; eight 32-value sub-blocks,
+// sub-block ib scale = d * (((scales_l[ib/2] >> 4*(ib%2)) & 15) | (((scales_h >> 2*ib) & 3) << 4) - 32).
+// k0 % 32 is 0 or 16 within a sub-block, so the 16 values are one nibble plane of 16 qs bytes.
+__device__ __forceinline__ void deq16_iq4xs( const uchar * row, uint k0,  h16 * out) {
+    const uchar * b = row + (k0 / 256) * 136;
+    const uint w = k0 % 256, ib = w / 32;
+    const uint sl = (uint)b[4 + (ib >> 1)];
+    const uint sh = *(const ushort *)(b + 2);
+    const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+    const float d = (float)*(const h16 *)b * (float)(ls - 32);
+    const uchar * qs = b + 8 + 16 * ib;
+    const bool hi = (w % 32) != 0;
+     v4h * o = ( v4h *) out;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint u; __builtin_memcpy(&u, qs + 4 * i, 4);
+        const uint nib = hi ? ((u >> 4) & 0x0F0F0F0Fu) : (u & 0x0F0F0F0Fu);
+        o[i] = mk_v4h(as_type<v4c>(iq4_lut16((int)nib))) * mk_v4h((h16)d);
+    }
+}
+
 __device__ __forceinline__ void deq16( const uchar * row, uint wtype, uint k0,  h16 * out) {
     if (wtype == 12) { deq16_q4k(row, k0, out); return; }
+    if (wtype == 23) { deq16_iq4xs(row, k0, out); return; }
+    if (wtype == 20) { deq16_iq4nl(row, k0, out); return; }
     if (wtype == 8) {           
          const block_q8_0 * b = ( const block_q8_0 *) row + k0 / 32;
         const h16 d = b->d;
