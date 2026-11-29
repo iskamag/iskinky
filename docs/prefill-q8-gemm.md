@@ -67,3 +67,23 @@ Next levers, in order: coalesced/vectorised quantiser or fold the quantisation i
 rather than per layer); then per-16 activation scales, which both halves the error (closer to llama.cpp's
 Q8_K, which is what the reference gate text was produced with) and may make the path gate-safe; then rocprof
 per kernel (`moe_gu`/`moe_down`/`qkv`/`attn`/`wo`) once the quantiser stops dominating.
+
+## Corrected chunk sweep (877-token prompt, this build, `flock`, 32 decode tokens, ctx 2048)
+
+| chunk | deq16 (default) | int8 (`INK_PF_Q8=1`) |
+|---:|---:|---:|
+| 256 | 335.5 tok/s | 128.0 |
+| 512 | 398.7 | 158.3 |
+| 1024 | **445.2** | 180.3 |
+| 2048 | 444.6 | 180.1 |
+
+The plateau starts at **chunk 1024** (1024 and 2048 agree to 0.1%, and both match the audited clean
+baseline of 444.1/444.7), so there is no attention crossover yet at 878 tokens: the T^2 attention cost is
+still offset by GEMM efficiency up to 1024 and flat after it. At 1333 tokens the same build gives 356.8
+tok/s at chunk 1024, i.e. attention *is* visible once the prompt grows — that is where the next work is.
+`docs/prefill-q8-bench-878.log`.
+
+**Lesson for anyone revisiting the int8 path (kept, do not re-litigate):** activation quantisation only pays
+if it happens once per matmul and coalesced -- K=2304 activations feed N=2304 outputs, so it should cost
+~0.04% of the MACs. A separate pass over a 49 MB intermediate slab per layer, with 32x line amplification,
+spends more bandwidth than the GEMM saves. It is also not gate-safe: top-1 logit 41.86 -> 41.52.

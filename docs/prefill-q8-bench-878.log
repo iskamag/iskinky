@@ -1,0 +1,8 @@
+chunk  256 deq16  prompt   877 tok:   2613.9 ms    335.5 tok/s | decode   32 tok:   
+chunk  256 int8   prompt   877 tok:   6850.0 ms    128.0 tok/s | decode   32 tok:   
+chunk  512 deq16  prompt   877 tok:   2199.8 ms    398.7 tok/s | decode   32 tok:   
+chunk  512 int8   prompt   877 tok:   5539.4 ms    158.3 tok/s | decode   32 tok:   
+chunk 1024 deq16  prompt   877 tok:   1969.8 ms    445.2 tok/s | decode   32 tok:   
+chunk 1024 int8   prompt   877 tok:   4863.8 ms    180.3 tok/s | decode   32 tok:   
+chunk 2048 deq16  prompt   877 tok:   1972.8 ms    444.6 tok/s | decode   32 tok:   
+chunk 2048 int8   prompt   877 tok:   4869.3 ms    180.1 tok/s | decode   32 tok:   
