@@ -152,6 +152,63 @@ __device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, cons
 }
 
 // ------------------------------------------------------------------------------------------------
+// Q8_0 rows with int8 activations (dp4a).
+//
+// Q8_0 is 34 B / 32 values: fp16 d + 32 int8, so a dot is eight `sdot4` (V_DOT4_I32_I8: 4 int8 MACs in
+// one instruction) once the activation vector has been staged as int8 with one scale per 32 values --
+// the same q8_1-style layout llama.cpp uses for its int8 dots (d = max|x| / 127). Feeding fp32
+// activations instead would cost ~8x the instructions for the same bytes; Q8_0 at 8.5 bpw is DRAM-bound
+// (fmtbench: 472 GMAC/s = 502 GB/s), and it is 1.67 GB of the 2.47 GB a decode token reads.
+//
+// The staging is per workgroup (one read of the activation vector) and the branch is uniform because a
+// workgroup serves one segment.
+#define XQ_MAX 4096          // K <= 3072 in this model (2304 for E, 3072 for attn_output)
+
+__device__ __forceinline__ void quant_x_i8(const float * x, uint K, signed char * xq, float * xd, uint tid, uint nthr) {
+    for (uint b = tid; b < K / 32; b += nthr) {
+        const float * xb = x + b * 32;
+        float mx = 0;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(xb[i]));
+        const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        xd[b] = mx > 0.0f ? mx / 127.0f : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) xq[b * 32 + i] = (signed char) min(max(__float2int_rn(xb[i] * inv), -127), 127);
+    }
+}
+
+// one Q8_0 row: lane l owns block b = l, l + 32, ..., so a wave reads 32 consecutive 34-byte blocks
+// (1088 B) in one sweep and the staged activation block once per row.
+template <int NR>
+__device__ __forceinline__ void dot_q8_0_w(const uchar * const * wp, int nb, const signed char * xq, const float * xd, uint lane, float * acc) {
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++) {
+        const uchar * row = wp[rr];
+        float s = 0;
+        for (int b = lane; b < nb; b += 32) {
+            const uchar * blk = row + b * 34;
+            const signed char * xb = xq + b * 32;
+            int isum = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                isum = __builtin_amdgcn_sdot4(*(const int *)(blk + 2 + 4 * i), *(const int *)(xb + 4 * i), isum, false);
+            s += (float)*(const h16 *)blk * xd[b] * (float)isum;
+        }
+        acc[rr] += s;
+    }
+}
+
+// one dot for whichever format the segment carries (uniform per workgroup)
+template <int NR>
+__device__ __forceinline__ void mv_dot(const Seg & S, const uchar * const * wp, const float * x,
+                                      const signed char * xq, const float * xd, uint lane, float * sumf) {
+    if (S.wtype == 12) dot_q4k_w<NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 14) dot_q6k_w<NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 8) dot_q8_0_w<NR>(wp, S.K / 32, xq, xd, lane, sumf);
+    else dot_bf16_w<NR>(wp, S.K, x, lane, sumf);
+}
+
+// ------------------------------------------------------------------------------------------------
 // segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup.
 #define DMV_NSG  4
 #define DMV_NR 8
@@ -178,6 +235,14 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
     // instead of ~400. Four rows/wave for those costs nothing on the long segments.
     const uint nr = S.pad0 ? S.pad0 : DMV_NR;
     const uint row0 = (tg - S.tg_start) * (DMV_NSG * nr) + sg * nr;
+    // Q8_0 rows are dotted against int8 activations (see quant_x_i8); one workgroup serves one segment,
+    // so the branch and the barrier are uniform.
+    __shared__ signed char xq[XQ_MAX];
+    __shared__ float xd[XQ_MAX / 32];
+    if (S.wtype == 8) {
+        quant_x_i8(A + S.in_off, S.K, xq, xd, threadIdx.x, blockDim.x);
+        __syncthreads();
+    }
     if (row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
         const uchar * base = (S.wtype == 30) ? PB : W;
@@ -189,15 +254,8 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
         }
         float sumf[DMV_NR] = {};
         const float * x = A + S.in_off;
-        if (nr == DMV_NR) {
-            if (S.wtype == 12) dot_q4k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-            else if (S.wtype == 14) dot_q6k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-            else dot_bf16_w<DMV_NR>(wp, S.K, x, lane, sumf);
-        } else {
-            if (S.wtype == 12) dot_q4k_w<2>(wp, S.K / 256, x, lane, sumf);
-            else if (S.wtype == 14) dot_q6k_w<2>(wp, S.K / 256, x, lane, sumf);
-            else dot_bf16_w<2>(wp, S.K, x, lane, sumf);
-        }
+        if (nr == DMV_NR) mv_dot<DMV_NR>(S, wp, x, xq, xd, lane, sumf);
+        else mv_dot<2>(S, wp, x, xq, xd, lane, sumf);
         if (S.epi == 2) {
             // fp16 output, rows (row0, row0+1) and (row0+2, row0+3) as half2 pairs
             h16 * oh = (h16 *)(A + S.out_off);

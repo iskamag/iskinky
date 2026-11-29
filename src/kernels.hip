@@ -190,7 +190,7 @@ __device__ __forceinline__ void dot_bf16( const uchar * const * w, int K,  const
 
 
 
-struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
+struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index, ty; float eps; };
 
 
 
@@ -313,6 +313,7 @@ struct MoeArgs {
     uint logits_off, bias_off, sel_off, x_off;
     int  norm_off, ss_off, ss_n; float eps;
     uint gu_lo, gu_hi, gu_expert_bytes, gu_row_bytes;
+    uint gu_type;
     uint act_off; float wscale, beta, lbeta;
     uint dn_lo, dn_hi, dn_expert_bytes, dn_row_bytes;
     uint dn_type, out_off; int res_off; uint cs_off;
@@ -678,9 +679,19 @@ __device__ __forceinline__ void k_embed_impl(const uchar * W, const uchar * PB, 
     __shared__ float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = (ulong(a.emb_hi) << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
-     const block_q4_K * row = ( const block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
+    if (a.ty == 8) {
+        // Q8_0 row (34 B / 32 values): the 256 threads cover the 2304 = 9 * 256 values, one int8 each
+        const uchar * row = W + off;
+        for (int k = 0; k < 9; k++) {
+            const int i = tid + k * 256;
+            const uchar * b = row + (i >> 5) * 34;
+            v[k] = (float)*(const h16 *)b * (float)(int)*(const signed char *)(b + 2 + (i & 31));
+            ss += v[k] * v[k];
+        }
+    } else {
+     const block_q4_K * row = ( const block_q4_K *) (W + off);
     for (int k = 0; k < 9; k++) {
         const int j = tid, pair = j / 64, l = j % 64;
          const block_q4_K & b = row[k];
@@ -691,6 +702,7 @@ __device__ __forceinline__ void k_embed_impl(const uchar * W, const uchar * PB, 
         scale_min_k4(sub, b.scales, sc, m);
         v[k] = float(b.d) * sc * qv - float(b.dmin) * m;
         ss += v[k] * v[k];
+    }
     }
     ss = tg_sum(ss, sh, sg, lane, 8);
     const float r = rsqrt(ss / E + a.eps);
