@@ -40,6 +40,7 @@ unlocked 14 GiB load also risks the desktop session):
 
 First run of anything after a build pays for the 14 GiB page-in and shares the card with whatever else is
 running; take three runs and quote the spread, not one.
+
 ## Which kernel handles which tensor type
 
 | tensor role | type | block | decode | prefill |
@@ -196,10 +197,12 @@ same command is **58.4 / 58.5 / 58.5**, i.e. 9% below default and not 60.6-60.9:
 earlier draft of this file is the 24-token gate command from "Gates", which decodes from a shorter K/V.
 Both are real, they answer different questions, and a claim that mixes them is a claim nobody can check.
 
-### Where the prefill time goes (878 tokens, chunk 1024, 2042 ms)
+### Where the prefill time goes (878 tokens, chunk 1024, 2042 ms; 1977 ms re-measured)
 
-Measured in situ by skipping kernel classes with `INK_SKIP` (timing-only; the shapes downstream do not
-change), which avoids rocprofv3's clock behaviour (under `rocprofv3` the same prefill ran 35% *faster*):
+**Not re-run by the review pass** -- these need `INK_SKIP` and two probe builds, which rewriting the GEMM
+would invalidate anyway. Treat the shares as a starting point, not as current numbers. Measured in situ by
+skipping kernel classes with `INK_SKIP` (timing-only; the shapes downstream do not change), which avoids
+rocprofv3's clock behaviour (under `rocprofv3` the same prefill ran 35% *faster*):
 
 | part | ms | share | TMAC/s | note |
 |---|---:|---:|---:|---|
@@ -260,6 +263,9 @@ and called it the cost of the flag; like for like it is 428-465 vs 299-300, i.e.
 +2.0 tok/s on decode.
 
 ### Decode profile (rocprofv3, 24 decode steps, this build)
+
+**Not re-run by the review pass** (needs `rocprofv3`); its total, 64.2 tok/s, matches the 64.1 re-measured
+decode, so the shape is at least consistent.
 
 | kernel | calls/token | ms/token | GB/token | GB/s |
 |---|---:|---:|---:|---:|
