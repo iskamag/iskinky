@@ -527,6 +527,14 @@ pub fn quantize_q8_0_ref(x: &[f32], d: &mut [f32], qs: &mut [i8]) {
 
 // ----------------------------------------------------------------------------------------- worker pool
 
+/// Which halves of the FFN a job computes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Both,
+    Gu,
+    Dn,
+}
+
 /// One layer's work. Addresses are `usize` so the descriptor is trivially `Send`; the pool's barriers are
 /// what make the raw-pointer access sound (the caller blocks until every worker is done).
 #[derive(Clone, Copy)]
@@ -548,6 +556,7 @@ struct Job {
     beta: f32,
     lbeta: f32,
     nthreads: usize,
+    phase: Phase,
 }
 
 struct Pool {
@@ -676,25 +685,31 @@ fn run_share(pool: &Pool, id: usize, job: Job) {
         let j = &job;
         // ---- phase 1: gate/up rows and SiTU. A share is a whole number of 32-value blocks so the
         // Q8_0 quantization of the intermediate at the end of the share covers complete blocks.
-        let nblk = TOPK * (FF / QK8); // 8 experts x 36 blocks of 32
-        let per = nblk.div_ceil(n);
-        let b0 = (id * per).min(nblk);
-        let b1 = ((id + 1) * per).min(nblk);
-        if b0 < b1 {
-            gu_share(j, b0, b1);
+        if job.phase != Phase::Dn {
+            let nblk = TOPK * (FF / QK8); // 8 experts x 36 blocks of 32
+            let per = nblk.div_ceil(n);
+            let b0 = (id * per).min(nblk);
+            let b1 = ((id + 1) * per).min(nblk);
+            if b0 < b1 {
+                gu_share(j, b0, b1);
+            }
+            if stats_on() {
+                let ns = ta.elapsed().as_nanos() as u64;
+                GU_NS.fetch_max(ns, Ordering::Relaxed);
+            }
         }
-        if stats_on() {
-            let ns = ta.elapsed().as_nanos() as u64;
-            GU_NS.fetch_max(ns, Ordering::Relaxed);
+        if job.phase == Phase::Both {
+            pool.barrier(n);
         }
-        pool.barrier(n);
         let tb = std::time::Instant::now();
         // ---- phase 2: down rows, each summing the weighted contribution of all TOPK experts
-        let per_r = E.div_ceil(n);
-        let r0 = (id * per_r).min(E);
-        let r1 = ((id + 1) * per_r).min(E);
-        if r0 < r1 {
-            down_share(j, r0, r1);
+        if job.phase != Phase::Gu {
+            let per_r = E.div_ceil(n);
+            let r0 = (id * per_r).min(E);
+            let r1 = ((id + 1) * per_r).min(E);
+            if r0 < r1 {
+                down_share(j, r0, r1);
+            }
         }
         if stats_on() {
             let ns = tb.elapsed().as_nanos() as u64;
@@ -761,6 +776,19 @@ pub enum Mode {
     All,
 }
 
+/// Which halves of a layer's expert FFN the CPU can take (see `CpuMoe::sides`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoeSide {
+    /// both expert tensors are device-resident: leave the layer to the GPU
+    None,
+    /// both are host-resident: the whole FFN runs here
+    Both,
+    /// only `gu` is host-resident: gate/up + SiTU here, the down projection on the GPU (from VRAM)
+    Gu,
+    /// only `dn` is host-resident: the gate/up on the GPU (from VRAM), the down projection here
+    Dn,
+}
+
 pub struct CpuMoe {
     pool: Box<Pool>,
     nthreads: usize,
@@ -768,8 +796,8 @@ pub struct CpuMoe {
     host: (usize, usize), // pinned host weight range
     /// (gu, dn) device address pair -> (gu, dn) host copy, for `Mode::All`
     copies: Vec<((u64, u64), (usize, usize))>,
-    /// pinned staging: the FFN input, the 2*TOPK selection words and the result
-    stage: [crate::hip::Buf; 3],
+    /// pinned staging: the FFN input, the 2*TOPK selection words, the result, and the intermediate
+    stage: [crate::hip::Buf; 4],
     xh: Vec<f32>,
     selh: Vec<f32>,
     y: Vec<f32>,
@@ -779,6 +807,10 @@ pub struct CpuMoe {
     act: Vec<f32>,
     actd: Vec<f32>,
     actq: Vec<i8>,
+    /// the activation arena of the current call (device pointer, set by each entry point)
+    arena: *mut std::ffi::c_void,
+    /// take a layer whose only one expert tensor is host-resident (`INK_CPU_MOE_PARTIAL=0` opts out)
+    partial: bool,
     ran: u64,
 }
 
@@ -816,7 +848,7 @@ impl CpuMoe {
             mode,
             host: (host_base as usize, host_bytes),
             copies: Vec::new(),
-            stage: [gpu.buffer_host(E * 4), gpu.buffer_host(2 * TOPK * 4), gpu.buffer_host(E * 4)],
+            stage: [gpu.buffer_host(E * 4), gpu.buffer_host(2 * TOPK * 4), gpu.buffer_host(E * 4), gpu.buffer_host(TOPK * FF * 4)],
             xh: vec![0.0; E],
             selh: vec![0.0; 2 * TOPK],
             y: vec![0.0; E],
@@ -826,6 +858,8 @@ impl CpuMoe {
             act: vec![0.0; TOPK * FF],
             actd: vec![0.0; TOPK * FF / QK8],
             actq: vec![0; TOPK * FF],
+            arena: std::ptr::null_mut(),
+            partial: std::env::var("INK_CPU_MOE_PARTIAL").as_deref() != Ok("0"),
             ran: 0,
         })
     }
@@ -836,28 +870,39 @@ impl CpuMoe {
 
     fn in_host(&self, off: u64) -> bool { off as usize >= self.host.0 && (off as usize) < self.host.0 + self.host.1 }
 
-    /// Host addresses of a layer's two expert tensors, or `None` when this layer stays on the GPU.
+    /// Host address of one expert tensor, or `None` when it stays on the device.
+    fn host_ptr(&self, off: u64) -> Option<usize> {
+        if self.in_host(off) {
+            return Some(off as usize);
+        }
+        for &((g, d), (gp, dp)) in self.copies.iter() {
+            if g == off {
+                return Some(gp);
+            }
+            if d == off {
+                return Some(dp);
+            }
+        }
+        None
+    }
+
+    /// Which halves of a layer's expert FFN this branch can do. The tier holds whole tensors, so a layer
+    /// can end up with only one of `gu`/`dn` on the host; that half is still better computed here than
+    /// pulled over PCIe by a kernel.
+    pub fn sides(&self, gu: u64, dn: u64) -> MoeSide {
+        match (self.host_ptr(gu), self.host_ptr(dn), self.partial) {
+            (Some(_), Some(_), _) => MoeSide::Both,
+            (Some(_), None, true) => MoeSide::Gu,
+            (None, Some(_), true) => MoeSide::Dn,
+            _ => MoeSide::None,
+        }
+    }
+
+    /// Host addresses of a layer's two expert tensors, or `None` when both stay on the GPU.
     pub fn expert_ptrs(&self, gu: u64, dn: u64) -> Option<(usize, usize)> {
-        match self.mode {
-            Mode::Off => None,
-            Mode::HostTiered => {
-                if self.in_host(gu) && self.in_host(dn) {
-                    Some((gu as usize, dn as usize))
-                } else {
-                    None
-                }
-            }
-            Mode::All => {
-                if self.in_host(gu) && self.in_host(dn) {
-                    return Some((gu as usize, dn as usize));
-                }
-                for &((g, d), p) in self.copies.iter() {
-                    if g == gu && d == dn {
-                        return Some(p);
-                    }
-                }
-                None
-            }
+        match (self.host_ptr(gu), self.host_ptr(dn)) {
+            (Some(g), Some(d)) => Some((g, d)),
+            _ => None,
         }
     }
 
@@ -911,6 +956,105 @@ impl CpuMoe {
         );
     }
 
+    /// Pull the requested words of the arena down through the pinned staging buffers and wait.
+    /// `reqs` is `(arena word offset, words, stage slot)`; the data is copied into `dsts` in the same order.
+    /// Pageable destinations would make every copy cost ~0.4 ms (the driver stages them), so everything
+    /// lands in pinned memory first and is memcpy'd from there.
+    fn fetch(&mut self, stream: crate::hip::Stream, reqs: &[(u32, usize, usize)], dsts: &mut [&mut [f32]]) {
+        let t_io = std::time::Instant::now();
+        unsafe {
+            for &(off, words, slot) in reqs.iter() {
+                let src = (self.arena as *const u8).add(off as usize * 4) as *const std::ffi::c_void;
+                chk_hip(hipMemcpyAsync(self.stage[slot].dev_ptr(), src, words * 4, D2H, stream), "cpu_moe D2H");
+            }
+        }
+        if stats_on() {
+            COPY_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let t_sync = std::time::Instant::now();
+        unsafe { chk_hip(hipStreamSynchronize(stream), "cpu_moe sync") };
+        if stats_on() {
+            SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        for (i, dst) in dsts.iter_mut().enumerate() {
+            let slot = reqs[i].2;
+            unsafe { std::ptr::copy_nonoverlapping(self.stage[slot].dev_ptr() as *const f32, dst.as_mut_ptr(), dst.len()) };
+        }
+    }
+
+    fn job(&self, sel: [i32; TOPK], w: [f32; TOPK], gu: usize, gu_row: usize, dn: usize, dn_row: usize, dn_q8: bool, beta: f32, lbeta: f32, phase: Phase) -> Job {
+        Job {
+            gu,
+            gu_row,
+            dn,
+            dn_row,
+            dn_q8,
+            sel,
+            w,
+            xd: self.xd.as_ptr() as usize,
+            xq: self.xq.as_ptr() as usize,
+            xb: self.xb.as_ptr() as usize,
+            act: self.act.as_ptr() as usize,
+            actd: self.actd.as_ptr() as usize,
+            actq: self.actq.as_ptr() as usize,
+            out: self.y.as_ptr() as usize,
+            beta,
+            lbeta,
+            nthreads: self.nthreads,
+            phase,
+        }
+    }
+
+    /// gate/up + SiTU only (the layer's `dn` stays on the device): returns the intermediate, TOPK*FF.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_gu(&mut self, stream: crate::hip::Stream, arena: *mut std::ffi::c_void, x_off: u32, sel_off: u32,
+                    gu: usize, gu_row: usize, beta: f32, lbeta: f32) -> &[f32] {
+        self.arena = arena;
+        let mut xh = std::mem::take(&mut self.xh);
+        let mut selh = std::mem::take(&mut self.selh);
+        self.fetch(stream, &[(x_off, E, 0), (sel_off, 2 * TOPK, 1)], &mut [&mut xh[..], &mut selh[..]]);
+        let (sel, w) = split_sel(&selh);
+        self.xh = xh;
+        self.selh = selh;
+        unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
+        let t = std::time::Instant::now();
+        let job = self.job(sel, w, gu, gu_row, 0, 0, true, beta, lbeta, Phase::Gu);
+        self.pool.run(job);
+        if stats_on() {
+            CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.ran += 1;
+        &self.act
+    }
+
+    /// down projection only (the layer's `gu` stayed on the device, so `act` comes from the arena):
+    /// returns the weighted expert sum, E floats.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer_dn(&mut self, stream: crate::hip::Stream, arena: *mut std::ffi::c_void, act_off: u32, sel_off: u32,
+                    dn: usize, dn_row: usize, dn_q8: bool) -> &[f32] {
+        self.arena = arena;
+        let mut act = std::mem::take(&mut self.act);
+        let mut selh = std::mem::take(&mut self.selh);
+        self.fetch(stream, &[(act_off, TOPK * FF, 3), (sel_off, 2 * TOPK, 1)], &mut [&mut act[..], &mut selh[..]]);
+        let (sel, w) = split_sel(&selh);
+        self.act = act;
+        self.selh = selh;
+        // quantize each expert's intermediate for the integer down projection
+        for k in 0..TOPK {
+            unsafe { quantize_q8_0(self.act.as_ptr().add(k * FF), FF / QK8, self.actd.as_mut_ptr().add(k * (FF / QK8)), self.actq.as_mut_ptr().add(k * FF)) };
+        }
+        let t = std::time::Instant::now();
+        let job = self.job(sel, w, 0, 0, dn, dn_row, dn_q8, 0.0, 0.0, Phase::Dn);
+        self.pool.run(job);
+        if stats_on() {
+            CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        self.ran += 1;
+        &self.y
+    }
+
     /// The expert FFN of one layer: pull the FFN input plus the routing down, compute, and hand the
     /// weighted expert output back (the conv epilogue stays on the GPU).
     ///
@@ -930,82 +1074,42 @@ impl CpuMoe {
         beta: f32,
         lbeta: f32,
     ) -> &[f32] {
-        let t_io = std::time::Instant::now();
-        let xp = unsafe { (act_dev as *mut u8).add(x_off as usize * 4) };
-        let sp = unsafe { (act_dev as *mut u8).add(sel_off as usize * 4) };
-        unsafe {
-            chk_hip(hipMemcpyAsync(self.stage[0].dev_ptr(), xp as *const std::ffi::c_void, E * 4, D2H, stream), "cpu_moe x D2H");
-            chk_hip(hipMemcpyAsync(self.stage[1].dev_ptr(), sp as *const std::ffi::c_void, 2 * TOPK * 4, D2H, stream), "cpu_moe sel D2H");
-        }
-        if stats_on() {
-            COPY_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        let t_sync = std::time::Instant::now();
-        unsafe { chk_hip(hipStreamSynchronize(stream), "cpu_moe sync") };
-        if stats_on() {
-            SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        // the pinned staging is the live host copy of x and the selection words
-        unsafe {
-            std::ptr::copy_nonoverlapping(self.stage[0].dev_ptr() as *const f32, self.xh.as_mut_ptr(), E);
-            std::ptr::copy_nonoverlapping(self.stage[1].dev_ptr() as *const f32, self.selh.as_mut_ptr(), 2 * TOPK);
-        }
-        let mut sel = [0i32; TOPK];
-        let mut w = [0.0f32; TOPK];
-        for k in 0..TOPK {
-            sel[k] = self.selh[k] as i32;
-            w[k] = self.selh[TOPK + k];
-        }
-        if stats_on() {
-            IO_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        if std::env::var("INK_CPU_MOE_TRACE").is_ok() && self.ran < 4 {
-            eprintln!("[cpu_moe] x_off={x_off} sel_off={sel_off} gu={gu:#x}/{gu_row} dn={dn:#x}/{dn_row}/q8={dn_q8} sel={:?} w={:?}",
-                sel, w);
-        }
+        self.arena = act_dev;
+        let mut xh = std::mem::take(&mut self.xh);
+        let mut selh = std::mem::take(&mut self.selh);
+        self.fetch(stream, &[(x_off, E, 0), (sel_off, 2 * TOPK, 1)], &mut [&mut xh[..], &mut selh[..]]);
+        let (sel, w) = split_sel(&selh);
+        self.xh = xh;
+        self.selh = selh;
         let t_cpu = std::time::Instant::now();
-        unsafe {
-            quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr());
-        }
-        let job = Job {
-            gu,
-            gu_row,
-            dn,
-            dn_row,
-            dn_q8,
-            sel,
-            w,
-            xd: self.xd.as_ptr() as usize,
-            xq: self.xq.as_ptr() as usize,
-            xb: self.xb.as_ptr() as usize,
-            act: self.act.as_mut_ptr() as usize,
-            actd: self.actd.as_mut_ptr() as usize,
-            actq: self.actq.as_mut_ptr() as usize,
-            out: self.y.as_mut_ptr() as usize,
-            beta,
-            lbeta,
-            nthreads: self.nthreads,
-        };
+        unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
+        let job = self.job(sel, w, gu, gu_row, dn, dn_row, dn_q8, beta, lbeta, Phase::Both);
         self.pool.run(job);
         if stats_on() {
             CPU_NS.fetch_add(t_cpu.elapsed().as_nanos() as u64, Ordering::Relaxed);
             CALLS.fetch_add(1, Ordering::Relaxed);
         }
-        if std::env::var("INK_CPU_MOE_TRACE").is_ok() && self.ran < 4 {
-            let bad = self.y.iter().filter(|v| !v.is_finite()).count();
-            let ymin = self.y.iter().cloned().fold(f32::INFINITY, f32::min);
-            let ymax = self.y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let abad = self.act.iter().filter(|v| !v.is_finite()).count();
-            let amin = self.act.iter().cloned().fold(f32::INFINITY, f32::min);
-            let amax = self.act.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            eprintln!(
-                "[cpu_moe] x_off={x_off} sel_off={sel_off} gu={gu:#x}/{gu_row} dn={dn:#x}/{dn_row}/q8={dn_q8}\n\
-                 [cpu_moe]   sel={sel:?} w={w:?}\n\
-                 [cpu_moe]   y {ymin:.4}..{ymax:.4} (nonfinite {bad}) act {amin:.4}..{amax:.4} (nonfinite {abad})"
-            );
-        }
+        self.trace(x_off, sel_off, gu, gu_row, dn, dn_row, dn_q8, sel, w);
         self.ran += 1;
         &self.y
+    }
+
+    /// `INK_CPU_MOE_TRACE=1`: the first few calls, with the routing and the value ranges.
+    #[allow(clippy::too_many_arguments)]
+    fn trace(&self, x_off: u32, sel_off: u32, gu: usize, gu_row: usize, dn: usize, dn_row: usize, dn_q8: bool, sel: [i32; TOPK], w: [f32; TOPK]) {
+        if std::env::var("INK_CPU_MOE_TRACE").is_err() || self.ran >= 4 {
+            return;
+        }
+        let bad = self.y.iter().filter(|v| !v.is_finite()).count();
+        let ymin = self.y.iter().cloned().fold(f32::INFINITY, f32::min);
+        let ymax = self.y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let amin = self.act.iter().cloned().fold(f32::INFINITY, f32::min);
+        let amax = self.act.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        eprintln!(
+            "[cpu_moe] x_off={x_off} sel_off={sel_off} gu={gu:#x}/{gu_row} dn={dn:#x}/{dn_row}/q8={dn_q8}\n\
+             [cpu_moe]   sel={sel:?} w={w:?}\n\
+             [cpu_moe]   y {ymin:.4}..{ymax:.4} (nonfinite {bad}) act {amin:.4}..{amax:.4}"
+        );
     }
 }
 
@@ -1030,6 +1134,17 @@ impl Drop for CpuMoe {
             SYNC_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64
         );
     }
+}
+
+/// The router's selection: expert ids, then the normalized weights (`k_topk`'s layout).
+fn split_sel(selh: &[f32]) -> ([i32; TOPK], [f32; TOPK]) {
+    let mut sel = [0i32; TOPK];
+    let mut w = [0.0f32; TOPK];
+    for k in 0..TOPK {
+        sel[k] = selh[k] as i32;
+        w[k] = selh[TOPK + k];
+    }
+    (sel, w)
 }
 
 /// Read `n` f32 of the arena back to the host (blocking: for checks and probes, not the hot path).

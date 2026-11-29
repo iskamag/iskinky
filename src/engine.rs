@@ -23,6 +23,21 @@ pub const N_PASS: usize = 3;
 pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
+
+/// Decode-kernel geometry switch. The hand-written decode kernels (`src/hip_dec.hip`) come in two
+/// configurations that differ only in how rows are distributed over lanes:
+///
+///   default      k_mv 2 rows/wave for the short per-layer segments (8 for lm_head), k_moe_down 4
+///                rows/wave -- the fastest shape, ~10% more decode throughput;
+///   INK_STRICT_PARITY=1  k_mv 8 rows/wave everywhere, k_moe_down 8 rows/wave -- reproduces the
+///                committed geometry bit for bit, so the 24-token greedy gate keeps its teeth.
+///
+/// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
+/// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
+pub fn strict_parity() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
+}
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
@@ -586,6 +601,14 @@ impl Engine {
             }
             let n_host = layers.iter().filter(|l| cm.expert_ptrs(l.gu.off, l.dn.off).is_some()).count();
             eprintln!("[inkling] CPU MoE: {} of {} layers on the host ({} threads, mode {:?})", n_host, N_PHYS, cm.nthreads(), cm.mode());
+            if std::env::var("INK_CPU_MOE_TRACE").is_ok() {
+                for (i, l) in layers.iter().enumerate() {
+                    let g = cm.sides(l.gu.off, l.dn.off);
+                    if g != crate::cpu_moe::MoeSide::None {
+                        eprintln!("[inkling]   layer {i}: gu {:?} dn {:?} -> {g:?}", l.gu.off, l.dn.off);
+                    }
+                }
+            }
         }
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
@@ -2127,9 +2150,13 @@ impl Engine {
         // ---- host-tiered experts: the weights are in pinned host RAM already, so compute the whole branch
         // there (src/cpu_moe.rs) and leave the GPU only the short-conv epilogue. 9 KiB down + 9 KiB up
         // instead of ~46 MiB of expert weights per layer.
-        let cpu_experts = if moe_lora { None } else { self.cpu_moe.borrow().as_ref().and_then(|c| c.expert_ptrs(l.gu.off, l.dn.off)) };
-        if let Some((gu, dn)) = cpu_experts {
-            self.moe_cpu(e, &ma, gu, dn, l.gu.row_bytes as usize, l.dn.row_bytes as usize, l.dn.ty == T_Q8_0);
+        let cpu_side = if moe_lora {
+            crate::cpu_moe::MoeSide::None
+        } else {
+            self.cpu_moe.borrow().as_ref().map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off))
+        };
+        if cpu_side != crate::cpu_moe::MoeSide::None {
+            self.moe_cpu(e, &ma, cpu_side, l);
         } else if moe_lora {
             let p_ref = self.persona.borrow();
             let p = p_ref.as_ref().unwrap();
