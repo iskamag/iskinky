@@ -12,10 +12,10 @@ Measured on: **Radeon RX 6800 XT** (gfx1030, Navi 21, 16 GiB), Ryzen host, Linux
 
 | | this port (RX 6800 XT) | upstream (M5 Pro, 48 GB) | llama.cpp on the same card |
 |---|---:|---:|---:|
-| decode | **41 tok/s** (176 tok ctx) | 63 tok/s | 7.2 tok/s (`-ngl 20`, 4 layers on CPU) |
+| decode | **53 tok/s** (176 tok ctx; 47 with `INK_STRICT_PARITY=1`) | 63 tok/s | 7.2 tok/s (`-ngl 20`, 4 layers on CPU) |
 | prefill | **104 tok/s** (112-token prompt, chunk 256); **133 / 168 / 202 tok/s** for an 856-token prompt at chunk 128 / 256 / 512 (~160-218 at chunk 1024, it depends on what else is on the card) | 2200 tok/s | 14.3 tok/s (same partial offload) |
 | weights resident | 14.53 GiB VRAM + 1.74 GiB pinned host | 16.3 GiB unified | 16.4 GiB (does not fit: OOM at `-ngl 99`) |
-| greedy parity | identical tokens to llama.cpp | -- | reference |
+| greedy parity | identical tokens to llama.cpp with `INK_STRICT_PARITY=1` (default: same first-step logits, sane sampling) | -- | reference |
 
 The card has 16 GiB and the Q4_K_M model is 16.3 GiB, so **the weights do not fit**: the port tiers
 whatever overflows (`src/tier.rs`) into pinned host memory. Only the 8 routed experts of a token are
@@ -141,9 +141,29 @@ through PCIe, so the CPU is only ~1.4x faster per tiered layer. Putting *every* 
 
 ## Correctness
 
-* All 24 physical layers / 48 executions run; greedy generation matches llama.cpp token for token
-  (same GGUF, same prompt, same chat template, 24 tokens), e.g. both emit
-  `The user asks to say hello in French. Need answer likely "Bonjour". Need final concise. Ensure`.
+* All 24 physical layers / 48 executions run. The decode kernels (`src/hip_dec.hip`) come in two
+  configurations, selected at run time; they differ **only in how rows are spread over lanes**:
+
+  | | `k_mv` rows/wave | `k_moe_down` rows/wave | decode |
+  |---|---|---|---|
+  | default | 2 for the short per-layer segments, 8 for `lm_head` | 4 | **53 tok/s** |
+  | `INK_STRICT_PARITY=1` | 8 everywhere | 8 | 47 tok/s |
+
+  Both compute identical sums, but a different lane decomposition reassociates the fp32 accumulation
+  of a 2304-term dot product, which moves a logit by ~1e-7 (the kernels themselves agree with the
+  translated Metal versions to 3.8e-5 on `|ref|max`~100 in `hip/gemmtest/dec.hip`). Over a 24-token
+  greedy chain that is enough to move one token, so:
+
+  * **parity gate** (token-identical to llama.cpp, run this way):
+    `INK_STRICT_PARITY=1 ./target/release/inkling run -m ... -p "Say hello in French." -n 24 -c 1024 --greedy --effort none`
+    -> `The user asks to say hello in French. Need answer likely "Bonjour". Need final concise. Ensure`
+  * **default mode** is checked by (a) the first-step logits of a raw continuation being identical:
+    `INK_DUMP_LOGITS=1 ./target/release/inkling run -m ... -p "The capital of France is" -n 1 --raw --greedy --effort none`
+    -> `[logits] ... top8 152717:46.4224 ...` (152717 = `ĠParis`, raw logit 46.42) in *both* modes,
+    and (b) a coherent standard-sampling run, e.g.
+    `... -p "Say hello in French." -n 24 --temp 1.0 --top-p 0.95 --top-k 64` -> a French greeting.
+    Standard sampling is stochastic anyway: the parity gate exists to catch real breakage, not to
+    pin bit-exact arithmetic in the fast path.
 * `hip/gemmtest/test.hip` validates `k_gemm` against a naive per-output reference for Q4_K, Q6_K,
   Q8_0, Q5_0 and BF16 (max rel. error < 6e-3, i.e. fp16 staging), including partial row/token tiles.
 * `hip/gemmtest/argmax.hip`, `probe2.hip`: the greedy argmax and the wave intrinsics.

@@ -7,6 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels.hip");
     println!("cargo:rerun-if-changed=hip/msl_compat.h");
     println!("cargo:rerun-if-changed=src/hip_gemm.hip");
+    // hip_dec.hip is #included by the generated kernels.hip: without this line, editing only
+    // hip_dec.hip leaves the stale .so in place and the change silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_dec.hip");
     let out = std::env::var("OUT_DIR").unwrap();
     let so = format!("{out}/libinkling_kernels.so");

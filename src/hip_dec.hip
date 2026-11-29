@@ -172,24 +172,36 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
     uint si = 0;
     while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
     Seg & S = args.seg[si];
-    const uint row0 = (tg - S.tg_start) * DMV_ROWS + sg * DMV_NR;
+    // pad0 carries this segment's rows per wave (0 = the default 8). A layer's projections are short
+    // segments of a big matrix: lm_head (201024 rows) has plenty of workgroups at 8 rows/wave, while
+    // `wo` (2304 rows) would only get 72 of them - 288 waves on the whole card - and run at 124 GB/s
+    // instead of ~400. Four rows/wave for those costs nothing on the long segments.
+    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
+    const uint row0 = (tg - S.tg_start) * (DMV_NSG * nr) + sg * nr;
     if (row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
         const uchar * base = (S.wtype == 30) ? PB : W;
         const uchar * wp[DMV_NR];
         #pragma unroll
-        for (int rr = 0; rr < DMV_NR; rr++)
-            wp[rr] = base + wbase + (ulong)(row0 + rr < S.nrows ? row0 + rr : S.nrows - 1) * S.row_bytes;
+        for (int rr = 0; rr < DMV_NR; rr++) {
+            const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
+            wp[rr] = base + wbase + (ulong)r2 * S.row_bytes;
+        }
         float sumf[DMV_NR] = {};
         const float * x = A + S.in_off;
-        if (S.wtype == 12) dot_q4k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-        else if (S.wtype == 14) dot_q6k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-        else dot_bf16_w<DMV_NR>(wp, S.K, x, lane, sumf);
+        if (nr == DMV_NR) {
+            if (S.wtype == 12) dot_q4k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
+            else if (S.wtype == 14) dot_q6k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
+            else dot_bf16_w<DMV_NR>(wp, S.K, x, lane, sumf);
+        } else {
+            if (S.wtype == 12) dot_q4k_w<2>(wp, S.K / 256, x, lane, sumf);
+            else if (S.wtype == 14) dot_q6k_w<2>(wp, S.K / 256, x, lane, sumf);
+            else dot_bf16_w<2>(wp, S.K, x, lane, sumf);
+        }
         if (S.epi == 2) {
             // fp16 output, rows (row0, row0+1) and (row0+2, row0+3) as half2 pairs
             h16 * oh = (h16 *)(A + S.out_off);
-            #pragma unroll
-            for (int p = 0; p < DMV_NR; p += 2) {
+            for (uint p = 0; p < nr; p += 2) {
                 const float y0 = simd_sum(sumf[p]), y1 = simd_sum(sumf[p + 1]);
                 if (lane == 0) {
                     if (row0 + p + 1 < S.nrows) *(v2h *)(oh + row0 + p) = mk_v2h((h16)y0, (h16)y1);
@@ -197,8 +209,7 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
                 }
             }
         } else {
-            #pragma unroll
-            for (int rr = 0; rr < DMV_NR; rr++) {
+            for (uint rr = 0; rr < nr; rr++) {
                 const float y = simd_sum(sumf[rr]);
                 if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
             }
@@ -248,7 +259,8 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
 // A wave owns DN_RW output rows and walks all TOPK experts x 36 32-weight blocks (288 = 9*32 items),
 // so the activation block of one (expert, block) is loaded once for DN_RW rows (the translated kernel
 // reloads it per 2 rows). Block 34 B / 22 B reads are 16-byte chunks, as in the Metal down_rows.
-#define DN_RW 8
+#define DN_RW 8        // maximum rows per wave; the engine picks 4 (default) or 8 (INK_STRICT_PARITY)
+#define DN_MAX 8
 
 __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, const v4f (&xv)[8]) {
     float sum = 0;
@@ -283,9 +295,10 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
     float * CS = (float *)__b4;
     const MoeArgs & a = *(const MoeArgs *)__b5;
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    const uint row0 = (blockIdx.x * nw + sg) * DN_RW;
+    const uint nr = a.pad0 ? a.pad0 : DN_RW;      // rows per wave for this dispatch (see MoeArgs.pad0)
+    const uint row0 = (blockIdx.x * nw + sg) * nr;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
-    float acc[DN_RW] = {};
+    float acc[DN_MAX] = {};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
         const v4f * xp = (const v4f *)(A + a.act_off + k * FF + b * 32);
@@ -295,12 +308,10 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
         const float wk = A[a.sel_off + TOPK + k];
         const int e = (int)A[a.sel_off + k];
         const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
-        #pragma unroll
-        for (int r = 0; r < DN_RW; r++)
+        for (uint r = 0; r < nr; r++)
             acc[r] += wk * dn_row(eb + (ulong)(row0 + r) * a.dn_row_bytes, a.dn_type, b, xv);
     }
-    #pragma unroll
-    for (int r = 0; r < DN_RW; r++) {
+    for (uint r = 0; r < nr; r++) {
         const float y = simd_sum(acc[r]);
         if (lane == 0) {
             const uint row = row0 + r;
