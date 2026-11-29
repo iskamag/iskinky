@@ -154,7 +154,7 @@ __device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, cons
 // ------------------------------------------------------------------------------------------------
 // segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup.
 #define DMV_NSG  4
-#define DMV_NR 4
+#define DMV_NR 8
 #define DMV_ROWS (DMV_NSG * DMV_NR)
 
 extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __b3,

@@ -1822,7 +1822,7 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            tg += s.nrows.div_ceil(64);   // hip_dec.hip: 16 rows per workgroup
+            tg += s.nrows.div_ceil(32);   // hip_dec.hip: 16 rows per workgroup
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
