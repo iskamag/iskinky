@@ -98,7 +98,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
@@ -459,7 +459,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, pf_legacy: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -690,6 +690,10 @@ impl Engine {
             // `INK_FUSE_COMB=0` brings the separate pass back (it sums the partials in a different order).
             sep_comb: matches!(std::env::var("INK_FUSE_COMB").as_deref(), Ok("0")),
             sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
+            // INK_PF_LEGACY=1 puts the prefill GEMM back on the 64x32 FMA consumer (k_gemm / k_moe_gemm):
+            // the differential logit check for the fdot2 schedule (k_gemm_p / k_moe_gemm_p), and a
+            // one-variable fallback.
+            pf_legacy: std::env::var("INK_PF_LEGACY").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
@@ -2348,7 +2352,8 @@ impl Engine {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(64); }
-        self.go(e, cls, if self.tensor { "k_gemm_t" } else { "k_gemm" }, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+        let k = if self.tensor { "k_gemm_t" } else if self.pf_legacy { "k_gemm" } else { "k_gemm_p" };
+        self.go(e, cls, k, &a, (tiles as usize, t.div_ceil(32), 1), 128);
     }
 
     /// Hand the buffer slots the int8 path borrows back to their layer bindings: buffer bindings live
@@ -2837,7 +2842,7 @@ impl Engine {
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
+        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { "k_moe_gemm_p" };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
