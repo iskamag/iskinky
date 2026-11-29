@@ -152,6 +152,63 @@ __device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, cons
 }
 
 // ------------------------------------------------------------------------------------------------
+// Q8_0 rows with int8 activations (dp4a).
+//
+// Q8_0 is 34 B / 32 values: fp16 d + 32 int8, so a dot is eight `sdot4` (V_DOT4_I32_I8: 4 int8 MACs in
+// one instruction) once the activation vector has been staged as int8 with one scale per 32 values --
+// the same q8_1-style layout llama.cpp uses for its int8 dots (d = max|x| / 127). Feeding fp32
+// activations instead would cost ~8x the instructions for the same bytes; Q8_0 at 8.5 bpw is DRAM-bound
+// (fmtbench: 472 GMAC/s = 502 GB/s), and it is 1.67 GB of the 2.47 GB a decode token reads.
+//
+// The staging is per workgroup (one read of the activation vector) and the branch is uniform because a
+// workgroup serves one segment.
+#define XQ_MAX 4096          // K <= 3072 in this model (2304 for E, 3072 for attn_output)
+
+__device__ __forceinline__ void quant_x_i8(const float * x, uint K, signed char * xq, float * xd, uint tid, uint nthr) {
+    for (uint b = tid; b < K / 32; b += nthr) {
+        const float * xb = x + b * 32;
+        float mx = 0;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(xb[i]));
+        const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+        xd[b] = mx > 0.0f ? mx / 127.0f : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) xq[b * 32 + i] = (signed char) min(max(__float2int_rn(xb[i] * inv), -127), 127);
+    }
+}
+
+// one Q8_0 row: lane l owns block b = l, l + 32, ..., so a wave reads 32 consecutive 34-byte blocks
+// (1088 B) in one sweep and the staged activation block once per row.
+template <int NR>
+__device__ __forceinline__ void dot_q8_0_w(const uchar * const * wp, int nb, const signed char * xq, const float * xd, uint lane, float * acc) {
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++) {
+        const uchar * row = wp[rr];
+        float s = 0;
+        for (int b = lane; b < nb; b += 32) {
+            const uchar * blk = row + b * 34;
+            const signed char * xb = xq + b * 32;
+            int isum = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++)
+                isum = __builtin_amdgcn_sdot4(*(const int *)(blk + 2 + 4 * i), *(const int *)(xb + 4 * i), isum, false);
+            s += (float)*(const h16 *)blk * xd[b] * (float)isum;
+        }
+        acc[rr] += s;
+    }
+}
+
+// one dot for whichever format the segment carries (uniform per workgroup)
+template <int NR>
+__device__ __forceinline__ void mv_dot(const Seg & S, const uchar * const * wp, const float * x,
+                                      const signed char * xq, const float * xd, uint lane, float * sumf) {
+    if (S.wtype == 12) dot_q4k_w<NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 14) dot_q6k_w<NR>(wp, S.K / 256, x, lane, sumf);
+    else if (S.wtype == 8) dot_q8_0_w<NR>(wp, S.K / 32, xq, xd, lane, sumf);
+    else dot_bf16_w<NR>(wp, S.K, x, lane, sumf);
+}
+
+// ------------------------------------------------------------------------------------------------
 // segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup.
 #define DMV_NSG  4
 #define DMV_NR 8
@@ -178,6 +235,14 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
     // instead of ~400. Four rows/wave for those costs nothing on the long segments.
     const uint nr = S.pad0 ? S.pad0 : DMV_NR;
     const uint row0 = (tg - S.tg_start) * (DMV_NSG * nr) + sg * nr;
+    // Q8_0 rows are dotted against int8 activations (see quant_x_i8); one workgroup serves one segment,
+    // so the branch and the barrier are uniform.
+    __shared__ signed char xq[XQ_MAX];
+    __shared__ float xd[XQ_MAX / 32];
+    if (S.wtype == 8) {
+        quant_x_i8(A + S.in_off, S.K, xq, xd, threadIdx.x, blockDim.x);
+        __syncthreads();
+    }
     if (row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
         const uchar * base = (S.wtype == 30) ? PB : W;
@@ -189,15 +254,9 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
         }
         float sumf[DMV_NR] = {};
         const float * x = A + S.in_off;
-        if (nr == DMV_NR) {
-            if (S.wtype == 12) dot_q4k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-            else if (S.wtype == 14) dot_q6k_w<DMV_NR>(wp, S.K / 256, x, lane, sumf);
-            else dot_bf16_w<DMV_NR>(wp, S.K, x, lane, sumf);
-        } else {
-            if (S.wtype == 12) dot_q4k_w<2>(wp, S.K / 256, x, lane, sumf);
-            else if (S.wtype == 14) dot_q6k_w<2>(wp, S.K / 256, x, lane, sumf);
-            else dot_bf16_w<2>(wp, S.K, x, lane, sumf);
-        }
+        if (nr == DMV_NR) mv_dot<DMV_NR>(S, wp, x, xq, xd, lane, sumf);
+        else if (nr == 4) mv_dot<4>(S, wp, x, xq, xd, lane, sumf);
+        else mv_dot<2>(S, wp, x, xq, xd, lane, sumf);
         if (S.epi == 2) {
             // fp16 output, rows (row0, row0+1) and (row0+2, row0+3) as half2 pairs
             h16 * oh = (h16 *)(A + S.out_off);
@@ -221,7 +280,41 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
 }
 
 // ------------------------------------------------------------------------------------------------
-// fused expert gate+up (Q4_K) + SiTU. One wave per 2 columns: rows i and i+1 of `gate_up` are the
+// IQ4_XS rows (136 B / 256 values, hip_dec.hip's k_moe_gu variant).
+//
+// Header: fp16 d, u16 scales_h, u8 scales_l[4], then 128 B qs. Eight 32-value sub-blocks; sub-block ib
+// is scaled by d * (ls(ib) - 32) and its 16 qs bytes hold value j in the low nibble and value j+16 in
+// the high one, both through the 16-entry codebook (see deq16_iq4xs for the layout).
+//
+// Lane l owns qs bytes 4l..4l+3 = sub-block ib = l/4, columns j = 4*(l%4)..+3, so it needs the four
+// activations x[ib*32 + j .. +3] (low nibbles) and x[ib*32 + 32/2 + j .. +3] (high nibbles): two float4
+// loads that every row of the wave reuses. Per 8 weights a row costs one 8-byte header load, one qs
+// dword, two codebook lookups and eight fp32 FMAs, i.e. ~3 instructions per weight against a 16
+// instruction/weight budget at DRAM peak (IQ4_XS is 0.531 B/weight).
+template <int NR>
+__device__ __forceinline__ void dot_iq4xs_w(const uchar * const * wp, int nb, const float * x, uint lane, float * acc) {
+    const uint ib = lane >> 2, j = (lane & 3u) << 2;
+    for (int b = 0; b < nb; b++) {
+        const float * xs = x + b * 256 + ib * 32 + j;
+        const v4f xa = *(const v4f *) xs;              // weights ib*32 + j + 0..3
+        const v4f xb = *(const v4f *) (xs + 16);       // weights ib*32 + 16 + j + 0..3
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * blk = wp[r] + b * 136;
+            const uint2 h = *(const uint2 *) blk;                          // d | scales_h, scales_l
+            const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
+            const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
+            uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
+            const float lo = dot(xa, mk_v4f(as_type<v4c>(iq4_lut16((int)(u & 0x0F0F0F0Fu)))));
+            const float hi = dot(xb, mk_v4f(as_type<v4c>(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu)))));
+            acc[r] += d * (lo + hi);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// fused expert gate+up (Q4_K or IQ4_XS) + SiTU. One wave per 2 columns: rows i and i+1 of `gate_up` are the
 // gate halves, rows FF+i and FF+i+1 the up halves; activations are read once per column pair.
 #define GU_COLS 1
 
@@ -246,7 +339,9 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
         wp[GU_COLS + c] = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
     }
     float acc[2 * GU_COLS] = {};
-    dot_q4k_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
+    // one type per tensor, so the branch is uniform across the whole dispatch
+    if (a.gu_type == 23) dot_iq4xs_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
+    else dot_q4k_w<2 * GU_COLS>(wp, E / 256, A + a.x_off, lane, acc);
     #pragma unroll
     for (int c = 0; c < GU_COLS; c++) {
         const float gt = simd_sum(acc[c]), up = simd_sum(acc[GU_COLS + c]);
@@ -255,12 +350,26 @@ extern "C" __global__ void k_moe_gu(void * __b0, void * __b1, void * __b2, void 
 }
 
 // ------------------------------------------------------------------------------------------------
-// expert down projection (Q8_0 / Q5_0) + top-k weighted sum + post-conv + residual.
+// expert down projection (Q8_0 / Q5_0 / IQ4_NL) + top-k weighted sum + post-conv + residual.
 // A wave owns DN_RW output rows and walks all TOPK experts x 36 32-weight blocks (288 = 9*32 items),
 // so the activation block of one (expert, block) is loaded once for DN_RW rows (the translated kernel
 // reloads it per 2 rows). Block 34 B / 22 B reads are 16-byte chunks, as in the Metal down_rows.
 #define DN_RW 8        // maximum rows per wave; the engine picks 4 (default) or 8 (INK_STRICT_PARITY)
 #define DN_MAX 8
+
+// IQ4_NL against staged int8 activations: eight sdot4 per 32 weights (the codebook lookup still has
+// to be done per row, but the activation side is free and 4x smaller than the fp32 xv[8]).
+__device__ __forceinline__ float dn_row_iq4nl_i8(const uchar * rowp, int b, const signed char * xb, float xs) {
+    const uchar * bq = rowp + b * 18;
+    int isum = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+        isum = __builtin_amdgcn_sdot4(iq4_lut16((int)(u & 0x0F0F0F0Fu)), *(const int *)(xb + 4 * i), isum, false);
+        isum = __builtin_amdgcn_sdot4(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu)), *(const int *)(xb + 16 + 4 * i), isum, false);
+    }
+    return (float)*(const h16 *)bq * xs * (float)isum;
+}
 
 __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, const v4f (&xv)[8]) {
     float sum = 0;
@@ -269,6 +378,18 @@ __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, co
         const p_c4 * q = (const p_c4 *)(bq + 2);
         #pragma unroll
         for (int i = 0; i < 8; i++) sum += dot(xv[i], mk_v4f(mk_v4c(q[i])));
+        sum *= (float)*(const h16 *)bq;
+    } else if (type == 20) {
+        // IQ4_NL: 18 B / 32 values = fp16 d + 16 packed nibbles; j and j+16 come from one qs byte
+        // (low/high nibble), and xv[i] / xv[4 + i] are the matching four activations.
+        const uchar * bq = rowp + b * 18;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+            const v4f lo = mk_v4f(as_type<v4c>(iq4_lut16((int)(u & 0x0F0F0F0Fu))));
+            const v4f hi = mk_v4f(as_type<v4c>(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu))));
+            sum += dot(xv[i], lo) + dot(xv[4 + i], hi);
+        }
         sum *= (float)*(const h16 *)bq;
     } else {
         const uchar * bq = rowp + b * 22;
@@ -299,17 +420,43 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
     const uint row0 = (blockIdx.x * nw + sg) * nr;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
     float acc[DN_MAX] = {};
+    // IQ4_NL: the SiTU activations of the TOPK experts (36 KB of fp32) are read once per workgroup and
+    // every 32-value block is touched by many rows, so stage them as int8 (36 KB -> 9 KB) + one scale
+    // per block, exactly as k_mv does for Q8_0. The nibble codebook still has to be looked up per row.
+    __shared__ signed char x8[TOPK * FF];
+    __shared__ float xs[TOPK * FF / 32];
+    const bool iq8 = a.dn_type == 20 && a.pad1 == 0;   // pad1 = INK_STRICT_PARITY (exact fp32 activations)
+    if (iq8) {
+        const float * xsrc = A + a.act_off;
+        for (uint b = threadIdx.x; b < TOPK * FF / 32; b += blockDim.x) {
+            float mx = 0;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(xsrc[b * 32 + i]));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            xs[b] = mx > 0.0f ? mx / 127.0f : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) x8[b * 32 + i] = (signed char) min(max(__float2int_rn(xsrc[b * 32 + i] * inv), -127), 127);
+        }
+        __syncthreads();
+    }
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;
+        const float wk = A[a.sel_off + TOPK + k];
+        const int e = (int)A[a.sel_off + k];
+        const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
+        if (iq8) {
+            const signed char * xb = x8 + f * 32;
+            const float xsc = xs[f];
+            for (uint r = 0; r < nr; r++)
+                acc[r] += wk * dn_row_iq4nl_i8(eb + (ulong)(row0 + r) * a.dn_row_bytes, b, xb, xsc);
+        } else {
         const v4f * xp = (const v4f *)(A + a.act_off + k * FF + b * 32);
         v4f xv[8];
         #pragma unroll
         for (int i = 0; i < 8; i++) xv[i] = xp[i];      // one 32-weight block, reused by every row
-        const float wk = A[a.sel_off + TOPK + k];
-        const int e = (int)A[a.sel_off + k];
-        const uchar * eb = (const uchar *)base + (ulong)e * a.dn_expert_bytes;
         for (uint r = 0; r < nr; r++)
             acc[r] += wk * dn_row(eb + (ulong)(row0 + r) * a.dn_row_bytes, a.dn_type, b, xv);
+        }
     }
     for (uint r = 0; r < nr; r++) {
         const float y = simd_sum(acc[r]);
