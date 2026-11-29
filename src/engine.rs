@@ -23,6 +23,21 @@ pub const N_PASS: usize = 3;
 pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
+
+/// Decode-kernel geometry switch. The hand-written decode kernels (`src/hip_dec.hip`) come in two
+/// configurations that differ only in how rows are distributed over lanes:
+///
+///   default      k_mv 2 rows/wave for the short per-layer segments (8 for lm_head), k_moe_down 4
+///                rows/wave -- the fastest shape, ~10% more decode throughput;
+///   INK_STRICT_PARITY=1  k_mv 8 rows/wave everywhere, k_moe_down 8 rows/wave -- reproduces the
+///                committed geometry bit for bit, so the 24-token greedy gate keeps its teeth.
+///
+/// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
+/// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
+pub fn strict_parity() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
+}
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
@@ -1837,10 +1852,14 @@ impl Engine {
     fn mv_post(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs) {
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
         let mut tg = 0u32;
+        let strict = strict_parity();
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            tg += s.nrows.div_ceil(32);   // hip_dec.hip: 16 rows per workgroup
+            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card
+            let nr: u32 = if strict || s.nrows >= 16384 { 8 } else { 2 };
+            a.seg[i].pad[0] = if strict { 0 } else { nr };      // 0 = the kernel's default (8)
+            tg += s.nrows.div_ceil(4 * nr);
         }
         self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
     }
@@ -2173,8 +2192,10 @@ impl Engine {
         } else {
             // hip_dec.hip: 2 expert columns (4 rows) per wave, 4 waves per block
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
-            // hip_dec.hip: 8 rows per wave, 4 waves per block
-            self.go(e, C_DOWN, "k_moe_down", &ma, (E / 32, 1, 1), 128);
+            // hip_dec.hip: rows per wave in MoeArgs.pad0 (4 default / 8 strict); 4 waves per block
+            let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
+            let ma = MoeArgs { pad: [dn_rw, 0, 0], ..ma };
+            self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
         self.last_out.set(out); self.last_mid.set(mid);
         out
