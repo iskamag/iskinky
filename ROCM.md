@@ -15,6 +15,7 @@ interleaved A/B described under "How to measure" are the source of truth. What f
 | `src/metal.rs` | `src/hip.rs`: buffers, slot-based kernel binding, stream-ordered launches |
 | `src/kernels.metal`, `src/prefill.metal` | `src/kernels.hip`, translated mechanically by `hip/gen.py` |
 | `k_gemm`, `k_moe_gemm`, `k_attn_b` (matrix units) | hand-written: `src/hip_gemm.hip`, `src/hip_attn.hip` |
+| `k_attn` (decode attention, generated) | hand-written `k_attn_d` in `src/hip_attn.hip` for the default decode path |
 | one `mmap`'d weight buffer | weight tiering (`src/tier.rs`), plus a CPU expert FFN (`src/cpu_moe.rs`) |
 | Metal `simdgroup` (32 lanes) | gfx1030 wave32 -- `simd_sum`/`simd_max`/`simd_shuffle` keep their meaning |
 
@@ -73,7 +74,10 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   (64-assignment tiles, selected from 384 tokens per batch up), and `k_moe_down_q` (the int8 expert down at
   down_p's 256-row x 32-assignment geometry); int8 weights and activations, quantised inside the GEMM's own
   staging.
-* `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax attention kernel.
+* `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax prefill attention kernel, and `k_attn_d`, the
+  decode split-K attention with the value pass's eight per-key loads issued before the loop uses them (the
+  generated `k_attn` keeps its `break` in that loop, which stops the compiler batching the reads: 56.5 ->
+  43.8 us per call at 2.5k context, bit-identical). The tier and prune decode paths still use `k_attn`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).

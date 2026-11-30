@@ -2305,7 +2305,9 @@ impl Engine {
             nsplit = nkeys.div_ceil(kps);
             let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
                                 pad: 0, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            // k_attn_d is src/hip_attn.hip's copy of the generated kernel with the value pass's eight
+            // loads issued up front (bit-identical; the tier and prune paths above keep k_attn)
+            self.go(e, C_ATTN, "k_attn_d", &aa, (nsplit, NKV, 1), 128);
         }
         let e = &cx.e;
         if self.tier_on() || self.prune.borrow().is_some() {
