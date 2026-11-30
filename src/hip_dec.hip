@@ -547,12 +547,9 @@ __device__ __forceinline__ float dn_row(const uchar * rowp, uint type, int b, co
     return sum;
 }
 
-extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    float * CS = (float *)__b4;
-    const MoeArgs & a = *(const MoeArgs *)__b5;
-    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+// the body of the down projection, over one token; the batched twin shifts A and CS into the token's
+// slice and calls this, so the single-token and batched paths cannot diverge
+__device__ __forceinline__ void k_moe_down_body(const uchar * PB, float * A, float * CS, const MoeArgs & a, uint sg, uint lane, uint nw) {
     const uint nr = a.pad0 ? a.pad0 : DN_RW;      // rows per wave for this dispatch (see MoeArgs.pad0)
     const uint row0 = (blockIdx.x * nw + sg) * nr;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
@@ -608,6 +605,14 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
             A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
         }
     }
+}
+
+extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    float * CS = (float *)__b4;
+    const MoeArgs & a = *(const MoeArgs *)__b5;
+    k_moe_down_body(PB, A, CS, a, threadIdx.x >> 5, threadIdx.x & 31, blockDim.x >> 5);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -677,4 +682,459 @@ extern "C" __global__ void k_loopcd_kv(void * __b0, void * __b1, void * __b2, vo
     if (e >= a.n || i >= a.nu) return;
     const uint s = a.src[e] + g * a.stride + i, d = a.dst[e] + g * a.nu + i;
     if (a.dir) KV[s] = BAK[d]; else BAK[d] = KV[s];
+}
+
+// ================================================================================================
+// Batched decode twins (docs/multi-stream.md, phase 3b).
+//
+// A batched decode step runs one token per sequence: T independent tokens through the *decode* kernels.
+// Each twin keeps a token's arithmetic exactly as the single-token kernel computes it -- same terms,
+// same order, same warp reduction -- and only changes where that token's data lives:
+//
+//   * every activation offset is relative to the start of the token's arena slice (`tok * tstride`),
+//     and the slice has the single-token `Arena` layout, so the hosts share every arena offset;
+//   * the conv state is per sequence too (`tok * cs_stride`);
+//   * a per-token cross-block counter lives at `MVB_CTR_STRIDE * tok` in the engine's counter buffer.
+//
+// `mv_epilogue` and `topk_sg` are called with a shifted `A`/`CS`, so their bodies are untouched. The
+// MoE gate+up twin unions the tokens' experts into one tile list (a weight row is fetched once and
+// dotted against every token assigned to that expert); the down twin is per token because its
+// top-k-weighted sum runs in routing-slot order, which an expert order would reassociate.
+#define MVB_NT 4             // sequences per dispatch: the batch decode path's stream limit
+#define MVB_CTR_STRIDE 64    // counter slots per token in `Engine::ctr`
+
+struct MvBArgs { MvArgs a; uint ntok, tstride, cs_stride, pad; };
+struct MoeBArgs { MoeArgs a; uint ntok, tstride, cs_stride, as_off, tiles_off, ntiles_off, pad; };
+struct TileArgs { uint ntok, tstride, sel_off, as_off, tiles_off, ntiles_off, pad[2]; };
+
+// ------------------------------------------------------------------------------------------------
+// the dots, with a token loop inside the block loop so one weight fetch feeds every token
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_q4k_bt(const uchar * const * wp, int nb, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    const uint g = lane >> 3, q = (lane & 7u) << 2;
+    for (int ib = 0; ib < nb; ib++) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 144;
+            const uint4 h = *(const uint4 *) b;
+            const uint u = *(const uint *)(b + 16 + 4 * lane);
+            const h16 dh = as_type<h16>((ushort)(h.x & 0xFFFFu)), dmh = as_type<h16>((ushort)(h.x >> 16));
+            const float d = (float)dh, dm = (float)dmh;
+            float sc0, m0, sc1, m1;
+            k4_scale_min_pair(g, h.y, h.z, h.w, sc0, m0, sc1, m1);
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float * xp = xs[t] + ib * 256 + g * 64 + q;
+                const v4f xa = *(const v4f *) xp, xb = *(const v4f *) (xp + 32);
+                const float sa = xa.x + xa.y + xa.z + xa.w;
+                const float sb = xb.x + xb.y + xb.z + xb.w;
+                const float lo = nib_dot(xa, u & 0x0f0f0f0fu);
+                const float hi = nib_dot(xb, (u >> 4) & 0x0f0f0f0fu);
+                acc[t][r] += d * (sc0 * lo + sc1 * hi) - dm * (m0 * sa + m1 * sb);
+            }
+        }
+    }
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_q6k_bt(const uchar * const * wp, int nb, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    const uint h = lane >> 4, j = lane & 15u, k = 2 * j;
+    for (int ib = 0; ib < nb; ib++) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 210;
+            const uint qa = *(const ushort *)(b + 64 * h + k);
+            const uint qb = *(const ushort *)(b + 64 * h + 32 + k);
+            const uint qh = *(const ushort *)(b + 128 + 32 * h + k);
+            const uchar * sc = b + 192 + 8 * h;
+            const uint is = j >> 3;
+            const float s0 = (float)(signed char)sc[is], s1 = (float)(signed char)sc[is + 2];
+            const float s2 = (float)(signed char)sc[is + 4], s3 = (float)(signed char)sc[is + 6];
+            const float d = (float)*(const h16 *)(b + 208);
+            const uint i0 = (qa & 0xFFu), i1 = (qb & 0xFFu), i2 = (qh & 0xFFu);
+            const uint i3 = (qa >> 8) & 0xFFu, i4 = (qb >> 8) & 0xFFu, i5 = (qh >> 8) & 0xFFu;
+            const float v00 = (float)(int)((i0 & 0xFu) | ((i2 & 0x03u) << 4)) - 32.0f;
+            const float v01 = (float)(int)((i1 & 0xFu) | ((i2 & 0x0Cu) << 2)) - 32.0f;
+            const float v02 = (float)(int)((i0 >> 4)   | (i2 & 0x30u))       - 32.0f;
+            const float v03 = (float)(int)((i1 >> 4)   | ((i2 & 0xC0u) >> 2)) - 32.0f;
+            const float v10 = (float)(int)((i3 & 0xFu) | ((i5 & 0x03u) << 4)) - 32.0f;
+            const float v11 = (float)(int)((i4 & 0xFu) | ((i5 & 0x0Cu) << 2)) - 32.0f;
+            const float v12 = (float)(int)((i3 >> 4)   | (i5 & 0x30u))       - 32.0f;
+            const float v13 = (float)(int)((i4 >> 4)   | ((i5 & 0xC0u) >> 2)) - 32.0f;
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float * xp = xs[t] + ib * 256 + h * 128 + k;
+                const v2f x0 = *(const v2f *)(xp), x1 = *(const v2f *)(xp + 32);
+                const v2f x2 = *(const v2f *)(xp + 64), x3 = *(const v2f *)(xp + 96);
+                float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+                t0 += x0.x * v00; t0 += x0.y * v10;
+                t1 += x1.x * v01; t1 += x1.y * v11;
+                t2 += x2.x * v02; t2 += x2.y * v12;
+                t3 += x3.x * v03; t3 += x3.y * v13;
+                acc[t][r] += d * (s0 * t0 + s1 * t1 + s2 * t2 + s3 * t3);
+            }
+        }
+    }
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_q8_0_bt(const uchar * const * wp, int nb, const signed char xq[][XQ_MAX], const float xd[][XQ_MAX / 32],
+                                            uint lane, uint nt, float acc[NT][NW]) {
+    float s[NT][NR];
+    #pragma unroll
+    for (int t = 0; t < NT; t++) for (int r = 0; r < NR; r++) s[t][r] = 0;
+    #pragma unroll 2
+    for (int b = lane; b < nb; b += 32) {
+        #pragma unroll
+        for (int t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const signed char * xb = xq[t] + b * 32;
+            const float xdb = xd[t][b];
+            #pragma unroll
+            for (int rr = 0; rr < NR; rr++) {
+                const uchar * blk = wp[rr] + b * 34;
+                int isum = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; i++)
+                    isum = __builtin_amdgcn_sdot4(*(const int *)(blk + 2 + 4 * i), *(const int *)(xb + 4 * i), isum, false);
+                s[t][rr] += (float)*(const h16 *)blk * xdb * (float)isum;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; t++) for (int rr = 0; rr < NR; rr++) acc[t][rr] += s[t][rr];
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_f16_bt(const uchar * const * wp, int K, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    float lo[NT][NR], hi[NT][NR];
+    #pragma unroll
+    for (int t = 0; t < NT; t++) for (int r = 0; r < NR; r++) { lo[t][r] = 0; hi[t][r] = 0; }
+    #pragma unroll 2
+    for (int i = lane * 8; i < K; i += 256) {
+        v2h xa0[NT], xa1[NT], xb0[NT], xb1[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const float * x = xs[t] + i;
+            xa0[t] = mk_v2h(*(const v2f *)(x)); xa1[t] = mk_v2h(*(const v2f *)(x + 2));
+            xb0[t] = mk_v2h(*(const v2f *)(x + 4)); xb1[t] = mk_v2h(*(const v2f *)(x + 6));
+        }
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const v4u w = *(const v4u *)(wp[r] + 2 * i);
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                lo[t][r] = d_fdot2(as_type<v2h>(w.x), xa0[t], lo[t][r]);
+                lo[t][r] = d_fdot2(as_type<v2h>(w.y), xa1[t], lo[t][r]);
+                hi[t][r] = d_fdot2(as_type<v2h>(w.z), xb0[t], hi[t][r]);
+                hi[t][r] = d_fdot2(as_type<v2h>(w.w), xb1[t], hi[t][r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; t++) for (int r = 0; r < NR; r++) acc[t][r] += lo[t][r] + hi[t][r];
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_bf16_bt(const uchar * const * wp, int K, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    #pragma unroll 2
+    for (int i = lane * 8; i < K; i += 256) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const v4us a = *(const v4us *)(wp[r] + 2 * i);
+            const v4us b = *(const v4us *)(wp[r] + 2 * i + 8);
+            const v4f wa = mk_v4f(as_type<float>(uint(a.x) << 16), as_type<float>(uint(a.y) << 16),
+                                  as_type<float>(uint(a.z) << 16), as_type<float>(uint(a.w) << 16));
+            const v4f wb = mk_v4f(as_type<float>(uint(b.x) << 16), as_type<float>(uint(b.y) << 16),
+                                  as_type<float>(uint(b.z) << 16), as_type<float>(uint(b.w) << 16));
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float * x = xs[t] + i;
+                const v4f xa = *(const v4f *)(x), xb = *(const v4f *)(x + 4);
+                acc[t][r] += dot(xa, wa) + dot(xb, wb);
+            }
+        }
+    }
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void mv_dot_b(const Seg & S, const uchar * const * wp, const float * const * xs, uint lane, uint nt,
+                                         const signed char xq[][XQ_MAX], const float xd[][XQ_MAX / 32], float acc[NT][NW]) {
+    if (S.wtype == 12) dot_q4k_bt<NR, NT>(wp, S.K / 256, xs, lane, nt, acc);
+    else if (S.wtype == 14) dot_q6k_bt<NR, NT>(wp, S.K / 256, xs, lane, nt, acc);
+    else if (S.wtype == 8) dot_q8_0_bt<NR, NT>(wp, S.K / 32, xq, xd, lane, nt, acc);
+    else if (S.wtype == 1) dot_f16_bt<NR, NT>(wp, S.K, xs, lane, nt, acc);
+    else dot_bf16_bt<NR, NT>(wp, S.K, xs, lane, nt, acc);
+}
+
+// ------------------------------------------------------------------------------------------------
+// segmented matvec over T tokens: body of k_mv with the token loop inside the block loop
+extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+    const uchar * W = (const uchar *)__b0;
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    float * CS = (float *)__b4;
+    MvBArgs & B = *(MvBArgs *)__b5;
+    MvArgs & args = B.a;
+    atomic_uint * CTR = (atomic_uint *)__b7;
+    __shared__ uint flag;
+    const uint tg = blockIdx.x, ntg = gridDim.x;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint nt = B.ntok;
+
+    uint si = 0;
+    while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
+    Seg & S = args.seg[si];
+    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
+    const uint row0 = (tg - S.tg_start) * (DMV_NSG * nr) + sg * nr;
+    const bool matvec = sg < DMV_NSG;
+    __shared__ signed char xq[MVB_NT][XQ_MAX];
+    __shared__ float xd[MVB_NT][XQ_MAX / 32];
+    if (S.wtype == 8) {
+        for (uint t = 0; t < nt; t++) quant_x_i8(A + S.in_off + t * B.tstride, S.K, xq[t], xd[t], threadIdx.x, blockDim.x);
+        __syncthreads();
+    }
+    if (matvec && row0 < S.nrows) {
+        const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+        const uchar * base = (S.wtype == 30 || S.wtype == 1) ? PB : W;
+        const uchar * wp[DMV_NR];
+        #pragma unroll
+        for (int rr = 0; rr < DMV_NR; rr++) {
+            const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
+            wp[rr] = base + wbase + (ulong)r2 * S.row_bytes;
+        }
+        const float * xs[MVB_NT];
+        #pragma unroll
+        for (int t = 0; t < MVB_NT; t++) if (t < nt) xs[t] = A + S.in_off + t * B.tstride;
+        float sumf[MVB_NT][DMV_NR] = {};
+        if (nr == DMV_NR) mv_dot_b<DMV_NR, MVB_NT, DMV_NR>(S, wp, xs, lane, nt, xq, xd, sumf);
+        else if (nr == 4) mv_dot_b<4, MVB_NT, DMV_NR>(S, wp, xs, lane, nt, xq, xd, sumf);
+        else mv_dot_b<2, MVB_NT, DMV_NR>(S, wp, xs, lane, nt, xq, xd, sumf);
+        for (uint t = 0; t < nt; t++) {
+            float * At = A + t * B.tstride;
+            if (S.epi == 2) {
+                h16 * oh = (h16 *)(At + S.out_off);
+                for (uint p = 0; p < nr; p += 2) {
+                    const float y0 = simd_sum(sumf[t][p]), y1 = simd_sum(sumf[t][p + 1]);
+                    if (lane == 0) {
+                        if (row0 + p + 1 < S.nrows) *(v2h *)(oh + row0 + p) = mk_v2h((h16)y0, (h16)y1);
+                        else if (row0 + p < S.nrows) oh[row0 + p] = (h16)y0;
+                    }
+                }
+            } else {
+                for (uint rr = 0; rr < nr; rr++) {
+                    const float y = simd_sum(sumf[t][rr]);
+                    if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, At, CS + t * B.cs_stride, PB);
+                }
+            }
+        }
+    }
+    // fused router top-k, once per token (the last workgroup of the dispatch that asked for it)
+    if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0) {
+        for (uint t = 0; t < nt; t++)
+            topk_sg(A + t * B.tstride, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// k_ctrl_apply with fp16 gain/forget matrices, over T tokens. Same body and numerics as
+// k_ctrl_apply_f16; the ss/ctrlg slots live inside the token's slice here, so `toff` replaces the
+// single-token `tok * 128` / `tok * 64` strides.
+extern "C" __global__ void k_ctrl_apply_f16_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    CtrlArgs & a = *(CtrlArgs *)__b5;
+    atomic_uint * CTR = (atomic_uint *)__b7;
+    const v3u tg = mk_v3u(blockIdx.x, blockIdx.y, blockIdx.z);
+    const v3u ntg = mk_v3u(gridDim.x, gridDim.y, gridDim.z);
+    const ushort tid = ((ushort)threadIdx.x), sg = ((ushort)(threadIdx.x >> 5)), lane = ((ushort)(threadIdx.x & 31));
+    __shared__ float sh[32];
+    __shared__ uint flag;
+    CtrlJob & J = a.job[tg.y];
+    const uint tok = tg.z, toff = tok * a.tstride;
+    const uint ch = tg.x * 32 + sg * 4 + lane / 8;
+    const uint p = lane % 8;
+    float g[8];
+    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + toff + p * 8 + i];
+    const v4u ga = *(const v4u *)(PB + J.gain_off + ch * 128 + p * 16);
+    const v4u fa = *(const v4u *)(PB + J.forget_off + ch * 128 + p * 16);
+    const v2f q0 = mk_v2f(g[0], g[1]), q1 = mk_v2f(g[2], g[3]);
+    const v2f q2 = mk_v2f(g[4], g[5]), q3 = mk_v2f(g[6], g[7]);
+    const v2f ha0 = mk_v2f(as_type<v2h>(ga.x)), ha1 = mk_v2f(as_type<v2h>(ga.y));
+    const v2f ha2 = mk_v2f(as_type<v2h>(ga.z)), ha3 = mk_v2f(as_type<v2h>(ga.w));
+    const v2f hf0 = mk_v2f(as_type<v2h>(fa.x)), hf1 = mk_v2f(as_type<v2h>(fa.y));
+    const v2f hf2 = mk_v2f(as_type<v2h>(fa.z)), hf3 = mk_v2f(as_type<v2h>(fa.w));
+    float dg = (ha0.x * q0.x + ha0.y * q0.y) + (ha1.x * q1.x + ha1.y * q1.y)
+             + (ha2.x * q2.x + ha2.y * q2.y) + (ha3.x * q3.x + ha3.y * q3.y);
+    float df = (hf0.x * q0.x + hf0.y * q0.y) + (hf1.x * q1.x + hf1.y * q1.y)
+             + (hf2.x * q2.x + hf2.y * q2.y) + (hf3.x * q3.x + hf3.y * q3.y);
+    dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
+    df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
+    float o = 0;
+    if (p == 0) {
+        const float u = A[J.u_off + toff + ch], m = A[J.m_off + toff + ch];
+        o = u - tanh(df) * u + tanh(dg) * m;
+        A[J.res_out + toff + ch] = o;
+    }
+    const float ss = tg_sum(o * o, sh, sg, lane, 8);
+    if (tid == 0) A[J.ss_off + toff + tg.x] = ss;
+    if (J.norm_w >= 0 && last_tg(CTR + tok * MVB_CTR_STRIDE + J.ctr, ntg.x, tid, &flag)) {
+        float t = 0;
+        for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + toff + i];
+        const float r = rsqrt(t / E + 1e-6f);
+        const float * w = (const float *)(PB + J.norm_w);
+        for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// expert gate+up over T tokens, one expert per tile: the routing tile list (k_moe_tiles_dec_b) groups
+// the tokens' assignments by expert, so a Q4_K/IQ4_XS row is fetched once and dotted against every
+// token assigned to it. Per-assignment output into act[tok][k], exactly as the single-token kernel.
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_iq4xs_ab(const uchar * const * wp, int nb, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    const uint ib = lane >> 2, j = (lane & 3u) << 2;
+    for (int b = 0; b < nb; b++) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * blk = wp[r] + b * 136;
+            const uint2 h = *(const uint2 *) blk;
+            const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
+            const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
+            uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
+            const v4f wlo = mk_v4f(as_type<v4c>(iq4_lut16((int)(u & 0x0F0F0F0Fu))));
+            const v4f whi = mk_v4f(as_type<v4c>(iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu))));
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float * xp = xs[t] + b * 256 + ib * 32 + j;
+                const float lo = dot(*(const v4f *) xp, wlo);
+                const float hi = dot(*(const v4f *) (xp + 16), whi);
+                acc[t][r] += d * (lo + hi);
+            }
+        }
+    }
+}
+
+template <int NR, int NT, int NW>
+__device__ __forceinline__ void dot_q4k_ab(const uchar * const * wp, int nb, const float * const * xs, uint lane, uint nt, float acc[NT][NW]) {
+    const uint g = lane >> 3, q = (lane & 7u) << 2;
+    for (int ib = 0; ib < nb; ib++) {
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 144;
+            const uint4 h = *(const uint4 *) b;
+            const uint u = *(const uint *)(b + 16 + 4 * lane);
+            const h16 dh = as_type<h16>((ushort)(h.x & 0xFFFFu)), dmh = as_type<h16>((ushort)(h.x >> 16));
+            const float d = (float)dh, dm = (float)dmh;
+            float sc0, m0, sc1, m1;
+            k4_scale_min_pair(g, h.y, h.z, h.w, sc0, m0, sc1, m1);
+            #pragma unroll
+            for (int t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float * xp = xs[t] + ib * 256 + g * 64 + q;
+                const v4f xa = *(const v4f *) xp, xb = *(const v4f *) (xp + 32);
+                const float sa = xa.x + xa.y + xa.z + xa.w;
+                const float sb = xb.x + xb.y + xb.z + xb.w;
+                const float lo = nib_dot(xa, u & 0x0f0f0f0fu);
+                const float hi = nib_dot(xb, (u >> 4) & 0x0f0f0f0fu);
+                acc[t][r] += d * (sc0 * lo + sc1 * hi) - dm * (m0 * sa + m1 * sb);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void k_moe_gu_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    MoeBArgs & B = *(MoeBArgs *)__b5;
+    const MoeArgs & a = B.a;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const uint bid = blockIdx.y;
+    const uint ntiles = ((const uint *)(A + B.ntiles_off))[0];
+    if (bid >= ntiles) return;
+    const uint * tr = (const uint *)(A + B.tiles_off) + bid * 3;
+    const uint e = tr[0], as0 = tr[1], cnt = tr[2];
+    const uint i0 = (blockIdx.x * nw + sg) * GU_COLS;
+    if (i0 >= FF) return;
+    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong)e * a.gu_expert_bytes;
+    const uchar * wp[2 * GU_COLS];
+    #pragma unroll
+    for (int c = 0; c < GU_COLS; c++) {
+        const uint col = (i0 + c < FF) ? i0 + c : FF - 1;
+        wp[c] = (const uchar *)base + (ulong)col * a.gu_row_bytes;
+        wp[GU_COLS + c] = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
+    }
+    const uint * as = (const uint *)(A + B.as_off) + as0;
+    const float * xs[MVB_NT];
+    #pragma unroll
+    for (int t = 0; t < MVB_NT; t++) if (t < cnt) xs[t] = A + a.x_off + (as[t] / TOPK) * B.tstride;
+    float acc[MVB_NT][2 * GU_COLS] = {};
+    if (a.gu_type == 23) dot_iq4xs_ab<2 * GU_COLS, MVB_NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
+    else dot_q4k_ab<2 * GU_COLS, MVB_NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
+    #pragma unroll
+    for (int c = 0; c < GU_COLS; c++) {
+        if (i0 + c >= FF) continue;
+        for (uint t = 0; t < cnt; t++) {
+            const float gt = simd_sum(acc[t][c]), up = simd_sum(acc[t][GU_COLS + c]);
+            if (lane == 0) {
+                const uint id = as[t];
+                A[a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + i0 + c] = situ(gt, up, a);
+            }
+        }
+    }
+}
+
+// routing tile list of one batched decode step: the T x TOPK assignments sorted by expert, so the
+// gate+up twin fetches each selected expert's rows once. One thread; 32 assignments at T = 4.
+extern "C" __global__ void k_moe_tiles_dec_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    const TileArgs & t = *(const TileArgs *)__b5;
+    if (threadIdx.x != 0) return;
+    uint es[TOPK * MVB_NT], ids[TOPK * MVB_NT];
+    uint n = 0;
+    for (uint tok = 0; tok < t.ntok; tok++) {
+        for (uint k = 0; k < TOPK; k++) {
+            es[n] = (uint)(int)A[t.sel_off + tok * t.tstride + k];
+            ids[n] = tok * TOPK + k;
+            n++;
+        }
+    }
+    for (uint i = 1; i < n; i++) {
+        const uint e = es[i], id = ids[i];
+        int j = (int)i - 1;
+        while (j >= 0 && es[j] > e) { es[j + 1] = es[j]; ids[j + 1] = ids[j]; j--; }
+        es[j + 1] = e; ids[j + 1] = id;
+    }
+    uint * as = (uint *)(A + t.as_off);
+    uint * tiles = (uint *)(A + t.tiles_off);
+    uint nt = 0, i = 0;
+    while (i < n) {
+        uint j = i;
+        while (j < n && es[j] == es[i]) { as[j] = ids[j]; j++; }
+        tiles[nt * 3 + 0] = es[i]; tiles[nt * 3 + 1] = i; tiles[nt * 3 + 2] = j - i;
+        nt++;
+        i = j;
+    }
+    ((uint *)(A + t.ntiles_off))[0] = nt;
+}
+
+// ------------------------------------------------------------------------------------------------
+// expert down over T tokens: the single kernel's body, per token (its top-k sum runs in routing-slot
+// order, so the token axis is the only thing that changes).
+extern "C" __global__ void k_moe_down_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    float * CS = (float *)__b4;
+    MoeBArgs & B = *(MoeBArgs *)__b5;
+    const uint tok = blockIdx.y;
+    if (tok >= B.ntok) return;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    k_moe_down_body(PB, A + tok * B.tstride, CS + tok * B.cs_stride, B.a, sg, lane, nw);
 }

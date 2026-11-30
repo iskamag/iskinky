@@ -283,6 +283,41 @@ extern "C" __global__ void k_attn_paged_d(void * __b0, void * __b1, void * __b2,
 }
 
 // ------------------------------------------------------------------------------------------------
+// Batched decode attention (docs/multi-stream.md phase 3b): one token per sequence, so the kernel
+// builds that token's argument block and calls the same impl -- the split-K geometry, softmax and
+// combine cannot drift from k_attn_paged_d. The token's arena slice, conv state and page table are
+// reached by offset: `tstride` floats of arena, `cs_stride` conv-state floats, and its table stripe
+// `pt_base + tok * pt_stride` in the one table buffer every sequence shares. The cross-block
+// counters stay per (token, kv group). grid = (max splits, NKV, tokens).
+#ifndef MVB_CTR_STRIDE
+#define MVB_CTR_STRIDE 64
+#endif
+
+// `par` selects the step-parity table: two decode steps are in flight, and the streams of one batch
+// step are at different positions, so both parity buffers are bound (slots 8 and 9).
+struct AttnTok { uint pos, nkeys, first_pos, kps, nsplit, sp0; float tau; uint par; };
+struct PagedAttnBArgs { PagedAttnArgs pa; uint ntok, tstride, cs_stride, pt_base, pt_stride; AttnTok tok[8]; };
+
+extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    float * CS = (float *) __b4;
+    PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint * ptab = (const uint *) (B.tok[blockIdx.z].par ? __b9 : __b8);
+    const uint tok = blockIdx.z;
+    const AttnTok & T = B.tok[tok];
+    if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
+    PagedAttnArgs pa = B.pa;
+    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
+    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    pa.a.ctr = B.pa.a.ctr + tok * MVB_CTR_STRIDE;
+    k_attn_paged_d_impl(PB, A + tok * B.tstride, KV, ptab + B.pt_base + tok * B.pt_stride, CS + tok * B.cs_stride,
+                        pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+}
+
+// ------------------------------------------------------------------------------------------------
 // Prefill: full-attention slots write and read their pages directly (the sliding-window slots keep the
 // dense window ring + scratch path, and commit their final window to pages after each chunk).
 

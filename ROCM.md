@@ -84,6 +84,9 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 
 * `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), `deq16_any` (adds the
   fp16 parameter-buffer type to the prefill dequantizer) and `k_ctrl_apply_f16`, included by the generated file.
+  The batched decode twins live here too (`k_mv_b`, `k_moe_gu_b`, `k_moe_down_b`,
+  `k_ctrl_apply_f16_b`, `k_moe_tiles_dec_b`): one dispatch per kernel over the streams of a batched
+  step, bit-identical per token; see [docs/multi-stream.md](docs/multi-stream.md).
   The parameter buffer's router and loop-controller matrices are stored as fp16 (type 1) rather than bf16: half
   the weight bytes, and `dot_f16_w` can use `v_dot2c_f32_f16` where gfx1030 has no bf16 dot.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),
@@ -98,8 +101,9 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   and prune decode paths still use `k_attn`.
 * `src/hip_paged.hip` -- the paged K/V cache (opt-in `INK_PAGED_KV=1`): `k_attn_paged_d`
   (bit-identical to `k_attn_d`, split page bases staged in LDS), `k_kvprep_paged_b` /
-  `k_attn_b_paged` for full-attention prefill (bit-identical to the dense kernels), the window-ring
-  commit, page copy and the page-table entry write. Compiles for fp16 and, with `-DKV8`, for int8
+  `k_attn_b_paged` for full-attention prefill (bit-identical to the dense kernels), the batched
+  decode attention `k_attn_paged_b` (the single-token impl with per-stream pos/CS/table stripes), the
+  window-ring commit, page copy and the page-table entry write. Compiles for fp16 and, with `-DKV8`, for int8
   rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
