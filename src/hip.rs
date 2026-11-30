@@ -299,23 +299,6 @@ impl Gpu {
         }
     }
 
-    /// rocBLAS fp16 GEMM (f32 accumulate) for the prefill dense path: C[t][r] = sum_k B[t][k]*A[r][k]
-    pub fn hgemm(&self, w_f16: *const c_void, x_f16: *const c_void, c_f32: *mut c_void, rows: usize, tokens: usize, k: usize, ldc: usize) {
-        type F = extern "C" fn(*const c_void, *const c_void, *mut c_void, c_int, c_int, c_int, c_int, *mut c_void) -> c_int;
-        let sym = unsafe { dlsym(self.lib, c"ink_hgemm".as_ptr()) };
-        assert!(!sym.is_null(), "ink_hgemm missing from the kernel module");
-        let f: F = unsafe { std::mem::transmute(sym) };
-        if std::env::var("INK_TIME_BLAS").is_ok() {
-            let t0 = std::time::Instant::now();
-            let st = f(w_f16, x_f16, c_f32, rows as c_int, tokens as c_int, k as c_int, ldc as c_int, self.stream);
-            self.sync();
-            eprintln!("[blas] {rows}x{tokens}x{k} ldc={ldc}: {:.2} ms (st {st})", t0.elapsed().as_secs_f64() * 1e3);
-            return;
-        }
-        let st = f(w_f16, x_f16, c_f32, rows as c_int, tokens as c_int, k as c_int, ldc as c_int, self.stream);
-        assert_eq!(st, 0, "rocblas_gemm_ex failed ({st})");
-    }
-
     pub fn pso(&self, name: &str) -> Pso {
         if let Some(p) = self.fns.borrow().get(name) { return *p; }
         let c = CString::new(name).unwrap();
