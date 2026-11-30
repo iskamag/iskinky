@@ -411,6 +411,9 @@ impl Enc {
         Enc { stream: cb.stream, binds: RefCell::new([None; 12]), pso: Cell::new(None), stage: cb.stage.clone(), slot: cb.stage_slot }
     }
     pub fn pso(&self, p: &Pso) { self.pso.set(Some(*p)); }
+    /// release an argument slot a one-off dispatch bound (the slot stays bound for every later dispatch
+    /// in the same encoder, and they would get an argument they do not declare)
+    pub fn unbind(&self, idx: usize) { self.binds.borrow_mut()[idx] = None; }
     pub fn buf(&self, b: &Buf, off: usize, idx: usize) {
         let ptr = unsafe { (b.dev_ptr() as *mut u8).add(off) } as *mut c_void;
         self.binds.borrow_mut()[idx] = Some(Bind { ptr, size: 8, buf: b as *const Buf });

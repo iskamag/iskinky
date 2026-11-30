@@ -117,7 +117,7 @@ pub const KERNELS: &[&str] = &[
     "k_copy_prefix_kv", "k_copy_kv_to_paged", "k_broadcast_cs", "k_zero_cs_slots",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_out_mix_gather",
     "k_plora_merge_pb", "k_plora_lin_a", "k_plora_lin_b", "k_postconv_dec",
-    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd",
+    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd", "k_loopcd_cs",
     "k_plora_moe_a13_pf", "k_moe_sg8_lora", "k_moe_sg4_lora", "k_plora_moe_a2_pf", "k_plora_moe_b2_pf",
     "k_moe_route6", "k_moe_dir_gu_dyn4", "k_moe_dir_gu_dyn8", "k_moe_dir_dn_dyn4", "k_moe_dir_dn_dyn8",
     "k_moe_sg2", "k_moe_sg1",
@@ -170,6 +170,9 @@ struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// --loop-cd: z = (1 + a) * z_last - a * z_early, in place on the final logits vector
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LoopCdArgs { dst: u32, early: u32, n: u32, a: f32, pad: [u32; 3] }
+/// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
@@ -466,6 +469,8 @@ pub struct Engine {
     /// pass the contrast snapshot is taken at. Shaping (`softcap`) stays where it was: it is monotone, so
     /// capping the contrasted logits is the same as capping both sides.
     pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
+    /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
+    cs_bak: Buf,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -628,6 +633,7 @@ impl Engine {
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs_bak = gpu.buffer((N_PHYS - LOOP_END) * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -685,7 +691,7 @@ impl Engine {
             // the prefill's last layer computes only its tail rows (dev probes clear this)
             tail: std::cell::Cell::new(true),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0),
+            loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak,
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
         };
@@ -1952,7 +1958,7 @@ impl Engine {
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             // the contrast snapshot (the pass's hidden state and block list) has to be consumed here: the
             // next pass resets `blocks` and hands these arena vectors to the allocator again
-            if cd && pass == cd_pass { self.output_logits(&cx.e, cur, &blocks, ar.logits2); }
+            if cd && pass == cd_pass { self.contrast_logits(cx, pos, cur, &blocks, prelude); }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
@@ -1982,6 +1988,33 @@ impl Engine {
         let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
         self.mix(e, C_OMIX, &[j]);
         self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)]);
+    }
+
+    /// `--loop-cd`: the contrast pass's logits, i.e. the model's real answer at that pass -- the tail layers
+    /// run on the snapshot's hidden state and block list and the head is applied to *their* output.
+    ///
+    /// The tail writes this position's K/V and advances the per-slot conv state, so it runs *before* the
+    /// real tail (which overwrites the K/V at this position with the correct values) and the conv state of
+    /// those slots is saved first, then put back: the real tail then sees exactly the inputs it would have
+    /// seen without --loop-cd (the ring shift is not idempotent, so without the restore the real tail would
+    /// read a history that had been advanced twice).
+    fn contrast_logits(&self, cx: &mut Cx, pos: usize, cur: usize, blocks: &[usize], prelude: usize) {
+        assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
+        let slot = (NCH * 3) as u32;                                  // conv-state floats per K/V slot
+        let (off, n) = ((LOOP_END as u32) * slot, ((N_PHYS - LOOP_END) as u32) * slot);
+        let grid = ((n as usize).div_ceil(256), 1, 1);
+        cx.e.buf(&self.cs_bak, 0, 8);
+        self.go(&cx.e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, grid, 256);
+        // `prelude` is pinned: passes after this one still feed it to their layers, and the scheduler is
+        // the same round-robin pool the step's own layers draw their temporaries from
+        let (mut early, pinned) = (cur, [prelude]);
+        let mut st = blocks.to_vec();
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        for ip in LOOP_END..N_PHYS { early = self.layer(cx, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        self.output_logits(&cx.e, early, &st, self.ar.logits2);
+        cx.e.buf(&self.cs_bak, 0, 8);
+        self.go(&cx.e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 1, pad: 0 }, grid, 256);
+        cx.e.unbind(8);
     }
 
     #[allow(clippy::too_many_arguments)]
