@@ -1,7 +1,7 @@
 # Paged KV foundation -- design
 
-Status: Phase 0 + 1 + 2 merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode); Phase 3
-(multi-stream) is next.
+Status: Phase 0 + 1 + 2 merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode), with fp16 or
+`--kv8` pages; Phase 3 (multi-stream) is next.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
 position-indexed rings (`kv_swa`, `kv_full`).
@@ -59,8 +59,9 @@ kv_swa : [40 slots][swa_cap_pages][2][NKV][32][HD] * elem
 kv_full: [ 8 slots][full_cap_pages][2][NKV][32][HD] * elem
 ```
 
-Per-page bytes are 128 KiB per slot in fp16; the full 48-slot token row is 192 KiB. The conv seam
-is 3.66 MiB per sequence. All page arithmetic is 64-bit.
+Per-page bytes are 128 KiB per slot in fp16 and 64 KiB with `--kv8` (a page id spans every slot of
+its kind, so its block is 2.5 MiB / 512 KiB for the 40 sliding-window and 8 full-attention slots).
+The conv seam is 3.66 MiB per sequence. All page arithmetic is 64-bit.
 
 Page table per sequence: `full_pt: u32[ceil(max_ctx/32)]`, `swa_pt: u32[33]`. Double-buffer the
 tables for the two decode steps in flight; never upload a table an in-flight kernel can read.
@@ -78,7 +79,8 @@ ring on slot 3 and the pool on slot 8, with the table on slot 9 (the old ingest 
   `off * HD`. The fp16 row the `owns` branch writes is rounded exactly as `k_attn_d`'s codegen rounds
   it (exact product, one conversion); a plain f32 multiply followed by a half conversion double-rounds
   and differs by 1 ulp on a tie.
-- `k_attn_b_paged` -- prefill attention over full-attention pages (`PagedBRow`, `at_page_row`).
+- `k_attn_b_paged` -- prefill attention over full-attention pages (`PagedBRow`, `at_page_row`); its
+  `at_stage` reads an int8 row through the page table in a `-DKV8` build.
 - `k_kvprep_paged_b` -- full-slot K/V prep with page writes.
 - `k_page_ingest` -- dense ring <-> page rows over a slot range: sliding-window window commit and
   refresh after decode, plus tests. `k_kvcopy_paged` / `k_page_copy` / `k_pt_set` -- one-row
@@ -116,7 +118,10 @@ read their keys) and copies only the final window into pages after each chunk; s
   `Engine::paged_finish_prefill` syncs both parity tables after the prompt; `Engine::paged_resync_swa`
   rebuilds the window ring before a prefill that follows a decode.
 - Gated while `INK_PAGED_KV` is set: `qcap`, `prune`, `kv_dump`, `kv_screen`, `snapshot`/`restore`,
-  `--kv-disk`, `--loop-cd`. `--kv8` is refused independently. `Session::resume` is refused.
+  `--kv-disk`, `--loop-cd`. `Session::resume` is refused.
+- `--kv8` pages are the same layout with `kv_t` = int8 rows: the page buffers are sized with `kvb`
+  (1), `k_attn_paged_d` reads the row's in-row scale exactly as `k_attn_d` does, and every ingest,
+  relocation and page copy is a whole-record byte copy.
 - `Engine::kv_bytes()` adds the paged pools and tables; `paged_bytes()` is the pool+table total.
 - Result: dense and paged prefill logits are bit-identical at every chunk boundary at 1K/4K/8K
   (`INK_CHUNK` 256 and 1024), and every cached row matches (all positions of the full-attention slots,
@@ -126,12 +131,16 @@ read their keys) and copies only the final window into pages after each chunk; s
 ## Tests
 
     cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged pagedtest.hip && ./paged
+    hipcc -O3 -DKV8 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged_kv8 pagedtest.hip && ./paged_kv8
 
 `pagedtest.hip` checks addressing, `k_attn_paged_d` against `k_attn_d` bit for bit (nkeys around
 page and window boundaries, split counts 1..8, sliding-window and full tables up to 10K keys and the
 table fallback, the written K/V row), `k_kvprep_paged_b` and `k_attn_b_paged` against the dense
 prefill kernels, dense->paged->dense row copy, one-row relocation, page copy and the CS
 snapshot/restore. `src/paged.rs` has the allocator/table unit tests (`cargo test --lib paged::`).
+
+The kv8-vs-fp16 quality comparison (KLD both ways, max-abs, argmax agreement) for prefill and decode
+on wikitext is `tests/kv8_quality.rs` (`KV8Q_PAGED=1` also compares paged kv8 against paged fp16).
 
 End to end, `tests/paged_bitexact.rs` runs dense and paged in separate processes, replays the dense
 tokens through paged decode and compares every logit of every step as raw bits, plus every slot's K/V
@@ -151,17 +160,16 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
 3. **Phase 3** -- multi-stream serving: separate paged batch/scheduler path. `BatchEngine` cannot
    be reused on ROCm (it asserts `hgemm` and its memory limit is wrong for HIP).
 4. **Phase 4** -- SCR (suffix relocation + repair window), shared-KV swarms, prefix radix, on-disk
-   exact paste, kv8/WHT-KV4 compression (quality-gated).
+   exact paste, kv8 compression (done, opt-in) and WHT-KV4 (not started).
 
 ## Blockers / gotchas
 
-- **`--kv8` is currently unsafe**: Rust sets `kvb=1`, but the `.so` is built without `-DKV8`, so
-  kernels still write `h16` into half-sized buffers. Do not enable `--kv8` (or paged kv8) until a
-  `-DKV8` build exists.
+- **`--kv8` and `--kv-disk` stay separate**: the disk tier is fp16-only and refuses an 8-bit cache.
+  `Session::resume` and the dev tools that read the fp16 cache also fail closed under `--kv8`.
 - `BatchEngine::try_new` asserts `eng.hgemm` (false on ROCm) and its `safe_mem_limit` returns the
   floor on HIP; write a separate paged path.
 - Memory with a 512 MiB reserve: the paged pool plus the fixed window ring fits 16K fp16
-  single-stream (about 0.84 GiB besides the weights); 32K does not. More streams need kv8/KV4.
+  single-stream; 32K needs kv8 (the pool and ring halve), and so do several 8K streams.
 - The page pool is sized for the whole configured context at load, so a paged run pays its full
   cache up front (dense grows on demand).
 - Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`, `--loop-cd`)

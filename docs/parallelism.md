@@ -37,7 +37,8 @@ Design: [multi-stream.md](multi-stream.md).
   `_sg`/`_h` kernels; use the int8/FMA consumers.
 - Sampler: per-sequence logits; batch argmax/top-k later.
 - Memory: with a 512 MiB reserve, 16K fp16 single-stream fits; several short sequences fit at 1-4K;
-  more streams need kv8/WHT-KV4. Full-slot pages dominate long contexts.
+  32K single-stream and 4x8K paged need kv8 (WHT-KV4 remains the next step down). Full-slot pages
+  dominate long contexts.
 
 Sources: `PagedKvPool`, `SeqSlot`, `PrefixCache`, continuous batching in
 [batch.rs](../src/batch.rs); paged attention/state kernels in [batch.metal](../src/batch.metal);
@@ -121,11 +122,14 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
 4. Shared-KV swarm MVP (8-16 agents; latent path; novelty filter; summarizer).
 5. SCR same-length reuse, then page-table relocation + W=3 repair.
 6. On-disk exact paste, then optional bounded replay/compaction.
-7. Compression (kv8/WHT-KV4) as a KLD-gated step; --kv8 currently needs a `-DKV8` build.
+7. Compression as a KLD-gated step: kv8 is implemented (opt-in `--kv8`, quality measured); WHT-KV4
+   is not.
 
 ## Blockers / gotchas
 
-- `--kv8` is unsafe until the kernels are built with `-DKV8`; do not enable it.
+- `--kv8` is opt-in and lossy: build.rs compiles the `-DKV8` kernel `.so` next to the fp16 one and the
+  engine loads it only when the flag is set. `--kv-disk` and the dev tools that read the fp16 cache
+  still refuse an 8-bit cache.
 - `BatchEngine` cannot be reused on ROCm (`hgemm` assert, wrong memory limit).
 - Phase 1/2 double allocation during ingest; cap early context until paged prefill removes it.
 - Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`, `--loop-cd`)

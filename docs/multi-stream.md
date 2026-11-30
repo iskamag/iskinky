@@ -133,8 +133,8 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats`.
 - Two page-table mechanisms (single-stream device `k_pt_set` vs batch host metadata) must not
   overlap; assert in-flight depth.
 - Using int8 prefill consumers for batched decode breaks bit equality; use decode twins.
-- Memory at B>=3: fp16 allows B=4 at ~4K only without the ring; 4x8K needs kv8, which is unsafe
-  until a `-DKV8` build exists. Admission must reject, not evict.
+- Memory at B>=3: fp16 allows B=4 at ~4K only without the ring; 4x8K pages need `--kv8` (now built
+  and quality-gated). Admission must reject, not evict.
 - Dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, snapshot/restore, `--kv-disk`, `--loop-cd`,
   `Session::resume`, persona, tier) stay gated in paged mode.
 - Hidden single-token assumptions: `sel_log` stride, arena row offsets, single logits buffer.

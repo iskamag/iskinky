@@ -53,15 +53,28 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
 `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
-silently keeps a stale `.so` and your edit does nothing.
+silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
+cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
+engine loads the second only for `--kv8` (`INK_KERNELS` overrides both).
 
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
-in the decode dots), `INK_PAGED_KV` (paged prefill and decode, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, see
+[docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
 (the consumers `inkling kmoepfq` measures), and `INK_FUSE_MIX` (the neutral FFN-mix fusion, kept for reference).
 The rest are in `src/`; nothing else is meant for users.
+
+### The 8-bit K/V cache (`--kv8`)
+
+A K/V row is `HD` int8s with a per-(group, position) scale packed into the low bit of the row's first
+eight bytes (`kv_code`/`kv_scale`/`kv_quant` in the generated kernels), so it is half the fp16 cache and
+still one self-contained record: copy, relocate and page-share are whole-row byte copies. The flag is
+opt-in and lossy; the fp16 path is untouched, `--kv8` is not the default and 4-bit activations are not
+involved. `--kv-disk`, `Session::resume` and the dev tools that read fp16 rows refuse it rather than
+read the wrong width. Quality (KLD, max-abs, argmax) against fp16 is measured by
+`tests/kv8_quality.rs` and the gate text is checked in both modes.
 
 ## Hand-written kernels and the generator
 
@@ -85,7 +98,8 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 * `src/hip_paged.hip` -- the paged K/V cache (opt-in `INK_PAGED_KV=1`): `k_attn_paged_d`
   (bit-identical to `k_attn_d`, split page bases staged in LDS), `k_kvprep_paged_b` /
   `k_attn_b_paged` for full-attention prefill (bit-identical to the dense kernels), the window-ring
-  commit, page copy and the page-table entry write. Included at the end of `src/hip_gemm.hip`;
+  commit, page copy and the page-table entry write. Compiles for fp16 and, with `-DKV8`, for int8
+  rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
