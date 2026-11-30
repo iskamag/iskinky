@@ -54,7 +54,8 @@ struct Fixture {
         first_pos = c.pos + 1 - c.nkeys;
         kps = split_kps(c.nkeys);
         nsplit = nsplit_of(c.nkeys);
-        n_pages = 40;
+        // one page id per logical page + slack, so a full-attention table never aliases two pages
+        n_pages = std::max(40u, c.pos / 32 + 12);
         const size_t NH2 = NH * HD;
         q_off = 0; k_off = q_off + NH2; v_off = k_off + NKV * HD; r_off = v_off + NKV * HD;
         sink_off = r_off + NH * NREL; kdyn_off = sink_off + NH;
@@ -76,7 +77,7 @@ struct Fixture {
         dense.assign(dense_elems, (h16) 0);
         pool_elems = (size_t) n_pages * 2 * NKV * 32 * HD;
         paged.assign(pool_elems, (h16) 0);
-        pt.assign(256, INVALID_LOCAL);
+        pt.assign(std::max(256u, c.pos / 32 + 2), 0xFFFFFFFFu);
         const uint first_page = first_pos / 32, last_page = c.pos / 32;
         for (uint page = first_page; page <= last_page; page++) pt[c.pt_wrap ? (page % c.pt_wrap) : page] = (page + 11) % n_pages;
         for (uint p = first_pos; p <= c.pos; p++) {
@@ -168,8 +169,8 @@ static bool test_attn(const AttnCase & c) {
     for (uint g2 = 0; g2 < NKV; g2++) for (uint d = 0; d < HD; d++) {
         const h16 dk = KV1[(size_t) g2 * c.cap * HD + (size_t) idx * HD + d];
         const h16 dv = KV1[(size_t) NKV * c.cap * HD + (size_t) g2 * c.cap * HD + (size_t) idx * HD + d];
-        const h16 pk = P1[(((size_t) pid) * 2 * NKV + g2) * (32 * HD) + (size_t) off * HD + d];
-        const h16 pv = P1[(((size_t) pid) * 2 * NKV + NKV + g2) * (32 * HD) + (size_t) off * HD + d];
+        const h16 pk = P1[(((size_t) 0 * F.n_pages + pid) * 2 * NKV + g2) * (32 * HD) + (size_t) off * HD + d];
+        const h16 pv = P1[(((size_t) 0 * F.n_pages + pid) * 2 * NKV + NKV + g2) * (32 * HD) + (size_t) off * HD + d];
         if (dk != pk || dv != pv) row = false;
     }
     ok &= report("written K/V row byte-identical (page vs ring)", row);
@@ -346,6 +347,9 @@ int main() {
     ok &= test_attn(AttnCase{256, 256, 256, 0, false, "full attention, 8 splits, 8 pages"});
     ok &= test_attn(AttnCase{511, 512, 512, 0, true, "full attention, dyn, 8 splits"});
     ok &= test_attn(AttnCase{100, 101, 128, 0, false, "full attention, one split"});
+    ok &= test_attn(AttnCase{4095, 4096, 4096, 0, false, "full attention, 4K, 8 splits, 17 pages each"});
+    ok &= test_attn(AttnCase{8191, 8192, 8192, 0, false, "full attention, 8K, 8 splits, all 33 pages staged"});
+    ok &= test_attn(AttnCase{10239, 10240, 10240, 0, false, "full attention, 10K, split wider than the stage (table path)"});
     printf("\n");
     ok &= test_io();
     printf("\n");

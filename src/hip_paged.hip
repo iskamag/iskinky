@@ -45,6 +45,24 @@ __device__ __host__ __forceinline__ ulong pg_row(const PagedAttnArgs & pa, const
     return (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
 }
 
+// A decode split covers ceil(kps/32) + 1 pages: kps = 32 * ceil(nkeys/256), so 5 pages for the whole
+// 1024-key sliding window and 33 for a full-attention split at 8K. Stage the page *bases* (the 64-bit
+// element offset of page 0 of this split's K block) in LDS once per split; a row is then one LDS read,
+// one constant offset and off * HD instead of the table load and the 64-bit multiply chain per key row.
+// The chain, not the table load, is what a per-row lookup costs. `npg` 0 means the split is wider than
+// the stage and reads the table directly (same bytes, general for any context).
+#define PG_STAGE 40
+
+// pg_row with the split's page bases (including this block's group) in LDS: `lp[page - pg0]`, or the
+// table when nothing was staged
+__device__ __forceinline__ ulong pg_row_staged(const PagedAttnArgs & pa, const uint * pt, const ulong * lp, uint pg0, uint npg,
+                                               uint woff, uint which, uint g, uint pos) {
+    const uint page = pos / KV_PAGE, off = pos % KV_PAGE, i = page - pg0;
+    const ulong base = (i < npg) ? lp[i]
+        : ((((ulong) pa.slot * pa.n_pages + pt[pg_index(page, pa.pt_wrap)]) * 2 * NKV + g) * (ulong) (KV_PAGE * HD));
+    return base + (ulong) which * woff + (ulong) off * HD;      // lp[...] already includes g
+}
+
 // ------------------------------------------------------------------------------------------------
 // Decode attention over paged K/V: k_attn_d with the row address replaced (see src/hip_attn.hip for
 // the schedule and the split-K / softmax structure; this must stay a copy, not a variant).
@@ -54,9 +72,18 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
     __shared__ float rs[3][NREL];
     __shared__ float kc[HD], vc[HD];
     __shared__ float red[4][8];
+    __shared__ ulong pgs[PG_STAGE];
     const uint sp = tgp.x, g = tgp.y;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    // stage this split's page bases before the kernel's first barrier; every row the split reads (the
+    // owned row at a.pos included) is in [first_pos + j0, first_pos + j1)
+    const uint pg0 = (a.first_pos + j0) / KV_PAGE;
+    const uint npages = (a.first_pos + j1 - 1) / KV_PAGE - pg0 + 1;
+    const uint npg = npages <= PG_STAGE ? npages : 0;
+    const uint woff = NKV * (KV_PAGE * HD);      // K -> V distance inside one page
+    for (uint t = tid; t < npg; t += 128)
+        pgs[t] = (((ulong) pa.slot * pa.n_pages + ptab[pg_index(pg0 + t, pa.pt_wrap)]) * 2 * NKV + g) * (ulong) (KV_PAGE * HD);
     const float * qclip = (const float *) (PB + a.qclip_w);
 
     float q[3];
@@ -107,8 +134,8 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
         // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
         // f32*f32 is exact in double, so this is the same single rounding.
-        KV[pg_row(pa, ptab, 0, g, a.pos) + tid] = (h16) ((double) kx * (double) kf);
-        KV[pg_row(pa, ptab, 1, g, a.pos) + tid] = (h16) ((double) vx * (double) vf);
+        KV[pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, a.pos) + tid] = (h16) ((double) kx * (double) kf);
+        KV[pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.pos) + tid] = (h16) ((double) vx * (double) vf);
     }
     float sink[3];
     for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
@@ -131,7 +158,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
-            const v4h * kr = (const v4h *) (KV + pg_row(pa, ptab, 0, g, p) + pp * 32);
+            const v4h * kr = (const v4h *) (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p) + pp * 32);
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(kr[c]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -161,7 +188,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         #pragma unroll
         for (int q = 0; q < 8; q++) {
             const uint jq = min(jb + (uint) q, j1 - 1);
-            vv[q] = mk_v4f(*(const v4h *) (KV + pg_row(pa, ptab, 1, g, a.first_pos + jq) + lane * 4));
+            vv[q] = mk_v4f(*(const v4h *) (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.first_pos + jq) + lane * 4));
         }
         for (ushort q = 0; q < 8; q++) {
             const uint jq = jb + q;
