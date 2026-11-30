@@ -24,6 +24,27 @@ pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
 
+/// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
+/// 32-wide consumers take the routing's own tiles. Upper bound over `t * TOPK` assignments, split over NEXP
+/// experts (every expert may contribute a partial tile).
+pub fn gu_tiles(name: &str, t: usize) -> usize {
+    let tile = if name == "k_moe_gemm_q10" { 64 } else { 32 };
+    (t * TOPK).div_ceil(tile) + NEXP
+}
+
+/// Batch size at which the 64-assignment consumer starts winning: below it most experts still fit one
+/// 32-assignment tile, and q9's smaller block wins; above it q10 stages each expert's 128 weight rows once
+/// for two tiles' worth of assignments. Measured on the IQ4_XS file: q9 wins at 256, q10 at 384 and up.
+pub const GU_WIDE_MIN: usize = 384;
+pub fn gu_kernel(t: usize) -> &'static str {
+    if t >= GU_WIDE_MIN { "k_moe_gemm_q10" } else { "k_moe_gemm_q9" }
+}
+
+/// Grid, tile-list bound and block size of the gate+up expert consumer `name` over `t` tokens.
+pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
+    (FF / 64, gu_tiles(name, t), if name == "k_moe_gemm_q10" { 256 } else { 128 })
+}
+
 /// Decode-kernel geometry switch. The hand-written decode kernels (`src/hip_dec.hip`) come in two
 /// configurations that differ only in how rows are distributed over lanes:
 ///
@@ -108,7 +129,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
-    "k_touch",
+    "k_touch", "k_moe_gemm_q9", "k_moe_gemm_q10",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
     "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_suffix_paged_b",
@@ -267,7 +288,8 @@ pub struct BArena {
     cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
     xh: [u32; 3], agh: u32, xgh: u32, acth: u32, cath: [u32; 4], gh: [u32; 4],
     tl: [u32; NTC], ind: u32, aw: u32, fh: u32, sk: u32, sv: u32,
-    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32, act: u32, yd: u32, plora_tmp: u32, end: u32,
+    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32,
+    tiles_gu: u32, ntiles_gu: u32, act: u32, yd: u32, plora_tmp: u32, end: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
 }
@@ -301,7 +323,10 @@ impl BArena {
         b.ind = take(64); b.aw = take(t * TOPK); b.fh = take(t * E / 2);
         // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
         b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
-        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
+        b.perm = take(t * TOPK); b.inv = take(t * TOPK);
+        b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
+        // the gate+up consumer reads 64-assignment tiles when it runs k_moe_gemm_q10; down keeps the 32-wide list
+        b.tiles_gu = take(fb((t * TOPK / 64 + NEXP + 1) * 4)); b.ntiles_gu = take(64);
         b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
         b.plora_tmp = take(t * 256);
         b.end = o;
@@ -1603,6 +1628,7 @@ impl Engine {
         let max_tiles = (t * TOPK).div_ceil(32) + NEXP;
         let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { gu_kernel };
         let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { dn_kernel };
+        let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
         let mut res = [0.0f64; 2];
         for which in 0..2 {
             let mut best = f64::INFINITY;
@@ -1615,10 +1641,11 @@ impl Engine {
                         let gu = MoeGemmArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32,
                             row_bytes: l.gu.row_bytes, wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: b.fin,
-                            gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.act,
+                            gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles, out_off: b.act,
                             ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
                         };
-                        self.go(&e, C_GU, mg, &gu, (FF / 64, max_tiles, 1), 128);
+                        let (gx, gy, tg) = gu_geom(mg, t);
+                        self.go(&e, C_GU, mg, &gu, (gx, gy, 1), tg);
                     } else {
                         let dn = MoeGemmArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32,
@@ -2808,6 +2835,9 @@ impl Engine {
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
+        // gate+up: int8 consumer by default, fp16 or FMA behind the reference flags
+        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
+                 else if self.pf_f16 { "k_moe_gemm_p" } else { gu_kernel(t) };
         if self.hgemm {
             let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
                                   dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
@@ -2815,16 +2845,20 @@ impl Engine {
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            if mg == "k_moe_gemm_q10" {
+                // a second pass at 64 assignments per expert; the per-expert slot windows, and therefore the
+                // tile boundaries, are the same as the 32-wide pass
+                let ra = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
+                self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            }
         }
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        // gate+up: int8 consumer by default, fp16 or FMA behind the reference flags
-        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                 else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_gemm_q8" };
         // down: the dedicated 256-row consumer (no SiTU scratch tile, KC = 48) unless a reference flag asks
         // for the shared one -- 2.95 ms per layer execution against 5.43 for the shared tile on the real
         // routing. The int8 consumer is not the answer here: with the same 128-row geometry it measures
@@ -2888,7 +2922,8 @@ impl Engine {
         let mut gu = gu;
         // the int8 consumer quantises in its own staging, so no fp16 slab is staged for it
         gu.pad = if stage_moe && self.pf_f16 { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) } else { 0 };
-        self.go(e, C_GU, mg, &gu, (gux, max_tiles, 1), 128);
+        let (gx, gy, gtg) = if self.pf_legacy || self.tensor { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
+        self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
