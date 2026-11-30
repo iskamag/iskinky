@@ -453,8 +453,6 @@ pub struct Engine {
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pf_legacy: bool, pf_f16: bool,
-    /// `INK_MV_NR`, validated at load: `k_mv` rows per wave for every segment (see `mv_rows_parse`)
-    pub(crate) mv_nr: Option<u32>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -478,20 +476,6 @@ fn check_mv_segment(role: &str, ty: u32, k: usize) {
          XQ_MAX in both files.");
 }
 
-/// `INK_MV_NR` forces `k_mv` rows per wave for every segment. The kernel instantiates 1, 2, 4 and 8 only,
-/// while the grid math steps by exactly the number asked for, so any other value leaves rows of every
-/// group uncomputed with no error (and 0 divides by zero). Parsed once, at load, so a typo fails before
-/// the model is mapped instead of printing plausible tokens.
-fn mv_rows_parse(v: &str) -> u32 {
-    let n: u32 = v.parse().unwrap_or_else(|_| panic!("INK_MV_NR={v}: expected a number, one of 1, 2, 4 or 8"));
-    assert!(matches!(n, 1 | 2 | 4 | 8),
-        "INK_MV_NR={n}: k_mv implements 1, 2, 4 or 8 rows/wave (src/hip_dec.hip), and any other value \
-         leaves rows of every group uncomputed without an error");
-    n
-}
-
-fn mv_rows_env() -> Option<u32> { std::env::var("INK_MV_NR").ok().map(|v| mv_rows_parse(&v)) }
-
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
@@ -501,7 +485,6 @@ impl Engine {
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let t0 = std::time::Instant::now();
-        let mv_nr = mv_rows_env();     // before the model is mapped: a typo must not print plausible tokens
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
@@ -681,7 +664,7 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, mv_nr,
+            ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
@@ -1850,14 +1833,14 @@ impl Engine {
             // A Q8_0 segment also stages its activation vector as int8 once per workgroup, so 4 rows/wave
             // amortises that staging over twice the rows of the 2-row setting the Q4_K segments use
             // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
-            // INK_MV_NR forces one value for every segment (dev knob for that sweep; validated at load).
-            let nr: u32 = match self.mv_nr {
-                Some(v) if !strict => v,
-                _ if strict => 8,
-                _ if s.wtype == T_Q8_0 || s.wtype == T_BF16 => 4,
-                _ if s.nrows >= 16384 => 8,
-                _ => 2,
-            };
+            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card, a Q8_0
+            // segment also stages its activation vector as int8 once per workgroup so 4 rows/wave amortises
+            // that over twice the rows of the 2-row setting, and a wide segment fills it either way
+            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
+            let nr: u32 = if strict { 8 }
+                else if s.wtype == T_Q8_0 || s.wtype == T_BF16 { 4 }
+                else if s.nrows >= 16384 { 8 }
+                else { 2 };
             a.seg[i].pad[0] = if strict { 0 } else { nr };      // 0 = the kernel's default (8)
             tg += s.nrows.div_ceil(4 * nr);
         }
@@ -2747,11 +2730,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn in_mv_nr_accepts_only_instantiated_values() {
-        for v in [1u32, 2, 4, 8] { assert_eq!(mv_rows_parse(&v.to_string()), v); }
-        for v in ["0", "3", "5", "16", "abc", ""] {
-            assert!(std::panic::catch_unwind(|| mv_rows_parse(v)).is_err(), "INK_MV_NR={v:?} must be rejected");
-        }
-    }
 }
