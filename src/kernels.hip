@@ -1324,91 +1324,10 @@ __device__ __forceinline__ void k_kvprep_b_impl(const uchar * PB, float * A, kv_
     KV[a.v_base + (g * a.cap + idx) * HD + tid] = h16(v);
 #endif
 }
+// prefill attention: implemented by hand in src/hip_attn.hip (see hip/gen.py hook_attn)
+__device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid);
 __device__ __forceinline__ void k_attn_b_impl(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {
-    __shared__ h16 qs[AQT * 3][HD];
-    __shared__ h16 ks[32][HD];
-    __shared__ h16 vs[32][HD];
-    __shared__ float ss[AQT * 3][33];
-    __shared__ float rs[AQT * 3][NREL];
-    __shared__ float sk[AQT * 3];
-    __shared__ float alpha[AQT * 3];
-    const uint g = tgp.y, t0 = tgp.x * AQT;
-    const uint nq = min((uint) AQT, a.T - t0);
-    for (uint i = tid; i < AQT * 3 * HD; i += 128) {
-        const uint row = i / HD, d = i % HD, tt = row / 3, h = row % 3;
-        qs[row][d] = tt < nq ? h16(A[a.qp_off + (t0 + tt) * (NH * HD) + (g * 3 + h) * HD + d]) : h16(0);
-    }
-    if (tid < AQT * 3 * 4) {
-        const uint row = tid / 4, part = tid % 4, tt = row / 3, h = row % 3;
-        for (int i = 0; i < 4; i++) rs[row][part * 4 + i] = tt < nq ? A[a.rp_off + (t0 + tt) * (NH * NREL) + (g * 3 + h) * NREL + part * 4 + i] : 0.0f;
-    }
-    if (tid < AQT * 3) { const uint tt = tid / 3, h = tid % 3; sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
-     const float * relb = ( const float *) (PB + a.relbias_w);
-    const uint plast = a.p0 + t0 + nq - 1;
-    const uint pfirst = a.p0 + t0;
-    const uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
-    float o[AQT * 3];
-    for (int r = 0; r < AQT * 3; r++) o[r] = 0;
-    
-    float m[AQT * 3], l[AQT * 3];
-    for (int r = 0; r < AQT * 3; r++) { m[r] = 0.0f; l[r] = 1.0f; }
-    threadgroup_barrier(0);
-    for (uint kc = kstart; kc <= plast; kc += 32) {
-        const uint nk = min(32u, plast + 1 - kc);
-        for (uint i = tid; i < 32 * HD / 4; i += 128) {
-            const uint j = i / (HD / 4), d4 = i % (HD / 4);
-            const uint p = kc + min(j, nk - 1);
-            const uint idx = (uint) ((int) p - a.kpos0);
-#ifdef KV8
-             const kv_t * krow = KV + a.k_base + (g * a.cap + idx) * HD, * vrow = KV + a.v_base + (g * a.cap + idx) * HD;
-            (( v4h *) ks[j])[d4] = mk_v4h(mk_v4f(mk_v4c(*( const p_c4 *) (krow + d4 * 4))) * kv_vscale(krow));
-            (( v4h *) vs[j])[d4] = mk_v4h(mk_v4f(mk_v4c(*( const p_c4 *) (vrow + d4 * 4))) * kv_vscale(vrow));
-#else
-            (( v4h *) ks[j])[d4] = *( const v4h *) (KV + a.k_base + (g * a.cap + idx) * HD + d4 * 4);
-            (( v4h *) vs[j])[d4] = *( const v4h *) (KV + a.v_base + (g * a.cap + idx) * HD + d4 * 4);
-#endif
-        }
-        threadgroup_barrier(0);
-        
-        for (uint i = tid; i < AQT * 3 * 32; i += 128) {
-            const uint row = i / 32, j = i % 32, tt = row / 3;
-            const uint qp = a.p0 + t0 + tt, kp = kc + j;
-            float s = -INFINITY;
-            if (j < nk && tt < nq && kp <= qp && (a.window == 0 || qp - kp < a.window)) {
-                float acc = 0;
-                for (int d4 = 0; d4 < HD / 4; d4++)
-                    acc += dot(mk_v4f((( const v4h *) qs[row])[d4]), mk_v4f((( const v4h *) ks[j])[d4]));
-                const uint dist = qp - kp;
-                if (dist < EXT) for (int r = 0; r < NREL; r++) acc += rs[row][r] * relb[dist * NREL + r];
-                s = acc - sk[row];
-            }
-            ss[row][j] = s;
-        }
-        threadgroup_barrier(0);
-        
-        for (int r = 0; r < AQT * 3; r++) {
-            float mx = m[r];
-            for (uint j = 0; j < nk; j++) mx = max(mx, ss[r][j]);
-            const float f = exp(m[r] - mx);
-            l[r] *= f; o[r] *= f; m[r] = mx;
-        }
-        threadgroup_barrier(0);
-        for (uint i = tid; i < AQT * 3 * 32; i += 128) { const uint row = i / 32, j = i % 32; ss[row][j] = j < nk ? exp(ss[row][j] - m[row]) : 0.0f; }
-        threadgroup_barrier(0);
-        for (int r = 0; r < AQT * 3; r++) {
-            float acc = 0, ls = 0;
-            for (uint j = 0; j < nk; j++) { const float p = ss[r][j]; ls += p; acc += p * float(vs[j][tid]); }
-            l[r] += ls; o[r] += acc;
-        }
-        threadgroup_barrier(0);
-    }
-    for (int r = 0; r < AQT * 3; r++) {
-        const uint tt = r / 3, h = r % 3;
-        if (tt < nq) {
-            const uint i = (t0 + tt) * (NH * HD) + (g * 3 + h) * HD + tid;
-            A[a.out_off + i] = o[r] / l[r] * sigm(A[a.gate_off + i]);
-        }
-    }
+    k_attn_b_h(PB, A, KV, a, tgp, tid);
 }
 // skipped (Metal matrix hardware): k_gemm_t
 
@@ -1978,3 +1897,6 @@ extern "C" __global__ void k_tohalf(void * __b0, void * __b1, void * __b2, void 
 
 // hand-written decode kernels (see hip/README.md)
 #include "hip_dec.hip"
+
+// hand-written prefill attention (see hip/gen.py hook_attn)
+#include "hip_attn.hip"
