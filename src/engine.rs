@@ -133,7 +133,7 @@ pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate)
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
 
 pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_ctrl_apply_f16", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
@@ -384,6 +384,38 @@ pub struct Layer {
 
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
 
+/// f32 bits -> IEEE fp16 bits, round to nearest even, subnormals preserved. The router/controller
+/// matrices are bf16-origin F32, so this is exact except where |w| < 2^-17: 0.33% of this file's 35.5M
+/// such values lose their last mantissa bits there (fp16 subnormals have fewer effective bits). Max |w|
+/// is 12.7, well inside fp16's range.
+fn f32_to_f16(u: u32) -> u16 {
+    let sign = ((u >> 16) & 0x8000) as u16;
+    let exp = ((u >> 23) & 0xff) as i32;
+    let mant = u & 0x007f_ffff;
+    if exp == 0xff { return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 }; }
+    let e = exp - 127 + 15;
+    if e >= 0x1f { return sign | 0x7c00; }
+    if e <= 0 {
+        if e < -10 { return sign; }
+        let shift = (14 - e) as u32;            // 14..24, implicit mantissa bit included
+        let m = mant | 0x0080_0000;
+        let half = 1u32 << (shift - 1);
+        let rem = m & ((1u32 << shift) - 1);
+        let mut q = m >> shift;
+        if rem > half || (rem == half && q & 1 == 1) { q += 1; }
+        return sign | q as u16;                 // q == 0x400 promotes to the smallest normal
+    }
+    let mut e = e as u32;
+    let mut m = mant >> 13;
+    let rem = mant & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && m & 1 == 1) {
+        m += 1;
+        if m == 0x400 { m = 0; e += 1; }
+    }
+    if e >= 0x1f { return sign | 0x7c00; }
+    sign | ((e as u16) << 10) | m as u16
+}
+
 struct Pb { data: Vec<u8> }
 impl Pb {
     fn align(&mut self) { while self.data.len() % 256 != 0 { self.data.push(0); } }
@@ -416,16 +448,18 @@ impl Pb {
         self.data.extend_from_slice(&out);
         off
     }
-    /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
-    fn bf16(&mut self, g: &Gguf, name: &str) -> u32 {
+    /// F32 -> FP16 for the router and loop-controller matrices. Halves the parameter buffer's weight
+    /// bytes; the decode dot can then use v_dot2c_f32_f16 (gfx1030 has no bf16 dot), and prefill's
+    /// deq16_any becomes a copy. (Measured: a small prefill win, decode neutral -- these dispatches are
+    /// ramp/latency bound, not ALU bound.)
+    fn f16(&mut self, g: &Gguf, name: &str) -> u32 {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
         assert_eq!(t.ty, T_F32, "{name}");
         for c in g.bytes(t).chunks_exact(4) {
             let u = u32::from_le_bytes(c.try_into().unwrap());
-            let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
-            self.data.extend_from_slice(&(r as u16).to_le_bytes());
+            self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
         }
         off
     }
@@ -613,15 +647,15 @@ impl Engine {
                 v_conv_t: pb.f32_conv_t(&g, &n("attn_v_conv.weight")),
                 attn_post_conv_t: pb.f32_conv_t(&g, &n("attn_post_conv.weight")),
                 ffn_post_conv_t: pb.f32_conv_t(&g, &n("ffn_post_conv.weight")),
-                router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
+                router: pb.f16(&g, &n("ffn_gate_inp.weight")),
                 exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
                 gu: qw(&g, &n("ffn_gate_up_exps.weight")),
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
             // Per-role weight types. The kernels dispatch on `ty` (hip_dec.hip: dot_q4k_w / dot_q6k_w /
-            // dot_q8_0_w / dot_iq4xs_w / dot_iq4nl_w, prefill deq16), so this is the list of types the
-            // build actually implements -- not just the ones the Q4_K_M file happens to use.
+            // dot_q8_0_w / dot_iq4xs_w / dot_iq4nl_w / dot_f16_w, prefill deq16_any), so this is the list
+            // of types the build actually implements -- not just the ones the Q4_K_M file happens to use.
             //   Q4_K_M file: gu Q4_K, dn Q8_0/Q5_0, dense Q4_K, output Q6_K
             //   IQ4_XS file: gu IQ4_XS, dn IQ4_NL, dense Q8_0,  output Q8_0
             assert!(matches!(layer.gu.ty, T_Q4_K | T_IQ4_XS), "gu type {} (k_moe_gu has Q4_K and IQ4_XS dots)", type_name(layer.gu.ty));
@@ -647,9 +681,9 @@ impl Engine {
             let names = ["q", "k", "v", "ffn"];
             let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
             for c in 0..4 {
-                lw.down[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
-                lw.gain[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
-                lw.forget[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
+                lw.down[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
+                lw.gain[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
+                lw.forget[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
             }
             loops.push(lw);
         }
@@ -1935,7 +1969,7 @@ impl Engine {
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
     pub(crate) fn seg_pb(off: u32, rows: u32, k: u32, in_off: u32, out_off: u32) -> Seg {
-        Seg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
+        Seg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
     #[inline]
     fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
@@ -1964,7 +1998,7 @@ impl Engine {
             // workgroup, so it wants more rows per wave than the Q4_K segments; a short segment wants enough
             // workgroups to fill the card. All measured on the IQ4_XS file (4 wins over 2 and 8).
             let nr: u32 = if strict { 8 }
-                else if s.wtype == T_Q8_0 || s.wtype == T_BF16 { 4 }
+                else if s.wtype == T_Q8_0 || s.wtype == T_F16 { 4 }
                 else if s.nrows >= 16384 { 8 }
                 else { 2 };
             a.seg[i].pad[0] = if strict { 0 } else { nr };      // 0 = the kernel's default (8)
@@ -2015,7 +2049,7 @@ impl Engine {
         j
     }
     /// loop controllers, then RMSNorm of each controlled vector (norm weight w, written to out)
-    /// decode loop controllers: g = D.cat[j] (bf16 matvec on the mix kernel's normalized copies), then gain/forget apply
+    /// decode loop controllers: g = D.cat[j] (fp16 matvec on the mix kernel's normalized copies), then gain/forget apply
     /// with the RMSNorm fused into the last threadgroup of each controller
     /// `mix`: fuse this layer's FFN mix into the controller matvec (see `mv_post_mix`)
     fn ctrl_dec(&self, e: &Enc, jobs: &[CtrlJob], mix: Option<&MixJob>) {
@@ -2027,7 +2061,7 @@ impl Engine {
         self.mv_post_mix(e, C_CTRLD, &segs, MvArgs::default(), mix);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
-        self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
+        self.go(e, C_CTRLA, "k_ctrl_apply_f16", &a, (E / 32, jobs.len(), 1), 256);
     }
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
@@ -2469,8 +2503,8 @@ impl Engine {
 
     /// One int8 GEMM per group of segments that share a (input, K): the group's f32 input rows are
     /// quantised once by k_quant8 into the xq slab, then k_gemm_qx dots them against the int8 weights.
-    /// A call that is not entirely int8-able (a split input, bf16 weights, K not a multiple of 32) keeps
-    /// its single fp16 dispatch: the bf16 controllers and the router are one dispatch there, not one per
+    /// A call that is not entirely int8-able (a split input, fp16 PB weights, K not a multiple of 32) keeps
+    /// its single fp16 dispatch: the fp16 controllers and the router are one dispatch there, not one per
     /// input slab.
     fn gemm_i8(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let int8 = |s: &GSeg| s.in2 == 0 && s.k % 32 == 0
@@ -2590,7 +2624,7 @@ impl Engine {
     fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
         let b = self.ba.get();
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
-            w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
+            w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
         if self.hgemm {
             let down: Vec<HSeg> = jobs.iter().map(|&(c, _, _, _, _)| {
                 let mut s = Self::hseg_pb(lw.down[c], 64, (2 * E) as u32, b.cath[c], b.gh[c]);
@@ -2649,7 +2683,7 @@ impl Engine {
         HSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k, xh_off: xh, out_off: out, ldo: w.rows, ..Default::default() }
     }
     pub(crate) fn hseg_pb(off: u32, rows: u32, k: u32, xh: u32, out: u32) -> HSeg {
-        HSeg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_BF16, nrows: rows, k, xh_off: xh, out_off: out, ldo: rows, wsrc: 1, ..Default::default() }
+        HSeg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, xh_off: xh, out_off: out, ldo: rows, wsrc: 1, ..Default::default() }
     }
 
     fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
@@ -2925,7 +2959,7 @@ impl Engine {
             b.fin
         };
         // ---- router + top-k + expert grouping
-        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_BF16, nrows: NEXP as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
+        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
                         ldo: NEXP as u32, wsrc: 1, ..Default::default() };
         if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
         else { self.gemm(e, C_ROUTER, &[rs], n); }

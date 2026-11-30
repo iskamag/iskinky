@@ -31,7 +31,7 @@ extern "C" __global__ void k_deq_f16(void * __b0, void * __b1, void * __b2, void
     const uint k0 = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
     if (k0 >= a.k) return;
     h16 * dst = D + (ulong) row * a.dst_stride + k0;
-    deq16(src, a.wtype, k0, dst);
+    deq16_any(src, a.wtype, k0, dst);
 }
 
 struct F2HArgs { uint src_off, dst_off, k, rows, src_stride, dst_stride; };

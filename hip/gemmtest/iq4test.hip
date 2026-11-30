@@ -6,7 +6,7 @@
 //   cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../erisinky/src -I ../../erisinky/hip -o iq4 iq4test.hip
 //   ./iq4        (or, in the container, with -I /w/src -I /w/hip)
 //
-// Covered: k_mv's Q8_0 dot (int8-activation/sdot4), k_embed's Q8_0 row, deq16 for Q8_0/IQ4_NL/IQ4_XS
+// Covered: k_mv's Q8_0 dot (int8-activation/sdot4), k_mv's fp16 PB dot (v_dot2), k_embed's Q8_0 row, deq16_any for F16/Q8_0/IQ4_NL/IQ4_XS
 // (the prefill dequantizer), k_moe_gu's IQ4_XS dot and k_moe_down's IQ4_NL dot.
 #include "hip_gemm.hip"   // also brings the Hip4 int8 prefill GEMMs (k_quant8/k_gemm_q/k_moe_gemm_q)
 #include <vector>
@@ -53,6 +53,10 @@ static void make_row(std::vector<uchar> & dst, uint wtype, uint k) {
             for (int i = 0; i < 12; i++) p[4 + i] = (uchar) (rnd() & 63);
             for (int i = 0; i < 128; i++) p[16 + i] = (uchar) rnd();
         }
+    } else if (wtype == 1) {                                // fp16: 2 B / value
+        dst.resize(k * 2);
+        h16 * p = (h16 *) dst.data();
+        for (uint i = 0; i < k; i++) p[i] = (h16) frnd();
     } else if (wtype == 30) {                               // bf16: 2 B / value
         dst.resize(k * 2);
         ushort * p = (ushort *) dst.data();
@@ -93,6 +97,8 @@ static void deq_ref(const uchar * row, uint wtype, uint k, double * y) {
                 }
             }
         }
+    } else if (wtype == 1) {
+        for (uint i = 0; i < k; i++) y[i] = (double) *(const h16 *) (row + 2 * i);
     } else if (wtype == 12) {
         for (uint b = 0; b < k / 256; b++) {
             const uchar * p = row + b * 144;
@@ -225,6 +231,51 @@ static bool test_mv_q8_0(uint K, uint ROWS, uint pad0) {
     return ok;
 }
 
+// ------------------------------------------------------------------------------------ k_mv, fp16 PB
+// The parameter-buffer path: fp16 rows in slot 1 (PB), the dot on v_dot2_f32_f16 with the fp32
+// activations rounded to fp16, as dot_f16_w does. Reference: double dot of the fp16 products.
+static bool test_mv_f16(uint K, uint ROWS, uint pad0) {
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, 1, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<float> x(K);
+    for (auto & v : x) v = frnd();
+    const uint x_off = 0, out_off = K;
+    std::vector<float> arena(out_off + ROWS + 8, 0.f);
+    memcpy(arena.data() + x_off, x.data(), K * 4);
+    void * dW = dev_alloc(4096), * dPB = dev_alloc(rows.size()), * dA = dev_alloc(arena.size() * 4);
+    void * dCS = dev_alloc(64), * dCTR = dev_alloc(4);
+    hipMemcpy(dPB, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, arena.data(), arena.size() * 4, hipMemcpyHostToDevice);
+    hipMemset(dCS, 0, 64); hipMemset(dCTR, 0, 4);
+    Seg seg; memset(&seg, 0, sizeof seg);
+    seg = Seg{ 0, 0, 2 * K, 1, ROWS, K, 0, x_off, -1, -1, -1, 0, out_off, 0, -1, 0, 0, 0, 0, 0 };
+    seg.pad0 = pad0;
+    MvArgs a; memset(&a, 0, sizeof a); a.nseg = 1; a.seg[0] = seg;
+    void * dArgs = dev_alloc(sizeof a); hipMemcpy(dArgs, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[8] = { &dW, &dPB, &dA, &dA, &dCS, &dArgs, &dA, &dCTR };
+    hipFunction_t f = fn((const void *) k_mv);
+    hipMemset((char *) dA + out_off * 4, 0, ROWS * 4);
+    const uint tgs = (ROWS + 4 * pad0 - 1) / (4 * pad0);
+    hipModuleLaunchKernel(f, tgs, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    hipDeviceSynchronize();
+    std::vector<float> got(ROWS);
+    hipMemcpy(got.data(), (char *) dA + out_off * 4, ROWS * 4, hipMemcpyDeviceToHost);
+    std::vector<double> ref(ROWS, 0);
+    for (uint r = 0; r < ROWS; r++) {
+        const h16 * rp = (const h16 *) (rows.data() + (size_t) r * 2 * K);
+        double acc = 0;
+        for (uint k = 0; k < K; k++) acc += (double) rp[k] * (double) (h16) x[k];
+        ref[r] = acc;
+    }
+    char buf[128]; snprintf(buf, sizeof buf, "k_mv fp16 %ux%u pad0=%u", ROWS, K, pad0);
+    bool ok = true;
+    report(buf, rel_err(got.data(), ref.data(), ROWS), 3e-5, ok);
+    TimeIt tt; tt.run(f, tgs, 1, 128, args, 50);
+    printf("      %.1f GB/s of fp16 rows, %.1f GMAC/s\n", tt.gbs(rows.size()), tt.gmac((double) ROWS * K));
+    hipFree(dW); hipFree(dPB); hipFree(dA); hipFree(dCS); hipFree(dCTR); hipFree(dArgs);
+    return ok;
+}
+
 // ------------------------------------------------------------------------------------ k_embed, Q8_0
 static bool test_embed_q8_0(uint K, uint NEMB) {
     const uint tok = NEMB - 2;
@@ -271,7 +322,7 @@ __global__ void k_deq_probe(void * __b0, void * __b1, void * __b2, void * __b3, 
     const uchar * src = W + (ulong) (a.src_row0 + row) * a.row_bytes;
     const uint k0 = (blockIdx.x * blockDim.x + threadIdx.x) * 16;
     if (k0 >= a.k) return;
-    deq16(src, a.wtype, k0, D + (ulong) row * a.dst_stride + k0);
+    deq16_any(src, a.wtype, k0, D + (ulong) row * a.dst_stride + k0);
 }
 
 static bool test_deq16(uint wtype, uint K, uint ROWS) {
@@ -704,6 +755,8 @@ static void deq16_ref(const uchar * row, uint wtype, uint k, double * y) {
             const uint j = i % 32;
             const int code = j < 16 ? KVT[p[2 + j] & 15] : KVT[p[2 + j - 16] >> 4];
             v = (double) (h16) ((float) code * d);
+        } else if (wtype == 1) {
+            v = (double) *(const h16 *) (row + 2 * i);
         } else if (wtype == 30) {
             const float f = as_type_f32((uint) ((const ushort *) row)[i] << 16);
             v = (double) (h16) f;
@@ -721,7 +774,7 @@ static void deq16_ref(const uchar * row, uint wtype, uint k, double * y) {
     }
 }
 
-static uint rb_of(uint wtype, uint k) { return wtype == 8 ? 34 * k / 32 : (wtype == 20 ? 18 * k / 32 : 136 * k / 256); }
+static uint rb_of(uint wtype, uint k) { return wtype == 1 ? 2 * k : (wtype == 8 ? 34 * k / 32 : (wtype == 20 ? 18 * k / 32 : 136 * k / 256)); }
 
 static bool test_gemm_p(uint wtype, uint K, uint T, uint ROWS, uint nseg2) {
     const uint rb = rb_of(wtype, K);
@@ -1121,11 +1174,14 @@ int main(int argc, char ** argv) {
     ok &= test_mv_q8_0(E, 2304, 8);          // lm_head-like long segment, 8 rows/wave
     ok &= test_mv_q8_0(E, 2304, 2);          // short per-layer segments, 2 rows/wave
     ok &= test_mv_q8_0(3072, 2304, 2);       // attn_output: K = 3072
+    ok &= test_mv_f16(E, 128, 4);            // the fp16 router (NEXP x E)
+    ok &= test_mv_f16(2 * E, 64, 4);         // the fp16 loop controller down (64 x 2E)
     ok &= test_embed_q8_0(E, 8);
     printf("\nprefill deq16 (weight -> fp16)\n");
     ok &= test_deq16(8, E, 9);
     ok &= test_deq16(20, E, 9);
     ok &= test_deq16(23, E, 9);
+    ok &= test_deq16(1, E, 9);               // fp16 PB rows: a direct copy
     printf("\nexperts\n");
     ok &= test_moe_gu(23);                   // IQ4_XS gate+up
     ok &= test_moe_gu(12);                   // Q4_K regression partner
@@ -1150,6 +1206,7 @@ int main(int argc, char ** argv) {
     ok &= test_down_q(5);                     // int8 down, partial tile
     ok &= test_down_q(32);                    // ... a full 32-assignment tile
     ok &= test_gemm_p(30, 2304, 32, 128, 0);   // the bf16 router GEMM (NEXP x E)
+    ok &= test_gemm_p(1, 2304, 32, 128, 0);    // the fp16 router GEMM
     ok &= test_gemm_p6(8);                    // the real six-segment qkv list
     ok &= test_moe_p(20, 0, 5, 0);            // IQ4_NL down, 5 assignments
     ok &= test_moe_p(8, 0, 32, 0);            // Q8_0 down, full tile
