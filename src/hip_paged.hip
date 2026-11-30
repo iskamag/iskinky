@@ -46,12 +46,13 @@ __device__ __host__ __forceinline__ ulong pg_row(const PagedAttnArgs & pa, const
 }
 
 // A decode split covers ceil(kps/32) + 1 pages: kps = 32 * ceil(nkeys/256), so 5 pages for the whole
-// 1024-key sliding window and 33 for a full-attention split at 8K. Stage the page *bases* (the 64-bit
-// element offset of page 0 of this split's K block) in LDS once per split; a row is then one LDS read,
-// one constant offset and off * HD instead of the table load and the 64-bit multiply chain per key row.
-// The chain, not the table load, is what a per-row lookup costs. `npg` 0 means the split is wider than
-// the stage and reads the table directly (same bytes, general for any context).
-#define PG_STAGE 40
+// 1024-key sliding window, 33 for a full-attention split at 8K and 65 at 16K. Stage the page *bases*
+// (the 64-bit element offset of page 0 of this split's K block) in LDS once per split; a row is then
+// one LDS read, one constant offset and off * HD instead of the table load and the 64-bit multiply
+// chain per key row. The chain, not the table load, is what a per-row lookup costs. `npg` 0 means the
+// split is wider than the stage (a full-attention split past ~18K) and reads the table directly (same
+// bytes, general for any context).
+#define PG_STAGE 72
 
 // pg_row with the split's page bases (including this block's group) in LDS: `lp[page - pg0]`, or the
 // table when nothing was staged

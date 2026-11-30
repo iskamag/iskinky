@@ -468,7 +468,8 @@ int main() {
     ok &= test_attn(AttnCase{100, 101, 128, 0, false, "full attention, one split"});
     ok &= test_attn(AttnCase{4095, 4096, 4096, 0, false, "full attention, 4K, 8 splits, 17 pages each"});
     ok &= test_attn(AttnCase{8191, 8192, 8192, 0, false, "full attention, 8K, 8 splits, all 33 pages staged"});
-    ok &= test_attn(AttnCase{10239, 10240, 10240, 0, false, "full attention, 10K, split wider than the stage (table path)"});
+    ok &= test_attn(AttnCase{10239, 10240, 10240, 0, false, "full attention, 10K, 41 pages, staged"});
+    ok &= test_attn(AttnCase{19455, 19456, 19456, 0, false, "full attention, 19K, split wider than the stage (table path)"});
     printf("\n");
     ok &= test_prefill();
     printf("\n");
