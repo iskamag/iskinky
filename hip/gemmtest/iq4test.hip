@@ -740,6 +740,72 @@ static bool test_moe_p(uint wtype, uint situ, uint cnt, uint legacy) {
 }
 
 
+// k_moe_down_p (256 rows, KC 48, no SiTU scratch) against k_moe_gemm_p (128 rows, KC 64): the down
+// GEMM the engine now dispatches, on tiny buffers, both against a double-precision reference of the
+// same bytes and against each other. The arithmetic is the same deq16 + fdot2 in the same k order, so
+// the two kernels must agree bit for bit; the fp64 column shows both are right.
+static bool test_down_p(uint wtype, uint cnt) {
+    const uint K = FF, ROWS = E, T = 8;
+    const uint rb = rb_of(wtype, K);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) ROWS * K);
+    for (uint r = 0; r < ROWS; r++) deq16_ref(rows.data() + (size_t) r * rb, wtype, K, &wd[(size_t) r * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    const uint A_NT = 0, A_TL = 4, A_PM = 4 + 8, A_X = 4 + 8 + 32;
+    const uint A_SH = A_X + T * K;                       // the staged fp16 slab (pad = 1)
+    const uint A_OUT = (A_SH + (T * K + 1) / 2 + 3) & ~3u;
+    const uint A_OUT2 = A_OUT + (size_t) cnt * ROWS;
+    const size_t arena = A_OUT2 + (size_t) cnt * ROWS + 64;
+    std::vector<float> host(arena, 0.0f);
+    memcpy(host.data() + A_X, x.data(), x.size() * 4);
+    { h16 * sh = (h16 *) &host[A_SH]; for (uint i = 0; i < T * K; i++) sh[i] = (h16) x[i]; }
+    std::vector<uint> pm(cnt);
+    for (uint i = 0; i < cnt; i++) pm[i] = (i * 3) % T;
+    uint nt[2] = { 1, 0 }, tl[4] = { 0, 0, cnt, 0 };
+    memcpy(host.data() + A_NT, nt, 8);
+    memcpy(host.data() + A_TL, tl, 16);
+    memcpy(host.data() + A_PM, pm.data(), cnt * 4);
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+    MoeGemmArgs a = {};
+    const ulong wa = (ulong) dW;
+    a.w_lo = (uint) (wa & 0xFFFFFFFFull); a.w_hi = (uint) (wa >> 32);
+    a.expert_bytes = (uint) rows.size(); a.row_bytes = rb; a.wtype = wtype; a.nrows = ROWS; a.K = K; a.x_off = A_X;
+    a.gather = 1; a.perm_off = A_PM; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+    a.ldo = ROWS; a.situ = 0; a.pad = A_SH + 1;
+    void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
+    a.out_off = A_OUT; hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_moe_gemm_p), ROWS / 128, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_gemm_p: launch failed\n"); return false; }
+    a.out_off = A_OUT2; hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_moe_down_p), ROWS / 256, 1, 1, 256, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_down_p: launch failed\n"); return false; }
+    hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+    std::vector<double> ref((size_t) cnt * ROWS, 0.0);
+    for (uint asg = 0; asg < cnt; asg++) {
+        const uint trow = pm[asg];
+        for (uint r = 0; r < ROWS; r++) {
+            double s = 0;
+            for (uint k = 0; k < K; k++) s += wd[(size_t) r * K + k] * (double) (h16) x[(size_t) trow * K + k];
+            ref[(size_t) asg * ROWS + r] = s;
+        }
+    }
+    bool ok = true;
+    char buf[112]; snprintf(buf, sizeof buf, "k_moe_down_p vs k_moe_gemm_p type %u (cnt %u)", wtype, cnt);
+    report(buf, rel_err(host.data() + A_OUT2, ref.data(), ref.size()), 3e-5, ok);
+    double worst = 0;
+    for (size_t i = 0; i < ref.size(); i++) {
+        const double d = fabs((double) host[A_OUT2 + i] - (double) host[A_OUT + i]) / (fabs((double) ref[i]) + 1e-9);
+        if (d > worst) worst = d;
+    }
+    report("  both kernels identical          ", worst, 1e-9, ok);
+    hipFree(dW); hipFree(dA); hipFree(dArg);
+    return ok;
+}
+
 // the real dense segment list of a layer (q/gate/k/v/rel/sink row counts, K = E): six segments in one
 // dispatch, rows 3072/3072/1024/1024/384/24, i.e. two row tiles, two, two, six and one
 static bool test_gemm_p6(uint wtype) {
@@ -908,6 +974,10 @@ int main(int argc, char ** argv) {
     ok &= test_moe_p(23, 1, 32, 0);           // ... full 32-assignment tile
     ok &= test_moe_p(23, 1, 32, 1);           // the same through the legacy FMA kernel, for the delta
     ok &= test_moe_p(20, 0, 32, 1);           // ... and a down tile
+    printf("\ndown consumer (k_moe_down_p, 256 rows x 48 k)\n");
+    ok &= test_down_p(20, 32);                // IQ4_NL, the in-situ format
+    ok &= test_down_p(20, 5);                 // a partial tile
+    ok &= test_down_p(23, 17);                // IQ4_XS through the same kernel
     printf("\nint8 in-staging consumer (k_moe_gemm_q8)\n");
     ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
     ok &= test_moe_q8(23, 5);

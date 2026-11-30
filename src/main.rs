@@ -569,6 +569,25 @@ fn main() {
                 println!("{n:>16}: {:5.1} TFLOPs", eng.kbench_gemm(n, bm, bn, T));
             }
         }
+        "kmoepfq" => {
+            // the quantized expert GEMMs alone, on the real routing of the prompt's last layer
+            let eng = Engine::load(&o.model, o.ctx);
+            eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
+            eng.tail.set(false);
+            let tk = Tokenizer::load(&eng.g);
+            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
+            let t = pt.len().min(eng.chunk);
+            eng.reset();
+            eng.set_tokens(0, &pt);
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
+            let kg = std::env::var("INK_GU_KERNEL").unwrap_or_else(|_| "k_moe_gemm_q8".to_string());
+            let kn = std::env::var("INK_DN_KERNEL").unwrap_or_else(|_| "k_moe_down_p".to_string());
+            let (gu, dn) = eng.kbench_moe_pf_q(t, &kg, &kn);
+            // 2 * E * FF MAC per assignment over the 24 physical layer executions the bench dispatches
+            let mac = 24.0 * (t * engine::TOPK) as f64 * (engine::E * engine::FF) as f64;
+            println!("T={t}: gate/up ({kg}) {gu:6.1} ms ({:.2} TMAC/s), down ({kn}) {dn:6.1} ms ({:.2} TMAC/s)",
+                     mac * 2.0 / gu / 1e9, mac / dn / 1e9);
+        }
         "kmoepf" => {
             // MoE GEMM kernels alone, on the real routing of the prompt's last layer
             let eng = Engine::load(&o.model, o.ctx);

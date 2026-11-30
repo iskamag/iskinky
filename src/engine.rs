@@ -1592,6 +1592,56 @@ impl Engine {
         (res[0], res[1])
     }
 
+
+    /// dev: re-run only the expert GEMMs of every layer on the buffers of the last prefill, through the
+    /// kernels the current flags dispatch (`kmoepf` covers the fp16 hgemm path, this the quantized one).
+    /// Times the arithmetic alone, with the routing the prefill left in place and no class isolation.
+    /// Returns (gate/up ms per 24 layers, down ms per 24 layers).
+    pub fn kbench_moe_pf_q(&self, t: usize, gu_kernel: &str, dn_kernel: &str) -> (f64, f64) {
+        let b = self.ba.get();
+        let es = E as u32;
+        let max_tiles = (t * TOPK).div_ceil(32) + NEXP;
+        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { gu_kernel };
+        let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { dn_kernel };
+        let mut res = [0.0f64; 2];
+        for which in 0..2 {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let cb = self.gpu.cmd();
+                let e = Enc::new(&cb);
+                self.bind(&e);
+                for l in &self.layers {
+                    if which == 0 {
+                        let gu = MoeGemmArgs {
+                            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32,
+                            row_bytes: l.gu.row_bytes, wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: b.fin,
+                            gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.act,
+                            ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+                        };
+                        self.go(&e, C_GU, mg, &gu, (FF / 64, max_tiles, 1), 128);
+                    } else {
+                        let dn = MoeGemmArgs {
+                            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32,
+                            row_bytes: l.dn.row_bytes, wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0,
+                            perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.yd, ldo: es,
+                            situ: 0, pad: self.xh_dn_off() + 1, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+                        };
+                        // rows per block and threads per block of the kernel under test
+                        let (dnx, dtg) = if mg_dn == "k_moe_gemm" || mg_dn == "k_moe_gemm_q" { (E / 64, 128) }
+                                         else if mg_dn == "k_moe_down_p" { (E / 256, 256) } else { (E / 128, 128) };
+                        self.go(&e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
+                    }
+                }
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                best = best.min((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+            }
+            res[which] = best;
+        }
+        (res[0], res[1])
+    }
+
     /// per-simdgroup tile benchmark: `nact` of `nsg` simdgroups per tile do the matmul. Returns TFLOPs over the ACTIVE tokens.
     /// tensor-unit ceiling probe (fp16 x fp16 from device memory, no weight staging): TFLOPs
     pub fn kbench_peak(&self, name: &str, nsg: usize, t: usize) -> f64 {
@@ -2775,11 +2825,16 @@ impl Engine {
         // gate+up: int8 consumer by default, fp16 or FMA behind the reference flags
         let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
                  else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_gemm_q8" };
-        // down: fp16 consumer. The same int8 kernel covers situ=0 and it is slower there -- 277.1 ms at
-        // 3.23 TMAC/s against 244.8 ms at 3.77 for the fp16 tile -- so it stays on fp16.
-        let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { "k_moe_gemm_p" };
-        // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 or 128 for down
-        let (gux, dnx) = if self.pf_legacy || self.tensor { (FF / 32, E / 64) } else { (FF / 64, E / 128) };
+        // down: the dedicated 256-row consumer (no SiTU scratch tile, KC = 48) unless a reference flag asks
+        // for the shared one -- 2.95 ms per layer execution against 5.43 for the shared tile on the real
+        // routing. The int8 consumer is not the answer here: with the same 128-row geometry it measures
+        // 133.9 ms against the shared fp16 tile's 133.5 over 24 layer executions, i.e. break-even.
+        let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
+                    else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_down_p" };
+        // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 / 128 / 256 for down
+        let (gux, dnx, dtg) = if self.pf_legacy || self.tensor { (FF / 32, E / 64, 128) }
+                              else if self.pf_f16 { (FF / 64, E / 128, 128) }
+                              else { (FF / 64, E / 256, 256) };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
@@ -2842,7 +2897,7 @@ impl Engine {
         // the SiTU tile only exists after gate+up has run, so its staging goes here
         let stage_dn = !(self.pf_legacy || self.tensor);
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, nn_ * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
-        self.go(e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), 128);
+        self.go(e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
         if stage_dn && dn.pad != 0 { self.rebind_base(e); }
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
