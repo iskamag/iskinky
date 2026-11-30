@@ -16,7 +16,6 @@
 #ifndef HIP_PAGED_HIP
 #define HIP_PAGED_HIP
 
-
 #define KV_PAGE 32
 
 struct PagedAttnArgs {
