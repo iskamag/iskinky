@@ -59,7 +59,7 @@ options:
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
-  --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --kv8             8-bit K/V cache: half the memory, NOT exact; needs a -DKV8 kernel build (not default)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 

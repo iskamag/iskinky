@@ -585,6 +585,9 @@ impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        // The kernels are compiled fp16-only: build.rs does not pass -DKV8, so they still write h16
+        // rows. A kv8 request would allocate half-size buffers and overflow them.
+        assert!(!kv8, "--kv8 needs kernels built with -DKV8; this build is fp16-only");
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
