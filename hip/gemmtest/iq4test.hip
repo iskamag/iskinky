@@ -795,6 +795,66 @@ static bool test_gemm_p6(uint wtype) {
 }
 
 
+
+// the in-staging int8 (MMQ) gate+up consumer: reference is the double dot of the same quantized bytes against
+// the int8 activations the staging produces (quant8_ref), with the SiTU epilogue, same as the parked path's test
+static bool test_moe_q8(uint wtype, uint cnt) {
+    const uint K = E, ROWS = 2 * FF, T = 8;
+    const uint rb = rb_of(wtype, K);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) ROWS * K);
+    for (uint r = 0; r < ROWS; r++) deq_ref(rows.data() + (size_t) r * rb, wtype, K, &wd[(size_t) r * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    std::vector<signed char> qx; std::vector<float> dx;
+    quant8_ref(x, T, K, qx, dx);
+    const uint A_NT = 0, A_TL = 4, A_PM = 4 + 8;
+    const uint A_X = A_PM + cnt, A_OUT = A_X + T * K;
+    const size_t arena = A_OUT + (size_t) cnt * FF + 64;
+    std::vector<float> host(arena, 0.0f);
+    memcpy(host.data() + A_X, x.data(), x.size() * 4);
+    std::vector<uint> pm(cnt);
+    for (uint i = 0; i < cnt; i++) pm[i] = (i * 5) % T;
+    uint nt[2] = { 1, 0 }, tl[4] = { 0, 0, cnt, 0 };
+    memcpy(host.data() + A_NT, nt, 8);
+    memcpy(host.data() + A_TL, tl, 16);
+    memcpy(host.data() + A_PM, pm.data(), cnt * 4);
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+    MoeGemmArgs a = {};
+    const ulong wa = (ulong) dW;
+    a.w_lo = (uint) (wa & 0xFFFFFFFFull); a.w_hi = (uint) (wa >> 32);
+    a.expert_bytes = (uint) rows.size(); a.row_bytes = rb; a.wtype = wtype; a.nrows = ROWS; a.K = K; a.x_off = A_X;
+    a.gather = 1; a.perm_off = A_PM; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+    a.out_off = A_OUT; a.ldo = FF; a.situ = 1; a.beta = 4.0f; a.lbeta = 4.0f;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_moe_gemm_q8), FF / 64, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_gemm_q8: launch failed\n"); return false; }
+    hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+    auto dot = [&](uint trow, uint r) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t) r * K + k] * (double) dx[(size_t) trow * (K / 32) + k / 32] * (double) qx[(size_t) trow * K + k];
+        return s;
+    };
+    auto sigmd = [](double v) { return 1.0 / (1.0 + exp(-v)); };
+    std::vector<double> ref((size_t) cnt * FF, 0.0);
+    for (uint asg = 0; asg < cnt; asg++) {
+        const uint trow = pm[asg];
+        for (uint c = 0; c < FF; c++) {
+            const double g = dot(trow, c), u = dot(trow, FF + c);
+            ref[(size_t) asg * FF + c] = 4.0 * tanh(g / 4.0) * sigmd(g) * (4.0 * tanh(u / 4.0));
+        }
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_gemm_q8 gate+up+SiTU type %u (cnt %u)", wtype, cnt);
+    report(buf, rel_err(host.data() + A_OUT, ref.data(), ref.size()), 5e-3, ok);
+    hipFree(dW); hipFree(dA); hipFree(dArg);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -806,7 +866,10 @@ int main(int argc, char ** argv) {
         ok &= test_gemm_p(23, 2304, 32, 64, 0);
         ok &= test_gemm_p(8, 2304, 32, 64, 0);
         ok &= test_gemm_p(20, 2304, 32, 64, 0);
-        printf("\n%s\n", ok ? "ALL OK" : "FAILED");
+        printf("\nint8 in-staging consumer (k_moe_gemm_q8)\n");
+    ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
+    ok &= test_moe_q8(23, 5);
+    printf("\n%s\n", ok ? "ALL OK" : "FAILED");
         return ok ? 0 : 1;
     }
     printf("\nk_mv / k_embed: Q8_0 with int8 activations (sdot4)\n");
@@ -845,6 +908,9 @@ int main(int argc, char ** argv) {
     ok &= test_moe_p(23, 1, 32, 0);           // ... full 32-assignment tile
     ok &= test_moe_p(23, 1, 32, 1);           // the same through the legacy FMA kernel, for the delta
     ok &= test_moe_p(20, 0, 32, 1);           // ... and a down tile
+    printf("\nint8 in-staging consumer (k_moe_gemm_q8)\n");
+    ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
+    ok &= test_moe_q8(23, 5);
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
 }

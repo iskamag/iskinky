@@ -769,3 +769,174 @@ extern "C" __global__ void k_quant8(void * __b0, void * __b1, void * __b2, void 
     signed char * q = Q + a.dst_off + (ulong) r * a.dst_stride + b * 32;
     for (int i = 0; i < 32; i++) q[i] = (signed char) min(max(__float2int_rn(x[i] * inv), -127), 127);
 }
+
+// ================================================================================================
+// int8 (MMQ) consumer for the expert gate+up GEMM: same 128 rows x 32 token columns as k_moe_gemm_p, but
+// the staged tile is int8 on both sides and the inner loop is sdot4 (4 MAC per instruction against
+// fdot2's 2). Weights go through the codebook expansion deq16 already has (dq8_block) with one scale per
+// 32-value block; the activations are quantised q8_1-style *inside the tile staging*, one pass per
+// dispatch folded into the GEMM -- never a separate slab over the intermediate, which is what made the
+// first int8 port lose. The int32 block sum is folded into the fp32 accumulator once per 32 values.
+//
+// LDS is 19 KB against the fp16 stage's 28 KB (128x64 int8 + 128x64 int8 + scales + the SiTU tile).
+#define PKC8  64                                  /* K values staged per tile (two blocks of 32) */
+#define PBLK  (PKC8 / 32)
+
+struct PfStage8 {
+    int w[PBLK * 8 * PNROW];                      /* [blk][dword][row] */
+    int a[PBLK * 8 * PNCOL];                      /* [blk][dword][column] */
+    float wd[PBLK * PNROW];                       /* per-32-block weight scales */
+    float xd[PBLK * PNCOL];                       /* per-32-block activation scales */
+    float sc[64 * PNCOL];                         /* gate half of the SiTU tile */
+};
+
+__device__ __forceinline__ int sdot4i(int a, int b, int c) { return __builtin_amdgcn_sdot4(a, b, c, false); }
+
+// PKC8 values of every block row as int8 + one scale per 32-value block
+__device__ __forceinline__ void pstage_w8(PfStage8 & S, uint tid, const uchar * wb, uint row0, uint nrows,
+                                          uint row_bytes, uint wtype, uint split, uint gap, uint k0, uint K) {
+    for (int t = tid; t < PNROW * PBLK; t += PT) {
+        const uint R = (uint) t / PBLK, blk = (uint) t % PBLK;
+        const uint r = prow(R, row0, split, gap);
+        const uint k = k0 + blk * 32;
+        const bool ok = r < nrows && k + 32 <= K;
+        const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
+        signed char q[32];
+        S.wd[blk * PNROW + R] = ok ? dq8_block(wrow, wtype, k, q) : 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 8; d++) {
+            int v = 0;
+            if (ok) __builtin_memcpy(&v, q + 4 * d, 4);
+            S.w[(blk * 8 + d) * PNROW + R] = v;
+        }
+    }
+}
+
+// PKC8 values of every token column as int8, quantised here: one thread owns a contiguous 32-float block
+// (one 128-byte line), so the amax is local and the read is one line per thread
+__device__ __forceinline__ void pstage_x8(PfStage8 & S, uint tid, const float * base, uint stride, uint koff,
+                                          uint kx, uint live, const uint * perm, uint as0) {
+    for (int t = tid; t < PNCOL * PBLK; t += PT) {
+        const uint col = (uint) t / PBLK, blk = (uint) t % PBLK;
+        const uint kk = blk * 32;
+        signed char q[32];
+        if (col < live && koff + kk + 32 <= kx) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const float * row = base + (ulong) src * stride + koff + kk;
+            float mx = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(row[i]));
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            S.xd[blk * PNCOL + col] = mx > 0.0f ? mx / 127.0f : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) q[i] = (signed char) min(max(__float2int_rn(row[i] * inv), -127), 127);
+        } else {
+            S.xd[blk * PNCOL + col] = 0.0f;
+            for (int i = 0; i < 32; i++) q[i] = 0;
+        }
+        #pragma unroll
+        for (int d = 0; d < 8; d++) {
+            int v;
+            __builtin_memcpy(&v, q + 4 * d, 4);
+            S.a[(blk * 8 + d) * PNCOL + col] = v;
+        }
+    }
+}
+
+// the sdot4 loop: 8 rows x 4 columns per lane, int32 per 32-value block folded once into fp32
+__device__ __forceinline__ void pqmm_tile(PfStage8 & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
+    #pragma unroll
+    for (int blk = 0; blk < PBLK; blk++) {
+        int is[PNP][4];
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) is[i][j] = 0;
+        #pragma unroll
+        for (int d = 0; d < 8; d++) {
+            int av[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) av[j] = S.a[(blk * 8 + d) * PNCOL + mloc0 + PMQ * j];
+            #pragma unroll
+            for (int i = 0; i < PNP; i++) {
+                const int wv = S.w[(blk * 8 + d) * PNROW + nloc0 + PNQ * i];
+                #pragma unroll
+                for (int j = 0; j < 4; j++) is[i][j] = sdot4i(wv, av[j], is[i][j]);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) {
+            const float wd = S.wd[blk * PNROW + nloc0 + PNQ * i];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) acc[i][j] += (float) is[i][j] * wd * S.xd[blk * PNCOL + mloc0 + PMQ * j];
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- k_moe_gemm_q8 (gate+up)
+// Same ABI, tile list, grid and SiTU epilogue as k_moe_gemm_p; only the consumer and the tile depth differ.
+extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *) __b0;
+    float * A = (float *) __b2;
+    const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
+    __shared__ PfStage8 S;
+
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (blockIdx.y >= ntiles) return;
+    const uint * tl = (const uint *) (A + a.tiles_off) + blockIdx.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    const uint * perm = a.gather ? (const uint *) (A + a.perm_off) : nullptr;
+    const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const uint nq = lane % PNQ, mq = lane / PNQ;
+    const uint nloc0 = wave * (PNQ * PNP) + nq, mloc0 = mq;
+    const uint i0 = blockIdx.x;
+    const uchar * ebase = (const uchar *) (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const uint half = PNROW / 2;
+    const uint row0 = a.situ ? i0 * half : i0 * PNROW;
+    const uint split = a.situ ? half : PNROW, gap = a.situ ? FF - half : 0;
+    const uint live = cnt < PNCOL ? cnt : PNCOL;
+
+    float acc[PNP][4];
+    #pragma unroll
+    for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+
+    for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+        pstage_w8(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+        pstage_x8(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        __syncthreads();
+        if (mloc0 < live) pqmm_tile(S, nloc0, mloc0, acc);
+        __syncthreads();
+    }
+
+    if (a.situ) {
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) {
+            const uint R = nloc0 + PNQ * i;
+            if (R >= half) continue;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) S.sc[R * PNCOL + mloc0 + PMQ * j] = acc[i][j];
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) {
+            const uint R = nloc0 + PNQ * i;
+            if (R < half) continue;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const uint m = mloc0 + PMQ * j;
+                if (m >= cnt) continue;
+                const float gt = S.sc[(R - half) * PNCOL + m], up = acc[i][j];
+                const float act = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
+                A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + (R - half)] = act;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) {
+            const uint col = row0 + nloc0 + PNQ * i;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const uint m = mloc0 + PMQ * j;
+                if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + col] = acc[i][j];
+            }
+        }
+    }
+}
