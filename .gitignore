@@ -8,3 +8,5 @@
 /tools/ref_logits
 .DS_Store
 hip/gemmtest/iq4
+
+kldref/

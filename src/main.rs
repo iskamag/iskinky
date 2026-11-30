@@ -243,6 +243,113 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
 }
 
+
+/// KLD between the prefill GEMM paths. Two runs of the same tokens, the second against the first's dump:
+///
+///   INK_PF_LEGACY=1 inkling kld -f ~/AI/wikitext-2-raw/wiki.test.raw -n 98304 --ref /tmp/kld/a
+///   inkling kld -f ~/AI/wikitext-2-raw/wiki.test.raw -n 98304 --ref /tmp/kld/a
+///
+/// Each run prefills the text in chunks and keeps the softcapped logits of the last position of every
+/// chunk (that is the position the engine has a distribution for), so the KLD is exact over all n_vocab
+/// entries at `tokens / chunk` positions. Documents are cut at the context length and the K/V cache is
+/// reset between them, so the comparison never spans a document boundary. The file is a plain f32 stream:
+/// n_vocab values per compared position, in order.
+fn kld(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.prompt.len() > 1 && std::path::Path::new(&o.prompt).is_file() {
+        std::fs::read_to_string(&o.prompt).unwrap()
+    } else { o.prompt.clone() };
+    let want: usize = if o.n_set { o.n } else { 98304 };
+    let mut docs: Vec<Vec<u32>> = Vec::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        if total >= want { break; }
+        let l = line.trim();
+        if l.len() < 64 { continue; }
+        let mut t = tk.encode(l, false);
+        if t.len() < 33 { continue; }
+        let cap = (o.ctx - 8).min(4096);
+        if t.len() > cap { t.truncate(cap); }
+        total += t.len();
+        docs.push(t);
+    }
+    let nv = eng.n_vocab;
+    let chunk = eng.chunk;
+    let writing = !o.reference.is_empty() && !std::path::Path::new(&format!("{}.kld", o.reference)).exists();
+    let comparing = !writing;
+    let mut refrd: Option<std::io::BufReader<std::fs::File>> = None;
+    let mut refw: Option<std::io::BufWriter<std::fs::File>> = None;
+    if writing {
+        refw = Some(std::io::BufWriter::new(std::fs::File::create(format!("{}.kld", o.reference)).unwrap()));
+        eprintln!("[kld] writing {} positions x {} logits to {}.kld", total / chunk, nv, o.reference);
+    } else {
+        eprintln!("[kld] comparing against {}.kld", o.reference);
+        refrd = Some(std::io::BufReader::new(std::fs::File::open(format!("{}.kld", o.reference)).unwrap()));
+    }
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(eng.chunk);
+    let mut npos = 0usize;
+    let mut agree = 0usize;
+    let (mut kld_ab, mut kld_ba, mut worst, mut worst_at) = (0f64, 0f64, 0f64, 0usize);
+    let mut ra = vec![0f32; nv];
+    let mut lg = vec![0f32; nv];
+    for doc in docs.iter() {
+        eng.reset();
+        eng.set_tokens(0, doc);
+        let mut p0 = 0usize;
+        while p0 < doc.len() {
+            let t = chunk.min(doc.len() - p0);
+            let cb = eng.gpu.cmd();
+            let last = p0 + t == doc.len();
+            eng.encode_prefill(&cb, p0, t, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+            p0 += t;
+            if !last && t < chunk { continue; }
+            for (i, &x) in eng.logits().iter().enumerate() { lg[i] = softcap(x, eng.softcap); }
+            let lse = |v: &[f32]| { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() };
+            if writing {
+                use std::io::Write;
+                let mut b = Vec::with_capacity(nv * 4);
+                for &x in lg.iter() { b.extend_from_slice(&x.to_le_bytes()); }
+                refw.as_mut().unwrap().write_all(&b).unwrap();
+                npos += 1;
+            } else {
+                use std::io::Read;
+                let mut b = vec![0u8; nv * 4];
+                if refrd.as_mut().unwrap().read_exact(&mut b).is_err() { eprintln!("[kld] reference ended at position {npos}"); break; }
+                for i in 0..nv { ra[i] = f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()); }
+                let (la, lb) = (lse(&ra), lse(&lg));
+                let mut ab = 0f64;
+                let mut ba = 0f64;
+                for i in 0..nv {
+                    let (pa, pb) = (ra[i], lg[i]);
+                    let xa = (pa - la).exp();
+                    let xb = (pb - lb).exp();
+                    if xa > 0.0 { ab += (xa as f64) * ((pa - la) - (pb - lb)) as f64; }
+                    if xb > 0.0 { ba += (xb as f64) * ((pb - lb) - (pa - la)) as f64; }
+                }
+                let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+                if am(&ra) == am(&lg) { agree += 1; }
+                kld_ab += ab; kld_ba += ba;
+                if ab > worst { worst = ab; worst_at = npos; }
+                npos += 1;
+            }
+        }
+    }
+    if writing {
+        use std::io::Write;
+        refw.as_mut().unwrap().flush().unwrap();
+        println!("kld dump: {npos} positions written");
+        return;
+    }
+    println!("kld over {npos} positions x {nv} vocab entries (chunk {chunk}):");
+    println!("  KLD(ref || ours) = {:.6}", kld_ab / npos.max(1) as f64);
+    println!("  KLD(ours || ref) = {:.6}", kld_ba / npos.max(1) as f64);
+    println!("  worst position {worst_at}: KLD {worst:.6}; argmax agreement {agree}/{npos}");
+}
+
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
@@ -469,6 +576,7 @@ fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
         "check" => check(&o),
+        "kld" => kld(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),

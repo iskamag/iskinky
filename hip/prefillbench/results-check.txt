@@ -1,0 +1,25 @@
+# device AMD Radeon RX 6800  multiProcessorCount=30  maxclock=2475 MHz
+# numeric check: N=64 K=256 M=2 m-blocks per variant (reference: double matmul of the DECODED packed bytes)
+variant                    tile     max relerr       tol  verdict
+f16 + fdot2 (a)            4x8     6.61e-07     2e-05  ok   C[0,0]=62.5002 ref=62.5002  C[0,1]=63.2405 ref=63.2405
+f16 + fdot2 (a)            4x4     6.61e-07     2e-05  ok   C[0,0]=62.5002 ref=62.5002  C[0,1]=63.2405 ref=63.2405
+f16 + fdot2 (a)            2x4     6.61e-07     2e-05  ok   C[0,0]=62.5002 ref=62.5002  C[0,1]=63.2405 ref=63.2405
+f16 + v_pk_fma_f16         4x8     1.29e-04     5e-03  ok   C[0,0]=62.4956 ref=62.5002  C[0,1]=63.2410 ref=63.2405
+f16 + v_pk_fma_f16         4x4     1.29e-04     5e-03  ok   C[0,0]=62.4956 ref=62.5002  C[0,1]=63.2410 ref=63.2405
+int4->f16 v_pk_fma (b)     4x8     1.37e-04     5e-03  ok   C[0,0]=62.4723 ref=62.4708  C[0,1]=62.7086 ref=62.7110
+int4->f16 v_pk_fma (b)     4x4     1.21e-04     5e-03  ok   C[0,0]=62.4723 ref=62.4708  C[0,1]=62.7086 ref=62.7110
+int4->f16 v_pk_fma (b)     2x4     1.21e-04     5e-03  ok   C[0,0]=62.4723 ref=62.4708  C[0,1]=62.7086 ref=62.7110
+int4->f16 fdot2 (b2)       4x8     1.46e-07     2e-05  ok   C[0,0]=62.4708 ref=62.4708  C[0,1]=62.7110 ref=62.7110
+int4->f16 fdot2 (b2)       4x4     1.43e-07     2e-05  ok   C[0,0]=62.4708 ref=62.4708  C[0,1]=62.7110 ref=62.7110
+q4_0 raw dot8 (d1)         4x8     1.36e-07     2e-05  ok   C[0,0]=62.5382 ref=62.5382  C[0,1]=62.5912 ref=62.5912
+q4_0 raw dot8 (d1)         4x4     1.26e-07     2e-05  ok   C[0,0]=62.5382 ref=62.5382  C[0,1]=62.5912 ref=62.5912
+q4_0 raw dot8 (d1)         2x4     1.26e-07     2e-05  ok   C[0,0]=62.5382 ref=62.5382  C[0,1]=62.5912 ref=62.5912
+iq4nl->int8 sdot4 (c)      4x8     1.59e-07     2e-05  ok   C[0,0]=62.3806 ref=62.3806  C[0,1]=63.1974 ref=63.1974
+iq4nl->int8 sdot4 (c)      4x4     1.59e-07     2e-05  ok   C[0,0]=62.3806 ref=62.3806  C[0,1]=63.1974 ref=63.1974
+iq4nl->int8 sdot4 (c)      2x4     1.59e-07     2e-05  ok   C[0,0]=62.3806 ref=62.3806  C[0,1]=63.1974 ref=63.1974
+q4_0->int8 sdot4 (d2)      4x8     1.40e-07     2e-05  ok   C[0,0]=62.4825 ref=62.4825  C[0,1]=62.7094 ref=62.7094
+q4_0->int8 sdot4 (d2)      4x4     1.36e-07     2e-05  ok   C[0,0]=62.4825 ref=62.4825  C[0,1]=62.7094 ref=62.7094
+q8_0 + sdot4 (e)           4x8     1.39e-07     2e-05  ok   C[0,0]=62.5074 ref=62.5074  C[0,1]=63.2650 ref=63.2650
+q8_0 + sdot4 (e)           4x4     1.31e-07     2e-05  ok   C[0,0]=62.5074 ref=62.5074  C[0,1]=63.2650 ref=63.2650
+q8_0 + sdot4 (e)           2x4     1.31e-07     2e-05  ok   C[0,0]=62.5074 ref=62.5074  C[0,1]=63.2650 ref=63.2650
+# all variants match the reference
