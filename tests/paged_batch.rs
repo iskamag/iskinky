@@ -88,7 +88,7 @@ fn four_streams_match_their_single_stream_runs() {
     assert!(eng.paged_decode(), "the batched path is the paged path");
     let tk = Tokenizer::load(&eng.g);
     let prompts: Vec<Vec<u32>> = [(96usize, 0usize), (71, 1), (53, 2), (40, 3)].iter().map(|&(n, s)| prompt(n, s)).collect();
-    let steps = 40;
+    let steps = 64;          // the phase's acceptance: 4 x 64 greedy steps bit-exact vs singles
 
     assert_eq!(eng.batch_info(), (0, 0), "no batched arena before the first batched step");
     let rs = serial(&eng, &tk, &prompts, steps);
