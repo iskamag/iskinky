@@ -1570,12 +1570,11 @@ impl Engine {
     /// kernels the current flags dispatch (`kmoepf` covers the fp16 hgemm path, this the quantized one).
     /// Times the arithmetic alone, with the routing the prefill left in place and no class isolation.
     /// Returns (gate/up ms per 24 layers, down ms per 24 layers).
-    pub fn kbench_moe_pf_q(&self, t: usize, dn_kernel: &str) -> (f64, f64) {
+    pub fn kbench_moe_pf_q(&self, t: usize, gu_kernel: &str, dn_kernel: &str) -> (f64, f64) {
         let b = self.ba.get();
         let es = E as u32;
         let max_tiles = (t * TOPK).div_ceil(32) + NEXP;
-        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                 else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_gemm_q8" };
+        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { gu_kernel };
         let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { dn_kernel };
         let mut res = [0.0f64; 2];
         for which in 0..2 {

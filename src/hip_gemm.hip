@@ -915,9 +915,7 @@ extern "C" __global__ void k_quant8(void * __b0, void * __b1, void * __b2, void 
 // first int8 port lose. The int32 block sum is folded into the fp32 accumulator once per 32 values.
 //
 // LDS is 19 KB against the fp16 stage's 28 KB (128x64 int8 + 128x64 int8 + scales + the SiTU tile).
-#ifndef PKC8
 #define PKC8  64                                  /* K values staged per tile (two blocks of 32) */
-#endif
 #define PBLK  (PKC8 / 32)
 
 struct PfStage8 {
