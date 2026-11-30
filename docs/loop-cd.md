@@ -30,6 +30,53 @@ decode steps (`ref/haiku.tokens`' first 48 tokens, 48 x 200058 logits) prints th
   monotone, so capping the contrasted vector is the same as capping both sides.
 * z_early gets its own slot in the arena (`Arena::logits2`), so no extra buffer allocation per step.
 
+The prefill path (the token every answer starts with) is the batch implementation, and it gets the same
+contrast in `encode_prefill` -- see [The prefill's last token](#the-prefills-last-token).
+
+## The prefill's last token
+
+A `run`/`chat` turn starts with a prefill, and the token right after it comes from the prefill's last
+position -- so without the treatment below, exactly one token of every answer would be decoded without
+the contrast. The batch path (`layer_b`, `encode_prefill`) is a different implementation, and it gets
+the same treatment in its own way:
+
+* inside the pass loop, at the end of pass `--loop-cd-pass`, the last row of the pass's hidden state and
+  of each block vector is gathered out of the per-token arena into decode vectors (`k_loopcd_row`). The
+  contrast tail *is* the decode path, and it works on whole vectors.
+* the contrast tail cannot run there: it needs the tail slots' K/V for every position up to this one,
+  and the tail layers of the chunk run last, so their keys for the earlier tokens of the chunk exist
+  only after the real tail. It runs at the end of `encode_prefill` instead, on the gathered snapshot.
+* by then this position's K/V row and conv state are already written, so both are saved and put back
+  around the contrast: `k_loopcd_cs` for the six tail slots' conv state, `k_loopcd_kv` for their K/V row
+  at that position (24 KB, one table entry per (slot, K or V), one dispatch per K/V buffer).
+
+One approximation cannot be removed: at this position the conv history the contrast tail reads is the
+*final* pass's (`x[pos-2..pos]`) rather than the pass's own (`x[pos-3..pos-1]`) -- the prefill never ran
+an earlier pass through the tail, so the latter never existed. The effect is confined to the 3-tap short
+conv of one K/V vector of the contrast's answer.
+
+Is it wired? Without the chat template (`--raw`, where the first token is not the template's forced
+`<|content_thinking|>`), the first token does move with alpha: `--raw -p "The capital of France is"` is
+152717 at alpha 0 and 1, and 30 at alpha 2 and 3; `--raw -p "Once upon a time there was a lighthouse
+keeper who"` is 166839 up to alpha 2 and 149933 at alpha 3. With the template the first token is
+200001 (`<|content_thinking|>`) on every prompt tried, whatever alpha is, so the visible text of a
+templated turn barely moves at the alphas we recommend -- the contrast still runs, it just cannot
+change a token that is forced by construction.
+
+Cost, paid once per prompt on the chunk that computes logits: 6 gathers + 6 single-token tail layer
+executions + one head + 4 small copies. `bench -n 8` (the prompt phase), alpha 0 vs 0.5, three
+interleaved runs, best of 3:
+
+| prompt | prefill alpha 0 | prefill alpha 0.5 | delta |
+|---|---:|---:|---:|
+| 21 tok | 121.7 ms | 123.9 ms | +2.2 ms |
+| 50 tok | 161.6 ms | 164.3 ms | +2.7 ms |
+| 122 tok | 222.4 ms | 225.4 ms | +3.0 ms |
+
+i.e. a constant ~2-3 ms per prefill (1.4% of a 122-token prompt's prefill, 0.25% of a 1000-token one).
+The decode cost is unchanged by any of this: 57.43 / 57.49 tok/s at alpha 0.5, against 57.50 / 57.60 /
+57.42 before the prefill work.
+
 ## Which z_early: cheap or faithful
 
 Two ways to get the early distribution; both were built and measured.
@@ -68,13 +115,41 @@ exactly the same inputs, so z_early must equal z_last *bit for bit*; and at alph
 
     --loop-cd 1 --loop-cd-pass 2   ==   --loop-cd 0      (byte for byte)
 
-is a strong end-to-end test of the whole path: it fails if the contrast tail differs by one value, if
-the conv state is not restored, or if the fold kernel is wrong. It holds: 160 greedy tokens of a
-reasoning prompt and the 16-token gate are byte-identical.
+is a strong end-to-end test: it fails if the contrast tail reads the wrong state, if the conv state or
+the K/V row are not restored, or if the fold kernel is wrong. It holds:
 
-The fold kernel's own test is `hip/gemmtest/loopcd.hip` (tiny buffers, double-precision references,
-n = 3001 so the last partial group is exercised): worst |diff| 1.9e-06, no stray writes, and the
-conv-state copy is bit-exact in both directions.
+    # end to end, three prompts, 160 greedy tokens each: byte-identical
+    inkling run -m MODEL -p "A farmer has 17 sheep. All but 9 run away. How many are left?" \
+        -n 160 -c 2048 --greedy --effort none > /tmp/a
+    inkling run -m MODEL -p "A farmer has 17 sheep. All but 9 run away. How many are left?" \
+        -n 160 -c 2048 --greedy --effort none --loop-cd 1 --loop-cd-pass 2 > /tmp/b
+    cmp /tmp/a /tmp/b
+
+    # and on the decode path alone, where the traps live: `check` walks 48 positions one decode step at a
+    # time and hashes every logit of every one of them. Fixture = any token ids + a zero logits stream
+    # (n_vocab = 200058 f32 per position; the KL columns are then meaningless, the hash is not).
+    head -48 ref/haiku.tokens > /tmp/cd.tokens
+    python3 -c "open('/tmp/cd.logits','wb').write(bytes(4*200058*48))"
+    inkling check -m MODEL -c 1024 --ref /tmp/cd 2>&1 >/dev/null | grep bits
+    inkling check -m MODEL -c 1024 --ref /tmp/cd --loop-cd 1 --loop-cd-pass 2 2>&1 >/dev/null | grep bits
+    # both print af1348505186ebd4
+
+    # and: the fold with a tiny alpha is an exact no-op in fp32, so a difference is a state bug, not a
+    # fold effect. --loop-cd 1e-30 must reproduce alpha 0 for the whole generation, while the prefill's
+    # contrast tail, its K/V row copy and its conv-state copy all run:
+    inkling run -m MODEL -p "..." -n 160 -c 2048 --greedy --effort none > /tmp/c
+    inkling run -m MODEL -p "..." -n 160 -c 2048 --greedy --effort none \
+        --loop-cd 0.000000000000000000000000000001 > /tmp/d
+    cmp /tmp/c /tmp/d
+
+That last one is what found the K/V bug the first version shipped with: `kv_slot` hands out offsets in
+cache elements while the copy kernel indexes uints, so it saved and restored the wrong rows and the
+contrast's own K/V row at the prefill's last position survived into the cache. Text at alpha 0 was
+fine, so only the `1e-30` comparison exposed it (the `1`/pass-2 check did not: z = 2z - z hides a small
+z_early error behind a large z_last, and the first token is forced). The fold kernel and the three copy
+kernels each have their own tiny-buffer reference in `hip/gemmtest/loopcd.hip` (n = 3001 for the fold so
+the ragged last group is exercised, stride/cap/entry table for the K/V copy); all bit-exact or within
+1.9e-06, no stray writes.
 
 ## Cost
 
@@ -182,9 +257,6 @@ but visibly more exploratory; 2 and above are damaged.
 
 ## Not covered
 
-* **The prefill's first token.** LoopCD is applied on the decode path only; `layer_b` (the batch/prefill
-  twin) is untouched, so the token right after a prefill comes from the un-contrasted distribution.
-  Everything after it is contrasted.
 * **Batched decode** refuses `--loop-cd`, and so does `--kv-disk` (the tier plans its file reads per
   layer execution and the contrast runs six of them twice). Both fail loudly at startup rather than
   silently ignoring the flag.

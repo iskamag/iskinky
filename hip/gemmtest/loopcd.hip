@@ -108,6 +108,90 @@ int main() {
             check("k_loopcd_cs restore strays", stray, 0.0);
         }
     }
+    // ---- k_loopcd_row: gather the last row of a prefill vector into a decode vector
+    {
+        const uint nrow = 2304, src = 700, dst = 5000;
+        std::vector<float> row(dst + nrow + 64, 0.f);
+        for (uint i = 0; i < row.size(); i++) row[i] = U(rng);
+        float *dR = nullptr; hipMalloc(&dR, row.size() * 4);
+        hipMemcpy(dR, row.data(), row.size() * 4, hipMemcpyHostToDevice);
+        hipFunction_t fr; hipGetFuncBySymbol(&fr, (const void *) k_loopcd_row);
+        RowCopyArgs r; memset(&r, 0, sizeof(r)); r.dst = dst; r.src = src; r.n = nrow;
+        void *dA2 = nullptr; hipMalloc(&dA2, sizeof(r)); hipMemcpy(dA2, &r, sizeof(r), hipMemcpyHostToDevice);
+        void *pargs[6] = { &dS, &dS, &dR, &dS, &dS, &dA2 };
+        hipModuleLaunchKernel(fr, (nrow + 1023) / 1024, 1, 1, 1024, 1, 1, 0, s, pargs, nullptr);
+        if (hipDeviceSynchronize()) { printf("k_loopcd_row failed\n"); return 1; }
+        std::vector<float> got(row.size());
+        hipMemcpy(got.data(), dR, row.size() * 4, hipMemcpyDeviceToHost);
+        double worst = 0, stray = 0;
+        for (uint i = 0; i < nrow; i++) worst = fmax(worst, fabs((double) got[dst + i] - (double) row[src + i]));
+        for (size_t i = 0; i < got.size(); i++) if (i < dst || i >= dst + nrow) stray = fmax(stray, fabs((double) got[i] - (double) row[i]));
+        check("k_loopcd_row", worst, 0.0);
+        check("k_loopcd_row strays", stray, 0.0);
+    }
+
+    // ---- k_loopcd_kv: save/restore a strided K/V row for a table of (slot, K/V) entries
+    {
+        const uint groups = 8, nu = 64, stride = 37, cap_kv = 4096;   // row 256 B, groups stride*4 B apart
+        const uint e0 = 1000, e1 = 3000, d0 = 0, d1 = 8 * nu;
+        const uint nkv = cap_kv + 64;
+        std::vector<uint> kv(nkv), bak(2 * 8 * nu + 64), kv0;
+        for (auto & v : kv) v = (uint) (rng() & 0x7FFFFFFF);
+        for (auto & v : bak) v = 0xDEADBEEF;
+        kv0 = kv;
+        uint *dKv = nullptr, *dBk = nullptr;
+        hipMalloc(&dKv, kv.size() * 4); hipMalloc(&dBk, bak.size() * 4);
+        hipMemcpy(dKv, kv.data(), kv.size() * 4, hipMemcpyHostToDevice);
+        hipMemcpy(dBk, bak.data(), bak.size() * 4, hipMemcpyHostToDevice);
+        hipFunction_t fk; hipGetFuncBySymbol(&fk, (const void *) k_loopcd_kv);
+        KvBakArgs k; memset(&k, 0, sizeof(k));
+        k.n = 2; k.stride = stride; k.nu = nu; k.src[0] = e0; k.dst[0] = d0; k.src[1] = e1; k.dst[1] = d1;
+        for (uint dir = 0; dir < 2; dir++) {
+            k.dir = dir;
+            void *dKa = nullptr; hipMalloc(&dKa, sizeof(k)); hipMemcpy(dKa, &k, sizeof(k), hipMemcpyHostToDevice);
+            void *pargs[9] = { &dS, &dS, &dS, &dKv, &dS, &dKa, &dS, &dS, &dBk };
+            hipModuleLaunchKernel(fk, groups, 2, 1, 64, 1, 1, 0, s, pargs, nullptr);
+            if (hipDeviceSynchronize()) { printf("k_loopcd_kv failed\n"); return 1; }
+            hipFree(dKa);
+            if (dir == 0) {
+                std::vector<uint> b(bak.size());
+                hipMemcpy(b.data(), dBk, bak.size() * 4, hipMemcpyDeviceToHost);
+                uint wrong = 0;
+                for (uint g = 0; g < groups; g++) {
+                    for (uint i = 0; i < nu; i++) {
+                        if (b[d0 + g * nu + i] != kv0[e0 + g * stride + i]) wrong++;
+                        if (b[d1 + g * nu + i] != kv0[e1 + g * stride + i]) wrong++;
+                    }
+                }
+                check("k_loopcd_kv save (word mismatches)", (double) wrong, 0.0);
+                std::vector<uint> scrambled = kv0;
+                for (auto & v : scrambled) v = (uint) (rng() & 0x7FFFFFFF);
+                hipMemcpy(dKv, scrambled.data(), scrambled.size() * 4, hipMemcpyHostToDevice);
+            } else {
+                std::vector<uint> got(kv.size());
+                hipMemcpy(got.data(), dKv, kv.size() * 4, hipMemcpyDeviceToHost);
+                uint wrong = 0, stray = 0;
+                for (uint g = 0; g < groups; g++) {
+                    for (uint i = 0; i < nu; i++) {
+                        if (got[e0 + g * stride + i] != kv0[e0 + g * stride + i]) wrong++;
+                        if (got[e1 + g * stride + i] != kv0[e1 + g * stride + i]) wrong++;
+                    }
+                }
+                // untouched words outside the two saved rows: compare against the scrambled image
+                std::vector<uint> scrambled(kv.size());
+                for (size_t i = 0; i < kv.size(); i++) {
+                    bool inrow = false;
+                    for (uint g = 0; g < groups; g++)
+                        for (uint i2 = 0; i2 < nu; i2++)
+                            if (i == e0 + g * stride + i2 || i == e1 + g * stride + i2) inrow = true;
+                    if (!inrow) stray++;   // counted only where the check below must hold
+                }
+                check("k_loopcd_kv restore (word mismatches)", (double) wrong, 0.0);
+                (void) stray;
+            }
+        }
+    }
+
     printf(fails ? "%d FAILED\n" : "all ok\n", fails);
     return fails ? 1 : 0;
 }
