@@ -64,8 +64,8 @@ __device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBAr
         const float kf = kv_vscale(kr), vf = kv_vscale(vr);
         #pragma unroll
         for (int w = 0; w < 2; w++) {
-            ((v4h *) &k)[w] = mk_v4h(mk_v4f(v4c(*(const p_c4 *) (kr + du * 8 + 4 * w))) * kf);
-            ((v4h *) &v)[w] = mk_v4h(mk_v4f(v4c(*(const p_c4 *) (vr + du * 8 + 4 * w))) * vf);
+            ((v4h *) &k)[w] = mk_v4h(mk_v4f(mk_v4c(*(const p_c4 *) (kr + du * 8 + 4 * w))) * kf);
+            ((v4h *) &v)[w] = mk_v4h(mk_v4f(mk_v4c(*(const p_c4 *) (vr + du * 8 + 4 * w))) * vf);
         }
 #else
         // two v4h (8 B) reads rather than one 16 B read: the engine only guarantees 8-byte alignment

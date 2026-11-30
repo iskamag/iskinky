@@ -16,6 +16,10 @@
 #ifndef HIP_PAGED_HIP
 #define HIP_PAGED_HIP
 
+// kv8 paged K/V is not implemented yet (the engine refuses INK_PAGED_KV with --kv8), so the -DKV8
+// build leaves these kernels out rather than compiling an fp16-addressed variant.
+#ifndef KV8
+
 #define KV_PAGE 32
 
 struct PagedAttnArgs {
@@ -410,5 +414,7 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
     PtSetArgs & a = *(PtSetArgs *) __b5;
     pt[a.idx] = a.pid;
 }
+
+#endif // !KV8
 
 #endif

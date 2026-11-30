@@ -616,9 +616,6 @@ impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
-        // The kernels are compiled fp16-only: build.rs does not pass -DKV8, so they still write h16
-        // rows. A kv8 request would allocate half-size buffers and overflow them.
-        assert!(!kv8, "--kv8 needs kernels built with -DKV8; this build is fp16-only");
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
@@ -647,7 +644,7 @@ impl Engine {
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
             assert!(!KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "INK_PAGED_KV and --kv-disk are two K/V backends: pick one");
-            assert!(!kv8, "INK_PAGED_KV needs kernels built with -DKV8 for an 8-bit cache; this build is fp16-only");
+            assert!(!kv8, "paged kv8 is not implemented yet: INK_PAGED_KV and --kv8 cannot be combined");
             eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode");
         }
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
@@ -658,7 +655,7 @@ impl Engine {
         let kvb0 = if kv8 { 1 } else { 2 };
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
-        let gpu = Gpu::new("", crate::hip::kernels_manifest());
+        let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
         let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0, paged_mode);
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);

@@ -273,8 +273,11 @@ const RTLD_GLOBAL: c_int = 0x100;
 
 impl Gpu {
     /// `src` (the Metal library text) is ignored on ROCm: kernels come pre-compiled from build.rs,
-    /// located through `INK_KERNELS` (set by the build script) or the environment at run time.
-    pub fn new(_src: &str, kernels: &[&str]) -> Gpu {
+    /// located through `INK_KERNELS` (runtime override, e.g. a differential build) or the path the
+    /// build script baked in for the requested K/V cache width.
+    pub fn new(src: &str, kernels: &[&str]) -> Gpu { Gpu::new_kv8(src, kernels, false) }
+    /// `kv8`: load the kernels built with `-DKV8` (8-bit K/V cache rows) instead of the fp16 build
+    pub fn new_kv8(_src: &str, kernels: &[&str], kv8: bool) -> Gpu {
         unsafe {
             let mut n = 0;
             chk(hipGetDeviceCount(&mut n), "hipGetDeviceCount");
@@ -283,15 +286,22 @@ impl Gpu {
             let mut stream: Stream = null_mut();
             chk(hipStreamCreate(&mut stream), "hipStreamCreate");
             CHECK.with(|c| c.set(std::env::var("INK_CHECK").is_ok()));
+            let built = if kv8 { option_env!("INK_KERNELS_KV8_SO") } else { option_env!("INK_KERNELS_SO") };
+            let fallback = if kv8 { "libinkling_kernels_kv8.so" } else { "libinkling_kernels.so" };
             let path = std::env::var("INK_KERNELS").ok()
-                .or_else(|| option_env!("INK_KERNELS_SO").map(|s| s.to_string()))
-                .unwrap_or_else(|| "libinkling_kernels.so".to_string());
+                .or_else(|| built.map(|s| s.to_string()))
+                .unwrap_or_else(|| fallback.to_string());
+            if kv8 && std::env::var("INK_KERNELS").is_err() && !std::path::Path::new(&path).is_file() {
+                panic!("--kv8 needs the kernels built with -DKV8, but {path} does not exist: run \
+                        `cargo build` (build.rs produces both .so's) or point INK_KERNELS at a kv8 build");
+            }
             let c = CString::new(path.clone()).unwrap();
             let lib = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
             if lib.is_null() {
                 let e = dlerror();
                 let msg = if e.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };
-                panic!("cannot load ROCm kernels from {path}: {msg}");
+                let why = if kv8 { " (the -DKV8 kernel shared object)" } else { "" };
+                panic!("cannot load ROCm kernels{why} from {path}: {msg}");
             }
             let g = Gpu { dev: Dev, stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(4096, 1024)) };
             for k in kernels { g.pso(k); }

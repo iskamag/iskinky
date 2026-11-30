@@ -31,11 +31,11 @@ typedef ushort v4us __attribute__((ext_vector_type(4)));
 typedef int   v2i  __attribute__((ext_vector_type(2)));
 
 // ---- MSL "packed" (unaligned) vector loads
-typedef struct __attribute__((packed)) p_c4_t { char x,y,z,w; operator v4c() const { v4c r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_c4;
-typedef struct __attribute__((packed)) p_uc4_t { uchar x,y,z,w; operator v4uc() const { v4uc r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_uc4;
-typedef struct __attribute__((packed)) p_us4_t { ushort x,y,z,w; operator v4us() const { v4us r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_us4;
-typedef struct __attribute__((packed)) p_us3_t { ushort x,y,z; operator v3u() const { v3u r; r.x=x; r.y=y; r.z=z; return r; } } p_us3;
-typedef struct __attribute__((packed)) p_u3_t { uint x,y,z; operator v3u() const { v3u r; r.x=x; r.y=y; r.z=z; return r; } } p_u3;
+typedef struct __attribute__((packed)) p_c4_t { char x,y,z,w; __host__ __device__ operator v4c() const { v4c r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_c4;
+typedef struct __attribute__((packed)) p_uc4_t { uchar x,y,z,w; __host__ __device__ operator v4uc() const { v4uc r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_uc4;
+typedef struct __attribute__((packed)) p_us4_t { ushort x,y,z,w; __host__ __device__ operator v4us() const { v4us r; r.x=x; r.y=y; r.z=z; r.w=w; return r; } } p_us4;
+typedef struct __attribute__((packed)) p_us3_t { ushort x,y,z; __host__ __device__ operator v3u() const { v3u r; r.x=x; r.y=y; r.z=z; return r; } } p_us3;
+typedef struct __attribute__((packed)) p_u3_t { uint x,y,z; __host__ __device__ operator v3u() const { v3u r; r.x=x; r.y=y; r.z=z; return r; } } p_u3;
 typedef struct __attribute__((packed)) p_u3d_t { uint x,y,z; } p_u3d;
 
 // ---- vector constructors (MSL functional casts)
