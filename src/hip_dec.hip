@@ -472,3 +472,41 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Loop-wise contrastive decoding (--loop-cd, decode path only).
+//
+// `z = (1 + a) * z_last - a * z_early` is applied in place on the final logits vector, so the argmax
+// kernel, the sampler and the host-side read all see the same contrasted distribution (the softcap is
+// monotone, so capping afterwards is equivalent to capping each side). One thread owns four entries;
+// n (the vocabulary) is not a multiple of four, so the last partial group falls back to scalars.
+struct LoopCdArgs { uint dst, early, n; float a; uint pad[3]; };
+
+extern "C" __global__ void k_loopcd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    const LoopCdArgs & a = *(const LoopCdArgs *)__b5;
+    const uint i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const float s = 1.0f + a.a;
+    if (i + 4 <= a.n) {
+        const v4f d = *(const v4f *)(A + a.dst + i) * s - *(const v4f *)(A + a.early + i) * a.a;
+        *(v4f *)(A + a.dst + i) = d;
+        return;
+    }
+    for (uint j = i; j < a.n; j++) A[a.dst + j] = A[a.dst + j] * s - A[a.early + j] * a.a;
+}
+
+// The contrast tail re-runs layers 18..24 at the same position, and their K/V conv state (a 3-tap ring,
+// shifted by every layer it runs through) is per slot, so it advances a second time. Saving the tail
+// slots' conv state before the contrast tail and putting it back before the real tail keeps the real
+// tail bit-identical to a step without --loop-cd. dir = 0 saves (cs -> backup), dir = 1 restores.
+struct CsBakArgs { uint off, n, dir, pad; };
+
+extern "C" __global__ void k_loopcd_cs(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                       void * __b6, void * __b7, void * __b8) {
+    float * CS = (float *)__b4;
+    float * BAK = (float *)__b8;
+    const CsBakArgs & a = *(const CsBakArgs *)__b5;
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= a.n) return;
+    if (a.dir) CS[a.off + gid] = BAK[gid]; else BAK[gid] = CS[a.off + gid];
+}
