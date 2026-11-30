@@ -52,12 +52,13 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry silently keeps a
 stale `.so` and your edit does nothing.
 
-Configuration is environment variables, 20 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
+Configuration is environment variables, 21 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
-warning under "How to measure"), `INK_KERNELS` (override the `.so` path), and `INK_GU_KERNEL` / `INK_DN_KERNEL`
-(the consumers `inkling kmoepfq` measures). The rest are in `src/`; nothing else is meant for users.
+warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
+(the consumers `inkling kmoepfq` measures), and `INK_FUSE_MIX` (the neutral FFN-mix fusion, kept for reference).
+The rest are in `src/`; nothing else is meant for users.
 
 ## Hand-written kernels and the generator
 
