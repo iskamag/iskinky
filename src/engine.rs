@@ -2347,6 +2347,27 @@ impl Engine {
     /// weight types k_gemm_q / k_moe_gemm_q expand to int8 (the rest stay on deq16 + fp16 FMA)
     fn q8_type(ty: u32) -> bool { matches!(ty, T_Q8_0 | T_IQ4_NL | T_IQ4_XS) }
 
+    /// Convert a dispatch's f32 GEMM input into the fp16 scratch (slot 3) and return its offset in halves,
+    /// or None when the dispatch cannot be staged (several input slabs, a split input, K not a multiple of 64).
+    fn stage_x(&self, e: &Enc, src_off: u32, k: u32, rows: u32, stride: u32, dst_half: u32) -> Option<u32> {
+        if k % 64 != 0 || rows == 0 { return None; }
+        self.ensure_gemm_scratch(self.xh_cap(), 0);
+        let xg = self.xg.borrow();
+        let xg = xg.as_ref()?;
+        let fa = F2HArgs { src_off, dst_off: dst_half, k, rows, src_stride: stride, dst_stride: k };
+        e.pso(&self.gpu.pso("k_f32_to_f16"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xg, 0, 3);
+        e.bytes(&fa, 5);
+        e.dispatch((((k as usize) / 4).div_ceil(256).max(1), rows as usize, 1), 256);
+        e.barrier();
+        Some(dst_half + 1)          // 1-based, so a default-initialised pad means "not staged"
+    }
+    fn xh_cap(&self) -> usize { (self.chunk * E + self.chunk * TOPK * FF) * 2 }
+    fn xh_dn_off(&self) -> u32 { (self.chunk * E) as u32 }
+
     fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
@@ -2355,7 +2376,14 @@ impl Engine {
         let rowmul = if self.pf_legacy || self.tensor { 64 } else { 128 };
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(rowmul); }
         let k = if self.tensor { "k_gemm_t" } else if self.pf_legacy { "k_gemm" } else { "k_gemm_p" };
+        let mut xh = None;
+        if !(self.pf_legacy || self.tensor) {
+            let one = segs.iter().all(|s| s.in_off == segs[0].in_off && s.k == segs[0].k && s.in2 == 0);
+            if one { xh = self.stage_x(e, segs[0].in_off, segs[0].k, t as u32, segs[0].k, 0); }
+        }
+        a.pad[0] = xh.unwrap_or(0);
         self.go(e, cls, k, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+        if xh.is_some() { self.rebind_base(e); }
     }
 
     /// Hand the buffer slots the int8 path borrows back to their layer bindings: buffer bindings live
@@ -2929,22 +2957,32 @@ impl Engine {
             };
             self.go(e, C_DOWN, "k_moe_gemm_q", &dq, (E / 64, max_tiles, 1), 128);
             } else {
-                let dn = MoeGemmArgs {
+                let mut dn = MoeGemmArgs {
                     w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
                     wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles,
                     ntiles_off: b.ntiles, out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
                 };
+                let stage_dn = !(self.pf_legacy || self.tensor);
+                if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, nn_ * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
                 self.go(e, C_DOWN, mg, &dn, (dnx, max_tiles, 1), 128);
+                if stage_dn && dn.pad != 0 { self.rebind_base(e); }
             }
             self.rebind_base(e);
         } else {
+        let stage_moe = !(self.pf_legacy || self.tensor);
+        let mut gu = gu;
+        gu.pad = if stage_moe { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) } else { 0 };
         self.go(e, C_GU, mg, &gu, (gux, max_tiles, 1), 128);
-        let dn = MoeGemmArgs {
+        let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
+        // the SiTU tile only exists after gate+up has run, so its staging goes here
+        let stage_dn = !(self.pf_legacy || self.tensor);
+        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, nn_ * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         self.go(e, C_DOWN, mg, &dn, (dnx, max_tiles, 1), 128);
+        if stage_dn && dn.pad != 0 { self.rebind_base(e); }
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
