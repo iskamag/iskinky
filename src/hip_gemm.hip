@@ -257,6 +257,12 @@ struct PfStage {
     int4 a[PNCOL * PKCS];      // [kstep][token column]
     float sc[64 * PNCOL];      // gate half of the SiTU tile
 };
+// the same two tiles without the SiTU scratch: a dense block never pairs a gate row with an up row,
+// and 8 KB of dead shared memory is the difference between two and three blocks on a CU
+struct PfStageD {
+    int4 w[PNROW * PKCS];
+    int4 a[PNCOL * PKCS];
+};
 
 __device__ __forceinline__ float fdot2(v2h a, v2h b, float c) { return __builtin_amdgcn_fdot2(a, b, c, false); }
 
@@ -268,7 +274,7 @@ __device__ __forceinline__ uint prow(uint R, uint row0, uint split, uint gap) {
 
 // dequantise the PKC-half weight tile of the block's PNROW rows: 16 consecutive k of one row land in
 // the two 16-byte LDS units of that kstep pair
-__device__ __forceinline__ void pstage_w(PfStage & S, uint tid, const uchar * wb, uint row0, uint nrows,
+__device__ __forceinline__ void pstage_w(int4 * sw, uint tid, const uchar * wb, uint row0, uint nrows,
                                          uint row_bytes, uint wtype, uint split, uint gap, uint k0, uint K) {
     constexpr int C = PKC / 16;
     for (int t = tid; t < PNROW * C; t += PT) {
@@ -280,14 +286,14 @@ __device__ __forceinline__ void pstage_w(PfStage & S, uint tid, const uchar * wb
         if (ok) deq16(wrow, wtype, k0 + kk, tmp);
         else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         const uint ks = kk / 8;
-        *(int4 *) &S.w[(ks + 0) * PNROW + R] = *(const int4 *) tmp;
-        *(int4 *) &S.w[(ks + 1) * PNROW + R] = *(const int4 *) (tmp + 8);
+        *(int4 *) &sw[(ks + 0) * PNROW + R] = *(const int4 *) tmp;
+        *(int4 *) &sw[(ks + 1) * PNROW + R] = *(const int4 *) (tmp + 8);
     }
 }
 
 // stage the tile's token columns: column `col` is row `as0 + col` of `base`, or `perm[as0 + col]` when
 // the rows are gathered assignments; columns past `live` stay zero
-__device__ __forceinline__ void pstage_x(PfStage & S, uint tid, const float * base, uint stride, uint koff,
+__device__ __forceinline__ void pstage_x(int4 * sa, uint tid, const float * base, uint stride, uint koff,
                                          uint kx, uint live, const uint * perm, uint as0) {
     constexpr int C = PKC / 16;
     for (int t = tid; t < PNCOL * C; t += PT) {
@@ -299,14 +305,14 @@ __device__ __forceinline__ void pstage_x(PfStage & S, uint tid, const float * ba
             for (int i = 0; i < 16; i++) tmp[i] = (h16) (koff + kk + i < kx ? row[kk + i] : 0.0f);
         } else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         const uint ks = kk / 8;
-        *(int4 *) &S.a[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
-        *(int4 *) &S.a[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
+        *(int4 *) &sa[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
+        *(int4 *) &sa[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
     }
 }
 
 
 // stage the tile's token columns from a staged fp16 slab (one 16-byte copy per kstep pair, no convert)
-__device__ __forceinline__ void pstage_xh(PfStage & S, uint tid, const h16 * xh, uint K, uint k0, uint live,
+__device__ __forceinline__ void pstage_xh(int4 * sa, uint tid, const h16 * xh, uint K, uint k0, uint live,
                                           const uint * perm, uint as0) {
     constexpr int C = PKC / 16;
     const int4 zero = make_int4(0, 0, 0, 0);
@@ -316,19 +322,19 @@ __device__ __forceinline__ void pstage_xh(PfStage & S, uint tid, const h16 * xh,
         if (col < live) {
             const uint src = perm ? perm[as0 + col] : as0 + col;
             const h16 * p = xh + (ulong) src * K + k0 + kk;
-            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = *(const int4 *) (p + 0);
-            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = *(const int4 *) (p + 8);
+            *(int4 *) &sa[(ks + 0) * PNCOL + col] = *(const int4 *) (p + 0);
+            *(int4 *) &sa[(ks + 1) * PNCOL + col] = *(const int4 *) (p + 8);
         } else {
-            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = zero;
-            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = zero;
+            *(int4 *) &sa[(ks + 0) * PNCOL + col] = zero;
+            *(int4 *) &sa[(ks + 1) * PNCOL + col] = zero;
         }
     }
 }
 
 // the unrolled K loop over the staged tile: PNP rows x 4 columns per lane, every reduction in-lane
-__device__ __forceinline__ void pgemm_tile(PfStage & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
-    const int4 * wp = S.w + nloc0;
-    const int4 * ap = S.a + mloc0;
+__device__ __forceinline__ void pgemm_tile(const int4 * w0, const int4 * a0, uint nloc0, uint mloc0, float acc[PNP][4]) {
+    const int4 * wp = w0 + nloc0;
+    const int4 * ap = a0 + mloc0;
     #pragma unroll
     for (int ks = 0; ks < PKCS; ks++) {
         int4 wv[PNP], av[4];
@@ -356,7 +362,7 @@ extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
     const GemmArgs & args = *(const GemmArgs *) __b5;
-    __shared__ PfStage S;
+    __shared__ PfStageD S;
 
     uint si = 0;
     while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tile_start) si++;
@@ -378,14 +384,14 @@ extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __
     for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0; k0 < K; k0 += PKC) {
-        pstage_w(S, tid, wb, row0, G.nrows, G.row_bytes, G.wtype, PNROW, 0, k0, K);
-        if (XH) pstage_xh(S, tid, XH, K, k0, live, nullptr, tok0);
+        pstage_w(S.w, tid, wb, row0, G.nrows, G.row_bytes, G.wtype, PNROW, 0, k0, K);
+        if (XH) pstage_xh(S.a, tid, XH, K, k0, live, nullptr, tok0);
         else {
             const bool second = xin2 && k0 >= Kx;
-            pstage_x(S, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
+            pstage_x(S.a, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
         }
         __syncthreads();
-        if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
+        if (mloc0 < live) pgemm_tile(S.w, S.a, nloc0, mloc0, acc);
         __syncthreads();
     }
 
@@ -432,11 +438,11 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void 
     for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0; k0 < a.K; k0 += PKC) {
-        pstage_w(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        if (XH) pstage_xh(S, tid, XH, a.K, k0, live, perm, as0);
-        else pstage_x(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        pstage_w(S.w, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+        if (XH) pstage_xh(S.a, tid, XH, a.K, k0, live, perm, as0);
+        else pstage_x(S.a, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
-        if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
+        if (mloc0 < live) pgemm_tile(S.w, S.a, nloc0, mloc0, acc);
         __syncthreads();
     }
 
@@ -472,6 +478,136 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void 
                 const uint m = mloc0 + PMQ * j;
                 if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + col] = acc[i][j];
             }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------ k_moe_down_p
+// The expert down GEMM, scheduled on its own instead of sharing k_moe_gemm_p's tile. Same ABI, tile
+// list and arithmetic (deq16's fp16 weights, fdot2, the same k order, so the results are bit-identical
+// to k_moe_gemm_p with situ = 0); what changes is the stage:
+//
+//  * no SiTU scratch tile. The 8 KB `sc` tile of the shared stage exists to pair a block's gate rows
+//    with its up rows, which a down block never does -- it was a third of the stage for nothing.
+//  * 256 rows (8 waves, 256 threads) instead of 128, and KC = 48 halves per barrier instead of 64:
+//    256 x 48 halves of weights (24 KB) + 32 x 48 halves of activations (3 KB) = 27 KB, so two blocks
+//    stay resident per CU (16 waves) and each block pays 24 barriers over K = 1152 instead of 18 over
+//    a stage that only allows one and a half blocks.
+//
+// Down is the one expert GEMM whose K (1152) is short enough that the per-tile prologue and the
+// barrier matter: 3.63 ms per layer execution against 5.43 for the 128-row shared tile, on the real
+// routing (chunk 1024, 892-token prompt, 284 tiles).
+#define DNROW 256
+#define DNKCS 6                                   /* KC = 48 halves per staged tile */
+#define DNPT  256
+
+struct DnStage {
+    int4 w[DNROW * DNKCS];
+    int4 a[PNCOL * DNKCS];
+};
+
+// the DNROW x 48 weight tile: 16 consecutive k of a row fill the two 16-byte units of a kstep pair
+__device__ __forceinline__ void dnstage_w(DnStage & S, uint tid, const uchar * wb, uint row0, uint nrows,
+                                          uint row_bytes, uint wtype, uint k0, uint K) {
+    constexpr int C = DNKCS / 2;                  /* 16-k chunks per tile */
+    for (int t = tid; t < DNROW * C; t += DNPT) {
+        const uint R = (uint) t / C, kk = (uint) (t % C) * 16;
+        const uint r = row0 + R;
+        const bool ok = r < nrows && k0 + kk + 16 <= K;
+        const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
+        __attribute__((aligned(16))) h16 tmp[16];
+        if (ok) deq16(wrow, wtype, k0 + kk, tmp);
+        else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
+        const uint ks = kk / 8;
+        *(int4 *) &S.w[(ks + 0) * DNROW + R] = *(const int4 *) tmp;
+        *(int4 *) &S.w[(ks + 1) * DNROW + R] = *(const int4 *) (tmp + 8);
+    }
+}
+
+// the tile's token columns from the staged fp16 slab (column = assignment, gathered through `perm`)
+__device__ __forceinline__ void dnstage_xh(DnStage & S, uint tid, const h16 * xh, uint K, uint k0, uint live,
+                                           const uint * perm, uint as0) {
+    constexpr int C = DNKCS / 2;
+    const int4 zero = make_int4(0, 0, 0, 0);
+    for (int t = tid; t < PNCOL * C; t += DNPT) {
+        const uint col = (uint) t / C, kk = (uint) (t % C) * 16;
+        const uint ks = kk / 8;
+        if (col < live) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const h16 * p = xh + (ulong) src * K + k0 + kk;
+            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = *(const int4 *) (p + 0);
+            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = *(const int4 *) (p + 8);
+        } else {
+            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = zero;
+            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = zero;
+        }
+    }
+}
+
+// PNP rows x 4 columns per lane, every reduction in-lane, one LDS read per operand per kstep
+__device__ __forceinline__ void dngemm_tile(const DnStage & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
+    const int4 * wp = S.w + nloc0;
+    const int4 * ap = S.a + mloc0;
+    #pragma unroll
+    for (int ks = 0; ks < DNKCS; ks++) {
+        int4 wv[PNP], av[4];
+        #pragma unroll
+        for (int i = 0; i < PNP; i++) wv[i] = wp[ks * DNROW + PNQ * i];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) av[j] = ap[ks * PNCOL + PMQ * j];
+        #pragma unroll
+        for (int i = 0; i < PNP; i++)
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                acc[i][j] = fdot2(*(const v2h *) &wv[i].x, *(const v2h *) &av[j].x, acc[i][j]);
+                acc[i][j] = fdot2(*(const v2h *) &wv[i].y, *(const v2h *) &av[j].y, acc[i][j]);
+                acc[i][j] = fdot2(*(const v2h *) &wv[i].z, *(const v2h *) &av[j].z, acc[i][j]);
+                acc[i][j] = fdot2(*(const v2h *) &wv[i].w, *(const v2h *) &av[j].w, acc[i][j]);
+            }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(DNPT) k_moe_down_p(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
+    __shared__ DnStage S;
+
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (blockIdx.y >= ntiles) return;
+    const uint * tl = (const uint *) (A + a.tiles_off) + blockIdx.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    const uint * perm = a.gather ? (const uint *) (A + a.perm_off) : nullptr;
+    // pad is the staged slab's offset in halves plus one; 0 (the default) means nothing was staged
+    const h16 * XH = a.pad ? (const h16 *) __b3 + (a.pad - 1) : nullptr;
+    const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const uint nq = lane % PNQ, mq = lane / PNQ;
+    const uint nloc0 = wave * (PNQ * PNP) + nq, mloc0 = mq;
+    const uint row0 = blockIdx.x * DNROW;
+    const uchar * ebase = (const uchar *) (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const uint live = cnt < PNCOL ? cnt : PNCOL;
+
+    float acc[PNP][4];
+    #pragma unroll
+    for (int i = 0; i < PNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+
+    for (uint k0 = 0; k0 < a.K; k0 += DNKCS * 8) {
+        dnstage_w(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, k0, a.K);
+        // the staging slab is always written for this GEMM (K = FF is a multiple of 64); the arena path
+        // is the same fallback k_moe_gemm_p takes when the scratch allocation failed
+        if (XH) dnstage_xh(S, tid, XH, a.K, k0, live, perm, as0);
+        else pstage_x(S.a, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        __syncthreads();
+        if (mloc0 < live) dngemm_tile(S, nloc0, mloc0, acc);
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < PNP; i++) {
+        const uint col = row0 + nloc0 + PNQ * i;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const uint m = mloc0 + PMQ * j;
+            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + col] = acc[i][j];
         }
     }
 }
@@ -779,7 +915,9 @@ extern "C" __global__ void k_quant8(void * __b0, void * __b1, void * __b2, void 
 // first int8 port lose. The int32 block sum is folded into the fp32 accumulator once per 32 values.
 //
 // LDS is 19 KB against the fp16 stage's 28 KB (128x64 int8 + 128x64 int8 + scales + the SiTU tile).
+#ifndef PKC8
 #define PKC8  64                                  /* K values staged per tile (two blocks of 32) */
+#endif
 #define PBLK  (PKC8 / 32)
 
 struct PfStage8 {
