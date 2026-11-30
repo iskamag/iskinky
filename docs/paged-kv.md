@@ -1,6 +1,6 @@
 # Paged KV foundation -- design
 
-Status: Phase 0 + 1 + 2 implemented as opt-in `INK_PAGED_KV=1` (paged prefill and decode); Phase 3
+Status: Phase 0 + 1 + 2 merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode); Phase 3
 (multi-stream) is next.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
@@ -146,8 +146,8 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
 
 ## Phases
 
-1. **Phase 1** -- single-stream paged decode, bit-identical, opt-in. Implemented.
-2. **Phase 2** -- paged prefill; no ingest, no dense full-attention ring. Implemented.
+1. **Phase 1** -- single-stream paged decode, bit-identical, opt-in. Merged.
+2. **Phase 2** -- paged prefill; no ingest, no dense full-attention ring. Merged.
 3. **Phase 3** -- multi-stream serving: separate paged batch/scheduler path. `BatchEngine` cannot
    be reused on ROCm (it asserts `hgemm` and its memory limit is wrong for HIP).
 4. **Phase 4** -- SCR (suffix relocation + repair window), shared-KV swarms, prefix radix, on-disk
