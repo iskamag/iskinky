@@ -142,6 +142,52 @@ def hook_iq4(merged):
          "k_embed row offset")
     return merged
 
+# ------------------------------------------------------------------------------------------------
+# Hand-written prefill attention (src/hip_attn.hip).
+#
+# k_attn_b is the mechanical translation of prefill.metal's fp32 attention kernel; the whole body is
+# replaced by a forwarder to k_attn_b_h in src/hip_attn.hip (fdot2 score dot, register-blocked value
+# pass, same masks/clip/sink/epilogue). The Metal kernel stays the reference the hand-written one has
+# to compute, so its load-bearing lines are asserted by name: if the mask, the sliding-window start,
+# the relative-bias clip, the sink, the zero-logit softmax seed or the epilogue changes there,
+# generation stops instead of silently running a kernel that computes something else.
+ATTN_ANCHORS = [
+    ("causal + window mask", "if (j < nk && tt < nq && kp <= qp && (a.window == 0 || qp - kp < a.window)) {"),
+    ("sliding-window start", "const uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;"),
+    ("relative-bias clip", "if (dist < EXT) for (int r = 0; r < NREL; r++) acc += rs[row][r] * relb[dist * NREL + r];"),
+    ("sink subtraction", "s = acc - sk[row];"),
+    ("zero-logit sink seed", "for (int r = 0; r < AQT * 3; r++) { m[r] = 0.0f; l[r] = 1.0f; }"),
+    ("epilogue", "A[a.out_off + i] = o[r] / l[r] * sigm(A[a.gate_off + i]);"),
+]
+# note: the hook runs before the MSL -> HIP rewrite, so this is the stripped-but-not-yet-renamed spelling
+# (uint2 stays uint2 here and becomes v2u in the output)
+ATTN_SIG = ("__device__ __forceinline__ void k_attn_b_impl(const uchar * PB, float * A, kv_t * KV, "
+            "AttnBArgs & a, uint2 tgp, ushort tid) {")
+
+def hook_attn(merged):
+    if merged.count(ATTN_SIG) != 1:
+        raise SystemExit("hip/gen.py hook: k_attn_b_impl(uchar*, float*, kv_t*, AttnBArgs&, uint2, ushort) is "
+                         "not in the generated text exactly once -- the Metal source changed; fix the hook "
+                         "(and src/hip_attn.hip) rather than the output")
+    i = merged.index(ATTN_SIG)
+    j, depth = i + len(ATTN_SIG), 1
+    while depth:
+        if merged[j] == '{': depth += 1
+        elif merged[j] == '}': depth -= 1
+        j += 1
+    body = merged[i:j]
+    for what, anchor in ATTN_ANCHORS:
+        if anchor not in body:
+            raise SystemExit(f"hip/gen.py hook: the Metal attention kernel's {what} changed -- "
+                             f"{anchor!r} is gone from k_attn_b; src/hip_attn.hip computes that part too")
+    fwd = (ATTN_SIG + "\n    k_attn_b_h(PB, A, KV, a, tgp, tid);\n}")
+    return (merged[:i]
+            + "// prefill attention: implemented by hand in src/hip_attn.hip (see hip/gen.py hook_attn)\n"
+            + "__device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, "
+              "AttnBArgs & a, v2u tgp, ushort tid);\n"
+            + fwd + merged[j:])
+
+
 def split_params(s):
     out, depth, cur = [], 0, ""
     for ch in s:
@@ -281,11 +327,17 @@ def transpile(files):
              + scrub_metal_only("".join(pieces)) + "\n" + "\n".join(impls) + "\n" + "\n".join(wrappers)
     # hand-written replacements, included last so they see the translated structs and helpers
     merged = hook_iq4(merged)
+    merged = hook_attn(merged)
     # hip_iq4.hip first: hip_dec.hip's IQ4 dots call iq4_lut16 from it
     if os.path.exists(os.path.join(os.path.dirname(outs), "hip_iq4.hip")):
         merged += '\n// hand-written IQ4/Q8_0 dequantizers and the Q8_0 embedding row (see hip/gen.py hooks)\n#include "hip_iq4.hip"\n'
     if os.path.exists(os.path.join(os.path.dirname(outs), "hip_dec.hip")):
         merged += '\n// hand-written decode kernels (see hip/README.md)\n#include "hip_dec.hip"\n'
+    # hand-written prefill attention: k_attn_b_impl (hooked above) calls into it
+    if not os.path.exists(os.path.join(os.path.dirname(outs), "hip_attn.hip")):
+        raise SystemExit("hip/gen.py hook: src/hip_attn.hip is missing -- the generated k_attn_b_impl calls "
+                         "k_attn_b_h, which is defined there")
+    merged += '\n// hand-written prefill attention (see hip/gen.py hook_attn)\n#include "hip_attn.hip"\n'
     return rewrite(merged), shipped, skipped
 
 

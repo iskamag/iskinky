@@ -9,6 +9,8 @@ fn main() {
     // hip_dec.hip is #included by the generated kernels.hip: without this line, editing only
     // hip_dec.hip leaves the stale .so in place and the change silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_dec.hip");
+    // same for the hand-written prefill attention (k_attn_b -> k_attn_b_h), see hip/gen.py hook_attn
+    println!("cargo:rerun-if-changed=src/hip_attn.hip");
     // hip_prefill.hip is the translation unit actually compiled; without this line an edit to it (and to
     // anything the other .hip files do not include) leaves a stale .so that silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_prefill.hip");
