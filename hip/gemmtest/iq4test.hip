@@ -921,6 +921,71 @@ static bool test_moe_q8(uint wtype, uint cnt) {
     return ok;
 }
 
+// k_moe_gemm_q10 consumes a 64-assignment tile of one expert (the engine runs the routing with tile = 64
+// for it). Reference is the same double dot of the quantized bytes as test_moe_q8; tile 1 starts an expert
+// of its own, as the routing emits after a run ends, so the expert offset is covered too.
+static bool test_moe_q10(uint wtype, uint cnt0, uint cnt1) {
+    const uint K = E, ROWS = 2 * FF, T = 8, NE = 2;
+    const uint rb = rb_of(wtype, K);
+    std::vector<uchar> row, rows;
+    for (uint e = 0; e < NE; e++) for (uint r = 0; r < ROWS; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) NE * ROWS * K);
+    for (uint e = 0; e < NE; e++) for (uint r = 0; r < ROWS; r++)
+        deq_ref(rows.data() + ((size_t) e * ROWS + r) * rb, wtype, K, &wd[((size_t) e * ROWS + r) * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    std::vector<signed char> qx; std::vector<float> dx;
+    quant8_ref(x, T, K, qx, dx);
+    const uint nt = cnt1 ? 2 : 1, total = cnt0 + cnt1;
+    const uint A_NT = 0, A_TL = 4, A_PM = 4 + 8;
+    const uint A_X = A_PM + total, A_OUT = A_X + T * K;
+    const size_t arena = A_OUT + (size_t) total * FF + 64;
+    std::vector<float> host(arena, 0.0f);
+    memcpy(host.data() + A_X, x.data(), x.size() * 4);
+    std::vector<uint> pm(total);
+    for (uint i = 0; i < total; i++) pm[i] = (i * 5) % T;
+    uint nts[2] = { nt, 0 }, tl[8] = { 0, 0, cnt0, 0, 1, cnt0, cnt1, 0 };
+    memcpy(host.data() + A_NT, nts, 8);
+    memcpy(host.data() + A_TL, tl, nt * 16);
+    memcpy(host.data() + A_PM, pm.data(), total * 4);
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+    MoeGemmArgs a = {};
+    const ulong wa = (ulong) dW;
+    a.w_lo = (uint) wa; a.w_hi = (uint) (wa >> 32);
+    a.expert_bytes = ROWS * rb; a.row_bytes = rb; a.wtype = wtype; a.nrows = ROWS; a.K = K; a.x_off = A_X;
+    a.gather = 1; a.perm_off = A_PM; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+    a.out_off = A_OUT; a.ldo = FF; a.situ = 1; a.beta = 4.0f; a.lbeta = 4.0f;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_moe_gemm_q10), FF / 64, nt, 1, 256, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_gemm_q10: launch failed\n"); return false; }
+    hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+    auto dot = [&](uint trow, uint r, uint e) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[((size_t) e * ROWS + r) * K + k] * (double) dx[(size_t) trow * (K / 32) + k / 32] * (double) qx[(size_t) trow * K + k];
+        return s;
+    };
+    auto sigmd = [](double v) { return 1.0 / (1.0 + exp(-v)); };
+    std::vector<double> ref((size_t) total * FF, 0.0);
+    for (uint tile = 0; tile < nt; tile++) {
+        const uint e = tl[tile * 4], as0 = tl[tile * 4 + 1], c = tl[tile * 4 + 2];
+        for (uint asg = 0; asg < c; asg++) {
+            const uint trow = pm[as0 + asg];
+            for (uint col = 0; col < FF; col++) {
+                const double g = dot(trow, col, e), u = dot(trow, FF + col, e);
+                ref[(size_t) (as0 + asg) * FF + col] = 4.0 * tanh(g / 4.0) * sigmd(g) * (4.0 * tanh(u / 4.0));
+            }
+        }
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_gemm_q10 gate+up+SiTU type %u (cnt %u+%u)", wtype, cnt0, cnt1);
+    report(buf, rel_err(host.data() + A_OUT, ref.data(), ref.size()), 5e-3, ok);
+    hipFree(dW); hipFree(dA); hipFree(dArg);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -932,9 +997,12 @@ int main(int argc, char ** argv) {
         ok &= test_gemm_p(23, 2304, 32, 64, 0);
         ok &= test_gemm_p(8, 2304, 32, 64, 0);
         ok &= test_gemm_p(20, 2304, 32, 64, 0);
-        printf("\nint8 in-staging consumer (k_moe_gemm_q8)\n");
+        printf("\nint8 in-staging consumers (k_moe_gemm_q8 / k_moe_gemm_q10)\n");
     ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
     ok &= test_moe_q8(23, 5);
+    ok &= test_moe_q10(23, 64, 0);            // one full 64-assignment tile
+    ok &= test_moe_q10(23, 5, 0);             // a partial tile
+    ok &= test_moe_q10(23, 32, 17);           // two tiles, the second an expert of its own
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
         return ok ? 0 : 1;
     }
@@ -978,9 +1046,12 @@ int main(int argc, char ** argv) {
     ok &= test_down_p(20, 32);                // IQ4_NL, the in-situ format
     ok &= test_down_p(20, 5);                 // a partial tile
     ok &= test_down_p(23, 17);                // IQ4_XS through the same kernel
-    printf("\nint8 in-staging consumer (k_moe_gemm_q8)\n");
+    printf("\nint8 in-staging consumers (k_moe_gemm_q8 / k_moe_gemm_q10)\n");
     ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
     ok &= test_moe_q8(23, 5);
+    ok &= test_moe_q10(23, 64, 0);            // one full 64-assignment tile
+    ok &= test_moe_q10(23, 5, 0);             // a partial tile
+    ok &= test_moe_q10(23, 32, 17);           // two tiles, the second an expert of its own
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
 }
