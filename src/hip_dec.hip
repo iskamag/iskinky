@@ -136,6 +136,7 @@ __device__ __forceinline__ void dot_q6k_w(const uchar * const * wp, int nb, cons
 // weight loads and two float4 activation loads -- the same shape as the Metal dot_bf16.
 template <int NR>
 __device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, const float * x, uint lane, float * acc) {
+    #pragma unroll 2
     for (int i = lane * 8; i < K; i += 256) {
         const v4f xa = *(const v4f *)(x + i), xb = *(const v4f *)(x + i + 4);
         #pragma unroll
@@ -181,21 +182,26 @@ __device__ __forceinline__ void quant_x_i8(const float * x, uint K, signed char 
 // (1088 B) in one sweep and the staged activation block once per row.
 template <int NR>
 __device__ __forceinline__ void dot_q8_0_w(const uchar * const * wp, int nb, const signed char * xq, const float * xd, uint lane, float * acc) {
-    #pragma unroll
-    for (int rr = 0; rr < NR; rr++) {
-        const uchar * row = wp[rr];
-        float s = 0;
-        for (int b = lane; b < nb; b += 32) {
-            const uchar * blk = row + b * 34;
-            const signed char * xb = xq + b * 32;
+    // blocks outer, rows inner: the NR row loads of one activation block are independent, so a wave keeps
+    // several 34-byte fetches in flight instead of walking one row's blocks in sequence. Each row still
+    // accumulates its blocks in ascending b, so the sums and their addition order are unchanged.
+    float s[NR] = {};
+    #pragma unroll 2
+    for (int b = lane; b < nb; b += 32) {
+        const signed char * xb = xq + b * 32;
+        const float xdb = xd[b];
+        #pragma unroll
+        for (int rr = 0; rr < NR; rr++) {
+            const uchar * blk = wp[rr] + b * 34;
             int isum = 0;
             #pragma unroll
             for (int i = 0; i < 8; i++)
                 isum = __builtin_amdgcn_sdot4(*(const int *)(blk + 2 + 4 * i), *(const int *)(xb + 4 * i), isum, false);
-            s += (float)*(const h16 *)blk * xd[b] * (float)isum;
+            s[rr] += (float)*(const h16 *)blk * xdb * (float)isum;
         }
-        acc[rr] += s;
     }
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++) acc[rr] += s[rr];
 }
 
 // one dot for whichever format the segment carries (uniform per workgroup)
@@ -209,13 +215,22 @@ __device__ __forceinline__ void mv_dot(const Seg & S, const uchar * const * wp, 
 }
 
 // ------------------------------------------------------------------------------------------------
-// segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup.
-#define DMV_NSG  4
+// segmented matvec (attention projections, router, lm_head). 128 threads, 16 rows per workgroup; a dispatch
+// that hosts a fused k_mix is launched with 768 threads but still maps its rows to 4 waves (see args.pad).
+#define DMV_NSG 4
 #define DMV_NR 8
-#define DMV_ROWS (DMV_NSG * DMV_NR)
 
-extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __b3,
-                                void * __b4, void * __b5, void * __b6, void * __b7) {
+// Counters for the fused FFN mix (Engine::layer, opt-in via INK_FUSE_MIX): block 0 of the consuming
+// k_mv_mix publishes DMV_MIX_F, the other blocks spin on it, and the last block to finish resets it.
+#define DMV_MIX_F 13
+#define DMV_MIX_D 14
+
+// FUSE=false is the plain matvec (its shared memory stays at 4.2 KB, which the big dispatches need for
+// occupancy); FUSE=true is the same body plus the FFN mix on block 0, exported as k_mv_mix and used only
+// for the router/controller launches (4-8 workgroups), where the extra 3.5 KB of shared memory is free.
+template <bool FUSE>
+__device__ __forceinline__ void k_mv_body(void * __b0, void * __b1, void * __b2, void * __b3,
+                                         void * __b4, void * __b5, void * __b6, void * __b7) {
     const uchar * W = (const uchar *)__b0;
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;
@@ -234,7 +249,23 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
     // `wo` (2304 rows) would only get 72 of them - 288 waves on the whole card - and run at 124 GB/s
     // instead of ~400. Four rows/wave for those costs nothing on the long segments.
     const uint nr = S.pad0 ? S.pad0 : DMV_NR;
+    // args.pad != 0: this dispatch carries the layer's FFN mix (a MixJob in __b3, 768 threads; k_mv_mix).
+    // Block 0 computes it while the other blocks wait, then the matvec reads the vector it produced. The
+    // whole 768-thread block is required: k_mix_impl reduces over 24 threadgroup barriers. The matvec itself
+    // still uses DMV_NSG waves, so block 0's share of it (after the mix) stays 1/grid.
+    if (FUSE && args.pad != 0) {
+        if (tg == 0) {
+            k_mix_impl(PB, A, (MixJob *)__b3, mk_v2u(0u, 0u), (ushort)threadIdx.x, sg, lane);
+            __syncthreads();
+            if (threadIdx.x == 0) { __threadfence(); atomicExch(CTR + DMV_MIX_F, 1u); }
+        } else {
+            if (threadIdx.x == 0) while (atomicAdd(CTR + DMV_MIX_F, 0u) == 0u) {}
+            __syncthreads();
+            __threadfence();
+        }
+    }
     const uint row0 = (tg - S.tg_start) * (DMV_NSG * nr) + sg * nr;
+    const bool matvec = sg < DMV_NSG;
     // Q8_0 rows are dotted against int8 activations (see quant_x_i8); one workgroup serves one segment,
     // so the branch and the barrier are uniform.
     __shared__ signed char xq[XQ_MAX];
@@ -243,7 +274,7 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
         quant_x_i8(A + S.in_off, S.K, xq, xd, threadIdx.x, blockDim.x);
         __syncthreads();
     }
-    if (row0 < S.nrows) {
+    if (matvec && row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
         const uchar * base = (S.wtype == 30) ? PB : W;
         const uchar * wp[DMV_NR];
@@ -277,6 +308,19 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
     // fused router top-k, once per step (the last workgroup of the dispatches that asked for it)
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0)
         topk_sg(A, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+    // every block is past the mix's spin here: reset its flag for the next dispatch
+    if (FUSE && args.pad != 0 && last_tg(CTR + DMV_MIX_D, ntg, sg * 32 + lane, &flag) && sg == 0)
+        atomicExch(CTR + DMV_MIX_F, 0u);
+}
+
+extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __b3,
+                                void * __b4, void * __b5, void * __b6, void * __b7) {
+    k_mv_body<false>(__b0, __b1, __b2, __b3, __b4, __b5, __b6, __b7);
+}
+
+extern "C" __global__ void k_mv_mix(void * __b0, void * __b1, void * __b2, void * __b3,
+                                    void * __b4, void * __b5, void * __b6, void * __b7) {
+    k_mv_body<true>(__b0, __b1, __b2, __b3, __b4, __b5, __b6, __b7);
 }
 
 // ------------------------------------------------------------------------------------------------

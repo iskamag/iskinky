@@ -60,6 +60,13 @@ pub fn strict_parity() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
 }
+/// `INK_FUSE_MIX=1`: run the layer's FFN mix on block 0 of the matvec that consumes it instead of a `k_mix`
+/// dispatch of its own (hip_dec.hip's `k_mv_mix`). One launch fewer per layer execution, but the mix and the
+/// matvec stay serialised, so it measures neutral; opt-in because the spin can wedge a card on a bug.
+pub fn fuse_mix() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("INK_FUSE_MIX").is_ok())
+}
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
@@ -1939,10 +1946,17 @@ impl Engine {
         e.barrier();
     }
     fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) { self.mv_post(e, cls, segs, MvArgs::default()); }
-    fn mv_post(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs) {
+    fn mv_post(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs) { self.mv_post_mix(e, cls, segs, post, None); }
+    /// `mix`: run the layer's FFN mix on block 0 of this launch (`k_mv_mix`, 768 threads) instead of a `k_mix`
+    /// dispatch of its own; the mix job sits in `__b3` (`MvArgs.pad != 0`). Same numerics, one launch fewer.
+    /// Opt-in (`INK_FUSE_MIX`): the two dispatches are already serialised, so this only saves the launch gap.
+    fn mv_post_mix(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, mix: Option<&MixJob>) {
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
         let mut tg = 0u32;
         let strict = strict_parity();
+        // k_mix_impl needs 24 waves, so a fused launch is 768 threads throughout; hip_dec.hip maps the matvec
+        // with 4 waves per workgroup (the rest idle), keeping block 0's post-mix share at 1/grid
+        if mix.is_some() { a.pad = 1; }
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
@@ -1956,7 +1970,8 @@ impl Engine {
             a.seg[i].pad[0] = if strict { 0 } else { nr };      // 0 = the kernel's default (8)
             tg += s.nrows.div_ceil(4 * nr);
         }
-        self.go(e, cls, "k_mv", &a, (tg as usize, 1, 1), 128);
+        if let Some(j) = mix { e.bytes_slice(std::slice::from_ref(j), 3); }
+        self.go(e, cls, if mix.is_some() { "k_mv_mix" } else { "k_mv" }, &a, (tg as usize, 1, 1), if mix.is_some() { 768 } else { 128 });
     }
     fn mix(&self, e: &Enc, cls: u32, jobs: &[MixJob]) { self.mix_t(e, cls, jobs, 1); }
     fn mix_t(&self, e: &Enc, cls: u32, jobs: &[MixJob], t: usize) {
@@ -2002,13 +2017,14 @@ impl Engine {
     /// loop controllers, then RMSNorm of each controlled vector (norm weight w, written to out)
     /// decode loop controllers: g = D.cat[j] (bf16 matvec on the mix kernel's normalized copies), then gain/forget apply
     /// with the RMSNorm fused into the last threadgroup of each controller
-    fn ctrl_dec(&self, e: &Enc, jobs: &[CtrlJob]) {
+    /// `mix`: fuse this layer's FFN mix into the controller matvec (see `mv_post_mix`)
+    fn ctrl_dec(&self, e: &Enc, jobs: &[CtrlJob], mix: Option<&MixJob>) {
         let ar = self.ar;
         let segs: Vec<Seg> = jobs.iter().map(|j| {
             let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
             Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
         }).collect();
-        self.mv(e, C_CTRLD, &segs);
+        self.mv_post_mix(e, C_CTRLD, &segs, MvArgs::default(), mix);
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
         self.go(e, C_CTRLA, "k_ctrl_apply", &a, (E / 32, jobs.len(), 1), 256);
@@ -2203,7 +2219,7 @@ impl Engine {
                 cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
                                   forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
             }
-            self.ctrl_dec(e, &cj);
+            self.ctrl_dec(e, &cj, None);
             xin = ar.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
@@ -2325,21 +2341,29 @@ impl Engine {
         if block_start { blocks.push(cur); }
         // ---- FFN input: depth mix (+ control) -> normalized
         let mut st = blocks.clone(); st.push(mid);
-        let x_off = if let Some(lw) = ctl {
+        // INK_FUSE_MIX: the mix runs on block 0 of the matvec that consumes it (ctrl_dec's controller, or the
+        // router) instead of a dispatch of its own; default is the two-dispatch path
+        let fuse = fuse_mix();
+        let (x_off, mixf) = if let Some(lw) = ctl {
             let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
             jf.ncopy[0][0] = ar.cat[3] as i32;
-            self.mix(e, C_MIXF, &[jf]);
-            self.ctrl_dec(e, &[CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
-                                         forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 }]);
-            ar.finc
+            let job = CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
+                                forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 };
+            if fuse {
+                self.ctrl_dec(e, &[job], Some(&jf));
+            } else {
+                self.mix(e, C_MIXF, &[jf]);
+                self.ctrl_dec(e, &[job], None);
+            }
+            (ar.finc, None)
         } else {
-            self.mix(e, C_MIXF, &[self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32])]);
-            ar.fin
+            let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
+            if fuse { (ar.fin, Some(jf)) } else { self.mix(e, C_MIXF, &[jf]); (ar.fin, None) }
         };
         // ---- router with fused top-k (last threadgroup)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let rpost = MvArgs { post: 1, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
+        self.mv_post_mix(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, mixf.as_ref());
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let ma = MoeArgs {
