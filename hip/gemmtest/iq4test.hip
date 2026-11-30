@@ -628,6 +628,58 @@ static bool test_moe_q(uint wtype, uint situ, uint cnt) {
 }
 
 
+// --------------------------------------------------------------------------------- k_moe_down_q (int8)
+// The int8 down consumer at k_moe_down_p's geometry. Its block sums, k order and per-block fold are the
+// ones k_moe_gemm_q8 already runs with situ = 0, so the two must agree exactly on the same bytes and
+// the same tile; that equality is the test, and test_moe_q(20, 0, ...) is what pins the int8
+// factorisation to the double reference.
+static bool test_down_q(uint cnt) {
+    const uint K = FF, ROWS = E, T = 64;
+    const uint rb = 18 * K / 32;
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, 20, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+
+    // arena: [ntiles | tiles | x | out_q8 | out_dq]
+    const uint A_NT = 0, A_TL = 4, A_X = 4 + 8;
+    const uint A_O1 = A_X + T * K, A_O2 = A_O1 + cnt * ROWS;
+    const size_t arena = (size_t) A_O2 + (size_t) cnt * ROWS + 64;
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+    hipMemset(dA, 0, arena * 4);
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy((char *) dA + A_X * 4, x.data(), x.size() * 4, hipMemcpyHostToDevice);
+    uint nt = 1, tl[4] = { 0, 0, cnt, 0 };
+    hipMemcpy((char *) dA + A_NT * 4, &nt, 4, hipMemcpyHostToDevice);
+    hipMemcpy((char *) dA + A_TL * 4, tl, 16, hipMemcpyHostToDevice);
+    MoeGemmArgs a = {};
+    const ulong wa = (ulong) dW;
+    a.w_lo = (uint) (wa & 0xFFFFFFFFull); a.w_hi = (uint) (wa >> 32);
+    a.expert_bytes = (uint) rows.size(); a.row_bytes = rb; a.wtype = 20; a.nrows = ROWS; a.K = K;
+    a.x_off = A_X; a.gather = 0; a.perm_off = 0; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+    a.out_off = A_O1; a.ldo = ROWS; a.situ = 0; a.pad = 0;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_moe_gemm_q8), ROWS / 128, 1, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    a.out_off = A_O2;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_moe_down_q), ROWS / DQROW, 1, 1, DQPT, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_moe_down_q: launch failed\n"); return false; }
+    std::vector<float> o1((size_t) cnt * ROWS), o2((size_t) cnt * ROWS);
+    hipMemcpy(o1.data(), (char *) dA + A_O1 * 4, o1.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(o2.data(), (char *) dA + A_O2 * 4, o2.size() * 4, hipMemcpyDeviceToHost);
+    double md = 0;
+    for (size_t i = 0; i < o1.size(); i++) md = std::max(md, (double) fabs(o2[i] - o1[i]));
+
+    const bool eq = md == 0.0;
+    char buf[96]; snprintf(buf, sizeof buf, "k_moe_down_q == k_moe_gemm_q8 down (cnt %u)", cnt);
+    printf("  %-38s max|diff| = %.2e  %s\n", buf, md, eq ? "ok" : "MISMATCH");
+    TimeIt t; t.run(fn((const void *) k_moe_down_q), ROWS / DQROW, 1, 256, args, 100);
+    printf("      %.1f GMAC/s (%.3f ms, %u x %u x %u)\n", t.gmac((double) cnt * ROWS * K), t.best, cnt, ROWS, K);
+    hipFree(dW); hipFree(dA); hipFree(dArg);
+    return eq;
+}
+
 // ---------------------------------------------------------------------------------------------------
 // fp16 prefill GEMM (k_gemm_p / k_moe_gemm_p): the prefillbench-scheduled consumer. Reference, as
 // everywhere here, is a double-precision dot of the SAME quantized bytes; the operands are the fp16
@@ -1095,6 +1147,8 @@ int main(int argc, char ** argv) {
     ok &= test_gemm_p(8, 256, 32, 128, 0);    // 2 row tiles, full 32-token tile
     ok &= test_gemm_p(8, 384, 17, 64, 0);     // 3 K tiles, a partial token tile (live 17)
     ok &= test_gemm_p(23, 2304, 32, 128, 128); // IQ4_XS, real K, two segments (tile_start)
+    ok &= test_down_q(5);                     // int8 down, partial tile
+    ok &= test_down_q(32);                    // ... a full 32-assignment tile
     ok &= test_gemm_p(30, 2304, 32, 128, 0);   // the bf16 router GEMM (NEXP x E)
     ok &= test_gemm_p6(8);                    // the real six-segment qkv list
     ok &= test_moe_p(20, 0, 5, 0);            // IQ4_NL down, 5 assignments

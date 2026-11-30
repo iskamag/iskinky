@@ -15,6 +15,7 @@ interleaved A/B described under "How to measure" are the source of truth. What f
 | `src/metal.rs` | `src/hip.rs`: buffers, slot-based kernel binding, stream-ordered launches |
 | `src/kernels.metal`, `src/prefill.metal` | `src/kernels.hip`, translated mechanically by `hip/gen.py` |
 | `k_gemm`, `k_moe_gemm`, `k_attn_b` (matrix units) | hand-written: `src/hip_gemm.hip`, `src/hip_attn.hip` |
+| `k_attn` (decode attention, generated) | hand-written `k_attn_d` in `src/hip_attn.hip` for the default decode path |
 | one `mmap`'d weight buffer | weight tiering (`src/tier.rs`), plus a CPU expert FFN (`src/cpu_moe.rs`) |
 | Metal `simdgroup` (32 lanes) | gfx1030 wave32 -- `simd_sum`/`simd_max`/`simd_shuffle` keep their meaning |
 
@@ -68,11 +69,15 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 * `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), included by the generated
   file.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),
-  `k_gemm_qx` (int8 dense prefill, 64x64 tiles, activations quantised once per input slab), and the int8
+  `k_gemm_qx` (int8 dense prefill, 64x64 tiles, activations quantised once per input slab), the int8
   gate+up consumers `k_moe_gemm_q8` (reference), `k_moe_gemm_q9` (32-assignment tiles) and `k_moe_gemm_q10`
-  (64-assignment tiles, selected from 384 tokens per batch up); int8 weights and activations, quantised inside
-  the GEMM's own staging.
-* `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax attention kernel.
+  (64-assignment tiles, selected from 384 tokens per batch up), and `k_moe_down_q` (the int8 expert down at
+  down_p's 256-row x 32-assignment geometry); int8 weights and activations, quantised inside the GEMM's own
+  staging.
+* `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax prefill attention kernel, and `k_attn_d`, the
+  decode split-K attention with the value pass's eight per-key loads issued before the loop uses them (the
+  generated `k_attn` keeps its `break` in that loop, which stops the compiler batching the reads: 56.5 ->
+  43.8 us per call at 2.5k context, bit-identical). The tier and prune decode paths still use `k_attn`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).
@@ -96,7 +101,8 @@ Two things learned the hard way and worth keeping:
 
 * **Interleaved A/B** for any performance claim: alternate the two builds, 3 alternations, same prompt, same
   `INK_CHUNK`. This box drifts several percent run to run -- the same binary has read 55.4 and 58.0 tok/s
-  decode an hour apart -- so a single before/after pair is not evidence.
+  decode an hour apart, and one 3-pair set at `INK_CHUNK=1024` read 54.6, 61.8 and 61.8 for the same binary --
+  so a single before/after pair is not evidence.
 * **`inkling kmoepfq`** for expert-GEMM rates: it runs on the buffers a real prefill leaves behind (real
   weights, real tile list, no isolation). A standalone harness on made-up buffers is ~1.5x optimistic; its
   rankings hold, its absolutes do not.
@@ -114,8 +120,14 @@ Two things learned the hard way and worth keeping:
 * **Wider prefill tiles**: a 64-token (4x8) tile lost to 128 rows x 4 columns; the 40 KB stage cost a resident
   block. `KC=256` lost to `KC=64`. `192 rows` was rejected by arithmetic (same occupancy price as the tile that
   lost).
-* **int8 for the expert down GEMM**: break-even at best -- K=1152 is too short to amortise the IQ4 codebook
-  expansion. It is the right answer for gate+up (K=2304) and was rejected for down on measurement.
+* **int8 for the expert down GEMM at the 128-row block**: `k_moe_gemm_q8` with `situ = 0` measures 3.1 TMAC/s
+  at 1024 tokens against `k_moe_down_p`'s 6.2 and the fp16 32-column tile's 3.5 -- at that geometry the staging
+  (128 rows x 1152 int8 per block for half a gate+up block's MACs) is the whole cost. That is a statement about
+  the geometry, not about int8: `k_moe_down_q` at down_p's 256 rows x 32 assignments, 64 k per staged tile,
+  measures 19.6 ms against 32.7 at 256 tokens (6.64 vs 3.98 TMAC/s) and 54.4 against 82.1 at 1024 (9.60 vs
+  6.35), bit-identical to `k_moe_gemm_q8`'s down path, and it removes the fp16 input slab so prefill no longer
+  pays a `k_f32_to_f16` for down. Against the model: interleaved prefill 873-886 -> 973-981 tok/s at
+  `INK_CHUNK=256` and 1230-1300 -> 1398-1427 at 1024.
 * **`PKC8=32`** for the int8 gate+up staging (175 vs 160 ms).
 * **Smaller `k_attn_b` LDS (`AT_NK=16`)** lost 1030 vs 1297 tok/s prefill: the extra resident block did not pay
   for the extra key passes.
@@ -126,6 +138,19 @@ Two things learned the hard way and worth keeping:
   the dot's inner shape: `dot_q8_0_w` blocks-outer (one activation block, `NR` independent row fetches in flight;
   +105 us on `qkv`, ~35 on `wo`) and `#pragma unroll 2` on the Q8_0 and bf16 block loops (router -43 us, the two
   controller shapes -111 us), +1.1 tok/s decode, bit-identical.
+* **`k_mv`'s post-conv epilogue spread one lane per row** (wo, and the same change in `k_moe_down`): each row's
+  arithmetic unchanged, and neutral -- 23.8/23.9 us per wo dispatch before and after, 34.5/34.5 for down. The
+  epilogue's dependent global accesses are hidden behind the other waves.
+* **All three of a lane's Q8_0 blocks in flight for `K = 3072`** (`attn_output` is exactly 3 x 32 blocks, so the
+  b-loop unroller only reaches two): bit-identical, and worse -- 36.5 us against 23.8 per dispatch, the 12
+  pending 256-byte row fetches per wave cost more than the latency they hide at 128 VGPRs.
+* **2 rows/wave for the short bf16 segments** (the 128-row router, the 192-row loop controller): 12.4/12.1 us
+  against 11.9/11.1, i.e. worse; the wave count is not what those dispatches lack.
+* **A single `k_mv` dispatch isolated on a repeating 7.5 MB window** is not a bandwidth probe: it reads at
+  597 GB/s (above the 512 GB/s DRAM spec) because the window stays in the Infinity Cache. Against a cold 4 GB
+  window the attn_output shape takes 22-23 us (matching the engine's 23.8) and a 128-row dispatch takes 6.8 us:
+  a short `k_mv` pays a per-dispatch ramp plus the per-wave serial chain (3 block iterations, one key/row fetch
+  each), which is why the same kernel reads 420 GB/s with 538 workgroups and 316 with 144.
 * **A router collector**, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor for attention, HIP graphs
   (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant (contrasts against a state the
   model never emits, and moves a gate at alpha 0.5). `k_mv` 2 rows/wave for the Q8_0 segments was re-tested with

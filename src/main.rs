@@ -581,7 +581,7 @@ fn main() {
             eng.set_tokens(0, &pt);
             let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
             let kg = std::env::var("INK_GU_KERNEL").unwrap_or_else(|_| engine::gu_kernel(t).to_string());
-            let kn = std::env::var("INK_DN_KERNEL").unwrap_or_else(|_| "k_moe_down_p".to_string());
+            let kn = std::env::var("INK_DN_KERNEL").unwrap_or_else(|_| "k_moe_down_q".to_string());
             let (gu, dn) = eng.kbench_moe_pf_q(t, &kg, &kn);
             // 2 * E * FF MAC per assignment over the 24 physical layer executions the bench dispatches
             let mac = 24.0 * (t * engine::TOPK) as f64 * (engine::E * engine::FF) as f64;

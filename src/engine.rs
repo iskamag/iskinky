@@ -1675,7 +1675,7 @@ impl Engine {
                         };
                         // rows per block and threads per block of the kernel under test
                         let (dnx, dtg) = if mg_dn == "k_moe_gemm" || mg_dn == "k_moe_gemm_q" { (E / 64, 128) }
-                                         else if mg_dn == "k_moe_down_p" { (E / 256, 256) } else { (E / 128, 128) };
+                                         else if mg_dn == "k_moe_down_p" || mg_dn == "k_moe_down_q" { (E / 256, 256) } else { (E / 128, 128) };
                         self.go(&e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
                     }
                 }
@@ -2305,7 +2305,9 @@ impl Engine {
             nsplit = nkeys.div_ceil(kps);
             let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
                                 pad: 0, ..base };
-            self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
+            // k_attn_d is src/hip_attn.hip's copy of the generated kernel with the value pass's eight
+            // loads issued up front (bit-identical; the tier and prune paths above keep k_attn)
+            self.go(e, C_ATTN, "k_attn_d", &aa, (nsplit, NKV, 1), 128);
         }
         let e = &cx.e;
         if self.tier_on() || self.prune.borrow().is_some() {
@@ -2954,12 +2956,12 @@ impl Engine {
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        // down: the dedicated 256-row consumer (no SiTU scratch tile, KC = 48) unless a reference flag asks
-        // for the shared one -- 2.95 ms per layer execution against 5.43 for the shared tile on the real
-        // routing. The int8 consumer is not the answer here: with the same 128-row geometry it measures
-        // 133.9 ms against the shared fp16 tile's 133.5 over 24 layer executions, i.e. break-even.
+        // down: the int8 consumer at the 256-row x 32-assignment geometry of k_moe_down_p. The old
+        // int8 rejection was a 128-row block: at 256 rows the same sdot4 staging measures clearly
+        // ahead of the fp16 fdot2 tile (see k_moe_down_q in hip_gemm.hip), and it also drops the
+        // fp16 input slab, so prefill no longer pays a k_f32_to_f16 dispatch for down.
         let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                    else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_down_p" };
+                    else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_down_q" };
         // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 / 128 / 256 for down
         let (gux, dnx, dtg) = if self.pf_legacy || self.tensor { (FF / 32, E / 64, 128) }
                               else if self.pf_f16 { (FF / 64, E / 128, 128) }
@@ -3024,8 +3026,9 @@ impl Engine {
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
-        // the SiTU tile only exists after gate+up has run, so its staging goes here
-        let stage_dn = !(self.pf_legacy || self.tensor);
+        // the SiTU tile only exists after gate+up has run, so its staging goes here -- and only the fp16
+        // consumer reads it; k_moe_down_q quantises the f32 activations in its own staging pass
+        let stage_dn = !(self.pf_legacy || self.tensor) && mg_dn != "k_moe_down_q";
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, nn_ * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         self.go(e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
         if stage_dn && dn.pad != 0 { self.rebind_base(e); }
