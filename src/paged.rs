@@ -90,6 +90,8 @@ impl PageClass {
 /// decode steps reads; `dirty[parity]` holds the (index, pid) entries that parity has not seen yet.
 pub struct PageTable {
     pub entries: Vec<u32>,
+    /// logical page each entry maps (-1: none); a sliding-window table reuses an index for page + 33
+    pub page_of: Vec<i64>,
     pub wrap: u32,
     pub dev: [Buf; 2],
     pub dirty: [Vec<(u32, u32)>; 2],
@@ -98,19 +100,35 @@ pub struct PageTable {
 impl PageTable {
     pub fn new(gpu: &Gpu, entries: Vec<u32>, wrap: u32) -> PageTable {
         let bytes: Vec<u8> = entries.iter().flat_map(|x| x.to_le_bytes()).collect();
-        PageTable { entries, wrap, dev: [gpu.buffer_with(&bytes), gpu.buffer_with(&bytes)], dirty: [Vec::new(), Vec::new()] }
+        // the initial tables are unmapped; `set` records which logical page an index maps
+        PageTable { entries, page_of: vec![-1; bytes.len() / 4], wrap, dev: [gpu.buffer_with(&bytes), gpu.buffer_with(&bytes)], dirty: [Vec::new(), Vec::new()] }
     }
     pub fn len(&self) -> usize { self.entries.len() }
     pub fn bytes(&self) -> usize { self.entries.len() * 4 * 2 }
     pub fn index_of(&self, page: usize) -> usize { table_index(page, self.wrap) }
     pub fn entry(&self, page: usize) -> u32 { self.entries[self.index_of(page)] }
+    /// forget every mapping; the device tables keep stale entries, which no read reaches because a
+    /// prefill re-maps every page of the new context before anything reads it
+    pub fn clear(&mut self) {
+        self.entries.fill(INVALID);
+        self.page_of.fill(-1);
+        self.dirty[0].clear();
+        self.dirty[1].clear();
+    }
     /// the pid is now the page for logical page `page`, in both parity tables
     pub fn set(&mut self, page: usize, pid: u32) {
         assert_ne!(pid, INVALID);
-        let idx = self.index_of(page) as u32;
-        self.entries[idx as usize] = pid;
-        self.dirty[0].push((idx, pid));
-        self.dirty[1].push((idx, pid));
+        let idx = self.index_of(page);
+        self.entries[idx] = pid;
+        self.page_of[idx] = page as i64;
+        self.dirty[0].push((idx as u32, pid));
+        self.dirty[1].push((idx as u32, pid));
+    }
+    /// mark every mapping dirty in both parities (a prefill leaves entries both tables have not seen)
+    pub fn mark_all(&mut self) {
+        for (idx, &pid) in self.entries.iter().enumerate() {
+            if pid != INVALID { self.dirty[0].push((idx as u32, pid)); self.dirty[1].push((idx as u32, pid)); }
+        }
     }
     pub fn take_dirty(&mut self, parity: usize) -> Vec<(u32, u32)> { std::mem::take(&mut self.dirty[parity]) }
 }
@@ -141,31 +159,65 @@ pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize) -> usize {
 }
 
 impl PagedKv {
-    /// Allocate the pools and the ingest tables for `n` positions of dense K/V. `swa_cap` is the dense
-    /// sliding-window ring's capacity (row `p` lives at `p % swa_cap`).
-    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n: usize) -> PagedKv {
-        assert!(max_ctx % KV_BLK == 0, "context must be a multiple of the page size");
-        let n = n.min(max_ctx);
-        let mut swa = PageClass::new(gpu, n_swa, SWA_PAGES);
-        let mut full = PageClass::new(gpu, n_full, max_ctx / KV_BLK);
-        let mut se = vec![INVALID; SWA_PAGES];
-        let mut fe = vec![INVALID; max_ctx / KV_BLK];
-        if n > 0 {
-            let lo = n.saturating_sub(EXT);
-            for page in lo / KV_BLK..=(n - 1) / KV_BLK {
-                let pid = swa.alloc();
-                se[page % SWA_PAGES] = pid;
-            }
-            for page in 0..n.div_ceil(KV_BLK) {
-                let pid = full.alloc();
-                fe[page] = pid;
-            }
-        }
-        let last: i64 = if n == 0 { -1 } else { ((n - 1) / KV_BLK) as i64 };
+    /// allocate the two pools and empty page tables; the prefill fills them
+    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize) -> PagedKv {
+        let n_pages = max_ctx.div_ceil(KV_BLK);
+        let swa = PageClass::new(gpu, n_swa, SWA_PAGES);
+        let full = PageClass::new(gpu, n_full, n_pages);
         PagedKv {
-            seq: SeqSlot { swa: PageTable::new(gpu, se, SWA_PAGES as u32), full: PageTable::new(gpu, fe, 0), last_page: [last, last] },
-            swa, full, max_ctx, n_pos: n, freed: 0,
+            seq: SeqSlot { swa: PageTable::new(gpu, vec![INVALID; SWA_PAGES], SWA_PAGES as u32),
+                           full: PageTable::new(gpu, vec![INVALID; n_pages], 0), last_page: [-1, -1] },
+            swa, full, max_ctx, n_pos: 0, freed: 0,
         }
+    }
+
+    /// forget everything a previous sequence held; no buffer is reallocated (stale device table
+    /// entries are unreachable because the next prefill maps every page it reads)
+    pub fn clear(&mut self) {
+        self.swa.pages = PageFreelist::new(self.swa.n_pages);
+        self.full.pages = PageFreelist::new(self.full.n_pages);
+        self.seq.swa.clear();
+        self.seq.full.clear();
+        self.seq.last_page = [-1, -1];
+        self.n_pos = 0;
+        self.freed = 0;
+    }
+
+    /// Map the pages a paged prefill chunk of `t` positions ending at `p0 + t` needs. Kind 1 (full
+    /// attention) maps every page of the chunk, because the chunk's queries read all of them. Kind 0
+    /// (sliding window) maps only the pages of the new final window: the chunk's attention runs on the
+    /// scratch path and the window is copied into these pages after the chunk. Chunks are page aligned
+    /// (`INK_CHUNK` is a multiple of 32), so pages are appended in order.
+    ///
+    /// A sliding-window page that leaves the window is released here, before the chunk's commit writes
+    /// the new pages; nothing reads a sliding-window page while a prefill chunk is encoded (history
+    /// comes from the dense window ring), so the reuse is safe.
+    ///
+    /// Only the *configured* chunk size is page aligned; the last chunk of a prompt (and the start of a
+    /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
+    /// maps — its rows are then appended into the existing page.
+    pub fn prepare_prefill(&mut self, kind: usize, p0: usize, t: usize) {
+        let end = p0 + t;
+        let (lo, hi) = if kind == 0 {
+            (end.saturating_sub(EXT) / KV_BLK, (end - 1) / KV_BLK)
+        } else {
+            (p0 / KV_BLK, (end - 1) / KV_BLK)
+        };
+        for page in lo..=hi {
+            let idx = self.table(kind).index_of(page);
+            let old = self.table(kind).page_of[idx];
+            if old == page as i64 { continue; }
+            if old >= 0 {
+                // only a wrapping sliding-window table can hold another page at this index
+                assert!(kind == 0, "full-attention page {page} is already mapped by page {old}");
+                let pid = self.table(kind).entries[idx];
+                self.class(kind).release(pid);
+                self.freed += 1;
+            }
+            let pid = self.class(kind).alloc();
+            self.table(kind).set(page, pid);
+        }
+        if hi as i64 > self.seq.last_page[kind] { self.seq.last_page[kind] = hi as i64; }
     }
 
     pub fn bytes(&self) -> usize { self.swa.bytes() + self.full.bytes() + self.seq.swa.bytes() + self.seq.full.bytes() }

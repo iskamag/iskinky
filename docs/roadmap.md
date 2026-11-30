@@ -6,7 +6,7 @@ with the concrete code paths; this file is the dependency/status map.
 | # | plan | status | depends on | doc |
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
-| 2 | paged KV foundation | phase 0+1 merged (opt-in), phase 2 next | - | [paged-kv.md](paged-kv.md) |
+| 2 | paged KV foundation | phase 0+1+2 implemented (opt-in) | - | [paged-kv.md](paged-kv.md) |
 | 3 | multi-stream serving | planned | 2 | [parallelism.md](parallelism.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
@@ -27,13 +27,14 @@ is a real win; clean up the remaining `wo`/small-GEMM shapes.
 - Notes: 0.33% of values are fp16 subnormals; gate with KLD, do not silently flush. `wo` is the
   remaining decode outlier; split-K over a pre-quantised activation is the untried path.
 
-## 2. Paged KV foundation (phase 0+1 merged, phase 2 next)
+## 2. Paged KV foundation (phase 0+1+2 implemented, opt-in)
 
 Goal: replace the dense position rings with a page table + refcounted 32-token pages, without
 changing single-stream output.
 
-- First PR: opt-in `INK_PAGED_KV=1`, **single-stream paged decode**, bit-identical, dense prefill
-  untouched, one ingest after prefill.
+- First PR: opt-in `INK_PAGED_KV=1`, single-stream paged decode, bit-identical. Phase 2 adds paged
+  prefill (full-attention slots page-direct; the sliding window keeps its ring + scratch path and
+  commits the final window to pages), so no ingest and no dense full-attention ring remain.
 - Sources: dense KV in [engine.rs](../src/engine.rs); Metal paged pool/page tables/paged attention
   in [batch.rs](../src/batch.rs) and [batch.metal](../src/batch.metal); zero-RoPE sharing in
   [kv_share.rs](../src/kv_share.rs); radix/WHT in [kv256k.rs](../src/kv256k.rs); decode attention
