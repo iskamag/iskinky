@@ -394,7 +394,7 @@ pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool) -> u
     let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
     let n_full = N_SLOT - n_swa;
     let kv = if paged {
-        crate::paged::pool_bytes(max_ctx, n_swa, n_full) + n_swa * 2 * NKV * EXT * HD * kvb
+        crate::paged::pool_bytes(max_ctx, n_swa, n_full, kvb) + n_swa * 2 * NKV * EXT * HD * kvb
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };

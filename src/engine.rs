@@ -644,8 +644,7 @@ impl Engine {
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
             assert!(!KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "INK_PAGED_KV and --kv-disk are two K/V backends: pick one");
-            assert!(!kv8, "paged kv8 is not implemented yet: INK_PAGED_KV and --kv8 cannot be combined");
-            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode");
+            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode{}", if kv8 { " (kv8 pages)" } else { "" });
         }
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
 
@@ -836,14 +835,14 @@ impl Engine {
         let mut eng = eng;
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
-            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full);
+            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, kvb0);
             let ring = n_swa * 2 * NKV * EXT * HD * kvb0;
             let (free, _) = crate::hip::mem_info();
             let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
             assert!(pool + ring + reserve <= free,
                 "INK_PAGED_KV: {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB window ring + {:.0} MiB reserve; {:.0} MiB is free",
                 pool as f64 / 1048576.0, ring as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full));
+            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, kvb0));
         }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();

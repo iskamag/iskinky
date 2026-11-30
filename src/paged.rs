@@ -21,13 +21,14 @@ pub const SWA_SLOTS: usize = 40;
 pub const FULL_SLOTS: usize = 8;
 /// kv_t elements per page per slot: K then V, NKV groups of 32 rows of HD
 pub const PAGE_ELEMS: usize = 2 * NKV * KV_BLK * HD;
+/// bytes of one page of one slot: `kvb` bytes per K/V element (2 fp16, 1 with --kv8)
+pub fn page_bytes(kvb: usize) -> usize { PAGE_ELEMS * kvb }
 /// kv_t element offset of (pid, slot, which, group, offset-in-page) in a pool of `n_pages` pages
 pub fn row_elems(n_pages: usize, pid: u32, slot: usize, which: usize, g: usize, off: usize) -> usize {
     ((slot * n_pages + pid as usize) * 2 * NKV + which * NKV + g) * (KV_BLK * HD) + off * HD
 }
 /// index into a page table: a sliding-window table wraps, a full-attention table does not
 pub fn table_index(page: usize, wrap: u32) -> usize { if wrap > 0 { page % wrap as usize } else { page } }
-pub const PAGE_BYTES: usize = PAGE_ELEMS * 2;
 pub const INVALID: u32 = u32::MAX;
 
 /// page ids and refcounts; no buffers, so the allocator is unit-testable
@@ -67,14 +68,16 @@ pub struct PageClass {
     pub buf: Buf,
     pub n_slots: usize,
     pub n_pages: usize,
+    /// bytes per K/V element: 2 fp16, 1 with --kv8
+    pub kvb: usize,
     pub pages: PageFreelist,
 }
 
 impl PageClass {
-    pub fn new(gpu: &Gpu, n_slots: usize, n_pages: usize) -> PageClass {
+    pub fn new(gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize) -> PageClass {
         assert!(n_pages > 0, "a page pool needs at least one page");
-        let buf = gpu.buffer(n_slots * n_pages * PAGE_BYTES);
-        PageClass { buf, n_slots, n_pages, pages: PageFreelist::new(n_pages) }
+        let buf = gpu.buffer(n_slots * n_pages * page_bytes(kvb));
+        PageClass { buf, n_slots, n_pages, kvb, pages: PageFreelist::new(n_pages) }
     }
     pub fn bytes(&self) -> usize { self.buf.length() }
     /// kv_t element offset of (pid, slot, which, group, offset-in-page)
@@ -143,6 +146,8 @@ pub struct SeqSlot {
 pub struct PagedKv {
     pub swa: PageClass,
     pub full: PageClass,
+    /// bytes per K/V element (2 fp16, 1 with --kv8); set at load, never changes
+    pub kvb: usize,
     pub seq: SeqSlot,
     pub max_ctx: usize,
     /// positions whose K/V rows are in the pool
@@ -154,20 +159,21 @@ pub struct PagedKv {
 pub fn table_bytes(n_swa_pages: usize, n_full_pages: usize) -> usize { (n_swa_pages + n_full_pages) * 4 * 2 }
 
 /// bytes `PagedKv::new` allocates for a context, without touching the GPU
-pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize) -> usize {
-    n_swa * SWA_PAGES * PAGE_BYTES + n_full * max_ctx.div_ceil(KV_BLK) * PAGE_BYTES + table_bytes(SWA_PAGES, max_ctx.div_ceil(KV_BLK))
+pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize, kvb: usize) -> usize {
+    let pb = page_bytes(kvb);
+    n_swa * SWA_PAGES * pb + n_full * max_ctx.div_ceil(KV_BLK) * pb + table_bytes(SWA_PAGES, max_ctx.div_ceil(KV_BLK))
 }
 
 impl PagedKv {
     /// allocate the two pools and empty page tables; the prefill fills them
-    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize) -> PagedKv {
+    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, kvb: usize) -> PagedKv {
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        let swa = PageClass::new(gpu, n_swa, SWA_PAGES);
-        let full = PageClass::new(gpu, n_full, n_pages);
+        let swa = PageClass::new(gpu, n_swa, SWA_PAGES, kvb);
+        let full = PageClass::new(gpu, n_full, n_pages, kvb);
         PagedKv {
             seq: SeqSlot { swa: PageTable::new(gpu, vec![INVALID; SWA_PAGES], SWA_PAGES as u32),
                            full: PageTable::new(gpu, vec![INVALID; n_pages], 0), last_page: [-1, -1] },
-            swa, full, max_ctx, n_pos: 0, freed: 0,
+            swa, full, kvb, max_ctx, n_pos: 0, freed: 0,
         }
     }
 
@@ -321,12 +327,21 @@ mod tests {
 
     #[test]
     fn layout_bytes_match_the_design_table() {
-        // one page per slot is 2 * NKV * 32 * HD halves = 128 KiB in fp16
-        assert_eq!(PAGE_BYTES, 128 << 10);
+        // one page per slot is 2 * NKV * 32 * HD elements: 128 KiB in fp16, 64 KiB with kv8
+        assert_eq!(page_bytes(2), 128 << 10);
+        assert_eq!(page_bytes(1), 64 << 10);
         // 33 swa pages + 128 full pages at a 4K context, 40 + 8 slots
-        let b = pool_bytes(4096, SWA_SLOTS, FULL_SLOTS);
-        assert_eq!(b, 40 * 33 * PAGE_BYTES + 8 * 128 * PAGE_BYTES + (33 + 128) * 8);
-        assert_eq!(b, 173_015_040 + 134_217_728 + 1288);
+        for (kvb, pages) in [(2usize, 128usize << 10), (1, 64 << 10)] {
+            let b = pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, kvb);
+            assert_eq!(b, 40 * 33 * pages + 8 * 128 * pages + (33 + 128) * 8);
+        }
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 2), 173_015_040 + 134_217_728 + 1288);
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1), (173_015_040 + 134_217_728) / 2 + 1288);
+        // one page id spans every slot of its kind: 2.5 MiB for the 40 sliding-window slots and 512 KiB
+        // for the 8 full-attention slots in kv8 (double that in fp16)
+        assert_eq!(SWA_SLOTS * page_bytes(1), 2_621_440);   // 2.5 MiB
+        assert_eq!(FULL_SLOTS * page_bytes(1), 512 << 10);
+        assert_eq!(SWA_SLOTS * page_bytes(2), 5 << 20);
     }
 
     #[test]

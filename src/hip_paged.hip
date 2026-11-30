@@ -16,9 +16,6 @@
 #ifndef HIP_PAGED_HIP
 #define HIP_PAGED_HIP
 
-// kv8 paged K/V is not implemented yet (the engine refuses INK_PAGED_KV with --kv8), so the -DKV8
-// build leaves these kernels out rather than compiling an fp16-addressed variant.
-#ifndef KV8
 
 #define KV_PAGE 32
 
@@ -134,13 +131,27 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
     if (owns) {
         const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
         const float k = kx * kf, v = vx * vf;
+        const ulong kb = pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, a.pos);
+        const ulong vb = pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.pos);
+#ifdef KV8
+        // the same code, scale and quantisation as k_attn_d's row (src/hip_attn.hip); the scale lives in
+        // the low bit of the row's first eight bytes, so the write is the whole row
+        const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+        const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+        const float sk = kv_scale(ck), sv = kv_scale(cv);
+        const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
+        kc[tid] = qk * sk; vc[tid] = qv * sv;
+        KV[kb + tid] = (kv_t) (int) qk;
+        KV[vb + tid] = (kv_t) (int) qv;
+#else
         kc[tid] = k; vc[tid] = v;
         // The fp16 row must be byte-identical to k_attn_d's. That kernel's codegen contracts
         // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
         // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
         // f32*f32 is exact in double, so this is the same single rounding.
-        KV[pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, a.pos) + tid] = (h16) ((double) kx * (double) kf);
-        KV[pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.pos) + tid] = (h16) ((double) vx * (double) vf);
+        KV[kb + tid] = (h16) ((double) kx * (double) kf);
+        KV[vb + tid] = (h16) ((double) vx * (double) vf);
+#endif
     }
     float sink[3];
     for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
@@ -163,11 +174,22 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
+#ifdef KV8
+            const kv_t * krow = KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p);
+            const p_c4 * kr = (const p_c4 *) (krow + pp * 32);
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = mk_v4f(mk_v4c(kr[c]));
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+            const float ks = kv_vscale(krow);
+            for (int h = 0; h < 3; h++) acc[h] *= ks;
+#else
             const v4h * kr = (const v4h *) (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p) + pp * 32);
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(kr[c]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
+#endif
         }
         const uint d = a.pos - p;
         if (d < EXT) {
@@ -187,13 +209,21 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             m[h] = mx;
             o[h] *= sc_[h];
         }
+#ifdef KV8
+        { const float vsc = (p == a.pos) ? 1.0f : kv_vscale(KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p)); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
+#endif
 
         // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
         v4f vv[8];
         #pragma unroll
         for (int q = 0; q < 8; q++) {
             const uint jq = min(jb + (uint) q, j1 - 1);
-            vv[q] = mk_v4f(*(const v4h *) (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.first_pos + jq) + lane * 4));
+            const ulong vr = pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.first_pos + jq) + lane * 4;
+#ifdef KV8
+            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) (KV + vr)));
+#else
+            vv[q] = mk_v4f(*(const v4h *) (KV + vr));
+#endif
         }
         for (ushort q = 0; q < 8; q++) {
             const uint jq = jb + q;
@@ -324,7 +354,11 @@ __device__ __forceinline__ void k_kvprep_paged_b_impl(const uchar * PB, float * 
     const uint pid = pt[pg_index(page, pa.pt_wrap)];
     const ulong base = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
 #ifdef KV8
-#error "paged K/V is fp16-only (the engine refuses --kv8 with INK_PAGED_KV)"
+    // the same code, scale and quantisation as k_kvprep_b's row (src/kernels.hip)
+    const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+    const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+    KV[base + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
+    KV[base + NKV * (KV_PAGE * HD) + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
 #else
     KV[base + tid] = h16(k);
     KV[base + NKV * (KV_PAGE * HD) + tid] = h16(v);
@@ -414,7 +448,5 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
     PtSetArgs & a = *(PtSetArgs *) __b5;
     pt[a.idx] = a.pid;
 }
-
-#endif // !KV8
 
 #endif

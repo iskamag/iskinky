@@ -60,7 +60,9 @@ __device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBAr
         const uint idx = (uint) ((int) p - a.kpos0);
         int4 k, v;
 #ifdef KV8
-        const kv_t * kr = KV + a.k_base + (g * a.cap + idx) * HD, * vr = KV + a.v_base + (g * a.cap + idx) * HD;
+        // an 8-bit row is HD bytes with the scale in its first eight; the paged pools only change the address
+        const kv_t * kr = pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD;
+        const kv_t * vr = pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD;
         const float kf = kv_vscale(kr), vf = kv_vscale(vr);
         #pragma unroll
         for (int w = 0; w < 2; w++) {
