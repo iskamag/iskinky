@@ -118,9 +118,17 @@ Two things learned the hard way and worth keeping:
 * **`PKC8=32`** for the int8 gate+up staging (175 vs 160 ms).
 * **Smaller `k_attn_b` LDS (`AT_NK=16`)** lost 1030 vs 1297 tok/s prefill: the extra resident block did not pay
   for the extra key passes.
-* **Folding `k_mix` into the router**, a router collector, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor
-  for attention, HIP graphs (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant
-  (contrasts against a state the model never emits, and moves a gate at alpha 0.5).
+* **Folding `k_mix` into the matvec that consumes it** (router, and `ctrl_dec`'s controller for the 36 loop
+  executions): implemented as `k_mv_mix` (`INK_FUSE_MIX=1`), bit-identical, and **neutral**. The mix is 13.9 us
+  and the matvec 11-13 us and they are dependency-chained, so the fused kernel is mix+matvec (24.9-29.8 us) against
+  13.9 + launch gap + 12.6 = ~31 us: 48 launches fewer, ~0.05 ms/token. Rejected as a default. What did work was
+  the dot's inner shape: `dot_q8_0_w` blocks-outer (one activation block, `NR` independent row fetches in flight;
+  +105 us on `qkv`, ~35 on `wo`) and `#pragma unroll 2` on the Q8_0 and bf16 block loops (router -43 us, the two
+  controller shapes -111 us), +1.1 tok/s decode, bit-identical.
+* **A router collector**, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor for attention, HIP graphs
+  (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant (contrasts against a state the
+  model never emits, and moves a gate at alpha 0.5). `k_mv` 2 rows/wave for the Q8_0 segments was re-tested with
+  the blocks-outer dot: still worse (61.2/60.1 vs 62.5/61.4), and so was 8 (60.2/57.2) and `unroll 3/4` (57.6/56.1).
 * **`inkling prof`** was deleted: it submits 15 command buffers before waiting for any, so each buffer's span is
   not its own work (168 ms for a 15.7 ms step), and it charges classes with work they do not do.
 
