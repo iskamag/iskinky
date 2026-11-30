@@ -510,3 +510,34 @@ extern "C" __global__ void k_loopcd_cs(void * __b0, void * __b1, void * __b2, vo
     if (gid >= a.n) return;
     if (a.dir) CS[a.off + gid] = BAK[gid]; else BAK[gid] = CS[a.off + gid];
 }
+
+// --loop-cd on the prefill path: the snapshot of its last token lives in the prefill arena as the last row
+// of a per-token vector, so the contrast tail (which runs the decode path) needs it gathered into a decode
+// vector first. n = E floats.
+struct RowCopyArgs { uint dst, src, n, pad; };
+
+extern "C" __global__ void k_loopcd_row(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    const RowCopyArgs & a = *(const RowCopyArgs *)__b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < a.n) A[a.dst + i] = A[a.src + i];
+}
+
+// The prefill's last token has already written its K/V (and advanced the conv state) by the time the
+// contrast tail can run -- the tail slots' keys for the earlier tokens of the chunk only exist once the
+// real tail has run. So the tail slots' K/V row at that position is saved and put back around the
+// contrast tail, exactly like the conv state. One table entry is a (slot, K or V) pair; the row of one kv
+// group is `nu` uints, and the groups are `stride` uints apart (cap * HD kv_t elements). dir = 0 saves,
+// dir = 1 restores; the KV buffer is bound where a kernel normally finds it (slot 3), the backup in slot 8.
+struct KvBakArgs { uint n, dir, stride, nu; uint src[12]; uint dst[12]; };
+
+extern "C" __global__ void k_loopcd_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                       void * __b6, void * __b7, void * __b8) {
+    const KvBakArgs & a = *(const KvBakArgs *)__b5;
+    uint * KV = (uint *)__b3;
+    uint * BAK = (uint *)__b8;
+    const uint e = blockIdx.y, g = blockIdx.x, i = threadIdx.x;
+    if (e >= a.n || i >= a.nu) return;
+    const uint s = a.src[e] + g * a.stride + i, d = a.dst[e] + g * a.nu + i;
+    if (a.dir) KV[s] = BAK[d]; else BAK[d] = KV[s];
+}

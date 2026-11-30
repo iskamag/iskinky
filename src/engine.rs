@@ -117,7 +117,7 @@ pub const KERNELS: &[&str] = &[
     "k_copy_prefix_kv", "k_copy_kv_to_paged", "k_broadcast_cs", "k_zero_cs_slots",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_out_mix_gather",
     "k_plora_merge_pb", "k_plora_lin_a", "k_plora_lin_b", "k_postconv_dec",
-    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd", "k_loopcd_cs",
+    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv",
     "k_plora_moe_a13_pf", "k_moe_sg8_lora", "k_moe_sg4_lora", "k_plora_moe_a2_pf", "k_plora_moe_b2_pf",
     "k_moe_route6", "k_moe_dir_gu_dyn4", "k_moe_dir_gu_dyn8", "k_moe_dir_dn_dyn4", "k_moe_dir_dn_dyn8",
     "k_moe_sg2", "k_moe_sg1",
@@ -173,6 +173,12 @@ struct LoopCdArgs { dst: u32, early: u32, n: u32, a: f32, pad: [u32; 3] }
 /// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
+/// --loop-cd (prefill): one float row gathered out of a per-token vector into a decode vector
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
+/// --loop-cd (prefill): the tail slots' K/V row at the prefill's last position, saved and restored
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 12], dst: [u32; 12] }
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
@@ -471,6 +477,8 @@ pub struct Engine {
     pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
     /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
     cs_bak: Buf,
+    /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
+    kv_bak: Buf,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -634,6 +642,9 @@ impl Engine {
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
         let cs_bak = gpu.buffer((N_PHYS - LOOP_END) * NCH * 3 * 4);
+        // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
+        // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
+        let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -691,7 +702,7 @@ impl Engine {
             // the prefill's last layer computes only its tail rows (dev probes clear this)
             tail: std::cell::Cell::new(true),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak,
+            loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
         };
@@ -2000,11 +2011,7 @@ impl Engine {
     /// read a history that had been advanced twice).
     fn contrast_logits(&self, cx: &mut Cx, pos: usize, cur: usize, blocks: &[usize], prelude: usize) {
         assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
-        let slot = (NCH * 3) as u32;                                  // conv-state floats per K/V slot
-        let (off, n) = ((LOOP_END as u32) * slot, ((N_PHYS - LOOP_END) as u32) * slot);
-        let grid = ((n as usize).div_ceil(256), 1, 1);
-        cx.e.buf(&self.cs_bak, 0, 8);
-        self.go(&cx.e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, grid, 256);
+        self.cs_bak(&cx.e, 0);
         // `prelude` is pinned: passes after this one still feed it to their layers, and the scheduler is
         // the same round-robin pool the step's own layers draw their temporaries from
         let (mut early, pinned) = (cur, [prelude]);
@@ -2012,9 +2019,72 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
         self.output_logits(&cx.e, early, &st, self.ar.logits2);
-        cx.e.buf(&self.cs_bak, 0, 8);
-        self.go(&cx.e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 1, pad: 0 }, grid, 256);
-        cx.e.unbind(8);
+        self.cs_bak(&cx.e, 1);
+    }
+
+    /// --loop-cd at the prefill's last position: the gathered snapshot through the tail, into `logits2`.
+    /// Unlike the decode path this runs *after* the real tail, because the tail slots' keys for the earlier
+    /// tokens of the chunk exist only then -- so both the K/V row at this position and the conv state are
+    /// already written and have to be saved and put back around the contrast.
+    fn prefill_contrast(&self, cx: &mut Cx, pos: usize, dv: &[usize]) {
+        assert!(!self.tier_on(), "--loop-cd cannot be combined with --kv-disk");
+        let (blocks, cur) = dv.split_at(dv.len() - 1);
+        self.cs_bak(&cx.e, 0);
+        self.kv_row_bak(&cx.e, pos, 0);
+        let (mut early, mut st) = (cur[0], blocks.to_vec());
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        // the prefill does not use the upload counter (`done`); the decode path derives arena offsets from
+        // it, so start it at zero and hand it back untouched
+        let saved = self.done.replace(0);
+        for ip in LOOP_END..N_PHYS { early = self.layer(cx, pos, ip, ip, early, &mut st, None, &mut va, dv); }
+        self.done.set(saved);
+        self.output_logits(&cx.e, early, &st, self.ar.logits2);
+        self.kv_row_bak(&cx.e, pos, 1);
+        self.cs_bak(&cx.e, 1);
+    }
+
+    /// --loop-cd: the six tail slots' conv state, out to `cs_bak` (dir 0) or back (dir 1)
+    fn cs_bak(&self, e: &Enc, dir: u32) {
+        let slot = (NCH * 3) as u32;                                  // conv-state floats per K/V slot
+        let (off, n) = ((LOOP_END as u32) * slot, ((N_PHYS - LOOP_END) as u32) * slot);
+        e.buf(&self.cs_bak, 0, 8);
+        self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
+    }
+
+    /// --loop-cd on the prefill path: the tail slots' K/V row at `pos`, out to `kv_bak` (dir 0) or back
+    /// (dir 1). One table entry per (slot, K or V); the sliding-window slots and the full-attention slots
+    /// live in different buffers, so they are two dispatches with an entry each per slot.
+    fn kv_row_bak(&self, e: &Enc, pos: usize, dir: u32) {
+        let nu = (HD * self.kvb / 4) as u32;                          // uints per kv row (128 halves / 4)
+        for (swa, half) in [(true, 0usize), (false, 12 * NKV * nu as usize)] {
+            let mut a = KvBakArgs { dir, nu, ..Default::default() };
+            let mut owner = None;
+            for slot in LOOP_END..N_PHYS {
+                if self.slot_kind[slot].0 != swa { continue; }
+                let (kb, vb, cap) = self.kv_slot(slot);
+                let idx = if swa { pos % cap as usize } else { pos };
+                // the engine's K/V offsets are in cache elements (kvb bytes each); the copy kernel works in
+                // uints, and HD * kvb is a multiple of four for both cache element sizes
+                let row = ((idx * HD) * self.kvb / 4) as u32;         // uint offset of group 0's row
+                a.stride = (cap as usize * HD * self.kvb / 4) as u32;
+                for base in [kb, vb] {
+                    let n = a.n as usize;
+                    a.src[n] = base * self.kvb as u32 / 4 + row;
+                    a.dst[n] = (half + n * NKV * nu as usize) as u32;
+                    a.n += 1;
+                }
+                owner = Some(swa);
+            }
+            let Some(swa) = owner else { continue };
+            assert!(a.n as usize <= 12);
+            let buf = if swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
+            e.buf(&buf, 0, 3);
+            e.buf(&self.kv_bak, 0, 8);
+            self.go(e, C_LOOPCD, "k_loopcd_kv", &a, (NKV, a.n as usize, 1), 64);
+            e.unbind(8);
+            drop(buf);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2417,8 +2487,14 @@ impl Engine {
     pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
-        let e = Enc::new(cb);
+        let mut e = Enc::new(cb);
         self.bind(&e);
+        // --loop-cd: the same contrast for the last position of the chunk, i.e. for the token a prefill
+        // hands to the generation loop (the one a user looks at first)
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = logits && alpha != 0.0;
+        let mut snap: Option<Vec<usize>> = None;
         let b = self.ba.get();
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, ty: self.tok_embd.ty, eps: self.eps };
@@ -2441,8 +2517,29 @@ impl Engine {
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
+            // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
+            // contrast tail cannot run here: the tail slots' keys for the earlier tokens of the chunk only
+            // exist once the real tail has run, so it runs at the end of the chunk on this snapshot.
+            if cd && pass == cd_pass {
+                let last = ((t - 1) * E) as u32;
+                let mut va2 = VecAlloc { next: 1, n: N_VEC };
+                let mut dv: Vec<usize> = Vec::new();
+                for &v in blocks.iter().chain(std::iter::once(&cur)) {
+                    let d = va2.alloc(&dv);
+                    dv.push(d);
+                    let a = RowCopyArgs { dst: Arena::vec(d), src: b.vec(v) + last, n: E as u32, pad: 0 };
+                    self.go(&e, C_LOOPCD, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
+                }
+                snap = Some(dv);
+            }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        if let Some(dv) = snap {
+            let mut cx = Cx { e, cb: None };
+            self.prefill_contrast(&mut cx, p0 + t - 1, &dv);
+            e = cx.e;
+            self.bind(&e);
+        }
         if logits {
             let ar = self.ar;
             let last = ((t - 1) * E) as u32;
@@ -2451,6 +2548,10 @@ impl Engine {
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
             self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            if cd {
+                let a = LoopCdArgs { dst: ar.logits, early: ar.logits2, n: self.n_vocab as u32, a: alpha, pad: [0; 3] };
+                self.go(&e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
+            }
             if argmax {
                 let nparts = 128u32;
                 let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
