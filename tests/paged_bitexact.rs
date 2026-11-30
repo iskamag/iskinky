@@ -52,38 +52,30 @@ fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize) -> (V
     let tk = Tokenizer::load(&eng.g);
     let mut s = Session::new(&eng, &tk);
     let first = s.prefill(prompt);
+    let _first = first;
     let mut out = vec![eng.logits().to_vec()];
     let mut fed = Vec::with_capacity(steps);
-    let mut tok = first;
     for i in 0..steps {
         let t = match feed { Some(f) => f[i], None => eng.logits().iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32 };
         fed.push(t);
         eng.set_tokens(s.n_past, &[t]);
         eng.step(s.n_past, true, false).waitUntilCompleted();
         s.n_past += 1;
-        tok = t;
         out.push(eng.logits().to_vec());
     }
-    let _ = tok;
     let rows: Vec<(Vec<u16>, Vec<u16>)> = (0..N_SLOT).map(|sl| kv_row(&eng, sl, prompt.len())).collect();
     let bytes = eng.kv_bytes();
     (out, fed, rows, bytes)
 }
 
-fn lse(v: &[f32]) -> f32 { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() }
-
 fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     let mut worst = 0f32;
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
         assert_eq!(x.len(), y.len());
-        let (lx, ly) = (lse(x), lse(y));
+        // bit equality implies KLD 0; the max abs difference is what a near miss shows
         let mut step = 0f32;
         for (&p, &q) in x.iter().zip(y) {
-            if p.to_bits() != q.to_bits() {
-                step = step.max((p - q).abs());
-                if p != q { let _ = ((p - lx).exp() as f64) * (((p - lx) - (q - ly)) as f64); }
-                worst = worst.max((p - q).abs());
-            }
+            if p.to_bits() != q.to_bits() { step = step.max((p - q).abs()); worst = worst.max(step); }
         }
         println!("  step {i}: max abs diff {step:e}");
     }
@@ -171,11 +163,10 @@ fn case(ctx: usize, n_prompt: usize, steps: usize, path: &str) {
 #[test]
 #[ignore]
 fn paged_decode_is_bit_identical() {
-    if let Ok(role) = std::env::var("PAGED_TEST_ROLE") {
+    if let Ok(_role) = std::env::var("PAGED_TEST_ROLE") {
         let envn = |k: &str, d: usize| std::env::var(k).map(|v| v.parse().unwrap()).unwrap_or(d);
         let ctx = envn("PAGED_TEST_CTX", 1024);
         case(ctx, envn("PAGED_TEST_NS", 100), envn("PAGED_TEST_STEPS", 8), &std::env::var("PAGED_TEST_FILE").unwrap());
-        let _ = role;
         return;
     }
     let dir = std::env::temp_dir();
