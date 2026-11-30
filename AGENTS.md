@@ -1,6 +1,6 @@
 # AGENTS
 
-- Read `ROCM.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` before changing anything.
+- Read `ROCM.md`, `docs/roadmap.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` first.
 - Target file: IQ4_XS. Never benchmark the Q4_K_M file unless asked.
 - Work in the `ink` container (`/w/erisinky`, models at `/models`); one GPU job at a time, `flock /tmp/inkling-gpu.lock`, kill leftovers.
 - Never edit generated `src/kernels.hip`; regenerate with `python3 hip/gen.py ...` and require `git diff --exit-code src/kernels.hip`.

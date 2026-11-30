@@ -98,3 +98,15 @@ read their keys) and copies only the final window into pages after each chunk.
 - `paged_bytes()` matches the layout table; dense buffers shrink after ingest.
 - `hip/gemmtest/pagedtest.hip`: addressing, paged-vs-dense attention (bit-identical), ingest/copy
   round trip, CS snapshot/restore, relocation/repair.
+
+## Sources
+
+- Dense KV layout, `kv_slot`, `reserve`, decode/prefill: [engine.rs](../src/engine.rs).
+- Metal paged pool/page tables and paged attention: [batch.rs](../src/batch.rs),
+  [batch.metal](../src/batch.metal).
+- Zero-RoPE paste and master/diff sharing: [kv_share.rs](../src/kv_share.rs).
+- Radix prefix table and WHT-KV4: [kv256k.rs](../src/kv256k.rs).
+- Decode attention and prefill attention: [hip_attn.hip](../src/hip_attn.hip).
+- K/V prep, conv state, post-conv: [kernels.hip](../src/kernels.hip).
+- Session pipeline: [session.rs](../src/session.rs).
+- Roadmap index and external links: [roadmap.md](roadmap.md).

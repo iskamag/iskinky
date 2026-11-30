@@ -4,6 +4,9 @@ Living notes for the ROCm port. No benchmark tables: numbers live in commit mess
 `ROCM.md`'s measurement method section. This file records model semantics, external references,
 design decisions and traps that do not change with the next kernel.
 
+Implementation plans: [roadmap.md](roadmap.md) (index), [paged-kv.md](paged-kv.md),
+[parallelism.md](parallelism.md), [specdec.md](specdec.md).
+
 ## Model facts
 
 - `inkling2_loop`: 24 physical layers, 48 layer applications. Layers 0-5 run once, 6-17 run three
@@ -139,6 +142,20 @@ Two targets, sharing the paged-KV foundation:
 7. **fp16 router/controller PB**: small decode win, useful base for the parallel paths.
 
 Measured-and-rejected work stays in `ROCM.md`; do not re-litigate it without a new measurement.
+
+## Source map
+
+- Model/engine/loop/KV/session: [engine.rs](../src/engine.rs), [session.rs](../src/session.rs).
+- Decode/prefill kernels: [hip_dec.hip](../src/hip_dec.hip), [hip_attn.hip](../src/hip_attn.hip),
+  [hip_gemm.hip](../src/hip_gemm.hip), [kernels.hip](../src/kernels.hip).
+- Paged/shared/compressed Metal reference: [batch.rs](../src/batch.rs),
+  [batch.metal](../src/batch.metal), [kv_share.rs](../src/kv_share.rs),
+  [kv256k.rs](../src/kv256k.rs).
+- Offload: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs),
+  [offload.rs](../src/offload.rs).
+- Harness/gate: [iq4test.hip](../hip/gemmtest/iq4test.hip), `ref/iq4xs-gate.md`,
+  `ref/routes/{a,b,c}.txt`.
+- Full source map and external links: [roadmap.md](roadmap.md#source-map).
 
 ## References
 
