@@ -884,8 +884,8 @@ int main(int argc, char ** argv) {
     printf("\nexperts\n");
     ok &= test_moe_gu(23);                   // IQ4_XS gate+up
     ok &= test_moe_gu(12);                   // Q4_K regression partner
-    ok &= test_moe_down(20, 4, 0);           // IQ4_NL, INK_DN_I8=1: 4 rows/wave + int8 activations
-    ok &= test_moe_down(20, 4, 1);           // IQ4_NL, the in-situ default: 4 rows/wave + fp32 activations
+    ok &= test_moe_down(20, 4, 0);           // IQ4_NL, the in-situ default: 4 rows/wave + int8 activations
+    ok &= test_moe_down(20, 4, 1);           // IQ4_NL: 4 rows/wave + fp32 activations
     ok &= test_moe_down(20, 8, 1);           // IQ4_NL, INK_STRICT_PARITY: 8 rows/wave + fp32 activations
     ok &= test_moe_down(20, 8, 0);           // IQ4_NL, 8 rows/wave + int8 activations
     printf("\nint8 prefill GEMM (k_quant8 + k_gemm_q / k_moe_gemm_q)\n");

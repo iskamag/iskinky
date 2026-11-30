@@ -10,3 +10,21 @@
 hip/gemmtest/iq4
 
 kldref/
+# hip harness binaries: `hipcc -o <stem> <stem>.hip` in hip/gemmtest (their .hip sources are tracked);
+# iq4 comes from iq4test.hip, which is named differently on purpose
+hip/gemmtest/argmax
+hip/gemmtest/dec
+hip/gemmtest/dec_base.gen
+hip/gemmtest/hip_gemm_old
+hip/gemmtest/moe
+hip/gemmtest/moe2
+hip/gemmtest/probe
+hip/gemmtest/probe2
+hip/gemmtest/rb2
+hip/gemmtest/rb3
+hip/gemmtest/rb4
+hip/gemmtest/rocblas
+hip/gemmtest/test
+# hip/prefillbench's build products (that harness lives on the prefill branch; ignored here too)
+hip/prefillbench/pb_gemm
+hip/prefillbench/pb_peak
