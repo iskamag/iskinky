@@ -544,21 +544,26 @@ __device__ __forceinline__ void dnstage_xh(DnStage & S, uint tid, const h16 * xh
     }
 }
 
-// PNP rows x 4 columns per lane, every reduction in-lane, one LDS read per operand per kstep
+// PNP rows x NCOL columns per lane, every reduction in-lane, one LDS read per operand per kstep.
+// NCOL is the number of the lane's PMQ-strided column groups that hold a live assignment: v_perm has to
+// run on the whole 32-column tile (the staged columns past `live` are zeros), and a lane whose columns
+// are dead would still burn the same fdot2s. The behaviour is uniform per warp (live, not the lane,
+// decides NCOL), so the branch costs one predicate.
+template <int NCOL>
 __device__ __forceinline__ void dngemm_tile(const DnStage & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
     const int4 * wp = S.w + nloc0;
     const int4 * ap = S.a + mloc0;
     #pragma unroll
     for (int ks = 0; ks < DNKCS; ks++) {
-        int4 wv[PNP], av[4];
+        int4 wv[PNP], av[NCOL];
         #pragma unroll
         for (int i = 0; i < PNP; i++) wv[i] = wp[ks * DNROW + PNQ * i];
         #pragma unroll
-        for (int j = 0; j < 4; j++) av[j] = ap[ks * PNCOL + PMQ * j];
+        for (int j = 0; j < NCOL; j++) av[j] = ap[ks * PNCOL + PMQ * j];
         #pragma unroll
         for (int i = 0; i < PNP; i++)
             #pragma unroll
-            for (int j = 0; j < 4; j++) {
+            for (int j = 0; j < NCOL; j++) {
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].x, *(const v2h *) &av[j].x, acc[i][j]);
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].y, *(const v2h *) &av[j].y, acc[i][j]);
                 acc[i][j] = fdot2(*(const v2h *) &wv[i].z, *(const v2h *) &av[j].z, acc[i][j]);
@@ -566,6 +571,9 @@ __device__ __forceinline__ void dngemm_tile(const DnStage & S, uint nloc0, uint 
             }
     }
 }
+
+// number of the lane's column groups (columns mloc0 + PMQ*j) that hold a live assignment
+__device__ __forceinline__ uint dngroups(uint live) { return (live + PMQ - 1) / PMQ > 4 ? 4 : (live + PMQ - 1) / PMQ; }
 
 extern "C" __global__ void __launch_bounds__(DNPT) k_moe_down_p(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *) __b2;
@@ -597,7 +605,13 @@ extern "C" __global__ void __launch_bounds__(DNPT) k_moe_down_p(void * __b0, voi
         if (XH) dnstage_xh(S, tid, XH, a.K, k0, live, perm, as0);
         else pstage_x(S.a, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
-        if (mloc0 < live) dngemm_tile(S, nloc0, mloc0, acc);
+        if (mloc0 < live) {
+            const uint g = dngroups(live);
+            if (g >= 4) dngemm_tile<4>(S, nloc0, mloc0, acc);
+            else if (g == 3) dngemm_tile<3>(S, nloc0, mloc0, acc);
+            else if (g == 2) dngemm_tile<2>(S, nloc0, mloc0, acc);
+            else dngemm_tile<1>(S, nloc0, mloc0, acc);
+        }
         __syncthreads();
     }
 
@@ -1170,6 +1184,60 @@ struct PfStage9 {
     float xd[PBLK * PNCOL];                       /* per-32-block activation scales */
 };
 
+// the gate+up sdot4 loop for NCOL live column groups of this lane (see dngemm_tile for why NCOL).
+// NC is the stage's column count (32 for q9, 64 for q10). The four waves' lanes each own PNP2 gate rows
+// and the PNP2 up rows that pair with them.
+template <int NCOL, uint NC, class St>
+__device__ __forceinline__ void gu_tile(St & S, uint nloc0, uint mloc0, uint half, float accg[PNP2][4], float accu[PNP2][4]) {
+    #pragma unroll
+    for (int blk = 0; blk < PBLK; blk++) {
+        int ig[PNP2][NCOL], iu[PNP2][NCOL];
+        #pragma unroll
+        for (int i = 0; i < PNP2; i++) for (int j = 0; j < NCOL; j++) { ig[i][j] = 0; iu[i][j] = 0; }
+        #pragma unroll
+        for (int d = 0; d < 8; d++) {
+            int av[NCOL];
+            #pragma unroll
+            for (int j = 0; j < NCOL; j++) av[j] = S.a[(blk * 8 + d) * NC + mloc0 + PMQ * j];
+            #pragma unroll
+            for (int i = 0; i < PNP2; i++) {
+                const int wg = S.w[(blk * 8 + d) * PNROW + nloc0 + PNQ * i];
+                const int wu = S.w[(blk * 8 + d) * PNROW + half + nloc0 + PNQ * i];
+                #pragma unroll
+                for (int j = 0; j < NCOL; j++) {
+                    ig[i][j] = sdot4i(wg, av[j], ig[i][j]);
+                    iu[i][j] = sdot4i(wu, av[j], iu[i][j]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < PNP2; i++) {
+            const float wdg = S.wd[blk * PNROW + nloc0 + PNQ * i];
+            const float wdu = S.wd[blk * PNROW + half + nloc0 + PNQ * i];
+            #pragma unroll
+            for (int j = 0; j < NCOL; j++) {
+                const float xd = S.xd[blk * NC + mloc0 + PMQ * j];
+                accg[i][j] += (float) ig[i][j] * wdg * xd;
+                accu[i][j] += (float) iu[i][j] * wdu * xd;
+            }
+        }
+    }
+}
+
+// the lane's column groups that hold a live assignment, clamped to the four the tile has
+__device__ __forceinline__ uint cgroups(uint live) { return live >= 4 * PMQ ? 4 : (live + PMQ - 1) / PMQ; }
+
+// dispatch the tile on the live column count: the branch is uniform across the block
+template <uint NC, class St>
+__device__ __forceinline__ void gu_tile_live(St & S, uint nloc0, uint mloc0, uint half, uint live,
+                                             float accg[PNP2][4], float accu[PNP2][4]) {
+    const uint g = cgroups(live);
+    if (g >= 4) gu_tile<4, NC>(S, nloc0, mloc0, half, accg, accu);
+    else if (g == 3) gu_tile<3, NC>(S, nloc0, mloc0, half, accg, accu);
+    else if (g == 2) gu_tile<2, NC>(S, nloc0, mloc0, half, accg, accu);
+    else gu_tile<1, NC>(S, nloc0, mloc0, half, accg, accu);
+}
+
 // ----------------------------------------------------------------------------- k_moe_gemm_q9 (gate+up)
 // The same tile, tile list, grid and arithmetic as k_moe_gemm_q8 (each output is the same int32 block
 // sums scaled in the same order, so the results are bit-identical), with two changes to where the work
@@ -1212,41 +1280,7 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q9(void * __b0, void
         pstage_w8(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
         pstage_x8(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
-        if (mloc0 < live) {
-            #pragma unroll
-            for (int blk = 0; blk < PBLK; blk++) {
-                int ig[PNP2][4], iu[PNP2][4];
-                #pragma unroll
-                for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { ig[i][j] = 0; iu[i][j] = 0; }
-                #pragma unroll
-                for (int d = 0; d < 8; d++) {
-                    int av[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; j++) av[j] = S.a[(blk * 8 + d) * PNCOL + mloc0 + PMQ * j];
-                    #pragma unroll
-                    for (int i = 0; i < PNP2; i++) {
-                        const int wg = S.w[(blk * 8 + d) * PNROW + rloc + PNQ * i];
-                        const int wu = S.w[(blk * 8 + d) * PNROW + half + rloc + PNQ * i];
-                        #pragma unroll
-                        for (int j = 0; j < 4; j++) {
-                            ig[i][j] = sdot4i(wg, av[j], ig[i][j]);
-                            iu[i][j] = sdot4i(wu, av[j], iu[i][j]);
-                        }
-                    }
-                }
-                #pragma unroll
-                for (int i = 0; i < PNP2; i++) {
-                    const float wdg = S.wd[blk * PNROW + rloc + PNQ * i];
-                    const float wdu = S.wd[blk * PNROW + half + rloc + PNQ * i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        const float xd = S.xd[blk * PNCOL + mloc0 + PMQ * j];
-                        accg[i][j] += (float) ig[i][j] * wdg * xd;
-                        accu[i][j] += (float) iu[i][j] * wdu * xd;
-                    }
-                }
-            }
-        }
+        if (mloc0 < live) gu_tile_live<PNCOL>(S, rloc, mloc0, half, live, accg, accu);
         __syncthreads();
     }
 
@@ -1383,39 +1417,10 @@ extern "C" __global__ void __launch_bounds__(PT10) k_moe_gemm_q10(void * __b0, v
         pstage_x10(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
         if (mloc0 < live) {
-            #pragma unroll
-            for (int blk = 0; blk < PBLK; blk++) {
-                int ig[PNP2][4], iu[PNP2][4];
-                #pragma unroll
-                for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { ig[i][j] = 0; iu[i][j] = 0; }
-                #pragma unroll
-                for (int d = 0; d < 8; d++) {
-                    int av[4];
-                    #pragma unroll
-                    for (int j = 0; j < 4; j++) av[j] = S.a[(blk * 8 + d) * PC10 + mloc0 + PMQ * j];
-                    #pragma unroll
-                    for (int i = 0; i < PNP2; i++) {
-                        const int wg = S.w[(blk * 8 + d) * PNROW + rloc + PNQ * i];
-                        const int wu = S.w[(blk * 8 + d) * PNROW + half + rloc + PNQ * i];
-                        #pragma unroll
-                        for (int j = 0; j < 4; j++) {
-                            ig[i][j] = sdot4i(wg, av[j], ig[i][j]);
-                            iu[i][j] = sdot4i(wu, av[j], iu[i][j]);
-                        }
-                    }
-                }
-                #pragma unroll
-                for (int i = 0; i < PNP2; i++) {
-                    const float wdg = S.wd[blk * PNROW + rloc + PNQ * i];
-                    const float wdu = S.wd[blk * PNROW + half + rloc + PNQ * i];
-                    #pragma unroll
-                    for (int j = 0; j < 4; j++) {
-                        const float xd = S.xd[blk * PC10 + mloc0 + PMQ * j];
-                        accg[i][j] += (float) ig[i][j] * wdg * xd;
-                        accu[i][j] += (float) iu[i][j] * wdu * xd;
-                    }
-                }
-            }
+            // this wave's half of the 64 columns: live only while the half has assignments
+            const uint h0 = (wave >> 2) * 32;
+            const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
+            gu_tile_live<PC10>(S, rloc, mloc0, half, livh, accg, accu);
         }
         __syncthreads();
     }

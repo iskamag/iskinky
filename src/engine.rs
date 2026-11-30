@@ -55,6 +55,7 @@ pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
 ///
 /// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
 /// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
+///
 pub fn strict_parity() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
@@ -1945,15 +1946,10 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card.
-            // A Q8_0 segment also stages its activation vector as int8 once per workgroup, so 4 rows/wave
-            // amortises that staging over twice the rows of the 2-row setting the Q4_K segments use
-            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
-            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card, a Q8_0
-            // segment also stages its activation vector as int8 once per workgroup so 4 rows/wave amortises
-            // that over twice the rows of the 2-row setting, and a wide segment fills it either way
-            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
-            let nr: u32 = if strict { 8 }
+            // rows per wave (hip_dec.hip): a Q8_0 segment stages its activation vector as int8 once per
+            // workgroup, so it wants more rows per wave than the Q4_K segments; a short segment wants enough
+            // workgroups to fill the card. All measured on the IQ4_XS file (4 wins over 2 and 8).
+            let nr: u32 = if strict { 0 }
                 else if s.wtype == T_Q8_0 || s.wtype == T_BF16 { 4 }
                 else if s.nrows >= 16384 { 8 }
                 else { 2 };
