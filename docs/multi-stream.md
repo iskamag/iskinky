@@ -1,7 +1,7 @@
 # Multi-stream serving -- Phase 3 design
 
-Status: Phase 3a (per-sequence state) merged; Phase 3a' (drop the dense SWA prefill ring) is next.
-Builds on the merged paged-KV foundation (`docs/paged-kv.md`).
+Status: Phase 3a (per-sequence state) and 3a' (page-direct sliding-window prefill) merged; 3b
+(batched decode) is next. Builds on the merged paged-KV foundation (`docs/paged-kv.md`).
 
 ## Goal
 
@@ -14,9 +14,9 @@ owns the scheduler.
 - Batching pays through **weight sharing**, not linear scaling: the dense weights are read once per
   step and the expert union across sequences is sublinear in B. Measure aggregate throughput; do
   not promise B×.
-- fp16 pages allow B=4 at ~4K **only if the dense SWA prefill ring is dropped**. Without the ring,
-  the sliding-window prefill can use the paged attention kernel with an extended table (41-65
-  entries) and needs no new kernel. That is the highest-leverage single-stream change (3a').
+- The sliding-window prefill is page-direct: an extended table (`SWA_PAGES + chunk/32` entries)
+  holds the window plus the chunk, the existing paged attention kernel handles the window, and no
+  dense ring is needed. (3a', merged.)
 - A batched decode must be built from the **decode** kernels (`k_mv`, `k_moe_gu`, `k_moe_down`),
   not the int8 prefill consumers: the prefill path quantises activations and is not bit-identical
   to decode. Keeping per-token FMA order in batched twins preserves the bit-exact safety net.
@@ -123,9 +123,9 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats`.
   B=1 byte accounting are unchanged; `tests/paged_streams.rs` runs two streams on one engine.
   The activation arena and the logits buffer are still shared: a caller serializes one stream's
   prefill or decode step at a time (3b's batch path is what makes steps concurrent).
-2. **3a'** -- drop the dense SWA prefill ring; extend the SWA table and run SWA prefill page-direct
-  with the existing paged attention kernel. Acceptance: prefill bit-exact at 1K/4K/8K, chunks
-  256/1024; decode bit-exact; pool bytes drop by the ring.
+2. **3a'** -- merged. Dropped the dense SWA prefill ring; the SWA table covers the window plus the
+  chunk and prefill runs page-direct with the existing paged attention kernel. Prefill bit-exact at
+  1K/4K/8K, chunks 256/1024; decode bit-exact; no dense ring is allocated.
 3. **3b** -- B=2/4 independent sequences: batched decode twins, per-seq prefill (sequential),
   metadata buffers. Acceptance: 4x64 greedy bit-exact vs singles; measure scaling.
 4. **3c** -- scheduler/admission, packed prefill, GPU sampling. Acceptance: mixed prefill/decode

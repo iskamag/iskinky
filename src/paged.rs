@@ -17,6 +17,16 @@ use crate::metal::{Buf, Gpu};
 pub const KV_BLK: usize = 32;
 /// 32 visible pages + one slack page for a window that does not start on a page boundary
 pub const SWA_PAGES: usize = EXT.div_ceil(KV_BLK) + 1;
+/// sliding-window pages a sequence needs while a prefill chunk is in flight: the 33-page decode
+/// window plus the chunk's own pages (one attention dispatch reads its whole window and itself)
+pub fn swa_pages(chunk: usize) -> usize { SWA_PAGES + chunk.div_ceil(KV_BLK) }
+/// first/last logical page a prefill chunk's queries read: full attention from its first position,
+/// sliding-window from the oldest key of the first query's window
+pub fn prefill_range(kind: usize, p0: usize, t: usize) -> (usize, usize) {
+    let end = p0 + t;
+    let lo = if kind == 0 { (p0 + 1).saturating_sub(EXT) / KV_BLK } else { p0 / KV_BLK };
+    (lo, (end - 1) / KV_BLK)
+}
 pub const SWA_SLOTS: usize = 40;
 pub const FULL_SLOTS: usize = 8;
 /// kv_t elements per page per slot: K then V, NKV groups of 32 rows of HD
@@ -127,6 +137,16 @@ impl PageTable {
         self.dirty[0].push((idx as u32, pid));
         self.dirty[1].push((idx as u32, pid));
     }
+    /// clear a logical page's mapping on the host and return its pid. No device write: a retired
+    /// page is outside every live window, and its index is rewritten before a kernel reads it.
+    pub fn unset(&mut self, page: usize) -> Option<u32> {
+        let idx = self.index_of(page);
+        if self.page_of[idx] != page as i64 { return None; }
+        let pid = self.entries[idx];
+        self.entries[idx] = INVALID;
+        self.page_of[idx] = -1;
+        Some(pid)
+    }
     /// mark every mapping dirty in both parities (a prefill leaves entries both tables have not seen)
     pub fn mark_all(&mut self) {
         for (idx, &pid) in self.entries.iter().enumerate() {
@@ -162,24 +182,25 @@ pub struct PagedKv {
 pub fn table_bytes(n_swa_pages: usize, n_full_pages: usize) -> usize { (n_swa_pages + n_full_pages) * 4 * 2 }
 
 /// bytes `PagedKv::new` allocates, without touching the GPU. `n_swa`/`n_full` are slot counts;
-/// each of `n_seqs` sequences owns 33 sliding-window pages and `ceil(max_ctx/32)` full-attention
-/// pages, and a table for each kind.
-pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, kvb: usize) -> usize {
+/// each of `n_seqs` sequences owns `swa_pages` sliding-window pages and `ceil(max_ctx/32)`
+/// full-attention pages, and a table for each kind.
+pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize) -> usize {
     let pb = page_bytes(kvb);
-    let (swa_pages, full_pages) = (SWA_PAGES * n_seqs, max_ctx.div_ceil(KV_BLK) * n_seqs);
-    (n_swa * swa_pages + n_full * full_pages) * pb + table_bytes(swa_pages, full_pages)
+    let (sp, fp) = (swa_pages * n_seqs, max_ctx.div_ceil(KV_BLK) * n_seqs);
+    (n_swa * sp + n_full * fp) * pb + table_bytes(sp, fp)
 }
 
 impl PagedKv {
     /// allocate the two pools and one empty page table pair per sequence; the prefill fills them.
     /// `n_swa`/`n_full` are slot counts; the pools hold one set of pages per sequence.
-    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, kvb: usize) -> PagedKv {
+    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize) -> PagedKv {
         assert!(n_seqs > 0, "a paged pool needs at least one sequence");
+        assert!(swa_pages >= SWA_PAGES, "the sliding-window table must hold the whole window");
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        let swa = PageClass::new(gpu, n_swa, SWA_PAGES * n_seqs, kvb);
+        let swa = PageClass::new(gpu, n_swa, swa_pages * n_seqs, kvb);
         let full = PageClass::new(gpu, n_full, n_pages * n_seqs, kvb);
         let seqs = (0..n_seqs).map(|cs| SeqSlot {
-            swa: PageTable::new(gpu, vec![INVALID; SWA_PAGES], SWA_PAGES as u32),
+            swa: PageTable::new(gpu, vec![INVALID; swa_pages], swa_pages as u32),
             full: PageTable::new(gpu, vec![INVALID; n_pages], 0),
             last_page: [-1, -1], n_pos: 0, cs,
         }).collect();
@@ -206,26 +227,42 @@ impl PagedKv {
         self.seqs[seq].n_pos = 0;
     }
 
-    /// Map the pages a paged prefill chunk of `t` positions ending at `p0 + t` needs. Kind 1 (full
-    /// attention) maps every page of the chunk, because the chunk's queries read all of them. Kind 0
-    /// (sliding window) maps only the pages of the new final window: the chunk's attention runs on the
-    /// scratch path and the window is copied into these pages after the chunk. Chunks are page aligned
-    /// (`INK_CHUNK` is a multiple of 32), so pages are appended in order.
-    ///
-    /// A sliding-window page that leaves the window is released here, before the chunk's commit writes
-    /// the new pages; nothing reads a sliding-window page while a prefill chunk is encoded (history
-    /// comes from the dense window ring), so the reuse is safe.
+    pub fn free_pages(&self, kind: usize) -> usize {
+        if kind == 0 { self.swa.pages.free_count() } else { self.full.pages.free_count() }
+    }
+
+    /// pages of a prefill chunk's read range that are not mapped yet
+    pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
+        let (lo, hi) = prefill_range(kind, p0, t);
+        let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
+        (lo..=hi).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
+    }
+
+    /// release every logical page below `first_page`. Host table only: a retired page is outside the
+    /// live window, so no kernel reads its table index until a new page is set there. GPU idle.
+    pub fn retire_before(&mut self, seq: usize, kind: usize, first_page: usize) {
+        let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
+        let stale: Vec<usize> = (0..tab.len()).filter_map(|i| {
+            let pg = tab.page_of[i];
+            (pg >= 0 && (pg as usize) < first_page).then_some(pg as usize)
+        }).collect();
+        for pg in stale {
+            if let Some(pid) = self.table(seq, kind).unset(pg) {
+                self.class(kind).pages.release(pid);
+                self.freed += 1;
+            }
+        }
+    }
+
+    /// Map the pages a paged prefill chunk of `t` positions ending at `p0 + t` reads. Both kinds map
+    /// every page of their read range: the chunk's attention runs page-direct, so the sliding window
+    /// needs its history *and* the chunk's own pages live at once (`swa_pages`).
     ///
     /// Only the *configured* chunk size is page aligned; the last chunk of a prompt (and the start of a
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
     /// maps — its rows are then appended into the existing page.
     pub fn prepare_prefill(&mut self, seq: usize, kind: usize, p0: usize, t: usize) {
-        let end = p0 + t;
-        let (lo, hi) = if kind == 0 {
-            (end.saturating_sub(EXT) / KV_BLK, (end - 1) / KV_BLK)
-        } else {
-            (p0 / KV_BLK, (end - 1) / KV_BLK)
-        };
+        let (lo, hi) = prefill_range(kind, p0, t);
         for page in lo..=hi {
             let idx = self.table(seq, kind).index_of(page);
             let old = self.table(seq, kind).page_of[idx];
@@ -273,6 +310,14 @@ impl PagedKv {
             let pid = self.class(kind).alloc();
             self.table(seq, kind).set(page, pid);
             self.seqs[seq].last_page[kind] = page as i64;
+            // the decode window keeps SWA_PAGES pages; with the prefill table wider than that, retire
+            // the page that just left it (page - 33 is older than the previous step's window)
+            if kind == 0 && page >= SWA_PAGES {
+                if let Some(pid) = self.table(seq, kind).unset(page - SWA_PAGES) {
+                    self.class(kind).pages.release(pid);
+                    self.freed += 1;
+                }
+            }
         }
         self.seqs[seq].n_pos = pos + 1;
     }
@@ -353,14 +398,19 @@ mod tests {
         assert_eq!(page_bytes(1), 64 << 10);
         // 33 swa pages + 128 full pages at a 4K context, 40 + 8 slots
         for (kvb, pages) in [(2usize, 128usize << 10), (1, 64 << 10)] {
-            let b = pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, kvb);
+            let b = pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, SWA_PAGES, kvb);
             assert_eq!(b, 40 * 33 * pages + 8 * 128 * pages + (33 + 128) * 8);
         }
-        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, 2), 173_015_040 + 134_217_728 + 1288);
-        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, 1), (173_015_040 + 134_217_728) / 2 + 1288);
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, SWA_PAGES, 2), 173_015_040 + 134_217_728 + 1288);
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, SWA_PAGES, 1), (173_015_040 + 134_217_728) / 2 + 1288);
         // a second sequence doubles the pages and adds its own tables, nothing else
-        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 2, 2),
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 2, SWA_PAGES, 2),
             2 * (173_015_040 + 134_217_728) + 2 * 1288);
+        // a prefill needs the window plus the chunk's pages; 256 adds 8 pages per sequence
+        assert_eq!(swa_pages(256), 41);
+        assert_eq!(swa_pages(1024), 65);
+        assert_eq!(pool_bytes(4096, SWA_SLOTS, FULL_SLOTS, 1, 41, 2),
+            40 * 41 * (128 << 10) + 8 * 128 * (128 << 10) + (41 + 128) * 8);
         // one page id spans every slot of its kind: 2.5 MiB for the 40 sliding-window slots and 512 KiB
         // for the 8 full-attention slots in kv8 (double that in fp16)
         assert_eq!(SWA_SLOTS * page_bytes(1), 2_621_440);   // 2.5 MiB
