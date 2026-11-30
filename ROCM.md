@@ -289,3 +289,17 @@ layers by the MoE's 46 MB and lm_head's 380 MB.
 Getting to 60 tok/s therefore does not come from a smaller format: it comes from one that fits VRAM outright
 (zero tier -> the CPU branch disappears, -2.9 ms, and the cold reads shrink with the format). Done: the
 IQ4_XS file (`docs/iq4-xs-kernels.md`) is 14.03 GiB, zero tier, and measures 67 tok/s decode / 445 tok/s prefill.
+
+## Hand-written kernels
+
+Two kernels are hand-written and included by the generator (`hip/gen.py` injects the call sites and asserts
+its Metal anchors by name, so a regeneration cannot silently drop them):
+
+* `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, and the Q8_0 embedding row (see
+  `docs/iq4-xs-kernels.md`).
+* `src/hip_attn.hip` -- `k_attn_b`: fdot2 on the fp16 q/k already in LDS, 6 score registers + 24 value
+  accumulators per lane, K staged transposed and XOR-swizzled, two barriers per 32-key block, 27 KiB LDS / 96
+  VGPRs. Same slots, geometry and semantics (window, causal bound, rel-bias clip, sink, gate); only the fp32
+  summation order moved. 436.7 -> 99.5 ms on an 864-token chunk (22.6% -> 6.4%), 1.11 TMAC/s; at 1312 tokens
+  899.98 -> 195.65 ms.
+
