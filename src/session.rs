@@ -86,21 +86,11 @@ impl<'a> Session<'a> {
             eprintln!("[logits] n={} min={:.4} max={:.4} top8 {}", lg.len(), lg.iter().cloned().fold(f32::INFINITY, f32::min),
                       lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max), top.join(" "));
         }
-        let timing = std::env::var("INK_TIME_STEP").is_ok();
-        let (mut t_d2h, mut t_samp, mut t_steps, mut n_steps) = (0f64, 0f64, 0f64, 0usize);
         let mut tok = if sampler.greedy() {
-            let t = Instant::now();
-            let r = first;
-            t_d2h += t.elapsed().as_secs_f64() * 1e3;
-            r
+            first
         } else {
-            let t = Instant::now();
             let lg = eng.logits();                       // forces the logits range D2H
-            t_d2h += t.elapsed().as_secs_f64() * 1e3;
-            let t = Instant::now();
-            let r = sampler.sample(lg);
-            t_samp += t.elapsed().as_secs_f64() * 1e3;
-            r
+            sampler.sample(lg)
         };
         if dump { eprintln!("[tok] {}", tok); }
         let mut n = 1usize;
@@ -145,14 +135,7 @@ impl<'a> Session<'a> {
                 eng.gen_reserve(self.n_past);
                 eng.step(self.n_past, true, false).waitUntilCompleted();
                 self.n_past += 1;
-                {
-                    let t = Instant::now();
-                    let lg = eng.logits();
-                    t_d2h += t.elapsed().as_secs_f64() * 1e3;
-                    let t = Instant::now();
-                    tok = sampler.sample(lg);
-                    t_samp += t.elapsed().as_secs_f64() * 1e3;
-                }
+                tok = sampler.sample(eng.logits());
                 if dump { eprintln!("[tok] {}", tok); }
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
@@ -161,11 +144,6 @@ impl<'a> Session<'a> {
         }
         self.stats.gen_tokens += n;
         self.stats.gen_time += t0.elapsed();
-        if timing {
-            let total = t0.elapsed().as_secs_f64() * 1e3;
-            eprintln!("[step] {n} tokens, {:.2} ms/token total, logits D2H {:.3} ms/token, sampler {:.3} ms/token",
-                      total / n as f64, t_d2h / n as f64, t_samp / n as f64);
-        }
         n
     }
 }
