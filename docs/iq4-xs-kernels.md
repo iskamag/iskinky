@@ -7,7 +7,7 @@ tensor names as the Q4_K_M file) is read alongside it.
 |---|---|---|
 | `ffn_gate_up_exps` | IQ4_XS (23) | `k_moe_gu` `dot_iq4xs_w`; prefill `k_moe_gemm_q9` below 384 tokens per batch, `k_moe_gemm_q10` above |
 | `ffn_down_exps` | IQ4_NL (20) | `k_moe_down` type 20, and `k_moe_down_p` in prefill |
-| dense linears, `token_embd`, `output` | Q8_0 (8) | `k_mv` `dot_q8_0_w`, `k_embed`, `k_gemm_p` |
+| dense linears, `token_embd`, `output` | Q8_0 (8) | `k_mv` `dot_q8_0_w`, `k_embed`; prefill `k_gemm_qx` (int8, 64x64 tiles) and `k_gemm_p` for the bf16/router segments |
 | everything else | F32 | unchanged |
 
 `python3 hip/ggufinfo.py <file>` prints that census for any GGUF; `--verify` checks the tensor table against the

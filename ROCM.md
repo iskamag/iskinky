@@ -67,9 +67,10 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 * `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), included by the generated
   file.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),
-  and the int8 gate+up consumers `k_moe_gemm_q8` (reference), `k_moe_gemm_q9` (32-assignment tiles) and
-  `k_moe_gemm_q10` (64-assignment tiles, selected from 384 tokens per batch up); int8 weights and activations,
-  quantised inside the GEMM's own staging.
+  `k_gemm_qx` (int8 dense prefill, 64x64 tiles, activations quantised once per input slab), and the int8
+  gate+up consumers `k_moe_gemm_q8` (reference), `k_moe_gemm_q9` (32-assignment tiles) and `k_moe_gemm_q10`
+  (64-assignment tiles, selected from 384 tokens per batch up); int8 weights and activations, quantised inside
+  the GEMM's own staging.
 * `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax attention kernel.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
@@ -115,6 +116,8 @@ Two things learned the hard way and worth keeping:
 * **int8 for the expert down GEMM**: break-even at best -- K=1152 is too short to amortise the IQ4 codebook
   expansion. It is the right answer for gate+up (K=2304) and was rejected for down on measurement.
 * **`PKC8=32`** for the int8 gate+up staging (175 vs 160 ms).
+* **Smaller `k_attn_b` LDS (`AT_NK=16`)** lost 1030 vs 1297 tok/s prefill: the extra resident block did not pay
+  for the extra key passes.
 * **Folding `k_mix` into the router**, a router collector, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor
   for attention, HIP graphs (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant
   (contrasts against a state the model never emits, and moves a gate at alpha 0.5).
