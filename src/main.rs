@@ -53,6 +53,10 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
+  --loop-cd A       loop-wise contrastive decoding on decode steps: z = (1 + A) * z_last - A * z_early,
+                    where z_early is the same position's logits at the end of an early loop pass
+                    (default off, A = 0.25-0.5 recommended; the prefill's first token is unaffected)
+  --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
@@ -66,7 +70,7 @@ struct Opts {
     adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
-    kv_bits: u32, topk_pages: usize,
+    kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -83,7 +87,7 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: 0.0, loop_cd_pass: 0 };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -124,6 +128,8 @@ fn parse() -> (String, Opts) {
             "--seed" => o.seed = v().parse().unwrap(),
             "--greedy" => { o.temp = 0.0; o.temp_set = true; }
             "--hide-thinking" => o.hide_thinking = true,
+            "--loop-cd" => o.loop_cd = v().parse().expect("loop-cd alpha"),
+            "--loop-cd-pass" => o.loop_cd_pass = v().parse().expect("loop-cd pass"),
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
@@ -154,8 +160,19 @@ fn first_turn(o: &Opts, user: &str) -> String {
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+/// --loop-cd: loop-wise contrastive decoding on the decode path (a no-op unless asked for)
+fn set_loop_cd(eng: &Engine, o: &Opts) {
+    if o.loop_cd == 0.0 { return; }
+    // --kv-disk plans the file reads per layer execution; the contrast runs six of them twice
+    assert!(!engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "--loop-cd cannot be combined with --kv-disk");
+    eng.loop_cd.set(o.loop_cd);
+    eng.loop_cd_pass.set(o.loop_cd_pass);
+    eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+}
+
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
@@ -175,6 +192,7 @@ fn run(o: &Opts) {
 
 fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
@@ -210,6 +228,7 @@ fn chat(o: &Opts) {
 
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
     if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); }
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 128 };

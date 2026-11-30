@@ -792,6 +792,8 @@ impl<'a> BatchEngine<'a> {
         sample: Option<SampleCfg>,
     ) {
         assert!(b_len >= 1 && b_len <= self.da.cap);
+        // --loop-cd is implemented on the single-stream decode path (engine::encode_step_cx) only
+        assert!(self.eng.loop_cd.get() == 0.0, "--loop-cd does not apply to batched decode");
         let e = Enc::new(cb);
         self.bind_batch(&e, meta_idx, tok_in_idx);
         let d = self.da;
