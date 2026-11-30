@@ -6,10 +6,11 @@
 //!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
 //!
-//! Two processes, one engine each (dense writes the reference, paged compares), like
-//! tests/paged_bitexact.rs: the first engine has to be gone before the second is mapped.
+//! Two processes (dense writes the reference, paged compares), like tests/paged_bitexact.rs: the
+//! first engine has to be gone before the second is mapped. Each process loads the model once per
+//! chunk size and resets between prompt lengths.
 
-use inkling::engine::{Engine, HD, NKV, N_SLOT, EXT};
+use inkling::engine::{Engine, HD, N_SLOT, EXT};
 use inkling::paged::KV_BLK;
 
 fn model() -> String {
@@ -53,9 +54,10 @@ fn cached_rows(eng: &Engine, n: usize) -> Vec<(Vec<u16>, Vec<u16>)> {
     out
 }
 
-/// prefill `toks` in `chunk`-sized batches, keeping the logits of every batch's last position
-fn collect(ctx: usize, chunk: usize, toks: &[u32]) -> (Vec<Vec<f32>>, Vec<(Vec<u16>, Vec<u16>)>) {
-    let eng = Engine::load(&model(), ctx);
+/// prefill `toks` in `chunk`-sized batches, keeping the logits of every batch's last position.
+/// The engine is reused across cases: `reset` clears the cache and conv state first.
+fn collect(eng: &Engine, chunk: usize, toks: &[u32]) -> (Vec<Vec<f32>>, Vec<(Vec<u16>, Vec<u16>)>) {
+    eng.reset();
     eng.set_tokens(0, toks);
     let n = toks.len();
     eng.reserve(n + 1, true);
@@ -72,7 +74,7 @@ fn collect(ctx: usize, chunk: usize, toks: &[u32]) -> (Vec<Vec<f32>>, Vec<(Vec<u
         p0 += t;
     }
     eng.paged_finish_prefill();
-    (logits, cached_rows(&eng, n))
+    (logits, cached_rows(eng, n))
 }
 
 fn dump(path: &str, logits: &[Vec<f32>], rows: &[(Vec<u16>, Vec<u16>)]) {
@@ -103,70 +105,69 @@ fn load_dump(path: &str) -> (Vec<Vec<f32>>, Vec<(Vec<u16>, Vec<u16>)>) {
     (logits, rows)
 }
 
-fn case(ctx: usize, n_tok: usize, chunk: usize, path: &str) {
-    let toks = prompt(n_tok);
-    // the engine's chunk size is configuration; `collect` splits the prompt the same way
-    std::env::set_var("INK_CHUNK", chunk.to_string());
-    if std::env::var("PAGED_PF_ROLE").is_err() {
-        let exe = std::env::current_exe().unwrap();
-        for role in ["dense", "paged"] {
-            let st = std::process::Command::new(&exe)
-                .args(["--exact", "paged_prefill_is_bit_identical", "--ignored", "--nocapture"])
-                .env("PAGED_PF_ROLE", role).env("PAGED_PF_CTX", ctx.to_string())
-                .env("PAGED_PF_NS", n_tok.to_string()).env("PAGED_PF_CHUNK", chunk.to_string())
-                .env("PAGED_PF_FILE", path)
-                .status().unwrap();
-            assert!(st.success(), "{role} pass failed");
+fn compare(case: &str, ref_logits: &[Vec<f32>], logits: &[Vec<f32>], ref_rows: &[(Vec<u16>, Vec<u16>)], rows: &[(Vec<u16>, Vec<u16>)]) {
+    assert_eq!(ref_logits.len(), logits.len());
+    let mut worst = 0f32;
+    for (i, (a, b)) in ref_logits.iter().zip(logits).enumerate() {
+        let mut step = 0f32;
+        for (&p, &q) in a.iter().zip(b) {
+            if p.to_bits() != q.to_bits() { step = step.max((p - q).abs()); }
         }
-        return;
+        if step != 0.0 { println!("  chunk {i}: max abs diff {step:e}"); }
+        worst = worst.max(step);
     }
-    let role = std::env::var("PAGED_PF_ROLE").unwrap();
-    if role == "dense" {
-        std::env::remove_var("INK_PAGED_KV");
-        let (logits, rows) = collect(ctx, chunk, &toks);
-        println!("dense: {} chunk logits, {} rows", logits.len(), rows.len());
-        dump(path, &logits, &rows);
-    } else {
-        std::env::set_var("INK_PAGED_KV", "1");
-        let (ref_logits, ref_rows) = load_dump(path);
-        let (logits, rows) = collect(ctx, chunk, &toks);
-        assert_eq!(ref_logits.len(), logits.len());
-        let mut worst = 0f32;
-        for (i, (a, b)) in ref_logits.iter().zip(&logits).enumerate() {
-            let mut step = 0f32;
-            for (&p, &q) in a.iter().zip(b) {
-                if p.to_bits() != q.to_bits() { step = step.max((p - q).abs()); }
-            }
-            if step != 0.0 { println!("  chunk {i}: max abs diff {step:e}"); }
-            worst = worst.max(step);
+    let mut bad = 0;
+    for (a, b) in ref_rows.iter().zip(rows) {
+        if a.0 != b.0 || a.1 != b.1 { bad += 1; if bad <= 8 { println!("  row {bad} differs"); } }
+    }
+    println!("{case}: {} chunk logits max abs diff {worst:e}; {} / {} cached rows differ", ref_logits.len(), bad, ref_rows.len());
+    assert!(worst == 0.0, "{case}: dense and paged prefill logits differ");
+    assert_eq!(bad, 0, "{case}: dense and paged cached K/V rows differ");
+}
+
+/// one role's whole run: load the model once at `ctx`, then prefill every `ns` entry in turn
+fn run_role(role: &str, chunk: usize, ctx: usize, ns: &[usize], dir: &str) {
+    if role == "paged" { std::env::set_var("INK_PAGED_KV", "1"); } else { std::env::remove_var("INK_PAGED_KV"); }
+    std::env::set_var("INK_CHUNK", chunk.to_string());
+    let eng = Engine::load(&model(), ctx);
+    for &n in ns {
+        let case = format!("ctx {ctx} chunk {chunk} {n} tok");
+        let (logits, rows) = collect(&eng, chunk, &prompt(n));
+        let path = format!("{dir}/paged-pf-{n}-{chunk}.bin");
+        if role == "dense" {
+            println!("dense {case}: {} chunk logits, {} rows", logits.len(), rows.len());
+            dump(&path, &logits, &rows);
+        } else {
+            let (ref_logits, ref_rows) = load_dump(&path);
+            compare(&case, &ref_logits, &logits, &ref_rows, &rows);
         }
-        let mut bad = 0;
-        for (i, (a, b)) in ref_rows.iter().zip(&rows).enumerate() {
-            if a.0 != b.0 || a.1 != b.1 { bad += 1; if bad <= 8 { println!("  row {i} differs"); } }
-        }
-        println!("ctx {ctx} chunk {chunk} {n_tok} tok: {} chunk logits max abs diff {worst:e}; {} / {} cached rows differ",
-                 ref_logits.len(), bad, ref_rows.len());
-        assert!(worst == 0.0, "ctx {ctx} chunk {chunk}: dense and paged prefill logits differ");
-        assert_eq!(bad, 0, "ctx {ctx} chunk {chunk}: dense and paged cached K/V rows differ");
     }
 }
 
 #[test]
 #[ignore]
 fn paged_prefill_is_bit_identical() {
-    if std::env::var("PAGED_PF_ROLE").is_ok() {
-        let envn = |k: &str, d: usize| std::env::var(k).map(|v| v.parse().unwrap()).unwrap_or(d);
-        case(envn("PAGED_PF_CTX", 1024), envn("PAGED_PF_NS", 900), envn("PAGED_PF_CHUNK", 256),
-             &std::env::var("PAGED_PF_FILE").unwrap());
-        return;
-    }
     let dir = std::env::temp_dir();
     let dir = dir.to_str().unwrap().to_string();
-    for (ctx, n, chunk) in [(1024, 1000, 256), (1024, 1000, 1024), (4160, 4096, 256), (4160, 4096, 1024)] {
-        case(ctx, n, chunk, &format!("{dir}/paged-pf-{ctx}-{chunk}.bin"));
+    if let Ok(role) = std::env::var("PAGED_PF_ROLE") {
+        let envn = |k: &str, d: usize| std::env::var(k).map(|v| v.parse().unwrap()).unwrap_or(d);
+        let ns: Vec<usize> = std::env::var("PAGED_PF_NS").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
+        run_role(&role, envn("PAGED_PF_CHUNK", 256), envn("PAGED_PF_CTX", 1024), &ns, &dir);
+        return;
     }
-    if std::env::var("PAGED_PF_FULL").is_ok() {
-        case(8320, 8192, 256, &format!("{dir}/paged-pf-8320-256.bin"));
-        case(8320, 8192, 1024, &format!("{dir}/paged-pf-8320-1024.bin"));
+    let full = std::env::var("PAGED_PF_FULL").is_ok();
+    let ns: Vec<usize> = if full { vec![1000, 4096, 8192] } else { vec![1000, 4096] };
+    let ctx = if full { 8320 } else { 4160 };
+    let exe = std::env::current_exe().unwrap();
+    for chunk in [256usize, 1024] {
+        for role_name in ["dense", "paged"] {
+            let st = std::process::Command::new(&exe)
+                .args(["--exact", "paged_prefill_is_bit_identical", "--ignored", "--nocapture"])
+                .env("PAGED_PF_ROLE", role_name).env("PAGED_PF_CTX", ctx.to_string())
+                .env("PAGED_PF_NS", ns.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
+                .env("PAGED_PF_CHUNK", chunk.to_string())
+                .status().unwrap();
+            assert!(st.success(), "{role_name} chunk {chunk} failed");
+        }
     }
 }
