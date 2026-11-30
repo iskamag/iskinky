@@ -6,7 +6,7 @@ tensor names as the Q4_K_M file) is read alongside it.
 | tensors | type | kernel path |
 |---|---|---|
 | `ffn_gate_up_exps` | IQ4_XS (23) | `k_moe_gu` `dot_iq4xs_w`; prefill `k_moe_gemm_q9` below 384 tokens per batch, `k_moe_gemm_q10` above |
-| `ffn_down_exps` | IQ4_NL (20) | `k_moe_down` type 20, and `k_moe_down_p` in prefill |
+| `ffn_down_exps` | IQ4_NL (20) | `k_moe_down` type 20 in decode, `k_moe_down_q` (int8) in prefill |
 | dense linears, `token_embd`, `output` | Q8_0 (8) | `k_mv` `dot_q8_0_w`, `k_embed`; prefill `k_gemm_qx` (int8, 64x64 tiles) and `k_gemm_p` for the bf16/router segments |
 | everything else | F32 | unchanged |
 
@@ -41,7 +41,7 @@ never touches.
 
 ## Flags
 
-`INK_PF_F16=1` forces the fp16 fdot2 prefill consumer and `INK_PF_LEGACY=1` the original FMA one, both for
-differentials against the default (int8 gate+up, fp16 down). `INK_STRICT_PARITY=1` keeps the exact decode dots.
+`INK_PF_F16=1` forces the fp16 fdot2 prefill consumers (`k_gemm_p`, `k_moe_gemm_p`, `k_moe_down_p`) and
+`INK_PF_LEGACY=1` the original FMA one, both for differentials against the default (int8 gate+up and down). `INK_STRICT_PARITY=1` keeps the exact decode dots.
 `INK_GU_KERNEL` / `INK_DN_KERNEL` choose the expert-GEMM consumers `inkling kmoepfq` measures. The full list is
 in `ROCM.md`.
