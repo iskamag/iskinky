@@ -304,6 +304,27 @@ __device__ __forceinline__ void pstage_x(PfStage & S, uint tid, const float * ba
     }
 }
 
+
+// stage the tile's token columns from a staged fp16 slab (one 16-byte copy per kstep pair, no convert)
+__device__ __forceinline__ void pstage_xh(PfStage & S, uint tid, const h16 * xh, uint K, uint k0, uint live,
+                                          const uint * perm, uint as0) {
+    constexpr int C = PKC / 16;
+    const int4 zero = make_int4(0, 0, 0, 0);
+    for (int t = tid; t < PNCOL * C; t += PT) {
+        const uint col = (uint) t / C, kk = (uint) (t % C) * 16;
+        const uint ks = kk / 8;
+        if (col < live) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const h16 * p = xh + (ulong) src * K + k0 + kk;
+            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = *(const int4 *) (p + 0);
+            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = *(const int4 *) (p + 8);
+        } else {
+            *(int4 *) &S.a[(ks + 0) * PNCOL + col] = zero;
+            *(int4 *) &S.a[(ks + 1) * PNCOL + col] = zero;
+        }
+    }
+}
+
 // the unrolled K loop over the staged tile: PNP rows x 4 columns per lane, every reduction in-lane
 __device__ __forceinline__ void pgemm_tile(PfStage & S, uint nloc0, uint mloc0, float acc[PNP][4]) {
     const int4 * wp = S.w + nloc0;
@@ -348,6 +369,8 @@ extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __
     const uchar * wb = (G.wsrc ? PB : W) + (ulong(G.w_hi) << 32 | G.w_lo);
     const uint Kx = G.in2 ? K / 2 : K;
     const float * xin = A + G.in_off, * xin2 = G.in2 ? A + G.in2 : nullptr;
+    // pad0 is the staged slab's offset in halves plus one; 0 (the default) means nothing was staged
+    const h16 * XH = args.pad0 ? (const h16 *) __b3 + (args.pad0 - 1) : nullptr;
     const uint live = (T > tok0 && T - tok0 < PNCOL) ? T - tok0 : PNCOL;
 
     float acc[PNP][4];
@@ -356,8 +379,11 @@ extern "C" __global__ void __launch_bounds__(PT) k_gemm_p(void * __b0, void * __
 
     for (uint k0 = 0; k0 < K; k0 += PKC) {
         pstage_w(S, tid, wb, row0, G.nrows, G.row_bytes, G.wtype, PNROW, 0, k0, K);
-        const bool second = xin2 && k0 >= Kx;
-        pstage_x(S, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
+        if (XH) pstage_xh(S, tid, XH, K, k0, live, nullptr, tok0);
+        else {
+            const bool second = xin2 && k0 >= Kx;
+            pstage_x(S, tid, second ? xin2 : xin, Kx, second ? k0 - Kx : k0, Kx, live, nullptr, tok0);
+        }
         __syncthreads();
         if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
         __syncthreads();
@@ -389,6 +415,8 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void 
     const uint * tl = (const uint *) (A + a.tiles_off) + blockIdx.y * 4;
     const uint e = tl[0], as0 = tl[1], cnt = tl[2];
     const uint * perm = a.gather ? (const uint *) (A + a.perm_off) : nullptr;
+    // pad is the staged slab's offset in halves plus one; 0 (the default) means nothing was staged
+    const h16 * XH = a.pad ? (const h16 *) __b3 + (a.pad - 1) : nullptr;
     const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const uint nq = lane % PNQ, mq = lane / PNQ;
     const uint nloc0 = wave * (PNQ * PNP) + nq, mloc0 = mq;
@@ -405,7 +433,8 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_p(void * __b0, void 
 
     for (uint k0 = 0; k0 < a.K; k0 += PKC) {
         pstage_w(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        pstage_x(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        if (XH) pstage_xh(S, tid, XH, a.K, k0, live, perm, as0);
+        else pstage_x(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
         if (mloc0 < live) pgemm_tile(S, nloc0, mloc0, acc);
         __syncthreads();
