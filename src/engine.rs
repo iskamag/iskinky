@@ -98,7 +98,7 @@ pub const KERNELS: &[&str] = &[
     "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_attn", "k_attn_combine",
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_touch",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
@@ -2331,7 +2331,10 @@ impl Engine {
         }
         // ---- fused int8 path (default): 4-bit / Q8_0 segments go to k_gemm_q, anything else (bf16, Q4_K,
         // Q5_0, split inputs) keeps the fp16 kernel, so both paths stay exercised in the same build
-        if self.pf_q8 && t >= 2 && segs.iter().any(|s| Self::q8_seg(s)) {
+        // the int8 gate+up consumer is selected per kernel now (see the expert dispatch); the parked dense
+        // and down int8 GEMMs (k_gemm_q / k_moe_gemm_q, 2.3x slower for their separate quantiser pass) are no
+        // longer routed to, and stay in the tree as the documented negative result
+        if false && self.pf_q8 && t >= 2 && segs.iter().any(|s| Self::q8_seg(s)) {
             let qs: Vec<GSeg> = segs.iter().copied().filter(|s| Self::q8_seg(s)).collect();
             let rest: Vec<GSeg> = segs.iter().copied().filter(|s| !Self::q8_seg(s)).collect();
             self.gemm_q(e, cls, &qs, t);
@@ -2872,7 +2875,8 @@ impl Engine {
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" } else { "k_moe_gemm_p" };
+        let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
+                 else if self.pf_q8 { "k_moe_gemm_q8" } else { "k_moe_gemm_p" };
         // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 or 128 for down
         let (gux, dnx) = if self.pf_legacy || self.tensor { (FF / 32, E / 64) } else { (FF / 64, E / 128) };
         if self.hgemm {
@@ -2922,7 +2926,7 @@ impl Engine {
                 }
                 e.barrier();
             }
-        } else if self.pf_q8 && Self::q8_type(l.gu.ty) && Self::q8_type(l.dn.ty) {
+        } else if false && self.pf_q8 && Self::q8_type(l.gu.ty) && Self::q8_type(l.dn.ty) {
             // int8 experts: quantise the FFN input slab, gate+up, quantise the SiTU tile, down. The two
             // quantisations are 32-value max/127 blocks (k_quant8), so the whole expert FFN never
             // materialises an fp16 weight, and both GEMMs are 4 MAC/instr sdot4.
@@ -2971,7 +2975,8 @@ impl Engine {
         } else {
         let stage_moe = !(self.pf_legacy || self.tensor);
         let mut gu = gu;
-        gu.pad = if stage_moe { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) } else { 0 };
+        // the int8 consumer quantises in its own staging, so no fp16 slab is staged for it
+        gu.pad = if stage_moe && !self.pf_q8 { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) } else { 0 };
         self.go(e, C_GU, mg, &gu, (gux, max_tiles, 1), 128);
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
