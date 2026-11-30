@@ -28,3 +28,7 @@ hip/gemmtest/test
 # hip/prefillbench's build products (that harness lives on the prefill branch; ignored here too)
 hip/prefillbench/pb_gemm
 hip/prefillbench/pb_peak
+
+# local dev scratch
+__pycache__/
+/ab*.sh

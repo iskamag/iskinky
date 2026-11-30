@@ -1,0 +1,153 @@
+# Roadmap and plans
+
+Living index. Performance numbers live in commit messages, not here. Each plan has a design doc
+with the concrete code paths; this file is the dependency/status map.
+
+| # | plan | status | depends on | doc |
+|---:|---|---|---|---|
+| 1 | fp16 router/controller PB + `wo`/geometry | in progress | - | branch `fp16-wo` |
+| 2 | paged KV foundation | design done, next | - | [paged-kv.md](paged-kv.md) |
+| 3 | multi-stream serving | planned | 2 | [parallelism.md](parallelism.md) |
+| 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
+| 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
+| 6 | loop-based speculative decoding | planned | 2 (verify path) | [specdec.md](specdec.md) |
+| 7 | loop-core/pass-exclusive offload tiering | planned, small | - | [research.md](research.md) |
+| 8 | Betelgeuse-style routing oracle | optional | host tier / larger model | [research.md](research.md) |
+
+## 1. fp16 router/controller + geometry
+
+Goal: store the engine-created bf16 router/controller matrices as fp16 and use an fp16 dot where it
+is a real win; clean up the remaining `wo`/small-GEMM shapes.
+
+- First milestone: fp16 PB path bit-gated by KLD + IQ4 gates; decode not worse than the current
+  default.
+- Sources: `Pb::bf16` and the router/controller load sites in
+  [engine.rs](../src/engine.rs); `dot_bf16_w` in [hip_dec.hip](../src/hip_dec.hip); prefill
+  `deq16` type 30 in [kernels.hip](../src/kernels.hip); `wo` in `k_mv`.
+- Notes: 0.33% of values are fp16 subnormals; gate with KLD, do not silently flush. `wo` is the
+  remaining decode outlier; split-K over a pre-quantised activation is the untried path.
+
+## 2. Paged KV foundation (next)
+
+Goal: replace the dense position rings with a page table + refcounted 32-token pages, without
+changing single-stream output.
+
+- First PR: opt-in `INK_PAGED_KV=1`, **single-stream paged decode**, bit-identical, dense prefill
+  untouched, one ingest after prefill.
+- Sources: dense KV in [engine.rs](../src/engine.rs); Metal paged pool/page tables/paged attention
+  in [batch.rs](../src/batch.rs) and [batch.metal](../src/batch.metal); zero-RoPE sharing in
+  [kv_share.rs](../src/kv_share.rs); radix/WHT in [kv256k.rs](../src/kv256k.rs); decode attention
+  in [hip_attn.hip](../src/hip_attn.hip); KV prep/state in [kernels.hip](../src/kernels.hip).
+- Design and acceptance: [paged-kv.md](paged-kv.md).
+
+## 3. Multi-stream serving
+
+Goal: several independent sequences on one model/GPU with paged KV, per-sequence conv state and a
+scheduler.
+
+- First milestone: B=4 independent sequences, per-sequence K/V + CS, no shared prefix yet.
+- Sources: `PagedKvPool`, `SeqSlot`, `PrefixCache`, continuous batching in
+  [batch.rs](../src/batch.rs); paged attention kernels in [batch.metal](../src/batch.metal);
+  two-steps-in-flight pipeline in [session.rs](../src/session.rs); per-sequence CS in
+  [engine.rs](../src/engine.rs).
+- Blockers: `BatchEngine` asserts `hgemm` on ROCm and its memory limit is HIP-wrong; write a
+  separate paged batch path. Do not port the WMMA `_sg`/`_h` kernels.
+- Details: [parallelism.md](parallelism.md).
+
+## 4. Shared-KV agent swarms (SwarmEvolve)
+
+Goal: many latent agents per batch, sharing/merging K/V caches, novelty filtering over hidden
+states, summarizer attending over the concatenation.
+
+- First milestone: 8-16 agents, one swarm, latent embedding injection + hidden export + `W_a`,
+  fixed-B lockstep, novelty filter, summarizer via copied prefix pages.
+- Sources: `KvCollector`/`MasterBlockStore`/KVCOMM in [kv_share.rs](../src/kv_share.rs); radix
+  prefix table in [kv256k.rs](../src/kv256k.rs); sampler/step API in [session.rs](../src/session.rs)
+  and [engine.rs](../src/engine.rs).
+- Paper: SwarmEvolve, <https://arxiv.org/abs/2611.08483>. Pure K/V attention is the applicability
+  condition (no GDN/recurrent state). Details: [parallelism.md](parallelism.md).
+
+## 5. SCR + bounded replay + on-disk cache
+
+Goal: reuse a surviving suffix after a context edit (SCR), persist/restore sessions without
+re-prefill, and replay only the bounded conv seam.
+
+- First milestone: same-length suffix reuse (no relocation) + CS seam restore; then page-table
+  relocation; then disk exact paste.
+- Sources: paged KV (plan 2); `k_state_upd`/`k_kvprep_b` in [kernels.hip](../src/kernels.hip) for
+  the 3-tap conv; `k_loopcd_cs` in [hip_dec.hip](../src/hip_dec.hip) for CS snapshot; disk tier in
+  [engine.rs](../src/engine.rs).
+- Paper: SCR = Suffix Cache Reuse, Context Language Models, <https://arxiv.org/abs/2609.37725>.
+  Bounded replay: SuffixReplay <https://arxiv.org/abs/2609.33477>, AnchorKV
+  <https://arxiv.org/abs/2611.00117>, RISK-KV <https://arxiv.org/abs/2610.29544>.
+- Details: [parallelism.md](parallelism.md).
+
+## 6. Loop-based speculative decoding
+
+Goal: draft from early loop passes (or a prompt/ngram lookup), verify with the full 3-pass model,
+rollback exactly on rejection.
+
+- First milestone: measure verify cost (`inkling vcost`) and early-pass/final argmax agreement;
+  then greedy exact verify for D=4-8; sampling after.
+- Sources: loop order and snapshots in [engine.rs](../src/engine.rs); `--loop-cd`/`cs_bak` in
+  [engine.rs](../src/engine.rs) and [hip_dec.hip](../src/hip_dec.hip); gates in
+  [iq4test.hip](../hip/gemmtest/iq4test.hip).
+- Papers: LoopSpec <https://arxiv.org/abs/2609.17184>, LoopSkim
+  <https://arxiv.org/abs/2611.19896>, PackLoop <https://arxiv.org/abs/2611.30205>; prompt lookup
+  <https://arxiv.org/abs/2304.04487>, REST <https://arxiv.org/abs/2311.08252>.
+- Details: [specdec.md](specdec.md).
+
+## 7. Loop-core/pass-exclusive offload tiering
+
+Goal: for a tiered/larger model, pin the three-times-read loop layers first and the pass-2-exclusive
+expert union, instead of layer-order tiering.
+
+- First milestone: change the `tier.rs` ordering to weight by execution count; no effect on the
+  fully resident IQ4_XS.
+- Sources: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [offload.rs](../src/offload.rs);
+  route analysis in [research.md](research.md); dumps in `ref/routes/`.
+- Do not build a pass-aware predictor: pass-2 routing is nearly uncorrelated with pass 0/1 and has
+  poor temporal locality.
+
+## 8. Routing oracle (optional)
+
+Goal: prefetch nonresident outer-layer experts for a model that does not fit (Q4_K_M, larger
+checkpoints, or a small VRAM budget).
+
+- First milestone: only after a real host tier exists; predictor on the host, prefetch on a
+  separate stream, no routing/logit changes.
+- Sources: Betelgeuse `docs/oracle.md`, `tools/inkling2/ink2_oracle.*`,
+  <https://github.com/Betelgeuse-AI/Betelgeuse>.
+- Not useful for the fully resident IQ4_XS target; the loop-core experts are never predicted.
+
+## Source map
+
+Local:
+
+- [engine.rs](../src/engine.rs) -- engine, layers, KV layout, token steps, prefill, sessions,
+  route dumps.
+- [session.rs](../src/session.rs) -- generate loop and two-steps-in-flight pipeline.
+- [hip_dec.hip](../src/hip_dec.hip) -- decode dots, `k_mv`, `k_moe_gu`, `k_moe_down`, loop-CD.
+- [hip_gemm.hip](../src/hip_gemm.hip) -- hand-written prefill GEMMs.
+- [hip_attn.hip](../src/hip_attn.hip) -- `k_attn_b`/`k_attn_d`.
+- [hip_iq4.hip](../src/hip_iq4.hip) -- IQ4 codebook.
+- [batch.rs](../src/batch.rs), [batch.metal](../src/batch.metal) -- Metal paged KV/batch reference.
+- [kv_share.rs](../src/kv_share.rs), [kv256k.rs](../src/kv256k.rs) -- Metal shared/compressed KV.
+- [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [offload.rs](../src/offload.rs) --
+  nonresident weight path.
+- [iq4test.hip](../hip/gemmtest/iq4test.hip) -- kernel harness.
+- [ROCM.md](../ROCM.md) -- port doc and measurement method.
+- `ref/routes/{a,b,c}.txt` -- execution-order route dumps; `ref/iq4xs-gate.md` -- port gate.
+
+External:
+
+- Betelgeuse: <https://github.com/Betelgeuse-AI/Betelgeuse>, `docs/oracle.md`,
+  `docs/ngram-mod.md`, `docs/mla.md`, `tools/inkling2/`.
+- SCR/CLM: <https://arxiv.org/abs/2609.37725>.
+- SwarmEvolve: <https://arxiv.org/abs/2611.08483>.
+- Loop spec: <https://arxiv.org/abs/2609.17184>, <https://arxiv.org/abs/2611.19896>,
+  <https://arxiv.org/abs/2611.30205>.
+- Bounded replay: <https://arxiv.org/abs/2609.33477>, <https://arxiv.org/abs/2611.00117>,
+  <https://arxiv.org/abs/2610.29544>.
+- Prompt lookup/REST: <https://arxiv.org/abs/2304.04487>, <https://arxiv.org/abs/2311.08252>.
+- Loop-CD: <https://arxiv.org/abs/2609.24196>.

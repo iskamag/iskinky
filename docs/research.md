@@ -1,0 +1,170 @@
+# Research notes -- routing, caches, parallelism, speculation
+
+Living notes for the ROCm port. No benchmark tables: numbers live in commit messages and
+`ROCM.md`'s measurement method section. This file records model semantics, external references,
+design decisions and traps that do not change with the next kernel.
+
+Implementation plans: [roadmap.md](roadmap.md) (index), [paged-kv.md](paged-kv.md),
+[parallelism.md](parallelism.md), [specdec.md](specdec.md).
+
+## Model facts
+
+- `inkling2_loop`: 24 physical layers, 48 layer applications. Layers 0-5 run once, 6-17 run three
+  times (the loop), 18-23 run once.
+- One router and one expert set per physical layer. The loop passes recompute routing from a
+  different hidden state; there are no per-pass routers or per-pass expert weights
+  (`loop.varying = false`).
+- Pure softmax attention, `rope.dimension_count = 0` (NoPE). Stored K/V are position-independent;
+  the 16-dim relative bias is added at attention time from `d = query_pos - key_pos`.
+- Per sequence state: 48 K/V slots (40 sliding-window slots capped at 1024 tokens, 8 full-attention
+  slots) plus a 3-row short-conv seam (`NCH` channels). The loop controllers are token-local and
+  carry no persistent state.
+- K/V is 4 KiB per token per slot in fp16, i.e. 192 KiB per token across the 48 slots. The conv
+  seam is 3.66 MiB per stream.
+- IQ4_XS expert bytes: 4.11 MiB per expert per loop layer (gate+up 2.69 MiB IQ4_XS, down 1.42 MiB
+  IQ4_NL). All expert weights are 12.33 GiB of the 13.93 GiB file.
+
+### Route dumps are in execution order
+
+`inkling routes` records the 48 layer executions in the order they run, not the slot ids:
+
+```
+groups 0-5    layers 0-5 (once)
+groups 6-17   pass 0, layers 6-17
+groups 18-29  pass 1, layers 6-17
+groups 30-41  pass 2, layers 6-17
+groups 42-47  tail layers 18-23
+```
+
+The slot id of pass `p > 0` layer `ip` is `N_PHYS + (p-1)*(LOOP_END-LOOP_START) + (ip-LOOP_START)`
+(`slot_of`), but the dump groups are execution order. Layer 17 pass 0 is group 17, pass 1 is group
+29, pass 2 is group 41. All route analysis must use this mapping.
+
+## Routing findings (`ref/routes/{a,b,c}.txt`)
+
+- Layer 17 pass 0 is nearly stereotyped: experts `124/111/104` are selected on essentially every
+  step, followed by `7/43/41`; only 63-72 distinct experts ever appear. A small fixed hot set.
+- Layer 17 pass 2 has experts that never appear in passes 0 or 1 (union across the dumps is about
+  32 experts, roughly 132-185 MiB; across all 12 loop layers the pass-2-exclusive union is about
+  49 experts / 197 MiB).
+- Layer 17 pass 2 is almost uncorrelated with pass 0, and step-to-step locality is poor. Pass 1/2
+  do not predict each other well at layers 14 and 17.
+- Consequences:
+  * **No pass-aware predictor before pass 3.** The data does not support it. Do not build one
+    without a new measurement.
+  * **Loop-core-aware tiering** is real for offloaded/larger models: pin layers 6-17 first because
+    they are read three times per token. The fully resident IQ4_XS file gains nothing from this.
+  * **Batch unioning** is the honest reuse lever: union experts across sequences and across the
+    three passes per layer, then issue one grouped GEMM per expert.
+  * **Speculation:** layers 16/17 pass-2 divergence is the acceptance cap for early-pass drafts.
+
+## External: Betelgeuse
+
+- Repo: <https://github.com/Betelgeuse-AI/Betelgeuse>; oracle docs: `docs/oracle.md`.
+- The **oracle** is a learned expert-residency predictor. From early hidden-state taps it predicts
+  which *nonresident outer-layer* experts (prelude 0-5, coda 18-23) will be demanded, and prefetches
+  their weight bytes from pinned host memory into VRAM pool slots ahead of demand. It does not
+  change routing, weights, logits or tokens. The 12 loop layers' experts are permanently resident
+  and are never predicted.
+- On our fully resident IQ4_XS target there is nothing to prefetch. The idea matters only for a
+  tiered/larger model or a much smaller VRAM budget; the optimized predictor uses AVX-VNNI, while
+  our Zen 2 host would need the AVX2/scalar path.
+- Transferable: exact ngram-style speculative verification, loop-core-protected residency for
+  offload, per-expert host/GPU promotion. Not transferable: WMMA attention, CUDA graphs, native
+  NVFP4/MXFP8 formats, MLA/CISA.
+
+## Caching: SCR, bounded replay, on-disk state
+
+- **SCR = Suffix Cache Reuse**, from *Context Language Models* (arXiv:2609.37725, §4.3 and
+  Appendix B). An edit in the middle of a context breaks prefix reuse; SCR keeps the surviving
+  suffix, relocates its cached K/V to the new positions, and prefills only the edited/inserted span.
+- NoPE makes the key-rotation step a no-op: stored K/V rows are position-independent, and the
+  relative bias is computed from logical positions. Relocation is a page-table operation, not a
+  re-rotation pass.
+- SCR needs **paged KV**. The current ROCm cache is a dense position ring; relocating a suffix there
+  would be a large copy. The Metal-only `src/batch.rs` (`PagedKvPool`, `PrefixCache`) and
+  `src/kv_share.rs` (master blocks, zero-RoPE paste) are the reference implementations.
+- The only non-K/V state that must travel is the 3-row conv seam per slot. A repair window of 3
+  tokens makes the conv exact; longer windows (measure 16/32/64) repair attention drift. Bound the
+  number of relocated spans as in the paper (start K=6).
+- **Bounded replay** is not the right tool for K/V itself: the 8 full-attention slots are dense
+  over the whole context and must be stored or compressed; the 40 SWA slots only need the last 1024
+  rows. Bounded replay belongs to the conv seam / SCR repair and to page-boundary reconstruction.
+  Exact paste (NoPE) is preferred for the on-disk cache.
+- On-disk MVP: page size 32 tokens; store full-slot K/V compressed (`kv8`, later WHT-KV4), the SWA
+  ring, the conv seam and the live residual vectors; LRU at page granularity. Quality of KV
+  compression is a separate, KLD-gated decision.
+
+## Parallelism
+
+Two targets, sharing the paged-KV foundation:
+
+1. **Multi-stream serving**: independent sequences, per-sequence page tables and conv state, a
+   scheduler, paged decode/prefill attention. Port the relevant `batch.rs` logic to HIP; do not
+   port the WMMA kernels, replace them with the existing int8/FMA consumers.
+2. **Shared-KV agent swarms** (SwarmEvolve, arXiv:2611.08483): many latent agents per batch,
+   reasoning without text decode, novelty filtering over hidden states, and a summarizer that
+   attends over a concatenation of agent K/V. The model qualifies because it has plain K/V
+   attention, not GDN/recurrent state.
+   - Swarm state: K/V pages are shareable/concatenable by page table; the conv seam is a small tail
+     splice (or a 3-token replay); controllers are token-local; positions are logical and NoPE.
+   - Memory is the limit. With ~14 GiB of weights and a 512 MiB reserve, full-context sequences are
+     few at fp16; a swarm's unique per-agent K/V is small (tens of tokens), so tens of agents fit.
+     Compression (kv8/WHT-KV4) and/or host KV are needed for larger swarms.
+   - MVP: latent embedding injection + hidden-state export + `W_a`; fixed-B lockstep agents on
+     paged KV; GPU mean-hidden accumulation + CPU novelty filter; summarizer via copied prefix
+     pages and conv-state splice; only later zero-copy master/diff sharing.
+
+## Speculative decoding
+
+- The IQ4_XS GGUF has **no MTP/nextn/draft tensors**. Trained draft heads are not available.
+- Best fit: **loop-based self-speculation**. Draft with fewer loop passes or early-pass logits,
+  verify with the full 3-pass model. The engine already has `--loop-cd` and `cs_bak`/`kv_bak`
+  snapshots, so the machinery is close.
+- Verify with the prefill path in a batch; accept the longest exact prefix for greedy, or use
+  rejection sampling. Rollback needs a full 48-slot conv snapshot (3.66 MiB) and the SWA rows the
+  speculative writes evict; the existing `cs_bak` only covers the 6 tail slots.
+- Layer 17 pass-2 divergence caps acceptance; measure acceptance by domain before promising a
+  speedup. `inkling vcost` measures verify cost; extend `inkling routes` to record early-pass vs
+  final argmax agreement.
+- A prompt/ngram lookup is a zero-cost proposer and can be combined with the loop-pass draft. A
+  separate draft model does not fit the VRAM budget.
+
+## Roadmap
+
+1. **Paged KV foundation** (chosen): single-stream paged decode, bit-identical to today, then
+   prefill; allocator/page table, conv seams, paged attention. Design: `docs/paged-kv.md`.
+2. **Speculative decoding**: loop-based draft + full verify, exact rollback, acceptance probe.
+3. **SCR + shared-KV swarms**: suffix relocation, master/diff sharing, novelty filter, summarizer.
+4. **On-disk cache + bounded replay**: exact paste first, replay for conv seam/SCR repair.
+5. **Multi-stream serving**: scheduler, batched attention, fairness/preemption.
+6. **Offload path**: loop-core-aware tiering, pass-exclusive pinning, keep `tier.rs`/`cpu_moe.rs`.
+7. **fp16 router/controller PB**: small decode win, useful base for the parallel paths.
+
+Measured-and-rejected work stays in `ROCM.md`; do not re-litigate it without a new measurement.
+
+## Source map
+
+- Model/engine/loop/KV/session: [engine.rs](../src/engine.rs), [session.rs](../src/session.rs).
+- Decode/prefill kernels: [hip_dec.hip](../src/hip_dec.hip), [hip_attn.hip](../src/hip_attn.hip),
+  [hip_gemm.hip](../src/hip_gemm.hip), [kernels.hip](../src/kernels.hip).
+- Paged/shared/compressed Metal reference: [batch.rs](../src/batch.rs),
+  [batch.metal](../src/batch.metal), [kv_share.rs](../src/kv_share.rs),
+  [kv256k.rs](../src/kv256k.rs).
+- Offload: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs),
+  [offload.rs](../src/offload.rs).
+- Harness/gate: [iq4test.hip](../hip/gemmtest/iq4test.hip), `ref/iq4xs-gate.md`,
+  `ref/routes/{a,b,c}.txt`.
+- Full source map and external links: [roadmap.md](roadmap.md#source-map).
+
+## References
+
+- Betelgeuse: <https://github.com/Betelgeuse-AI/Betelgeuse>, `docs/oracle.md`, `tools/inkling2/`.
+- Context Language Models / SCR: <https://arxiv.org/abs/2609.37725>.
+- SwarmEvolve: <https://arxiv.org/abs/2611.08483>.
+- Loop speculation: LoopSpec <https://arxiv.org/abs/2609.17184>, LoopSkim
+  <https://arxiv.org/abs/2611.19896>, PackLoop <https://arxiv.org/abs/2611.30205>.
+- Bounded replay / KV reconstruction: SuffixReplay <https://arxiv.org/abs/2609.33477>, AnchorKV
+  <https://arxiv.org/abs/2611.00117>, RISK-KV <https://arxiv.org/abs/2610.29544>.
+- Prompt lookup / REST: <https://arxiv.org/abs/2304.04487>, <https://arxiv.org/abs/2311.08252>.
+- Local route dumps: `ref/routes/{a,b,c}.txt`.
