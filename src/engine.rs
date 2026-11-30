@@ -453,6 +453,8 @@ pub struct Engine {
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pf_legacy: bool, pf_f16: bool,
+    /// `INK_MV_NR`, validated at load: `k_mv` rows per wave for every segment (see `mv_rows_parse`)
+    pub(crate) mv_nr: Option<u32>,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -461,6 +463,34 @@ pub struct Engine {
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
+
+/// `#define XQ_MAX 4096` in `src/hip_dec.hip`. `k_mv` stages a Q8_0 segment's activation vector as int8
+/// in one `__shared__ signed char xq[XQ_MAX]` per workgroup (`quant_x_i8`), so a Q8_0 segment longer than
+/// this writes past that array -- and nothing in the kernel checks. `xq_max_matches_the_kernel` keeps the
+/// two numbers together.
+pub(crate) const XQ_MAX: usize = 4096;
+
+/// one `k_mv` segment has to fit the int8 activation staging buffer (see `XQ_MAX`)
+fn check_mv_segment(role: &str, ty: u32, k: usize) {
+    assert!(ty != T_Q8_0 || k <= XQ_MAX,
+        "{role}: a Q8_0 k_mv segment of K = {k} exceeds XQ_MAX = {XQ_MAX}, the int8 activation staging \
+         buffer in src/hip_dec.hip (quant_x_i8), and k_mv would write past it. Split the segment, or raise \
+         XQ_MAX in both files.");
+}
+
+/// `INK_MV_NR` forces `k_mv` rows per wave for every segment. The kernel instantiates 1, 2, 4 and 8 only,
+/// while the grid math steps by exactly the number asked for, so any other value leaves rows of every
+/// group uncomputed with no error (and 0 divides by zero). Parsed once, at load, so a typo fails before
+/// the model is mapped instead of printing plausible tokens.
+fn mv_rows_parse(v: &str) -> u32 {
+    let n: u32 = v.parse().unwrap_or_else(|_| panic!("INK_MV_NR={v}: expected a number, one of 1, 2, 4 or 8"));
+    assert!(matches!(n, 1 | 2 | 4 | 8),
+        "INK_MV_NR={n}: k_mv implements 1, 2, 4 or 8 rows/wave (src/hip_dec.hip), and any other value \
+         leaves rows of every group uncomputed without an error");
+    n
+}
+
+fn mv_rows_env() -> Option<u32> { std::env::var("INK_MV_NR").ok().map(|v| mv_rows_parse(&v)) }
 
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
@@ -471,6 +501,7 @@ impl Engine {
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let t0 = std::time::Instant::now();
+        let mv_nr = mv_rows_env();     // before the model is mapped: a typo must not print plausible tokens
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
@@ -548,10 +579,15 @@ impl Engine {
             for (w, role) in [(&layer.wq, "attn_q"), (&layer.wgate, "attn_gate"), (&layer.wk, "attn_k"),
                               (&layer.wo, "attn_output"), (&layer.wrel, "attn_rel"), (&layer.wsink, "attn_sink_proj")] {
                 assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {} (k_mv has Q4_K and Q8_0 dots)", type_name(w.ty));
+                check_mv_segment(role, w.ty, w.k as usize);
             }
             assert!(matches!(layer.wv.ty, T_Q4_K | T_Q6_K | T_Q8_0), "attn_v type {}", type_name(layer.wv.ty));
+            check_mv_segment("attn_v", layer.wv.ty, layer.wv.k as usize);
             for (w, role) in [(layer.kconvp.as_ref(), "attn_k_conv_proj"), (layer.vconvp.as_ref(), "attn_v_conv_proj")] {
-                if let Some(w) = w { assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {}", type_name(w.ty)); }
+                if let Some(w) = w {
+                    assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {}", type_name(w.ty));
+                    check_mv_segment(role, w.ty, w.k as usize);
+                }
             }
             layers.push(layer);
         }
@@ -574,6 +610,7 @@ impl Engine {
         let output = qw(&g, "output.weight");
         assert!(matches!(tok_embd.ty, T_Q4_K | T_Q8_0), "token_embd type {} (k_embed has Q4_K and Q8_0 rows)", type_name(tok_embd.ty));
         assert!(matches!(output.ty, T_Q6_K | T_Q8_0), "output type {} (k_mv has Q6_K and Q8_0 dots)", type_name(output.ty));
+        check_mv_segment("output", output.ty, output.k as usize);      // lm_head is a k_mv segment too
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
@@ -644,7 +681,7 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk,
+            ar, kv8, kvb, ba: Default::default(), chunk, mv_nr,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
@@ -1786,6 +1823,7 @@ impl Engine {
 
     pub(crate) fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
         debug_assert!(matches!(w.ty, T_Q4_K | T_Q6_K | T_Q8_0));
+        debug_assert!(w.ty != T_Q8_0 || w.k as usize <= XQ_MAX, "Q8_0 segment K={} over XQ_MAX", w.k);
         Seg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
               in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
@@ -1812,8 +1850,8 @@ impl Engine {
             // A Q8_0 segment also stages its activation vector as int8 once per workgroup, so 4 rows/wave
             // amortises that staging over twice the rows of the 2-row setting the Q4_K segments use
             // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
-            // INK_MV_NR forces one value for every segment (dev knob for that sweep).
-            let nr: u32 = match std::env::var("INK_MV_NR").ok().and_then(|v| v.parse().ok()) {
+            // INK_MV_NR forces one value for every segment (dev knob for that sweep; validated at load).
+            let nr: u32 = match self.mv_nr {
                 Some(v) if !strict => v,
                 _ if strict => 8,
                 _ if s.wtype == T_Q8_0 || s.wtype == T_BF16 => 4,
@@ -2679,5 +2717,41 @@ impl Engine {
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `src/hip_dec.hip` and this file both carry XQ_MAX; a smaller value in the kernel is exactly the
+    /// overflow `check_mv_segment` exists to prevent, so they must not drift apart silently.
+    #[test]
+    fn xq_max_matches_the_kernel() {
+        let src = include_str!("hip_dec.hip");
+        let line = src.lines().find(|l| l.trim_start().starts_with("#define XQ_MAX")).expect("#define XQ_MAX in src/hip_dec.hip");
+        let n: usize = line.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define XQ_MAX <number>");
+        assert_eq!(n, XQ_MAX, "src/hip_dec.hip has XQ_MAX = {n}, src/engine.rs has {XQ_MAX}");
+    }
+
+    #[test]
+    fn mv_segment_fits_the_int8_staging_buffer() {
+        // the two models on this box: Q4_K_M's longest Q8_0 segment is 2304, IQ4_XS's is 3072
+        for k in [2304, 3072, XQ_MAX] { check_mv_segment("attn_output", T_Q8_0, k); }
+        // Q4_K/Q6_K segments do not stage int8 activations, so XQ_MAX does not bound them
+        check_mv_segment("attn_output", T_Q4_K, 8 * XQ_MAX);
+        for k in [XQ_MAX + 1, 5120] {
+            let e = std::panic::catch_unwind(|| check_mv_segment("attn_output", T_Q8_0, k)).expect_err("must reject");
+            let m = *e.downcast::<String>().expect("assert! with a format string panics with a String");
+            assert!(m.contains("attn_output") && m.contains(&k.to_string()) && m.contains(&XQ_MAX.to_string()), "{m}");
+        }
+    }
+
+    #[test]
+    fn in_mv_nr_accepts_only_instantiated_values() {
+        for v in [1u32, 2, 4, 8] { assert_eq!(mv_rows_parse(&v.to_string()), v); }
+        for v in ["0", "3", "5", "16", "abc", ""] {
+            assert!(std::panic::catch_unwind(|| mv_rows_parse(v)).is_err(), "INK_MV_NR={v:?} must be rejected");
+        }
     }
 }

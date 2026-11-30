@@ -117,6 +117,7 @@ impl<'a> Session<'a> {
                     cb.waitUntilCompleted();
                     self.n_past = pos + 1;
                     tok = eng.token_at(pos + 1);
+                    if dump { eprintln!("[tok] {}", tok); }     // the pipelined loop is the generation path for every token but the first
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
                     if stop {
