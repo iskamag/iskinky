@@ -121,6 +121,15 @@ fn score(reference: &[Vec<f32>], test: &[Vec<f32>]) -> (f64, f64, f32, usize) {
              prob(&reference[worst_pos], lse(&reference[worst_pos]), worst_tok),
              prob(&test[worst_pos], lse(&test[worst_pos]), worst_tok));
     println!("  worst per-position KLD(fp16 || kv8) = {worst_kld:.6} at position {worst_kld_pos}");
+    if !flips.is_empty() {
+        // a flip on a near-tie is expected; a flip with a wide top-2 gap is not
+        let gap = flips.iter().map(|&pi| {
+            let (_, r1, _, r2) = top2(&reference[pi]);
+            let (_, t1, _, t2) = top2(&test[pi]);
+            (r1 - r2).min(t1 - t2)
+        }).fold(0f32, f32::max);
+        println!("  {} argmax flips, largest top-2 gap at a flip = {gap:.4} logit", flips.len());
+    }
     for &pi in flips.iter().take(4) {
         let (r1, r1v, r2, r2v) = top2(&reference[pi]);
         let (t1, t1v, t2, t2v) = top2(&test[pi]);
