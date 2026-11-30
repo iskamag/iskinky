@@ -45,6 +45,14 @@ const KGUARD: usize = 64;
 pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// one position of one slot in the K/V file: K then V, 8 groups of 128 fp16 each
 const REC: usize = 2 * NKV * HD * 2;
+/// disk-tier (`--kv-disk`) tuning: the smallest context that gets tiered, bytes per file read, reads in flight
+const TIER_MIN: usize = 512;
+const TIER_PIECE: usize = 4 << 20;
+const TIER_THREADS: usize = 4;
+/// slack added on a K/V cache growth: `need + need/HEADROOM_DIV` positions
+const HEADROOM_DIV: usize = 16;
+/// keys per decode-attention split, as a multiple of KPS_CHUNK
+const SPLITS: usize = 8;
 
 /// The disk tier of the K/V cache (`--kv-disk`). While generating, the two cache buffers are rings holding only the newest
 /// positions ("hot"); every older position a layer still attends to is in `file` and is read into `stg` for each token.
@@ -155,8 +163,6 @@ struct AttnArgs {
     ctr: u32, gate_off: u32, out_off: u32, pad: u32,
     sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct DeqArgs { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, rows: u32, k: u32, src_row0: u32, dst_stride: u32 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
@@ -204,21 +210,12 @@ pub(crate) struct CtrlGfArgs { pub t: u32, pub njobs: u32, pub pad: [u32; 2], pu
 pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
-/// int8 prefill GEMM (k_gemm_q): the same segments, but the activation slab is int8 + per-32-block scales
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct QSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32,
-              q_in: u32, s_in: u32, out_off: u32, ldo: u32, wsrc: u32 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct QGemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [QSeg; 10] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QMoeArgs {
     w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, q_off: u32, s_off: u32,
     gather: u32, perm_off: u32, tiles_off: u32, ntiles_off: u32, out_off: u32, ldo: u32, situ: u32, pad: u32,
     beta: f32, lbeta: f32, pad2: [f32; 2],
 }
-/// f32 rows -> int8 + one fp32 scale per 32 values (k_quant8), the quantiser hip_dec.hip's int8 dots use
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuantArgs { src_off: u32, src_stride: u32, rows: u32, k: u32, dst_off: u32, dst_stride: u32, s_off: u32, s_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeGemmArgs {
     w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
@@ -436,12 +433,9 @@ pub struct Engine {
     pub whost: Buf,
     /// CPU expert FFN for the host-tiered experts (`None` when INK_CPU_MOE=0 or the CPU lacks AVX2)
     pub cpu_moe: std::cell::RefCell<Option<crate::cpu_moe::CpuMoe>>,
-    /// fp16 staging for the rocBLAS prefill path: the dequantized weight tile and the activation tile
-    xg: std::cell::RefCell<Option<Buf>>, wg: std::cell::RefCell<Option<Buf>>,
-    /// int8 staging for the fused prefill GEMM (k_quant8 + k_gemm_q / k_moe_gemm_q): the quantised
-    /// activation slabs and their per-32-block scales
-    qg: std::cell::RefCell<Option<Buf>>, qsg: std::cell::RefCell<Option<Buf>>,
-    /// int8 prefill GEMMs are the default; INK_PF_DEQ=1 (or INK_STRICT_PARITY=1) keeps the deq16 path
+    /// fp16 activation staging for the prefill GEMMs' fdot2 consumers (k_gemm_p / k_moe_gemm_p):
+    /// one slab per dispatch, written by k_f32_to_f16 into buffer slot 3
+    xg: std::cell::RefCell<Option<Buf>>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -458,7 +452,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, sep_comb: bool, pub(crate) sep_topk: bool, pf_legacy: bool, pf_f16: bool,
+    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pf_legacy: bool, pf_f16: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -621,34 +615,11 @@ impl Engine {
                     .collect();
                 cm.copy_experts_to_host(&ts, gpu.stream());
             }
-            if std::env::var("INK_CPU_MOE_BENCH").is_ok() {
-                for l in layers.iter() {
-                    if let Some((gu, _dn)) = cm.expert_ptrs(l.gu.off, l.dn.off) {
-                        crate::cpu_moe::selfbench(gu, l.gu.row_bytes as usize);
-                        break;
-                    }
-                }
-            }
-            {
-                let ts: Vec<(u64, u64, usize, usize)> = layers
-                    .iter()
-                    .map(|l| (l.gu.off, l.dn.off, l.gu.expert_bytes as usize * NEXP, l.dn.expert_bytes as usize * NEXP))
-                    .collect();
-                cm.adopt_partial(&gpu, &ts, gpu.stream());
-            }
             let n_both = layers.iter().filter(|l| cm.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both).count();
             eprintln!(
                 "[inkling] CPU MoE: {} of {} layers with their expert FFN on the CPU ({} threads, mode {:?})",
                 n_both, N_PHYS, cm.nthreads(), cm.mode()
             );
-            if std::env::var("INK_CPU_MOE_TRACE").is_ok() {
-                for (i, l) in layers.iter().enumerate() {
-                    let g = cm.sides(l.gu.off, l.dn.off);
-                    if g != crate::cpu_moe::MoeSide::None {
-                        eprintln!("[inkling]   layer {i}: gu {:?} dn {:?} -> {g:?}", l.gu.off, l.dn.off);
-                    }
-                }
-            }
         }
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
@@ -658,7 +629,7 @@ impl Engine {
             unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), crate::hip::F_NOCACHE, 1); }
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
-                        min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
+                        min_n: TIER_MIN,
                         stg: RefCell::new(gpu.buffer(16384)), half: Cell::new(0), pending: RefCell::new([None, None]),
                         plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
                         read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
@@ -671,31 +642,19 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), wg: Default::default(), qg: Default::default(), qsg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
-            // the fused int8 GEMM (k_gemm_q) is the prefill default; INK_PF_DEQ=1 restores the deq16
-            // fp16 path, and INK_STRICT_PARITY=1 keeps it too (the int8 activation quantisation has a
-            // ~3e-3 error, the same trade-off the decode side resolves with its own strict setting).
-            // opt-in: int8 prefill activations shift the logits by ~0.3 and one greedy gate was seen to
-            // flip (docs/prefill-q8-gemm.md), so the exact deq16 path stays the default like the decode
-            // side's INK_DN_I8. INK_PF_Q8=1 turns the fused GEMM on; INK_PF_DEQ=1 is an explicit no-op.
-            // the reference levels for the prefill GEMM, most specific first: INK_PF_LEGACY = the original
-            // 64x32 FMA consumer, INK_PF_F16 = the fp16 fdot2 consumer, default = the int8 gate+up consumer
+            // prefill GEMM levels: INK_PF_LEGACY=1 selects the original 64x32 FMA consumer (k_gemm /
+            // k_moe_gemm), INK_PF_F16=1 the fp16 fdot2 MoE consumer (k_moe_gemm_p). The default is
+            // k_gemm_p for the dense segments and the int8 gate+up consumer (k_moe_gemm_q8) for the experts.
             pf_f16: std::env::var("INK_PF_F16").is_ok(),
-            // the last split of each kv group fuses the combine + output gate into `k_attn`; a separate
-            // `k_attn_combine` dispatch per layer execution (48/token, 4.3 us) is pure dispatch count.
-            // `INK_FUSE_COMB=0` brings the separate pass back (it sums the partials in a different order).
-            sep_comb: matches!(std::env::var("INK_FUSE_COMB").as_deref(), Ok("0")),
-            sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
-            // INK_PF_LEGACY=1 puts the prefill GEMM back on the 64x32 FMA consumer (k_gemm / k_moe_gemm):
-            // the differential logit check for the fdot2 schedule (k_gemm_p / k_moe_gemm_p), and a
-            // one-variable fallback.
             pf_legacy: std::env::var("INK_PF_LEGACY").is_ok(),
-            tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
+            // the prefill's last layer computes only its tail rows (dev probes clear this)
+            tail: std::cell::Cell::new(true),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, n_vocab,
@@ -708,7 +667,7 @@ impl Engine {
             eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
-        if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
+        eng.warm();
         eng
     }
 
@@ -738,9 +697,8 @@ impl Engine {
         let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
             let old = capc.get();
             if need <= old { return; }
-            // slack for the tokens about to be generated: INK_HEADROOM=a,b -> need/a (at least b positions)
-            let (hd, hm) = std::env::var("INK_HEADROOM").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()))).unwrap_or((16, 0));
-            let want = if headroom { need + (need / hd).max(hm) } else { need };
+            // slack for the tokens about to be generated
+            let want = if headroom { need + need / HEADROOM_DIV } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
             let eb = self.kvb;
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
@@ -832,8 +790,6 @@ impl Engine {
     /// hot ring sizes (positions) and staging bytes for a context of `n` positions: together at most half of what the
     /// cache would take in memory
     fn tier_targets(&self, n: usize) -> (usize, usize, usize) {
-        // dev: INK_TIER_HOT=positions forces small hot rings so short tests exercise the file
-        if let Some(h) = std::env::var("INK_TIER_HOT").ok().and_then(|v| v.parse::<usize>().ok()) { return (h, h, 2 << 20); }
         let c = self.kv_exact_bytes(n);
         // staging: two halves, each at least one split of the longest attention (see `step`)
         let s = (((c / 16) >> 20).clamp(2, 32) << 20).max(2 * Self::split_kps(n) * REC);
@@ -844,10 +800,9 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
     }
-    fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize) }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
-    fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
+    fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * SPLITS).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
     /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
     /// file is a ring of one window)
     fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
@@ -888,8 +843,8 @@ impl Engine {
     fn tier_read(&self, jobs: &[(u64, usize, *mut u8)]) {
         let t = self.tier.as_ref().unwrap();
         let t0 = std::time::Instant::now();
-        let piece: usize = std::env::var("INK_TIER_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4) << 20;
-        let nthreads: usize = std::env::var("INK_TIER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+        let piece = TIER_PIECE;
+        let nthreads = TIER_THREADS;
         let mut parts: Vec<(u64, usize, usize)> = Vec::new();        // (file offset, bytes, destination address)
         for &(off, bytes, dst) in jobs {
             let mut o = 0;
@@ -1078,7 +1033,7 @@ impl Engine {
                 // (tiny hot rings in tests) no common boundary: divide the file part and the hot part separately - the same
                 // keys, summed in a different grouping
                 if lo > w0 && !t.unaligned.replace(true) { eprintln!("[inkling] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
-                let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()); (kps, nk.div_ceil(kps)) };
+                let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * SPLITS); (kps, nk.div_ceil(kps)) };
                 let (mut c, mut sp) = (w0, 0usize);
                 while c < lo {
                     if room < (lo - c).min(64) { round += 1; room = half_recs; }
@@ -1268,52 +1223,6 @@ impl Engine {
         }
         margins.iter().zip(within).map(|(&m, (s, w))| (m, s / cnt as f64, w)).collect()
     }
-    /// dev: what would storing the cache at `bits` per value cost in accuracy? Rounds the keys and values of positions
-    /// [from, to) in place to a per-vector linear grid (the storage stays fp16; nothing gets smaller). kbits / vbits = 0: untouched.
-    pub fn kv_quant_sim(&self, from: usize, to: usize, kbits: u32, vbits: u32) {
-        assert!(!self.kv8, "this dev tool reads the fp16 cache");
-        let h2f = |h: u16| -> f32 { let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
-            if e == 0 { sg * m * 2f32.powi(-24) } else { sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15) } };
-        let f2h = |v: f32| -> u16 { let bits = v.to_bits(); let sign = ((bits >> 16) & 0x8000) as u16; let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-            if v == 0.0 || exp <= 0 { sign } else {
-                let mant = (bits >> 13) & 0x3ff; let rem = bits & 0x1fff;
-                let mut h = ((exp as u32) << 10 | mant) + if rem > 0x1000 || (rem == 0x1000 && mant & 1 == 1) { 1 } else { 0 };
-                if h >= 0x7c00 { h = 0x7bff; }
-                sign | h as u16 } };
-        for slot in 0..N_SLOT {
-            let (is_swa, _) = self.slot_kind[slot];
-            let (kb, vb, cap) = self.kv_slot(slot);
-            let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
-            let base = buf.contents().as_ptr() as *mut u16;
-            for (b, bits) in [(kb, kbits), (vb, vbits)] {
-                if bits == 0 { continue; }
-                let lv = ((1u32 << (bits - 1)) - 1) as f32;
-                for g in 0..NKV { for pos in from.max(if is_swa { to.saturating_sub(EXT) } else { 0 })..to {
-                    let idx = if is_swa { pos % cap as usize } else { pos };
-                    let row = unsafe { std::slice::from_raw_parts_mut(base.add(b as usize + (g * cap as usize + idx) * HD), HD) };
-                    let v: Vec<f32> = row.iter().map(|&h| h2f(h)).collect();
-                    if bits >= 100 {
-                        // floating formats: 100 + m = round every value to m mantissa bits; 200 + m = the same with a 3-bit exponent
-                        // (binades [0.25, 32), fixed step 2^-(m+2) below)
-                        let (m, lim) = ((bits % 100) as i32, bits >= 200);
-                        for (r, &x) in row.iter_mut().zip(&v) {
-                            if x == 0.0 { continue; }
-                            let mut e = x.abs().log2().floor() as i32;
-                            if lim { e = e.clamp(-2, 4); }
-                            let q = 2f32.powi(e - m);
-                            let mut y = (x / q).round() * q;
-                            if lim { y = y.clamp(-(2f32.powi(5) - q), 2f32.powi(5) - q); }
-                            *r = f2h(y);
-                        }
-                        continue;
-                    }
-                    let mx = v.iter().fold(0f32, |a, x| a.max(x.abs()));
-                    if mx == 0.0 { continue; }
-                    for (r, x) in row.iter_mut().zip(&v) { *r = f2h((x / mx * lv).round() * mx / lv); }
-                } }
-            }
-        }
-    }
     /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window rings, full-attention rows)
     pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
         assert!(!self.kv8, "this dev tool reads the fp16 cache");
@@ -1417,38 +1326,6 @@ impl Engine {
         unsafe { std::slice::from_raw_parts((p.as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
 
-    /// micro-benchmark a Q4_K matvec variant over the gate_up expert weights of every layer (no cache reuse)
-    pub fn kbench(&self, name: &str, nr: usize, nsg: usize) -> f64 {
-        #[repr(C)] #[derive(Clone, Copy)]
-        struct BenchArgs { w_lo: u32, w_hi: u32, row_bytes: u32, nrows: u32, k: u32, x_off: u32, out_off: u32, pad: u32 }
-        let rows = 8 * E; // 8 experts' worth of gate_up rows
-        let mut best = f64::MAX;
-        for rep in 0..4 {
-            let cb = self.gpu.cmd();
-            let e = Enc::new(&cb);
-            self.bind(&e);
-            e.pso(&self.gpu.pso(name));
-            let mut bytes = 0usize;
-            for l in 0..N_PHYS {
-                for chunk in 0..4 {
-                    let gu = &self.layers[l].gu;
-                    let off = gu.off + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
-                    let a = BenchArgs { w_lo: off as u32, w_hi: (off >> 32) as u32, row_bytes: gu.row_bytes, nrows: rows as u32, k: E as u32,
-                                        x_off: Arena::vec(1), out_off: self.ar.logits, pad: 0 };
-                    e.bytes(&a, 5);
-                    e.dispatch((rows / (nr * nsg), 1, 1), 32 * nsg);
-                    e.barrier();
-                    bytes += rows * gu.row_bytes as usize;
-                }
-            }
-            e.end();
-            cb.commit();
-            cb.waitUntilCompleted();
-            let t = cb.GPUEndTime() - cb.GPUStartTime();
-            if rep > 0 { best = best.min(bytes as f64 / t / 1e9); }
-        }
-        best
-    }
 
     /// micro-benchmark a MoE-down variant over all layers' down experts (random-ish expert picks)
     pub fn kbench_down(&self, name: &str, rows_per_tg: usize, tg_threads: usize, only_type: u32) -> f64 {
@@ -1958,7 +1835,7 @@ impl Engine {
                 || j.hout.iter().any(|&h| h >= 0)
                 || j.hcopy.iter().flatten().any(|&h| h >= 0)
         });
-        if (t > 1 && std::env::var("INK_OLD_MIXB").is_err()) || need_fp16 {
+        if t > 1 || need_fp16 {
             // independent jobs run concurrently (no barrier between them)
             for j in jobs {
                 let j = MixJob { ntok: t as u32, ..*j };
@@ -2150,7 +2027,7 @@ impl Engine {
         } else if let (false, Some(pr)) = (l.swa, self.prune.borrow().as_ref()) {
             // dev: far keys from the selection, recent keys from the cache
             let fi = self.slot_kind[slot].1;
-            let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()); (kps, nk.div_ceil(kps)) };
+            let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * SPLITS); (kps, nk.div_ceil(kps)) };
             let nb = if pr.use_sum { pr.rows } else { pr.rows - 1 };
             let ((k1, n1), (k2, n2)) = (if nb > 0 { spl(nb) } else { (32, 0) }, spl(pos + 1 - pr.r0));
             if nb > 0 {
@@ -2172,11 +2049,11 @@ impl Engine {
             let kps = Self::split_kps(nkeys);
             nsplit = nkeys.div_ceil(kps);
             let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
-                                pad: self.sep_comb as u32, ..base };
+                                pad: 0, ..base };
             self.go(e, C_ATTN, "k_attn", &aa, (nsplit, NKV, 1), 128);
         }
         let e = &cx.e;
-        if self.sep_comb || self.tier_on() || self.prune.borrow().is_some() {
+        if self.tier_on() || self.prune.borrow().is_some() {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
@@ -2222,12 +2099,10 @@ impl Engine {
         };
         // ---- router with fused top-k (last threadgroup)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let rpost = MvArgs { post: 1, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
-        let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        if self.sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
@@ -2321,35 +2196,16 @@ impl Engine {
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        // ---- rocBLAS dense path, opt-in with INK_BLAS=1 only. It stages the weight and activation tiles
-        // as fp16 and calls rocBLAS, but on gfx1030 with ROCm 10.0 rocBLAS has tuned kernels only for
-        // f16-in/f16-out with *f16* accumulation (too coarse at K=2304) and its f32-output path drops into
-        // fallback kernels that fault on dispatch, so the hand-written FMA kernels are the default prompt
-        // path. The staging itself is validated by hip/gemmtest/rocblas.hip; see hip/README.md.
-        if t >= 8 && std::env::var("INK_BLAS").as_deref() == Ok("1") && segs.iter().all(|s| s.in2 == 0) {
-            self.gemm_blas(e, segs, t);
-            return;
-        }
-        // ---- fused int8 path (default): 4-bit / Q8_0 segments go to k_gemm_q, anything else (bf16, Q4_K,
-        // Q5_0, split inputs) keeps the fp16 kernel, so both paths stay exercised in the same build
-        // the int8 gate+up consumer is selected per kernel now (see the expert dispatch); the parked dense
-        // and down int8 GEMMs (k_gemm_q / k_moe_gemm_q, 2.3x slower for their separate quantiser pass) are no
-        // longer routed to, and stay in the tree as the documented negative result
+        // dense segments go to the fdot2 fp16 consumer (k_gemm_p), or to the legacy 64-row FMA consumer
+        // (k_gemm) with INK_PF_LEGACY=1; the expert GEMMs pick their own kernel in `layer_b`
         self.gemm_f16(e, cls, segs, t);
     }
-
-    /// segments the int8 GEMM can take: 4-bit or Q8_0 weights, a full-K row, no split input
-    #[allow(dead_code)]
-    fn q8_seg(s: &GSeg) -> bool { s.in2 == 0 && s.k % 64 == 0 && Self::q8_type(s.wtype) }
-    /// weight types k_gemm_q / k_moe_gemm_q expand to int8 (the rest stay on deq16 + fp16 FMA)
-    #[allow(dead_code)]
-    fn q8_type(ty: u32) -> bool { matches!(ty, T_Q8_0 | T_IQ4_NL | T_IQ4_XS) }
 
     /// Convert a dispatch's f32 GEMM input into the fp16 scratch (slot 3) and return its offset in halves,
     /// or None when the dispatch cannot be staged (several input slabs, a split input, K not a multiple of 64).
     fn stage_x(&self, e: &Enc, src_off: u32, k: u32, rows: u32, stride: u32, dst_half: u32) -> Option<u32> {
         if k % 64 != 0 || rows == 0 { return None; }
-        self.ensure_gemm_scratch(self.xh_cap(), 0);
+        self.ensure_gemm_scratch(self.xh_cap());
         let xg = self.xg.borrow();
         let xg = xg.as_ref()?;
         let fa = F2HArgs { src_off, dst_off: dst_half, k, rows, src_stride: stride, dst_stride: k };
@@ -2384,10 +2240,10 @@ impl Engine {
         if xh.is_some() { self.rebind_base(e); }
     }
 
-    /// Hand the buffer slots the int8 path borrows back to their layer bindings: buffer bindings live
-    /// on the command buffer and survive a dispatch, so a kernel that reads slot 3 (K/V) or slot 4
-    /// (conv state) after a GEMM would otherwise read the int8 scratch (an illegal access on the first
-    /// prefill). Same discipline as gemm_blas's hand-back of slot 2.
+    /// Hand the buffer slots the fp16 activation staging borrows back to their layer bindings: buffer
+    /// bindings live on the command buffer and survive a dispatch, so a kernel that reads slot 3 (K/V) or
+    /// slot 4 (conv state) after a GEMM would otherwise read the staging scratch, which is an illegal
+    /// access on the first prefill.
     fn rebind_base(&self, e: &Enc) {
         if let Some(p) = self.persona.borrow().as_ref() { e.buf(&p.pb_live, 0, 1); } else { e.buf(&self.pb, 0, 1); }
         e.buf(&self.act.borrow(), 0, 2);
@@ -2395,150 +2251,9 @@ impl Engine {
         e.buf(&self.cs, 0, 4);
     }
 
-    /// 128-thread int8 quantiser over a [rows][k] f32 slab of the arena (k_quant8)
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    fn quant8(&self, e: &Enc, qg: &Buf, sgd: &Buf, a: &QuantArgs, rows: usize, k: usize) {
-        e.pso(&self.gpu.pso("k_quant8"));
-        e.buf(&self.w, 0, 0);
-        e.buf(&self.pb, 0, 1);
-        e.buf(&self.act.borrow(), 0, 2);
-        e.buf(qg, 0, 3);
-        e.buf(sgd, 0, 4);
-        e.bytes(a, 5);
-        e.dispatch(((k / 32).div_ceil(128).max(1), rows, 1), 128);
-        e.barrier();
-    }
-
-    #[allow(dead_code)]
-    fn ensure_q_scratch(&self, qbytes: usize, sbytes: usize) {
-        let mut q = self.qg.borrow_mut();
-        if q.as_ref().map_or(true, |b| b.length() < qbytes) { *q = Some(self.gpu.buffer(qbytes.max(1 << 20))); }
-        let mut s = self.qsg.borrow_mut();
-        if s.as_ref().map_or(true, |b| b.length() < sbytes) { *s = Some(self.gpu.buffer(sbytes.max(1 << 18))); }
-    }
-
-    /// dense int8 GEMM: quantise each distinct (input, k) slab, then one k_gemm_q over the segments
-    #[allow(dead_code)]
-    fn gemm_q(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
-        let mut slabs: Vec<(u32, u32, u32, u32)> = Vec::new();     // (in_off, k, q_off bytes, s_off floats)
-        let (mut qb, mut sb) = (0usize, 0usize);
-        for s in segs {
-            if slabs.iter().any(|x| x.0 == s.in_off && x.1 == s.k) { continue; }
-            slabs.push((s.in_off, s.k, qb as u32, sb as u32));
-            qb += (t * s.k as usize + 63) & !63;
-            sb += (t * (s.k as usize / 32) + 15) & !15;
-        }
-        self.ensure_q_scratch(qb, sb * 4);
-        let qg = self.qg.borrow();
-        let qg = qg.as_ref().unwrap();
-        let sgd = self.qsg.borrow();
-        let sgd = sgd.as_ref().unwrap();
-        for &(in_off, k, q_off, s_off) in slabs.iter() {
-            let a = QuantArgs { src_off: in_off, src_stride: k, rows: t as u32, k, dst_off: q_off, dst_stride: k, s_off, s_stride: k / 32 };
-            self.quant8(e, qg, sgd, &a, t, k as usize);
-        }
-        let mut a = QGemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
-        let mut tiles = 0u32;
-        for (i, sg) in segs.iter().enumerate() {
-            let sl = slabs.iter().find(|x| x.0 == sg.in_off && x.1 == sg.k).unwrap();
-            a.seg[i] = QSeg { w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
-                              k: sg.k, tile_start: tiles, q_in: sl.2, s_in: sl.3, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc };
-            tiles += sg.nrows.div_ceil(64);
-        }
-        e.pso(&self.gpu.pso("k_gemm_q"));
-        e.buf(&self.w, 0, 0);
-        e.buf(&self.pb, 0, 1);
-        e.buf(&self.act.borrow(), 0, 2);
-        e.buf(qg, 0, 3);
-        e.buf(sgd, 0, 4);
-        e.bytes(&a, 5);
-        e.dispatch((tiles as usize, t.div_ceil(32), 1), 128);
-        e.barrier();
-        self.rebind_base(e);
-    }
-
-    /// fp16 weights + fp16 activations + rocBLAS gemm, one call per (segment, row block)
-    fn gemm_blas(&self, e: &Enc, segs: &[GSeg], t: usize) {
-        const WROWS: usize = 4096;
-        if std::env::var("INK_TIME_BLAS").is_ok() {
-            eprintln!("[blas] enter t={t} segs={} {}", segs.len(), segs.iter().map(|s| format!("{}x{}x{}@{}", s.nrows, s.k, s.wtype, s.out_off)).collect::<Vec<_>>().join(","));
-        }              // rows of fp16 weights per staging pass
-        let kmax = segs.iter().map(|s| s.k as usize).max().unwrap_or(1);
-        // scratch: one fp16 activation slab per distinct input (at most 3), and the weight tile
-        let xslab = t * kmax * 2;
-        let wbytes = WROWS * kmax * 2;
-        let need_x = 3 * xslab;
-        self.ensure_gemm_scratch(need_x, wbytes);
-        let xg = self.xg.borrow();
-        let xg = xg.as_ref().unwrap();
-        let wg = self.wg.borrow();
-        let wg = wg.as_ref().unwrap();
-        let mut converted: Vec<(u32, u32, usize)> = Vec::new();   // (in_off, k, slab)
-        let mut slab = 0usize;
-        for s in segs {
-            // activation tile -> fp16, once per (input, k)
-            let key = (s.in_off, s.k, t as u32);
-            let off = match converted.iter().find(|c| (c.0, c.1) == (s.in_off, s.k)) {
-                Some(c) => c.2,
-                None => {
-                    if std::env::var("INK_TIME_BLAS").is_ok() { eprintln!("[blas] conv in_off={} k={} slab={}", s.in_off, s.k, slab); }
-                    // activation tile -> fp16 scratch. k_tohalf reads and writes the arena (slot 2), so it cannot
-                    // stage into scratch; k_f32_to_f16 takes the destination as its own buffer slot (3).
-                    let o = slab.min(2) * xslab;
-                    let fa = F2HArgs { src_off: s.in_off, dst_off: (o / 2) as u32, k: s.k, rows: t as u32,
-                                       src_stride: E as u32, dst_stride: s.k };
-                    e.pso(&self.gpu.pso("k_f32_to_f16"));
-                    e.buf(&self.w, 0, 0);
-                    e.buf(&self.pb, 0, 1);
-                    e.buf(&self.act.borrow(), 0, 2);
-                    e.buf(xg, 0, 3);
-                    e.bytes(&fa, 5);
-                    e.dispatch((((s.k as usize) / 4).div_ceil(256).max(1), t, 1), 256);
-                    e.barrier();
-                    converted.push((s.in_off, s.k, o));
-                    slab += 1;
-                    let _ = key;
-                    o
-                }
-            };
-            let _ = off;
-        }
-        e.barrier();
-        // weights -> fp16 tile, then gemm per row block
-        let mut slab_used = 0usize;
-        for s in segs {
-            let kb = s.k as usize;
-            let xoff = converted.iter().find(|c| (c.0, c.1) == (s.in_off, s.k)).unwrap().2;
-            let mut r0 = 0usize;
-            while r0 < s.nrows as usize {
-                let rows = WROWS.min(s.nrows as usize - r0);
-                let a = DeqArgs { w_lo: s.w_lo, w_hi: s.w_hi, row_bytes: s.row_bytes, wtype: s.wtype,
-                                  rows: rows as u32, k: kb as u32, src_row0: r0 as u32, dst_stride: kb as u32 };
-                e.pso(&self.gpu.pso("k_deq_f16"));
-                e.buf(&self.w, 0, 0);
-                e.buf(&self.pb, 0, 1);
-                e.buf(wg, 0, 2);
-                e.bytes(&a, 5);
-                e.dispatch(((kb / 16).div_ceil(256).max(1), rows, 1), 256);
-                e.barrier();
-                let c = unsafe { (self.act.borrow().dev_ptr() as *mut u8).add(s.out_off as usize * 4 + r0 * 4) } as *mut std::ffi::c_void;
-                self.gpu.hgemm(wg.dev_ptr(), unsafe { (xg.dev_ptr() as *const u8).add(xoff) } as *const std::ffi::c_void,
-                               c, rows, t, kb, s.ldo as usize);
-                let _ = slab_used;
-                r0 += rows;
-            }
-        }
-        // hand buffer slot 2 back to the activation arena
-        e.buf(&self.act.borrow(), 0, 2);
-        e.barrier();
-    }
-
-    fn ensure_gemm_scratch(&self, xbytes: usize, wbytes: usize) {
+    fn ensure_gemm_scratch(&self, xbytes: usize) {
         let mut xg = self.xg.borrow_mut();
         if xg.as_ref().map_or(true, |b| b.length() < xbytes) { *xg = Some(self.gpu.buffer(xbytes.max(1 << 20))); }
-        let mut wg = self.wg.borrow_mut();
-        if wg.as_ref().map_or(true, |b| b.length() < wbytes) { *wg = Some(self.gpu.buffer(wbytes.max(1 << 20))); }
     }
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token
