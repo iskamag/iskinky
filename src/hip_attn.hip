@@ -46,8 +46,13 @@ __device__ __forceinline__ float at_fdot2(v2h a, v2h b, float c) { return __buil
 // the i-th fp16 pair of a 16-byte LDS unit
 __device__ __forceinline__ v2h at_pair(const int4 u, int i) { return *(const v2h *) (((const uint *) &u) + i); }
 
+// Paged prefill attention (full-attention slots): the row lookup is defined in src/hip_paged.hip,
+// which is included after this file. `wrap` is 0 for a full-attention table.
+struct PagedBRow { const uint * pt; uint n_pages, slot, wrap; };
+__device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which);
+
 // one 16-byte unit of K and V: 8 halves of key row `p`
-__device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBArgs & a, uint g, uint kc, uint nk, uint tid) {
+__device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
     #pragma unroll
     for (uint q = 0; q < AT_NK * AT_NU / 128; q++) {
         const uint i = tid + q * 128, j = i >> 4, du = i & 15;
@@ -65,8 +70,9 @@ __device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBAr
 #else
         // two v4h (8 B) reads rather than one 16 B read: the engine only guarantees 8-byte alignment
         // of a K/V row (the kernel this replaces loaded v4h as well)
-        const kv_t * kp_ = KV + a.k_base + (g * a.cap + idx) * HD + du * 8;
-        const kv_t * vp_ = KV + a.v_base + (g * a.cap + idx) * HD + du * 8;
+        const kv_t * kp_ = pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD;
+        const kv_t * vp_ = pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD;
+        kp_ += du * 8; vp_ += du * 8;
         #pragma unroll
         for (int w = 0; w < 2; w++) {
             ((v4h *) &k)[w] = *(const v4h *) (kp_ + 4 * w);
@@ -96,7 +102,8 @@ __device__ __forceinline__ void at_load(AttnStage & S, const float * A, const At
     if (tid < AQT * 3) { const uint tt = tid / 3, h = tid % 3; S.sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
 }
 
-__device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {
+// `pb` non-null: read K/V through the page table (k_attn_b_paged); null: the dense rings (k_attn_b)
+__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb) {
     __shared__ AttnStage S;
     const uint g = tgp.y, t0 = tgp.x * AQT;
     const uint nq = min((uint) AQT, a.T - t0);
@@ -111,7 +118,7 @@ __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * K
     threadgroup_barrier(0);
     for (uint kc = kstart; kc <= plast; kc += AT_NK) {
         const uint nk = min((uint) AT_NK, plast + 1 - kc);
-        at_stage(S, KV, a, g, kc, nk, tid);
+        at_stage(S, KV, a, pb, g, kc, nk, tid);
         threadgroup_barrier(0);
         // ---- 6 scores: 3 rows (one query position, 3 heads) x 2 keys
         float s[3][2];
@@ -210,6 +217,10 @@ __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * K
             }
         }
     }
+}
+
+__device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {
+    k_attn_b_h_body(PB, A, KV, a, tgp, tid, nullptr);
 }
 
 // ------------------------------------------------------------------------------------------------

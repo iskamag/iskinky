@@ -31,7 +31,7 @@ impl<'a> Session<'a> {
 
     /// Resume a session whose first `n_past` tokens are already committed in `eng`'s KV/conv cache.
     pub fn resume(eng: &'a Engine, tk: &'a Tokenizer, n_past: usize) -> Session<'a> {
-        assert!(!eng.paged_mode, "INK_PAGED_KV phase 1 cannot resume a dense K/V cache (paged prefill is phase 2)");
+        assert!(!eng.paged_mode, "Session::resume trusts a caller-supplied dense cache; the paged path has no such cache to point at");
         Session { eng, tk, n_past, pending: None, stats: Stats::default() }
     }
 
@@ -62,8 +62,8 @@ impl<'a> Session<'a> {
             p0 += t;
         }
         last.unwrap().waitUntilCompleted();
-        // INK_PAGED_KV: one ingest after the prompt, then the dense rings are given back
-        self.eng.paged_ingest(end);
+        // INK_PAGED_KV: the prefill wrote the pages; both decode parity tables get the mappings now
+        self.eng.paged_finish_prefill();
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();

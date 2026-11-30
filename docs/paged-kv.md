@@ -1,23 +1,49 @@
 # Paged KV foundation -- design
 
-Status: Phase 0 + 1 merged as opt-in `INK_PAGED_KV=1`; Phase 2 is next.
+Status: Phase 0 + 1 + 2 implemented as opt-in `INK_PAGED_KV=1` (paged prefill and decode); Phase 3
+(multi-stream) is next.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
 position-indexed rings (`kv_swa`, `kv_full`).
 
-## First PR (Phase 0 + 1)
+## Phases 0 + 1: paged decode
 
 Opt-in `INK_PAGED_KV=1`, **single-stream paged decode**:
 
-- new `src/paged.rs` allocator/page table with refcounts and COW;
-- new `src/hip_paged.hip` with `k_attn_paged_d` and a dense->paged ingest copy;
-- dense prefill stays untouched; ingest once after prefill, then shrink the dense cache;
-- decode must be **bit-identical** (same K/V read order; only addressing changes);
-- flag off is a no-op.
+- `src/paged.rs`: allocator/page table with refcounts and COW;
+- `src/hip_paged.hip`: `k_attn_paged_d`;
+- decode is **bit-identical** (same K/V read order; only addressing changes);
+- flag off is a no-op;
 - the page table is written on the device (`k_pt_set`) so no host->device copy is on the decode path;
-  each step reads one of two table buffers, refreshed after the step that last held it has finished.
+  each step reads one of two table buffers, refreshed after the step that last held it has finished;
 - the sliding-window page that falls out of the 33-entry table is returned to the allocator only after
   the newest step that could read it (`pos-2`) has completed. Two steps are in flight.
+
+The pool is allocated at load (the context is known), so prefill and decode share it; nothing is
+ingested after the prompt and no dense full-attention ring exists in paged mode.
+
+## Phase 2: paged prefill
+
+- **Full-attention slots write and read pages directly.** `k_kvprep_paged_b` is a copy of the
+  generated `k_kvprep_b` with the cache row replaced by the page-table row, and `k_attn_b_paged` is
+  `k_attn_b_h` with `at_stage` taking the row from the page table. The arithmetic is the generated
+  one, so prefill K/V rows, Q/R prep, chunk logits and decode logits are bit-identical.
+- **Sliding-window slots keep the existing scratch path**: the dense window ring (one window per
+  slot, `EXT` rows) plus the linear arena scratch. After each chunk every sliding-window slot's final
+  window is copied ring -> pages (`k_page_ingest`). The ring is the cross-chunk history: with 33 pages
+  a chunk of `EXT` tokens recycles every page the chunk's own early queries still need, so a page-only
+  sliding-window prefill cannot work without a temporary page set larger than the window. The ring is
+  bounded by the window, not the context, and is the only dense K/V left in paged mode.
+- Page mapping for a chunk (`PagedKv::prepare_prefill`) happens before the chunk's kernels:
+  every full-attention page of the chunk, and only the final-window pages of the sliding-window kind.
+  Chunk boundaries are page-aligned except the last chunk of a prompt, whose first/last page may
+  already exist. Entries are written to the device (parity 0) in the chunk's own command buffer.
+- `Engine::paged_finish_prefill` (end of `Session::prefill`) writes every entry to both decode parity
+  tables. `Session::resume` stays rejected; a prefill after a paged decode refreshes the window ring
+  from the pages first, so multi-turn sessions work.
+- Context is no longer capped at 8K: the dense full-attention ring that forced that is gone. The
+  pool costs 32 KiB of full-attention cache per token plus a fixed 33-page window pool and the fixed
+  window ring; `weight_budget` accounts for all of it before the weights are placed.
 
 ## Layout
 
@@ -42,26 +68,29 @@ tables for the two decode steps in flight; never upload a table an in-flight ker
 ## Kernels
 
 New in `src/hip_paged.hip` (included at the end of `src/hip_gemm.hip`; its build script entry is in
-`build.rs`). Buffer slots follow the engine ABI: the K/V pointer is slot 3, the argument block slot 5;
-the page table is slot 8 for `k_attn_paged_d` (pool slot 3) and slot 9 for ingest (dense slot 3, pool
-slot 8).
+`build.rs`). Buffer slots follow the engine ABI: the K/V pointer is slot 3, the argument block slot 5,
+and the page table is slot 8 for every paged kernel. The sliding-window window commit reads the dense
+ring on slot 3 and the pool on slot 8, with the table on slot 9 (the old ingest ABI).
 
 - `k_attn_paged_d` -- decode attention with page lookup; same split-K, softmax and load order as
-  `k_attn_d`, so bit-identical. The fp16 row the `owns` branch writes is rounded exactly as
-  `k_attn_d`'s codegen rounds it (exact product, one conversion); a plain f32 multiply followed by a
-  half conversion double-rounds and differs by 1 ulp on a tie.
-- `k_attn_b_paged` -- prefill attention with page lookup (Phase 2).
-- `k_kvprep_paged_b` -- full-slot K/V prep with page writes (Phase 2).
-- `k_page_ingest` / `k_kvcopy_paged` / `k_page_copy` / `k_pt_set` -- dense->paged ingest (both
-  directions), one-row relocation, page copy (COW, prefix pinning, disk paste) and one page-table
-  entry. Raw byte copies for kv8/KV4 records; never re-quantize on copy.
+  `k_attn_d`, so bit-identical. The split's page bases are staged in LDS once per split (a 64-bit
+  element offset per page, including the block's group); a row is one LDS read, the K->V constant and
+  `off * HD`. The fp16 row the `owns` branch writes is rounded exactly as `k_attn_d`'s codegen rounds
+  it (exact product, one conversion); a plain f32 multiply followed by a half conversion double-rounds
+  and differs by 1 ulp on a tie.
+- `k_attn_b_paged` -- prefill attention over full-attention pages (`PagedBRow`, `at_page_row`).
+- `k_kvprep_paged_b` -- full-slot K/V prep with page writes.
+- `k_page_ingest` -- dense ring <-> page rows over a slot range: sliding-window window commit and
+  refresh after decode, plus tests. `k_kvcopy_paged` / `k_page_copy` / `k_pt_set` -- one-row
+  relocation, page copy (COW, prefix pinning, disk paste) and one page-table entry. Raw byte copies
+  for kv8/KV4 records; never re-quantize on copy.
 
 Reuse: `k_attn_d`, `k_attn_b`, `k_kvprep_b`, `k_state_upd`, `k_postconv_b`, `k_loopcd_cs`,
 `k_mv`/`k_moe_*`/`k_gemm*`. Do **not** port the Metal WMMA/`_sg`/`_h` kernels; shared prefix pages
 are just pids in the same table, so the prefix/suffix cascade is unnecessary.
 
 SWA prefill keeps the existing scratch path (a chunk >1024 would wrap the ring before early queries
-read their keys) and copies only the final window into pages after each chunk.
+read their keys) and copies only the final window into pages after each chunk; see Phase 2 above.
 
 ## Correctness
 
@@ -78,45 +107,47 @@ read their keys) and copies only the final window into pages after each chunk.
 - Generic `cs_bak` for the whole 48-slot region, not just the six tail slots.
 - `--loop-cd` identity tests (`1e-30` and `1 --loop-cd-pass 2`) must still be byte-exact.
 
-## Phase 1 as implemented
+## As implemented
 
 - `src/paged.rs`: `PageFreelist` (page ids + refcounts), `PageClass` (pool buffer, slot/page
-  addressing), `PageTable` (entries, wrap and two parity buffers), `SeqSlot`, `PagedKv`
-  (`prepare`, `cow`, `share`, byte accounting).
-- `Engine::paged_ingest(n)` after the last prefill chunk: allocate the pools, copy the sliding
-  window's last `min(n, EXT)` rows and every full-attention row, then `shrink_kv()` both dense rings
-  to `KV_CAP0`. `Engine.paged` is `None` until then; `paged_decode()` is false before it and when the
-  flag is off.
-- One prefill per session: a prefill after a paged decode fails closed ("reset"). `reset` drops the
-  pools, so a fresh session re-ingests. `Session::resume` is refused while paged.
+  addressing), `PageTable` (entries, per-index logical page, wrap and two parity buffers, `mark_all`),
+  `SeqSlot`, `PagedKv` (`prepare_prefill`, `prepare`, `clear`, `cow`, `share`, byte accounting).
+- `Engine.paged` is allocated at load for the whole context; `paged_decode()` means the pool exists.
+  `Engine::paged_finish_prefill` syncs both parity tables after the prompt; `Engine::paged_resync_swa`
+  rebuilds the window ring before a prefill that follows a decode.
 - Gated while `INK_PAGED_KV` is set: `qcap`, `prune`, `kv_dump`, `kv_screen`, `snapshot`/`restore`,
-  `--kv-disk`, `--loop-cd`. `--kv8` is refused independently.
-- Context is capped at 8K because the dense rings still exist during ingest (Phase 2 removes that).
+  `--kv-disk`, `--loop-cd`. `--kv8` is refused independently. `Session::resume` is refused.
 - `Engine::kv_bytes()` adds the paged pools and tables; `paged_bytes()` is the pool+table total.
-- Result: decode logits are bit-identical to dense at 1K and 4K (every f32 bit, every step, and all
-  48 slots' K/V rows); prefill is unchanged. Paged decode currently pays a small per-key page-table
-  load; staging each split's page ids in LDS is the next optimization, before Phase 2.
+- Result: dense and paged prefill logits are bit-identical at every chunk boundary at 1K/4K/8K
+  (`INK_CHUNK` 256 and 1024), and every cached row matches (all positions of the full-attention slots,
+  the final window of the sliding-window slots). Decode logits and all 48 slots' K/V rows are
+  bit-identical at 1K/4K. Paged prefill and decode are within noise of dense.
 
 ## Tests
 
     cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged pagedtest.hip && ./paged
 
 `pagedtest.hip` checks addressing, `k_attn_paged_d` against `k_attn_d` bit for bit (nkeys around
-page and window boundaries, split counts 1..8, sliding-window and full tables, the written K/V row),
-dense->paged->dense round trip, one-row relocation, page copy and the CS snapshot/restore.
-`src/paged.rs` has the allocator/table unit tests (`cargo test --lib paged::`).
+page and window boundaries, split counts 1..8, sliding-window and full tables up to 10K keys and the
+table fallback, the written K/V row), `k_kvprep_paged_b` and `k_attn_b_paged` against the dense
+prefill kernels, dense->paged->dense row copy, one-row relocation, page copy and the CS
+snapshot/restore. `src/paged.rs` has the allocator/table unit tests (`cargo test --lib paged::`).
 
 End to end, `tests/paged_bitexact.rs` runs dense and paged in separate processes, replays the dense
 tokens through paged decode and compares every logit of every step as raw bits, plus every slot's K/V
-row at the first decoded position:
+row at the first decoded position. `tests/paged_prefill_bitexact.rs` does the same for prefill: the
+same tokens in the same chunks, comparing every chunk's logits and every cached row
+(`PAGED_PF_FULL=1` adds the 8K cases):
 
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
       cargo test --release --test paged_bitexact -- --ignored --nocapture
+    INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf PAGED_PF_FULL=1 \
+      cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
 
 ## Phases
 
 1. **Phase 1** -- single-stream paged decode, bit-identical, opt-in. Implemented.
-2. **Phase 2** -- paged prefill; remove the dense->paged ingest and the double allocation.
+2. **Phase 2** -- paged prefill; no ingest, no dense full-attention ring. Implemented.
 3. **Phase 3** -- multi-stream serving: separate paged batch/scheduler path. `BatchEngine` cannot
    be reused on ROCm (it asserts `hgemm` and its memory limit is wrong for HIP).
 4. **Phase 4** -- SCR (suffix relocation + repair window), shared-KV swarms, prefix radix, on-disk
@@ -129,8 +160,10 @@ row at the first decoded position:
   `-DKV8` build exists.
 - `BatchEngine::try_new` asserts `eng.hgemm` (false on ROCm) and its `safe_mem_limit` returns the
   floor on HIP; write a separate paged path.
-- Memory with a 512 MiB reserve: 16K fp16 single-stream fits; 32K is marginal; more streams need
-  kv8/KV4. Phase 1 holds dense+paged during ingest, so cap it at 8K until Phase 2.
+- Memory with a 512 MiB reserve: the paged pool plus the fixed window ring fits 16K fp16
+  single-stream (about 0.84 GiB besides the weights); 32K does not. More streams need kv8/KV4.
+- The page pool is sized for the whole configured context at load, so a paged run pays its full
+  cache up front (dense grows on demand).
 - Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`, `--loop-cd`)
   assume dense rings and must be gated while paged.
 - On Linux `F_NOCACHE` is zero; the disk tier is not actually uncached. Use `O_DIRECT`/`fadvise`
@@ -138,12 +171,12 @@ row at the first decoded position:
 
 ## Acceptance
 
-- `kld` against dense = 0 and max-abs = 0 at 1K/4K (8K if ingest memory is tight).
+- `kld` against dense = 0 and max-abs = 0 at 1K/4K/8K, prefill and decode.
 - IQ4 gate characters identical, default and strict.
-- Decode A/B within noise; prefill unchanged in Phase 1.
-- `paged_bytes()` matches the layout table; dense buffers shrink after ingest.
-- `hip/gemmtest/pagedtest.hip`: addressing, paged-vs-dense attention (bit-identical), ingest/copy
-  round trip, CS snapshot/restore, relocation/repair.
+- Decode and prefill A/B within noise.
+- `paged_bytes()` matches the layout table; no dense full-attention ring is allocated.
+- `hip/gemmtest/pagedtest.hip`: addressing, paged-vs-dense decode and prefill kernels (bit-identical),
+  row-copy round trip, CS snapshot/restore, relocation/repair.
 
 ## Sources
 

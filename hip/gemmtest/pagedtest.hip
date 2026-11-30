@@ -179,6 +179,125 @@ static bool test_attn(const AttnCase & c) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// paged prefill kernels: k_kvprep_paged_b against k_kvprep_b and k_attn_b_paged against k_attn_b.
+// Full-attention slots only (the sliding window keeps the dense ring + scratch path).
+static bool test_prefill() {
+    printf("paged prefill: kv prep and attention vs the dense kernels\n");
+    const uint T = 16, p0 = 96, cap = 160, n_pages = 32;
+    const size_t NH2 = NH * HD;
+    // ---- activation arena: q, k, v, r, qp (fp16), rp, gate, sink, out
+    const size_t q_off = 0, k_off = q_off + T * NH2, v_off = k_off + T * NKV * HD, r_off = v_off + T * NKV * HD;
+    const size_t qp_off = r_off + T * NH * NREL;
+    const size_t rp_off = qp_off + T * NH2 / 2;
+    const size_t gate_off = rp_off + T * NH * NREL, sink_off = gate_off + NH2, out_off = sink_off + NH;
+    std::vector<float> A(out_off + NH2, 0.0f);
+    for (size_t i = 0; i < T * NH2; i++) A[q_off + i] = frnd();
+    for (size_t i = 0; i < T * NKV * HD; i++) { A[k_off + i] = frnd(); A[v_off + i] = frnd(); }
+    for (size_t i = 0; i < T * NH * NREL; i++) A[r_off + i] = frnd();
+    for (size_t i = 0; i < NH2; i++) { A[gate_off + i] = frnd(); A[out_off + i] = 0.0f; }
+    for (size_t i = 0; i < NH; i++) A[sink_off + i] = frnd();
+    // ---- parameter buffer: clip tables, relative bias, conv weights
+    const uint qclip_w = 0, relclip_w = (uint) (NH2 * 4), relbias_w = (uint) ((NH2 + NH * NREL) * 4);
+    const size_t conv0 = NH2 + NH * NREL + EXT * NREL;                    // floats
+    const uint kconv_w = (uint) (conv0 * 4), vconv_w = (uint) ((conv0 + NKV * HD * 4) * 4);
+    std::vector<float> PB(conv0 + 2 * NKV * HD * 4 + 8, 0.0f);
+    for (size_t i = 0; i < NH2; i++) PB[i] = 0.5f + 0.5f * fabs(frnd());
+    for (size_t i = 0; i < (size_t) NH * NREL; i++) PB[NH2 + i] = 0.5f + 0.5f * fabs(frnd());
+    for (size_t i = 0; i < (size_t) EXT * NREL; i++) PB[NH2 + NH * NREL + i] = 0.3f * frnd();
+    for (size_t i = conv0; i < PB.size(); i++) PB[i] = frnd();
+    // ---- caches: dense ring and page pool hold the same random rows for table pages
+    std::vector<h16> dense(2 * (size_t) NKV * cap * HD), pool((size_t) n_pages * 2 * NKV * 32 * HD, (h16) 0);
+    std::vector<uint> pt(n_pages, 0xFFFFFFFFu);
+    for (uint p = 0; p <= (p0 + T - 1); p++) pt[p / 32] = p / 32 + 3;
+    for (uint p = 0; p < p0 + T; p++) for (uint g = 0; g < NKV; g++) for (uint d = 0; d < HD; d++) {
+        const h16 k = (h16) (2.0f * frnd()), v = (h16) (2.0f * frnd());
+        dense[(size_t) g * cap * HD + (size_t) p * HD + d] = k;
+        dense[(size_t) NKV * cap * HD + (size_t) g * cap * HD + (size_t) p * HD + d] = v;
+        const uint pid = p / 32 + 3, off = p % 32;
+        pool[(((size_t) pid) * 2 * NKV + g) * (32 * HD) + (size_t) off * HD + d] = k;
+        pool[(((size_t) pid) * 2 * NKV + NKV + g) * (32 * HD) + (size_t) off * HD + d] = v;
+    }
+    std::vector<float> cs(2 * (size_t) NKV * HD * 3);
+    for (size_t i = 0; i < cs.size(); i++) cs[i] = 0.25f * frnd();
+
+    void * zero = nullptr;
+    void * PBd = dev_alloc(PB.size() * 4), * Ad = dev_alloc(A.size() * 4), * CSd = dev_alloc(cs.size() * 4);
+    void * Dd = dev_alloc(dense.size() * 2), * Pd = dev_alloc(pool.size() * 2), * PTd = dev_alloc(pt.size() * 4);
+    void * args = dev_alloc(sizeof(PagedPrepArgs)), * bargs = dev_alloc(sizeof(PagedBAttnArgs));
+    hipMemcpy(PBd, PB.data(), PB.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(CSd, cs.data(), cs.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(PTd, pt.data(), pt.size() * 4, hipMemcpyHostToDevice);
+    bool ok = true;
+
+    // ---- k_kvprep_b vs k_kvprep_paged_b
+    KvPrepArgs ka{};
+    ka.T = T; ka.p0 = p0; ka.ring = 0; ka.cap = cap; ka.k_base = 0; ka.v_base = NKV * cap * HD; ka.cs_off = 0;
+    ka.q_off = (uint) q_off; ka.k_off = (uint) k_off; ka.v_off = (uint) v_off; ka.r_off = (uint) r_off;
+    ka.kdyn_off = -1; ka.vdyn_off = -1; ka.qp_off = (uint) qp_off; ka.rp_off = (uint) rp_off; ka.qhalf = 1;
+    ka.kconv_w = kconv_w; ka.vconv_w = vconv_w; ka.qclip_w = qclip_w; ka.relclip_w = relclip_w;
+    ka.log_alpha = 0.1f; ka.log_floor = 1000.0f; ka.is_full = 1; ka.kpos0 = 0;
+    PagedPrepArgs pa{}; pa.a = ka; pa.n_pages = n_pages; pa.slot = 0; pa.pt_wrap = 0;
+    hipMemcpy(Ad, A.data(), A.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(Dd, dense.data(), dense.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(CSd, cs.data(), cs.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(args, &pa, sizeof pa, hipMemcpyHostToDevice);
+    void * da[6] = {&zero, &PBd, &Ad, &Dd, &CSd, &args};
+    hipModuleLaunchKernel(fn((const void *) k_kvprep_b), T, NKV, 1, 128, 1, 1, 0, nullptr, da, nullptr);
+    std::vector<float> A1(A.size());
+    std::vector<h16> D1(dense.size());
+    hipMemcpy(A1.data(), Ad, A.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(D1.data(), Dd, dense.size() * 2, hipMemcpyDeviceToHost);
+
+    hipMemcpy(Ad, A.data(), A.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(Pd, pool.data(), pool.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(CSd, cs.data(), cs.size() * 4, hipMemcpyHostToDevice);
+    void * pda[9] = {&zero, &PBd, &Ad, &Pd, &CSd, &args, &zero, &zero, &PTd};
+    hipModuleLaunchKernel(fn((const void *) k_kvprep_paged_b), T, NKV, 1, 128, 1, 1, 0, nullptr, pda, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  kvprep error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+    std::vector<float> A2(A.size());
+    std::vector<h16> P1(pool.size());
+    hipMemcpy(A2.data(), Ad, A.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(P1.data(), Pd, pool.size() * 2, hipMemcpyDeviceToHost);
+    ok &= report("kv prep: Q/R prep bit-identical", memcmp(A1.data() + qp_off, A2.data() + qp_off, (T * NH2 / 2 + T * NH * NREL) * 4) == 0);
+    bool kv = true;
+    for (uint t = 0; t < T && kv; t++) for (uint g = 0; g < NKV && kv; g++) for (uint d = 0; d < HD; d++) {
+        const uint pos = p0 + t, pid = pos / 32 + 3, off = pos % 32;
+        const h16 dk = D1[(size_t) g * cap * HD + (size_t) pos * HD + d];
+        const h16 dv = D1[(size_t) NKV * cap * HD + (size_t) g * cap * HD + (size_t) pos * HD + d];
+        const h16 pk = P1[(((size_t) pid) * 2 * NKV + g) * (32 * HD) + (size_t) off * HD + d];
+        const h16 pv = P1[(((size_t) pid) * 2 * NKV + NKV + g) * (32 * HD) + (size_t) off * HD + d];
+        if (dk != pk || dv != pv) kv = false;
+    }
+    ok &= report("kv prep: every K/V row byte-identical at its page", kv);
+
+    // ---- k_attn_b vs k_attn_b_paged (full attention: window 0, kstart 0)
+    AttnBArgs ba{};
+    ba.T = T; ba.p0 = p0; ba.ring = 0; ba.cap = cap; ba.k_base = 0; ba.v_base = NKV * cap * HD;
+    ba.window = 0; ba.qp_off = (uint) qp_off; ba.rp_off = (uint) rp_off; ba.sink_off = (uint) sink_off;
+    ba.gate_off = (uint) gate_off; ba.out_off = (uint) out_off; ba.relbias_w = relbias_w; ba.ghalf = 0; ba.kpos0 = 0;
+    PagedBAttnArgs bpa{}; bpa.a = ba; bpa.n_pages = n_pages; bpa.slot = 0; bpa.pt_wrap = 0;
+    hipMemcpy(PBd, PB.data(), PB.size() * 4, hipMemcpyHostToDevice);
+    // the dense attention runs on the prepared K/V and Q/R (A1/D1); the paged one on its own pool
+    hipMemcpy(Ad, A1.data(), A.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(Dd, D1.data(), dense.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(args, &ba, sizeof ba, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_attn_b), T / 8, NKV, 1, 128, 1, 1, 0, nullptr, da, nullptr);
+    std::vector<float> A3(A.size());
+    hipMemcpy(A3.data(), Ad, A.size() * 4, hipMemcpyDeviceToHost);
+
+    hipMemcpy(Ad, A2.data(), A.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(bargs, &bpa, sizeof bpa, hipMemcpyHostToDevice);
+    void * pba[9] = {&zero, &PBd, &Ad, &Pd, &zero, &bargs, &zero, &zero, &PTd};
+    hipModuleLaunchKernel(fn((const void *) k_attn_b_paged), T / 8, NKV, 1, 128, 1, 1, 0, nullptr, pba, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  attention error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+    std::vector<float> A4(A.size());
+    hipMemcpy(A4.data(), Ad, A.size() * 4, hipMemcpyDeviceToHost);
+    ok &= report("prefill attention bit-identical to k_attn_b", memcmp(A3.data() + out_off, A4.data() + out_off, NH2 * 4) == 0);
+    hipFree(PBd); hipFree(Ad); hipFree(CSd); hipFree(Dd); hipFree(Pd); hipFree(PTd); hipFree(args); hipFree(bargs);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------------------
 // ingest / row copy / page copy / page-table set
 static bool test_io() {
     printf("dense <-> paged ingest, row copy, page copy\n");
@@ -350,6 +469,8 @@ int main() {
     ok &= test_attn(AttnCase{4095, 4096, 4096, 0, false, "full attention, 4K, 8 splits, 17 pages each"});
     ok &= test_attn(AttnCase{8191, 8192, 8192, 0, false, "full attention, 8K, 8 splits, all 33 pages staged"});
     ok &= test_attn(AttnCase{10239, 10240, 10240, 0, false, "full attention, 10K, split wider than the stage (table path)"});
+    printf("\n");
+    ok &= test_prefill();
     printf("\n");
     ok &= test_io();
     printf("\n");

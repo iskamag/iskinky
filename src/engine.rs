@@ -159,7 +159,7 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
-    "k_attn_paged_d", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set",
+    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -199,9 +199,16 @@ struct AttnArgs {
 /// page table itself is a bound buffer (slot 8), not an inline pointer.
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
-/// dense <-> paged row copy (`k_page_ingest`; `dir` 0 dense->paged, 1 paged->dense)
+/// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PageIoArgs { n: u32, pos0: u32, cap: u32, ring: u32, n_pages: u32, pt_wrap: u32, dir: u32, pad: u32 }
+struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
+/// paged prefill attention (`k_attn_b_paged`): AttnBArgs + pool geometry (slot 8 = page table)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PagedBAttnArgs { a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
+/// dense <-> paged row copy (`k_page_ingest`; `dir` 0 dense->paged, 1 paged->dense) over slots
+/// `slot0 .. slot0 + n_slots` of the kind
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PageIoArgs { n: u32, pos0: u32, cap: u32, ring: u32, n_pages: u32, pt_wrap: u32, dir: u32, slot0: u32, n_slots: u32 }
 /// one position, one slot, both K and V (`k_kvcopy_paged`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedRowArgs { pos: u32, cap: u32, ring: u32, n_pages: u32, pt_wrap: u32, slot: u32, dir: u32, pad: u32 }
@@ -576,10 +583,12 @@ pub struct Engine {
     cs_bak: Buf,
     /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
     kv_bak: Buf,
-    /// `INK_PAGED_KV=1`: single-stream paged decode (docs/paged-kv.md). Set at load; `paged` is the
-    /// pool, allocated and filled by `paged_ingest` after the prefill. Both off is the default path.
+    /// `INK_PAGED_KV=1`: paged prefill and decode (docs/paged-kv.md). Set at load; `paged` is the pool,
+    /// allocated at load and filled by the prefill. Off is the default (dense) path.
     pub paged_mode: bool,
     pub paged: std::cell::RefCell<Option<crate::paged::PagedKv>>,
+    /// decode has run since the last prefill chunk: the sliding-window ring no longer holds the window
+    paged_ring_stale: std::cell::Cell<bool>,
     pub max_ctx: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -627,7 +636,9 @@ impl Engine {
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
         // Paged KV (INK_PAGED_KV=1): pages carry no position, so sharing/relocation is a raw copy only
         // if the model has no RoPE. The sliding-window page count must hold the whole window plus one
-        // unaligned slack page. Phase 1 keeps the dense rings during ingest, so it is capped at 8K.
+        // unaligned slack page. Prefill writes full-attention rows into pages directly; the sliding
+        // window keeps its dense ring (the scratch prefill's cross-chunk history), so only the full
+        // ring stops scaling with the context.
         let paged_mode = std::env::var("INK_PAGED_KV").is_ok();
         if paged_mode {
             assert_eq!(g.u(&a("rope.dimension_count")), 0,
@@ -635,10 +646,9 @@ impl Engine {
             assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
-            assert!(max_ctx <= 8192, "INK_PAGED_KV phase 1 holds the dense and paged caches at once: {max_ctx} > 8192");
             assert!(!KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "INK_PAGED_KV and --kv-disk are two K/V backends: pick one");
             assert!(!kv8, "INK_PAGED_KV needs kernels built with -DKV8 for an 8-bit cache; this build is fp16-only");
-            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, single-stream paged decode (phase 1)");
+            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode");
         }
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
 
@@ -649,7 +659,7 @@ impl Engine {
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         let gpu = Gpu::new("", crate::hip::kernels_manifest());
-        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0);
+        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0, paged_mode);
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);
         crate::tier::set_plan(pl);
@@ -810,7 +820,7 @@ impl Engine {
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(),
+            paged_mode, paged: Default::default(), paged_ring_stale: Default::default(),
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
@@ -827,6 +837,17 @@ impl Engine {
             max_ctx, n_vocab,
         };
         let mut eng = eng;
+        if paged_mode {
+            let (n_swa, n_full) = eng.paged_slots();
+            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full);
+            let ring = n_swa * 2 * NKV * EXT * HD * kvb0;
+            let (free, _) = crate::hip::mem_info();
+            let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
+            assert!(pool + ring + reserve <= free,
+                "INK_PAGED_KV: {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB window ring + {:.0} MiB reserve; {:.0} MiB is free",
+                pool as f64 / 1048576.0, ring as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
+            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full));
+        }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
@@ -884,8 +905,11 @@ impl Engine {
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = N_SLOT - n_swa;
-        assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        // paged: the full-attention rows live in the pool allocated at load; only the sliding-window
+        // ring (the scratch prefill's history) grows, and only to one window
+        if self.paged_mode { return; }
+        assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
@@ -924,7 +948,7 @@ impl Engine {
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
     }
-    // ==================================================================== paged KV (INK_PAGED_KV, phase 1)
+    // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
     fn paged_slots(&self) -> (usize, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
@@ -935,53 +959,8 @@ impl Engine {
     /// bytes of paged K/V held in memory (pools + the two page tables of each kind)
     pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
 
-    /// Dense -> paged ingest: allocate the pools, copy the sliding window's last `min(n, EXT)` rows and
-    /// every full-attention row into pages, then shrink the dense rings. GPU idle. One call per session;
-    /// `Session::prefill` makes it after the last chunk.
-    pub fn paged_ingest(&self, n: usize) {
-        if !self.paged_mode || self.paged.borrow().is_some() { return; }
-        assert!(!self.tier_on(), "INK_PAGED_KV and --kv-disk cannot share a cache");
-        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
-        let (n_swa, n_full) = self.paged_slots();
-        let pkv = crate::paged::PagedKv::new(&self.gpu, self.max_ctx, n_swa, n_full, n);
-        if n > 0 {
-            let cb = self.gpu.cmd();
-            let e = Enc::new(&cb);
-            self.bind(&e);
-            // sliding window: rows p0..n of the ring, positions p0 = n - min(n, EXT)
-            let lo = n.saturating_sub(EXT);
-            let cnt = n - lo;
-            let a = PageIoArgs { n: cnt as u32, pos0: lo as u32, cap: self.swa_cap.get() as u32, ring: 1,
-                                 n_pages: pkv.swa.n_pages as u32, pt_wrap: crate::paged::SWA_PAGES as u32, dir: 0, pad: 0 };
-            e.buf(&self.kv_swa.borrow(), 0, 3);
-            e.buf(&pkv.swa.buf, 0, 8);
-            e.buf(&pkv.seq.swa.dev[0], 0, 9);
-            self.go(&e, C_KVPREP, "k_page_ingest", &a, (cnt, NKV, n_swa), 128);
-            // full attention: every position
-            let a = PageIoArgs { n: n as u32, pos0: 0, cap: self.full_cap.get() as u32, ring: 0,
-                                 n_pages: pkv.full.n_pages as u32, pt_wrap: 0, dir: 0, pad: 0 };
-            e.buf(&self.kv_full.borrow(), 0, 3);
-            e.buf(&pkv.full.buf, 0, 8);
-            e.buf(&pkv.seq.full.dev[0], 0, 9);
-            self.go(&e, C_KVPREP, "k_page_ingest", &a, (n, NKV, n_full), 128);
-            e.unbind(8); e.unbind(9);
-            e.end(); cb.commit(); cb.waitUntilCompleted();
-        }
-        self.shrink_kv();
-        eprintln!("[inkling] paged KV: {n} positions ingested, {:.0} MiB paged, dense K/V shrunk to {} positions",
-                  pkv.bytes() as f64 / 1048576.0, KV_CAP0.min(self.max_ctx));
-        *self.paged.borrow_mut() = Some(pkv);
-    }
-
-    /// allocate the page this step starts (if any), retire the one that fell out of the ring, and write
-    /// the entries the step's parity table has not seen yet. Called once per decode step, before any
-    /// layer runs.
-    fn paged_step_prepare(&self, e: &Enc, pos: usize) {
-        {
-            let mut pg = self.paged.borrow_mut();
-            match pg.as_mut() { Some(p) => p.prepare(pos), None => return }
-        }
-        let parity = pos & 1;
+    /// write the page-table entries one parity has not seen yet (a device write per entry, slot 3)
+    fn paged_write_dirty(&self, e: &Enc, parity: usize) {
         let mut pg = self.paged.borrow_mut();
         let Some(p) = pg.as_mut() else { return };
         for kind in 0..2 {
@@ -994,6 +973,75 @@ impl Engine {
                 e.pso(&self.gpu.pso("k_pt_set")); e.bytes(&a, 5); e.dispatch((1, 1, 1), 32);
             }
         }
+        // slot 3 was `bind`'s sliding-window ring; leave it as `bind` did
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
+
+    /// After the last prefill chunk: both parity tables must hold every prefill mapping, because the
+    /// first decode step reads either one. GPU idle. Cheap: one write per live entry.
+    pub fn paged_finish_prefill(&self) {
+        if !self.paged_mode { return; }
+        {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            p.seq.swa.mark_all();
+            p.seq.full.mark_all();
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, 0);
+        self.paged_write_dirty(&e, 1);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// A prefill after a paged decode: the sliding-window ring predates the decoded tokens (decode
+    /// writes pages only), so refresh it from the pages before the scratch path reads it. GPU idle.
+    fn paged_resync_swa(&self, p0: usize) {
+        if p0 == 0 { return; }
+        let n = p0.min(EXT);
+        let (n_swa, _) = self.paged_slots();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged resync without a pool");
+            let a = PageIoArgs { n: n as u32, pos0: (p0 - n) as u32, cap: self.swa_cap.get() as u32, ring: 1,
+                                 n_pages: p.swa.n_pages as u32, pt_wrap: crate::paged::SWA_PAGES as u32, dir: 1,
+                                 slot0: 0, n_slots: n_swa as u32 };
+            e.buf(&self.kv_swa.borrow(), 0, 3);
+            e.buf(&p.swa.buf, 0, 8);
+            e.buf(&p.seq.swa.dev[0], 0, 9);
+            self.go(&e, C_KVPREP, "k_page_ingest", &a, (n, NKV, n_swa), 128);
+        }
+        e.unbind(8); e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// allocate the page this step starts (if any), retire the one that fell out of the ring, and write
+    /// the entries the step's parity table has not seen yet. Called once per decode step, before any
+    /// layer runs.
+    fn paged_step_prepare(&self, e: &Enc, pos: usize) {
+        {
+            let mut pg = self.paged.borrow_mut();
+            match pg.as_mut() { Some(p) => p.prepare(pos), None => return }
+        }
+        self.paged_ring_stale.set(true);
+        self.paged_write_dirty(e, pos & 1);
+    }
+
+    /// (pages per slot, slot index among its kind) of a paged layer
+    fn paged_geometry(&self, swa: bool, slot: usize) -> (u32, u32) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged kernel without a page pool");
+        let n = if swa { p.swa.n_pages } else { p.full.n_pages };
+        (n as u32, self.slot_kind[slot].1 as u32)
     }
 
     /// bind a paged layer's pool (slot 3) and the page table of this step's parity (slot 8)
@@ -1007,7 +1055,7 @@ impl Engine {
 
     /// dev paths that assume the dense position rings must fail closed instead of corrupting a page pool
     pub(crate) fn assert_dense_kv(&self, what: &str) {
-        assert!(!self.paged_mode, "{what} assumes the dense K/V rings and cannot run with INK_PAGED_KV (phase 1)");
+        assert!(!self.paged_mode, "{what} assumes the dense K/V rings and cannot run with INK_PAGED_KV");
     }
 
     /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
@@ -1217,7 +1265,7 @@ impl Engine {
     }
     /// Make room for the step at `pos` (positions 0..pos are cached). Nothing may be in flight on the GPU.
     pub fn gen_reserve(&self, pos: usize) {
-        // paged: every page the context can reach was allocated at ingest, so growth is a capacity check
+        // paged: every page the context can reach was allocated at load, so growth is a capacity check
         if self.paged_decode() { assert!(pos < self.max_ctx, "context full ({} tokens)", self.max_ctx); return; }
         let Some(t) = &self.tier else { self.reserve(pos + 1, true); return };
         if !t.on.get() { self.tier_enter(pos); }
@@ -1509,12 +1557,12 @@ impl Engine {
     }
 
     pub fn reset(&self) {
-        // paged: drop the pools. This is a new session; a prefill after a paged decode would have to
-        // re-ingest, which phase 1 only does once per session (see `paged_ingest`).
-        if self.paged.borrow().is_some() {
+        // paged: the next prefill maps every page it reads, so the pool only has to forget its tables
+        if let Some(p) = self.paged.borrow_mut().as_mut() {
             self.gpu.sync();
-            *self.paged.borrow_mut() = None;
+            p.clear();
         }
+        self.paged_ring_stale.set(false);
         self.tier_reset();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
@@ -2222,7 +2270,7 @@ impl Engine {
     }
     fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
         assert!(!self.paged_mode || self.paged_decode(),
-            "INK_PAGED_KV phase 1 decodes from the page pool: the prompt must go through Session::prefill, which ingests it");
+            "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
         let e = &cx.e;
         self.bind(e);
         // paged: allocate this step's page and refresh its page tables before any layer reads them
@@ -2860,14 +2908,30 @@ impl Engine {
 
     /// Encode prefill of `t` tokens (toks[p0..p0+t]) as one batch. Optionally computes logits/argmax for the last token.
     pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
-        assert!(!self.paged_decode(),
-            "INK_PAGED_KV phase 1 ingests the prompt once: a prefill after a paged decode needs a new session (reset)");
         assert!(!(self.paged_mode && self.loop_cd.get() != 0.0),
-            "--loop-cd snapshots the dense rings and cannot run with INK_PAGED_KV (phase 1)");
+            "--loop-cd snapshots the dense rings and cannot run with INK_PAGED_KV");
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        // a prefill after a paged decode: the scratch path's window ring only holds the prefill's last
+        // window, so rebuild it from the pages before this chunk reads it
+        if self.paged_mode && p0 > 0 && self.paged_ring_stale.get() {
+            self.paged_resync_swa(p0);
+            self.paged_ring_stale.set(false);
+        }
         let mut e = Enc::new(cb);
         self.bind(&e);
+        // paged prefill: map this chunk's pages (every full-attention page, and the sliding window's
+        // final-window pages) and put the entries the prefill kernels read (parity 0) on the device
+        if self.paged_mode {
+            {
+                let mut pg = self.paged.borrow_mut();
+                let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
+                p.prepare_prefill(1, p0, t);
+                p.prepare_prefill(0, p0, t);
+                p.n_pos = p0 + t;
+            }
+            self.paged_write_dirty(&e, 0);
+        }
         // --loop-cd: the same contrast for the last position of the chunk, i.e. for the token a prefill
         // hands to the generation loop (the one a user looks at first)
         let alpha = self.loop_cd.get();
@@ -2937,6 +3001,25 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
+        }
+        // paged prefill: copy the sliding window's final window out of the window ring into its pages.
+        // Full-attention rows were written to their pages by k_kvprep_paged_b. Runs after every layer's
+        // k_kvcopy into the ring; reads the ring, writes pages only, and nothing reads sliding-window
+        // pages during a prefill chunk.
+        if self.paged_mode {
+            let end = p0 + t;
+            let n = end.min(EXT);
+            let (n_swa, _) = self.paged_slots();
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("INK_PAGED_KV prefill without a page pool");
+            let a = PageIoArgs { n: n as u32, pos0: (end - n) as u32, cap: self.swa_cap.get() as u32, ring: 1,
+                                 n_pages: p.swa.n_pages as u32, pt_wrap: crate::paged::SWA_PAGES as u32, dir: 0,
+                                 slot0: 0, n_slots: n_swa as u32 };
+            e.buf(&self.kv_swa.borrow(), 0, 3);
+            e.buf(&p.swa.buf, 0, 8);
+            e.buf(&p.seq.swa.dev[0], 0, 9);
+            self.go(&e, C_KVPREP, "k_page_ingest", &a, (n, NKV, n_swa), 128);
+            e.unbind(8); e.unbind(9);
         }
         e.end();
     }
@@ -3056,14 +3139,23 @@ impl Engine {
             self.go(e, C_KVPREP, "k_kvcopy", &a, (n, NKV, 1), 32);
             e.buf(&self.act.borrow(), 0, 3);
         };
-        if l.swa { if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); } e.buf(&self.act.borrow(), 0, 3); } else { self.bind_kv(e, false); }
+        let paged_full = self.paged_mode && !l.swa;
+        if l.swa { if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); } e.buf(&self.act.borrow(), 0, 3); }
+        else if paged_full { self.bind_paged(e, false, 0); }
+        else { self.bind_kv(e, false); }
         let ka = KvPrepArgs {
             t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv, cs_off: cs_slot, q_off: b.q,
             k_off: b.k, v_off: b.v, r_off: b.rel, kdyn_off: if l.swa { -1 } else { b.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
             qp_off: b.qp, rp_off: b.rp, qhalf: hatt as u32 | ((hatt && qgh) as u32) << 1, kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
             log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0,
         };
-        self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
+        if paged_full {
+            let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
+            let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: 0, pad: 0 };
+            self.go(e, C_KVPREP, "k_kvprep_paged_b", &pa, (t, NKV, 1), 128);
+        } else {
+            self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
+        }
         if let (false, Some((qc, ncap))) = (l.swa, self.qcap.borrow().as_ref()) {
             assert!(hatt && ts == 0 && p0 + t <= *ncap, "query capture needs the fp16 attention path, no tail trimming and room");
             let (fi, per) = (self.slot_kind[slot].1, ncap * (NH * HD / 2 + NH));
@@ -3089,6 +3181,12 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
         else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
+        else if paged_full {
+            let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
+            let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: 0, pad: 0 };
+            self.go(e, C_ATTN, "k_attn_b_paged", &pa, (t.div_ceil(8), NKV, 1), 128);
+            e.unbind(8);
+        }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
