@@ -1,0 +1,283 @@
+// Paged K/V foundation (docs/paged-kv.md, Phase 0 + 1): 32-token pages shared across the slots of
+// a kind, addressed through a per-sequence page table, plus the dense->paged ingest.
+//
+//   kv_swa : [slot][page][2][NKV][32][HD]   (40 slots)
+//   kv_full: [slot][page][2][NKV][32][HD]   ( 8 slots)
+//
+// A page id is the same for every slot of its kind (that is what makes prefix sharing and COW a pid
+// edit), so a row is at
+//   ((slot * n_pages + pid) * 2 * NKV + which * NKV + g) * (32 * HD) + off * HD.
+// `which` is 0 for K, 1 for V; `off` = position % 32.
+//
+// k_attn_paged_d is a copy of k_attn_d's body (src/hip_attn.hip) with the dense row address replaced
+// by the page lookup. Key order, split-K, the online softmax, the eight-load value pass and the
+// split combine are unchanged, so the two kernels are bit-identical by construction; only the byte
+// address of a K/V row changes. Included from src/hip_gemm.hip after src/kernels.hip.
+#ifndef HIP_PAGED_HIP
+#define HIP_PAGED_HIP
+
+#define KV_PAGE 32
+
+struct PagedAttnArgs {
+    AttnArgs a;
+    uint n_pages;      // page ids available in the pool (a pid is < n_pages)
+    uint slot;         // index of this slot among the slots of its kind
+    uint pt_wrap;      // swa: 33 (table index = page % 33); full: 0 (table index = page)
+    uint pad;
+};
+
+struct PageIoArgs { uint n, pos0, cap, ring, n_pages, pt_wrap, dir, pad; };
+struct PagedRowArgs { uint pos, cap, ring, n_pages, pt_wrap, slot, dir, pad; };
+struct PageCopyArgs { uint n_pages, src, dst, pad; };
+struct PtSetArgs { uint idx, pid, pad0, pad1; };
+
+// table index of a logical page: the sliding-window table wraps at 33; a literal keeps that modulo a
+// multiply-shift instead of a divide in the per-key address path
+__device__ __host__ __forceinline__ uint pg_index(uint page, uint wrap) {
+    if (wrap == 0) return page;
+    return wrap == 33u ? page % 33u : page % wrap;
+}
+
+// element offset of one K/V row of position `pos` (and its page) inside a paged pool
+__device__ __host__ __forceinline__ ulong pg_row(const PagedAttnArgs & pa, const uint * pt, uint which, uint g, uint pos) {
+    const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, pa.pt_wrap)];
+    return (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Decode attention over paged K/V: k_attn_d with the row address replaced (see src/hip_attn.hip for
+// the schedule and the split-K / softmax structure; this must stay a copy, not a variant).
+__device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A, kv_t * KV, const uint * ptab, float * CS, PagedAttnArgs & pa, atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane) {
+    AttnArgs & a = pa.a;
+    __shared__ v4f qs4[3][HD / 4];
+    __shared__ float rs[3][NREL];
+    __shared__ float kc[HD], vc[HD];
+    __shared__ float red[4][8];
+    const uint sp = tgp.x, g = tgp.y;
+    const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
+    const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    const float * qclip = (const float *) (PB + a.qclip_w);
+
+    float q[3];
+    for (int h = 0; h < 3; h++) { const uint H = g * 3 + h; q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid]; }
+    float kx = 0, vx = 0;
+    if (owns) {
+        const uint c = g * HD + tid;
+        const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
+        for (int which = 0; which < 2; which++) {
+            const uint ch = which * (NKV * HD) + c;
+            const float * w = (const float *) (PB + (which == 0 ? a.kconv_w : a.vconv_w)) + c * 4;
+            float * hh = CS + a.cs_off + ch * 3;
+            const float x = A[(which == 0 ? a.k_off : a.v_off) + c], h0 = hh[0], h1 = hh[1], h2 = hh[2];
+            float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+            const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
+            if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
+            hh[0] = h1; hh[1] = h2; hh[2] = x;
+            if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
+        }
+    }
+    float r = 0;
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        r = A[a.r_off + H * NREL + i] * ((const float *) (PB + a.relclip_w))[H * NREL + i];
+    }
+    float rn = r * r;
+    rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
+    {
+        const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
+        const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
+        const float s5 = simd_max(fabs(kx)), s6 = simd_max(fabs(vx));
+        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
+    }
+    threadgroup_barrier(0);
+    float tot[5];
+    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+
+    for (int h = 0; h < 3; h++) {
+        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+        ((float *) qs4[h])[tid] = q[h] * f;
+    }
+    if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
+    if (owns) {
+        const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
+        const float k = kx * kf, v = vx * vf;
+        kc[tid] = k; vc[tid] = v;
+        // The fp16 row must be byte-identical to k_attn_d's. That kernel's codegen contracts
+        // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
+        // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
+        // f32*f32 is exact in double, so this is the same single rounding.
+        KV[pg_row(pa, ptab, 0, g, a.pos) + tid] = (h16) ((double) kx * (double) kf);
+        KV[pg_row(pa, ptab, 1, g, a.pos) + tid] = (h16) ((double) vx * (double) vf);
+    }
+    float sink[3];
+    for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
+    threadgroup_barrier(0);
+    const float * relb = (const float *) (PB + a.relbias_w);
+
+    const ushort kk = lane / 4, pp = lane % 4;
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
+    v4f o[3] = {0, 0, 0};
+    v4f rl[3];
+    for (int h = 0; h < 3; h++) rl[h] = *(const v4f *) (&rs[h][pp * 4]);
+    for (uint jb = j0 + sg * 8; jb < j1; jb += 32) {
+        const uint j = jb + kk;
+        const bool valid = j < j1;
+        const uint p = a.first_pos + min(j, j1 - 1);
+        float acc[3] = {0, 0, 0};
+        if (p == a.pos) {
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+        } else {
+            const v4h * kr = (const v4h *) (KV + pg_row(pa, ptab, 0, g, p) + pp * 32);
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = mk_v4f(kr[c]);
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+        }
+        const uint d = a.pos - p;
+        if (d < EXT) {
+            const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
+            for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
+        }
+        if (a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
+        float pr[3], sc_[3];
+        for (int h = 0; h < 3; h++) {
+            float t = acc[h];
+            t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
+            t = valid ? t - sink[h] : -INFINITY;
+            const float mx = max(m[h], simd_max(t));
+            sc_[h] = exp(m[h] - mx);
+            pr[h] = exp(t - mx);
+            l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+            m[h] = mx;
+            o[h] *= sc_[h];
+        }
+
+        // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
+        v4f vv[8];
+        #pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const uint jq = min(jb + (uint) q, j1 - 1);
+            vv[q] = mk_v4f(*(const v4h *) (KV + pg_row(pa, ptab, 1, g, a.first_pos + jq) + lane * 4));
+        }
+        for (ushort q = 0; q < 8; q++) {
+            const uint jq = jb + q;
+            if (jq >= j1) break;
+            const uint pq = a.first_pos + jq;
+            const v4f v = (pq == a.pos) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
+            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+        }
+    }
+
+    __shared__ float ms_[4][3], ls_[4][3];
+    __shared__ v4f os_[4][3][32];
+    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
+    threadgroup_barrier(0);
+    for (int h = 0; h < 3; h++) {
+        float M = -INFINITY;
+        for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
+        float L = 0, O = 0;
+        for (int s2 = 0; s2 < 4; s2++) {
+            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M);
+            L += w * ls_[s2][h];
+            O += w * ((const float *) os_[s2][h])[tid];
+        }
+        float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
+        if (tid == 0) { P[0] = M; P[1] = L; }
+        P[2 + tid] = O;
+    }
+
+    __shared__ uint flag;
+    if (a.pad == 0 && last_tg(CTR + a.ctr + g, a.nsplit, tid, &flag)) {
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3 + h;
+            const float * P = A + a.part_off + H * a.nsplit * (HD + 2);
+            float M = 0.0f;
+            for (uint s2 = 0; s2 < a.nsplit; s2++) M = max(M, P[s2 * (HD + 2)]);
+            float L = exp(-M), O = 0;
+            for (uint s2 = 0; s2 < a.nsplit; s2++) {
+                const float w = exp(P[s2 * (HD + 2)] - M);
+                L += w * P[s2 * (HD + 2) + 1];
+                O += w * P[s2 * (HD + 2) + 2 + tid];
+            }
+            const uint i = H * HD + tid;
+            A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);
+        }
+    }
+}
+
+extern "C" __global__ void k_attn_paged_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    float * CS = (float *) __b4;
+    PagedAttnArgs & pa = *(PagedAttnArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint * ptab = (const uint *) __b8;
+    k_attn_paged_d_impl(PB, A, KV, ptab, CS, pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+}
+
+// ------------------------------------------------------------------------------------------------
+// dense <-> paged ingest. One dispatch per K/V kind: blockIdx.z walks the kind's slots, blockIdx.y the
+// KV group, blockIdx.x the positions. `dir` 0 copies dense -> paged, 1 paged -> dense (round trip /
+// restore). Raw row copies: no re-quantization, so a kv8/KV4 record would move byte-exactly.
+extern "C" __global__ void k_page_ingest(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                         void * __b6, void * __b7, void * __b8, void * __b9) {
+    kv_t * D = (kv_t *) __b3;
+    kv_t * P = (kv_t *) __b8;
+    const uint * pt = (const uint *) __b9;
+    PageIoArgs & a = *(PageIoArgs *) __b5;
+    const uint i = blockIdx.x, g = blockIdx.y, slot = blockIdx.z, tid = threadIdx.x;
+    if (i >= a.n || tid >= HD) return;
+    const uint p = a.pos0 + i;
+    const uint page = p / KV_PAGE, off = p % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    const uint didx = a.ring ? (p % a.cap) : p;
+    #pragma unroll
+    for (uint which = 0; which < 2; which++) {
+        const ulong d = (((ulong) (slot * 2 + which) * NKV) + g) * a.cap * HD + (ulong) didx * HD + tid;
+        const ulong q = (((ulong) slot * a.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD + tid;
+        if (a.dir == 0) P[q] = D[d]; else D[d] = P[q];
+    }
+}
+
+// one position, all groups, one slot of a kind (both K and V): relocation / paste primitive
+extern "C" __global__ void k_kvcopy_paged(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                          void * __b6, void * __b7, void * __b8, void * __b9) {
+    kv_t * D = (kv_t *) __b3;
+    kv_t * P = (kv_t *) __b8;
+    const uint * pt = (const uint *) __b9;
+    PagedRowArgs & a = *(PagedRowArgs *) __b5;
+    const uint g = blockIdx.x, which = blockIdx.y, tid = threadIdx.x;
+    if (tid >= HD) return;
+    const uint page = a.pos / KV_PAGE, off = a.pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    const uint didx = a.ring ? (a.pos % a.cap) : a.pos;
+    const ulong d = (((ulong) (a.slot * 2 + which) * NKV) + g) * a.cap * HD + (ulong) didx * HD + tid;
+    const ulong q = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD + tid;
+    if (a.dir == 0) P[q] = D[d]; else D[d] = P[q];
+}
+
+// page -> page, every slot of the kind, both K and V: copy-on-write / prefix pinning / disk paste
+extern "C" __global__ void k_page_copy(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    kv_t * P = (kv_t *) __b3;
+    PageCopyArgs & a = *(PageCopyArgs *) __b5;
+    const uint slot = blockIdx.x, wg = blockIdx.y;
+    const ulong src = (((ulong) slot * a.n_pages + a.src) * 2 * NKV + wg) * (ulong) (KV_PAGE * HD);
+    const ulong dst = (((ulong) slot * a.n_pages + a.dst) * 2 * NKV + wg) * (ulong) (KV_PAGE * HD);
+    for (uint i = threadIdx.x; i < KV_PAGE * HD; i += blockDim.x) P[dst + i] = P[src + i];
+}
+
+// one page-table entry (host allocates the pid, the device writes the table so no host->device copy is
+// on the decode path; the two parities keep one table per in-flight step)
+extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    uint * pt = (uint *) __b3;
+    PtSetArgs & a = *(PtSetArgs *) __b5;
+    pt[a.idx] = a.pid;
+}
+
+#endif
