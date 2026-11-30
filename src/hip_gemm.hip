@@ -59,7 +59,7 @@ __device__ __forceinline__ void stage_weights(h16 * sa, uint tid, const uchar * 
     __attribute__((aligned(16))) h16 tmp[16];
     for (int half = 0; half < 2; half++) {
         const uint k = k0 + 16 * wh + 32 * half;
-        if (valid && k + 16 <= K) deq16(wrow, wtype, k, tmp);
+        if (valid && k + 16 <= K) deq16_any(wrow, wtype, k, tmp);
         else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         put16(sa, wr, k, tmp, true);
     }
@@ -283,7 +283,7 @@ __device__ __forceinline__ void pstage_w(int4 * sw, uint tid, const uchar * wb, 
         const bool ok = r < nrows && k0 + kk + 16 <= K;
         const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
         __attribute__((aligned(16))) h16 tmp[16];
-        if (ok) deq16(wrow, wtype, k0 + kk, tmp);
+        if (ok) deq16_any(wrow, wtype, k0 + kk, tmp);
         else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         const uint ks = kk / 8;
         *(int4 *) &sw[(ks + 0) * PNROW + R] = *(const int4 *) tmp;
@@ -516,7 +516,7 @@ __device__ __forceinline__ void dnstage_w(DnStage & S, uint tid, const uchar * w
         const bool ok = r < nrows && k0 + kk + 16 <= K;
         const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
         __attribute__((aligned(16))) h16 tmp[16];
-        if (ok) deq16(wrow, wtype, k0 + kk, tmp);
+        if (ok) deq16_any(wrow, wtype, k0 + kk, tmp);
         else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
         const uint ks = kk / 8;
         *(int4 *) &S.w[(ks + 0) * DNROW + R] = *(const int4 *) tmp;

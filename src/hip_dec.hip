@@ -23,6 +23,19 @@
 //               residual. 4 rows per wave, all TOPK experts in every row pass.
 
 // ------------------------------------------------------------------------------------------------
+// deq16 with the parameter buffer's fp16 type. Type 1 needs no codebook: the source row already holds
+// the 16 halves the prefill GEMM's tile wants, so it is two 16-byte copies. (Type 30, bf16, still goes
+// through the generated deq16; hand-written kernels call this wrapper instead.)
+__device__ __forceinline__ void deq16_any(const uchar * row, uint wtype, uint k0, h16 * out) {
+    if (wtype == 1) {
+        *(v4u *)(out + 0) = *(const v4u *)(row + 2 * k0);
+        *(v4u *)(out + 8) = *(const v4u *)(row + 2 * k0 + 16);
+        return;
+    }
+    deq16(row, wtype, k0, out);
+}
+
+// ------------------------------------------------------------------------------------------------
 // Q4_K superblock = 144 B: d(f16) dmin(f16) scales[12] qs[128]  -> 256 weights.
 // `qs` is consumed in eight 32-byte groups; byte o of group g holds weight g*64+o in its low nibble
 // and weight g*64+32+o in its high nibble, with a 6-bit (scale, min) pair per 32 weights.
@@ -153,6 +166,33 @@ __device__ __forceinline__ void dot_bf16_w(const uchar * const * wp, int K, cons
 }
 
 // ------------------------------------------------------------------------------------------------
+// fp16 rows (wtype 1, the parameter buffer): the same 8-values-per-lane layout as dot_bf16_w, but
+// gfx1030 dots fp16 pairs at 2 MAC/instr (v_dot2_f32_f16) where bf16 has no dot instruction. The fp32
+// activation vector is rounded to fp16 once per step and reused by every row of the wave; each row
+// keeps two accumulator chains so the four fdot2 per row are not one dependency chain.
+__device__ __forceinline__ float d_fdot2(v2h a, v2h b, float c) { return __builtin_amdgcn_fdot2(a, b, c, false); }
+
+template <int NR>
+__device__ __forceinline__ void dot_f16_w(const uchar * const * wp, int K, const float * x, uint lane, float * acc) {
+    float lo[NR] = {}, hi[NR] = {};
+    #pragma unroll 2
+    for (int i = lane * 8; i < K; i += 256) {
+        const v2h xa0 = mk_v2h(*(const v2f *)(x + i)), xa1 = mk_v2h(*(const v2f *)(x + i + 2));
+        const v2h xb0 = mk_v2h(*(const v2f *)(x + i + 4)), xb1 = mk_v2h(*(const v2f *)(x + i + 6));
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const v4u w = *(const v4u *)(wp[r] + 2 * i);     // one 16-byte weight fetch per row
+            lo[r] = d_fdot2(as_type<v2h>(w.x), xa0, lo[r]);
+            lo[r] = d_fdot2(as_type<v2h>(w.y), xa1, lo[r]);
+            hi[r] = d_fdot2(as_type<v2h>(w.z), xb0, hi[r]);
+            hi[r] = d_fdot2(as_type<v2h>(w.w), xb1, hi[r]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; r++) acc[r] += lo[r] + hi[r];
+}
+
+// ------------------------------------------------------------------------------------------------
 // Q8_0 rows with int8 activations (dp4a).
 //
 // Q8_0 is 34 B / 32 values: fp16 d + 32 int8, so a dot is eight `sdot4` (V_DOT4_I32_I8: 4 int8 MACs in
@@ -211,6 +251,7 @@ __device__ __forceinline__ void mv_dot(const Seg & S, const uchar * const * wp, 
     if (S.wtype == 12) dot_q4k_w<NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 14) dot_q6k_w<NR>(wp, S.K / 256, x, lane, sumf);
     else if (S.wtype == 8) dot_q8_0_w<NR>(wp, S.K / 32, xq, xd, lane, sumf);
+    else if (S.wtype == 1) dot_f16_w<NR>(wp, S.K, x, lane, sumf);
     else dot_bf16_w<NR>(wp, S.K, x, lane, sumf);
 }
 
@@ -276,7 +317,7 @@ __device__ __forceinline__ void k_mv_body(void * __b0, void * __b1, void * __b2,
     }
     if (matvec && row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-        const uchar * base = (S.wtype == 30) ? PB : W;
+        const uchar * base = (S.wtype == 30 || S.wtype == 1) ? PB : W;
         const uchar * wp[DMV_NR];
         #pragma unroll
         for (int rr = 0; rr < DMV_NR; rr++) {
@@ -321,6 +362,58 @@ extern "C" __global__ void k_mv(void * __b0, void * __b1, void * __b2, void * __
 extern "C" __global__ void k_mv_mix(void * __b0, void * __b1, void * __b2, void * __b3,
                                     void * __b4, void * __b5, void * __b6, void * __b7) {
     k_mv_body<true>(__b0, __b1, __b2, __b3, __b4, __b5, __b6, __b7);
+}
+
+// ------------------------------------------------------------------------------------------------
+// k_ctrl_apply with fp16 gain/forget matrices (wtype 1). Same job list, epilogue and reductions as the
+// generated kernel in kernels.hip (and the same bf16 -> f32 numerics when the weights were bf16); the
+// 8-weight channel dot runs on fdot2. Decode only: prefill's controller GEMMs go through k_gemm_p.
+extern "C" __global__ void k_ctrl_apply_f16(void * __b0, void * __b1, void * __b2, void * __b3,
+                                            void * __b4, void * __b5, void * __b6, void * __b7) {
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    CtrlArgs & a = *(CtrlArgs *)__b5;
+    atomic_uint * CTR = (atomic_uint *)__b7;
+    const v3u tg = mk_v3u(blockIdx.x, blockIdx.y, blockIdx.z);
+    const v3u ntg = mk_v3u(gridDim.x, gridDim.y, gridDim.z);
+    const ushort tid = ((ushort)threadIdx.x), sg = ((ushort)(threadIdx.x >> 5)), lane = ((ushort)(threadIdx.x & 31));
+    __shared__ float sh[32];
+    __shared__ uint flag;
+    CtrlJob & J = a.job[tg.y];
+    const uint tok = tg.z, toff = tok * a.tstride;
+    const uint ch = tg.x * 32 + sg * 4 + lane / 8;
+    const uint p = lane % 8;
+    float g[8];
+    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + tok * 64 + p * 8 + i];
+    const v4u ga = *(const v4u *)(PB + J.gain_off + ch * 128 + p * 16);
+    const v4u fa = *(const v4u *)(PB + J.forget_off + ch * 128 + p * 16);
+    const v2f q0 = mk_v2f(g[0], g[1]), q1 = mk_v2f(g[2], g[3]);
+    const v2f q2 = mk_v2f(g[4], g[5]), q3 = mk_v2f(g[6], g[7]);
+    const v2f ha0 = mk_v2f(as_type<v2h>(ga.x)), ha1 = mk_v2f(as_type<v2h>(ga.y));
+    const v2f ha2 = mk_v2f(as_type<v2h>(ga.z)), ha3 = mk_v2f(as_type<v2h>(ga.w));
+    const v2f hf0 = mk_v2f(as_type<v2h>(fa.x)), hf1 = mk_v2f(as_type<v2h>(fa.y));
+    const v2f hf2 = mk_v2f(as_type<v2h>(fa.z)), hf3 = mk_v2f(as_type<v2h>(fa.w));
+    float dg = (ha0.x * q0.x + ha0.y * q0.y) + (ha1.x * q1.x + ha1.y * q1.y)
+             + (ha2.x * q2.x + ha2.y * q2.y) + (ha3.x * q3.x + ha3.y * q3.y);
+    float df = (hf0.x * q0.x + hf0.y * q0.y) + (hf1.x * q1.x + hf1.y * q1.y)
+             + (hf2.x * q2.x + hf2.y * q2.y) + (hf3.x * q3.x + hf3.y * q3.y);
+    dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
+    df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
+    float o = 0;
+    if (p == 0) {
+        const float u = A[J.u_off + toff + ch], m = A[J.m_off + toff + ch];
+        o = u - tanh(df) * u + tanh(dg) * m;
+        A[J.res_out + toff + ch] = o;
+    }
+    const float ss = tg_sum(o * o, sh, sg, lane, 8);
+    if (tid == 0) A[J.ss_off + tok * 128 + tg.x] = ss;
+    if (J.norm_w >= 0 && last_tg(CTR + J.ctr, ntg.x, tid, &flag)) {
+        float t = 0;
+        for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + tok * 128 + i];
+        const float r = rsqrt(t / E + 1e-6f);
+        const float * w = (const float *)(PB + J.norm_w);
+        for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

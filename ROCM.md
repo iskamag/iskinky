@@ -66,8 +66,10 @@ The rest are in `src/`; nothing else is meant for users.
 `src/kernels.hip` is generated from the Metal sources; `hip/gen.py` has hooks that inject hand-written kernels
 and assert their anchors by name, so a regeneration cannot silently drop them:
 
-* `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), included by the generated
-  file.
+* `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), `deq16_any` (adds the
+  fp16 parameter-buffer type to the prefill dequantizer) and `k_ctrl_apply_f16`, included by the generated file.
+  The parameter buffer's router and loop-controller matrices are stored as fp16 (type 1) rather than bf16: half
+  the weight bytes, and `dot_f16_w` can use `v_dot2c_f32_f16` where gfx1030 has no bf16 dot.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),
   `k_gemm_qx` (int8 dense prefill, 64x64 tiles, activations quantised once per input slab), the int8
   gate+up consumers `k_moe_gemm_q8` (reference), `k_moe_gemm_q9` (32-assignment tiles) and `k_moe_gemm_q10`
@@ -155,6 +157,12 @@ Two things learned the hard way and worth keeping:
   (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant (contrasts against a state the
   model never emits, and moves a gate at alpha 0.5). `k_mv` 2 rows/wave for the Q8_0 segments was re-tested with
   the blocks-outer dot: still worse (61.2/60.1 vs 62.5/61.4), and so was 8 (60.2/57.2) and `unroll 3/4` (57.6/56.1).
+* **Pre-quantised `wo` activation** (`k_attn_d`'s last-threadgroup combine also stages the attention output as
+  int8, `k_mv` copies that into its shared staging instead of re-quantising the f32 row per workgroup): bit-identical
+  and **neutral**. `wo` did not move; the extra quantisation in the attention epilogue is a small loss. The
+  per-workgroup quantisation is hidden behind the weight fetches, so `wo`'s below-peak bandwidth is the
+  per-dispatch ramp and per-wave serial chain, not activation traffic -- which is also why split-K has no headroom
+  to exploit here. Rejected.
 * **`inkling prof`** was deleted: it submits 15 command buffers before waiting for any, so each buffer's span is
   not its own work (168 ms for a 15.7 ms step), and it charges classes with work they do not do.
 
