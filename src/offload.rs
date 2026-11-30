@@ -2834,7 +2834,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
     );
     if ram0.mmap_resident_offloaded_mib > 64.0 {
         println!(
-            "  note: {:.0} MiB of offloaded tensors were already warm in OS page cache (pass INK_NO_WARM=1 for 0 MiB cold-mmap proof)",
+            "  note: {:.0} MiB of offloaded tensors were already warm in OS page cache (drop the file cache for a cold-mmap proof)",
             ram0.mmap_resident_offloaded_mib
         );
     }

@@ -4607,23 +4607,14 @@ impl<'a> Kv256kPool<'a> {
                 da.fin
             };
 
-            // 6. Router (fused top-k via eng.ctr) + streaming k_moe_gu + k_moe_down_hcs (FP16 CS branch-3)
-            if !self.eng.sep_topk {
-                e.buf(&self.eng.ctr, 0, 7);
-            }
+            // 6. Router (top-k fused into the last threadgroup of k_mv) + streaming k_moe_gu + k_moe_down_hcs
+            e.buf(&self.eng.ctr, 0, 7);
             let rpost = MvArgs {
-                post: (!self.eng.sep_topk) as u32, ctr: 12,
+                post: 1, ctr: 12,
                 bias_off: l.exp_bias, sel_off: da.sel, wscale: self.eng.wscale, ..Default::default()
             };
             enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, NEXP as u32, E as u32, x_off, da.rlog)], rpost);
-            if !self.eng.sep_topk {
-                e.buf(&self.meta[meta_idx], 0, 7);
-            } else {
-                let topk_args = MoeArgs {
-                    logits_off: da.rlog, bias_off: l.exp_bias, sel_off: da.sel, wscale: self.eng.wscale, ..Default::default()
-                };
-                enc_go(self.eng, e, skip, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32);
-            }
+            e.buf(&self.meta[meta_idx], 0, 7);
 
             let mut live: Vec<usize> = blks.clone(); live.push(mid); live.extend_from_slice(pinned);
             let out = va.alloc(&live);
