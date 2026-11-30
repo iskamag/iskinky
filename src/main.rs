@@ -157,7 +157,6 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
-    if std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -362,36 +361,18 @@ fn check(o: &Opts) {
     let first_ref = toks.len() - reflog.len() / nv;
     eng.reset();
     eng.set_tokens(0, &toks);
-    // --pf N: prefill the first N tokens as one batch, then decode the rest one by one
-    let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut agree = 0;
     let mut worst = 0f32;
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
     let mut bits_hash = 0xcbf29ce484222325u64;       // over the raw bits of every logit of every checked step
     for pos in 0..toks.len() {
-        if pf > 0 && pos + 1 < pf { continue; }
         let cb = eng.gpu.cmd();
-        if pf > 0 && pos + 1 == pf {
-            let mut p0 = 0;
-            while p0 < pf {
-                let t = (pf - p0).min(eng.chunk);
-                let cbp = eng.gpu.cmd();
-                eng.encode_prefill(&cbp, p0, t, p0 + t == pf, false);
-                cbp.commit();
-                cbp.waitUntilCompleted();
-                p0 += t;
-            }
-        } else if kv_disk {
+        if kv_disk {
             eng.gen_reserve(pos);
             eng.step(pos, true, false).waitUntilCompleted();
         } else { eng.encode_step(&cb, pos, true, false); }
         cb.commit();
         cb.waitUntilCompleted();
-        // dev: INK_KVQ=kbits,vbits rounds the cache as it is written, to measure what a coarser cache would cost
-        if let Ok(v) = std::env::var("INK_KVQ") {
-            let (kb, vb) = v.split_once(',').map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).unwrap();
-            if pf > 0 && pos + 1 == pf { eng.kv_quant_sim(0, pf, kb, vb); } else { eng.kv_quant_sim(pos, pos + 1, kb, vb); }
-        }
         let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
         for x in eng.logits() { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < first_ref { continue; }
@@ -407,7 +388,7 @@ fn check(o: &Opts) {
         worst = worst.max(kl);
         println!("pos {pos:3} tok {:6} argmax ours {a1:6} ref {a2:6} {} maxdiff {maxdiff:.4} KL {kl:.6}", toks[pos], if a1 == a2 { "OK " } else { "XX " });
     }
-    println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref.max(pf.saturating_sub(1)));
+    println!("argmax agreement {agree}/{} worst KL {worst:.6}", toks.len() - first_ref);
     eprintln!("logit bits hash {bits_hash:016x}");
     if eng.tier_on() {
         let (n, (rb, rt)) = (toks.len(), eng.tier_io());
@@ -457,14 +438,13 @@ fn prof(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
-    let vary = std::env::var("INK_VARY").is_ok();
-    let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| if vary { ((i as u64 * 2654435761u64) % 150000) as u32 + 1000 } else { 1000 }).collect();
+    let toks: Vec<u32> = vec![1000; o.ctx.min(4096)];
     eng.set_tokens(0, &toks);
     let pos = o.n.min(o.ctx - 64);   // profile at this context position
     let time = |skip: u32, reps: usize| -> f64 {
         eng.skip.set(skip);
         let mut ts = Vec::new();
-        let cbs: Vec<_> = (0..reps).map(|r| { let cb = eng.gpu.cmd(); eng.encode_step(&cb, if vary { pos + r } else { pos }, true, false); cb.commit(); cb }).collect();
+        let cbs: Vec<_> = (0..reps).map(|_| { let cb = eng.gpu.cmd(); eng.encode_step(&cb, pos, true, false); cb.commit(); cb }).collect();
         for cb in &cbs { cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
         ts[reps / 2] * 1e3
@@ -591,9 +571,9 @@ fn main() {
         }
         "kgemm" => {
             let eng = Engine::load(&o.model, 4096);
-            let t: usize = std::env::var("INK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+            const T: usize = 512;             // tokens per measurement
             for (n, bm, bn) in [("kgs_64_128_8", 64, 128), ("kgs_64_64_4", 64, 64), ("kgs_64_32_4", 64, 32), ("kgs_64_96_6", 64, 96), ("kgs_64_112_7", 64, 112), ("kgs_64_192_12", 64, 192), ("kgs_64_256_16", 64, 256), ("kgb_64_128_8", 64, 128), ("kgb_64_64_4", 64, 64), ("kg_iso0_3", 64, 64), ("kg_iso2_3", 64, 64)] {
-                println!("{n:>16}: {:5.1} TFLOPs", eng.kbench_gemm(n, bm, bn, t));
+                println!("{n:>16}: {:5.1} TFLOPs", eng.kbench_gemm(n, bm, bn, T));
             }
         }
         "kmoepf" => {
@@ -668,11 +648,14 @@ fn main() {
             println!("{n} prompt tokens, {d} decode steps, {ms0:.2} ms per step with the whole cache (rerun bit-identical: {same})");
             let full_mib = |keys: usize| (8 * keys * 4096) as f64 / 1048576.0;
             let lse = |v: &[f32]| { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() };
-            let nq: usize = std::env::var("INK_NQ").ok().and_then(|v| v.parse().ok()).unwrap_or(192);
-            let keeps = std::env::var("INK_KEEP").unwrap_or("1.0,0.5,0.25,0.125,0.0".into());
-            for mode in std::env::var("INK_MODE").unwrap_or("sum".into()).split(',') { for sum in [false, true] { for keep in keeps.split(',').map(|k| k.parse::<f64>().unwrap()) {
+            // eviction sweep over score modes and keep fractions of the far keys
+            const NQ: usize = 192;
+            const KEEP: &str = "1.0,0.5,0.25,0.125,0.0";
+            const MODE: &str = "sum";
+            let keeps = KEEP;
+            for mode in MODE.split(',') { for sum in [false, true] { for keep in keeps.split(',').map(|k| k.parse::<f64>().unwrap()) {
                 let t0 = std::time::Instant::now();
-                let (far, kept) = eng.prune_build(n, keep, sum, nq, mode);
+                let (far, kept) = eng.prune_build(n, keep, sum, NQ, mode);
                 let tb = t0.elapsed().as_secs_f64();
                 let (_, lg, ms) = run(Some(&toks));
                 let (mut agree, mut worst, mut mean) = (0, 0f32, 0f32);
@@ -730,11 +713,6 @@ fn main() {
         "bw" => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
         "kbench" => {
             let eng = Engine::load(&o.model, 4096);
-            if std::env::var("INK_KB_Q4").is_ok() { for (n, nr, nsg) in [("kb_dev_2_2", 2, 2), ("kb_dev_2_4", 2, 4), ("kb_dev_4_2", 4, 2),
-                                 ("kb_dev_4_4", 4, 4), ("kb_dev_8_2", 8, 2), ("kb_dev_1_4", 1, 4), ("kb_blk_2_4", 2, 4), ("kb_blk_4_4", 4, 4),
-                                 ("kb_blk_8_2", 8, 2), ("kb_blk_4_8", 4, 8)] {
-                println!("{n:>14}: {:6.1} GB/s", eng.kbench(n, nr, nsg));
-            } }
             for (n, nr, nsg) in [("k_moe_down", 2, 2), ("kd_dev_1_2", 1, 2), ("kd_dev_1_4", 1, 4), ("kd_dev_1_8", 1, 8), ("kd_dev_2_2", 2, 2),
                                  ("kd_dev_2_4", 2, 4), ("kd_dev_2_8", 2, 8), ("kd_dev_4_4", 4, 4), ("kd_tg_2_8", 2, 8)] {
                 println!("{n:>14}: all {:6.1} GB/s | Q8_0 {:6.1} | Q5_0 {:6.1}", eng.kbench_down(n, nr * nsg, 32 * nsg, 0),
