@@ -51,13 +51,13 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 ./target/release/inkling info -m ...        # type census + weight placement, no step
 ```
 
-`build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_iq4.hip`,
-`src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry silently keeps a
-stale `.so` and your edit does nothing.
+`build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
+`src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+silently keeps a stale `.so` and your edit does nothing.
 
-Configuration is environment variables, 21 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
+Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
-in the decode dots), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+in the decode dots), `INK_PAGED_KV` (single-stream paged decode, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
 (the consumers `inkling kmoepfq` measures), and `INK_FUSE_MIX` (the neutral FFN-mix fusion, kept for reference).
@@ -82,6 +82,9 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   decode split-K attention with the value pass's eight per-key loads issued before the loop uses them (the
   generated `k_attn` keeps its `break` in that loop, which stops the compiler batching the reads). The tier
   and prune decode paths still use `k_attn`.
+* `src/hip_paged.hip` -- the paged K/V foundation (opt-in `INK_PAGED_KV=1`): `k_attn_paged_d`
+  (bit-identical to `k_attn_d`), dense<->paged ingest, page copy and the page-table entry write.
+  Included at the end of `src/hip_gemm.hip`; geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).

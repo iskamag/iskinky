@@ -10,6 +10,7 @@ pub mod metal;
 pub mod tier;
 pub mod multistream;
 pub mod offload;
+pub mod paged;
 pub mod persona;
 pub mod sampler;
 pub mod session;

@@ -1,0 +1,287 @@
+//! Paged K/V foundation (docs/paged-kv.md, Phase 0): 32-token pages shared across the slots of a kind,
+//! a per-sequence page table with copy-on-write, and the byte accounting of the layout below.
+//!
+//! ```text
+//! kv_swa : [40 slots][swa_pages][2][NKV][32][HD] * kv_t
+//! kv_full: [ 8 slots][full_pages][2][NKV][32][HD] * kv_t
+//! ```
+//!
+//! A page id indexes that page *across all slots of its kind*; one pid shares the whole 40-slot (or
+//! 8-slot) block atomically. That is what makes prefix sharing and COW a single table edit.
+//! The kernels that read this layout are in `src/hip_paged.hip`; keep the address arithmetic here and
+//! in `pg_row` in step.
+
+use crate::engine::{EXT, HD, NKV};
+use crate::metal::{Buf, Gpu};
+
+pub const KV_BLK: usize = 32;
+/// 32 visible pages + one slack page for a window that does not start on a page boundary
+pub const SWA_PAGES: usize = EXT.div_ceil(KV_BLK) + 1;
+pub const SWA_SLOTS: usize = 40;
+pub const FULL_SLOTS: usize = 8;
+/// kv_t elements per page per slot: K then V, NKV groups of 32 rows of HD
+pub const PAGE_ELEMS: usize = 2 * NKV * KV_BLK * HD;
+/// kv_t element offset of (pid, slot, which, group, offset-in-page) in a pool of `n_pages` pages
+pub fn row_elems(n_pages: usize, pid: u32, slot: usize, which: usize, g: usize, off: usize) -> usize {
+    ((slot * n_pages + pid as usize) * 2 * NKV + which * NKV + g) * (KV_BLK * HD) + off * HD
+}
+/// index into a page table: a sliding-window table wraps, a full-attention table does not
+pub fn table_index(page: usize, wrap: u32) -> usize { if wrap > 0 { page % wrap as usize } else { page } }
+pub const PAGE_BYTES: usize = PAGE_ELEMS * 2;
+pub const INVALID: u32 = u32::MAX;
+
+/// page ids and refcounts; no buffers, so the allocator is unit-testable
+pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, free: Vec<u32> }
+
+impl PageFreelist {
+    pub fn new(n_pages: usize) -> PageFreelist {
+        assert!(n_pages <= INVALID as usize, "too many pages");
+        PageFreelist { n_pages, refs: vec![0; n_pages], free: (0..n_pages as u32).rev().collect() }
+    }
+    pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
+    pub fn free_count(&self) -> usize { self.free.len() }
+    pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
+    /// a fresh page has one owner
+    pub fn alloc(&mut self) -> u32 {
+        let pid = self.free.pop().expect("paged KV pool exhausted: no free page id");
+        debug_assert_eq!(self.refs[pid as usize], 0);
+        self.refs[pid as usize] = 1;
+        pid
+    }
+    pub fn incref(&mut self, pid: u32) {
+        assert_ne!(pid, INVALID, "incref of an invalid page id");
+        self.refs[pid as usize] += 1;
+    }
+    /// drop one reference, returning true when the page became free
+    pub fn release(&mut self, pid: u32) -> bool {
+        assert_ne!(pid, INVALID, "release of an invalid page id");
+        let r = &mut self.refs[pid as usize];
+        assert!(*r > 0, "double release of page {pid}");
+        *r -= 1;
+        if *r == 0 { self.free.push(pid); true } else { false }
+    }
+}
+
+/// a page pool: the device buffer plus the allocator. Slot/page addressing matches hip_paged.hip.
+pub struct PageClass {
+    pub buf: Buf,
+    pub n_slots: usize,
+    pub n_pages: usize,
+    pub pages: PageFreelist,
+}
+
+impl PageClass {
+    pub fn new(gpu: &Gpu, n_slots: usize, n_pages: usize) -> PageClass {
+        assert!(n_pages > 0, "a page pool needs at least one page");
+        let buf = gpu.buffer(n_slots * n_pages * PAGE_BYTES);
+        PageClass { buf, n_slots, n_pages, pages: PageFreelist::new(n_pages) }
+    }
+    pub fn bytes(&self) -> usize { self.buf.length() }
+    /// kv_t element offset of (pid, slot, which, group, offset-in-page)
+    pub fn row(&self, pid: u32, slot: usize, which: usize, g: usize, off: usize) -> usize {
+        row_elems(self.n_pages, pid, slot, which, g, off)
+    }
+    pub fn alloc(&mut self) -> u32 { self.pages.alloc() }
+    pub fn release(&mut self, pid: u32) { self.pages.release(pid); }
+}
+
+/// one sequence's page tables. `wrap` is 33 for the sliding-window table (index = page % 33) and 0
+/// for the full-attention table (index = page). `dev[parity]` is the table one of the two in-flight
+/// decode steps reads; `dirty[parity]` holds the (index, pid) entries that parity has not seen yet.
+pub struct PageTable {
+    pub entries: Vec<u32>,
+    pub wrap: u32,
+    pub dev: [Buf; 2],
+    pub dirty: [Vec<(u32, u32)>; 2],
+}
+
+impl PageTable {
+    pub fn new(gpu: &Gpu, entries: Vec<u32>, wrap: u32) -> PageTable {
+        let bytes: Vec<u8> = entries.iter().flat_map(|x| x.to_le_bytes()).collect();
+        PageTable { entries, wrap, dev: [gpu.buffer_with(&bytes), gpu.buffer_with(&bytes)], dirty: [Vec::new(), Vec::new()] }
+    }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn bytes(&self) -> usize { self.entries.len() * 4 * 2 }
+    pub fn index_of(&self, page: usize) -> usize { table_index(page, self.wrap) }
+    pub fn entry(&self, page: usize) -> u32 { self.entries[self.index_of(page)] }
+    /// the pid is now the page for logical page `page`, in both parity tables
+    pub fn set(&mut self, page: usize, pid: u32) {
+        assert_ne!(pid, INVALID);
+        let idx = self.index_of(page) as u32;
+        self.entries[idx as usize] = pid;
+        self.dirty[0].push((idx, pid));
+        self.dirty[1].push((idx, pid));
+    }
+    pub fn take_dirty(&mut self, parity: usize) -> Vec<(u32, u32)> { std::mem::take(&mut self.dirty[parity]) }
+}
+
+pub struct SeqSlot {
+    pub swa: PageTable,
+    pub full: PageTable,
+    /// highest logical page the sequence has a page for, per kind (-1: none)
+    pub last_page: [i64; 2],
+}
+
+pub struct PagedKv {
+    pub swa: PageClass,
+    pub full: PageClass,
+    pub seq: SeqSlot,
+    pub max_ctx: usize,
+    /// positions whose K/V rows are in the pool
+    pub n_pos: usize,
+    /// pages returned to the allocator (a sliding-window page falls out of the table every 32 tokens)
+    pub freed: u64,
+}
+
+pub fn table_bytes(n_swa_pages: usize, n_full_pages: usize) -> usize { (n_swa_pages + n_full_pages) * 4 * 2 }
+
+/// bytes `PagedKv::new` allocates for a context, without touching the GPU
+pub fn pool_bytes(max_ctx: usize, n_swa: usize, n_full: usize) -> usize {
+    n_swa * SWA_PAGES * PAGE_BYTES + n_full * max_ctx.div_ceil(KV_BLK) * PAGE_BYTES + table_bytes(SWA_PAGES, max_ctx.div_ceil(KV_BLK))
+}
+
+impl PagedKv {
+    /// Allocate the pools and the ingest tables for `n` positions of dense K/V. `swa_cap` is the dense
+    /// sliding-window ring's capacity (row `p` lives at `p % swa_cap`).
+    pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n: usize) -> PagedKv {
+        assert!(max_ctx % KV_BLK == 0, "context must be a multiple of the page size");
+        let n = n.min(max_ctx);
+        let mut swa = PageClass::new(gpu, n_swa, SWA_PAGES);
+        let mut full = PageClass::new(gpu, n_full, max_ctx / KV_BLK);
+        let mut se = vec![INVALID; SWA_PAGES];
+        let mut fe = vec![INVALID; max_ctx / KV_BLK];
+        if n > 0 {
+            let lo = n.saturating_sub(EXT);
+            for page in lo / KV_BLK..=(n - 1) / KV_BLK {
+                let pid = swa.alloc();
+                se[page % SWA_PAGES] = pid;
+            }
+            for page in 0..n.div_ceil(KV_BLK) {
+                let pid = full.alloc();
+                fe[page] = pid;
+            }
+        }
+        let last: i64 = if n == 0 { -1 } else { ((n - 1) / KV_BLK) as i64 };
+        PagedKv {
+            seq: SeqSlot { swa: PageTable::new(gpu, se, SWA_PAGES as u32), full: PageTable::new(gpu, fe, 0), last_page: [last, last] },
+            swa, full, max_ctx, n_pos: n, freed: 0,
+        }
+    }
+
+    pub fn bytes(&self) -> usize { self.swa.bytes() + self.full.bytes() + self.seq.swa.bytes() + self.seq.full.bytes() }
+
+    fn class(&mut self, kind: usize) -> &mut PageClass { if kind == 0 { &mut self.swa } else { &mut self.full } }
+    fn table(&mut self, kind: usize) -> &mut PageTable { if kind == 0 { &mut self.seq.swa } else { &mut self.seq.full } }
+
+    /// Give this step the pages it will write/read: allocate the page it starts (if any) and retire the
+    /// page that just fell out of the sliding-window ring. Two steps may be in flight; the page written
+    /// to an index here is never read by them (a full-attention step reads at most page
+    /// `floor((pos-1)/32)`, a sliding-window ring's wrapped-out index is older than the previous step's
+    /// window), which is why the table entry can be updated in both parities.
+    pub fn prepare(&mut self, pos: usize) {
+        assert_eq!(pos, self.n_pos, "paged decode steps must be encoded in position order");
+        for kind in 0..2 {
+            let page = pos / KV_BLK;
+            let lastp = self.seq.last_page[kind];
+            if lastp == page as i64 { continue; }
+            assert_eq!(page as i64, lastp + 1, "paged KV positions jumped a page (kind {kind}, pos {pos})");
+            let (wrap, old) = { let t = self.table(kind); (t.wrap, t.entry(page)) };
+            if old != INVALID {
+                assert!(wrap > 0, "full-attention page table ran out at {pos}");
+                self.class(kind).release(old);
+                self.freed += 1;
+            }
+            let pid = self.class(kind).alloc();
+            self.table(kind).set(page, pid);
+            self.seq.last_page[kind] = page as i64;
+        }
+        self.n_pos = pos + 1;
+    }
+
+    /// copy-on-write: make the page at `page` writable, returning (src, dst) for `k_page_copy` when it
+    /// was shared. No-op for a page with a single owner.
+    pub fn cow(&mut self, kind: usize, page: usize) -> Option<(u32, u32)> {
+        let pid = self.table(kind).entry(page);
+        assert_ne!(pid, INVALID, "cow of an unmapped page");
+        if self.class(kind).pages.refs(pid) == 1 { return None; }
+        let dst = self.class(kind).alloc();
+        self.class(kind).pages.release(pid);
+        self.table(kind).set(page, dst);
+        Some((pid, dst))
+    }
+
+    /// share every page of a table with another sequence, for prefix pinning
+    pub fn share(&mut self, kind: usize) {
+        let pids: Vec<u32> = self.table(kind).entries.iter().cloned().filter(|&p| p != INVALID).collect();
+        for pid in pids { self.class(kind).pages.incref(pid); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alloc_release_reuses_ids() {
+        let mut f = PageFreelist::new(3);
+        assert_eq!(f.free_count(), 3);
+        let a = f.alloc();
+        let b = f.alloc();
+        assert_ne!(a, b);
+        assert_eq!(f.live(), 2);
+        assert!(f.release(a));
+        assert_eq!(f.free_count(), 2);       // page 2 was never handed out
+        assert_eq!(f.alloc(), a);
+        assert_eq!(f.live(), 2);
+    }
+
+    #[test]
+    fn refcounts_hold_until_last_owner() {
+        let mut f = PageFreelist::new(1);
+        let p = f.alloc();
+        f.incref(p);
+        assert_eq!(f.refs(p), 2);
+        assert!(!f.release(p));              // 2 -> 1: still shared
+        assert_eq!(f.free_count(), 0);
+        assert!(f.release(p));               // last owner: the page goes back to the free list
+        assert_eq!(f.free_count(), 1);
+        // a COW target comes from the page that was just released
+        assert_eq!(f.alloc(), p);
+    }
+
+    #[test]
+    #[should_panic(expected = "double release")]
+    fn double_release_panics() {
+        let mut f = PageFreelist::new(1);
+        let p = f.alloc();
+        f.release(p);
+        f.release(p);
+    }
+
+    #[test]
+    fn swa_table_wraps_and_full_table_does_not() {
+        assert_eq!(SWA_PAGES, 33);
+        assert_eq!(table_index(0, SWA_PAGES as u32), 0);
+        assert_eq!(table_index(SWA_PAGES, SWA_PAGES as u32), 0);
+        assert_eq!(table_index(SWA_PAGES + 7, SWA_PAGES as u32), 7);
+        assert_eq!(table_index(127, 0), 127);
+    }
+
+    #[test]
+    fn layout_bytes_match_the_design_table() {
+        // one page per slot is 2 * NKV * 32 * HD halves = 128 KiB in fp16
+        assert_eq!(PAGE_BYTES, 128 << 10);
+        // 33 swa pages + 128 full pages at a 4K context, 40 + 8 slots
+        let b = pool_bytes(4096, SWA_SLOTS, FULL_SLOTS);
+        assert_eq!(b, 40 * 33 * PAGE_BYTES + 8 * 128 * PAGE_BYTES + (33 + 128) * 8);
+        assert_eq!(b, 173_015_040 + 134_217_728 + 1288);
+    }
+
+    #[test]
+    fn row_addresses_follow_the_slot_major_layout() {
+        // page 2, slot 3 of 5, K, group 0, offset 0
+        assert_eq!(row_elems(5, 2, 3, 0, 0, 0), ((3 * 5 + 2) * 2 * NKV) * (KV_BLK * HD));
+        assert_eq!(row_elems(5, 2, 3, 1, 0, 0), ((3 * 5 + 2) * 2 * NKV + NKV) * (KV_BLK * HD));
+        assert_eq!(row_elems(5, 2, 3, 0, 7, 31), ((3 * 5 + 2) * 2 * NKV + 7) * (KV_BLK * HD) + 31 * HD);
+    }
+}

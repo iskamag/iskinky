@@ -6,7 +6,7 @@ with the concrete code paths; this file is the dependency/status map.
 | # | plan | status | depends on | doc |
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | in progress | - | branch `fp16-wo` |
-| 2 | paged KV foundation | design done, next | - | [paged-kv.md](paged-kv.md) |
+| 2 | paged KV foundation | phase 0+1 on branch `paged-kv`, phase 2 next | - | [paged-kv.md](paged-kv.md) |
 | 3 | multi-stream serving | planned | 2 | [parallelism.md](parallelism.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
@@ -27,7 +27,7 @@ is a real win; clean up the remaining `wo`/small-GEMM shapes.
 - Notes: 0.33% of values are fp16 subnormals; gate with KLD, do not silently flush. `wo` is the
   remaining decode outlier; split-K over a pre-quantised activation is the untried path.
 
-## 2. Paged KV foundation (next)
+## 2. Paged KV foundation (phase 0+1 implemented, phase 2 next)
 
 Goal: replace the dense position rings with a page table + refcounted 32-token pages, without
 changing single-stream output.

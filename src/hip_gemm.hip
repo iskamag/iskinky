@@ -1673,3 +1673,7 @@ extern "C" __global__ void __launch_bounds__(DQPT) k_moe_down_q(void * __b0, voi
         }
     }
 }
+
+// paged K/V foundation (docs/paged-kv.md): paged decode attention and dense->paged ingest.
+// Hand-written like hip_attn.hip; included here so it sees the generated structs and helpers.
+#include "hip_paged.hip"
