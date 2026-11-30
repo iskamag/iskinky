@@ -27,6 +27,8 @@ Assert `rope.dimension_count == 0` before enabling sharing.
 
 ## Multi-stream serving
 
+Design: [multi-stream.md](multi-stream.md).
+
 - Per-sequence `SeqSlot` with its own page table, conv seam and position; one global page pool.
 - Scheduler: admission, chunked prefill, decode round-robin, eviction at page granularity. Start
   FCFS; preemption is expensive because full-slot pages cannot be reconstructed from a bounded

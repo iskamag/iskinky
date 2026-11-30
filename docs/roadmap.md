@@ -7,7 +7,7 @@ with the concrete code paths; this file is the dependency/status map.
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
 | 2 | paged KV foundation | phase 0+1+2 merged (opt-in), phase 3 next | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | planned | 2 | [parallelism.md](parallelism.md) |
+| 3 | multi-stream serving | design done, 3a next | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
 | 6 | loop-based speculative decoding | planned | 2 (verify path) | [specdec.md](specdec.md) |
@@ -53,7 +53,7 @@ scheduler.
   [engine.rs](../src/engine.rs).
 - Blockers: `BatchEngine` asserts `hgemm` on ROCm and its memory limit is HIP-wrong; write a
   separate paged batch path. Do not port the WMMA `_sg`/`_h` kernels.
-- Details: [parallelism.md](parallelism.md).
+- Design: [multi-stream.md](multi-stream.md). Background: [parallelism.md](parallelism.md).
 
 ## 4. Shared-KV agent swarms (SwarmEvolve)
 
