@@ -9,7 +9,8 @@
 //!     cargo test --release --test kv8_quality -- --ignored --nocapture
 //!
 //! `KV8Q_PAGED=1` adds the same comparison with `INK_PAGED_KV=1` on both sides (paged kv8 vs paged
-//! fp16). Two processes per pair: the fp16 engine has to be gone before the kv8 one is mapped.
+//! fp16). `KV8Q_STEPS=N` / `KV8Q_DOCS=N` widen the sample (default 24 / 2). Two processes per pair:
+//! the fp16 engine has to be gone before the kv8 one is mapped.
 
 use inkling::engine::Engine;
 use inkling::session::Session;
@@ -22,8 +23,10 @@ fn wiki() -> String {
     std::env::var("INK_WIKI").unwrap_or_else(|_| "/models/wikitext-2-raw/wiki.test.raw".into())
 }
 
-/// the two wikitext documents this test compares, truncated to a 1024-token context
+/// the first `KV8Q_DOCS` wikitext documents (default 2), each truncated to 512 tokens so the
+/// teacher-forced tail fits the 1024-token context
 fn docs(tk: &Tokenizer) -> Vec<Vec<u32>> {
+    let want: usize = std::env::var("KV8Q_DOCS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1);
     let text = std::fs::read_to_string(wiki()).expect("wikitext-2-raw: set INK_WIKI");
     let mut out = Vec::new();
     for line in text.lines() {
@@ -33,9 +36,9 @@ fn docs(tk: &Tokenizer) -> Vec<Vec<u32>> {
         if t.len() < 128 { continue; }
         t.truncate(512);
         out.push(t);
-        if out.len() == 2 { break; }
+        if out.len() == want { break; }
     }
-    assert_eq!(out.len(), 2, "two >=128-token wikitext lines");
+    assert_eq!(out.len(), want, "need {want} >=128-token wikitext lines");
     out
 }
 
@@ -49,9 +52,11 @@ fn collect(steps: usize, kv8: bool) -> Vec<Vec<f32>> {
     let tk = Tokenizer::load(&eng.g);
     let mut out: Vec<Vec<f32>> = Vec::new();
     for doc in docs(&tk) {
-        let k = doc.len() - steps;
+        let k = doc.len().checked_sub(steps).expect("KV8Q_STEPS must be smaller than the document");
         let mut s = Session::new(&eng, &tk);
         s.prefill(&doc[..k]);
+        // the prefill's headroom covers its own tail, not the teacher-forced steps after it
+        eng.reserve(doc.len() + 1, false);
         out.push(eng.logits().iter().map(|&x| cape(x, eng.softcap)).collect());
         for i in 0..steps {
             eng.set_tokens(s.n_past, &[doc[k + i]]);
@@ -79,21 +84,52 @@ fn load(path: &str) -> Vec<Vec<f32>> {
     (0..np).map(|_| (0..nv).map(|_| { let x = f32::from_le_bytes(b[o..o + 4].try_into().unwrap()); o += 4; x }).collect()).collect()
 }
 
-/// (KLD ref||test, KLD test||ref, max abs, argmax agreement) over every recorded position
+/// (KLD ref||test, KLD test||ref, max abs, argmax agreement) over every recorded position.
+/// The max-abs and worst-position KLD are diagnostics, not bounds: a tail logit can move without
+/// changing the distribution. KLD and the argmax agreement are what sampling and the greedy path see.
 fn score(reference: &[Vec<f32>], test: &[Vec<f32>]) -> (f64, f64, f32, usize) {
-    let (mut ab, mut ba, mut worst, mut agree) = (0f64, 0f64, 0f32, 0usize);
+    let (mut ab, mut ba, mut agree) = (0f64, 0f64, 0usize);
+    let (mut worst, mut worst_pos, mut worst_tok, mut worst_kld, mut worst_kld_pos) = (0f32, 0usize, 0usize, 0f64, 0usize);
+    let mut flips = Vec::new();
     let lse = |v: &[f32]| { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() };
-    for (r, t) in reference.iter().zip(test) {
+    let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+    let top2 = |v: &[f32]| {
+        let (mut i1, mut v1, mut i2, mut v2) = (0usize, f32::MIN, 0usize, f32::MIN);
+        for (i, &x) in v.iter().enumerate() {
+            if x > v1 { (i2, v2) = (i1, v1); (i1, v1) = (i, x); } else if x > v2 { (i2, v2) = (i, x); }
+        }
+        (i1, v1, i2, v2)
+    };
+    let prob = |v: &[f32], l: f32, i: usize| (v[i] - l).exp() as f64;
+    for (pi, (r, t)) in reference.iter().zip(test).enumerate() {
         let (lr, lt) = (lse(r), lse(t));
+        let mut pos_ab = 0f64;
         for i in 0..r.len() {
             let (pr, pt) = (r[i] - lr, t[i] - lt);
             let (xr, xt) = (pr.exp(), pt.exp());
-            if xr > 0.0 { ab += (xr as f64) * (pr - pt) as f64; }
+            if xr > 0.0 { let d = (xr as f64) * (pr - pt) as f64; ab += d; pos_ab += d; }
             if xt > 0.0 { ba += (xt as f64) * (pt - pr) as f64; }
-            worst = worst.max((r[i] - t[i]).abs());
+            let d = (r[i] - t[i]).abs();
+            if d > worst { worst = d; worst_pos = pi; worst_tok = i; }
         }
-        let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
-        if am(r) == am(t) { agree += 1; }
+        if pos_ab > worst_kld { worst_kld = pos_ab; worst_kld_pos = pi; }
+        let (ar, at) = (am(r), am(t));
+        if ar == at { agree += 1; } else { flips.push(pi); }
+    }
+    println!("  max abs logit difference = {worst:e} at position {worst_pos} token {worst_tok} \
+              (p fp16 {:.3e}, kv8 {:.3e})",
+             prob(&reference[worst_pos], lse(&reference[worst_pos]), worst_tok),
+             prob(&test[worst_pos], lse(&test[worst_pos]), worst_tok));
+    println!("  worst per-position KLD(fp16 || kv8) = {worst_kld:.6} at position {worst_kld_pos}");
+    for &pi in flips.iter().take(4) {
+        let (r1, r1v, r2, r2v) = top2(&reference[pi]);
+        let (t1, t1v, t2, t2v) = top2(&test[pi]);
+        let (lr, lt) = (lse(&reference[pi]), lse(&test[pi]));
+        println!("  argmax flip at position {pi}: fp16 token {r1} (logit {r1v:.4}, p {:.4}) \
+                  runner-up {r2} ({r2v:.4}, p {:.4}) | kv8 token {t1} ({t1v:.4}, p {:.4}) \
+                  runner-up {t2} ({t2v:.4}, p {:.4})",
+                 prob(&reference[pi], lr, r1), prob(&reference[pi], lr, r2),
+                 prob(&test[pi], lt, t1), prob(&test[pi], lt, t2));
     }
     (ab / reference.len() as f64, ba / reference.len() as f64, worst, agree)
 }
@@ -128,8 +164,8 @@ fn pair(tag: &str, steps: usize, paged: bool, path: &str) {
         println!("  KLD(kv8 || fp16) = {ba:.6}");
         println!("  max abs logit difference = {worst:e}");
         println!("  argmax agreement = {agree}/{}", logits.len());
-        // measured margins: dense kv8 is ~0.002 KLD with every argmax equal, paged kv8 the same; the
-        // bounds are wide enough not to be a quality target and tight enough to catch a broken scale
+        // regression bounds, not a quality target: far from the measured KLD and argmax agreement, but
+        // tight enough to catch a broken scale or a wrong row
         assert!(ab < 0.02 && ba < 0.02, "{tag}: kv8 KLD {ab:.4}/{ba:.4} exceeds the regression bound");
         assert!(agree * 100 >= logits.len() * 95, "{tag}: argmax agreement {agree}/{} below 95%", logits.len());
     }

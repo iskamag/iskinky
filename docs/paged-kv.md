@@ -85,7 +85,7 @@ ring on slot 3 and the pool on slot 8, with the table on slot 9 (the old ingest 
 - `k_page_ingest` -- dense ring <-> page rows over a slot range: sliding-window window commit and
   refresh after decode, plus tests. `k_kvcopy_paged` / `k_page_copy` / `k_pt_set` -- one-row
   relocation, page copy (COW, prefix pinning, disk paste) and one page-table entry. Raw byte copies
-  for kv8/KV4 records; never re-quantize on copy.
+  for kv8 records; never re-quantize on copy.
 
 Reuse: `k_attn_d`, `k_attn_b`, `k_kvprep_b`, `k_state_upd`, `k_postconv_b`, `k_loopcd_cs`,
 `k_mv`/`k_moe_*`/`k_gemm*`. Do **not** port the Metal WMMA/`_sg`/`_h` kernels; shared prefix pages
@@ -165,7 +165,8 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
 ## Blockers / gotchas
 
 - **`--kv8` and `--kv-disk` stay separate**: the disk tier is fp16-only and refuses an 8-bit cache.
-  `Session::resume` and the dev tools that read the fp16 cache also fail closed under `--kv8`.
+  The dev tools that read the fp16 cache fail closed under `--kv8`; `Session::resume` is
+  width-agnostic because it trusts the in-process cache.
 - `BatchEngine::try_new` asserts `eng.hgemm` (false on ROCm) and its `safe_mem_limit` returns the
   floor on HIP; write a separate paged path.
 - Memory with a 512 MiB reserve: the paged pool plus the fixed window ring fits 16K fp16

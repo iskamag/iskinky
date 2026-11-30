@@ -124,11 +124,22 @@ extern "C" __global__ void k_attn_b_ref_k(void * __b0, void * __b1, void * __b2,
 
 struct Case { uint T, p0, window, cap, kpos0; const char * what; };
 
+#ifdef KV8
+// host-side decode of a kv8 record: the scale code is the low bit of the first eight bytes
+static uint host_kv_code(const kv_t * row) {
+    uint c = 0;
+    for (uint i = 0; i < 8; i++) c |= ((uint) ((const uchar *) row)[i] & 1u) << (7 - i);
+    return c;
+}
+static float host_kv_scale(uint c) { return (float) (8u + (c & 7u)) * ldexpf(1.0f, (int) (c >> 3) - 20); }
+#endif
+
 // everything the kernel reads, laid out the way the engine lays it out
 struct Fixture {
     uint T, cap, kpos0;
     std::vector<float> A;        // q rows, rel rows, sinks, gates, outputs
-    std::vector<h16> KV;         // [k_base | v_base] each NKV * cap * HD halves
+    std::vector<kv_t> KV;        // [k_base | v_base] each NKV * cap * HD cache elements
+    std::vector<h16> KVref;      // the same rows as the kernels' staging reads them (double reference)
     std::vector<float> PB;       // relative-bias table: EXT * NREL floats
     AttnBArgs a;
     size_t qp_off, rp_off, sink_off, gate_off, out_off, k_base, v_base;
@@ -145,8 +156,29 @@ struct Fixture {
         for (size_t i = 0; i < (size_t) T * NH; i++) A[sink_off + i] = frnd();
         for (size_t i = 0; i < (size_t) T * NH * HD; i++) A[gate_off + i] = frnd();
         k_base = 0; v_base = (size_t) NKV * cap * HD;
-        KV.assign(2 * v_base, (h16) 0);
+        KV.assign(2 * v_base, (kv_t) 0);
+#ifdef KV8
+        // valid records: int8 payload, sane in-row scale code (0.0625 .. 0.117)
+        for (size_t row = 0; row < KV.size() / HD; row++) {
+            kv_t * r = KV.data() + row * HD;
+            for (uint d = 0; d < HD; d++) r[d] = (kv_t) ((int) (rnd() % 254u) - 127);
+            const uint c = 104 + (uint) (row % 8);
+            for (uint i = 0; i < 8; i++) r[i] = (kv_t) ((r[i] & ~1) | ((c >> (7 - i)) & 1u));
+        }
+#else
         for (size_t i = 0; i < KV.size(); i++) KV[i] = (h16) (2.0f * frnd());
+#endif
+        KVref.assign(KV.size(), (h16) 0);
+        for (size_t row = 0; row < KV.size() / HD; row++) {
+            const kv_t * r = KV.data() + row * HD;
+            h16 * rr = KVref.data() + row * HD;
+#ifdef KV8
+            const float s = host_kv_scale(host_kv_code(r));
+            for (uint d = 0; d < HD; d++) rr[d] = (h16) ((float) (int) r[d] * s);
+#else
+            for (uint d = 0; d < HD; d++) rr[d] = (h16) r[d];
+#endif
+        }
         PB.assign((size_t) EXT * NREL, 0.0f);
         for (size_t i = 0; i < PB.size(); i++) PB[i] = 0.5f * frnd();
         a = AttnBArgs{};
@@ -173,7 +205,7 @@ static void ref_attn(const Fixture & F, std::vector<double> & out) {
             double m = 0.0;
             for (uint kp = klo; kp <= qp; kp++) {
                 const size_t idx = (size_t) ((int) kp - F.a.kpos0);
-                const h16 * krow = &F.KV[F.k_base + ((size_t) g * F.cap + idx) * HD];
+                const h16 * krow = &F.KVref[F.k_base + ((size_t) g * F.cap + idx) * HD];
                 double acc = 0.0;
                 for (uint d = 0; d < HD; d++) acc += q[d] * (double) krow[d];
                 const uint dist = qp - kp;
@@ -185,7 +217,7 @@ static void ref_attn(const Fixture & F, std::vector<double> & out) {
             double l = exp(-m);
             for (uint kp = klo; kp <= qp; kp++) {
                 const size_t idx = (size_t) ((int) kp - F.a.kpos0);
-                const h16 * vrow = &F.KV[F.v_base + ((size_t) g * F.cap + idx) * HD];
+                const h16 * vrow = &F.KVref[F.v_base + ((size_t) g * F.cap + idx) * HD];
                 const double p = exp(s[kp - klo] - m);
                 l += p;
                 for (uint d = 0; d < HD; d++) o[d] += p * (double) vrow[d];
@@ -248,9 +280,9 @@ static bool test_case(const Case & c) {
 
     void * PBd = dev_alloc(F.PB.size() * 4);
     void * Ad = dev_alloc(F.A.size() * 4);
-    void * KVd = dev_alloc(F.KV.size() * 2);
+    void * KVd = dev_alloc(F.KV.size() * sizeof(kv_t));
     hipMemcpy(PBd, F.PB.data(), F.PB.size() * 4, hipMemcpyHostToDevice);
-    hipMemcpy(KVd, F.KV.data(), F.KV.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(KVd, F.KV.data(), F.KV.size() * sizeof(kv_t), hipMemcpyHostToDevice);
     hipFunction_t fnew = fn((const void *) k_attn_b), fold = fn((const void *) k_attn_b_ref_k);
     void * a_dev = dev_alloc(sizeof(AttnBArgs));
     hipMemcpy(a_dev, &F.a, sizeof(AttnBArgs), hipMemcpyHostToDevice);
@@ -271,14 +303,20 @@ static bool test_case(const Case & c) {
     bool ok = true;
     // the two kernels sum in different orders (fp16 pairs in the dot, a shuffle tree for the row sums),
     // so they agree to fp32 reassociation, not bit for bit; both are held to the double reference below
-    ok &= report("new vs the kernel it replaces", rel_max(newout, oldout, n, F.out_off), 1e-5);
-#ifndef KV8
+#ifdef KV8
+    // kv8 stages int8 * a row scale: this fixture's ~8-15 magnitude makes the fp16 dot's reassociation
+    // ~3e-5 relative, which the old kernel also shows against the double reference. Bit-exact kv8
+    // coverage is in pagedtest.hip.
+    const double limit = 5e-5;
+#else
+    const double limit = 1e-5;
+#endif
+    ok &= report("new vs the kernel it replaces", rel_max(newout, oldout, n, F.out_off), limit);
     std::vector<double> ref;
     ref_attn(F, ref);
-    ok &= report("old vs double-precision reference", rel_max(oldout, ref, n, F.out_off), 1e-5);
-    ok &= report("new vs double-precision reference", rel_max(newout, ref, n, F.out_off), 1e-5);
+    ok &= report("old vs double-precision reference", rel_max(oldout, ref, n, F.out_off), limit);
+    ok &= report("new vs double-precision reference", rel_max(newout, ref, n, F.out_off), limit);
     if (getenv("ATTN_DIAG")) diag_map(F, newout, ref);
-#endif
     // the same argmax inside every output row: the discrete quantity the gates ride on
     uint diff = 0, rows = 0;
     for (uint t = 0; t < F.T; t++) for (uint H = 0; H < NH; H++) {
@@ -299,11 +337,11 @@ static bool test_case(const Case & c) {
 static void speed(uint T) {
     Case c{T, 0, 0, T + 64, 0, "timing"};
     Fixture F(c);
-    void * PBd = dev_alloc(F.PB.size() * 4), * Ad = dev_alloc(F.A.size() * 4), * KVd = dev_alloc(F.KV.size() * 2);
+    void * PBd = dev_alloc(F.PB.size() * 4), * Ad = dev_alloc(F.A.size() * 4), * KVd = dev_alloc(F.KV.size() * sizeof(kv_t));
     void * a_dev = dev_alloc(sizeof(AttnBArgs));
     hipMemcpy(PBd, F.PB.data(), F.PB.size() * 4, hipMemcpyHostToDevice);
     hipMemcpy(Ad, F.A.data(), F.A.size() * 4, hipMemcpyHostToDevice);
-    hipMemcpy(KVd, F.KV.data(), F.KV.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(KVd, F.KV.data(), F.KV.size() * sizeof(kv_t), hipMemcpyHostToDevice);
     hipMemcpy(a_dev, &F.a, sizeof(AttnBArgs), hipMemcpyHostToDevice);
     void * zero = nullptr;
     void * aa[6] = {&zero, &PBd, &Ad, &KVd, &zero, &a_dev};

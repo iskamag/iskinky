@@ -72,9 +72,10 @@ A K/V row is `HD` int8s with a per-(group, position) scale packed into the low b
 eight bytes (`kv_code`/`kv_scale`/`kv_quant` in the generated kernels), so it is half the fp16 cache and
 still one self-contained record: copy, relocate and page-share are whole-row byte copies. The flag is
 opt-in and lossy; the fp16 path is untouched, `--kv8` is not the default and 4-bit activations are not
-involved. `--kv-disk`, `Session::resume` and the dev tools that read fp16 rows refuse it rather than
-read the wrong width. Quality (KLD, max-abs, argmax) against fp16 is measured by
-`tests/kv8_quality.rs` and the gate text is checked in both modes.
+involved. `--kv-disk` and the dev tools that read fp16 rows refuse it rather than read the wrong
+width; `Session::resume` is width-agnostic because it trusts the in-process cache. Quality (KLD,
+max-abs, argmax) against fp16 is measured by `tests/kv8_quality.rs` and the gate text is checked in
+both modes.
 
 ## Hand-written kernels and the generator
 
