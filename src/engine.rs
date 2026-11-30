@@ -1949,7 +1949,7 @@ impl Engine {
             // rows per wave (hip_dec.hip): a Q8_0 segment stages its activation vector as int8 once per
             // workgroup, so it wants more rows per wave than the Q4_K segments; a short segment wants enough
             // workgroups to fill the card. All measured on the IQ4_XS file (4 wins over 2 and 8).
-            let nr: u32 = if strict { 0 }
+            let nr: u32 = if strict { 8 }
                 else if s.wtype == T_Q8_0 || s.wtype == T_BF16 { 4 }
                 else if s.nrows >= 16384 { 8 }
                 else { 2 };
