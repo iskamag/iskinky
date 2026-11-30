@@ -63,6 +63,9 @@ hand-written in `src/hip_gemm.hip`, which the generator never touches.
 
 ## Flags
 
-Keep: `INK_CHECK`, `INK_CHUNK`, `INK_VRAM_RESERVE`, `INK_STRICT_PARITY`, `INK_SKIP`, `INK_KERNELS`. Opt-in and
-not defaults: `INK_DN_I8=1` (int8-staged IQ4_NL down, decode-only, +2 tok/s, ~3.2e-3 activation error) and
-`INK_PF_Q8=1` (fused int8 prefill GEMM, correct but 2.3x slower in situ, not gate-safe: parked).
+`src/` reads 18 `INK_*` names. Configuration: `INK_CHECK`, `INK_CHUNK`, `INK_VRAM_RESERVE`,
+`INK_STRICT_PARITY` (exact fp32 down activations, committed decode geometry, exact prefill attention),
+`INK_SKIP`, `INK_KERNELS`, `INK_KERNELS_SO`, `INK_CPU_MOE`, `INK_CPU_MOE_THREADS`, and the two prefill
+reference levels `INK_PF_F16` / `INK_PF_LEGACY`. Probes: `INK_DUMP_LOGITS`, `INK_DUMP_TOKENS`. The five
+`src/kv256k.rs` switches (`INK_DUO_HEADS`, `INK_E2E_N`, `INK_KV256K_NO_CHUNK_TOPK`, `INK_KV256K_NO_MV`,
+`INK_PAGE_TOKS`) gate the 256K-context commands, which do not run in the ROCm build.
