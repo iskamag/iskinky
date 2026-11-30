@@ -23,7 +23,11 @@ different policies.
 
 NoPE is what makes sharing cheap: K/V rows carry no position, so a raw page copy is
 position-correct; relative bias and tau are recomputed at attention time from logical positions.
-Assert `rope.dimension_count == 0` before enabling sharing.
+A full-attention page can therefore be reused at any logical position and in any order, and one
+table can be assembled from pages of different sources: only the 40 SWA slots (the window) and the
+3-tap conv seam depend on order. Prefix sharing never needs a common prefix in the full slots, and
+SCR only has to relocate the SWA window and repair the seam. Assert `rope.dimension_count == 0`
+before enabling sharing.
 
 ## Multi-stream serving
 
@@ -85,16 +89,22 @@ tokens, so tens of agents fit. Compression and/or host KV are needed for larger 
 SCR (Context Language Models, arXiv:2609.37725, §4.3/Appendix B) keeps the suffix that survives a
 context edit and prefills only the inserted/replaced span.
 
+Because the 8 full-attention slots' pages are position-free, SCR's work there is a page-table edit:
+the suffix's full-slot pages can be kept in place or mapped to any new logical position, in any
+order, and a "prefix" does not have to be a prefix. Only the 40 SWA slots' window and the conv
+seam are order-sensitive.
+
 - NoPE removes the paper's key re-rotation step; relocation is a page-table update.
 - Same-length replacement needs no relocation: keep the pages, recompute the replaced span, keep
   the suffix.
 - Length-changing edits: remap suffix pages to new logical positions; relative bias/tau follow the
-  new positions automatically.
+  new positions automatically. The full-slot pages need no copy; only the SWA window is rebuilt.
 - Bound the number of relocated spans (start K=6), as in the paper.
 - Conv seam: restore the per-page seam; a repair window W=3 makes the conv exact. W=16/32/64 is a
   quality heuristic for attention drift after a different prefix, gated by KLD/argmax.
-- Prefix sharing (same tokens, same prefix) is bit-exact; suffix reuse after a different prefix is
-  approximate.
+- Prefix sharing is bit-exact in the full slots for any shared page set; the SWA slots are exact
+  only for a common token window. Suffix reuse after a different prefix is approximate in the SWA
+  slots, gated by KLD/argmax.
 
 Sources: paged KV (plan 2); conv kernels `k_kvprep_b`/`k_state_upd` in
 [kernels.hip](../src/kernels.hip); CS snapshot in [hip_dec.hip](../src/hip_dec.hip); page

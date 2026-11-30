@@ -1,7 +1,7 @@
 # Multi-stream serving -- Phase 3 design
 
-Status: design. Phase 3a (per-sequence state, B=1) is the first implementation step. Builds on the
-merged paged-KV foundation (`docs/paged-kv.md`).
+Status: Phase 3a (per-sequence state) merged; Phase 3a' (drop the dense SWA prefill ring) is next.
+Builds on the merged paged-KV foundation (`docs/paged-kv.md`).
 
 ## Goal
 
@@ -34,12 +34,13 @@ pub struct PagedKv {
 pub struct SeqSlot {
     pub swa: PageTable, pub full: PageTable,
     pub n_pos: usize,
-    pub cs: u32,                     // index into the CS pool
+    pub cs: usize,                   // index into the CS pool
 }
 ```
 
-- `PagedKv::new(gpu, ctx, n_swa_pages, n_full_pages, n_seqs)`; page counts come from the budget,
-  not the context. `seq(s)` keeps B=1 call sites simple.
+- `PagedKv::new(gpu, max_ctx, n_swa_slots, n_full_slots, n_seqs, kvb)` allocates one page set and
+  one page-table pair per sequence. 3a sizes the pools from the context (a scheduler later replaces
+  this with a page budget); `seqs[s]` is the per-stream state and B=1 reads `seqs[0]`.
 - **Conv state stays AoS**: `[seq][slot][NCH][3]`; `cs_off = seq*CS_SEQ_ELEMS + slot*NCH*3`.
   All existing kernels take `cs_off`; B=1 is offset 0. Do not port the Metal SoA/CS-ring kernels;
   zeroing a new sequence is one `hipMemset` of 3.66 MiB.
@@ -51,8 +52,9 @@ pub struct SeqSlot {
 
 ## Allocator, admission, memory
 
-- Allocate pools once at load from a page budget: `budget = free_after_weights - act - reserve`,
-  split between SWA (5 MiB/page across 40 slots) and full (1 MiB/page across 8 slots).
+- Allocate pools once at load. 3a charges `streams *` the context's pages in `weight_budget`;
+  3c replaces that with a page budget: `budget = free_after_weights - act - reserve`, split
+  between SWA (5 MiB/page across 40 slots) and full (1 MiB/page across 8 slots).
   Knobs: `INK_PAGE_MIB`, `INK_PAGE_SPLIT`; 512 MiB reserve on the dev card.
 - Demand per sequence: `full = ceil(L/32)`, `swa = min(SWA_LEN, ceil(L/32)+1)`.
 - **No overcommit**: admit only if `free_pages >= pages_needed(prompt+max_new)`; reject otherwise.
@@ -96,8 +98,9 @@ One GPU stream, host-side loop. States `Queued -> Prefilling -> Decoding -> Done
 New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats`.
 - `inkling batch-paged -b N --prompts file -n ...` for synthetic multi-stream benchmarking.
 - `inkling serve-paged --port ...` for HTTP; reuse the server, no persona adapter.
-- Engine grows `load_with_opts(path, LoadOpts{max_ctx, kv8, streams, page_pages})`; existing
-  `load`/`load_with` delegate with `streams = 1`, so `run`/`bench`/`chat` are unchanged.
+- `Engine::load_with_opts(path, LoadOpts{max_ctx, kv8, streams})`; existing `load`/`load_with`
+  delegate with `streams = 1`, so `run`/`bench`/`chat` are unchanged. A page-budget knob joins
+  `LoadOpts` with the scheduler (3c).
 - Do not reuse `BatchEngine`; do not route single-stream commands through the scheduler.
 
 ## Tests
@@ -114,9 +117,12 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats`.
 
 ## Phases
 
-1. **3a** -- per-sequence state, B=1, no behavior change: `PagedKv.seqs`, `SeqSlot.n_pos/cs`,
-  seq-indexed `prepare*`, `Engine::load_with_opts(streams)`, `cs_off(seq,slot)`, `Session` carries
-  a stream id. No new kernels. Acceptance: existing bit-exact tests and bytes unchanged at B=1.
+1. **3a** -- merged. Per-sequence state, B=1, no behavior change: `PagedKv.seqs`,
+  `SeqSlot.n_pos/cs`, seq-indexed `prepare*`, `Engine::load_with_opts(streams)`,
+  `cs_off(seq,slot)`, `Session::with_stream`. No new kernels. Existing bit-exact tests and the
+  B=1 byte accounting are unchanged; `tests/paged_streams.rs` runs two streams on one engine.
+  The activation arena and the logits buffer are still shared: a caller serializes one stream's
+  prefill or decode step at a time (3b's batch path is what makes steps concurrent).
 2. **3a'** -- drop the dense SWA prefill ring; extend the SWA table and run SWA prefill page-direct
   with the existing paged attention kernel. Acceptance: prefill bit-exact at 1K/4K/8K, chunks
   256/1024; decode bit-exact; pool bytes drop by the ring.
