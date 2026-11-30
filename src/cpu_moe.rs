@@ -49,20 +49,6 @@ extern "C" {
     fn hipStreamSynchronize(s: crate::hip::Stream) -> i32;
 }
 
-// ------------------------------------------------------------------------------------ statistics (ms)
-
-pub static CPU_NS: AtomicU64 = AtomicU64::new(0);
-pub static GU_NS: AtomicU64 = AtomicU64::new(0); // slowest gate/up share
-pub static DN_NS: AtomicU64 = AtomicU64::new(0); // slowest down share
-pub static WAIT_NS: AtomicU64 = AtomicU64::new(0); // main waiting for the workers
-pub static IO_NS: AtomicU64 = AtomicU64::new(0);
-pub static COPY_NS: AtomicU64 = AtomicU64::new(0);
-pub static SYNC_NS: AtomicU64 = AtomicU64::new(0);
-pub static CALLS: AtomicU64 = AtomicU64::new(0);
-static WANT_STATS: AtomicBool = AtomicBool::new(false);
-
-fn stats_on() -> bool { WANT_STATS.load(Ordering::Relaxed) }
-
 /// Physical cores (Linux `/proc/cpuinfo`: `cpu cores` per socket, one socket assumed), falling back to
 /// the logical count when the file is not readable.
 fn physical_cores() -> usize {
@@ -652,12 +638,8 @@ impl Pool {
             self.cv.notify_all();
         }
         run_share(self, 0, job);
-        let tw = std::time::Instant::now();
         while self.done.load(Ordering::Acquire) < self.workers {
             std::hint::spin_loop();
-        }
-        if stats_on() {
-            WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if self.failed.swap(false, Ordering::Relaxed) {
             panic!("cpu_moe: a worker thread panicked (see the panic message above)");
@@ -680,7 +662,6 @@ impl Drop for Pool {
 /// Worker `id` of `n`: gate/up + SiTU for its share of the (expert, row) pairs, then the down rows.
 fn run_share(pool: &Pool, id: usize, job: Job) {
     let n = job.nthreads;
-    let ta = std::time::Instant::now();
     unsafe {
         let j = &job;
         // ---- phase 1: gate/up rows and SiTU. A share is a whole number of 32-value blocks so the
@@ -693,15 +674,10 @@ fn run_share(pool: &Pool, id: usize, job: Job) {
             if b0 < b1 {
                 gu_share(j, b0, b1);
             }
-            if stats_on() {
-                let ns = ta.elapsed().as_nanos() as u64;
-                GU_NS.fetch_max(ns, Ordering::Relaxed);
-            }
         }
         if job.phase == Phase::Both {
             pool.barrier(n);
         }
-        let tb = std::time::Instant::now();
         // ---- phase 2: down rows, each summing the weighted contribution of all TOPK experts
         if job.phase != Phase::Gu {
             let per_r = E.div_ceil(n);
@@ -710,10 +686,6 @@ fn run_share(pool: &Pool, id: usize, job: Job) {
             if r0 < r1 {
                 down_share(j, r0, r1);
             }
-        }
-        if stats_on() {
-            let ns = tb.elapsed().as_nanos() as u64;
-            DN_NS.fetch_max(ns, Ordering::Relaxed);
         }
     }
 }
@@ -776,20 +748,6 @@ pub enum Mode {
     All,
 }
 
-/// What to do with a layer that has only one of its two expert tensors in host RAM.
-///
-/// Splitting such a layer across both engines (host half here, the other half on the GPU) measured
-/// ~+1.5 tok/s, but it has to issue the k_moe_down dispatch itself, and that geometry now depends on
-/// `MoeArgs::pad[0]` / `strict_parity` in `Engine::layer`. Two sources for one launch is how a tree ends
-/// up 20x slow, so it is not here: this module issues no GPU expert dispatch of its own.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Partial {
-    /// leave that layer on the GPU (default: exactly the behaviour before this was added)
-    Off,
-    /// run its whole FFN here, after copying the missing tensor to host RAM at load (~380 MiB, one tensor)
-    Adopt,
-}
-
 /// Which halves of a layer's expert FFN the CPU can take (see `CpuMoe::sides`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoeSide {
@@ -806,8 +764,6 @@ pub struct CpuMoe {
     host: (usize, usize), // pinned host weight range
     /// (gu, dn) device address pair -> (gu, dn) host copy, for `Mode::All`
     copies: Vec<((u64, u64), (usize, usize))>,
-    /// pinned host copies of adopted expert tensors (kept alive and unswappable for the whole run)
-    adopted: Vec<crate::hip::Buf>,
     /// pinned staging: the FFN input, the 2*TOPK selection words, the result, and the intermediate
     stage: [crate::hip::Buf; 4],
     xh: Vec<f32>,
@@ -821,12 +777,6 @@ pub struct CpuMoe {
     actq: Vec<i8>,
     /// the activation arena of the current call (device pointer, set by each entry point)
     arena: *mut std::ffi::c_void,
-    /// how to treat a layer whose only one expert tensor is host-resident:
-    /// `INK_CPU_MOE_PARTIAL=0` leaves it to the GPU, `=half` splits the FFN across both engines (faster,
-    /// but the GPU half is a copy of the dispatch in `Engine::layer`, so it must follow that geometry),
-    /// unset copies the missing tensor into host RAM at load and runs the whole FFN here.
-    partial: Partial,
-    ran: u64,
 }
 
 impl CpuMoe {
@@ -853,7 +803,6 @@ impl CpuMoe {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or_else(|| physical_cores().min(4))
             .clamp(1, 32);
-        WANT_STATS.store(std::env::var("INK_CPU_MOE_TIME").is_ok(), Ordering::Relaxed);
         // the workers borrow the pool through a stable address, so it lives in its own allocation
         let mut pool = Box::new(Pool::new(nthreads - 1));
         pool.start();
@@ -863,7 +812,6 @@ impl CpuMoe {
             mode,
             host: (host_base as usize, host_bytes),
             copies: Vec::new(),
-            adopted: Vec::new(),
             stage: [gpu.buffer_host(E * 4), gpu.buffer_host(2 * TOPK * 4), gpu.buffer_host(E * 4), gpu.buffer_host(TOPK * FF * 4)],
             xh: vec![0.0; E],
             selh: vec![0.0; 2 * TOPK],
@@ -875,13 +823,6 @@ impl CpuMoe {
             actd: vec![0.0; TOPK * FF / QK8],
             actq: vec![0; TOPK * FF],
             arena: std::ptr::null_mut(),
-            // Off by default: a half-tiered layer is worth ~1.5 tok/s in the `half` split, and the
-            // whole-FFN `adopt` variant measured a wash, so neither belongs in the default path.
-            partial: match std::env::var("INK_CPU_MOE_PARTIAL").ok().as_deref() {
-                Some("adopt") => Partial::Adopt,
-                _ => Partial::Off,
-            },
-            ran: 0,
         })
     }
 
@@ -907,12 +848,11 @@ impl CpuMoe {
         None
     }
 
-    /// Which halves of a layer's expert FFN this branch can do. The tier holds whole tensors, so a layer
-    /// can end up with only one of `gu`/`dn` on the host; that half is still better computed here than
-    /// pulled over PCIe by a kernel.
+    /// Which halves of a layer's expert FFN this branch can do: only a layer with both expert tensors in
+    /// host RAM runs here, and it then runs whole (this module issues no GPU expert dispatch).
     pub fn sides(&self, gu: u64, dn: u64) -> MoeSide {
-        match (self.host_ptr(gu), self.host_ptr(dn), self.partial) {
-            (Some(_), Some(_), _) => MoeSide::Both,
+        match (self.host_ptr(gu), self.host_ptr(dn)) {
+            (Some(_), Some(_)) => MoeSide::Both,
             _ => MoeSide::None,
         }
     }
@@ -922,45 +862,6 @@ impl CpuMoe {
         match (self.host_ptr(gu), self.host_ptr(dn)) {
             (Some(g), Some(d)) => Some((g, d)),
             _ => None,
-        }
-    }
-
-    /// Make a half-tiered layer whole: for every layer with exactly one expert tensor in host RAM, copy
-    /// the other one into host RAM too (once, at load) and register the pair, so the layer's FFN runs
-    /// entirely on the CPU. `tensors` is `(gu, dn, whole gu bytes, whole dn bytes)`.
-    pub fn adopt_partial(&mut self, gpu: &crate::hip::Gpu, tensors: &[(u64, u64, usize, usize)], stream: crate::hip::Stream) {
-        if self.partial != Partial::Adopt || self.mode == Mode::Off {
-            return;
-        }
-        let t0 = std::time::Instant::now();
-        let mut bytes = 0usize;
-        let mut layers = 0usize;
-        for &(g, d, gb, db) in tensors {
-            let (hg, hd) = (self.host_ptr(g), self.host_ptr(d));
-            let (src, len, is_gu) = match (hg, hd) {
-                (Some(_), Some(_)) | (None, None) => continue,
-                (None, Some(_)) => (g, gb, true),
-                (Some(_), None) => (d, db, false),
-            };
-            // pinned: pageable memory of this size can be swapped out, and the first pass over it then
-            // costs seconds (measured 8.7 s for one 380 MiB tensor on this box)
-            let buf = gpu.buffer_host(len.max(16));
-            unsafe {
-                chk_hip(hipMemcpyAsync(buf.dev_ptr(), src as *const std::ffi::c_void, len, D2H, stream), "cpu_moe adopt D2H");
-                chk_hip(hipStreamSynchronize(stream), "cpu_moe adopt sync");
-            }
-            let ptr = buf.dev_ptr() as usize;
-            let (gp, dp) = if is_gu { (ptr, self.host_ptr(d).unwrap()) } else { (self.host_ptr(g).unwrap(), ptr) };
-            self.copies.push(((g, d), (gp, dp)));
-            self.adopted.push(buf);
-            bytes += len;
-            layers += 1;
-        }
-        if layers > 0 {
-            eprintln!(
-                "[inkling] CPU MoE: adopted {} half-tiered layer(s), {:.2} GiB copied to host RAM in {:.0} ms",
-                layers, bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64() * 1e3
-            );
         }
     }
 
@@ -975,16 +876,10 @@ impl CpuMoe {
         let mut total = 0usize;
         let mut made: Vec<Vec<u8>> = Vec::new();
         let mut plan: Vec<(u64, u64, usize, usize)> = Vec::new();
-        let cap = std::env::var("INK_CPU_MOE_MAXL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-        let mut taken = 0usize;
         for &(g, d, gb, db) in tensors {
             if self.in_host(g) && self.in_host(d) {
                 continue; // already host-side
             }
-            if taken >= cap {
-                continue;
-            }
-            taken += 1;
             let mut v = vec![0u8; gb + db];
             plan.push((g, d, gb, db));
             total += gb + db;
@@ -1019,20 +914,11 @@ impl CpuMoe {
     /// Pageable destinations would make every copy cost ~0.4 ms (the driver stages them), so everything
     /// lands in pinned memory first and is memcpy'd from there.
     fn fetch(&mut self, stream: crate::hip::Stream, reqs: &[(u32, usize, usize)], dsts: &mut [&mut [f32]]) {
-        let t_io = std::time::Instant::now();
         unsafe {
             for &(off, words, slot) in reqs.iter() {
                 let src = (self.arena as *const u8).add(off as usize * 4) as *const std::ffi::c_void;
                 chk_hip(hipMemcpyAsync(self.stage[slot].dev_ptr(), src, words * 4, D2H, stream), "cpu_moe D2H");
             }
-        }
-        if stats_on() {
-            COPY_NS.fetch_add(t_io.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        }
-        let t_sync = std::time::Instant::now();
-        unsafe { chk_hip(hipStreamSynchronize(stream), "cpu_moe sync") };
-        if stats_on() {
-            SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         for (i, dst) in dsts.iter_mut().enumerate() {
             let slot = reqs[i].2;
@@ -1075,14 +961,8 @@ impl CpuMoe {
         self.xh = xh;
         self.selh = selh;
         unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
-        let t = std::time::Instant::now();
         let job = self.job(sel, w, gu, gu_row, 0, 0, true, beta, lbeta, Phase::Gu);
         self.pool.run(job);
-        if stats_on() {
-            CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-        self.ran += 1;
         &self.act
     }
 
@@ -1102,14 +982,8 @@ impl CpuMoe {
         for k in 0..TOPK {
             unsafe { quantize_q8_0(self.act.as_ptr().add(k * FF), FF / QK8, self.actd.as_mut_ptr().add(k * (FF / QK8)), self.actq.as_mut_ptr().add(k * FF)) };
         }
-        let t = std::time::Instant::now();
         let job = self.job(sel, w, 0, 0, dn, dn_row, dn_q8, 0.0, 0.0, Phase::Dn);
         self.pool.run(job);
-        if stats_on() {
-            CPU_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-        self.ran += 1;
         &self.y
     }
 
@@ -1139,58 +1013,10 @@ impl CpuMoe {
         let (sel, w) = split_sel(&selh);
         self.xh = xh;
         self.selh = selh;
-        let t_cpu = std::time::Instant::now();
         unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
         let job = self.job(sel, w, gu, gu_row, dn, dn_row, dn_q8, beta, lbeta, Phase::Both);
         self.pool.run(job);
-        if stats_on() {
-            CPU_NS.fetch_add(t_cpu.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
-        self.trace(x_off, sel_off, gu, gu_row, dn, dn_row, dn_q8, sel, w);
-        self.ran += 1;
         &self.y
-    }
-
-    /// `INK_CPU_MOE_TRACE=1`: the first few calls, with the routing and the value ranges.
-    #[allow(clippy::too_many_arguments)]
-    fn trace(&self, x_off: u32, sel_off: u32, gu: usize, gu_row: usize, dn: usize, dn_row: usize, dn_q8: bool, sel: [i32; TOPK], w: [f32; TOPK]) {
-        if std::env::var("INK_CPU_MOE_TRACE").is_err() || self.ran >= 4 {
-            return;
-        }
-        let bad = self.y.iter().filter(|v| !v.is_finite()).count();
-        let ymin = self.y.iter().cloned().fold(f32::INFINITY, f32::min);
-        let ymax = self.y.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let amin = self.act.iter().cloned().fold(f32::INFINITY, f32::min);
-        let amax = self.act.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        eprintln!(
-            "[cpu_moe] x_off={x_off} sel_off={sel_off} gu={gu:#x}/{gu_row} dn={dn:#x}/{dn_row}/q8={dn_q8}\n\
-             [cpu_moe]   sel={sel:?} w={w:?}\n\
-             [cpu_moe]   y {ymin:.4}..{ymax:.4} (nonfinite {bad}) act {amin:.4}..{amax:.4}"
-        );
-    }
-}
-
-impl Drop for CpuMoe {
-    fn drop(&mut self) {
-        if !stats_on() {
-            return;
-        }
-        let n = CALLS.load(Ordering::Relaxed).max(1);
-        let cpu = CPU_NS.load(Ordering::Relaxed) as f64 / 1e6;
-        let io = IO_NS.load(Ordering::Relaxed) as f64 / 1e6;
-        eprintln!(
-            "[inkling] CPU MoE: {} layer calls, {:.3} ms/call ({:.3} compute + {:.3} PCIe+sync), {} threads -> total {:.1} ms | slowest gate/up share {:.3} ms, down share {:.3} ms, main waits {:.3} ms/call",
-            n, (cpu + io) / n as f64, cpu / n as f64, io / n as f64, self.nthreads, cpu + io,
-            GU_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64,
-            DN_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64,
-            WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64
-        );
-        eprintln!(
-            "[inkling] CPU MoE: copy {:.3} ms/call, sync {:.3} ms/call",
-            COPY_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64,
-            SYNC_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64
-        );
     }
 }
 
@@ -1227,59 +1053,6 @@ unsafe fn chk_hip(e: i32, what: &str) {
     if e != 0 {
         panic!("cpu_moe: {what} failed ({e})");
     }
-}
-
-// ------------------------------------------------------------------------------------------ self-bench
-
-/// One-off micro-benchmark (INK_CPU_MOE_BENCH=1): separates memory bandwidth from row-dot throughput on
-/// this CPU, so a slow CPU branch can be attributed instead of guessed at.
-pub fn selfbench(gu: usize, gu_row: usize) {
-    let nb = gu_row / GU_BLOCK;
-    let rows = 2 * FF;
-    let bytes = rows * gu_row;
-    let t = std::time::Instant::now();
-    let mut sum = 0u64;
-    unsafe {
-        let p = gu as *const u8;
-        let mut i = 0;
-        while i + 8 <= bytes {
-            sum = sum.wrapping_add(std::ptr::read_unaligned(p.add(i) as *const u64));
-            i += 8;
-        }
-    }
-    let dt = t.elapsed().as_secs_f64();
-    println!("[bench] raw sequential read: {:.2} MB in {:.3} ms = {:.1} GB/s ({sum})", bytes as f64 / 1e6, dt * 1e3, bytes as f64 / dt / 1e9);
-
-    // the whole expert's gate/up rows: memory + compute, as the real branch runs it
-    let x: Vec<f32> = (0..E).map(|i| ((i % 17) as f32 - 8.0) / 8.0).collect();
-    let mut xd = vec![0.0f32; E / QK];
-    let mut xq = vec![0i8; E];
-    let mut xb = vec![0i16; E / 16];
-    unsafe { quantize_q8k(x.as_ptr(), E / QK, xd.as_mut_ptr(), xq.as_mut_ptr(), xb.as_mut_ptr()) };
-    let t = std::time::Instant::now();
-    let mut acc = 0.0f32;
-    unsafe {
-        let base = gu as *const u8;
-        for r in 0..rows {
-            acc += row_q4k_q8k(base.add(r * gu_row), nb, xd.as_ptr(), xq.as_ptr(), xb.as_ptr());
-        }
-    }
-    let dt = t.elapsed().as_secs_f64();
-    println!("[bench] {rows} Q4_K rows: {:.3} ms = {:.1} GB/s, {:.1} ns/row ({acc:.3})", dt * 1e3, bytes as f64 / dt / 1e9, dt * 1e9 / rows as f64);
-
-    // one row, over and over: L1-resident, compute only
-    let t = std::time::Instant::now();
-    let reps = 2000u32;
-    let mut acc2 = 0.0f32;
-    unsafe {
-        let base = gu as *const u8;
-        for _ in 0..reps {
-            acc2 += row_q4k_q8k(base, nb, xd.as_ptr(), xq.as_ptr(), xb.as_ptr());
-        }
-    }
-    let dt = t.elapsed().as_secs_f64();
-    println!("[bench] 1 Q4_K row x {reps}: {:.1} ns/row ({:.2} GMAC/s) ({acc2:.3})",
-        dt * 1e9 / reps as f64, (2304.0 * reps as f64 / dt / 1e9));
 }
 
 // ------------------------------------------------------------------------------------------------ tests
