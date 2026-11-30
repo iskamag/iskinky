@@ -177,6 +177,17 @@ impl Buf {
         let p = self.contents().as_ptr() as *const u8;
         unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }
     }
+    /// Blocking device -> host copy of one range, without disturbing the shadow. Dev tools and tests
+    /// only: a decode path reads the pinned token table instead.
+    pub fn read_range<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
+        let mut v: Vec<T> = Vec::with_capacity(n);
+        let bytes = n * std::mem::size_of::<T>();
+        unsafe {
+            chk(hipMemcpy(v.as_mut_ptr() as *mut c_void, (self.dev_ptr() as *const u8).add(byte_off) as *const c_void, bytes, HIP_MEMCPY_D2H), "read_range");
+            v.set_len(n);
+        }
+        v
+    }
 }
 
 impl Drop for Buf {
@@ -398,8 +409,9 @@ pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool, stre
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
-    // decode arena (~4.5 MiB) + batch arena (~250 B/token) + runtime overhead
-    let act = 8 << 20;
+    // decode arena (~4.5 MiB) + prefill arena (~250 B/token) + one batched-decode slice per stream
+    // (~4.4 MiB, engine.rs `batch_arena`) + runtime overhead
+    let act = (8 + 5 * streams.max(1)) << 20;
     let batch = chunk * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
     let budget = free.saturating_sub(kv + act + batch + reserve);

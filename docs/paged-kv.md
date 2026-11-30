@@ -133,6 +133,10 @@ does not wrap before its early queries read their keys. The dense scratch path i
   (1), `k_attn_paged_d` reads the row's in-row scale exactly as `k_attn_d` does, and every ingest,
   relocation and page copy is a whole-record byte copy.
 - `Engine::kv_bytes()` adds the paged pools and tables; `paged_bytes()` is the pool+table total.
+- Page tables are one buffer per step parity (`PagedKv.tables`), holding every sequence's tables of
+  both kinds at `[kind][seq][entry]`; `PageTable.off` is the sequence's stripe and `pt_stripe(kind)`
+  returns `(base, stride)`. The single-stream path binds its stripe (`Enc::buf` offset), and the
+  batched decode attention reaches stream `b`'s table as `base + b * stride` without a bind.
 - Phase 3a, per-sequence state: `PagedKv.seqs` holds one `SeqSlot` (`n_pos`, `cs`, page tables) per
   stream; `Engine::load_with_opts(LoadOpts { max_ctx, kv8, streams })` sizes the CS pool, token rows
   and page tables for `streams` sequences (pools are the context's page count times `streams`; the
@@ -150,12 +154,13 @@ does not wrap before its early queries read their keys. The dense scratch path i
 
 ## Tests
 
-    cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged pagedtest.hip && ./paged
+    cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged pagedtest.hip && LD_LIBRARY_PATH=/opt/rocm/lib ./paged
     hipcc -O3 -DKV8 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged_kv8 pagedtest.hip && ./paged_kv8
 
 `pagedtest.hip` checks addressing, `k_attn_paged_d` against `k_attn_d` bit for bit (nkeys around
 page and window boundaries, split counts 1..8, sliding-window and full tables up to 10K keys and the
-table fallback, the written K/V row), `k_kvprep_paged_b` and `k_attn_b_paged` against the dense
+table fallback, the written K/V row, the batched decode attention with two tokens of different split
+counts), `k_kvprep_paged_b` and `k_attn_b_paged` against the dense
 prefill kernels, dense->paged->dense row copy, one-row relocation, page copy and the CS
 snapshot/restore. `src/paged.rs` has the allocator/table unit tests (`cargo test --lib paged::`).
 
@@ -172,6 +177,9 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
       cargo test --release --test paged_bitexact -- --ignored --nocapture
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf PAGED_PF_FULL=1 \
       cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
+
+`tests/paged_batch.rs` runs four sequences on one engine, each alone and then all four in one
+batched decode dispatch, and compares every logit bit for bit.
 
 `tests/paged_streams.rs` sizes one engine for two sequences, runs each prompt alone and then both
 interleaved, and compares every logit bit for bit; it also asserts the two page tables share no page:

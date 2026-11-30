@@ -98,26 +98,27 @@ impl PageClass {
     pub fn release(&mut self, pid: u32) { self.pages.release(pid); }
 }
 
-/// one sequence's page tables. `wrap` is 33 for the sliding-window table (index = page % 33) and 0
-/// for the full-attention table (index = page). `dev[parity]` is the table one of the two in-flight
-/// decode steps reads; `dirty[parity]` holds the (index, pid) entries that parity has not seen yet.
+/// one sequence's page tables. `wrap` is the table's length for the sliding-window table (index =
+/// page % len: SWA_PAGES plus the prefill chunk's own pages) and 0 for the full-attention table
+/// (index = page). `off` is the u32 index of this table in `PagedKv.tables[parity]`: one buffer holds
+/// every sequence's tables of both kinds, so a batched dispatch addresses a sequence's table by an
+/// offset instead of a bind. `dirty[parity]` holds the (index, pid) entries that parity has not seen yet.
 pub struct PageTable {
     pub entries: Vec<u32>,
-    /// logical page each entry maps (-1: none); a sliding-window table reuses an index for page + 33
+    /// logical page each entry maps (-1: none); a sliding-window table reuses an index for page + len
     pub page_of: Vec<i64>,
     pub wrap: u32,
-    pub dev: [Buf; 2],
+    pub off: usize,
     pub dirty: [Vec<(u32, u32)>; 2],
 }
 
 impl PageTable {
-    pub fn new(gpu: &Gpu, entries: Vec<u32>, wrap: u32) -> PageTable {
-        let bytes: Vec<u8> = entries.iter().flat_map(|x| x.to_le_bytes()).collect();
-        // the initial tables are unmapped; `set` records which logical page an index maps
-        PageTable { entries, page_of: vec![-1; bytes.len() / 4], wrap, dev: [gpu.buffer_with(&bytes), gpu.buffer_with(&bytes)], dirty: [Vec::new(), Vec::new()] }
+    /// `off`: this table's u32 index in both parities' buffers (see `PagedKv::new`)
+    pub fn new(entries: Vec<u32>, wrap: u32, off: usize) -> PageTable {
+        let n = entries.len();
+        PageTable { entries, page_of: vec![-1; n], wrap, off, dirty: [Vec::new(), Vec::new()] }
     }
     pub fn len(&self) -> usize { self.entries.len() }
-    pub fn bytes(&self) -> usize { self.entries.len() * 4 * 2 }
     pub fn index_of(&self, page: usize) -> usize { table_index(page, self.wrap) }
     pub fn entry(&self, page: usize) -> u32 { self.entries[self.index_of(page)] }
     /// forget every mapping; the device tables keep stale entries, which no read reaches because a
@@ -175,6 +176,12 @@ pub struct PagedKv {
     /// one page table pair per stream; `seqs[0]` is the single-stream cache
     pub seqs: Vec<SeqSlot>,
     pub max_ctx: usize,
+    /// one page-table buffer per step parity, holding every sequence's tables of both kinds at
+    /// `[kind][seq][entry]`: a batched dispatch addresses a sequence's table by `pt_off`/`pt_stride`
+    /// instead of a bind, and the single-stream path binds its stripe
+    pub tables: [Buf; 2],
+    /// entries per table of each kind (sliding-window, full-attention)
+    pub table_len: [usize; 2],
     /// pages returned to the allocator (a sliding-window page falls out of the table every 32 tokens)
     pub freed: u64,
 }
@@ -199,12 +206,22 @@ impl PagedKv {
         let n_pages = max_ctx.div_ceil(KV_BLK);
         let swa = PageClass::new(gpu, n_swa, swa_pages * n_seqs, kvb);
         let full = PageClass::new(gpu, n_full, n_pages * n_seqs, kvb);
+        // both parity buffers start fully unmapped (0xFF bytes = INVALID); every mapping is a device write
+        let total = (swa_pages + n_pages) * n_seqs;
+        let init = vec![0xFFu8; total * 4];
+        let tables = [gpu.buffer_with(&init), gpu.buffer_with(&init)];
         let seqs = (0..n_seqs).map(|cs| SeqSlot {
-            swa: PageTable::new(gpu, vec![INVALID; swa_pages], swa_pages as u32),
-            full: PageTable::new(gpu, vec![INVALID; n_pages], 0),
+            swa: PageTable::new(vec![INVALID; swa_pages], swa_pages as u32, cs * swa_pages),
+            full: PageTable::new(vec![INVALID; n_pages], 0, swa_pages * n_seqs + cs * n_pages),
             last_page: [-1, -1], n_pos: 0, cs,
         }).collect();
-        PagedKv { swa, full, kvb, seqs, max_ctx, freed: 0 }
+        PagedKv { swa, full, kvb, seqs, max_ctx, tables, table_len: [swa_pages, n_pages], freed: 0 }
+    }
+
+    /// u32 offset of a sequence's table of `kind` in `tables[parity]`, and the stride between sequences
+    pub fn pt_stripe(&self, kind: usize) -> (u32, u32) {
+        let (base, len) = if kind == 0 { (0, self.table_len[0]) } else { (self.table_len[0] * self.seqs.len(), self.table_len[1]) };
+        (base as u32, len as u32)
     }
 
     /// forget everything every sequence held; no buffer is reallocated (stale device table entries
@@ -281,7 +298,7 @@ impl PagedKv {
     }
 
     pub fn bytes(&self) -> usize {
-        self.swa.bytes() + self.full.bytes() + self.seqs.iter().map(|s| s.swa.bytes() + s.full.bytes()).sum::<usize>()
+        self.swa.bytes() + self.full.bytes() + self.tables[0].length() + self.tables[1].length()
     }
 
     fn class(&mut self, kind: usize) -> &mut PageClass { if kind == 0 { &mut self.swa } else { &mut self.full } }

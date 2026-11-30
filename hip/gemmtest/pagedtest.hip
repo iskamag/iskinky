@@ -106,8 +106,8 @@ struct Fixture {
         a.gstr = c.cap * HD; a.istr = HD; a.idx0 = 0; a.lastbias = 0.0f; a.pad = 0;
         // the conv weights are read from PB+w (4 floats per channel); point them at the end of the bias table
         const size_t conv0 = PB.size();
-        a.kconv_w = (uint) (conv0 * 4); a.vconv_w = (uint) ((conv0 + 2 * NKV * HD) * 4);
-        PB.resize(conv0 + 2 * (size_t) (2 * NKV * HD), 0.0f);
+        a.kconv_w = (uint) (conv0 * 4); a.vconv_w = (uint) ((conv0 + 4 * NKV * HD) * 4);
+        PB.resize(conv0 + 8 * (size_t) (NKV * HD), 0.0f);
         for (size_t i = conv0; i < PB.size(); i++) PB[i] = frnd();
 
         pa = PagedAttnArgs{};
@@ -175,6 +175,92 @@ static bool test_attn(const AttnCase & c) {
     }
     ok &= report("written K/V row byte-identical (page vs ring)", row);
     hipFree(PBd); hipFree(Ad); hipFree(KVd); hipFree(PGD); hipFree(CSd); hipFree(PTd); hipFree(CTRd); hipFree(a_dev); hipFree(pa_dev);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------------------
+// batched decode attention (phase 3b): k_attn_paged_b against k_attn_paged_d, per token. Two tokens
+// share one pool and one table buffer at different stripes; token 1 asks for a shorter history, so it
+// has fewer splits than the widest token and exercises the early-return and the per-token combine.
+static bool test_attn_b(const AttnCase & c) {
+    printf("batched decode attention (pos=%u nkeys=%u, 2 tokens)\n", c.pos, c.nkeys);
+    Fixture F(c);
+    const size_t ab = F.A0.size() * 4, pbb = F.PB.size() * 4, pb = F.paged.size() * sizeof(kv_t), csb = F.cs0.size() * 4;
+    const uint ptn = (uint) F.pt.size();
+    const uint nk1 = std::max(33u, c.nkeys / 3), fp1 = c.pos + 1 - nk1;
+    const uint kps0 = split_kps(c.nkeys), ns0 = nsplit_of(c.nkeys), kps1 = split_kps(nk1), ns1 = nsplit_of(nk1);
+    if (ns1 > ns0) { printf("  fixture needs a shorter second token\n"); return false; }
+
+    void * PBd = dev_alloc(pbb), * KVd = dev_alloc(pb), * CSd = dev_alloc(csb * 2), * Ad = dev_alloc(ab * 2);
+    void * PGD = dev_alloc(pb), * PTd = dev_alloc(ptn * 4 * 2), * CTRd = dev_alloc(4096 * 4), * ba_dev = dev_alloc(sizeof(PagedAttnBArgs));
+    void * pa_dev = dev_alloc(sizeof(PagedAttnArgs));
+    hipMemcpy(PBd, F.PB.data(), pbb, hipMemcpyHostToDevice);
+    hipMemcpy(PGD, F.paged.data(), pb, hipMemcpyHostToDevice);
+    hipMemcpy(PTd, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
+    hipMemcpy((char *) PTd + ptn * 4, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
+    hipFunction_t fd = fn((const void *) k_attn_paged_d), fb = fn((const void *) k_attn_paged_b);
+    void * zero = nullptr;
+
+    // ---- reference: one single-token dispatch per token
+    std::vector<float> Aref[2], CSref[2];
+    std::vector<kv_t> KVref;
+    for (int t = 0; t < 2; t++) {
+        PagedAttnArgs pa = F.pa;
+        if (t == 1) { pa.a.nkeys = nk1; pa.a.first_pos = fp1; pa.a.kps = kps1; pa.a.nsplit = ns1; }
+        hipMemcpy(Ad, F.A0.data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy(KVd, F.paged.data(), pb, hipMemcpyHostToDevice);
+        hipMemcpy(CSd, F.cs0.data(), csb, hipMemcpyHostToDevice);
+        hipMemcpy(pa_dev, &pa, sizeof(PagedAttnArgs), hipMemcpyHostToDevice);
+        hipMemset(CTRd, 0, 4096 * 4);
+        void * a8[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &pa_dev, &zero, &CTRd, &PTd};
+        hipModuleLaunchKernel(fd, t == 1 ? ns1 : ns0, NKV, 1, 128, 1, 1, 0, nullptr, a8, nullptr);
+        if (hipDeviceSynchronize()) { printf("  single kernel error\n"); return false; }
+        Aref[t].assign(F.A0.size(), 0.0f);
+        CSref[t].assign(F.cs0.size(), 0.0f);
+        KVref.assign(F.paged.size(), (kv_t) 0);
+        hipMemcpy(Aref[t].data(), Ad, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CSref[t].data(), CSd, csb, hipMemcpyDeviceToHost);
+        hipMemcpy(KVref.data(), KVd, pb, hipMemcpyDeviceToHost);
+    }
+
+    // ---- batched: both tokens in one dispatch, two arena slices / conv-state slices / table stripes
+    PagedAttnBArgs B{};
+    B.pa = F.pa;
+    B.ntok = 2; B.tstride = (uint) (ab / 4); B.cs_stride = (uint) (csb / 4); B.pt_base = 0; B.pt_stride = ptn;
+    B.tok[0] = AttnTok{c.pos, c.nkeys, F.pa.a.first_pos, kps0, ns0, 0, 1.0f, 0};
+    B.tok[1] = AttnTok{c.pos, nk1, fp1, kps1, ns1, 0, 1.0f, 0};
+    for (int t = 0; t < 2; t++) {
+        hipMemcpy((char *) Ad + t * ab, F.A0.data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy((char *) CSd + t * csb, F.cs0.data(), csb, hipMemcpyHostToDevice);
+    }
+    hipMemcpy(KVd, F.paged.data(), pb, hipMemcpyHostToDevice);
+    hipMemcpy(ba_dev, &B, sizeof(B), hipMemcpyHostToDevice);
+    hipMemset(CTRd, 0, 4096 * 4);
+    void * a9[10] = {&zero, &PBd, &Ad, &KVd, &CSd, &ba_dev, &zero, &CTRd, &PTd, &PTd};
+    hipModuleLaunchKernel(fb, ns0, NKV, 2, 128, 1, 1, 0, nullptr, a9, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  kernel error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+
+    bool ok = true;
+    for (int t = 0; t < 2; t++) {
+        const uint sp = t == 0 ? ns0 : ns1;
+        std::vector<float> A(F.A0.size());
+        std::vector<float> CS(F.cs0.size());
+        hipMemcpy(A.data(), (char *) Ad + t * ab, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CS.data(), (char *) CSd + t * csb, csb, hipMemcpyDeviceToHost);
+        ok &= report(t == 0 ? "token 0: attention + combine bit-identical" : "token 1 (fewer splits): attention + combine bit-identical",
+                     memcmp(A.data() + F.out_off, Aref[t].data() + F.out_off, NH * HD * 4) == 0);
+        ok &= report(t == 0 ? "token 0: split partials bit-identical" : "token 1: split partials bit-identical",
+                     memcmp(A.data() + F.part_off, Aref[t].data() + F.part_off, (size_t) NH * sp * (HD + 2) * 4) == 0);
+        ok &= report(t == 0 ? "token 0: conv state bit-identical" : "token 1: conv state bit-identical",
+                     memcmp(CS.data(), CSref[t].data(), csb) == 0);
+    }
+    // the current token's row: both tokens write the same position, so it must match the single run
+    {
+        std::vector<kv_t> P(F.paged.size());
+        hipMemcpy(P.data(), KVd, pb, hipMemcpyDeviceToHost);
+        ok &= report("written K/V row byte-identical to k_attn_paged_d", P == KVref);
+    }
+    hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PGD); hipFree(PTd); hipFree(CTRd); hipFree(ba_dev); hipFree(pa_dev);
     return ok;
 }
 
@@ -530,6 +616,10 @@ int main() {
     ok &= test_attn(AttnCase{8191, 8192, 8192, 0, false, "full attention, 8K, 8 splits, all 33 pages staged"});
     ok &= test_attn(AttnCase{10239, 10240, 10240, 0, false, "full attention, 10K, 41 pages, staged"});
     ok &= test_attn(AttnCase{19455, 19456, 19456, 0, false, "full attention, 19K, split wider than the stage (table path)"});
+    printf("\n");
+    ok &= test_attn_b(AttnCase{2000, 1024, 1024, 33, false, "two tokens"});
+    ok &= test_attn_b(AttnCase{1056, 1024, 1024, 0, false, "two tokens, full attention"});
+    ok &= test_attn_b(AttnCase{511, 512, 512, 0, false, "two tokens, 512 keys"});
     printf("\n");
     ok &= test_prefill();
     printf("\n");

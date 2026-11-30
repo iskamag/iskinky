@@ -6,8 +6,8 @@ with the concrete code paths; this file is the dependency/status map.
 | # | plan | status | depends on | doc |
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
-| 2 | paged KV foundation | phase 0+1+2+3a+3a' merged (opt-in), 3b next | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | 3a+3a' merged, 3b next | 2 | [multi-stream.md](multi-stream.md) |
+| 2 | paged KV foundation | phase 0+1+2+3a+3a'+3b merged (opt-in) | - | [paged-kv.md](paged-kv.md) |
+| 3 | multi-stream serving | 3a+3a'+3b merged, 3c next | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
 | 6 | loop-based speculative decoding | planned | 2 (verify path) | [specdec.md](specdec.md) |
@@ -46,11 +46,13 @@ changing single-stream output.
 Goal: several independent sequences on one model/GPU with paged KV, per-sequence conv state and a
 scheduler.
 
-- First milestone: B=4 independent sequences, per-sequence K/V + CS, no shared prefix yet.
+- First milestone (3b, merged): B=4 independent sequences with batched decode (one dispatch per
+  kernel over the streams), per-stream page tables/CS, no shared prefix yet.
 - Sources: `PagedKvPool`, `SeqSlot`, `PrefixCache`, continuous batching in
   [batch.rs](../src/batch.rs); paged attention kernels in [batch.metal](../src/batch.metal);
-  two-steps-in-flight pipeline in [session.rs](../src/session.rs); per-sequence CS in
-  [engine.rs](../src/engine.rs).
+  batched decode in [engine.rs](../src/engine.rs) (`step_batch`) and [hip_dec.hip](../src/hip_dec.hip)
+  (`k_mv_b`, `k_moe_gu_b`, `k_moe_down_b`); two-steps-in-flight pipeline in
+  [session.rs](../src/session.rs); per-sequence CS in [engine.rs](../src/engine.rs).
 - Blockers: `BatchEngine` asserts `hgemm` on ROCm and its memory limit is HIP-wrong; write a
   separate paged batch path. Do not port the WMMA `_sg`/`_h` kernels.
 - Design: [multi-stream.md](multi-stream.md). Background: [parallelism.md](parallelism.md).
