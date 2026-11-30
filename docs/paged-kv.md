@@ -1,6 +1,6 @@
 # Paged KV foundation -- design
 
-Status: Phase 0 + 1 implemented on branch `paged-kv` (opt-in `INK_PAGED_KV=1`); Phase 2 is next.
+Status: Phase 0 + 1 merged as opt-in `INK_PAGED_KV=1`; Phase 2 is next.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
 position-indexed rings (`kv_swa`, `kv_full`).
@@ -93,10 +93,13 @@ read their keys) and copies only the final window into pages after each chunk.
   `--kv-disk`, `--loop-cd`. `--kv8` is refused independently.
 - Context is capped at 8K because the dense rings still exist during ingest (Phase 2 removes that).
 - `Engine::kv_bytes()` adds the paged pools and tables; `paged_bytes()` is the pool+table total.
+- Result: decode logits are bit-identical to dense at 1K and 4K (every f32 bit, every step, and all
+  48 slots' K/V rows); prefill is unchanged. Paged decode currently pays a small per-key page-table
+  load; staging each split's page ids in LDS is the next optimization, before Phase 2.
 
 ## Tests
 
-    cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../erisinky/src -I ../../erisinky/hip -o paged pagedtest.hip && ./paged
+    cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o paged pagedtest.hip && ./paged
 
 `pagedtest.hip` checks addressing, `k_attn_paged_d` against `k_attn_d` bit for bit (nkeys around
 page and window boundaries, split counts 1..8, sliding-window and full tables, the written K/V row),

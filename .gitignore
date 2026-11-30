@@ -32,3 +32,4 @@ hip/prefillbench/pb_peak
 # local dev scratch
 __pycache__/
 /ab*.sh
+hip/gemmtest/paged
