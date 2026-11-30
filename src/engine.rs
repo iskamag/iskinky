@@ -55,6 +55,7 @@ pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
 ///
 /// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
 /// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
+///
 pub fn strict_parity() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
@@ -220,6 +221,15 @@ pub(crate) struct MoeArgs {
 // ---- prefill arg structs (mirror prefill.metal)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
+/// int8 dense prefill GEMM (k_gemm_qx, hip_gemm.hip): a segment list whose activations come from the
+/// quantised slab bound to slots 3/4 instead of per-segment arena offsets
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QxSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, out_off: u32, ldo: u32, wsrc: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QxArgs { nseg: u32, t: u32, q_off: u32, s_off: u32, seg: [QxSeg; 10] }
+/// f32 arena rows -> int8 rows + one fp32 scale per 32 values (k_quant8)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuantArgs { src_off: u32, src_stride: u32, rows: u32, k: u32, dst_off: u32, dst_stride: u32, s_off: u32, s_stride: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct ToHalfArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub perm_off: u32, pub gather: u32, pub src_stride: u32, pub dst_stride: u32 }
 /// f32 rows of the arena -> fp16 rows of a separate buffer (k_f32_to_f16: the destination is its own buffer slot)
@@ -475,6 +485,9 @@ pub struct Engine {
     /// fp16 activation staging for the prefill GEMMs' fdot2 consumers (k_gemm_p / k_moe_gemm_p):
     /// one slab per dispatch, written by k_f32_to_f16 into buffer slot 3
     xg: std::cell::RefCell<Option<Buf>>,
+    /// int8 activation staging for the dense prefill GEMM (k_gemm_qx): one slab of token rows plus its
+    /// per-32 scales, written by k_quant8 into buffer slots 3/4
+    xq: std::cell::RefCell<Option<Buf>>,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -713,7 +726,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
@@ -1933,14 +1946,9 @@ impl Engine {
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
-            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card.
-            // A Q8_0 segment also stages its activation vector as int8 once per workgroup, so 4 rows/wave
-            // amortises that staging over twice the rows of the 2-row setting the Q4_K segments use
-            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
-            // rows per wave (hip_dec.hip): short segments need many workgroups to fill the card, a Q8_0
-            // segment also stages its activation vector as int8 once per workgroup so 4 rows/wave amortises
-            // that over twice the rows of the 2-row setting, and a wide segment fills it either way
-            // (measured on the IQ4_XS model: 2 -> 62.8, 4 -> 73.5, 8 -> 62.9 tok/s decode).
+            // rows per wave (hip_dec.hip): a Q8_0 segment stages its activation vector as int8 once per
+            // workgroup, so it wants more rows per wave than the Q4_K segments; a short segment wants enough
+            // workgroups to fill the card. All measured on the IQ4_XS file (4 wins over 2 and 8).
             let nr: u32 = if strict { 8 }
                 else if s.wtype == T_Q8_0 || s.wtype == T_BF16 { 4 }
                 else if s.nrows >= 16384 { 8 }
@@ -2426,9 +2434,68 @@ impl Engine {
     // ======================================================================== batched prefill
     fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
-        // dense segments go to the fdot2 fp16 consumer (k_gemm_p), or to the legacy 64-row FMA consumer
-        // (k_gemm) with INK_PF_LEGACY=1; the expert GEMMs pick their own kernel in `layer_b`
-        self.gemm_f16(e, cls, segs, t);
+        // dense segments go to the int8 consumer (k_gemm_qx) by default, or to the fdot2 fp16 consumer
+        // (k_gemm_p) with INK_PF_F16=1, and to the legacy 64-row FMA consumer (k_gemm) with
+        // INK_PF_LEGACY=1; the expert GEMMs pick their own kernel in `layer_b`
+        if self.pf_f16 || self.pf_legacy || self.tensor { self.gemm_f16(e, cls, segs, t); }
+        else { self.gemm_i8(e, cls, segs, t); }
+    }
+
+    /// One int8 GEMM per group of segments that share a (input, K): the group's f32 input rows are
+    /// quantised once by k_quant8 into the xq slab, then k_gemm_qx dots them against the int8 weights.
+    /// A call that is not entirely int8-able (a split input, bf16 weights, K not a multiple of 32) keeps
+    /// its single fp16 dispatch: the bf16 controllers and the router are one dispatch there, not one per
+    /// input slab.
+    fn gemm_i8(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let int8 = |s: &GSeg| s.in2 == 0 && s.k % 32 == 0
+            && matches!(s.wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS);
+        if !segs.iter().all(int8) { return self.gemm_f16(e, cls, segs, t); }
+        let mut i = 0;
+        while i < segs.len() {
+            let s0 = segs[i];
+            let mut j = i + 1;
+            while j < segs.len() && segs[j].in_off == s0.in_off && segs[j].k == s0.k && segs[j].in2 == 0
+                && matches!(segs[j].wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS) { j += 1; }
+            self.gemm_i8_group(e, cls, &segs[i..j], t);
+            i = j;
+        }
+    }
+
+    fn gemm_i8_group(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let k = segs[0].k as usize;
+        let qbytes = self.chunk * k;
+        let sbytes = self.chunk * (k / 32) * 4;
+        self.ensure_xq(qbytes + sbytes);
+        let xq = self.xq.borrow();
+        let Some(xq) = xq.as_ref() else { return self.gemm_f16(e, cls, segs, t) };
+        let qa = QuantArgs { src_off: segs[0].in_off, src_stride: k as u32, rows: t as u32, k: k as u32,
+                             dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32 };
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&qa, 5);
+        e.dispatch(((t * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.barrier();
+        let mut a = QxArgs { nseg: segs.len() as u32, t: t as u32, q_off: 0, s_off: 0, ..Default::default() };
+        let mut tiles = 0u32;
+        for (i, sg) in segs.iter().enumerate() {
+            a.seg[i] = QxSeg { w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
+                               k: sg.k, tile_start: tiles, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc };
+            tiles += sg.nrows.div_ceil(64);
+        }
+        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&a, 5);
+        e.dispatch((tiles as usize, t.div_ceil(64), 1), 128);
+        e.barrier();
+        self.rebind_base(e);
     }
 
     /// Convert a dispatch's f32 GEMM input into the fp16 scratch (slot 3) and return its offset in halves,
@@ -2484,6 +2551,10 @@ impl Engine {
     fn ensure_gemm_scratch(&self, xbytes: usize) {
         let mut xg = self.xg.borrow_mut();
         if xg.as_ref().map_or(true, |b| b.length() < xbytes) { *xg = Some(self.gpu.buffer(xbytes.max(1 << 20))); }
+    }
+    fn ensure_xq(&self, bytes: usize) {
+        let mut xq = self.xq.borrow_mut();
+        if xq.as_ref().map_or(true, |b| b.length() < bytes) { *xq = Some(self.gpu.buffer(bytes.max(1 << 20))); }
     }
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token

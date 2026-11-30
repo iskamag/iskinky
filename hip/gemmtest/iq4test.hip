@@ -498,6 +498,59 @@ static bool test_gemm_q(uint wtype) {
 }
 
 // gate+up (situ) and down through k_moe_gemm_q, real FF/E geometry, one expert, one tile
+// k_gemm_qx: the dense int8 consumer (64 rows x 64 columns per block, 2 segments, 2 column tiles of
+// which the second is partial). Reference: the same double-precision dot of the quantised bytes.
+static bool test_gemm_qx(uint wtype) {
+    const uint K = 256, T = 96, N0 = 128, N1 = 40;
+    const uint rb = wtype == 8 ? 34 * K / 32 : (wtype == 20 ? 18 * K / 32 : 136 * K / 256);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < N0 + N1; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t) (N0 + N1) * K);
+    for (uint r = 0; r < N0 + N1; r++) deq_ref(rows.data() + (size_t) r * rb, wtype, K, &wd[(size_t) r * K]);
+    std::vector<float> x((size_t) T * K);
+    for (auto & v : x) v = frnd();
+    std::vector<signed char> qx; std::vector<float> dx;
+    quant8_ref(x, T, K, qx, dx);
+
+    const uint LDO = N0;                              // seg 0 writes [tok][N0], seg 1 an N1-row slab after it
+    const uint OUT = N0 * T;
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc((size_t) (OUT + N1 * T + 64) * 4);
+    void * dQ = dev_alloc((size_t) T * K), * dQS = dev_alloc((size_t) T * (K / 32) * 4);
+    void * dArg = dev_alloc(sizeof(QxArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dQ, qx.data(), (size_t) T * K, hipMemcpyHostToDevice);
+    hipMemcpy(dQS, dx.data(), (size_t) T * (K / 32) * 4, hipMemcpyHostToDevice);
+    hipMemset(dA, 0, (size_t) (OUT + N1 * T + 64) * 4);
+    QxArgs a = {};
+    a.nseg = 2; a.t = T;
+    a.seg[0] = QxSeg { 0, 0, rb, wtype, N0, K, 0, 0, LDO, 0 };
+    a.seg[1] = QxSeg { (uint) ((ulong) N0 * rb), 0, rb, wtype, N1, K, 2, OUT, N1, 0 };
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+
+    void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_gemm_qx), 3, (T + 63) / 64, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_gemm_qx type %u: launch failed\n", wtype); return false; }
+    std::vector<float> got((size_t) (OUT + N1 * T));
+    hipMemcpy(got.data(), dA, got.size() * 4, hipMemcpyDeviceToHost);
+    std::vector<double> ref(got.size(), 0.0);
+    for (uint t = 0; t < T; t++) for (uint r = 0; r < N0; r++) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t) r * K + k] * (double) dx[(size_t) t * (K / 32) + k / 32] * (double) qx[(size_t) t * K + k];
+        ref[(size_t) t * LDO + r] = s;
+    }
+    for (uint t = 0; t < T; t++) for (uint r = 0; r < N1; r++) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t) (N0 + r) * K + k] * (double) dx[(size_t) t * (K / 32) + k / 32] * (double) qx[(size_t) t * K + k];
+        ref[OUT + (size_t) t * N1 + r] = s;
+    }
+    bool ok = true;
+    char buf[96]; snprintf(buf, sizeof buf, "k_gemm_qx type %u (int8 x int8, 3 row tiles, 2 segments)", wtype);
+    report(buf, rel_err(got.data(), ref.data(), got.size()), 3e-6, ok);
+    hipFree(dW); hipFree(dA); hipFree(dQ); hipFree(dQS); hipFree(dArg);
+    return ok;
+}
+
+// gate+up (situ) and down through k_moe_gemm_q, real FF/E geometry, one expert, one tile
 static bool test_moe_q(uint wtype, uint situ, uint cnt) {
     const uint K = situ ? E : FF, ROWS = situ ? 2 * FF : E, T = 8;
     const uint rb = wtype == 8 ? 34 * K / 32 : (wtype == 20 ? 18 * K / 32 : 136 * K / 256);
@@ -1032,6 +1085,8 @@ int main(int argc, char ** argv) {
     ok &= test_gemm_q(8);
     ok &= test_gemm_q(20);
     ok &= test_gemm_q(23);
+    ok &= test_gemm_qx(8);                    // the dense consumer the engine dispatches
+    ok &= test_gemm_qx(23);
     ok &= test_moe_q(20, 0, 5);              // IQ4_NL down
     ok &= test_moe_q(8, 0, 32);              // Q8_0 down through the same kernel
     ok &= test_moe_q(23, 1, 5);              // IQ4_XS gate+up + SiTU, a 5-assignment tile
@@ -1052,6 +1107,8 @@ int main(int argc, char ** argv) {
     ok &= test_down_p(20, 32);                // IQ4_NL, the in-situ format
     ok &= test_down_p(20, 5);                 // a partial tile
     ok &= test_down_p(23, 17);                // IQ4_XS through the same kernel
+    ok &= test_gemm_qx(8);
+    ok &= test_gemm_qx(23);
     printf("\nint8 in-staging consumers (k_moe_gemm_q8 / k_moe_gemm_q10)\n");
     ok &= test_moe_q8(23, 32);                // IQ4_XS gate+up, full tile
     ok &= test_moe_q8(23, 5);
