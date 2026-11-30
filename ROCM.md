@@ -7,6 +7,7 @@ SIMD32, 16368 MiB), Ryzen host, Linux, ROCm 10.0.
 
 **Numbers are not kept here.** They change with every commit; `inkling bench`, `inkling kmoepfq` and the
 interleaved A/B described under "How to measure" are the source of truth. What follows is what does not change.
+Research notes and the model-specific roadmap are in `docs/research.md`; agent rules are in `AGENTS.md`.
 
 ## What was ported
 
@@ -54,7 +55,7 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 stale `.so` and your edit does nothing.
 
 Configuration is environment variables, 21 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
-256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB), `INK_STRICT_PARITY` (bit-exact reference arithmetic
+256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
@@ -76,8 +77,8 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   staging.
 * `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax prefill attention kernel, and `k_attn_d`, the
   decode split-K attention with the value pass's eight per-key loads issued before the loop uses them (the
-  generated `k_attn` keeps its `break` in that loop, which stops the compiler batching the reads: 56.5 ->
-  43.8 us per call at 2.5k context, bit-identical). The tier and prune decode paths still use `k_attn`.
+  generated `k_attn` keeps its `break` in that loop, which stops the compiler batching the reads). The tier
+  and prune decode paths still use `k_attn`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).
@@ -100,18 +101,19 @@ Two things learned the hard way and worth keeping:
 ## How to measure (this section exists because we got it wrong repeatedly)
 
 * **Interleaved A/B** for any performance claim: alternate the two builds, 3 alternations, same prompt, same
-  `INK_CHUNK`. This box drifts several percent run to run -- the same binary has read 55.4 and 58.0 tok/s
-  decode an hour apart, and one 3-pair set at `INK_CHUNK=1024` read 54.6, 61.8 and 61.8 for the same binary --
-  so a single before/after pair is not evidence.
+  `INK_CHUNK`. This box drifts several percent run to run -- the same binary can read very different numbers
+  an hour apart -- so a single before/after pair is not evidence. Quote the paired difference, not the
+  absolute.
 * **`inkling kmoepfq`** for expert-GEMM rates: it runs on the buffers a real prefill leaves behind (real
-  weights, real tile list, no isolation). A standalone harness on made-up buffers is ~1.5x optimistic; its
-  rankings hold, its absolutes do not.
+  weights, real tile list, no isolation). A standalone harness on made-up buffers is optimistic; its rankings
+  hold, its absolutes do not.
 * **`INK_SKIP` is not valid for attribution.** Skipping a kernel class changes the residual, hence the routing,
-  hence every later layer: it has read a 263 ms kernel at 309-358 ms. Use `rocprofv3` for relative per-kernel
-  shares (absolute times there are clock-pinned and optimistic) and `bench` for the number that counts.
+  hence every later layer: a skipped kernel can appear slower than its true cost. Use `rocprofv3` for relative
+  per-kernel shares (absolute times there are clock-pinned and optimistic) and `bench` for the number that
+  counts.
 * **Warm container.** `flock /tmp/inkling-gpu.lock docker exec -e INK_CHUNK=1024 -w /w/erisinky ink ...`; the
-  container holds the devices and the mounts, `docker run --rm` costs 0.26 s per invocation and the model load
-  dominates anyway. Rebuild after a merge or the binary and `.so` mismatch.
+  container holds the devices and the mounts. A fresh `docker run --rm` pays the model load again. Rebuild
+  after a merge or the binary and `.so` mismatch.
 
 ## Measured and rejected -- do not re-litigate without a new measurement
 
@@ -120,43 +122,37 @@ Two things learned the hard way and worth keeping:
 * **Wider prefill tiles**: a 64-token (4x8) tile lost to 128 rows x 4 columns; the 40 KB stage cost a resident
   block. `KC=256` lost to `KC=64`. `192 rows` was rejected by arithmetic (same occupancy price as the tile that
   lost).
-* **int8 for the expert down GEMM at the 128-row block**: `k_moe_gemm_q8` with `situ = 0` measures 3.1 TMAC/s
-  at 1024 tokens against `k_moe_down_p`'s 6.2 and the fp16 32-column tile's 3.5 -- at that geometry the staging
-  (128 rows x 1152 int8 per block for half a gate+up block's MACs) is the whole cost. That is a statement about
-  the geometry, not about int8: `k_moe_down_q` at down_p's 256 rows x 32 assignments, 64 k per staged tile,
-  measures 19.6 ms against 32.7 at 256 tokens (6.64 vs 3.98 TMAC/s) and 54.4 against 82.1 at 1024 (9.60 vs
-  6.35), bit-identical to `k_moe_gemm_q8`'s down path, and it removes the fp16 input slab so prefill no longer
-  pays a `k_f32_to_f16` for down. Against the model: interleaved prefill 873-886 -> 973-981 tok/s at
-  `INK_CHUNK=256` and 1230-1300 -> 1398-1427 at 1024.
-* **`PKC8=32`** for the int8 gate+up staging (175 vs 160 ms).
-* **Smaller `k_attn_b` LDS (`AT_NK=16`)** lost 1030 vs 1297 tok/s prefill: the extra resident block did not pay
-  for the extra key passes.
+* **int8 for the expert down GEMM at the 128-row block**: lost because that block stages 128 rows x 1152
+  int8 for half a gate+up block's MACs; the geometry, not int8, was the problem. `k_moe_down_q` keeps down_p's
+  256-row x 32-assignment shape and is shipped; it is bit-identical to `k_moe_gemm_q8`'s down path and removes
+  the fp16 input slab. Numbers are in the commit that introduced it.
+* **`PKC8=32`** for the int8 gate+up staging: lost to the default staging depth.
+* **Smaller `k_attn_b` LDS (`AT_NK=16`)**: lost; the extra resident block did not pay for the extra key
+  passes.
 * **Folding `k_mix` into the matvec that consumes it** (router, and `ctrl_dec`'s controller for the 36 loop
-  executions): implemented as `k_mv_mix` (`INK_FUSE_MIX=1`), bit-identical, and **neutral**. The mix is 13.9 us
-  and the matvec 11-13 us and they are dependency-chained, so the fused kernel is mix+matvec (24.9-29.8 us) against
-  13.9 + launch gap + 12.6 = ~31 us: 48 launches fewer, ~0.05 ms/token. Rejected as a default. What did work was
-  the dot's inner shape: `dot_q8_0_w` blocks-outer (one activation block, `NR` independent row fetches in flight;
-  +105 us on `qkv`, ~35 on `wo`) and `#pragma unroll 2` on the Q8_0 and bf16 block loops (router -43 us, the two
-  controller shapes -111 us), +1.1 tok/s decode, bit-identical.
+  executions): implemented as `k_mv_mix` (`INK_FUSE_MIX=1`), bit-identical, and **neutral** -- the mix work
+  remains and is dependency-chained to the matvec. It needs a separate entry point: inlining it grows the
+  matvec's LDS and slows the occupancy-limited large dispatches. What did work was the dot's inner shape:
+  `dot_q8_0_w` blocks-outer (one activation block, `NR` independent row fetches in flight) and `#pragma
+  unroll 2` on the Q8_0/bf16 block loops, both bit-identical.
 * **`k_mv`'s post-conv epilogue spread one lane per row** (wo, and the same change in `k_moe_down`): each row's
-  arithmetic unchanged, and neutral -- 23.8/23.9 us per wo dispatch before and after, 34.5/34.5 for down. The
-  epilogue's dependent global accesses are hidden behind the other waves.
+  arithmetic unchanged, and neutral -- the epilogue's dependent global accesses are hidden behind the other
+  waves.
 * **All three of a lane's Q8_0 blocks in flight for `K = 3072`** (`attn_output` is exactly 3 x 32 blocks, so the
-  b-loop unroller only reaches two): bit-identical, and worse -- 36.5 us against 23.8 per dispatch, the 12
-  pending 256-byte row fetches per wave cost more than the latency they hide at 128 VGPRs.
-* **2 rows/wave for the short bf16 segments** (the 128-row router, the 192-row loop controller): 12.4/12.1 us
-  against 11.9/11.1, i.e. worse; the wave count is not what those dispatches lack.
-* **A single `k_mv` dispatch isolated on a repeating 7.5 MB window** is not a bandwidth probe: it reads at
-  597 GB/s (above the 512 GB/s DRAM spec) because the window stays in the Infinity Cache. Against a cold 4 GB
-  window the attn_output shape takes 22-23 us (matching the engine's 23.8) and a 128-row dispatch takes 6.8 us:
-  a short `k_mv` pays a per-dispatch ramp plus the per-wave serial chain (3 block iterations, one key/row fetch
-  each), which is why the same kernel reads 420 GB/s with 538 workgroups and 316 with 144.
+  b-loop unroller only reaches two): bit-identical and worse; the extra pending row fetches per wave cost more
+  than the latency they hide.
+* **2 rows/wave for the short bf16 segments** (the 128-row router, the 192-row loop controller): worse; the
+  wave count is not what those dispatches lack.
+* **A single `k_mv` dispatch isolated on a small repeating window is not a bandwidth probe**: the window stays
+  in the Infinity Cache. Against a cold window the same dispatch matches the engine's timing; a short `k_mv`
+  pays a per-dispatch ramp plus the per-wave serial chain, so its apparent bandwidth depends on the workgroup
+  count.
 * **A router collector**, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor for attention, HIP graphs
   (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant (contrasts against a state the
-  model never emits, and moves a gate at alpha 0.5). `k_mv` 2 rows/wave for the Q8_0 segments was re-tested with
-  the blocks-outer dot: still worse (61.2/60.1 vs 62.5/61.4), and so was 8 (60.2/57.2) and `unroll 3/4` (57.6/56.1).
+  model never emits, and moves a gate at alpha 0.5). `k_mv` 2 rows/wave for the Q8_0 segments is still worse
+  with the blocks-outer dot, and so are 8 rows/wave and `unroll 3/4`.
 * **`inkling prof`** was deleted: it submits 15 command buffers before waiting for any, so each buffer's span is
-  not its own work (168 ms for a 15.7 ms step), and it charges classes with work they do not do.
+  not its own work, and it charges classes with work they do not do.
 
 ## Metal assumptions that HIP does not share (all were real bugs)
 
