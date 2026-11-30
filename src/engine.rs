@@ -590,6 +590,8 @@ pub struct Engine {
     /// decode has run since the last prefill chunk: the sliding-window ring no longer holds the window
     paged_ring_stale: std::cell::Cell<bool>,
     pub max_ctx: usize,
+    /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
+    pub streams: usize,
     pub n_vocab: usize,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
@@ -612,10 +614,28 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
 
+/// `Engine::load_with_opts`: the context, the cache width, and how many independent sequences the
+/// engine is sized for. `Engine::load`/`load_with` are the single-stream presets.
+#[derive(Clone, Copy)]
+pub struct LoadOpts {
+    pub max_ctx: usize,
+    /// keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact)
+    pub kv8: bool,
+    /// independent sequences: per-sequence page tables, conv state and token rows
+    pub streams: usize,
+}
+
 impl Engine {
-    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
+    pub fn load(path: &str, max_ctx: usize) -> Engine {
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: KV8.load(std::sync::atomic::Ordering::Relaxed), streams: 1 })
+    }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, streams: 1 })
+    }
+    pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
+        let LoadOpts { max_ctx, kv8, streams } = o;
+        assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
@@ -644,8 +664,10 @@ impl Engine {
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
             assert!(!KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "INK_PAGED_KV and --kv-disk are two K/V backends: pick one");
-            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode{}", if kv8 { " (kv8 pages)" } else { "" });
+            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode, {} sequence(s){}", streams, if kv8 { " (kv8 pages)" } else { "" });
         }
+        assert!(paged_mode || streams == 1,
+            "the dense K/V rings are one sequence's; {streams} streams need INK_PAGED_KV=1");
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
 
         // ---- ROCm weight placement. The GGUF is 16.2 GiB and the card has 16 GiB: whatever does not
@@ -655,7 +677,7 @@ impl Engine {
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
-        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0, paged_mode);
+        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0, paged_mode, streams);
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);
         crate::tier::set_plan(pl);
@@ -765,12 +787,12 @@ impl Engine {
         let cap0 = KV_CAP0.min(max_ctx);
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
-        let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs = gpu.buffer(streams * N_SLOT * NCH * 3 * 4);
         let cs_bak = gpu.buffer((N_PHYS - LOOP_END) * NCH * 3 * 4);
         // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
-        let toks = gpu.buffer((max_ctx + 8) * 4);
+        let toks = gpu.buffer(streams * (max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
@@ -830,19 +852,21 @@ impl Engine {
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, n_vocab,
+            max_ctx, streams, n_vocab,
         };
         let mut eng = eng;
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
-            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, kvb0);
+            // 3a sizes the pools for `streams` independent sequences from the context; the page
+            // budget and sharing come with the scheduler (3c) and prefix pages (3d)
+            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, kvb0);
             let ring = n_swa * 2 * NKV * EXT * HD * kvb0;
             let (free, _) = crate::hip::mem_info();
             let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
             assert!(pool + ring + reserve <= free,
-                "INK_PAGED_KV: {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB window ring + {:.0} MiB reserve; {:.0} MiB is free",
+                "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB window ring + {:.0} MiB reserve; {:.0} MiB is free",
                 pool as f64 / 1048576.0, ring as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, kvb0));
+            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, streams, kvb0));
         }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
@@ -956,11 +980,11 @@ impl Engine {
     pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
 
     /// write the page-table entries one parity has not seen yet (a device write per entry, slot 3)
-    fn paged_write_dirty(&self, e: &Enc, parity: usize) {
+    fn paged_write_dirty(&self, e: &Enc, seq: usize, parity: usize) {
         let mut pg = self.paged.borrow_mut();
         let Some(p) = pg.as_mut() else { return };
         for kind in 0..2 {
-            let t = if kind == 0 { &mut p.seq.swa } else { &mut p.seq.full };
+            let t = if kind == 0 { &mut p.seqs[seq].swa } else { &mut p.seqs[seq].full };
             let items = t.take_dirty(parity);
             if items.is_empty() { continue; }
             e.buf(&t.dev[parity], 0, 3);
@@ -975,19 +999,20 @@ impl Engine {
 
     /// After the last prefill chunk: both parity tables must hold every prefill mapping, because the
     /// first decode step reads either one. GPU idle. Cheap: one write per live entry.
-    pub fn paged_finish_prefill(&self) {
+    pub fn paged_finish_prefill(&self) { self.paged_finish_prefill_on(0) }
+    pub fn paged_finish_prefill_on(&self, seq: usize) {
         if !self.paged_mode { return; }
         {
             let mut pg = self.paged.borrow_mut();
             let Some(p) = pg.as_mut() else { return };
-            p.seq.swa.mark_all();
-            p.seq.full.mark_all();
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
         }
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
         self.bind(&e);
-        self.paged_write_dirty(&e, 0);
-        self.paged_write_dirty(&e, 1);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
         e.unbind(3);
         e.end();
         cb.commit();
@@ -996,7 +1021,7 @@ impl Engine {
 
     /// A prefill after a paged decode: the sliding-window ring predates the decoded tokens (decode
     /// writes pages only), so refresh it from the pages before the scratch path reads it. GPU idle.
-    fn paged_resync_swa(&self, p0: usize) {
+    fn paged_resync_swa(&self, seq: usize, p0: usize) {
         if p0 == 0 { return; }
         let n = p0.min(EXT);
         let (n_swa, _) = self.paged_slots();
@@ -1011,7 +1036,7 @@ impl Engine {
                                  slot0: 0, n_slots: n_swa as u32 };
             e.buf(&self.kv_swa.borrow(), 0, 3);
             e.buf(&p.swa.buf, 0, 8);
-            e.buf(&p.seq.swa.dev[0], 0, 9);
+            e.buf(&p.seqs[seq].swa.dev[0], 0, 9);
             self.go(&e, C_KVPREP, "k_page_ingest", &a, (n, NKV, n_swa), 128);
         }
         e.unbind(8); e.unbind(9);
@@ -1023,13 +1048,13 @@ impl Engine {
     /// allocate the page this step starts (if any), retire the one that fell out of the ring, and write
     /// the entries the step's parity table has not seen yet. Called once per decode step, before any
     /// layer runs.
-    fn paged_step_prepare(&self, e: &Enc, pos: usize) {
+    fn paged_step_prepare(&self, e: &Enc, seq: usize, pos: usize) {
         {
             let mut pg = self.paged.borrow_mut();
-            match pg.as_mut() { Some(p) => p.prepare(pos), None => return }
+            match pg.as_mut() { Some(p) => p.prepare(seq, pos), None => return }
         }
         self.paged_ring_stale.set(true);
-        self.paged_write_dirty(e, pos & 1);
+        self.paged_write_dirty(e, seq, pos & 1);
     }
 
     /// (pages per slot, slot index among its kind) of a paged layer
@@ -1040,11 +1065,18 @@ impl Engine {
         (n as u32, self.slot_kind[slot].1 as u32)
     }
 
+    /// conv-state offset of (stream, slot) in floats: the pool is `[stream][slot][NCH][3]`
+    pub fn cs_off(&self, seq: usize, slot: usize) -> u32 {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let cs = self.paged.borrow().as_ref().map_or(seq, |p| p.seqs[seq].cs);
+        ((cs * N_SLOT + slot) * NCH * 3) as u32
+    }
+
     /// bind a paged layer's pool (slot 3) and the page table of this step's parity (slot 8)
-    fn bind_paged(&self, e: &Enc, swa: bool, parity: usize) {
+    fn bind_paged(&self, e: &Enc, seq: usize, swa: bool, parity: usize) {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged decode without a pool");
-        let (class, table) = if swa { (&p.swa, &p.seq.swa) } else { (&p.full, &p.seq.full) };
+        let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
         e.buf(&class.buf, 0, 3);
         e.buf(&table.dev[parity], 0, 8);
     }
@@ -1285,9 +1317,11 @@ impl Engine {
         t.next.set(pos + 64);
     }
     /// One decode step, committed: returns the command buffer whose completion means the step is done.
-    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf { self.step_on(0, pos, logits, argmax) }
+    pub fn step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        assert!(!self.tier_on() || seq == 0, "--kv-disk is a single-stream K/V cache");
         let cb = self.gpu.cmd();
-        if !self.tier_on() { self.encode_step(&cb, pos, logits, argmax); cb.commit(); return cb; }
+        if !self.tier_on() { self.encode_step_on(seq, &cb, pos, logits, argmax); cb.commit(); return cb; }
         let t = self.tier.as_ref().unwrap();
         // Rows this step overwrites go to the file first - in fact one split earlier than that (and in batches of 16), so the
         // keys around the hot ring's start are in both places. Rows older than 32 steps are final (2 steps are in flight).
@@ -1356,7 +1390,7 @@ impl Engine {
         *t.plan.borrow_mut() = plan;
         t.loaded.set(usize::MAX);
         let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
         let Cx { e, cb } = cx;
         e.end();
         let cb = cb.unwrap();
@@ -1563,7 +1597,30 @@ impl Engine {
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
-    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+    /// Clear one stream: its pages, page tables and conv state; the other streams are untouched.
+    /// Nothing may be in flight on the GPU.
+    pub fn reset_stream(&self, seq: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        if self.paged_decode() {
+            self.gpu.sync();
+            let mut pg = self.paged.borrow_mut();
+            pg.as_mut().expect("paged pool").clear_seq(seq);
+        }
+        if seq == 0 { self.paged_ring_stale.set(false); self.tier_reset(); }
+        let (lo, n) = ((seq * N_SLOT * NCH * 3) as usize, N_SLOT * NCH * 3);
+        unsafe {
+            let p = (self.cs.contents().as_ptr() as *mut u8).add(lo * 4);
+            std::ptr::write_bytes(p, 0, n * 4);
+        }
+    }
+
+    fn tok_base(&self, seq: usize) -> usize {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        seq * (self.max_ctx + 8)
+    }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_on(0, start, toks) }
+    pub fn set_tokens_on(&self, seq: usize, start: usize, toks: &[u32]) {
+        let start = self.tok_base(seq) + start;
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
@@ -1628,7 +1685,9 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 {
+    pub fn token_at(&self, i: usize) -> u32 { self.token_at_on(0, i) }
+    pub fn token_at_on(&self, seq: usize, i: usize) -> u32 {
+        let i = self.tok_base(seq) + i;
         // `contents_ro_range` returns the base of the host shadow; the value lives at index i
         let t = &self.toks;
         let p = t.contents_ro_range(i * 4, 4);
@@ -2257,24 +2316,26 @@ impl Engine {
 
     /// Encode one full decode step for token at `pos` (input token read from toks[pos]).
     /// If `logits` is set, also computes lm_head and writes argmax to toks[pos+1].
-    pub fn encode_step(&self, cb: &CmdBuf, pos: usize, logits: bool, argmax: bool) {
+    pub fn encode_step(&self, cb: &CmdBuf, pos: usize, logits: bool, argmax: bool) { self.encode_step_on(0, cb, pos, logits, argmax) }
+    pub fn encode_step_on(&self, seq: usize, cb: &CmdBuf, pos: usize, logits: bool, argmax: bool) {
         assert!(!self.tier_on(), "with the disk tier a step spans several command buffers: use step()");
         assert!(pos < self.kv_capacity(), "K/V capacity: call reserve() first");
         let mut cx = Cx { e: Enc::new(cb), cb: None };
-        self.encode_step_cx(&mut cx, pos, logits, argmax);
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
         cx.e.end();
     }
-    fn encode_step_cx(&self, cx: &mut Cx, pos: usize, logits: bool, argmax: bool) {
+    fn encode_step_cx(&self, cx: &mut Cx, seq: usize, pos: usize, logits: bool, argmax: bool) {
         assert!(!self.paged_mode || self.paged_decode(),
             "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
         let e = &cx.e;
         self.bind(e);
         // paged: allocate this step's page and refresh its page tables before any layer reads them
-        if self.paged_decode() { self.paged_step_prepare(e, pos); }
+        if self.paged_decode() { self.paged_step_prepare(e, seq, pos); }
         let ar = self.ar;
         // embedding -> vec 0 (x0)
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0), tok_index: pos as u32, ty: self.tok_embd.ty, eps: self.eps };
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0),
+                             tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps };
         self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
 
         self.done.set(0);
@@ -2285,7 +2346,7 @@ impl Engine {
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = logits && alpha != 0.0;
-        for ip in 0..LOOP_START { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..LOOP_START { cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -2294,14 +2355,14 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
-                cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer(cx, seq, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             // the contrast snapshot (the pass's hidden state and block list) has to be consumed here: the
             // next pass resets `blocks` and hands these arena vectors to the allocator again
-            if cd && pass == cd_pass { self.contrast_logits(cx, pos, cur, &blocks, prelude); }
+            if cd && pass == cd_pass { self.contrast_logits(cx, seq, pos, cur, &blocks, prelude); }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let e = &cx.e;
         if logits {
@@ -2315,7 +2376,8 @@ impl Engine {
         }
         if logits && argmax {
             let nparts = 128u32;
-            let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: pos as u32 + 1, pad: [0; 3] };
+            let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                                  out_index: (self.tok_base(seq) + pos + 1) as u32, pad: [0; 3] };
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }
@@ -2339,44 +2401,44 @@ impl Engine {
     /// those slots is saved first, then put back: the real tail then sees exactly the inputs it would have
     /// seen without --loop-cd (the ring shift is not idempotent, so without the restore the real tail would
     /// read a history that had been advanced twice).
-    fn contrast_logits(&self, cx: &mut Cx, pos: usize, cur: usize, blocks: &[usize], prelude: usize) {
+    fn contrast_logits(&self, cx: &mut Cx, seq: usize, pos: usize, cur: usize, blocks: &[usize], prelude: usize) {
         assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
-        self.cs_bak(&cx.e, 0);
+        self.cs_bak(&cx.e, seq, 0);
         // `prelude` is pinned: passes after this one still feed it to their layers, and the scheduler is
         // the same round-robin pool the step's own layers draw their temporaries from
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        for ip in LOOP_END..N_PHYS { early = self.layer(cx, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
         self.output_logits(&cx.e, early, &st, self.ar.logits2);
-        self.cs_bak(&cx.e, 1);
+        self.cs_bak(&cx.e, seq, 1);
     }
 
     /// --loop-cd at the prefill's last position: the gathered snapshot through the tail, into `logits2`.
     /// Unlike the decode path this runs *after* the real tail, because the tail slots' keys for the earlier
     /// tokens of the chunk exist only then -- so both the K/V row at this position and the conv state are
     /// already written and have to be saved and put back around the contrast.
-    fn prefill_contrast(&self, cx: &mut Cx, pos: usize, dv: &[usize]) {
+    fn prefill_contrast(&self, cx: &mut Cx, seq: usize, pos: usize, dv: &[usize]) {
         assert!(!self.tier_on(), "--loop-cd cannot be combined with --kv-disk");
         let (blocks, cur) = dv.split_at(dv.len() - 1);
-        self.cs_bak(&cx.e, 0);
+        self.cs_bak(&cx.e, seq, 0);
         self.kv_row_bak(&cx.e, pos, 0);
         let (mut early, mut st) = (cur[0], blocks.to_vec());
         let mut va = VecAlloc { next: 1, n: N_VEC };
         // the prefill does not use the upload counter (`done`); the decode path derives arena offsets from
         // it, so start it at zero and hand it back untouched
         let saved = self.done.replace(0);
-        for ip in LOOP_END..N_PHYS { early = self.layer(cx, pos, ip, ip, early, &mut st, None, &mut va, dv); }
+        for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, dv); }
         self.done.set(saved);
         self.output_logits(&cx.e, early, &st, self.ar.logits2);
         self.kv_row_bak(&cx.e, pos, 1);
-        self.cs_bak(&cx.e, 1);
+        self.cs_bak(&cx.e, seq, 1);
     }
 
     /// --loop-cd: the six tail slots' conv state, out to `cs_bak` (dir 0) or back (dir 1)
-    fn cs_bak(&self, e: &Enc, dir: u32) {
+    fn cs_bak(&self, e: &Enc, seq: usize, dir: u32) {
         let slot = (NCH * 3) as u32;                                  // conv-state floats per K/V slot
-        let (off, n) = ((LOOP_END as u32) * slot, ((N_PHYS - LOOP_END) as u32) * slot);
+        let (off, n) = (self.cs_off(seq, LOOP_END), ((N_PHYS - LOOP_END) as u32) * slot);
         e.buf(&self.cs_bak, 0, 8);
         self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
         e.unbind(8);
@@ -2418,7 +2480,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    fn layer(&self, cx: &mut Cx, seq: usize, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
@@ -2426,7 +2488,7 @@ impl Engine {
         let l = &self.layers[ip];
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let cs_slot = (slot * NCH * 3) as u32;
+        let cs_slot = self.cs_off(seq, slot);
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -2533,11 +2595,11 @@ impl Engine {
             if self.paged_decode() {
                 // same split-K geometry over the page table; only the K/V row address differs from k_attn_d
                 let parity = pos & 1;
-                self.bind_paged(e, l.swa, parity);
+                self.bind_paged(e, seq, l.swa, parity);
                 let (n_pages, wrap) = {
                     let pg = self.paged.borrow();
                     let p = pg.as_ref().unwrap();
-                    if l.swa { (p.swa.n_pages as u32, p.seq.swa.wrap) } else { (p.full.n_pages as u32, p.seq.full.wrap) }
+                    if l.swa { (p.swa.n_pages as u32, p.seqs[seq].swa.wrap) } else { (p.full.n_pages as u32, p.seqs[seq].full.wrap) }
                 };
                 let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
                                                        kps: kps as u32, nsplit: nsplit as u32, pad: 0, ..base },
@@ -2904,6 +2966,9 @@ impl Engine {
 
     /// Encode prefill of `t` tokens (toks[p0..p0+t]) as one batch. Optionally computes logits/argmax for the last token.
     pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
+        self.encode_prefill_on(0, cb, p0, t, logits, argmax)
+    }
+    pub fn encode_prefill_on(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
         assert!(!(self.paged_mode && self.loop_cd.get() != 0.0),
             "--loop-cd snapshots the dense rings and cannot run with INK_PAGED_KV");
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
@@ -2911,7 +2976,7 @@ impl Engine {
         // a prefill after a paged decode: the scratch path's window ring only holds the prefill's last
         // window, so rebuild it from the pages before this chunk reads it
         if self.paged_mode && p0 > 0 && self.paged_ring_stale.get() {
-            self.paged_resync_swa(p0);
+            self.paged_resync_swa(seq, p0);
             self.paged_ring_stale.set(false);
         }
         let mut e = Enc::new(cb);
@@ -2922,11 +2987,11 @@ impl Engine {
             {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
-                p.prepare_prefill(1, p0, t);
-                p.prepare_prefill(0, p0, t);
-                p.n_pos = p0 + t;
+                p.prepare_prefill(seq, 1, p0, t);
+                p.prepare_prefill(seq, 0, p0, t);
+                p.seqs[seq].n_pos = p0 + t;
             }
-            self.paged_write_dirty(&e, 0);
+            self.paged_write_dirty(&e, seq, 0);
         }
         // --loop-cd: the same contrast for the last position of the chunk, i.e. for the token a prefill
         // hands to the generation loop (the one a user looks at first)
@@ -2936,7 +3001,8 @@ impl Engine {
         let mut snap: Option<Vec<usize>> = None;
         let b = self.ba.get();
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                             norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0), tok_index: p0 as u32, ty: self.tok_embd.ty, eps: self.eps };
+                             norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0),
+                             tok_index: (self.tok_base(seq) + p0) as u32, ty: self.tok_embd.ty, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
@@ -2946,7 +3012,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in 0..LOOP_START { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -2954,7 +3020,7 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
+            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
             // contrast tail cannot run here: the tail slots' keys for the earlier tokens of the chunk only
@@ -2972,10 +3038,10 @@ impl Engine {
                 snap = Some(dv);
             }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if let Some(dv) = snap {
             let mut cx = Cx { e, cb: None };
-            self.prefill_contrast(&mut cx, p0 + t - 1, &dv);
+            self.prefill_contrast(&mut cx, seq, p0 + t - 1, &dv);
             e = cx.e;
             self.bind(&e);
         }
@@ -2993,7 +3059,8 @@ impl Engine {
             }
             if argmax {
                 let nparts = 128u32;
-                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: (p0 + t) as u32, pad: [0; 3] };
+                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                                      out_index: (self.tok_base(seq) + p0 + t) as u32, pad: [0; 3] };
                 self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
@@ -3013,7 +3080,7 @@ impl Engine {
                                  slot0: 0, n_slots: n_swa as u32 };
             e.buf(&self.kv_swa.borrow(), 0, 3);
             e.buf(&p.swa.buf, 0, 8);
-            e.buf(&p.seq.swa.dev[0], 0, 9);
+            e.buf(&p.seqs[seq].swa.dev[0], 0, 9);
             self.go(&e, C_KVPREP, "k_page_ingest", &a, (n, NKV, n_swa), 128);
             e.unbind(8); e.unbind(9);
         }
@@ -3021,13 +3088,13 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    fn layer_b(&self, e: &Enc, seq: usize, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let cs_slot = (slot * NCH * 3) as u32;
+        let cs_slot = self.cs_off(seq, slot);
         let tt = t as u32;
         let es = E as u32;
         let hatt = self.hgemm;      // fp16 path: k_attn_h, half q / gate, router on the fp16 FFN input
@@ -3137,7 +3204,7 @@ impl Engine {
         };
         let paged_full = self.paged_mode && !l.swa;
         if l.swa { if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); } e.buf(&self.act.borrow(), 0, 3); }
-        else if paged_full { self.bind_paged(e, false, 0); }
+        else if paged_full { self.bind_paged(e, seq, false, 0); }
         else { self.bind_kv(e, false); }
         let ka = KvPrepArgs {
             t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv, cs_off: cs_slot, q_off: b.q,

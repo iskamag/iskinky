@@ -1,7 +1,8 @@
 # Paged KV foundation -- design
 
 Status: Phase 0 + 1 + 2 merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode), with fp16 or
-`--kv8` pages; Phase 3 (multi-stream) is next.
+`--kv8` pages. Phase 3a (per-sequence state) is merged; Phase 3a' (drop the dense SWA
+prefill ring) is next.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
 position-indexed rings (`kv_swa`, `kv_full`).
@@ -96,8 +97,10 @@ read their keys) and copies only the final window into pages after each chunk; s
 
 ## Correctness
 
-- **NoPE**: K/V rows carry no position; relocation is a raw copy. Assert the GGUF
-  `rope.dimension_count == 0` before enabling sharing.
+- **NoPE**: K/V rows carry no position; relocation is a raw copy. A full-attention page can be
+  reused at any logical position and in any order, and a table may be assembled from pages of
+  different sources: only the 40 sliding-window slots (the window) and the 3-tap conv seam depend on
+  order. Assert the GGUF `rope.dimension_count == 0` before enabling sharing.
 - **Relative bias and tau** are recomputed from logical positions at attention time (`d = pos-key_pos`,
   tau on Q/R). Never cache prepared Q/R assuming a position.
 - **SWA ring**: 33 pages of 32 tokens; the visible window never aliases the page being written.
@@ -123,6 +126,13 @@ read their keys) and copies only the final window into pages after each chunk; s
   (1), `k_attn_paged_d` reads the row's in-row scale exactly as `k_attn_d` does, and every ingest,
   relocation and page copy is a whole-record byte copy.
 - `Engine::kv_bytes()` adds the paged pools and tables; `paged_bytes()` is the pool+table total.
+- Phase 3a, per-sequence state: `PagedKv.seqs` holds one `SeqSlot` (`n_pos`, `cs`, page tables) per
+  stream; `Engine::load_with_opts(LoadOpts { max_ctx, kv8, streams })` sizes the CS pool, token rows
+  and page tables for `streams` sequences (pools are the context's page count times `streams`; the
+  page budget comes with the scheduler). `Engine::cs_off(seq, slot)`, `Session::with_stream`,
+  `Engine::reset_stream` and the `*_on(seq, ...)` step/prefill/token entry points carry the stream;
+  `load`/`load_with`, `step`, `encode_step`, `encode_prefill`, `set_tokens` and `token_at` stay the
+  B=1 presets. Stream B=1 is byte-identical to the merged phase 2.
 - Result: dense and paged prefill logits are bit-identical at every chunk boundary at 1K/4K/8K
   (`INK_CHUNK` 256 and 1024), and every cached row matches (all positions of the full-attention slots,
   the final window of the sliding-window slots). Decode logits and all 48 slots' K/V rows are
@@ -153,12 +163,19 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf PAGED_PF_FULL=1 \
       cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
 
+`tests/paged_streams.rs` sizes one engine for two sequences, runs each prompt alone and then both
+interleaved, and compares every logit bit for bit; it also asserts the two page tables share no page:
+
+    INK_PAGED_KV=1 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+      cargo test --release --test paged_streams -- --ignored --nocapture
+
 ## Phases
 
 1. **Phase 1** -- single-stream paged decode, bit-identical, opt-in. Merged.
 2. **Phase 2** -- paged prefill; no ingest, no dense full-attention ring. Merged.
 3. **Phase 3** -- multi-stream serving: separate paged batch/scheduler path. `BatchEngine` cannot
-   be reused on ROCm (it asserts `hgemm` and its memory limit is wrong for HIP).
+   be reused on ROCm (it asserts `hgemm` and its memory limit is wrong for HIP). Phase 3a
+   (per-sequence state) is merged.
 4. **Phase 4** -- SCR (suffix relocation + repair window), shared-KV swarms, prefix radix, on-disk
    exact paste, kv8 compression (done, opt-in) and WHT-KV4 (not started).
 

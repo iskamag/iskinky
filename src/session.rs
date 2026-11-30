@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub struct Session<'a> {
     pub eng: &'a Engine,
     pub tk: &'a Tokenizer,
+    /// index into the engine's per-stream state (pages, conv state, token rows)
+    pub stream: usize,
     /// tokens whose K/V and conv state are in the cache
     pub n_past: usize,
     /// a sampled token not yet fed through the model (it becomes the first input of the next step)
@@ -24,15 +26,23 @@ pub struct Stats { pub prompt_tokens: usize, pub prompt_time: Duration, pub gen_
                    pub peak_scratch: usize }
 
 impl<'a> Session<'a> {
+    /// Stream 0's session; clears the whole engine (every stream).
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         eng.reset();
-        Session { eng, tk, n_past: 0, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream: 0, n_past: 0, pending: None, stats: Stats::default() }
+    }
+
+    /// A session on stream `stream` of an engine sized for several sequences. Clears only that
+    /// stream; the other streams keep their context.
+    pub fn with_stream(eng: &'a Engine, tk: &'a Tokenizer, stream: usize) -> Session<'a> {
+        eng.reset_stream(stream);
+        Session { eng, tk, stream, n_past: 0, pending: None, stats: Stats::default() }
     }
 
     /// Resume a session whose first `n_past` tokens are already committed in `eng`'s KV/conv cache.
     pub fn resume(eng: &'a Engine, tk: &'a Tokenizer, n_past: usize) -> Session<'a> {
         assert!(!eng.paged_mode, "Session::resume trusts a caller-supplied dense cache; the paged path has no such cache to point at");
-        Session { eng, tk, n_past, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream: 0, n_past, pending: None, stats: Stats::default() }
     }
 
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
@@ -46,7 +56,7 @@ impl<'a> Session<'a> {
         assert!(self.n_past + all.len() < self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
         let t0 = Instant::now();
         self.eng.tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
-        self.eng.set_tokens(self.n_past, &all);
+        self.eng.set_tokens_on(self.stream, self.n_past, &all);
         let end = self.n_past + all.len();
         self.eng.reserve(end + 1, true);
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
@@ -56,18 +66,18 @@ impl<'a> Session<'a> {
         while p0 < end {
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
-            self.eng.encode_prefill(&cb, p0, t, p0 + t == end, true);
+            self.eng.encode_prefill_on(self.stream, &cb, p0, t, p0 + t == end, true);
             cb.commit();
             last = Some(cb);
             p0 += t;
         }
         last.unwrap().waitUntilCompleted();
         // INK_PAGED_KV: the prefill wrote the pages; both decode parity tables get the mappings now
-        self.eng.paged_finish_prefill();
+        self.eng.paged_finish_prefill_on(self.stream);
         self.n_past = end;
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
-        self.eng.token_at(end)
+        self.eng.token_at_on(self.stream, end)
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.
@@ -101,9 +111,9 @@ impl<'a> Session<'a> {
         if sampler.greedy() {
             if stop { self.pending = Some(tok); }
             else {
-                eng.set_tokens(self.n_past, &[tok]);
+                eng.set_tokens_on(self.stream, self.n_past, &[tok]);
                 let mut inflight: VecDeque<(usize, CmdBuf)> = VecDeque::new();
-                let step = |pos: usize| (pos, eng.step(pos, true, true));
+                let step = |pos: usize| (pos, eng.step_on(self.stream, pos, true, true));
                 eng.gen_reserve(self.n_past);
                 inflight.push_back(step(self.n_past));
                 loop {
@@ -119,7 +129,7 @@ impl<'a> Session<'a> {
                     let (pos, cb) = inflight.pop_front().unwrap();
                     cb.waitUntilCompleted();
                     self.n_past = pos + 1;
-                    tok = eng.token_at(pos + 1);
+                    tok = eng.token_at_on(self.stream, pos + 1);
                     if dump { eprintln!("[tok] {}", tok); }     // the pipelined loop is the generation path for every token but the first
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
@@ -135,9 +145,9 @@ impl<'a> Session<'a> {
             }
         } else {
             while !stop {
-                eng.set_tokens(self.n_past, &[tok]);
+                eng.set_tokens_on(self.stream, self.n_past, &[tok]);
                 eng.gen_reserve(self.n_past);
-                eng.step(self.n_past, true, false).waitUntilCompleted();
+                eng.step_on(self.stream, self.n_past, true, false).waitUntilCompleted();
                 self.n_past += 1;
                 tok = sampler.sample(eng.logits());
                 if dump { eprintln!("[tok] {}", tok); }

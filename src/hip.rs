@@ -387,14 +387,16 @@ impl Gpu {
 
 /// Bytes available for weights: VRAM minus the K/V cache, activations and driver overhead.
 /// `paged`: the full-attention cache is a page pool, and only the sliding-window ring survives
-/// (the dense path for the scratch prefill), so nothing scales with the context twice.
-pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool) -> usize {
+/// (the dense path for the scratch prefill), so nothing scales with the context twice. `streams`
+/// sizes the page pool; the window ring is shared by the sequential prefills and does not scale.
+pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool, streams: usize) -> usize {
     use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
     let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
     let n_full = N_SLOT - n_swa;
     let kv = if paged {
-        crate::paged::pool_bytes(max_ctx, n_swa, n_full, kvb) + n_swa * 2 * NKV * EXT * HD * kvb
+        crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, kvb)
+            + n_swa * 2 * NKV * EXT * HD * kvb
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };

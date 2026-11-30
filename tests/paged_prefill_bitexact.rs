@@ -26,7 +26,7 @@ fn kv_row(eng: &Engine, slot: usize, pos: usize) -> (Vec<u16>, Vec<u16>) {
         unsafe { std::slice::from_raw_parts(p.add(base), HD) }.to_vec()
     };
     if let Some(p) = eng.paged.borrow().as_ref() {
-        let (class, table) = if swa { (&p.swa, &p.seq.swa) } else { (&p.full, &p.seq.full) };
+        let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
         let pid = table.entries[table.index_of(pos / KV_BLK)];
         assert!(pid != u32::MAX, "page {pos} is not mapped");
         let k = class.row(pid, i, 0, 0, pos % KV_BLK);
