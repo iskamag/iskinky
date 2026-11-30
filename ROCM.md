@@ -8,7 +8,7 @@ SIMD32, 16368 MiB), Ryzen host, Linux, ROCm 10.0.
 **Numbers are not kept here.** They change with every commit; `inkling bench`, `inkling kmoepfq` and the
 interleaved A/B described under "How to measure" are the source of truth. What follows is what does not change.
 Research notes, plans and the model-specific roadmap are in `docs/research.md` and `docs/roadmap.md`;
-agent rules are in `AGENTS.md`.
+agent rules are in the workspace-level `AGENTS.md` (one directory up).
 
 ## What was ported
 
