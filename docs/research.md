@@ -130,7 +130,7 @@ Two targets, sharing the paged-KV foundation:
 ## Roadmap
 
 1. **Paged KV foundation** (chosen): single-stream paged decode, bit-identical to today, then
-   prefill; allocator/page table, conv seams, paged attention.
+   prefill; allocator/page table, conv seams, paged attention. Design: `docs/paged-kv.md`.
 2. **Speculative decoding**: loop-based draft + full verify, exact rollback, acceptance probe.
 3. **SCR + shared-KV swarms**: suffix relocation, master/diff sharing, novelty filter, summarizer.
 4. **On-disk cache + bounded replay**: exact paste first, replay for conv seam/SCR repair.
