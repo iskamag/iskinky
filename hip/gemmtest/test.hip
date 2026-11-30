@@ -202,9 +202,6 @@ int main(int argc, char ** argv) {
     }
 
     // ---------------- k_moe_gemm vs k_gemm (as0 = 0, cnt = 5, so assignment t is token t)
-    // STATUS (2026-11-29): this section still faults (the k_gemm comparison launches; pre-existing harness
-    // bug, the arena here has been grown once already). k_moe_gemm itself is validated end-to-end by the
-    // model gate instead (24 greedy tokens identical to llama.cpp, all 128 experts, 48 slot executions).
     if (only & (1u << 5)) {
         const uint Km = 512, FFv = 1152, cnt = 5;
         for (int situ = 1; situ >= 0; situ--) {
@@ -250,8 +247,9 @@ int main(int argc, char ** argv) {
             for (int half = 0; half < (situ ? 2 : 1); half++) {
                 GemmArgs g; memset(&g, 0, sizeof(g));
                 g.nseg = 1; g.T = cnt;
-                const unsigned long waddr = (unsigned long) dW + (situ ? (unsigned long) half * FFv * row_bytes : 0ul);
-                g.seg[0].w_lo = (uint) waddr; g.seg[0].w_hi = (uint) (waddr >> 32);
+                // w_lo/w_hi is an offset into the buffer passed as k_gemm's W argument, not an absolute address
+                const unsigned long woff = situ ? (unsigned long) half * FFv * row_bytes : 0ul;
+                g.seg[0].w_lo = (uint) woff; g.seg[0].w_hi = (uint) (woff >> 32);
                 g.seg[0].row_bytes = row_bytes; g.seg[0].wtype = 12;
                 g.seg[0].nrows = situ ? FFv : nrows; g.seg[0].K = Km; g.seg[0].in_off = x_off;
                 g.seg[0].out_off = gemm_out + half * cnt * FFv; g.seg[0].ldo = situ ? FFv : nrows;
