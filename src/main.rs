@@ -370,6 +370,9 @@ fn kld(o: &Opts) {
 
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    // this tool walks positions one decode step at a time and prints a bit hash over every logit of every
+    // one of them, which is what makes `--loop-cd 1 --loop-cd-pass 2` an exact self-check (see docs/loop-cd.md)
+    set_loop_cd(&eng, o);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
@@ -451,34 +454,6 @@ fn debug(o: &Opts) {
     stats("sel", &eng.arena(ar.sel, 16));
     stats("act", &eng.arena(ar.act, 8 * 1152));
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
-}
-
-fn prof(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
-    eng.reset();
-    let toks: Vec<u32> = vec![1000; o.ctx.min(4096)];
-    eng.set_tokens(0, &toks);
-    let pos = o.n.min(o.ctx - 64);   // profile at this context position
-    let time = |skip: u32, reps: usize| -> f64 {
-        eng.skip.set(skip);
-        let mut ts = Vec::new();
-        let cbs: Vec<_> = (0..reps).map(|_| { let cb = eng.gpu.cmd(); eng.encode_step(&cb, pos, true, false); cb.commit(); cb }).collect();
-        for cb in &cbs { cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
-        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        ts[reps / 2] * 1e3
-    };
-    time(0, 5);
-    let base = time(0, 15);
-    println!("full step at pos {pos}: {base:.3} ms GPU ({:.1} tok/s)", 1e3 / base);
-    let mut tot = 0.0;
-    for (c, name) in engine::CLS_NAMES.iter().enumerate() {
-        let t = time(1 << c, 9);
-        tot += base - t;
-        println!("  {name:>11}: {:7.3} ms ({:5.1}%)", base - t, (base - t) / base * 100.0);
-    }
-    let rest = time(u32::MAX, 9);
-    println!("  everything skipped: {rest:.3} ms | sum of classes {tot:.3} ms");
 }
 
 fn prof_pf(o: &Opts) {
@@ -577,7 +552,6 @@ fn main() {
         "check" => check(&o),
         "kld" => kld(&o),
         "debug" => debug(&o),
-        "prof" => prof(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
         "prof_pf" => prof_pf(&o),
