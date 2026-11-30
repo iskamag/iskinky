@@ -52,12 +52,12 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry silently keeps a
 stale `.so` and your edit does nothing.
 
-Configuration is environment variables, 18 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
+Configuration is environment variables, 20 of them. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
-warning under "How to measure"), `INK_KERNELS` (override the `.so` path). The rest are in `src/`; nothing else
-is meant for users.
+warning under "How to measure"), `INK_KERNELS` (override the `.so` path), and `INK_GU_KERNEL` / `INK_DN_KERNEL`
+(the consumers `inkling kmoepfq` measures). The rest are in `src/`; nothing else is meant for users.
 
 ## Hand-written kernels and the generator
 
@@ -67,7 +67,9 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 * `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), included by the generated
   file.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),
-  `k_moe_gemm_q8` (int8 weights + int8 activations, quantised inside the GEMM's own staging).
+  and the int8 gate+up consumers `k_moe_gemm_q8` (reference), `k_moe_gemm_q9` (32-assignment tiles) and
+  `k_moe_gemm_q10` (64-assignment tiles, selected from 384 tokens per batch up); int8 weights and activations,
+  quantised inside the GEMM's own staging.
 * `src/hip_attn.hip` -- `k_attn_b`, the tiled online-softmax attention kernel.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
@@ -112,7 +114,7 @@ Two things learned the hard way and worth keeping:
   lost).
 * **int8 for the expert down GEMM**: break-even at best -- K=1152 is too short to amortise the IQ4 codebook
   expansion. It is the right answer for gate+up (K=2304) and was rejected for down on measurement.
-* **Lane-local SiTU pairing** for gate+up (bit-identical, 246 vs 164 ms) and `PKC8=32` (175 vs 160 ms).
+* **`PKC8=32`** for the int8 gate+up staging (175 vs 160 ms).
 * **Folding `k_mix` into the router**, a router collector, 1/4/16 rows per wave for `k_mv`, a lower `kps` floor
   for attention, HIP graphs (dispatch overhead is the count, not the path), and the "cheap" LoopCD variant
   (contrasts against a state the model never emits, and moves a gate at alpha 0.5).
