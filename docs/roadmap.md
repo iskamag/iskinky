@@ -7,7 +7,7 @@ with the concrete code paths; this file is the dependency/status map.
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
 | 2 | paged KV foundation | phase 0+1+2+3a merged (opt-in), 3a' next | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | design done, 3a next | 2 | [multi-stream.md](multi-stream.md) |
+| 3 | multi-stream serving | 3a merged (per-sequence state), 3a' next | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | planned | 2 | [parallelism.md](parallelism.md) |
 | 6 | loop-based speculative decoding | planned | 2 (verify path) | [specdec.md](specdec.md) |
