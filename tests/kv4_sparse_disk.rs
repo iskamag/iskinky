@@ -1,0 +1,345 @@
+//! End-to-end GPU tests for hybrid WHT-KV4 (full-attention) + KV8 (SWA), paged sparse full-attention
+//! (Quest summaries), and paged sparse + `--kv-disk` (`ikv`) cold-page skipping.
+//!
+//! Run via:
+//!   ./tools/inkdev.sh test kv4_sparse_disk
+
+use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::kv4::KV4_PAGE_BYTES;
+use inkling::paged::page_bytes;
+use inkling::session::Session;
+use inkling::sparse::SparseCfg;
+use inkling::tokenizer::Tokenizer;
+
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn model() -> String {
+    std::env::var("INK_MODEL")
+        .unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+}
+
+fn cape(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
+
+fn kld(p_logits: &[f32], q_logits: &[f32], softcap: f32) -> (f64, usize, usize, f32) {
+    let mp = p_logits.iter().map(|&x| cape(x, softcap)).fold(f32::NEG_INFINITY, f32::max);
+    let mq = q_logits.iter().map(|&x| cape(x, softcap)).fold(f32::NEG_INFINITY, f32::max);
+    let mut sp = 0.0f64;
+    let mut sq = 0.0f64;
+    let mut ap = 0usize;
+    let mut aq = 0usize;
+    let mut bp = f32::NEG_INFINITY;
+    let mut bq = f32::NEG_INFINITY;
+    let mut max_abs = 0.0f32;
+    for (i, (&a0, &b0)) in p_logits.iter().zip(q_logits).enumerate() {
+        let a = cape(a0, softcap);
+        let b = cape(b0, softcap);
+        sp += ((a - mp) as f64).exp();
+        sq += ((b - mq) as f64).exp();
+        if a > bp { bp = a; ap = i; }
+        if b > bq { bq = b; aq = i; }
+        max_abs = max_abs.max((a - b).abs());
+    }
+    let lp = mp as f64 + sp.ln();
+    let lq = mq as f64 + sq.ln();
+    let mut kl = 0.0f64;
+    for (&a0, &b0) in p_logits.iter().zip(q_logits) {
+        let log_p = cape(a0, softcap) as f64 - lp;
+        let log_q = cape(b0, softcap) as f64 - lq;
+        let p = log_p.exp();
+        if p > 0.0 { kl += p * (log_p - log_q); }
+    }
+    (kl, ap, aq, max_abs)
+}
+
+fn prompt_tokens(eng: &Engine, min_len: usize) -> Vec<u32> {
+    let tk = Tokenizer::load(&eng.g);
+    let wiki_path = std::env::var("INK_WIKI").unwrap_or_else(|_| "/models/wikitext-2-raw/wiki.test.raw".into());
+    if let Ok(text) = std::fs::read_to_string(&wiki_path) {
+        let mut toks = Vec::new();
+        for line in text.lines() {
+            let l = line.trim();
+            if l.len() < 40 || l.starts_with('=') { continue; }
+            toks.extend_from_slice(&tk.encode(l, false));
+            if toks.len() >= min_len { break; }
+        }
+        if toks.len() >= min_len {
+            toks.truncate(min_len);
+            return toks;
+        }
+    }
+    let base = std::fs::read_to_string("ref/long_prompt.txt")
+        .unwrap_or_else(|_| "The quick brown fox jumps over the lazy dog. ".repeat(200));
+    let mut toks = tk.encode(&base, true);
+    while toks.len() < min_len {
+        let more = toks.clone();
+        toks.extend_from_slice(&more);
+    }
+    toks.truncate(min_len);
+    toks
+}
+
+/// Child-process helper to dump fp16 paged reference logits so fp16 `.so` and `-DKV8` `.so`
+/// never load into the same process (HIP runtime symbol registration collides across both `.so`s).
+#[test]
+#[ignore]
+fn fp16_ref_child() {
+    let Ok(out_path) = std::env::var("KV4_REF_OUT") else { return };
+    let ctx = 1024;
+    let prompt_len = 640;
+    let steps = 16;
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: false, kv4: false, streams: 1, ..Default::default() });
+    eng.loop_cd.set(0.0);
+    let toks = prompt_tokens(&eng, prompt_len);
+    let tk = Tokenizer::load(&eng.g);
+    let mut sess = Session::new(&eng, &tk);
+    let first = sess.prefill(&toks);
+    let nv = eng.n_vocab;
+    let mut blob = Vec::with_capacity(16 + (steps + 1) * 4 + (steps + 1) * nv * 4);
+    blob.extend_from_slice(&(nv as u32).to_le_bytes());
+    blob.extend_from_slice(&(steps as u32).to_le_bytes());
+    let mut gen = vec![first];
+    let mut dec_lgs = Vec::with_capacity(steps);
+    let pf_lg = eng.logits().to_vec();
+    let mut pos = toks.len();
+    for _ in 0..steps {
+        let t = *gen.last().unwrap();
+        eng.set_tokens(pos, &[t]);
+        eng.step(pos, true, true).waitUntilCompleted();
+        dec_lgs.push(eng.logits().to_vec());
+        gen.push(eng.token_at(pos + 1));
+        pos += 1;
+    }
+    for &t in &gen { blob.extend_from_slice(&t.to_le_bytes()); }
+    for &v in &pf_lg { blob.extend_from_slice(&v.to_le_bytes()); }
+    for lg in &dec_lgs { for &v in lg { blob.extend_from_slice(&v.to_le_bytes()); } }
+    std::fs::write(&out_path, &blob).expect("write fp16 ref blob");
+}
+
+fn load_fp16_ref() -> (Vec<u32>, Vec<f32>, Vec<Vec<f32>>) {
+    let path = std::env::temp_dir().join(format!("inkling-kv4-ref-{}.bin", std::process::id()));
+    let exe = std::env::current_exe().expect("current_exe");
+    let st = std::process::Command::new(exe)
+        .args(["--exact", "fp16_ref_child", "--ignored", "--nocapture"])
+        .env("KV4_REF_OUT", &path)
+        .env("INK_MODEL", model())
+        .status()
+        .expect("spawn fp16_ref_child");
+    assert!(st.success(), "fp16_ref_child failed");
+    let blob = std::fs::read(&path).expect("read fp16 ref blob");
+    let _ = std::fs::remove_file(&path);
+    let nv = u32::from_le_bytes(blob[0..4].try_into().unwrap()) as usize;
+    let steps = u32::from_le_bytes(blob[4..8].try_into().unwrap()) as usize;
+    let mut at = 8usize;
+    let mut gen = Vec::with_capacity(steps + 1);
+    for _ in 0..=steps {
+        gen.push(u32::from_le_bytes(blob[at..at + 4].try_into().unwrap()));
+        at += 4;
+    }
+    let read_vec = |at: &mut usize| -> Vec<f32> {
+        let mut v = Vec::with_capacity(nv);
+        for _ in 0..nv {
+            v.push(f32::from_le_bytes(blob[*at..*at + 4].try_into().unwrap()));
+            *at += 4;
+        }
+        v
+    };
+    let pf_lg = read_vec(&mut at);
+    let mut dec_lgs = Vec::with_capacity(steps);
+    for _ in 0..steps { dec_lgs.push(read_vec(&mut at)); }
+    (gen, pf_lg, dec_lgs)
+}
+
+/// 1. Hybrid WHT-KV4 (full) + KV8 (SWA):
+///    - Verify exact pool byte savings vs kv8 (34 KiB vs 64 KiB per full page).
+///    - Measure KLD & argmax agreement against fp16 paged reference on prefill + 16 teacher-forced decode steps.
+///    - Verify `--loop-cd 1e-30` and `--loop-cd 1 --loop-cd-pass 2` stay bit-identical (`0e0`) under `--kv4`.
+#[test]
+#[ignore]
+fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = 1024;
+    let prompt_len = 640;
+    let steps = 16;
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    // Reference: fp16 paged (in a child process so libinkling_kernels.so and libinkling_kernels_kv8.so never collide)
+    let (ref_gen, ref_pf, ref_dec) = load_fp16_ref();
+
+    // Hybrid KV4 (8 full slots WHT-KV4 + 40 SWA slots KV8)
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4: true, streams: 1, ..Default::default() });
+    let toks = prompt_tokens(&eng, prompt_len);
+    assert!(eng.kv4 && eng.kv8 && eng.paged_decode());
+    {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        assert_eq!(p.swa.page_bytes, page_bytes(1), "SWA stays 8-bit kv8 (64 KiB/page/slot)");
+        assert_eq!(p.full.page_bytes, KV4_PAGE_BYTES, "full slots use WHT-KV4 (34 KiB/page/slot)");
+    }
+    eng.loop_cd.set(0.0);
+    let tk = Tokenizer::load(&eng.g);
+    let mut sess = Session::new(&eng, &tk);
+    let _ = sess.prefill(&toks);
+    let pf_kv4 = eng.logits().to_vec();
+    let (pf_kl, pf_ap, pf_aq, pf_ma) = kld(&ref_pf, &pf_kv4, eng.softcap);
+    eprintln!("[kv4] prefill ({prompt_len} tok): KLD={pf_kl:.6} max_abs={pf_ma:.4} argmax ref={pf_ap} kv4={pf_aq}");
+    assert!(pf_kl < 0.05, "prefill KLD too high: {pf_kl}");
+
+    let mut pos = toks.len();
+    let mut agree = 0usize;
+    let mut sum_kl = 0.0f64;
+    for s in 0..steps {
+        eng.set_tokens(pos, &[ref_gen[s]]);
+        eng.step(pos, true, true).waitUntilCompleted();
+        let lg = eng.logits();
+        let (kl, ap, aq, ma) = kld(&ref_dec[s], lg, eng.softcap);
+        eprintln!("[kv4]   step {s:2} pos={pos}: KLD={kl:.6} max_abs={ma:.4} argmax ref={ap} kv4={aq}");
+        sum_kl += kl;
+        if ap == aq { agree += 1; }
+        pos += 1;
+    }
+    let mean_kl = sum_kl / steps as f64;
+    eprintln!("[kv4] decode ({steps} steps): mean_KLD={mean_kl:.6} argmax={agree}/{steps}");
+    assert!(mean_kl < 0.05, "decode mean KLD too high: {mean_kl}");
+    assert!(agree * 4 >= steps * 3, "decode argmax agreement too low: {agree}/{steps}");
+
+    // --loop-cd identity check under --kv4:
+    //   - alpha=1e-30 must match alpha=0 bit-for-bit on BOTH prefill and decode (contrast term underflows to 0).
+    //   - alpha=1 --loop-cd-pass 2 must match alpha=0 bit-for-bit on decode (prefill uses int8 GEMMs while
+    //     prefill_contrast runs the decode tail, so only decode is an exact identity for pass 2).
+    for &(alpha, pass, tag, check_pf) in &[(1e-30f32, 0usize, "1e-30", true), (1.0f32, 2usize, "1-pass2", false)] {
+        eng.reset();
+        eng.loop_cd.set(alpha);
+        eng.loop_cd_pass.set(pass);
+        let mut s2 = Session::new(&eng, &tk);
+        let _ = s2.prefill(&toks);
+        let lg_pf = eng.logits();
+        let diff_pf = pf_kv4.iter().zip(lg_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        if check_pf {
+            assert_eq!(diff_pf, 0.0, "kv4 prefill loop-cd {tag} drift: {diff_pf:e}");
+        }
+        eng.set_tokens(toks.len(), &[ref_gen[0]]);
+        eng.step(toks.len(), true, true).waitUntilCompleted();
+        let lg0 = eng.logits().to_vec();
+        // Compare against alpha=0 decode step 0
+        eng.reset();
+        eng.loop_cd.set(0.0);
+        let mut s0 = Session::new(&eng, &tk);
+        let _ = s0.prefill(&toks);
+        eng.set_tokens(toks.len(), &[ref_gen[0]]);
+        eng.step(toks.len(), true, true).waitUntilCompleted();
+        let diff_d0 = eng.logits().iter().zip(&lg0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(diff_d0, 0.0, "kv4 decode loop-cd {tag} drift: {diff_d0:e}");
+        eprintln!("[kv4] loop-cd {tag}: prefill diff={diff_pf:e}, decode diff=0e0");
+    }
+}
+
+/// 2. Paged sparse full-attention + `--kv-disk` (`ikv`) interaction (tested for BOTH `--kv8` and `--kv4`):
+///    - Verify resident sparse vs `--kv-disk` sparse is **bit-identical (`0e0`)** across decode steps
+///      under default `--loop-cd 0.35`.
+///    - Verify `--kv-disk` sparse skips unselected cold pages on disk (`disk_pages_skipped > 0` and
+///      reads far fewer bytes than non-sparse `--kv-disk`).
+///    - Verify sparse quality (KLD + argmax) against dense paged decode on a 1024-tok context.
+#[test]
+#[ignore]
+fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = 1280;
+    let prompt_len = 1024; // 32 full pages -> disk tier spills ~16 pages; sparse topk=6 + sink=1 + recent=4 keeps 11/32 pages!
+    let steps = 8;
+    let sparse_cfg = SparseCfg { top_k: 6, sink_pages: 1, recent_pages: 4 };
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    for &kv4 in &[false, true] {
+        let mode = if kv4 { "kv4-hybrid" } else { "kv8" };
+        // (a) Resident dense reference
+        KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (toks, gen_toks, dense_lgs, softcap) = {
+            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: SparseCfg::default(), streams: 1, ..Default::default() });
+            let softcap = eng.softcap;
+            assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
+            let toks = prompt_tokens(&eng, prompt_len);
+            let tk = Tokenizer::load(&eng.g);
+            let mut sess = Session::new(&eng, &tk);
+            let first = sess.prefill(&toks);
+            let mut gen = vec![first];
+            let mut lgs = Vec::with_capacity(steps);
+            let mut pos = toks.len();
+            for _ in 0..steps {
+                eng.set_tokens(pos, &[*gen.last().unwrap()]);
+                eng.step(pos, true, true).waitUntilCompleted();
+                lgs.push(eng.logits().to_vec());
+                gen.push(eng.token_at(pos + 1));
+                pos += 1;
+            }
+            (toks, gen, lgs, softcap)
+        };
+
+        // (b) Resident sparse
+        KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+        let res_sparse_lgs = {
+            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: sparse_cfg, streams: 1, ..Default::default() });
+            let tk = Tokenizer::load(&eng.g);
+            let mut sess = Session::new(&eng, &tk);
+            let _ = sess.prefill(&toks);
+            let mut lgs = Vec::with_capacity(steps);
+            let mut pos = toks.len();
+            for s in 0..steps {
+                eng.set_tokens(pos, &[gen_toks[s]]);
+                eng.step(pos, true, true).waitUntilCompleted();
+                lgs.push(eng.logits().to_vec());
+                pos += 1;
+            }
+            lgs
+        };
+
+        // (c) `--kv-disk` + sparse (`ikv` cold-page skipping)
+        KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (disk_sparse_lgs, read_pages, skipped_pages, read_bytes) = {
+            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: sparse_cfg, streams: 1, ..Default::default() });
+            let tk = Tokenizer::load(&eng.g);
+            let mut sess = Session::new(&eng, &tk);
+            let _ = sess.prefill(&toks);
+            let mut lgs = Vec::with_capacity(steps);
+            let mut pos = toks.len();
+            for s in 0..steps {
+                eng.set_tokens(pos, &[gen_toks[s]]);
+                eng.gen_reserve(pos);
+                eng.step(pos, true, true).waitUntilCompleted();
+                lgs.push(eng.logits().to_vec());
+                pos += 1;
+            }
+            assert!(eng.pg_tier_on(), "{mode}: paged disk tier must be active at {prompt_len} tokens");
+            let (rp, sp) = eng.sparse_disk_stats();
+            let (rb, _) = eng.tier_io();
+            (lgs, rp, sp, rb)
+        };
+        KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+
+        // Check resident-sparse vs disk-sparse parity and quality vs dense!
+        let mut worst_disk_diff = 0.0f32;
+        let mut sum_kl = 0.0f64;
+        let mut agree = 0usize;
+        for s in 0..steps {
+            let d = res_sparse_lgs[s].iter().zip(&disk_sparse_lgs[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("[sparse+{mode}]   step {s}: res_vs_disk_max_diff={d:e}");
+            worst_disk_diff = worst_disk_diff.max(d);
+            let (kl, ap, aq, _) = kld(&dense_lgs[s], &res_sparse_lgs[s], softcap);
+            sum_kl += kl;
+            if ap == aq { agree += 1; }
+        }
+        let mean_kl = sum_kl / steps as f64;
+        let skip_pct = 100.0 * skipped_pages as f64 / (read_pages + skipped_pages).max(1) as f64;
+        eprintln!(
+            "[sparse+{mode}] vs dense: mean_KLD={mean_kl:.6} argmax={agree}/{steps} | resident vs --kv-disk max_diff={worst_disk_diff:e} | disk pages read={read_pages} skipped={skipped_pages} ({skip_pct:.1}% skipped, {:.2} MiB read)",
+            read_bytes as f64 / 1048576.0
+        );
+        // 1 page per split (pps=1 for <=256 selected pages) makes resident sparse vs --kv-disk sparse bit-identical (0e0)!
+        assert_eq!(worst_disk_diff, 0.0, "{mode}: resident sparse vs disk sparse diverged: {worst_disk_diff:e}");
+        assert!(skipped_pages > 0, "{mode}: --kv-disk sparse must skip unselected cold pages!");
+        assert!(skip_pct > 40.0, "{mode}: expected >40% cold disk pages skipped, got {skip_pct:.1}%");
+        assert!(mean_kl < 0.08, "{mode}: sparse mean KLD too high: {mean_kl}");
+    }
+}

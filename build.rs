@@ -31,6 +31,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/hip_paged.hip");
     // multi-stream serving kernels (packed prefill + GPU sampling), included by src/hip_paged.hip
     println!("cargo:rerun-if-changed=src/hip_serve.hip");
+    // hybrid WHT-KV4 full-attention + Quest paged sparse kernels, included by src/hip_paged.hip
+    println!("cargo:rerun-if-changed=src/hip_kv4.hip");
     // hip_prefill.hip is the translation unit actually compiled; without this line an edit to it (and to
     // anything the other .hip files do not include) leaves a stale .so that silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_prefill.hip");

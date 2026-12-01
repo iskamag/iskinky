@@ -541,5 +541,6 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
 }
 
 #include "hip_serve.hip"
+#include "hip_kv4.hip"
 
 #endif
