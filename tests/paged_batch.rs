@@ -8,7 +8,8 @@
 //! `INK_KV8=1` runs the 8-bit page variant; `INK_BATCH_TIME=1` adds the interleaved serial/batched
 //! timing of one decode step (three alternations; the numbers a commit message quotes).
 
-use inkling::engine::{Engine, LoadOpts};
+use inkling::engine::{Engine, LoadOpts, HD, NKV, N_SLOT};
+use inkling::paged::{row_elems, KV_BLK};
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
@@ -29,6 +30,28 @@ struct Run {
     logits: Vec<Vec<u32>>,
     /// input token of every decode step (the first is the prefill's argmax)
     feed: Vec<u32>,
+    /// every slot's K/V row at the last decoded position, i.e. the row no step has attended to yet
+    last_rows: Vec<Vec<u8>>,
+}
+
+/// each slot's logical K/V row of `pos`, read through the stream's page table
+fn rows(eng: &Engine, seq: usize, pos: usize) -> Vec<Vec<u8>> {
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().expect("paged pool");
+    (0..N_SLOT).map(|slot| {
+        let (swa, i) = eng.slot_kind[slot];
+        let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+        let pid = table.entry(pos / KV_BLK);
+        assert_ne!(pid, u32::MAX, "slot {slot} of stream {seq} has no page for position {pos}");
+        let mut v = Vec::with_capacity(2 * NKV * HD * class.kvb);
+        for which in 0..2 {
+            for g in 0..NKV {
+                let e = row_elems(class.n_pages, pid, i, which, g, pos % KV_BLK);
+                v.extend(class.buf.read_range::<u8>(e * class.kvb, HD * class.kvb));
+            }
+        }
+        v
+    }).collect()
 }
 
 /// Prefill the streams in turn, then decode `steps` tokens per stream, one stream at a time.
@@ -45,7 +68,7 @@ fn serial(eng: &Engine, tk: &Tokenizer, prompts: &[Vec<u32>], steps: usize) -> V
             logits.push(bits(eng.logits()));
             if i + 1 < steps { feed.push(argmax(eng.logits())); }
         }
-        out.push(Run { logits, feed });
+        out.push(Run { logits, feed, last_rows: rows(eng, s, ses.n_past - 1) });
     }
     out
 }
@@ -55,7 +78,7 @@ fn batched(eng: &Engine, tk: &Tokenizer, prompts: &[Vec<u32>], steps: usize) -> 
     let mut ses: Vec<Session> = (0..prompts.len()).map(|s| Session::with_stream(eng, tk, s)).collect();
     let feed0: Vec<u32> = prompts.iter().enumerate().map(|(s, toks)| ses[s].prefill(toks)).collect();
     let mut poss: Vec<usize> = ses.iter().map(|s| s.n_past).collect();
-    let mut runs: Vec<Run> = feed0.iter().map(|&t| Run { logits: Vec::new(), feed: vec![t] }).collect();
+    let mut runs: Vec<Run> = feed0.iter().map(|&t| Run { logits: Vec::new(), feed: vec![t], last_rows: Vec::new() }).collect();
     for i in 0..steps {
         for s in 0..prompts.len() { eng.set_tokens_on(s, poss[s], &[runs[s].feed[i]]); }
         eng.step_batch(&poss, true, true).waitUntilCompleted();
@@ -65,6 +88,7 @@ fn batched(eng: &Engine, tk: &Tokenizer, prompts: &[Vec<u32>], steps: usize) -> 
             if i + 1 < steps { runs[s].feed.push(argmax(&eng.batch_logits(s))); }
         }
     }
+    for (s, r) in runs.iter_mut().enumerate() { r.last_rows = rows(eng, s, poss[s] - 1); }
     runs
 }
 
@@ -102,6 +126,14 @@ fn four_streams_match_their_single_stream_runs() {
         assert_eq!(a.logits.len(), b.logits.len(), "stream {s}: step count");
         for i in 0..a.logits.len() {
             compare(&format!("stream {s}"), &a.logits[i], &b.logits[i], i);
+        }
+        // every slot's K/V row at the last position: the steps above never attend to it, so this is
+        // the one part of the cache the logit comparison cannot see
+        assert_eq!(a.last_rows.len(), N_SLOT, "stream {s}: slot count");
+        for (slot, (x, y)) in a.last_rows.iter().zip(&b.last_rows).enumerate() {
+            if let Some(j) = x.iter().zip(y).position(|(p, q)| p != q) {
+                panic!("stream {s}: K/V row of slot {slot} differs at byte {j}: {} vs {}", x[j], y[j]);
+            }
         }
     }
     println!("  4 x {steps} batched steps are bit-identical to the single-stream runs");
