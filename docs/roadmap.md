@@ -7,12 +7,14 @@ with the concrete code paths; this file is the dependency/status map.
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
 | 2 | paged KV foundation | phase 0+1+2+3a+3a'+3b merged (opt-in) | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | 3a+3a'+3b merged, 3c next | 2 | [multi-stream.md](multi-stream.md) |
+| 3 | multi-stream serving | phase 3a–3d merged (`src/serve.rs`, `ChunkCache`, packed prefill, GPU sampling) | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
-| 5 | SCR + bounded replay + on-disk cache | paged disk tier merged (opt-in `--kv-disk`), SCR next | 2 | [parallelism.md](parallelism.md) |
-| 6 | loop-based speculative decoding | planned | 2 (verify path) | [specdec.md](specdec.md) |
-| 7 | loop-core/pass-exclusive offload tiering | planned, small | - | [research.md](research.md) |
-| 8 | Betelgeuse-style routing oracle | optional | host tier / larger model | [research.md](research.md) |
+| 5 | SCR + bounded replay + on-disk cache | merged (`src/scr.rs`, `src/kvcache_disk.rs`, `O_DIRECT`/`fadvise`, SWA bounded replay) | 2 | [parallelism.md](parallelism.md) |
+| 6 | loop-based speculative decoding + variable loop multiples | planned | 2 (verify path) | [specdec.md](specdec.md) |
+| 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + paged sparse (`ikv` disk-tier aware) | in progress | 2, 5 | [research.md](research.md) |
+| 8 | CPU+GPU heterogeneous prefill/decode scheduling | planned | 2, 3 | [research.md](research.md) |
+| 9 | loop-core/pass-exclusive offload tiering | planned, small | - | [research.md](research.md) |
+| 10 | Betelgeuse-style routing oracle | optional | host tier / larger model | [research.md](research.md) |
 
 ## 1. fp16 router/controller + geometry
 
