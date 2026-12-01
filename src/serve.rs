@@ -1009,6 +1009,7 @@ struct QueuedReq {
     req: ServeReq,
     skips: usize,
     thinking_budget: Option<ThinkingBudget>,
+    embd_overrides: Vec<(usize, Vec<f32>)>,
 }
 
 struct ActiveSeq {
@@ -1034,6 +1035,8 @@ struct ActiveSeq {
     swa_min_kpos: usize,
     /// Optional hard thinking-token budget tracker.
     thinking_budget: Option<ThinkingBudgetState>,
+    /// True if this sequence contains vision embedding overrides (never saved into text-keyed ChunkCache).
+    has_vision: bool,
 }
 
 /// Background CPU decode worker spawned when a GPU decode stream is demoted during a long prefill.
@@ -1049,6 +1052,7 @@ struct CpuOffloadWorker {
     cached_prefix_tokens: usize,
     prev_output: Vec<u32>,
     thinking_budget: Option<ThinkingBudgetState>,
+    has_vision: bool,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, bool)>>,
 }
@@ -1262,13 +1266,23 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Like `admit`, with an optional hard thinking-token budget (`ThinkingBudget`).
     pub fn admit_with_thinking_budget(&mut self, req: ServeReq, thinking_budget: Option<ThinkingBudget>) -> Result<u64, String> {
+        self.admit_multimodal(req, thinking_budget, Vec::new())
+    }
+
+    /// Like `admit_with_thinking_budget`, with optional per-position vision embedding overrides.
+    pub fn admit_multimodal(
+        &mut self,
+        req: ServeReq,
+        thinking_budget: Option<ThinkingBudget>,
+        embd_overrides: Vec<(usize, Vec<f32>)>,
+    ) -> Result<u64, String> {
         if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
             self.stats.rejected += 1;
             return Err(e);
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.queue.push_back(QueuedReq { id, req, skips: 0, thinking_budget });
+        self.queue.push_back(QueuedReq { id, req, skips: 0, thinking_budget, embd_overrides });
         self.stats.admitted += 1;
         Ok(id)
     }
@@ -1494,6 +1508,7 @@ impl<'a> PagedBatchEngine<'a> {
             cached_prefix_tokens: a.cached_prefix_tokens,
             prev_output: a.output,
             thinking_budget: a.thinking_budget,
+            has_vision: a.has_vision,
             stop,
             handle: Some(handle),
         });
@@ -1583,6 +1598,7 @@ impl<'a> PagedBatchEngine<'a> {
             cache_split_at: None,
             swa_min_kpos: st.swa_min_kpos,
             thinking_budget: tb,
+            has_vision: cw.has_vision,
         });
         let promote_idx = self.active.len() - 1;
         if self.maybe_force_close_thinking(promote_idx, ev) {
@@ -1791,11 +1807,19 @@ impl<'a> PagedBatchEngine<'a> {
             // Recompute cache matches & credits on EVERY iteration so `swap_remove` during eviction
             // never leaves protected indices or shared-page credits stale.
             let head = &self.queue[q_idx];
-            let pm_any = if self.prefix_sharing {
-                self.chunk_cache.find_prefix_any_tier(&head.req.prompt, cd_bits, cd_pass)
+            let has_vision = !head.embd_overrides.is_empty();
+            let prefix_slice: &[u32] = if has_vision {
+                let first_img = head.embd_overrides.iter().map(|(p, _)| *p).min().unwrap_or(0);
+                &head.req.prompt[..first_img.min(head.req.prompt.len())]
+            } else {
+                &head.req.prompt
+            };
+            let pm_any = if self.prefix_sharing && !prefix_slice.is_empty() {
+                self.chunk_cache.find_prefix_any_tier(prefix_slice, cd_bits, cd_pass)
+                    .map(|(on_host, idx, exact)| (on_host, idx, exact && !has_vision))
             } else { None };
             let pm_gpu = pm_any.and_then(|(on_host, idx, exact)| if !on_host { Some((idx, exact)) } else { None });
-            let cm = if pm_any.is_none() && self.chunk_reuse {
+            let cm = if !has_vision && pm_any.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_chunks(&head.req.prompt)
             } else { None };
             let is_exact = pm_any.is_some_and(|(_, _, exact)| exact);
@@ -1804,7 +1828,7 @@ impl<'a> PagedBatchEngine<'a> {
                 Some((true, idx, _)) => self.chunk_cache.host_prefixes[idx].tokens.len(),
                 None => 0,
             };
-            let spans = if !is_exact && cm.is_none() && self.chunk_reuse {
+            let spans = if !has_vision && !is_exact && cm.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_spans(&head.req.prompt, p0, self.chunk_swa_replay)
             } else {
                 Vec::new()
@@ -1902,10 +1926,21 @@ impl<'a> PagedBatchEngine<'a> {
             let slot = self.free_slots.pop_front().unwrap();
             self.eng.reset_stream(slot);
             self.eng.set_stream_rng(slot, q.req.seed);
+            let has_vision = !q.embd_overrides.is_empty();
+            if has_vision {
+                self.eng.set_embd_overrides(slot, &q.embd_overrides);
+            }
 
             // Re-check cache match across GPU + Host RAM right before attaching.
-            let pm_any = if self.prefix_sharing {
-                self.chunk_cache.find_prefix_any_tier(&q.req.prompt, cd_bits, cd_pass)
+            let prefix_slice: &[u32] = if has_vision {
+                let first_img = q.embd_overrides.iter().map(|(p, _)| *p).min().unwrap_or(0);
+                &q.req.prompt[..first_img.min(q.req.prompt.len())]
+            } else {
+                &q.req.prompt
+            };
+            let pm_any = if self.prefix_sharing && !prefix_slice.is_empty() {
+                self.chunk_cache.find_prefix_any_tier(prefix_slice, cd_bits, cd_pass)
+                    .map(|(on_host, idx, exact)| (on_host, idx, exact && !has_vision))
             } else { None };
             // If the best prefix hit sits in Host RAM, promote it straight back into GPU VRAM!
             // `try_fit_queued` already guaranteed enough free GPU pages for promotion.
@@ -1926,7 +1961,7 @@ impl<'a> PagedBatchEngine<'a> {
             }
 
             // Fast path: contiguous offset-0 GPU NoPE chunks (zero-copy `assemble_full_pages`).
-            let cm2 = if pm2.is_none() && self.chunk_reuse {
+            let cm2 = if !has_vision && pm2.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_chunks(&q.req.prompt)
             } else { None };
             if let Some(nm) = cm2 {
@@ -1938,7 +1973,7 @@ impl<'a> PagedBatchEngine<'a> {
             // General cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching:
             // works with OR without a preceding prefix hit `P0`, across GPU + Host RAM!
             let p0 = pm2.map_or(0, |(idx, _)| self.chunk_cache.prefixes[idx].tokens.len());
-            let spans = if self.chunk_reuse {
+            let spans = if !has_vision && self.chunk_reuse {
                 self.chunk_cache.match_nope_spans(&q.req.prompt, p0, self.chunk_swa_replay)
             } else {
                 Vec::new()
@@ -1969,6 +2004,7 @@ impl<'a> PagedBatchEngine<'a> {
                     cache_split_at: None,
                     swa_min_kpos: 0,
                     thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                    has_vision,
                 });
             }
             self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
@@ -2312,6 +2348,7 @@ impl<'a> PagedBatchEngine<'a> {
             cache_split_at: None,
             swa_min_kpos: warm0,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+            has_vision: !q.embd_overrides.is_empty(),
         });
     }
 
@@ -2351,6 +2388,7 @@ impl<'a> PagedBatchEngine<'a> {
             cache_split_at: None,
             swa_min_kpos: nm.replay_start,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+            has_vision: !q.embd_overrides.is_empty(),
         });
     }
 
@@ -2415,6 +2453,7 @@ impl<'a> PagedBatchEngine<'a> {
                 cache_split_at: None,
                 swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                has_vision: !q.embd_overrides.is_empty(),
             };
             self.stats.gen_tokens += 1;
             let hit_eos = seq.eos == Some(first_tok);
@@ -2454,6 +2493,7 @@ impl<'a> PagedBatchEngine<'a> {
                 cache_split_at: None,
                 swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                has_vision: !q.embd_overrides.is_empty(),
             });
         }
     }
@@ -2467,6 +2507,11 @@ impl<'a> PagedBatchEngine<'a> {
         first_logits: Option<(Vec<f32>, u32, usize)>,
         parent_prompt_len: Option<usize>,
     ) {
+        if self.eng.has_embd_overrides(slot)
+            || self.active.iter().any(|a| a.slot == slot && a.has_vision)
+        {
+            return;
+        }
         if tokens.is_empty() || self.chunk_cache.contains_exact_prefix(tokens) { return; }
         let plen = tokens.len();
         let (full_pids, swa_pids) = {
@@ -2512,7 +2557,7 @@ impl<'a> PagedBatchEngine<'a> {
     fn find_uncached_shared_prefix(&self) -> Option<(usize, usize)> {
         if !self.prefix_sharing { return None; }
         let fresh: Vec<usize> = self.active.iter().enumerate()
-            .filter(|(_, a)| a.state == SeqState::Prefilling && a.n_past == 0)
+            .filter(|(_, a)| a.state == SeqState::Prefilling && a.n_past == 0 && !a.has_vision)
             .map(|(i, _)| i)
             .collect();
         if fresh.is_empty() { return None; }
@@ -2521,9 +2566,9 @@ impl<'a> PagedBatchEngine<'a> {
             let p_a = &self.active[ai].prompt;
             // Compare against other fresh active sequences and queued requests.
             let others = self.active.iter().enumerate()
-                .filter(|&(j, b)| j != ai && b.state == SeqState::Prefilling && b.n_past == 0)
+                .filter(|&(j, b)| j != ai && b.state == SeqState::Prefilling && b.n_past == 0 && !b.has_vision)
                 .map(|(_, b)| b.prompt.as_slice())
-                .chain(self.queue.iter().map(|q| q.req.prompt.as_slice()));
+                .chain(self.queue.iter().filter(|q| q.embd_overrides.is_empty()).map(|q| q.req.prompt.as_slice()));
             for p_b in others {
                 let lcp = p_a.iter().zip(p_b).take_while(|(x, y)| x == y).count();
                 let aligned = (lcp.min(p_a.len().saturating_sub(1)) / KV_BLK) * KV_BLK;
@@ -2545,7 +2590,7 @@ impl<'a> PagedBatchEngine<'a> {
         let cd_pass = self.eng.loop_cd_pass.get();
         let mut i = 0;
         while i < self.active.len() {
-            if self.active[i].state == SeqState::Prefilling && self.active[i].n_past == 0 {
+            if self.active[i].state == SeqState::Prefilling && self.active[i].n_past == 0 && !self.active[i].has_vision {
                 if let Some((cidx, exact)) = self.chunk_cache.find_prefix(&self.active[i].prompt, cd_bits, cd_pass) {
                     let a = self.active.remove(i);
                     let q = QueuedReq {
@@ -2555,6 +2600,7 @@ impl<'a> PagedBatchEngine<'a> {
                         },
                         skips: 0,
                         thinking_budget: a.thinking_budget.map(|t| t.cfg),
+                        embd_overrides: Vec::new(),
                     };
                     self.attach_cached_prefix(q, a.slot, cidx, exact, ev);
                     continue;
@@ -3115,6 +3161,7 @@ pub struct ServeHttpCfg {
     pub cpu_offload: bool,
     pub spec: SpecCfg,
     pub model_id: String,
+    pub vision: Option<Arc<crate::vision::VisionEncoder>>,
 }
 
 enum ClientMsg {
@@ -3126,6 +3173,7 @@ enum ClientMsg {
 struct IncomingReq {
     req: ServeReq,
     thinking_budget: Option<ThinkingBudget>,
+    embd_overrides: Vec<(usize, Vec<f32>)>,
     tx: mpsc::Sender<ClientMsg>,
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -3263,24 +3311,44 @@ fn find_stop_pos(text: &str, stops: &[String]) -> Option<usize> {
     best
 }
 
-/// Extract text parts from OpenAI message `content` (string or `[{"type":"text","text":"..."}]`).
-/// Returns `Err` if an image part is sent while no vision projector (`--mmproj`) is loaded.
-fn extract_message_text(v: &JVal) -> Result<Vec<String>, String> {
+enum ChatContentPart {
+    Text(String),
+    Image(String),
+}
+
+enum PromptSegment {
+    Text(String),
+    Image(String),
+}
+
+/// Extract ordered text and image parts from OpenAI/Anthropic/vLLM message `content`.
+fn extract_message_parts(v: &JVal, allow_images: bool) -> Result<Vec<ChatContentPart>, String> {
     match v {
-        JVal::Str(s) => Ok(vec![s.clone()]),
+        JVal::Str(s) => Ok(vec![ChatContentPart::Text(s.clone())]),
         JVal::Arr(parts) => {
             let mut out = Vec::new();
             for p in parts {
                 match p {
-                    JVal::Str(s) => out.push(s.clone()),
+                    JVal::Str(s) => out.push(ChatContentPart::Text(s.clone())),
                     JVal::Obj(_) => {
                         let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                         if matches!(ty, "text" | "input_text") {
                             if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                                out.push(t.to_string());
+                                out.push(ChatContentPart::Text(t.to_string()));
                             }
                         } else if matches!(ty, "image_url" | "input_image" | "image") {
-                            return Err("image inputs require an Inkling-2-Mini vision projector (--mmproj); no mmproj is currently loaded".to_string());
+                            if !allow_images {
+                                return Err("image inputs require an Inkling-2-Mini vision projector (--mmproj); no mmproj is currently loaded".to_string());
+                            }
+                            let url = p.get("image_url")
+                                .and_then(|iu| match iu {
+                                    JVal::Str(s) => Some(s.as_str()),
+                                    JVal::Obj(_) => iu.get("url").and_then(|u| u.as_str()),
+                                    _ => None,
+                                })
+                                .or_else(|| p.get("url").and_then(|u| u.as_str()))
+                                .ok_or_else(|| "image part missing image_url/url string".to_string())?;
+                            out.push(ChatContentPart::Image(url.to_string()));
                         }
                     }
                     _ => {}
@@ -3292,16 +3360,23 @@ fn extract_message_text(v: &JVal) -> Result<Vec<String>, String> {
     }
 }
 
-/// Render an OpenAI `/v1/chat/completions` JSON request using Inkling-2-Mini's exact GGUF
-/// `tokenizer.chat_template`: `tools` (`tool_declare<|content_xml|>`), `reasoning_effort` /
-/// `reasoning` / `thinking` / `enable_thinking`, multi-turn `system`/`developer`/`user`/`assistant`/`tool`,
-/// `reasoning_content`, and canonical sorted-key `tool_calls` (`<|content_invoke_tool_json|>`).
-pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effort: &str) -> Result<String, String> {
+fn render_openai_chat_segments(
+    json: &JVal,
+    default_system: &str,
+    default_effort: &str,
+    allow_images: bool,
+) -> Result<Vec<PromptSegment>, String> {
     let msgs = json.get("messages").and_then(|v| v.as_arr()).ok_or_else(|| "missing messages".to_string())?;
     let rc_ctl = parse_reasoning_controls(json, default_effort);
     let effort_str = rc_ctl.effort;
 
-    let mut out = String::new();
+    let mut segs: Vec<PromptSegment> = Vec::new();
+    let mut cur_text = String::new();
+    let flush_text = |segs: &mut Vec<PromptSegment>, cur: &mut String| {
+        if !cur.is_empty() {
+            segs.push(PromptSegment::Text(std::mem::take(cur)));
+        }
+    };
 
     // 1. Optional tools declaration (`<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`)
     if let Some(tools) = json.get("tools").and_then(|v| v.as_arr()) {
@@ -3320,9 +3395,9 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
                     ("type".to_string(), JVal::Str(ty.to_string())),
                 ]));
             }
-            out.push_str("<|message_system|>tool_declare<|content_xml|>");
-            out.push_str(&JVal::Arr(specs).to_json(true));
-            out.push_str("<|end_message|>");
+            cur_text.push_str("<|message_system|>tool_declare<|content_xml|>");
+            cur_text.push_str(&JVal::Arr(specs).to_json(true));
+            cur_text.push_str("<|end_message|>");
         }
     }
 
@@ -3331,9 +3406,9 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
         matches!(m.get("role").and_then(|r| r.as_str()), Some("system") | Some("developer"))
     });
     if !has_system && !default_system.is_empty() {
-        out.push_str("<|message_system|><|content_text|>");
-        out.push_str(default_system);
-        out.push_str("<|end_message|>");
+        cur_text.push_str("<|message_system|><|content_text|>");
+        cur_text.push_str(default_system);
+        cur_text.push_str("<|end_message|>");
     }
 
     // Build tool_call_id -> function.name map for resolving `role: "tool"` headers.
@@ -3365,9 +3440,9 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
             other => return Err(format!("unknown message role: {other}")),
         };
         if !effort_emitted && role != "system" {
-            out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-            out.push_str(&effort_str);
-            out.push_str("<|end_message|>");
+            cur_text.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+            cur_text.push_str(&effort_str);
+            cur_text.push_str("<|end_message|>");
             effort_emitted = true;
         }
 
@@ -3395,10 +3470,10 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
             None
         };
         if let Some(thinking) = rc {
-            out.push_str(&header);
-            out.push_str("<|content_thinking|>");
-            out.push_str(thinking);
-            out.push_str("<|end_message|>");
+            cur_text.push_str(&header);
+            cur_text.push_str("<|content_thinking|>");
+            cur_text.push_str(thinking);
+            cur_text.push_str("<|end_message|>");
         }
 
         let tcs = if role == "assistant" {
@@ -3408,26 +3483,53 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
         };
 
         if let Some(cv) = m.get("content") {
-            let parts = extract_message_text(cv)?;
+            let parts = extract_message_parts(cv, allow_images)?;
             if parts.len() == 1 {
-                let s = &parts[0];
-                if !s.is_empty() || !(role == "assistant" && (tcs.is_some() || rc.is_some())) {
-                    out.push_str(&header);
-                    out.push_str("<|content_text|>");
-                    out.push_str(s);
-                    out.push_str("<|end_message|>");
+                match &parts[0] {
+                    ChatContentPart::Text(s) => {
+                        if !s.is_empty() || !(role == "assistant" && (tcs.is_some() || rc.is_some())) {
+                            cur_text.push_str(&header);
+                            cur_text.push_str("<|content_text|>");
+                            cur_text.push_str(s);
+                            cur_text.push_str("<|end_message|>");
+                        }
+                    }
+                    ChatContentPart::Image(url) => {
+                        if !matches!(role, "user" | "tool") {
+                            return Err("image content is only supported for user and tool messages".to_string());
+                        }
+                        cur_text.push_str(&header);
+                        cur_text.push_str("<|content_image|>");
+                        flush_text(&mut segs, &mut cur_text);
+                        segs.push(PromptSegment::Image(url.clone()));
+                        cur_text.push_str("<|end_message|>");
+                    }
                 }
             } else {
                 for p in parts {
-                    out.push_str(&header);
-                    out.push_str("<|content_text|>");
-                    out.push_str(&p);
-                    out.push_str("<|end_message|>");
+                    match p {
+                        ChatContentPart::Text(s) => {
+                            cur_text.push_str(&header);
+                            cur_text.push_str("<|content_text|>");
+                            cur_text.push_str(&s);
+                            cur_text.push_str("<|end_message|>");
+                        }
+                        ChatContentPart::Image(url) => {
+                            if !matches!(role, "user" | "tool") {
+                                return Err("image content is only supported for user and tool messages".to_string());
+                            }
+                            cur_text.push_str(&header);
+                            cur_text.push_str("<|content_image|>");
+                            flush_text(&mut segs, &mut cur_text);
+                            segs.push(PromptSegment::Image(url));
+                            cur_text.push_str("<|end_message|>");
+                        }
+                    }
                 }
             }
         } else if role != "assistant" || (tcs.is_none() && rc.is_none()) {
-            out.push_str(&header);
-            out.push_str("<|content_text|><|end_message|>");
+            cur_text.push_str(&header);
+            cur_text.push_str("<|content_text|><|end_message|>");
         }
 
         if let Some(tool_calls) = tcs {
@@ -3439,27 +3541,76 @@ pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effo
                     Some(v @ JVal::Obj(_)) => v.clone(),
                     _ => JVal::Obj(Vec::new()),
                 };
-                out.push_str("<|message_model|>");
-                out.push_str(name);
-                out.push_str("<|content_invoke_tool_json|>{\"name\":");
-                out.push_str(&json_escape(name));
-                out.push_str(",\"args\":");
-                out.push_str(&args_val.to_json(true));
-                out.push_str("}<|end_message|>");
+                cur_text.push_str("<|message_model|>");
+                cur_text.push_str(name);
+                cur_text.push_str("<|content_invoke_tool_json|>{\"name\":");
+                cur_text.push_str(&json_escape(name));
+                cur_text.push_str(",\"args\":");
+                cur_text.push_str(&args_val.to_json(true));
+                cur_text.push_str("}<|end_message|>");
             }
         }
 
         if role == "assistant" {
-            out.push_str("<|content_model_end_sampling|>");
+            cur_text.push_str("<|content_model_end_sampling|>");
         }
     }
 
     if !effort_emitted {
-        out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-        out.push_str(&effort_str);
-        out.push_str("<|end_message|>");
+        cur_text.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+        cur_text.push_str(&effort_str);
+        cur_text.push_str("<|end_message|>");
+    }
+    flush_text(&mut segs, &mut cur_text);
+    Ok(segs)
+}
+
+/// Render an OpenAI `/v1/chat/completions` JSON request to text (text-only; rejects images).
+pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effort: &str) -> Result<String, String> {
+    let segs = render_openai_chat_segments(json, default_system, default_effort, false)?;
+    let mut out = String::new();
+    for s in segs {
+        if let PromptSegment::Text(t) = s {
+            out.push_str(&t);
+        }
     }
     Ok(out)
+}
+
+/// Render & tokenize an OpenAI `/v1/chat/completions` JSON request, encoding any `image_url`/
+/// `input_image` parts on CPU via `vision` and returning `(prompt_tokens, embd_overrides)`.
+pub fn render_openai_chat_tokens(
+    json: &JVal,
+    default_system: &str,
+    default_effort: &str,
+    tk: &Tokenizer,
+    vision: Option<&crate::vision::VisionEncoder>,
+) -> Result<(Vec<u32>, Vec<(usize, Vec<f32>)>), String> {
+    let segs = render_openai_chat_segments(json, default_system, default_effort, vision.is_some())?;
+    let placeholder_tok = tk.encode("<|unused_200054|>", true).first().copied().unwrap_or(0);
+    let mut toks: Vec<u32> = Vec::new();
+    let mut overrides: Vec<(usize, Vec<f32>)> = Vec::new();
+    for s in segs {
+        match s {
+            PromptSegment::Text(t) => {
+                toks.extend(tk.encode(&t, true));
+            }
+            PromptSegment::Image(url) => {
+                let enc = vision
+                    .ok_or_else(|| "image inputs require --mmproj".to_string())?
+                    .encode_source(&url)?;
+                let pos0 = toks.len();
+                toks.resize(pos0 + enc.n_tokens, placeholder_tok);
+                for i in 0..enc.n_tokens {
+                    overrides.push((
+                        pos0 + i,
+                        enc.embds[i * enc.proj_dim..(i + 1) * enc.proj_dim].to_vec(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok((toks, overrides))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3805,7 +3956,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             }
         }
         for inc in pending_inc {
-            match engine.admit_with_thinking_budget(inc.req, inc.thinking_budget) {
+            match engine.admit_multimodal(inc.req, inc.thinking_budget, inc.embd_overrides) {
                 Ok(id) => { clients.insert(id, (inc.tx, inc.cancel_flag)); }
                 Err(err) => { let _ = inc.tx.send(ClientMsg::Error(err)); }
             }
@@ -3939,8 +4090,9 @@ fn handle_http_conn(
             _ => "high",
         };
         let max_out = max_ctx.min(16384);
+        let in_mods = if cfg.vision.is_some() { "[\"text\",\"image\"]" } else { "[\"text\"]" };
         let body = format!(
-            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_model_len\":{max_ctx},\"max_output_tokens\":{max_out},\"capabilities\":{{\"reasoning_efforts\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_effort\":{}}},\"supported_reasoning_levels\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_level\":{},\"interleaved\":{{\"field\":\"reasoning_content\"}},\"modalities\":{{\"input\":[\"text\"],\"output\":[\"text\"]}}}}]}}\n",
+            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_model_len\":{max_ctx},\"max_output_tokens\":{max_out},\"capabilities\":{{\"reasoning_efforts\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_effort\":{}}},\"supported_reasoning_levels\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_level\":{},\"interleaved\":{{\"field\":\"reasoning_content\"}},\"modalities\":{{\"input\":{in_mods},\"output\":[\"text\"]}}}}]}}\n",
             json_escape(&model_id), json_escape(def_eff), json_escape(def_eff)
         );
         write_http_response(&mut stream, "200 OK", "application/json", &body);
@@ -3971,7 +4123,7 @@ fn handle_http_conn(
         return;
     }
 
-    const MAX_BODY: usize = 16 << 20;
+    const MAX_BODY: usize = 32 << 20;
     let body_bytes = if is_chunked {
         match read_chunked_body(&mut reader, MAX_BODY) {
             Ok(b) => b,
@@ -4085,9 +4237,15 @@ fn handle_http_conn(
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
 
-    let prompt_text = if path == "/v1/chat/completions" {
-        match render_openai_chat_prompt(&json, &cfg.default_system, &cfg.default_effort) {
-            Ok(p) => p,
+    let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
+        match render_openai_chat_tokens(
+            &json,
+            &cfg.default_system,
+            &cfg.default_effort,
+            &tk,
+            cfg.vision.as_deref(),
+        ) {
+            Ok(pair) => pair,
             Err(e) => {
                 let msg = format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}\n", json_escape(&e));
                 write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
@@ -4095,13 +4253,12 @@ fn handle_http_conn(
             }
         }
     } else if let Some(p) = json.get("prompt").and_then(|v| v.as_str()) {
-        if raw { p.to_string() } else { format_chat_prompt(&cfg.default_system, &rc_ctl.effort, p) }
+        let prompt_text = if raw { p.to_string() } else { format_chat_prompt(&cfg.default_system, &rc_ctl.effort, p) };
+        (tk.encode(&prompt_text, true), Vec::new())
     } else {
         write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing prompt\"}\n");
         return;
     };
-
-    let prompt_toks = tk.encode(&prompt_text, true);
     let (max_ctx, max_full_toks) = {
         let g = shared.0.lock().unwrap();
         (g.max_ctx, g.max_full_toks)
@@ -4152,6 +4309,7 @@ fn handle_http_conn(
             g.incoming.push_back(IncomingReq {
                 req,
                 thinking_budget: thinking_budget.clone(),
+                embd_overrides: embd_overrides.clone(),
                 tx,
                 cancel_flag: cf.clone(),
             });
