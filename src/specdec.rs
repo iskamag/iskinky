@@ -157,6 +157,89 @@ pub fn verify_rejection_deterministic(
     (emitted, accepted, accepted + 1)
 }
 
+/// Sparse top-K draft probability distribution `q` (for lossless stochastic rejection sampling).
+#[derive(Clone, Debug)]
+pub struct DraftDist {
+    pub probs: Vec<(u32, f32)>,
+}
+
+impl DraftDist {
+    pub fn prob_of(&self, tok: u32) -> f32 {
+        for &(id, p) in &self.probs {
+            if id == tok { return p; }
+        }
+        0.0
+    }
+}
+
+/// Lossless Leviathan/Chen rejection sampling for stochastic drafts `d_i ~ q_i` against target
+/// logits `target_logits[0..=K]`.
+///
+/// Accepts draft `d_i` with probability `min(1, p_i(d_i) / q_i(d_i))`, where `p_i` is the exact
+/// target distribution after softcap/temp/top-k/top-p. On first rejection, resamples from the exact
+/// residual distribution `norm(max(0, p_i - q_i))` — mathematically identical to sampling from `p_i`!
+pub fn verify_rejection_stochastic(
+    drafts: &[u32],
+    draft_q: &[DraftDist],
+    target_logits: &[&[f32]],
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
+    assert_eq!(drafts.len(), draft_q.len(), "drafts/draft_q length mismatch");
+    assert_eq!(target_logits.len(), drafts.len() + 1, "target_logits length mismatch");
+    if sampler.greedy() {
+        let am: Vec<u32> = target_logits.iter().map(|lg| {
+            lg.iter().enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i as u32)
+        }).collect();
+        return verify_greedy(drafts, &am);
+    }
+
+    let mut emitted = Vec::with_capacity(drafts.len() + 1);
+    let mut accepted = 0usize;
+    for (i, &d) in drafts.iter().enumerate() {
+        let p_dist = sampler.probs(target_logits[i]);
+        let p_d = p_dist.iter().find(|&&(id, _)| id == d).map_or(0.0f32, |&(_, p)| p);
+        let q_d = draft_q[i].prob_of(d);
+        let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else if p_d > 0.0 { 1.0 } else { 0.0 };
+        let u = sampler.next_u01() as f32;
+        if u < accept_prob {
+            emitted.push(d);
+            accepted += 1;
+        } else {
+            // Exact residual sampling: norm(max(0, p(x) - q(x))).
+            let mut resid: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
+            let mut sum = 0.0f64;
+            for &(id, p) in &p_dist {
+                let r = (p - draft_q[i].prob_of(id)).max(0.0);
+                if r > 0.0 {
+                    resid.push((id, r));
+                    sum += r as f64;
+                }
+            }
+            let tok = if sum > 0.0 {
+                let mut r_u = sampler.next_u01() * sum;
+                let mut picked = resid[0].0;
+                for &(id, r) in &resid {
+                    r_u -= r as f64;
+                    if r_u <= 0.0 {
+                        picked = id;
+                        break;
+                    }
+                }
+                picked
+            } else {
+                sampler.sample(target_logits[i])
+            };
+            emitted.push(tok);
+            return (emitted, accepted, accepted + 1);
+        }
+    }
+    let bonus = sampler.sample(target_logits[drafts.len()]);
+    emitted.push(bonus);
+    (emitted, accepted, accepted + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +270,51 @@ mod tests {
         // Zero acceptance: draft[0]=10 != 11 -> emit [11], acc=0, comm=1
         let (em, acc, comm) = verify_greedy(&[10, 20], &[11, 20, 30]);
         assert_eq!((em, acc, comm), (vec![11], 0, 1));
+    }
+
+    #[test]
+    fn stochastic_verify_preserves_target_distribution() {
+        use crate::sampler::Sampler;
+        // 1. Disjoint draft vs target: draft token 0 has p(0) ~ 0, target mass on token 2 -> always rejects and picks 2
+        let dq = [DraftDist { probs: vec![(0, 1.0)] }];
+        let target0 = [-100.0f32, -100.0, 10.0, -100.0];
+        let target1 = [10.0f32, -100.0, -100.0, -100.0];
+        let mut s = Sampler::new(1.0, 4, 1.0, 0.0, 42);
+        let (em, acc, comm) = verify_rejection_stochastic(&[0], &dq, &[&target0, &target1], &mut s);
+        assert_eq!((em, acc, comm), (vec![2], 0, 1));
+
+        // 2. Identical draft and target distributions -> 100% accept + bonus
+        let target_logits = [2.0f32, 1.0, 0.0, -1.0];
+        let p_pairs = s.probs(&target_logits);
+        let mut p_dense = [0.0f32; 4];
+        for &(id, pv) in &p_pairs { p_dense[id as usize] = pv; }
+        for tok in 0..4u32 {
+            let d = [DraftDist { probs: p_pairs.clone() }];
+            let (em, acc, comm) = verify_rejection_stochastic(&[tok], &d, &[&target_logits, &target1], &mut s);
+            assert_eq!((em, acc, comm), (vec![tok, 0], 1, 2));
+        }
+
+        // 3. Mismatched q vs p: Leviathan-Chen residual sampling recovers exact marginal p
+        let q = [0.70f32, 0.20, 0.08, 0.02];
+        let q_sup: Vec<(u32, f32)> = q.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+        let mut counts = [0usize; 4];
+        let trials = 20_000usize;
+        let mut rng = Sampler::new(1.0, 4, 1.0, 0.0, 12345);
+        for _ in 0..trials {
+            let u = rng.next_u01() as f32;
+            let mut acc_q = 0.0f32;
+            let mut tok = 3u32;
+            for (i, &qi) in q.iter().enumerate() {
+                acc_q += qi;
+                if u <= acc_q { tok = i as u32; break; }
+            }
+            let d = [DraftDist { probs: q_sup.clone() }];
+            let (em, _, _) = verify_rejection_stochastic(&[tok], &d, &[&target_logits, &target1], &mut rng);
+            counts[em[0] as usize] += 1;
+        }
+        for i in 0..4 {
+            let emp = counts[i] as f32 / trials as f32;
+            assert!((emp - p_dense[i]).abs() < 0.015, "token {i}: empirical {emp:.4} vs target {:.4}", p_dense[i]);
+        }
     }
 }
