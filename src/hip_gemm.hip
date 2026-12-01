@@ -997,7 +997,7 @@ __device__ __forceinline__ void qx_stage_x(QxStage & S, uint tid, const signed c
     }
 }
 
-extern "C" __global__ void __launch_bounds__(QX_TH) k_gemm_qx(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+extern "C" __global__ void __launch_bounds__(QX_TH, 2) k_gemm_qx(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     const uchar * W = (const uchar *) __b0;
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
@@ -1028,27 +1028,27 @@ extern "C" __global__ void __launch_bounds__(QX_TH) k_gemm_qx(void * __b0, void 
         __syncthreads();
         const int4 * wp = S.w + rloc;
         const int4 * ap = S.a + mloc;
-        #pragma unroll
+        #pragma unroll 1
         for (int b = 0; b < QX_QB; b++) {
             int s2[QX_NP][QX_MP];
             #pragma unroll
             for (int i = 0; i < QX_NP; i++) for (int j = 0; j < QX_MP; j++) s2[i][j] = 0;
-            #pragma unroll
+            #pragma unroll 1
             for (int st = 0; st < 2; st++) {
                 const uint ks = 2 * b + st;
-                int4 wv[QX_NP], av[QX_MP];
-                #pragma unroll
-                for (int i = 0; i < QX_NP; i++) wv[i] = wp[ks * QX_ROWS + 4 * i];
+                int4 av[QX_MP];
                 #pragma unroll
                 for (int j = 0; j < QX_MP; j++) av[j] = ap[ks * QX_COLS + 8 * j];
                 #pragma unroll
-                for (int i = 0; i < QX_NP; i++)
+                for (int i = 0; i < QX_NP; i++) {
+                    const int4 wv = wp[ks * QX_ROWS + 4 * i];
                     #pragma unroll
                     for (int j = 0; j < QX_MP; j++)
-                        s2[i][j] = __builtin_amdgcn_sdot4(wv[i].x, av[j].x,
-                                   __builtin_amdgcn_sdot4(wv[i].y, av[j].y,
-                                   __builtin_amdgcn_sdot4(wv[i].z, av[j].z,
-                                   __builtin_amdgcn_sdot4(wv[i].w, av[j].w, s2[i][j], false), false), false), false);
+                        s2[i][j] = __builtin_amdgcn_sdot4(wv.x, av[j].x,
+                                   __builtin_amdgcn_sdot4(wv.y, av[j].y,
+                                   __builtin_amdgcn_sdot4(wv.z, av[j].z,
+                                   __builtin_amdgcn_sdot4(wv.w, av[j].w, s2[i][j], false), false), false), false);
+                }
             }
             #pragma unroll
             for (int i = 0; i < QX_NP; i++) {
