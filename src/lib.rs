@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod cpu_decode;
 pub mod cpu_moe;
 pub mod engine;
 pub mod gguf;

@@ -12,6 +12,7 @@
 //! - Phase 3d refcounted prefix sharing + COW (`k_page_copy`) + NoPE full-slot sharing
 //!   (asserts `rope.dimension_count == 0`), with LRU eviction before admission rejection.
 
+use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
 use crate::engine::{BatchSample, Engine, PackedSeg, EXT, MVB_NT};
 use crate::multistream::{json_escape, parse_json, JVal};
 use crate::paged::{seq_page_demand, swa_pages, INVALID, KV_BLK};
@@ -21,6 +22,7 @@ use crate::tokenizer::Tokenizer;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,6 +103,9 @@ pub struct ServeStats {
     pub total_full_pages: usize,
     pub reserved_swa_pages: usize,
     pub reserved_full_pages: usize,
+    pub cpu_demotions: usize,
+    pub cpu_promotions: usize,
+    pub cpu_decode_tokens: usize,
     pub prompt_time: Duration,
     pub gen_time: Duration,
 }
@@ -464,13 +469,34 @@ struct ActiveSeq {
     swa_min_kpos: usize,
 }
 
+/// Background CPU decode worker spawned when a GPU decode stream is demoted during a long prefill.
+/// Signals `stop` to finish its current token cleanly and hand back its updated `CpuStreamState`
+/// so the scheduler can immediately promote it back to the GPU!
+struct CpuOffloadWorker {
+    id: u64,
+    prompt: Vec<u32>,
+    max_new: usize,
+    sample: BatchSample,
+    seed: u64,
+    eos: Option<u32>,
+    cached_prefix_tokens: usize,
+    prev_output: Vec<u32>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, bool)>>,
+}
+
 /// Multi-stream paged serving engine with FCFS no-overcommit scheduler, packed prefill,
-/// GPU sampling, and Phase 3d `ChunkCache` (exact-prefix sharing + COW + NoPE full-slot chunks).
+/// GPU sampling, Phase 3d `ChunkCache` (exact-prefix sharing + COW + NoPE full-slot chunks),
+/// and optional dynamic CPU↔GPU decode demotion/promotion for prefill/decode asymmetry.
 pub struct PagedBatchEngine<'a> {
     pub eng: &'a Engine,
     tracker: AdmissionTracker,
     prefix_sharing: bool,
     chunk_reuse: bool,
+    hetero_cpu: bool,
+    prefill_demote_thresh: usize,
+    cpu_model: Option<Arc<CpuModel>>,
+    cpu_worker: Option<CpuOffloadWorker>,
     chunk_cache: ChunkCache,
     next_id: u64,
     free_slots: VecDeque<usize>,
@@ -482,6 +508,12 @@ pub struct PagedBatchEngine<'a> {
 
 impl<'a> Drop for PagedBatchEngine<'a> {
     fn drop(&mut self) {
+        if let Some(mut cw) = self.cpu_worker.take() {
+            cw.stop.store(true, Ordering::Release);
+            if let Some(h) = cw.handle.take() {
+                let _ = h.join();
+            }
+        }
         self.eng.gpu.sync();
         for a in self.active.drain(..) {
             self.eng.reset_stream(a.slot);
@@ -509,6 +541,10 @@ impl<'a> PagedBatchEngine<'a> {
             tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap),
             prefix_sharing: true,
             chunk_reuse: false,
+            hetero_cpu: false,
+            prefill_demote_thresh: 256,
+            cpu_model: None,
+            cpu_worker: None,
             chunk_cache: ChunkCache::new(),
             next_id: 1,
             free_slots,
@@ -516,6 +552,25 @@ impl<'a> PagedBatchEngine<'a> {
             active: Vec::new(),
             done: BTreeMap::new(),
             stats: ServeStats::default(),
+        }
+    }
+
+    /// Enable dynamic CPU↔GPU decode demotion during long prefills (`>= prefill_demote_thresh` tokens)
+    /// with automatic promotion back to the GPU as soon as the GPU finishes prefilling (or has a free slot).
+    pub fn with_hetero_cpu(mut self, enabled: bool, prefill_demote_thresh: usize) -> Self {
+        self.set_hetero_cpu(enabled, prefill_demote_thresh);
+        self
+    }
+
+    pub fn set_hetero_cpu(&mut self, enabled: bool, prefill_demote_thresh: usize) {
+        self.prefill_demote_thresh = prefill_demote_thresh.max(1);
+        if enabled {
+            if self.cpu_model.is_none() {
+                self.cpu_model = CpuModel::from_engine(self.eng).map(Arc::new);
+            }
+            self.hetero_cpu = self.cpu_model.is_some();
+        } else {
+            self.hetero_cpu = false;
         }
     }
 
@@ -574,6 +629,22 @@ impl<'a> PagedBatchEngine<'a> {
             self.done.insert(id, SeqOutcome {
                 id, state: SeqState::Cancelled, tokens: a.output,
                 prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
+        if self.cpu_worker.as_ref().is_some_and(|cw| cw.id == id) {
+            let mut cw = self.cpu_worker.take().unwrap();
+            cw.stop.store(true, Ordering::Release);
+            let mut tokens = cw.prev_output;
+            if let Some(h) = cw.handle.take() {
+                if let Ok((_, extra, _)) = h.join() {
+                    tokens.extend_from_slice(&extra);
+                }
+            }
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens,
+                prompt_tokens: cw.prompt.len(), cached_prefix_tokens: cw.cached_prefix_tokens,
             });
             self.stats.cancelled += 1;
             return true;
@@ -669,22 +740,188 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     pub fn has_work(&self) -> bool {
-        !self.queue.is_empty() || !self.active.is_empty()
+        !self.queue.is_empty() || !self.active.is_empty() || self.cpu_worker.is_some()
     }
 
     pub fn take_done(&mut self, id: u64) -> Option<SeqOutcome> {
         self.done.remove(&id)
     }
 
+    /// Pending prefill tokens across active prefilling sequences (capped at one chunk).
+    fn pending_prefill_tokens(&self) -> usize {
+        self.active.iter()
+            .filter(|a| a.state == SeqState::Prefilling)
+            .map(|a| a.prompt.len().saturating_sub(a.n_past))
+            .sum::<usize>()
+            .min(self.eng.chunk)
+    }
+
+    /// Demote one active GPU decoding stream to a background `CpuDecoder` thread so it keeps
+    /// generating tokens concurrently while the GPU executes a long prefill chunk.
+    fn maybe_demote_for_prefill(&mut self, prefill_tokens: usize) {
+        if !self.hetero_cpu || prefill_tokens < self.prefill_demote_thresh || self.cpu_worker.is_some() {
+            return;
+        }
+        let Some(model) = self.cpu_model.as_ref().cloned() else { return };
+        // Pick an active decoding stream with remaining tokens to generate.
+        let Some(idx) = self.active.iter().position(|a| {
+            a.state == SeqState::Decoding && !a.output.is_empty() && a.output.len() < a.max_new
+        }) else { return };
+
+        let a = self.active.remove(idx);
+        let next_tok = *a.output.last().unwrap();
+        let cpu_state = self.eng.demote_stream_to_cpu(a.slot, next_tok);
+        self.free_slots.push_back(a.slot);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let loop_cd = self.eng.loop_cd.get();
+        let loop_cd_pass = self.eng.loop_cd_pass.get();
+        let max_ctx = self.eng.max_ctx;
+        let max_new = a.max_new;
+        let already = a.output.len();
+        let eos = a.eos;
+        let sample = a.sample;
+        let seed = a.seed.wrapping_add(already as u64 * 0x9E37_79B9_7F4A_7C15);
+        let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(6).min(6);
+
+        let handle = std::thread::spawn(move || {
+            let mut dec = CpuDecoder::new(Arc::clone(&model), nthreads);
+            let mut st = cpu_state;
+            let mut smp = if sample.is_greedy() {
+                None
+            } else {
+                Some(Sampler::new(sample.temp, sample.top_k, sample.top_p, model.softcap, seed))
+            };
+            let mut emitted = Vec::new();
+            let mut finished = false;
+            while !stop_bg.load(Ordering::Acquire) {
+                if already + emitted.len() >= max_new || st.n_pos + 1 >= max_ctx {
+                    finished = true;
+                    break;
+                }
+                let in_tok = st.next_tok;
+                let (am, lg) = dec.step(&mut st, in_tok, loop_cd, loop_cd_pass);
+                let out_tok = match smp.as_mut() {
+                    Some(s) => s.sample(lg),
+                    None => am,
+                };
+                st.next_tok = out_tok;
+                emitted.push(out_tok);
+                if eos == Some(out_tok) || already + emitted.len() >= max_new || st.n_pos + 1 >= max_ctx {
+                    finished = true;
+                    break;
+                }
+            }
+            (st, emitted, finished)
+        });
+
+        self.cpu_worker = Some(CpuOffloadWorker {
+            id: a.id,
+            prompt: a.prompt,
+            max_new: a.max_new,
+            sample: a.sample,
+            seed: a.seed,
+            eos: a.eos,
+            cached_prefix_tokens: a.cached_prefix_tokens,
+            prev_output: a.output,
+            stop,
+            handle: Some(handle),
+        });
+        self.stats.cpu_demotions += 1;
+    }
+
+    /// Promote the background CPU-decoding stream right back onto the GPU whenever no long prefill
+    /// is pending and a GPU stream slot is free (keeps the GPU saturated at peak tok/s!).
+    fn try_promote_from_cpu(&mut self, ev: &mut StepEvent) {
+        if self.cpu_worker.is_none() {
+            return;
+        }
+        // Keep decoding on CPU while another long GPU prefill chunk is immediately queued.
+        let long_pf_pending = self.pending_prefill_tokens() >= self.prefill_demote_thresh;
+        let finished_bg = self.cpu_worker.as_ref().and_then(|w| w.handle.as_ref()).is_some_and(|h| h.is_finished());
+        if long_pf_pending && !finished_bg {
+            return;
+        }
+        if !finished_bg && self.free_slots.is_empty() {
+            return;
+        }
+
+        let mut cw = self.cpu_worker.take().unwrap();
+        cw.stop.store(true, Ordering::Release);
+        let (st, extra, finished) = cw.handle.take().unwrap().join().expect("cpu decode worker panicked");
+
+        let mut output = cw.prev_output;
+        for &tok in &extra {
+            output.push(tok);
+            ev.emitted.push((cw.id, tok));
+        }
+        self.stats.cpu_decode_tokens += extra.len();
+        self.stats.gen_tokens += extra.len();
+
+        if finished || output.len() >= cw.max_new || st.n_pos + 1 >= self.eng.max_ctx {
+            ev.finished.push(cw.id);
+            self.done.insert(cw.id, SeqOutcome {
+                id: cw.id,
+                state: SeqState::Done,
+                tokens: output,
+                prompt_tokens: cw.prompt.len(),
+                cached_prefix_tokens: cw.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+            return;
+        }
+
+        // Ensure GPU paged pool has room for the promoted stream's pages (evict LRU cache if needed).
+        let need_swa = st.swa_pages.len();
+        let need_full = st.full_pages.len();
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_swa && ff >= need_full {
+                break;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, None, &[]) {
+                break;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+
+        let slot = self.free_slots.pop_front().expect("promote requires free GPU slot");
+        self.eng.promote_stream_to_gpu(slot, &st);
+        self.eng.set_tokens_on(slot, st.n_pos, &[st.next_tok]);
+        self.eng.set_stream_rng(slot, cw.seed.wrapping_add(output.len() as u64 * 0x9E37_79B9_7F4A_7C15));
+        self.active.push(ActiveSeq {
+            id: cw.id,
+            slot,
+            state: SeqState::Decoding,
+            prompt: cw.prompt,
+            max_new: cw.max_new,
+            sample: cw.sample,
+            seed: cw.seed,
+            eos: cw.eos,
+            n_past: st.n_pos,
+            cached_prefix_tokens: cw.cached_prefix_tokens,
+            needs_cow_tail: false,
+            output,
+            cache_split_at: None,
+            swa_min_kpos: st.swa_min_kpos,
+        });
+        self.stats.cpu_promotions += 1;
+    }
+
     /// Execute one scheduler step:
     /// 1. Admit FCFS requests while slots and page budget allow (evicting LRU cache entries if needed).
-    /// 2. Run either ONE packed/chunked prefill step OR ONE batched decode step (at most 1 prefill
-    ///    chunk between decode steps).
-    /// Emitted tokens and completions from exact full-prompt cache hits during admission/attachment
-    /// are always included in the returned `StepEvent` (even if no GPU prefill/decode step runs).
+    /// 2. Promote any CPU-offloaded decode stream back to the GPU when no long prefill blocks it.
+    /// 3. Run either ONE packed/chunked prefill step (demoting a GPU decode stream to CPU concurrently
+    ///    if the prefill is long and `--hetero-cpu` is enabled) OR ONE batched decode step.
     pub fn step(&mut self) -> StepEvent {
         let mut admit_ev = StepEvent::default();
         self.try_admit_fcfs(&mut admit_ev);
+        self.try_promote_from_cpu(&mut admit_ev);
 
         let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
         let has_decoding = self.active.iter().any(|a| a.state == SeqState::Decoding);
@@ -694,7 +931,10 @@ impl<'a> PagedBatchEngine<'a> {
 
         let mut step_ev = if do_prefill {
             self.tracker.last_was_prefill = true;
-            self.step_prefill(&mut admit_ev)
+            let ev = self.step_prefill(&mut admit_ev);
+            // Right after a prefill chunk finishes, promote the CPU stream back to GPU if no more long prefill waits!
+            self.try_promote_from_cpu(&mut admit_ev);
+            ev
         } else {
             self.tracker.last_was_prefill = false;
             self.step_decode()
@@ -1093,6 +1333,12 @@ impl<'a> PagedBatchEngine<'a> {
             return StepEvent::default();
         }
 
+        // Dynamic CPU demotion: if this prefill chunk is long and a GPU decode stream is active,
+        // demote it to the background AVX2 CPU decoder BEFORE building `active_indices` so CPU
+        // generates tokens concurrently while the GPU executes `prefill_packed`!
+        let est_pf = self.pending_prefill_tokens();
+        self.maybe_demote_for_prefill(est_pf);
+
         // Build packed prefill segments up to `self.eng.chunk` total tokens.
         let mut segs: Vec<PackedSeg> = Vec::new();
         let mut active_indices: Vec<usize> = Vec::new();
@@ -1279,6 +1525,7 @@ pub struct ServeHttpCfg {
     pub default_system: String,
     pub base_seed: u64,
     pub prefix_sharing: bool,
+    pub hetero_cpu: bool,
 }
 
 enum ClientMsg {
@@ -1363,7 +1610,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     });
 
     // GPU scheduler loop on the main thread.
-    let mut engine = PagedBatchEngine::new(eng, cfg.max_batch).with_prefix_sharing(cfg.prefix_sharing);
+    let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
+        .with_prefix_sharing(cfg.prefix_sharing)
+        .with_hetero_cpu(cfg.hetero_cpu, 256);
     let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<std::sync::atomic::AtomicBool>)> = BTreeMap::new();
 
     loop {
