@@ -54,10 +54,11 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
     --kv4 --spec-lookup --cpu-offload -c 16384 -b 4 --port 8090 --effort low
 ```
 
-`serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models`, `POST /generate`, `POST /v1/completions`,
-OpenAI `POST /v1/chat/completions` (Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`,
-`reasoning_content`, `chat.completion.chunk` SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`,
-`POST /v1/ikv/pack`). `ChunkCache` combines GPU refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling &
+`serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models` (with context/output limits and reasoning-effort
+capabilities), `OPTIONS` CORS preflight, `POST /generate`, `POST /v1/completions`, OpenAI `POST /v1/chat/completions`
+(Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`, `reasoning_content`, `reasoning_effort` / `reasoning` /
+`thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
+SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `ChunkCache` combines GPU refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling &
 auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`), multi-turn decode-end context caching, and
 cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching (`--chunk-reuse`, `--ikv`, `pack-ikv`,
 `inspect-ikv`).
