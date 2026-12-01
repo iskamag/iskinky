@@ -392,7 +392,14 @@ impl PagedKv {
 
     /// pages of a prefill chunk's read range that are not mapped yet
     pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
-        let (lo, hi) = prefill_range(kind, p0, t);
+        self.prefill_need_from(seq, kind, p0, t, 0)
+    }
+
+    /// Like `prefill_need`, clamping SWA (`kind == 0`) read-range lower bound to `min_kpos / KV_BLK`
+    /// for bounded SWA replay so pages strictly before `min_kpos` are not counted or allocated.
+    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> usize {
+        let (mut lo, hi) = prefill_range(kind, p0, t);
+        if kind == 0 && min_kpos > 0 { lo = lo.max(min_kpos / KV_BLK); }
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
         (lo..=hi).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
     }
@@ -430,7 +437,14 @@ impl PagedKv {
     /// is already mapped and shared (`refs > 1`), allocates a private copy via `cow` and returns
     /// `(src_pid, dst_pid)` pairs for `k_page_copy` to execute before the write kernels run.
     pub fn prepare_prefill_cow(&mut self, seq: usize, kind: usize, p0: usize, t: usize) -> Vec<(u32, u32)> {
-        let (lo, hi) = prefill_range(kind, p0, t);
+        self.prepare_prefill_cow_from(seq, kind, p0, t, 0)
+    }
+
+    /// Like `prepare_prefill_cow`, clamping SWA (`kind == 0`) lower bound to `min_kpos / KV_BLK`
+    /// during bounded SWA replay so unreferenced SWA pages below `min_kpos` are never allocated.
+    pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> Vec<(u32, u32)> {
+        let (mut lo, hi) = prefill_range(kind, p0, t);
+        if kind == 0 && min_kpos > 0 { lo = lo.max(min_kpos / KV_BLK); }
         let write_lo = p0 / KV_BLK;
         let mut copies = Vec::new();
         for page in lo..=hi {

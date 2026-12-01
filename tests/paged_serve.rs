@@ -434,6 +434,15 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         assert_eq!(o1.tokens, ref_unaligned_s1, "COW sampled stream 1 mismatch");
         assert_eq!(o2.tokens, ref_unaligned_s2, "COW sampled stream 2 mismatch");
 
+        // Exact full-prompt cache hit with max_new=1 MUST emit token 0 and finish in StepEvent
+        // (regression test for HTTP/SSE exact-hit drop/hang).
+        let u_one = sched.admit(ServeReq::greedy(unaligned_prompt.clone(), 1, None)).unwrap();
+        let ev1 = sched.step();
+        assert_eq!(ev1.emitted, vec![(u_one, ref_unaligned_greedy[0])], "exact hit must emit token 0 in StepEvent");
+        assert_eq!(ev1.finished, vec![u_one], "exact hit with max_new=1 must report finished in StepEvent");
+        let o_one = sched.take_done(u_one).expect("exact hit max_new=1 outcome");
+        assert_eq!(o_one.tokens, vec![ref_unaligned_greedy[0]]);
+
         let st = sched.stats();
         assert!(st.prefix_hits >= 6, "expected >=6 prefix hits, got {}", st.prefix_hits);
         eprintln!(
@@ -539,8 +548,22 @@ fn run_chunk_cache_nope_reuse_and_bounded_swa_replay(eng: &Engine, kv8: bool) {
         assert_eq!(st_pin.chunk_entries, 2);
 
         let id = sched.admit(ServeReq::greedy(prompt, 8, None)).expect("admit chunk-reused req");
-        let outs = sched.run();
-        let o = outs.iter().find(|x| x.id == id).expect("chunk-reused outcome");
+        // Step through prefill once and verify no wasted SWA pages below replay_start (256 -> page 8)
+        // are allocated during bounded SWA replay.
+        let mut checked_swa = false;
+        while sched.has_work() {
+            let ev = sched.step();
+            if ev.did_prefill && !checked_swa {
+                let pg = eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                for &lp in &p.seqs[0].swa.page_of {
+                    assert!(lp < 0 || lp >= 8, "bounded SWA replay must not allocate SWA page {lp} < 8");
+                }
+                checked_swa = true;
+            }
+        }
+        assert!(checked_swa, "expected at least one prefill step for bounded SWA replay");
+        let o = sched.take_done(id).expect("chunk-reused outcome");
         assert_eq!(o.state, SeqState::Done);
         assert_eq!(o.cached_prefix_tokens, 256, "expected 256 NoPE chunk tokens reused");
         assert_eq!(o.tokens.len(), 8);

@@ -4757,7 +4757,7 @@ impl Engine {
             let (need, free) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("packed prefill without a page pool");
-                let n: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
+                let n: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
                 (n, p.free_pages(0))
             };
             if need > free {
@@ -4765,10 +4765,11 @@ impl Engine {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("packed prefill without a page pool");
                 for s in segs {
-                    let (lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
                 }
-                let need2: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
+                let need2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
                 assert!(need2 <= p.free_pages(0),
                     "sliding-window page pool too small for packed prefill ({need2} pages needed, {} free)", p.free_pages(0));
             }
@@ -4831,7 +4832,7 @@ impl Engine {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("packed prefill without a page pool");
                 let cf = p.prepare_prefill_cow(s.seq, 1, s.p0, s.len);
-                let cs = p.prepare_prefill_cow(s.seq, 0, s.p0, s.len);
+                let cs = p.prepare_prefill_cow_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos);
                 p.seqs[s.seq].n_pos = s.p0 + s.len;
                 (cf, cs)
             };
@@ -4884,6 +4885,8 @@ impl Engine {
                     let last = ((seg_t0[si] + s.len - 1) * E) as u32;
                     let base = sk_off;
                     for &v in blocks.iter().chain(std::iter::once(&cur)) {
+                        assert!(sk_off + E as u32 <= b.sv,
+                            "packed --loop-cd snapshot overflowed b.sk ({} > {})", sk_off + E as u32, b.sv);
                         let a = RowCopyArgs { dst: sk_off, src: b.vec(v) + last, n: E as u32, pad: 0 };
                         self.go(&e, C_LOOPCD, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
                         sk_off += E as u32;

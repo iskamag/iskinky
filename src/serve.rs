@@ -165,7 +165,7 @@ impl AdmissionTracker {
     }
 
     /// Remaining unallocated `(swa, full)` pages already promised to `active` sequences, plus
-    /// global transient SWA slack if any active prefilling sequence has `prompt_len > EXT`.
+    /// summed transient SWA slack across all active prefilling sequences with `prompt_len > EXT`.
     pub fn reserved_remaining(&self, active: &[ActiveDemand]) -> (usize, usize) {
         let mut rem_swa = 0usize;
         let mut rem_full = 0usize;
@@ -177,7 +177,7 @@ impl AdmissionTracker {
             rem_swa += swa_d.saturating_sub(a.held_swa) + cow;
             rem_full += full_d.saturating_sub(a.held_full) + cow;
             if a.is_prefilling {
-                pf_extra = pf_extra.max(Self::prefill_swa_extra(a.prompt_len, self.chunk));
+                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
             }
         }
         (rem_swa + pf_extra, rem_full)
@@ -214,7 +214,7 @@ impl AdmissionTracker {
             rem_swa += aswa.saturating_sub(a.held_swa) + acow;
             rem_full += afull.saturating_sub(a.held_full) + acow;
             if a.is_prefilling {
-                pf_extra = pf_extra.max(Self::prefill_swa_extra(a.prompt_len, self.chunk));
+                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
             }
         }
         free_swa >= rem_swa + need_swa + pf_extra && free_full >= rem_full + need_full
@@ -346,38 +346,61 @@ impl ChunkCache {
         self.chunks.iter().any(|e| e.tokens.as_slice() == tokens)
     }
 
+    /// Lowest-index tie-breaking argmax matching GPU `k_argmax_b1`/`k_argmax_b2`.
+    fn argmax_low_tie(lg: &[f32]) -> u32 {
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in lg.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        best_i as u32
+    }
+
+    /// Pick which cache entry to evict (`Some((is_chunk, idx))`), preferring entries that will
+    /// actually return at least one page (`refs == 1`) while skipping protected indices.
+    fn pick_lru_evict<F>(&self, skip_prefix: Option<usize>, skip_chunks: &[usize], mut pid_refs: F) -> Option<(bool, usize)>
+    where
+        F: FnMut(usize, u32) -> u32,
+    {
+        if self.prefixes.is_empty() && self.chunks.is_empty() { return None; }
+        let mut best_freeing: Option<(bool, usize, u64)> = None;
+        let mut best_any: Option<(bool, usize, u64)> = None;
+        for (i, e) in self.prefixes.iter().enumerate() {
+            if skip_prefix == Some(i) { continue; }
+            let frees = e.swa_pids.iter().any(|&(_, pid)| pid_refs(0, pid) == 1)
+                || e.full_pids.iter().any(|&pid| pid_refs(1, pid) == 1);
+            if frees && best_freeing.map_or(true, |(_, _, t)| e.last_used < t) {
+                best_freeing = Some((false, i, e.last_used));
+            }
+            if best_any.map_or(true, |(_, _, t)| e.last_used < t) {
+                best_any = Some((false, i, e.last_used));
+            }
+        }
+        for (i, c) in self.chunks.iter().enumerate() {
+            if skip_chunks.contains(&i) { continue; }
+            let frees = c.full_pids.iter().any(|&pid| pid_refs(1, pid) == 1);
+            if frees && best_freeing.map_or(true, |(_, _, t)| c.last_used < t) {
+                best_freeing = Some((true, i, c.last_used));
+            }
+            if best_any.map_or(true, |(_, _, t)| c.last_used < t) {
+                best_any = Some((true, i, c.last_used));
+            }
+        }
+        best_freeing.or(best_any).map(|(is_chunk, idx, _)| (is_chunk, idx))
+    }
+
     /// Evict the least-recently-used cache entry across both prefix and NoPE chunk entries
     /// (skipping protected indices), preferring entries that actually free at least one page (`refs == 1`).
     fn evict_one_lru(&mut self, eng: &Engine, skip_prefix: Option<usize>, skip_chunks: &[usize]) -> bool {
-        if self.prefixes.is_empty() && self.chunks.is_empty() { return false; }
-        let mut best_freeing: Option<(bool, usize, u64)> = None; // (is_chunk, idx, last_used)
-        let mut best_any: Option<(bool, usize, u64)> = None;
-        {
+        let victim = {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().expect("paged pool");
-            for (i, e) in self.prefixes.iter().enumerate() {
-                if skip_prefix == Some(i) { continue; }
-                let frees = e.swa_pids.iter().any(|&(_, pid)| p.pid_refs(0, pid) == 1)
-                    || e.full_pids.iter().any(|&pid| p.pid_refs(1, pid) == 1);
-                if frees && best_freeing.map_or(true, |(_, _, t)| e.last_used < t) {
-                    best_freeing = Some((false, i, e.last_used));
-                }
-                if best_any.map_or(true, |(_, _, t)| e.last_used < t) {
-                    best_any = Some((false, i, e.last_used));
-                }
-            }
-            for (i, c) in self.chunks.iter().enumerate() {
-                if skip_chunks.contains(&i) { continue; }
-                let frees = c.full_pids.iter().any(|&pid| p.pid_refs(1, pid) == 1);
-                if frees && best_freeing.map_or(true, |(_, _, t)| c.last_used < t) {
-                    best_freeing = Some((true, i, c.last_used));
-                }
-                if best_any.map_or(true, |(_, _, t)| c.last_used < t) {
-                    best_any = Some((true, i, c.last_used));
-                }
-            }
-        }
-        let Some((is_chunk, idx, _)) = best_freeing.or(best_any) else { return false };
+            self.pick_lru_evict(skip_prefix, skip_chunks, |kind, pid| p.pid_refs(kind, pid))
+        };
+        let Some((is_chunk, idx)) = victim else { return false };
         let mut pg = eng.paged.borrow_mut();
         let p = pg.as_mut().expect("paged pool");
         if is_chunk {
@@ -654,25 +677,37 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// Execute one scheduler step:
-    /// 1. Admit FCFS requests while slots and page budget allow (evicting LRU prefix cache if needed).
+    /// 1. Admit FCFS requests while slots and page budget allow (evicting LRU cache entries if needed).
     /// 2. Run either ONE packed/chunked prefill step OR ONE batched decode step (at most 1 prefill
     ///    chunk between decode steps).
+    /// Emitted tokens and completions from exact full-prompt cache hits during admission/attachment
+    /// are always included in the returned `StepEvent` (even if no GPU prefill/decode step runs).
     pub fn step(&mut self) -> StepEvent {
-        self.try_admit_fcfs();
+        let mut admit_ev = StepEvent::default();
+        self.try_admit_fcfs(&mut admit_ev);
 
         let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
         let has_decoding = self.active.iter().any(|a| a.state == SeqState::Decoding);
         let Some(do_prefill) = self.tracker.pick_prefill(has_prefilling, has_decoding) else {
-            return StepEvent::default();
+            return admit_ev;
         };
 
-        if do_prefill {
+        let mut step_ev = if do_prefill {
             self.tracker.last_was_prefill = true;
-            self.step_prefill()
+            self.step_prefill(&mut admit_ev)
         } else {
             self.tracker.last_was_prefill = false;
             self.step_decode()
+        };
+        if !admit_ev.emitted.is_empty() {
+            admit_ev.emitted.append(&mut step_ev.emitted);
+            step_ev.emitted = admit_ev.emitted;
         }
+        if !admit_ev.finished.is_empty() {
+            admit_ev.finished.append(&mut step_ev.finished);
+            step_ev.finished = admit_ev.finished;
+        }
+        step_ev
     }
 
     /// Drain all queued and active requests to completion and return outcomes sorted by `req_id`.
@@ -729,25 +764,27 @@ impl<'a> PagedBatchEngine<'a> {
         }).collect()
     }
 
-    fn try_admit_fcfs(&mut self) {
+    fn try_admit_fcfs(&mut self, ev: &mut StepEvent) {
         let cd_bits = self.eng.loop_cd.get().to_bits();
         let cd_pass = self.eng.loop_cd_pass.get();
         while !self.queue.is_empty() && !self.free_slots.is_empty() {
-            let head = self.queue.front().unwrap();
-            let pm = if self.prefix_sharing {
-                self.chunk_cache.find_prefix(&head.req.prompt, cd_bits, cd_pass)
-            } else { None };
-            let cm = if pm.is_none() && self.chunk_reuse {
-                self.chunk_cache.match_nope_chunks(&head.req.prompt)
-            } else { None };
-            let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = pm {
-                let e = &self.chunk_cache.prefixes[idx];
-                (e.swa_pids.len(), e.full_pids.len(), e.tokens.len() % KV_BLK != 0)
-            } else if let Some(ref nm) = cm {
-                (0, nm.replay_start / KV_BLK, false)
-            } else { (0, 0, false) };
-
             let fits = loop {
+                // Recompute cache matches & shared-page credits on EVERY iteration so `swap_remove`
+                // during eviction can never leave `skip_p`/`skip_c` or shared-page counts stale.
+                let head = self.queue.front().unwrap();
+                let pm = if self.prefix_sharing {
+                    self.chunk_cache.find_prefix(&head.req.prompt, cd_bits, cd_pass)
+                } else { None };
+                let cm = if pm.is_none() && self.chunk_reuse {
+                    self.chunk_cache.match_nope_chunks(&head.req.prompt)
+                } else { None };
+                let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = pm {
+                    let e = &self.chunk_cache.prefixes[idx];
+                    (e.swa_pids.len(), e.full_pids.len(), e.tokens.len() % KV_BLK != 0)
+                } else if let Some(ref nm) = cm {
+                    (0, nm.replay_start / KV_BLK, false)
+                } else { (0, 0, false) };
+
                 let demands = self.active_demands();
                 let (free_swa, free_full) = {
                     let pg = self.eng.paged.borrow();
@@ -775,7 +812,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.reset_stream(slot);
             self.eng.set_stream_rng(slot, q.req.seed);
 
-            // Re-check cache match after any evictions (indices may have swap_removed).
+            // Re-check cache match right before attaching.
             let pm2 = if self.prefix_sharing {
                 self.chunk_cache.find_prefix(&q.req.prompt, cd_bits, cd_pass)
             } else { None };
@@ -784,7 +821,7 @@ impl<'a> PagedBatchEngine<'a> {
             } else { None };
 
             if let Some((idx, exact)) = pm2 {
-                self.attach_cached_prefix(q, slot, idx, exact);
+                self.attach_cached_prefix(q, slot, idx, exact, ev);
             } else if let Some(nm) = cm2 {
                 self.attach_nope_chunks(q, slot, nm);
             } else {
@@ -848,7 +885,7 @@ impl<'a> PagedBatchEngine<'a> {
         });
     }
 
-    fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_idx: usize, exact: bool) {
+    fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_idx: usize, exact: bool, ev: &mut StepEvent) {
         self.eng.assert_nope("prefix cache reuse");
         self.chunk_cache.touch_prefix(cache_idx);
         let (plen, full_pids, swa_pids, cs_seam, first_logits) = {
@@ -882,7 +919,7 @@ impl<'a> PagedBatchEngine<'a> {
             // Exact full-prompt match: sample first token from cached logits and jump straight to Decoding!
             let lg = first_logits.expect("exact prefix hit requires cached logits");
             let first_tok = if q.req.sample.is_greedy() {
-                lg.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32
+                ChunkCache::argmax_low_tie(&lg)
             } else {
                 // Advance CPU sampler identically to GPU SplitMix64, then sync GPU RNG state for step 2+.
                 let mut smp = Sampler::new(q.req.sample.temp, q.req.sample.top_k, q.req.sample.top_p, self.eng.softcap, q.req.seed);
@@ -912,9 +949,11 @@ impl<'a> PagedBatchEngine<'a> {
             self.stats.gen_tokens += 1;
             let hit_eos = seq.eos == Some(first_tok);
             seq.output.push(first_tok);
+            ev.emitted.push((seq.id, first_tok));
             if hit_eos || seq.output.len() >= seq.max_new || seq.n_past + 1 >= self.eng.max_ctx {
                 self.eng.reset_stream(slot);
                 self.free_slots.push_back(slot);
+                ev.finished.push(seq.id);
                 self.done.insert(seq.id, SeqOutcome {
                     id: seq.id, state: SeqState::Done, tokens: seq.output,
                     prompt_tokens: seq.prompt.len(), cached_prefix_tokens: seq.cached_prefix_tokens,
@@ -1018,7 +1057,7 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Before running a prefill chunk, check if any fresh (`n_past == 0`) active sequence can now
     /// attach a newly-cached prefix from `ChunkCache`.
-    fn try_attach_fresh_active_prefixes(&mut self) {
+    fn try_attach_fresh_active_prefixes(&mut self, ev: &mut StepEvent) {
         if !self.prefix_sharing { return; }
         let cd_bits = self.eng.loop_cd.get().to_bits();
         let cd_pass = self.eng.loop_cd_pass.get();
@@ -1033,7 +1072,7 @@ impl<'a> PagedBatchEngine<'a> {
                             prompt: a.prompt, max_new: a.max_new, sample: a.sample, seed: a.seed, eos: a.eos,
                         },
                     };
-                    self.attach_cached_prefix(q, a.slot, cidx, exact);
+                    self.attach_cached_prefix(q, a.slot, cidx, exact, ev);
                     continue;
                 }
             }
@@ -1041,9 +1080,9 @@ impl<'a> PagedBatchEngine<'a> {
         }
     }
 
-    fn step_prefill(&mut self) -> StepEvent {
+    fn step_prefill(&mut self, admit_ev: &mut StepEvent) -> StepEvent {
         let t0 = Instant::now();
-        self.try_attach_fresh_active_prefixes();
+        self.try_attach_fresh_active_prefixes(admit_ev);
 
         // Re-check: attaching prefixes may have promoted all prefilling seqs straight to Decoding!
         if !self.active.iter().any(|a| a.state == SeqState::Prefilling) {
@@ -1771,5 +1810,71 @@ mod tests {
         let m = cc.match_nope_chunks(&long).expect("should match [B, A]");
         assert_eq!(m.chunk_indices, vec![1, 0]);
         assert_eq!(m.replay_start, 384);
+    }
+
+    #[test]
+    fn admission_sums_concurrent_prefill_swa_slack() {
+        // Two sequences both prefilling prompts > EXT (e.g. 1280 tok, chunk=256) each need
+        // prefill_swa_extra(1280, 256) = swa_pages(256) - seq_page_demand(1280).0 = 41 - 34 = 7.
+        // Concurrent prefill must sum slack (14), NOT take max (7).
+        let tr = AdmissionTracker::new(4, 2048, 256, 200, 200);
+        let extra = AdmissionTracker::prefill_swa_extra(1280, 256);
+        assert!(extra > 0, "expected positive prefill SWA slack");
+        let (swa_d, full_d) = seq_page_demand(1280 + 16);
+        let active = [ActiveDemand {
+            prompt_len: 1280, max_new: 16, is_prefilling: true,
+            held_swa: 0, held_full: 0, needs_cow_tail: false,
+        }];
+        let (res_swa, _) = tr.reserved_remaining(&active);
+        assert_eq!(res_swa, swa_d + extra);
+        // Only enough SWA pages for 2*swa_d + 1*extra -> MUST reject second concurrent prefill!
+        assert!(!tr.can_admit(&active, 2 * swa_d + extra, 2 * full_d, 1280, 16, 0, 0, false));
+        // Enough SWA pages for 2*swa_d + 2*extra -> MUST admit!
+        assert!(tr.can_admit(&active, 2 * swa_d + 2 * extra, 2 * full_d, 1280, 16, 0, 0, false));
+    }
+
+    #[test]
+    fn chunk_cache_swap_remove_eviction_keeps_protected_entry_across_rebuilds() {
+        // Put the protected entry at the tail of `prefixes` (index 2). When index 0 is evicted via
+        // `swap_remove`, the protected entry moves to index 0. Re-finding the protected entry on
+        // every iteration (as `try_admit_fcfs` does) guarantees the second eviction removes the
+        // remaining unprotected entry instead of the moved protected entry.
+        let mut cc = ChunkCache::new();
+        let p0 = vec![10u32; 32];
+        let p1 = vec![20u32; 32];
+        let p_keep = vec![30u32; 32];
+        cc.prefixes.push(PrefixEntry {
+            tokens: p0, full_pids: vec![0], swa_pids: vec![(0, 0)],
+            cs_seam: Vec::new(), first_logits: None, last_used: 1,
+        });
+        cc.prefixes.push(PrefixEntry {
+            tokens: p1, full_pids: vec![1], swa_pids: vec![(0, 1)],
+            cs_seam: Vec::new(), first_logits: None, last_used: 2,
+        });
+        cc.prefixes.push(PrefixEntry {
+            tokens: p_keep.clone(), full_pids: vec![2], swa_pids: vec![(0, 2)],
+            cs_seam: Vec::new(), first_logits: Some((vec![1.0, 2.0], 0, 0)), last_used: 3,
+        });
+
+        let mut query = p_keep.clone();
+        query.push(99);
+        for _ in 0..2 {
+            let pm = cc.find_prefix(&query, 0, 0).expect("protected entry must still match");
+            let victim = cc.pick_lru_evict(Some(pm.0), &[], |_, _| 1).expect("unprotected victim");
+            assert!(!victim.0);
+            let removed = cc.prefixes.swap_remove(victim.1);
+            assert_ne!(removed.tokens, p_keep, "must never evict the protected tail entry after swap_remove");
+        }
+        assert_eq!(cc.prefixes.len(), 1);
+        assert_eq!(cc.prefixes[0].tokens, p_keep);
+        assert!(cc.pick_lru_evict(Some(0), &[], |_, _| 1).is_none());
+    }
+
+    #[test]
+    fn greedy_argmax_tie_breaks_to_lowest_index() {
+        // Must match GPU `k_argmax_b1`/`k_argmax_b2` (`>` comparison -> lowest index wins ties).
+        assert_eq!(ChunkCache::argmax_low_tie(&[1.0, 5.0, 5.0, 2.0]), 1);
+        assert_eq!(ChunkCache::argmax_low_tie(&[f32::NEG_INFINITY, 0.0, 0.0]), 1);
+        assert_eq!(ChunkCache::argmax_low_tie(&[3.0, 3.0, 3.0]), 0);
     }
 }
