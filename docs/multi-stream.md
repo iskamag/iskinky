@@ -1,8 +1,10 @@
 # Multi-stream serving -- Phase 3 design
 
-Status: Phase 3a (per-sequence state), 3a' (page-direct sliding-window prefill) and 3b (batched
-decode, B<=4) merged; the scheduler/admission stage (3c) is next. Builds on the merged paged-KV
-foundation (`docs/paged-kv.md`).
+Status: Phases 3a–3d merged (`src/serve.rs`, `src/hip_serve.hip`, `ChunkCache`, packed prefill including
+packed WHT-KV4 via `src/hip_kv4.hip`, GPU argmax/top-k/top-p sampling, OpenAI `/v1/models` +
+`/v1/chat/completions` with Inkling-2-Mini GGUF `tools`/`tool_calls`/`reasoning_content` SSE, auto
+single-stream `--spec-lookup`, and `--cpu-offload` dynamic CPU↔GPU demotion/promotion). Builds on
+[paged-kv.md](paged-kv.md).
 
 ## Goal
 

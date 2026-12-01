@@ -18,15 +18,16 @@ agent rules are in the workspace-level `AGENTS.md` (one directory up).
 | `src/kernels.metal`, `src/prefill.metal` | `src/kernels.hip`, translated mechanically by `hip/gen.py` |
 | `k_gemm`, `k_moe_gemm`, `k_attn_b` (matrix units) | hand-written: `src/hip_gemm.hip`, `src/hip_attn.hip` |
 | `k_attn` (decode attention, generated) | hand-written `k_attn_d` in `src/hip_attn.hip` for the default decode path |
-| one `mmap`'d weight buffer | weight tiering (`src/tier.rs`), plus a CPU expert FFN (`src/cpu_moe.rs`) |
+| one `mmap`'d weight buffer | loop-core-prioritized weight tiering (`src/tier.rs`), AVX2 CPU expert FFN (`src/cpu_moe.rs`), and standalone zero-copy AVX2 CPU decoder (`src/cpu_decode.rs`) |
 | Metal `simdgroup` (32 lanes) | gfx1030 wave32 -- `simd_sum`/`simd_max`/`simd_shuffle` keep their meaning |
+| Metal `BatchEngine` (WMMA) | paged multi-stream serving (`src/serve.rs`, `src/hip_serve.hip`): `batch-paged` & OpenAI `serve-paged` (`--kv4`, `--spec-lookup`, `--cpu-offload`) |
 
 ### Not ported (Metal-only kernels)
 
 The matrix-unit GEMMs (`k_gemm_t`, `k_gemm_sg*`, `k_moe_sg*`, `k_attn_h/bt`, `k_ctrl_gf*`) and the features
 built on them: `batch`, `bench-256k`/`needle-10m` (`Kv256kPool`), `kv-share-probe`, `serve`/`persona-*`,
-`multistream`, `bench-offload`, and the disk K/V tier. Those commands panic with "kernel not part of the ROCm
-build" rather than doing something wrong.
+`multistream`, and `bench-offload`. Those commands panic with "kernel not part of the ROCm
+build" rather than doing something wrong. (Use `batch-paged` / `serve-paged` and `--kv-disk` / `--kv4` / `--sparse-topk` on ROCm.)
 
 ## Model files
 
@@ -49,15 +50,27 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
     -p "The capital of France is" -n 16 -c 1024 --greedy --effort none
 ./target/release/inkling bench -m ... -p "..." -n 32 -c 2048 --effort none
 ./target/release/inkling info -m ...        # type census + weight placement, no step
+./target/release/inkling serve-paged -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+    --kv4 --spec-lookup --cpu-offload -c 16384 -b 4 --port 8090 --effort low
 ```
+
+`serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models`, `POST /generate`, `POST /v1/completions`,
+and OpenAI `POST /v1/chat/completions` (Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`,
+`reasoning_content`, `chat.completion.chunk` SSE, and automatic `ChunkCache` prefix reuse across turns).
 
 `tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`).
 
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
-`src/hip_serve.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_spec.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
 silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
-engine loads the second only for `--kv8` (`INK_KERNELS` overrides both).
+engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
+
+Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
+`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--spec-lookup`
+(lossless n-gram lookup speculative decode in single-stream and `B=1` serving), `--cpu-offload` (dynamic
+CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `batch-paged`/`serve-paged`),
+and `--kv-disk` (paged/dense NVMe spill).
 
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
@@ -109,6 +122,9 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   window-ring commit, page copy and the page-table entry write. Compiles for fp16 and, with `-DKV8`, for int8
   rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
+* `src/hip_serve.hip` -- packed multi-sequence prefill (`k_packed_*`, `k_attn_b_packed`) and batched GPU argmax / radix top-k/top-p sampling (`k_argmax_b*`, `k_topk_logits_b`, `k_sample_topk_b`), included by `src/hip_paged.hip`.
+* `src/hip_kv4.hip` -- hybrid WHT-KV4 full-attention prefill/packed-prefill/decode (`k_kvprep_kv4_b`, `k_packed_kvprep_kv4_b`, `k_attn_b_kv4[_packed]`, `k_attn_paged_kv4[_sparse]_d`), Quest page summarization/scoring, and page copy/reloc/loop-CD kernels, included by `src/hip_paged.hip`.
+* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep`, `k_verify_postconv`, `k_spec_cs_restore`, `k_attn_paged_kv4_b`), included by `src/hip_paged.hip`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).

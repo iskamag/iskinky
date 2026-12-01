@@ -1,6 +1,8 @@
 # Parallelism, shared KV, and caching plan
 
-Status: planned. Depends on the paged-KV foundation in [paged-kv.md](paged-kv.md).
+Status: Multi-stream serving (`src/serve.rs`, `ChunkCache`), NoPE SCR (`src/scr.rs`), and persistent
+on-disk KV caching with bounded SWA replay (`src/kvcache_disk.rs`) are merged on top of
+[paged-kv.md](paged-kv.md); shared-KV agent swarms (SwarmEvolve) remain planned.
 
 Two targets share the same primitives:
 

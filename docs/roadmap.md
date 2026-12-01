@@ -105,19 +105,19 @@ rollback exactly on rejection.
   <https://arxiv.org/abs/2304.04487>, REST <https://arxiv.org/abs/2311.08252>.
 - Details: [specdec.md](specdec.md).
 
-## 7. Loop-core/pass-exclusive offload tiering
+## 9. Loop-core/pass-exclusive offload tiering
 
 Goal: for a tiered/larger model, pin the three-times-read loop layers first and the pass-2-exclusive
 expert union, instead of layer-order tiering.
 
-- First milestone: change the `tier.rs` ordering to weight by execution count; no effect on the
-  fully resident IQ4_XS.
-- Sources: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [offload.rs](../src/offload.rs);
+- Status: merged (`src/tier.rs` prioritizes 3x loop-core layers `6..18` ahead of 1x stem/tail); no
+  effect on the fully resident IQ4_XS.
+- Sources: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [cpu_decode.rs](../src/cpu_decode.rs), [offload.rs](../src/offload.rs);
   route analysis in [research.md](research.md); dumps in `ref/routes/`.
 - Do not build a pass-aware predictor: pass-2 routing is nearly uncorrelated with pass 0/1 and has
   poor temporal locality.
 
-## 8. Routing oracle (optional)
+## 10. Routing oracle (optional)
 
 Goal: prefetch nonresident outer-layer experts for a model that does not fit (Q4_K_M, larger
 checkpoints, or a small VRAM budget).
@@ -138,11 +138,17 @@ Local:
 - [hip_dec.hip](../src/hip_dec.hip) -- decode dots, `k_mv`, `k_moe_gu`, `k_moe_down`, loop-CD.
 - [hip_gemm.hip](../src/hip_gemm.hip) -- hand-written prefill GEMMs.
 - [hip_attn.hip](../src/hip_attn.hip) -- `k_attn_b`/`k_attn_d`.
+- [hip_paged.hip](../src/hip_paged.hip), [paged.rs](../src/paged.rs) -- paged KV pool/tables and paged attention.
+- [serve.rs](../src/serve.rs), [hip_serve.hip](../src/hip_serve.hip) -- multi-stream scheduler, `ChunkCache`, packed prefill, GPU sampling, OpenAI agent/tool-calling HTTP/SSE server.
+- [kv4.rs](../src/kv4.rs), [sparse.rs](../src/sparse.rs), [hip_kv4.hip](../src/hip_kv4.hip) -- hybrid WHT-KV4 full-attention, packed KV4 prefill, Quest paged sparse attention + disk cold-page skipping.
+- [specdec.rs](../src/specdec.rs), [hip_spec.hip](../src/hip_spec.hip) -- lossless `--spec-lookup` speculative verify and 48-slot CS rollback.
+- [scr.rs](../src/scr.rs), [kvcache_disk.rs](../src/kvcache_disk.rs) -- NoPE suffix reuse and persistent on-disk KV cache with bounded SWA replay.
 - [hip_iq4.hip](../src/hip_iq4.hip) -- IQ4 codebook.
 - [batch.rs](../src/batch.rs), [batch.metal](../src/batch.metal) -- Metal paged KV/batch reference.
 - [kv_share.rs](../src/kv_share.rs), [kv256k.rs](../src/kv256k.rs) -- Metal shared/compressed KV.
-- [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [offload.rs](../src/offload.rs) --
-  nonresident weight path.
+- [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [cpu_decode.rs](../src/cpu_decode.rs), [offload.rs](../src/offload.rs) --
+  loop-core weight tiering, AVX2 IQ4/Q8 CPU MoE (single + batched), standalone zero-copy AVX2 CPU decoder & GPU↔CPU decode offload.
+- [tools/inkdev.sh](../tools/inkdev.sh) -- unified container build/gate/test/benchmark helper.
 - [iq4test.hip](../hip/gemmtest/iq4test.hip) -- kernel harness.
 - [ROCM.md](../ROCM.md) -- port doc and measurement method.
 - `ref/routes/{a,b,c}.txt` -- execution-order route dumps; `ref/iq4xs-gate.md` -- port gate.
