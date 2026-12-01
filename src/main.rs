@@ -163,10 +163,8 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 /// --loop-cd: loop-wise contrastive decoding on the decode path (a no-op unless asked for)
 fn set_loop_cd(eng: &Engine, o: &Opts) {
     if o.loop_cd == 0.0 { return; }
-    // --kv-disk plans the file reads per layer execution; the contrast runs six of them twice
+    // --kv-disk plans the file reads per layer execution; the contrast runs the tail twice
     assert!(!engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "--loop-cd cannot be combined with --kv-disk");
-    // the contrast re-runs the tail at one position and restores the dense rings around it
-    assert!(!eng.paged_mode, "--loop-cd cannot be combined with INK_PAGED_KV");
     eng.loop_cd.set(o.loop_cd);
     eng.loop_cd_pass.set(o.loop_cd_pass);
     eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);

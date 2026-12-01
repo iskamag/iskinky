@@ -488,6 +488,7 @@ impl Enc {
             }
         }
         let mut args: Vec<*mut c_void> = ptrs.iter_mut().map(|p| p as *mut *mut c_void as *mut c_void).collect();
+        if CHECK.with(|c| c.get()) { eprintln!("[launch] {} grid {:?}", name_of(p.f), grid); }
         let e = unsafe {
             hipModuleLaunchKernel(p.f, grid.0 as u32, grid.1 as u32, grid.2 as u32, tg as u32, 1, 1, 0, self.stream,
                                   args.as_mut_ptr(), null_mut())

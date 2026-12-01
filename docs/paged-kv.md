@@ -128,7 +128,7 @@ does not wrap before its early queries read their keys. The dense scratch path i
   `Engine::paged_finish_prefill` syncs both parity tables after the prompt and retires the chunk's
   own sliding-window pages.
 - Gated while `INK_PAGED_KV` is set: `qcap`, `prune`, `kv_dump`, `kv_screen`, `snapshot`/`restore`,
-  `--kv-disk`, `--loop-cd`. `Session::resume` is refused.
+  `--kv-disk`. `Session::resume` is refused.
 - `--kv8` pages are the same layout with `kv_t` = int8 rows: the page buffers are sized with `kvb`
   (1), `k_attn_paged_d` reads the row's in-row scale exactly as `k_attn_d` does, and every ingest,
   relocation and page copy is a whole-record byte copy.
@@ -147,6 +147,11 @@ does not wrap before its early queries read their keys. The dense scratch path i
 - Sliding-window prefill is page-direct (3a'), so the two pools are the only K/V storage: no dense
   ring is allocated in paged mode, `reserve` does not grow one, and the batch arena's window scratch
   is unused.
+- `--loop-cd` runs on pages: the prefill contrast snapshots the chunk's last K/V row through the page
+  table (`k_loopcd_kv_paged`, one entry per (slot, K|V), raw byte copies so a kv8 row moves whole) and
+  the tail slots' conv state, and it needs both step-parity tables mapped before its tail runs
+  (`encode_prefill_on` writes the second parity when the flag is set). The decode contrast needs no row
+  backup: it runs before the real tail, which overwrites that page row.
 - Result: dense and paged prefill logits are bit-identical at every chunk boundary at 1K/4K/8K
   (`INK_CHUNK` 256 and 1024), and every cached row matches (all positions of the full-attention slots,
   the final window of the sliding-window slots). Decode logits and all 48 slots' K/V rows are
@@ -208,8 +213,8 @@ interleaved, and compares every logit bit for bit; it also asserts the two page 
   prefill chunk (`SWA_PAGES + chunk/32` pages per sequence).
 - The page pool is sized for the whole configured context at load, so a paged run pays its full
   cache up front (dense grows on demand).
-- Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`, `--loop-cd`)
-  assume dense rings and must be gated while paged.
+- Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`) assume dense
+  rings and must be gated while paged.
 - On Linux `F_NOCACHE` is zero; the disk tier is not actually uncached. Use `O_DIRECT`/`fadvise`
   for the paged disk cache.
 

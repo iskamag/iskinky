@@ -84,6 +84,10 @@ Batched decode twins (bit-exact per token), in `src/hip_dec.hip` and `src/hip_pa
   and conv epilogue are unchanged, so no expert union (see above).
 - `k_ctrl_apply_f16_b` -- `k_ctrl_apply_f16` with the per-token `ss`/`ctrlg` slots reached by
   `tstride` instead of the single-token `slot` stride; same arithmetic.
+- `--loop-cd`: `contrast_logits_batch` runs the tail once for all streams, with one conv-state backup
+  set per stream (`k_loopcd_cs` at the stream's slice) and `k_loopcd` folded per stream over
+  `logits`/`logits2`; the tail's K/V writes at each stream's position are overwritten by the real
+  tail, so no row backup is needed (see `docs/loop-cd.md`).
 - `k_attn_paged_b` -- builds one `k_attn_paged_d` argument block per stream (pos, nkeys, splits, tau,
   table stripe, cs, counters) and calls the same impl, so split-K/softmax/combine cannot drift;
   grid `(widest split count, NKV, streams)` with a per-token early return.
@@ -165,7 +169,7 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 - Using int8 prefill consumers for batched decode breaks bit equality; use decode twins.
 - Memory at B>=3: fp16 allows B=4 at ~4K only without the ring; 4x8K pages need `--kv8` (now built
   and quality-gated). Admission must reject, not evict.
-- Dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, snapshot/restore, `--kv-disk`, `--loop-cd`,
+- Dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, snapshot/restore, `--kv-disk`,
   `Session::resume`, persona, tier) stay gated in paged mode.
 - Hidden single-token assumptions: `sel_log` stride, arena row offsets, single logits buffer.
   Build the batch layer on `BArena`/`mix_t`, which already handle `t` tokens.
