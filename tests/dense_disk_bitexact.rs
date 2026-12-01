@@ -45,7 +45,7 @@ fn sample_rows(eng: &Engine, n_prompt: usize, n_pos: usize) -> Vec<Row> {
 fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: bool, disk: bool)
     -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>, [usize; 4]) {
     KV_DISK.store(disk, std::sync::atomic::Ordering::Relaxed);
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
     assert!(!eng.paged_decode(), "this test is the dense path");
     let tk = Tokenizer::load(&eng.g);
     let mut s = Session::new(&eng, &tk);

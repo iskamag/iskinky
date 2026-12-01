@@ -656,6 +656,8 @@ pub struct Engine {
     /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
     pub streams: usize,
     pub n_vocab: usize,
+    /// GGUF `rope.dimension_count`: must be 0 (NoPE) for page sharing / relocation
+    pub rope_dim: u64,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
 
@@ -679,25 +681,36 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
 
 /// `Engine::load_with_opts`: the context, the cache width, and how many independent sequences the
 /// engine is sized for. `Engine::load`/`load_with` are the single-stream presets.
-#[derive(Clone, Copy)]
+/// When `page_budget` is `Some`, paged KV is enabled automatically and the page pools are sized
+/// from the budget (`INK_PAGE_MIB`, `INK_PAGE_SPLIT`, respecting `INK_VRAM_RESERVE`) instead of
+/// `streams * max_ctx`.
+#[derive(Clone, Copy, Debug)]
 pub struct LoadOpts {
     pub max_ctx: usize,
     /// keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact)
     pub kv8: bool,
     /// independent sequences: per-sequence page tables, conv state and token rows
     pub streams: usize,
+    /// optional Phase 3c page budget for multi-stream serving (`None` = fixed `streams * max_ctx`)
+    pub page_budget: Option<crate::paged::PageBudget>,
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        LoadOpts { max_ctx: 4096, kv8: false, streams: 1, page_budget: None }
+    }
 }
 
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: KV8.load(std::sync::atomic::Ordering::Relaxed), streams: 1 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: KV8.load(std::sync::atomic::Ordering::Relaxed), streams: 1, page_budget: None })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, streams: 1 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, streams: 1, page_budget: None })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8, streams } = o;
+        let LoadOpts { max_ctx, kv8, streams, page_budget } = o;
         assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
@@ -714,18 +727,22 @@ impl Engine {
         assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
-        // Paged KV (INK_PAGED_KV=1): pages carry no position, so sharing/relocation is a raw copy only
-        // if the model has no RoPE. The sliding-window pool must hold the window plus one unaligned
-        // slack page for decode, and a prefill chunk's own pages beside it (paged::swa_pages). Both
-        // kinds write and read pages directly; there is no dense ring in paged mode.
-        let paged_mode = std::env::var("INK_PAGED_KV").is_ok();
+        let rope_dim = g.u(&a("rope.dimension_count"));
+        // Paged KV (INK_PAGED_KV=1 or LoadOpts.page_budget.is_some()): pages carry no position, so
+        // sharing/relocation is a raw copy only if the model has no RoPE. The sliding-window pool
+        // must hold the window plus one unaligned slack page for decode, and a prefill chunk's own
+        // pages beside it (paged::swa_pages). Both kinds write and read pages directly; there is no
+        // dense ring in paged mode.
+        let paged_mode = page_budget.is_some() || std::env::var("INK_PAGED_KV").is_ok();
         if paged_mode {
-            assert_eq!(g.u(&a("rope.dimension_count")), 0,
+            assert_eq!(rope_dim, 0,
                 "INK_PAGED_KV needs a NoPE model: page rows are relocatable only if K/V carry no position");
             assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
-            eprintln!("[inkling] paged KV: INK_PAGED_KV=1, paged prefill and decode, {} sequence(s){}", streams, if kv8 { " (kv8 pages)" } else { "" });
+            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){}",
+                if page_budget.is_some() { "page-budgeted" } else { "INK_PAGED_KV=1" },
+                streams, if kv8 { " (kv8 pages)" } else { "" });
         }
         assert!(paged_mode || streams == 1,
             "the dense K/V rings are one sequence's; {streams} streams need INK_PAGED_KV=1");
@@ -738,7 +755,7 @@ impl Engine {
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
-        let budget = crate::hip::weight_budget(max_ctx, chunk, kvb0, paged_mode, streams);
+        let budget = crate::hip::weight_budget_with(max_ctx, chunk, kvb0, paged_mode, streams, page_budget);
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);
         crate::tier::set_plan(pl);
@@ -939,22 +956,62 @@ impl Engine {
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, streams, n_vocab,
+            max_ctx, streams, n_vocab, rope_dim,
         };
         let mut eng = eng;
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
-            // pools for `streams` independent sequences from the context; a prefill keeps its chunk's
-            // own pages live beside the window, so the sliding-window pool is `swa_pages(chunk)`.
-            // The page budget and sharing come with the scheduler (3c) and prefix pages (3d).
-            let swa = crate::paged::swa_pages(chunk);
-            let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, swa, kvb0);
+            // A prefill keeps its chunk's own pages live beside the window, so each sequence's
+            // sliding-window table length is `swa_pages(chunk)`.
+            let swa_tbl = crate::paged::swa_pages(chunk);
             let (free, _) = crate::hip::mem_info();
             let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
-            assert!(pool + reserve <= free,
-                "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
-                pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-            *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, streams, swa, kvb0));
+            if let Some(pb) = page_budget {
+                // Phase 3c page-budgeted pool sizing: subtract prefill arena + batched decode arena
+                // + page tables + reserve from `free` after weights are resident.
+                let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
+                let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
+                let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, false, kvb0).end as usize * 4;
+                let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
+                let bdec_bytes = (bdec_stride * streams + streams * TOPK * 4 + 4) * 4;
+                let xq_bytes = (chunk * NH * HD + chunk * (NH * HD / 32) * 4).max(1 << 20);
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + xq_bytes + tbl_bytes;
+                let avail = free.saturating_sub(act_headroom + reserve);
+                let budget_bytes = match pb.total_mib {
+                    Some(mib) => {
+                        let want = mib << 20;
+                        assert!(want <= avail,
+                            "INK_PAGE_MIB={mib} ({mib} MiB) exceeds available VRAM after weights/activations/reserve ({:.0} MiB free, {:.0} MiB act, {:.0} MiB reserve)",
+                            free as f64 / 1048576.0, act_headroom as f64 / 1048576.0, reserve as f64 / 1048576.0);
+                        want
+                    }
+                    None => avail,
+                };
+                let swa_min = swa_tbl;
+                let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
+                // Allow extra capacity beyond `streams * max_ctx` for prefix cache when VRAM permits.
+                let swa_max = (swa_tbl * streams).max(swa_min) * 2;
+                let full_max = (full_tbl * streams).max(full_min) * 2;
+                let (n_swa_pages, n_full_pages) = crate::paged::budget_pages(
+                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, kvb0, pb.swa_split,
+                ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
+                let swa_mib = (n_swa * n_swa_pages * crate::paged::page_bytes(kvb0)) as f64 / 1048576.0;
+                let full_mib = (n_full * n_full_pages * crate::paged::page_bytes(kvb0)) as f64 / 1048576.0;
+                eprintln!(
+                    "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
+                    budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
+                    if kv8 { " (kv8)" } else { "" },
+                );
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted(
+                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0,
+                ));
+            } else {
+                let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, swa_tbl, kvb0);
+                assert!(pool + reserve <= free,
+                    "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
+                    pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0));
+            }
         }
         eng.ensure_batch(64);
         let ok = !eng.hgemm || eng.layout_ok();
