@@ -218,6 +218,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
+    "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_attn_paged_kv4_b",
 ];
@@ -6328,11 +6329,12 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
             log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0: 0,
         };
+        let use_kv4 = !l.swa && self.kv4;
         let pka = PackedKvPrepArgs {
             a: ka, n_pages, slot: slot_i, pt_wrap, cs_stride: CS_SEQ as u32,
             pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off, pad0: 0, pad1: 0,
         };
-        self.go(e, C_KVPREP, "k_packed_kvprep_b", &pka, (t, NKV, 1), 128);
+        self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
         let aa = AttnBArgs {
@@ -6344,7 +6346,7 @@ impl Engine {
         let pba = PackedBAttnArgs {
             a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { qtile_klo_off } else { 0 }, pt_base, pt_stride, qtiles_off, pad1: 0,
         };
-        self.go(e, C_ATTN, "k_attn_b_packed", &pba, (n_qtiles, NKV, 1), 128);
+        self.go(e, C_ATTN, if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }, &pba, (n_qtiles, NKV, 1), 128);
         e.unbind(9);
 
         // Update K/V conv state per segment (META at slot 8).
