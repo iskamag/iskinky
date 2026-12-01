@@ -305,15 +305,18 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     float * CS = (float *) __b4;
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
-    const uint * ptab = (const uint *) (B.tok[blockIdx.z].par ? __b9 : __b8);
     const uint tok = blockIdx.z;
     const AttnTok & T = B.tok[tok];
     if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
+    const uint par = T.par & 1u;
+    const uint sm = (T.par >> 8) & 0xFFu;
+    const uint seq = sm ? (sm - 1u) : tok;
+    const uint * ptab = (const uint *) (par ? __b9 : __b8);
     PagedAttnArgs pa = B.pa;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + tok * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl(PB, A + tok * B.tstride, KV, ptab + B.pt_base + tok * B.pt_stride, CS + tok * B.cs_stride,
+    k_attn_paged_d_impl(PB, A + tok * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, CS + seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -421,9 +424,9 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
-    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap; pb.min_kpos = pa.min_kpos;
+    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    k_attn_b_h_body(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb);
+    k_attn_b_h_body(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -536,5 +539,7 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
         P[d] = P[s];
     }
 }
+
+#include "hip_serve.hip"
 
 #endif

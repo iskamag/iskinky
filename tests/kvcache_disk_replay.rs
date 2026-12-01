@@ -124,7 +124,7 @@ fn run_short_and_exact_paste(kv8: bool) {
 
     // 1. Reference engine: full prefill, save both replay-mode and exact-paste caches, run decode
     let (toks, ref_first, ref_logits, ref_dec, ref_rows, feed) = {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let tk = Tokenizer::load(&eng.g);
         let toks = make_prompt(&tk, n_prompt);
         let mut s = Session::new(&eng, &tk);
@@ -157,7 +157,7 @@ fn run_short_and_exact_paste(kv8: bool) {
 
     // 2. Fresh Engine load (cross-engine): SWA bounded replay on n <= EXT must be BIT-IDENTICAL!
     {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let (loaded_toks, st) = eng.load_disk_cache(0, &p_replay, LoadCacheOpts::default()).unwrap();
         assert_eq!(loaded_toks, toks);
         assert_eq!(st.replay_start, 0);
@@ -211,7 +211,7 @@ fn run_long_swa_bounded_replay(kv8: bool) {
 
     // 1. Reference full prefill + save full-attention pages only (NO SWA pages)
     let (toks, ref_first, ref_logits, ref_dec, ref_rows, feed) = {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let tk = Tokenizer::load(&eng.g);
         let toks = make_prompt(&tk, n_prompt);
         let mut s = Session::new(&eng, &tk);
@@ -240,7 +240,7 @@ fn run_long_swa_bounded_replay(kv8: bool) {
     //    active!) so unmapped SWA pages below `r0` are truly `INVALID` in device tables, proving
     //    `swa_min_kpos` clamping prevents page faults in both `prefill_contrast` and decode!
     {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         eng.loop_cd.set(0.35);
         for swa_replay in [3usize, 256] {
             let (loaded, st) = eng.load_disk_cache(
@@ -308,7 +308,7 @@ fn run_kvdisk_tier_save_interop(kv8: bool) {
     // 1. Run with --kv-disk active (spills early full-attention pages to temp tier file), then persist!
     let (all_toks, ref_rows) = {
         KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let tk = Tokenizer::load(&eng.g);
         let mut toks = make_prompt(&tk, n_prompt);
         let mut s = Session::new(&eng, &tk);
@@ -333,7 +333,7 @@ fn run_kvdisk_tier_save_interop(kv8: bool) {
     // 2. Load on fresh Engine (with --kv-disk off) and confirm every spilled full-attention row matches bit-for-bit!
     {
         KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let (loaded, st) = eng.load_disk_cache(0, &path, LoadCacheOpts::default()).unwrap();
         assert_eq!(loaded, all_toks);
         assert_eq!(st.n_tokens, all_toks.len());
@@ -354,7 +354,7 @@ fn run_disk_chunk_store_assembly(kv8: bool) {
 
     // 1. Prefill [A(256) | B(256)] and persist them as two independent full-attention chunks on disk
     let (toks_a, toks_b, query, ref_a_rows, ref_b_rows) = {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let tk = Tokenizer::load(&eng.g);
         let all = make_prompt(&tk, 512);
         let toks_a = all[0..256].to_vec();
@@ -381,7 +381,7 @@ fn run_disk_chunk_store_assembly(kv8: bool) {
 
     // 2. Fresh Engine: assemble [chunk_b | chunk_a | New(query)] directly from disk + bounded SWA replay
     {
-        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
         let (assembled, st) = store.assemble_chunks(
             &eng,
             0,

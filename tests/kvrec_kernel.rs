@@ -50,7 +50,7 @@ fn check_record(row: &[u8], kvb: usize) {
 fn the_host_codec_reads_kernel_records() {
     let kv8 = std::env::var("INK_KV8").is_ok();
     let paged = std::env::var("INK_PAGED_KV").is_ok();
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1, ..Default::default() });
     assert_eq!(eng.paged_decode(), paged);
     let tk = Tokenizer::load(&eng.g);
     let p = prompt(700);

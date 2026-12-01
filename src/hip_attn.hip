@@ -47,9 +47,8 @@ __device__ __forceinline__ float at_fdot2(v2h a, v2h b, float c) { return __buil
 __device__ __forceinline__ v2h at_pair(const int4 u, int i) { return *(const v2h *) (((const uint *) &u) + i); }
 
 // Paged prefill attention (full-attention slots): the row lookup is defined in src/hip_paged.hip,
-// which is included after this file. `wrap` is 0 for a full-attention table. `min_kpos` clamps the
-// oldest key position attended to (0 on normal prefill; r0 during SWA bounded replay).
-struct PagedBRow { const uint * pt; uint n_pages, slot, wrap, min_kpos; };
+// which is included after this file. `wrap` is 0 for a full-attention table.
+struct PagedBRow { const uint * pt; uint n_pages, slot, wrap; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which);
 
 // one 16-byte unit of K and V: 8 halves of key row `p`
@@ -105,17 +104,14 @@ __device__ __forceinline__ void at_load(AttnStage & S, const float * A, const At
     if (tid < AQT * 3) { const uint tt = tid / 3, h = tid % 3; S.sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
 }
 
-// `pb` non-null: read K/V through the page table (k_attn_b_paged); null: the dense rings (k_attn_b)
-__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb) {
+// `pb` non-null: read K/V through the page table (k_attn_b_paged / k_attn_b_packed); null: dense rings (k_attn_b)
+__device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_t * KV, const AttnBArgs & a, uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
     __shared__ AttnStage S;
-    const uint g = tgp.y, t0 = tgp.x * AQT;
-    const uint nq = min((uint) AQT, a.T - t0);
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1), r0 = rg * 3;
     at_load(S, A, a, g, t0, nq, tid);
-    const uint plast = a.p0 + t0 + nq - 1, pfirst = a.p0 + t0, qp = pfirst + rg;
-    const uint kfloor = pb ? pb->min_kpos : 0u;
-    uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
-    if (kstart < kfloor) kstart = kfloor;
+    const uint plast = pfirst + nq - 1, qp = pfirst + rg;
+    const uint kstart_w = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
+    const uint kstart = kstart_w > min_kpos ? kstart_w : min_kpos;
     const float * relb = (const float *) (PB + a.relbias_w);
     float o[3][8], m[3], l[3];
     #pragma unroll
@@ -154,7 +150,7 @@ __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_
             #pragma unroll
             for (int c = 0; c < 2; c++) {
                 const uint kpg = kc + kp + 16 * c;
-                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (kpg >= kfloor) && (a.window == 0 || qp - kpg < a.window);
+                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (kpg >= min_kpos) && (a.window == 0 || qp - kpg < a.window);
                 float acc = s[h][c];
                 const uint dist = qp - kpg;
                 if (ok && dist < EXT) {
@@ -222,6 +218,12 @@ __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_
             }
         }
     }
+}
+
+__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
+    const uint g = tgp.y, t0 = tgp.x * AQT;
+    const uint nq = min((uint) AQT, a.T - t0);
+    k_attn_b_h_tile(PB, A, KV, a, g, t0, nq, a.p0 + t0, tid, pb, min_kpos);
 }
 
 __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {

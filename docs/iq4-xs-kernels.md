@@ -19,11 +19,12 @@ the CPU -- so `src/cpu_moe.rs` is not on the path for this file (it is for the Q
 
 ## Gates
 
-Reference text: `ref/iq4xs-gate.md`. Both prompts, greedy, chat template, effort none, in default and
-`INK_STRICT_PARITY=1` mode, must match character for character:
+Reference text: `ref/iq4xs-gate.md`. Both prompts, greedy, chat template, effort none, `--loop-cd 0`
+(since `--loop-cd` is enabled by default), in default and `INK_STRICT_PARITY=1` mode, must match character
+for character:
 
     ./target/release/inkling run -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
-        -p "Say hello in French." -n 24 -c 1024 --greedy --effort none
+        -p "Say hello in French." -n 24 -c 1024 --greedy --effort none --loop-cd 0
 
 ## Kernel harness
 

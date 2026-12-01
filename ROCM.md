@@ -114,8 +114,9 @@ After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as roo
 ## Correctness
 
 There is one gate, defined by text, in `ref/iq4xs-gate.md`: two prompts, greedy, chat template, reasoning effort
-none, 24 and 16 tokens, checked in both `INK_STRICT_PARITY=1` and default mode, and character-identical to
-llama.cpp's output for the same file. A change that moves those characters is a bug report, not a re-baseline.
+none, `--loop-cd 0` (since `--loop-cd` is enabled by default), 24 and 16 tokens, checked in both
+`INK_STRICT_PARITY=1` and default mode, and character-identical to llama.cpp's output for the same file. A change
+that moves those characters is a bug report, not a re-baseline.
 
 Two things learned the hard way and worth keeping:
 * **Check both output paths.** Greedy goes through `token_at`, sampling through `logits`. A bug in one leaves

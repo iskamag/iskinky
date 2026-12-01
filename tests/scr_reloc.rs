@@ -90,7 +90,7 @@ fn scr_same_length_length_change_and_nope_reorder() {
     let kv8 = kv8_env();
     println!("=== SCR & Arbitrary NoPE Chunk Relocation (kv8={kv8}) ===");
 
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 2048, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 2048, kv8, streams: 1, ..Default::default() });
     assert_eq!(eng.rope_dim(), 0, "expected NoPE model");
     let tk = Tokenizer::load(&eng.g);
     let fslots = full_slots(&eng);
@@ -321,7 +321,7 @@ fn scr_same_length_length_change_and_nope_reorder() {
     //    [1300..1420) so prefill_contrast and decode never hit unmapped SWA pages!
     // ------------------------------------------------------------------
     {
-        let eng2 = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 2048, kv8, streams: 1 });
+        let eng2 = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 2048, kv8, streams: 1, ..Default::default() });
         let tk2 = Tokenizer::load(&eng2.g);
         let old_toks = make_chunk(&tk2, "history of maritime navigation and celestial charts", 1400);
         let tail_edit = make_chunk(&tk2, "modern satellite altimetry and inertial guidance", 120);

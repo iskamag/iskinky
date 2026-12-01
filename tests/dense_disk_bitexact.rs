@@ -9,9 +9,13 @@
 //! `INK_KV8=1` runs the 8-bit cache. Two processes: the resident run writes the reference, the tiered
 //! run replays the tokens -- the first engine has to be gone before the second one is mapped.
 
-use inkling::engine::{Engine, LoadOpts, KV_DISK, HD, N_SLOT};
+use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK, HD, N_SLOT};
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
+
+/// Serialize the two 14 GiB GPU tests in this binary so `cargo test --test dense_disk_bitexact -- --ignored`
+/// does not OOM without `--test-threads=1` (child processes run in separate address spaces).
+static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
@@ -45,8 +49,9 @@ fn sample_rows(eng: &Engine, n_prompt: usize, n_pos: usize) -> Vec<Row> {
 fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: bool, disk: bool)
     -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>, [usize; 4]) {
     KV_DISK.store(disk, std::sync::atomic::Ordering::Relaxed);
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
     assert!(!eng.paged_decode(), "this test is the dense path");
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let tk = Tokenizer::load(&eng.g);
     let mut s = Session::new(&eng, &tk);
     s.prefill(prompt);
@@ -188,6 +193,7 @@ fn case(ctx: usize, n_prompt: usize, steps: usize, path: &str) {
 #[test]
 #[ignore]
 fn dense_disk_is_bit_identical() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let envn = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     if std::env::var("DENSE_DISK_ROLE").is_ok() {
         let ctx = envn("DENSE_DISK_CTX", 1024);
@@ -202,5 +208,70 @@ fn dense_disk_is_bit_identical() {
     // past the sliding window: the swa ring wraps, so its file reads cross the ring seam
     if std::env::var("DENSE_DISK_FULL").is_ok() {
         case(2112, 1200, 96, &format!("{}/dense-disk-2112-{tag}.bin", dir.to_str().unwrap()));
+    }
+}
+
+/// `--loop-cd` identity (`1e-30` and `1 --loop-cd-pass 2`) and default contrast (`DEFAULT_LOOP_CD`) on
+/// dense resident and dense `--kv-disk` (fp16 and `INK_KV8=1`), single process.
+#[test]
+#[ignore]
+fn dense_disk_loop_cd_identity() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("INK_PAGED_KV");
+    let kv8 = std::env::var("INK_KV8").is_ok();
+    KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1, ..Default::default() });
+    assert!(!eng.paged_decode(), "this test is the dense path");
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
+    let tk = Tokenizer::load(&eng.g);
+
+    let run_one = |pr: &[u32], steps: usize, feed: Option<&[u32]>, alpha: f32, pass: usize, expect_tier: bool| {
+        eng.loop_cd.set(alpha);
+        eng.loop_cd_pass.set(pass);
+        let mut s = Session::new(&eng, &tk);
+        s.prefill(pr);
+        let mut out = vec![eng.logits().to_vec()];
+        let mut fed = Vec::with_capacity(steps);
+        let mut warm = false;
+        for i in 0..steps {
+            let t = match feed {
+                Some(f) => f[i],
+                None => eng.logits().iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32,
+            };
+            fed.push(t);
+            eng.set_tokens(s.n_past, &[t]);
+            eng.gen_reserve(s.n_past);
+            eng.step(s.n_past, true, false).waitUntilCompleted();
+            out.push(eng.logits().to_vec());
+            s.n_past += 1;
+            warm |= eng.dense_tier_on();
+        }
+        assert_eq!(warm, expect_tier, "dense tier engagement mismatch (expect_tier={expect_tier})");
+        if expect_tier { assert!(eng.kv_disk_bytes(s.n_past) > 0, "no position is only in the file"); }
+        let rows = sample_rows(&eng, pr.len(), s.n_past);
+        (out, fed, rows)
+    };
+
+    for (label, n_prompt, steps, expect_tier) in [("dense-resident", 128usize, 16usize, false), ("dense-disk", 700, 32, true)] {
+        let pr = prompt(n_prompt);
+        let (base_l, fed, base_r) = run_one(&pr, steps, None, 0.0, 0, expect_tier);
+        for (alpha, pass, name, check_from) in [
+            (1e-30f32, 0usize, "--loop-cd 1e-30", Some(0usize)),
+            // decode steps re-run the exact same decode tail with the same conv state (2z - z = z);
+            // prefill step 0 contrasts prefill int8 GEMM against decode tail + post-tail conv state
+            (1.0, 2, "--loop-cd 1 --loop-cd-pass 2", Some(1usize)),
+            (DEFAULT_LOOP_CD, 0, "default --loop-cd", None),
+        ] {
+            let (l, _, r) = run_one(&pr, steps, Some(&fed), alpha, pass, expect_tier);
+            assert_eq!(base_r, r, "{label} {name}: K/V rows differ from plain run");
+            let from = check_from.unwrap_or(0);
+            let worst = compare(&base_l[from..], &l[from..]);
+            println!("{label} ({}) {name}: {} compared steps max abs diff {worst:e}", if kv8 { "kv8" } else { "fp16" }, l.len() - from);
+            if check_from.is_some() {
+                assert!(worst == 0.0, "{label} {name}: identity logits differ (max {worst:e})");
+            } else {
+                assert!(worst > 0.0, "{label} {name}: default loop-cd had no effect on logits");
+            }
+        }
     }
 }

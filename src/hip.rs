@@ -417,11 +417,34 @@ impl Gpu {
 /// `paged`: both caches are page pools; a sliding-window pool holds the decode window plus a prefill
 /// chunk's own pages. `streams` sizes the pools; there is no dense ring.
 pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool, streams: usize) -> usize {
+    weight_budget_with(max_ctx, chunk, kvb, paged, streams, None)
+}
+
+/// Same as `weight_budget`, with an optional Phase 3c `PageBudget`. When `page_budget` is `Some`,
+/// weights leave room for the requested `INK_PAGE_MIB` (or the minimum 1-stream chunk pool in auto
+/// mode so full weights stay resident when possible, and the remaining free VRAM after load becomes
+/// the page pool budget).
+pub fn weight_budget_with(
+    max_ctx: usize,
+    chunk: usize,
+    kvb: usize,
+    paged: bool,
+    streams: usize,
+    page_budget: Option<crate::paged::PageBudget>,
+) -> usize {
     use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
     let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
     let n_full = N_SLOT - n_swa;
-    let kv = if paged {
+    let kv = if let Some(pb) = page_budget {
+        let swa_tbl = crate::paged::swa_pages(chunk);
+        let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
+        let tables = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
+        let min_kv = swa_tbl * n_swa * crate::paged::page_bytes(kvb)
+            + chunk.div_ceil(crate::paged::KV_BLK).max(8) * n_full * crate::paged::page_bytes(kvb)
+            + tables;
+        pb.total_mib.map(|m| (m << 20) + tables).unwrap_or(min_kv)
+    } else if paged {
         crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, crate::paged::swa_pages(chunk), kvb)
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)

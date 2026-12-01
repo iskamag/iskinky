@@ -170,8 +170,8 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 - Memory at B>=3: fp16 allows B=4 at ~4K only without the ring; 4x8K pages need `--kv8` (now built
   and quality-gated). Admission must reject, not evict.
 - Dev paths still gated in paged mode: `prune`/`qcap` (also fp16-attention-only), `--kv-disk` with more
-  than one stream, `--loop-cd` with a disk tier, `Session::resume`, persona, tier. `kv_dump`,
-  `kv_screen` and snapshot/restore work on pages and read kv8 records.
+  than one stream, `Session::resume`, persona, tier. `--loop-cd`, `kv_dump`,
+  `kv_screen` and snapshot/restore work on pages and read kv8 records (`--loop-cd` also works with both disk tiers).
 - Hidden single-token assumptions: `sel_log` stride, arena row offsets, single logits buffer.
   Build the batch layer on `BArena`/`mix_t`, which already handle `t` tokens.
 - SWA page-direct prefill is the one unproven assumption; verify with
