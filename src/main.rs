@@ -28,6 +28,8 @@ commands:
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   batch-paged       ROCm paged multi-stream batch generation (-b N, -p TEXT or --prompts FILE)
   serve-paged       ROCm paged multi-stream HTTP/SSE server (--port N, -b N)
+  pack-ikv          compile a text/file into a BOS-stripped .ikv KV cartridge (-f FILE --out PATH)
+  inspect-ikv       inspect header metadata of an .ikv KV cartridge (--ikv PATH)
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
@@ -77,6 +79,12 @@ options:
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
   --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
+  --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
+  --out PATH        output path for pack-ikv
+  --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8)
+  --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
+  --no-chunk-reuse  disable cross-user NoPE chunk reuse
+  --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 4096; 0 = off)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -91,6 +99,8 @@ struct Opts {
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, cpu_offload: bool,
+    ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
+    chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
 
 fn parse() -> (String, Opts) {
@@ -110,7 +120,9 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0, cpu_offload: false };
+                       spec_draft: 0, cpu_offload: false,
+                       ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
+                       chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -148,6 +160,12 @@ fn parse() -> (String, Opts) {
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
             "--cpu-offload" => o.cpu_offload = true,
+            "--ikv" => o.ikv_paths.push(v()),
+            "--out" => o.out_path = v(),
+            "--bos-sink" => o.bos_sink = v().parse().expect("bos-sink"),
+            "--chunk-reuse" => o.chunk_reuse = Some(true),
+            "--no-chunk-reuse" => o.chunk_reuse = Some(false),
+            "--host-cache-mib" => o.host_cache_mib = Some(v().parse().expect("host-cache-mib")),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -1205,6 +1223,8 @@ fn main() {
         "batch" => run_batch(&o),
         "batch-paged" => run_batch_paged(&o),
         "serve-paged" => run_serve_paged_cli(&o),
+        "pack-ikv" => run_pack_ikv(&o),
+        "inspect-ikv" => run_inspect_ikv(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
@@ -1673,11 +1693,19 @@ fn run_batch_paged(o: &Opts) {
     };
 
     let prefix_sharing = !o.independent;
+    let chunk_reuse = o.chunk_reuse.unwrap_or(!o.ikv_paths.is_empty());
+    let host_cache_mib = o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB);
     let spec = if o.spec_draft > 0 { inkling::specdec::SpecCfg::lookup(o.spec_draft) } else { inkling::specdec::SpecCfg::default() };
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
+        .with_chunk_reuse(chunk_reuse)
+        .with_host_cache_mib(host_cache_mib)
         .with_cpu_offload(o.cpu_offload, 256)
         .with_spec(spec);
+    for p in &o.ikv_paths {
+        srv.mount_ikv(std::path::Path::new(p))
+            .unwrap_or_else(|e| { eprintln!("mount .ikv {p} failed: {e}"); std::process::exit(1); });
+    }
     for (i, p) in prompts.into_iter().enumerate() {
         srv.admit(ServeReq {
             prompt: p,
@@ -1752,9 +1780,55 @@ fn run_serve_paged_cli(o: &Opts) {
         default_system: o.system.clone(),
         base_seed: o.seed,
         prefix_sharing: !o.independent,
+        chunk_reuse: o.chunk_reuse.unwrap_or(!o.independent),
+        host_cache_mib: o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB),
+        ikv_paths: o.ikv_paths.clone(),
         cpu_offload: o.cpu_offload,
         spec,
         model_id,
     };
     serve::run_serve_paged(&eng, tk, cfg);
+}
+
+fn run_pack_ikv(o: &Opts) {
+    if o.out_path.is_empty() {
+        eprintln!("pack-ikv requires --out PATH");
+        std::process::exit(2);
+    }
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        kv4,
+        streams: 1,
+        page_budget: Some(PageBudget::from_env()),
+        ..Default::default()
+    });
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+    let t0 = std::time::Instant::now();
+    let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
+    let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, o.bos_sink, std::path::Path::new(&o.out_path))
+        .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
+    let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);
+    println!(
+        "[inkling pack-ikv] wrote {} ({:.2} MiB, {} tok, {} full pages, bos_stripped={}, mode={}, {:.2?})",
+        o.out_path, bytes as f64 / 1048576.0, hdr.n_tokens, hdr.n_pages, hdr.bos_stripped, hdr.mode.name(), t0.elapsed()
+    );
+}
+
+fn run_inspect_ikv(o: &Opts) {
+    let target = o.ikv_paths.first().map(|s| s.as_str()).unwrap_or(o.out_path.as_str());
+    if target.is_empty() {
+        eprintln!("inspect-ikv requires --ikv PATH");
+        std::process::exit(2);
+    }
+    let h = inkling::ikv::inspect_ikv(std::path::Path::new(target))
+        .unwrap_or_else(|e| { eprintln!("inspect-ikv failed: {e}"); std::process::exit(1); });
+    println!(
+        "path={} version={} mode={} label={:?} tokens={} pages={} slots={} page_bytes={} bos_stripped={} model_fp=0x{:016x} token_hash=0x{:016x} payload_bytes={}",
+        target, h.version, h.mode.name(), h.label, h.n_tokens, h.n_pages, h.n_full, h.page_bytes,
+        h.bos_stripped, h.model_fp, h.token_hash, h.payload_bytes()
+    );
 }
