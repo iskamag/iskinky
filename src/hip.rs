@@ -188,6 +188,17 @@ impl Buf {
         }
         v
     }
+    /// Blocking host -> device copy of one range, kept in step with the shadow when one exists. Cache
+    /// moves (disk tier spill/restore, pool resizing) only: it bypasses the upload-on-launch path.
+    pub fn write_range<T: Copy>(&self, byte_off: usize, v: &[T]) {
+        let bytes = std::mem::size_of_val(v);
+        unsafe {
+            chk(hipMemcpy((self.dev_ptr() as *mut u8).add(byte_off) as *mut c_void, v.as_ptr() as *const c_void, bytes, HIP_MEMCPY_H2D), "write_range");
+            if let Some(s) = *self.shadow.borrow() {
+                std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (s as *mut u8).add(byte_off), bytes);
+            }
+        }
+    }
 }
 
 impl Drop for Buf {

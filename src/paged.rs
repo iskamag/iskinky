@@ -41,20 +41,24 @@ pub fn row_elems(n_pages: usize, pid: u32, slot: usize, which: usize, g: usize, 
 pub fn table_index(page: usize, wrap: u32) -> usize { if wrap > 0 { page % wrap as usize } else { page } }
 pub const INVALID: u32 = u32::MAX;
 
-/// page ids and refcounts; no buffers, so the allocator is unit-testable
-pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, free: Vec<u32> }
+/// page ids and refcounts; no buffers, so the allocator is unit-testable.
+///
+/// The free list is first-in-first-out: a pid is handed out again only after every other free pid. The
+/// paged disk tier depends on that (a page released while a decode step is in flight must not be the
+/// next one written), so `alloc` must not return the pid `release` just put back.
+pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, free: std::collections::VecDeque<u32> }
 
 impl PageFreelist {
     pub fn new(n_pages: usize) -> PageFreelist {
         assert!(n_pages <= INVALID as usize, "too many pages");
-        PageFreelist { n_pages, refs: vec![0; n_pages], free: (0..n_pages as u32).rev().collect() }
+        PageFreelist { n_pages, refs: vec![0; n_pages], free: (0..n_pages as u32).collect() }
     }
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
     /// a fresh page has one owner
     pub fn alloc(&mut self) -> u32 {
-        let pid = self.free.pop().expect("paged KV pool exhausted: no free page id");
+        let pid = self.free.pop_front().expect("paged KV pool exhausted: no free page id");
         debug_assert_eq!(self.refs[pid as usize], 0);
         self.refs[pid as usize] = 1;
         pid
@@ -69,7 +73,7 @@ impl PageFreelist {
         let r = &mut self.refs[pid as usize];
         assert!(*r > 0, "double release of page {pid}");
         *r -= 1;
-        if *r == 0 { self.free.push(pid); true } else { false }
+        if *r == 0 { self.free.push_back(pid); true } else { false }
     }
 }
 
@@ -96,6 +100,14 @@ impl PageClass {
     }
     pub fn alloc(&mut self) -> u32 { self.pages.alloc() }
     pub fn release(&mut self, pid: u32) { self.pages.release(pid); }
+    /// replace the pool with a buffer of `n_pages` pages and the given allocator (the disk tier sizes
+    /// the pool to what stays resident); the caller has copied the pages that live on
+    pub fn set_pool(&mut self, buf: Buf, n_pages: usize, pages: PageFreelist) {
+        assert_eq!(pages.n_pages, n_pages, "page class and allocator disagree on the pool size");
+        self.buf = buf;
+        self.n_pages = n_pages;
+        self.pages = pages;
+    }
 }
 
 /// one sequence's page tables. `wrap` is the table's length for the sliding-window table (index =
@@ -372,8 +384,9 @@ mod tests {
         assert_eq!(f.live(), 2);
         assert!(f.release(a));
         assert_eq!(f.free_count(), 2);       // page 2 was never handed out
+        assert_eq!(f.alloc(), 2);            // first in, first out: `a` goes to the back
         assert_eq!(f.alloc(), a);
-        assert_eq!(f.live(), 2);
+        assert_eq!(f.live(), 3);
     }
 
     #[test]
@@ -388,6 +401,17 @@ mod tests {
         assert_eq!(f.free_count(), 1);
         // a COW target comes from the page that was just released
         assert_eq!(f.alloc(), p);
+    }
+
+    #[test]
+    fn alloc_is_first_in_first_out() {
+        // the disk tier keeps pid reuse at least a whole page boundary away from a release, which only
+        // works if a released pid goes to the back of the queue
+        let mut f = PageFreelist::new(3);
+        let (a, _b) = (f.alloc(), f.alloc());   // 0, 1; free: [2]
+        f.release(a);                          // free: [2, 0]
+        assert_eq!(f.alloc(), 2);
+        assert_eq!(f.alloc(), a);
     }
 
     #[test]

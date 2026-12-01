@@ -58,7 +58,8 @@ options:
                     (default off, A = 0.25-0.5 recommended; the prefill's first token is unaffected)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
-                    temporary file and is read back for every token (slower generation)
+                    temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
+                    tiers the full-attention pages (fp16 or --kv8) instead of the dense rings
   --kv8             8-bit K/V cache: half the memory, lossy (kernels built with -DKV8; the default is fp16)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
