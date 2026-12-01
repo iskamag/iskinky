@@ -227,6 +227,7 @@ pub const KERNELS: &[&str] = &[
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv", "k_dspark_attn",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
     "k_dspark_argmax1", "k_dspark_argmax2",
+    "k_embed_override",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -388,7 +389,11 @@ struct AttnTok { pos: u32, nkeys: u32, first_pos: u32, kps: u32, nsplit: u32, sp
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedAttnBArgs { pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32, tok: [AttnTok; 8] }
 
-// ---- Phase 3c serving arg structs (src/hip_serve.hip)
+/// multimodal vision embedding override (`k_embed_override` in `src/hip_serve.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct EmbedOvrArgs { out_off: u32, n_ovr: u32, dim: u32, pad: u32 }
+
+/// Phase 3c serving arg structs (src/hip_serve.hip)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PackedKvPrepArgs {
     a: KvPrepArgs,
@@ -849,6 +854,10 @@ pub struct Engine {
     rng: Buf,
     /// phase 3c: reusable metadata buffer (`u32[]`) for packed multi-sequence prefill dispatches
     packed_meta: std::cell::RefCell<Option<Buf>>,
+    /// multimodal vision embedding overrides per stream (`pos -> [f32; E]`), bypassing `tok_embd` + `tok_norm`
+    embd_overrides: RefCell<Vec<std::collections::HashMap<usize, Vec<f32>>>>,
+    /// lazy GPU staging buffers `(embds_f32, rows_u32)` for `k_embed_override` (0 VRAM when unused)
+    embd_ovr_buf: RefCell<Option<(Buf, Buf)>>,
     pub max_ctx: usize,
     /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
     pub streams: usize,
@@ -1202,6 +1211,8 @@ impl Engine {
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
+            embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
+            embd_ovr_buf: RefCell::new(None),
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
             tensor: false, hgemm: false,
@@ -3100,12 +3111,92 @@ impl Engine {
             st.disk_pages_skipped.set(0);
         }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+        for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
+    }
+
+    /// Register per-position raw vision embeddings for stream `seq` (injected without `tok_norm` during prefill).
+    pub fn set_embd_overrides(&self, seq: usize, overrides: &[(usize, Vec<f32>)]) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let mut maps = self.embd_overrides.borrow_mut();
+        let m = &mut maps[seq];
+        for (pos, v) in overrides {
+            assert_eq!(v.len(), E, "vision embedding dim {} != model E={E}", v.len());
+            m.insert(*pos, v.clone());
+        }
+    }
+
+    /// Register a contiguous block of vision embeddings starting at `pos0` for stream `seq`.
+    pub fn set_embd_override_block(&self, seq: usize, pos0: usize, flat_embds: &[f32], n_tokens: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(flat_embds.len(), n_tokens * E, "vision embedding block size mismatch");
+        let mut maps = self.embd_overrides.borrow_mut();
+        let m = &mut maps[seq];
+        for i in 0..n_tokens {
+            m.insert(pos0 + i, flat_embds[i * E..(i + 1) * E].to_vec());
+        }
+    }
+
+    /// Clear all registered vision embedding overrides for stream `seq`.
+    pub fn clear_embd_overrides(&self, seq: usize) {
+        if seq < self.streams {
+            self.embd_overrides.borrow_mut()[seq].clear();
+        }
+    }
+
+    /// True if stream `seq` has any registered vision embedding overrides.
+    pub fn has_embd_overrides(&self, seq: usize) -> bool {
+        seq < self.streams && !self.embd_overrides.borrow()[seq].is_empty()
+    }
+
+    /// Apply any registered vision embedding overrides for `(seq, p0, len, local_t0)` into `A[out_off]`.
+    fn apply_embd_overrides(&self, e: &Enc, out_off: u32, spans: &[(usize, usize, usize, usize)]) {
+        let mut rows: Vec<u32> = Vec::new();
+        let mut flat: Vec<f32> = Vec::new();
+        {
+            let maps = self.embd_overrides.borrow();
+            for &(seq, p0, len, local_t0) in spans {
+                let m = &maps[seq];
+                if m.is_empty() { continue; }
+                for dt in 0..len {
+                    if let Some(v) = m.get(&(p0 + dt)) {
+                        rows.push((local_t0 + dt) as u32);
+                        flat.extend_from_slice(v);
+                    }
+                }
+            }
+        }
+        if rows.is_empty() { return; }
+        let n_ovr = rows.len();
+        let embd_bytes = flat.len() * 4;
+        let row_bytes = rows.len() * 4;
+        // Ensure prior GPU work finished before reusing the shared staging buffers.
+        self.gpu.sync();
+        let mut slot = self.embd_ovr_buf.borrow_mut();
+        let need_alloc = match slot.as_ref() {
+            Some((eb, rb)) => eb.length() < embd_bytes || rb.length() < row_bytes,
+            None => true,
+        };
+        if need_alloc {
+            let eb = self.gpu.buffer(embd_bytes.max(64 * E * 4));
+            let rb = self.gpu.buffer(row_bytes.max(64 * 4));
+            *slot = Some((eb, rb));
+        }
+        let (eb, rb) = slot.as_ref().unwrap();
+        eb.write_range(0, &flat);
+        rb.write_range(0, &rows);
+        let a = EmbedOvrArgs { out_off, n_ovr: n_ovr as u32, dim: E as u32, pad: 0 };
+        e.buf(eb, 0, 8);
+        e.buf(rb, 0, 9);
+        self.go(e, C_EMBED, "k_embed_override", &a, (E.div_ceil(256), n_ovr, 1), 256);
+        e.unbind(8);
+        e.unbind(9);
     }
 
     /// Clear one stream: its pages, page tables and conv state; the other streams are untouched.
     /// Nothing may be in flight on the GPU.
     pub fn reset_stream(&self, seq: usize) {
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.clear_embd_overrides(seq);
         if seq == 0 {
             self.tier_reset();
             if let Some(st) = self.sparse.borrow().as_ref() {
@@ -5824,6 +5915,7 @@ impl Engine {
                              norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0),
                              tok_index: (self.tok_base(seq) + p0) as u32, ty: self.tok_embd.ty, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+        self.apply_embd_overrides(&e, b.vec(0), &[(seq, p0, t, 0)]);
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
@@ -6424,6 +6516,7 @@ impl Engine {
 
         // Embed each segment straight into its packed slice of b.vec(0).
         let b = self.ba.get();
+        let mut ovr_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(segs.len());
         for (si, s) in segs.iter().enumerate() {
             let out = b.vec(0) + (seg_t0[si] * E) as u32;
             let ea = EmbedArgs {
@@ -6432,7 +6525,9 @@ impl Engine {
                 tok_index: (self.tok_base(s.seq) + s.p0) as u32, ty: self.tok_embd.ty, eps: self.eps,
             };
             self.go(&e, C_EMBED, "k_embed", &ea, (s.len, 1, 1), 256);
+            ovr_spans.push((s.seq, s.p0, s.len, seg_t0[si]));
         }
+        self.apply_embd_overrides(&e, b.vec(0), &ovr_spans);
 
         let any_logits = segs.iter().any(|s| s.want_logits);
         let cd = any_logits && alpha != 0.0;

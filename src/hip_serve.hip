@@ -493,4 +493,27 @@ extern "C" __global__ void k_sample_topk_b(
     }
 }
 
+// Multimodal vision embedding override: overwrites selected prefill rows in A[out_off + row * E]
+// with raw projected vision embeddings (bypassing tok_embd + tok_norm, matching inkling2.cpp:284).
+// Slots: __b2 = A, __b5 = EmbedOvrArgs, __b8 = src_embds (float[n_ovr * E]), __b9 = dst_rows (uint[n_ovr]).
+// Grid: ((E + 255) / 256, n_ovr, 1), block: 256.
+struct EmbedOvrArgs {
+    uint out_off, n_ovr, dim, pad;
+};
+
+extern "C" __global__ void k_embed_override(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    float * A = (float *) __b2;
+    const EmbedOvrArgs & a = *(const EmbedOvrArgs *) __b5;
+    const float * src = (const float *) __b8;
+    const uint * rows = (const uint *) __b9;
+    const uint idx = blockIdx.y;
+    const uint c = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= a.n_ovr || c >= a.dim) return;
+    const uint row = rows[idx];
+    A[(ulong) a.out_off + (ulong) row * a.dim + c] = src[(ulong) idx * a.dim + c];
+}
+
 #endif

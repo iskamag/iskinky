@@ -54,9 +54,9 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
     --kv4 --spec-lookup --cpu-offload -c 16384 -b 4 --port 8090 --effort low
 ```
 
-`serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models` (with context/output limits and reasoning-effort
-capabilities), `OPTIONS` CORS preflight, `POST /generate`, `POST /v1/completions`, OpenAI `POST /v1/chat/completions`
-(Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`, `reasoning_content`, `reasoning_effort` / `reasoning` /
+`serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models` (with context/output limits, reasoning-effort
+capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loaded), `OPTIONS` CORS preflight, `POST /generate`, `POST /v1/completions`, OpenAI `POST /v1/chat/completions`
+(Inkling-2-Mini's GGUF chat/tool/vision template, `image_url`/`input_image` multimodal inputs, `tools`/`tool_calls`, `reasoning_content`, `reasoning_effort` / `reasoning` /
 `thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
 SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `ChunkCache` combines GPU refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling &
 auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`), multi-turn decode-end context caching, and
@@ -74,7 +74,9 @@ engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
 `--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--dspark <path>` /
 `--dspark-n <1..3>` (native GPU Inkling-2-Mini DSpark 3-layer block-8 drafter with lossless greedy/stochastic
-verification, sharing the target model's embedding and LM head), `--spec-lookup`
+verification, sharing the target model's embedding and LM head), `--mmproj <path>` / `--image <path>` (CPU /
+Host-RAM `inkling2v` ViT vision encoder using multi-threaded AVX2+F16C, zero VRAM overhead, zero GPU decode
+stalls, supporting PNG/JPEG/BMP/GIF via data URLs, files, or HTTP URLs), `--spec-lookup`
 (lossless n-gram lookup speculative decode in single-stream and `B=1` serving), `--cpu-offload` (dynamic
 CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `batch-paged`/`serve-paged`),
 `--host-cache-mib` (Host-RAM KV spill cache, default `6144` MiB), and `--kv-disk` (paged/dense NVMe spill).

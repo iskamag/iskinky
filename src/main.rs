@@ -80,13 +80,15 @@ options:
   --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
   --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
   --dspark-n D      max draft tokens per DSpark round (1..=3, default 3)
+  --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
+  --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
   --out PATH        output path for pack-ikv
   --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
-  --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 4096; 0 = off)
+  --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -100,7 +102,7 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
-    spec_draft: usize, dspark_path: String, dspark_n: usize, cpu_offload: bool,
+    spec_draft: usize, dspark_path: String, dspark_n: usize, mmproj: String, images: Vec<String>, cpu_offload: bool,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
@@ -122,7 +124,7 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0, dspark_path: String::new(), dspark_n: 3, cpu_offload: false,
+                       spec_draft: 0, dspark_path: String::new(), dspark_n: 3, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {
@@ -163,6 +165,8 @@ fn parse() -> (String, Opts) {
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
             "--dspark" => { o.dspark_path = v(); std::env::set_var("INK_PAGED_KV", "1"); }
             "--dspark-n" => { o.dspark_n = v().parse::<usize>().expect("dspark-n").clamp(1, inkling::specdec::SPEC_MAX_VERIFY - 1); }
+            "--mmproj" => o.mmproj = v(),
+            "--image" => o.images.push(v()),
             "--cpu-offload" => o.cpu_offload = true,
             "--ikv" => o.ikv_paths.push(v()),
             "--out" => o.out_path = v(),
@@ -234,8 +238,39 @@ fn run(o: &Opts) {
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let toks = tk.encode(&text, true);
+    let mut toks: Vec<u32> = Vec::new();
+    let mut vision_overrides: Vec<(usize, Vec<f32>)> = Vec::new();
+    if !o.images.is_empty() {
+        if o.mmproj.is_empty() {
+            eprintln!("error: --image requires --mmproj <path>");
+            std::process::exit(2);
+        }
+        let vision = inkling::vision::VisionEncoder::load(&o.mmproj).expect("load mmproj");
+        let placeholder_tok = tk.encode("<|unused_200054|>", true).first().copied().unwrap_or(0);
+        let mut prefix = String::new();
+        if !o.system.is_empty() {
+            prefix += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system);
+        }
+        prefix += &format!("<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>", effort_str(&o.effort));
+        toks.extend(tk.encode(&prefix, true));
+        for img_src in &o.images {
+            let enc = vision.encode_source(img_src).unwrap_or_else(|e| {
+                eprintln!("error encoding image '{img_src}': {e}");
+                std::process::exit(2);
+            });
+            toks.extend(tk.encode("<|message_user|><|content_image|>", true));
+            let pos0 = toks.len();
+            toks.resize(pos0 + enc.n_tokens, placeholder_tok);
+            for i in 0..enc.n_tokens {
+                vision_overrides.push((pos0 + i, enc.embds[i * enc.proj_dim..(i + 1) * enc.proj_dim].to_vec()));
+            }
+            toks.extend(tk.encode("<|end_message|>", true));
+        }
+        toks.extend(tk.encode(&format!("<|message_user|><|content_text|>{}<|end_message|>", o.prompt), true));
+    } else {
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        toks = tk.encode(&text, true);
+    }
     let (mut sess, first) = if !o.kv_cache_load.is_empty() {
         let path = std::path::Path::new(&o.kv_cache_load);
         let hdr = inkling::kvcache_disk::read_header(path).expect("read disk KV cache header");
@@ -272,6 +307,9 @@ fn run(o: &Opts) {
         }
     } else {
         let mut sess = Session::new(&eng, &tk);
+        if !vision_overrides.is_empty() {
+            eng.set_embd_overrides(0, &vision_overrides);
+        }
         eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
         let first = sess.prefill(&toks);
         (sess, first)
@@ -1778,6 +1816,13 @@ fn run_serve_paged_cli(o: &Opts) {
         .and_then(|s| s.to_str())
         .unwrap_or("inkling-2-mini")
         .to_string();
+    let vision = if !o.mmproj.is_empty() {
+        Some(std::sync::Arc::new(
+            inkling::vision::VisionEncoder::load(&o.mmproj).expect("load --mmproj"),
+        ))
+    } else {
+        None
+    };
     let cfg = ServeHttpCfg {
         port: o.port,
         max_batch: streams,
@@ -1794,6 +1839,7 @@ fn run_serve_paged_cli(o: &Opts) {
         cpu_offload: o.cpu_offload,
         spec,
         model_id,
+        vision,
     };
     serve::run_serve_paged(&eng, tk, cfg);
 }

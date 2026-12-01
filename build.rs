@@ -35,10 +35,28 @@ fn main() {
     println!("cargo:rerun-if-changed=src/hip_kv4.hip");
     println!("cargo:rerun-if-changed=src/hip_spec.hip");
     println!("cargo:rerun-if-changed=src/hip_dspark.hip");
+    println!("cargo:rerun-if-changed=src/stb_image.h");
+    println!("cargo:rerun-if-changed=src/stb_image_wrap.c");
     // hip_prefill.hip is the translation unit actually compiled; without this line an edit to it (and to
     // anything the other .hip files do not include) leaves a stale .so that silently does nothing.
     println!("cargo:rerun-if-changed=src/hip_prefill.hip");
     let out = std::env::var("OUT_DIR").unwrap();
+    // Compile tiny zero-dependency stb_image wrapper for multimodal PNG/JPEG/BMP/GIF decoding on CPU.
+    let stbi_obj = format!("{out}/stb_image_wrap.o");
+    let stbi_lib = format!("{out}/libstb_image_wrap.a");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let st = Command::new(&cc)
+        .args(["-O3", "-fPIC", "-c", "src/stb_image_wrap.c", "-o", &stbi_obj])
+        .status()
+        .expect("cc not found to compile stb_image_wrap.c");
+    assert!(st.success(), "cc failed on stb_image_wrap.c");
+    let st = Command::new("ar")
+        .args(["rcs", &stbi_lib, &stbi_obj])
+        .status()
+        .expect("ar not found");
+    assert!(st.success(), "ar failed on libstb_image_wrap.a");
+    println!("cargo:rustc-link-search=native={out}");
+    println!("cargo:rustc-link-lib=static=stb_image_wrap");
     let so = format!("{out}/libinkling_kernels.so");
     let so8 = format!("{out}/libinkling_kernels_kv8.so");
     build_kernels(&so, false);
