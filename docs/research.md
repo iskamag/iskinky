@@ -115,12 +115,18 @@ Two targets, sharing the paged-KV foundation:
      paged KV; GPU mean-hidden accumulation + CPU novelty filter; summarizer via copied prefix
      pages and conv-state splice; only later zero-copy master/diff sharing.
 
-## Speculative decoding
+## Speculative decoding & loop depth
 
-- The IQ4_XS GGUF has **no MTP/nextn/draft tensors**. Trained draft heads are not available.
-- Best fit: **loop-based self-speculation**. Draft with fewer loop passes or early-pass logits,
-  verify with the full 3-pass model. The engine already has `--loop-cd` and `cs_bak`/`kv_bak`
-  snapshots, so the machinery is close.
+- The current IQ4_XS GGUF has **no MTP/nextn/draft tensors** (a conversion omission of this GGUF;
+  other Inkling GGUFs/checkpoints include MTP heads, and smarter MTP/self-speculation designs remain
+  an open research area).
+- **Looping works best in multiples of 3** (3 passes = 1 full cycle; 6 passes = 2 cycles). Running
+  fewer passes (1 or 2) is still worth probing empirically for early-pass drafting / early exit, but
+  should not be assumed to preserve full-cycle quality on its own.
+- Best training-free fit on the current GGUF: **loop-based self-speculation** + **prompt/n-gram
+  lookup**. Draft with fewer loop passes or early-pass logits, verify with the full 3-pass model.
+  The engine already has `--loop-cd` (now default) and `cs_bak`/`kv_bak` snapshots, so the machinery
+  is close.
 - Verify with the prefill path in a batch; accept the longest exact prefix for greedy, or use
   rejection sampling. Rollback needs a full 48-slot conv snapshot (3.66 MiB) and the SWA rows the
   speculative writes evict; the existing `cs_bak` only covers the 6 tail slots.
@@ -129,6 +135,21 @@ Two targets, sharing the paged-KV foundation:
   final argmax agreement.
 - A prompt/ngram lookup is a zero-cost proposer and can be combined with the loop-pass draft. A
   separate draft model does not fit the VRAM budget.
+
+## Hybrid KV precision (KV4 full + KV8 SWA), paged sparse & CPU/GPU asymmetry
+
+- **Hybrid KV precision:** the 40 SWA slots are bounded at 1024 tokens (33 pages/stream) and carry
+  local detail, so they stay 8-bit (`--kv8`), while the 8 full-attention slots grow linearly with
+  context and are the right target for **WHT-KV4** (4-bit Walsh-Hadamard + Rademacher orthogonal
+  quantisation, reference in `src/kv256k.rs` and `src/batch_opt.metal`).
+- **Paged sparse full-attention + disk tier (`ikv`):** per-page summaries (Quest min/max bounds or
+  WHT-2bit sketches) let decode score and select top-k full-attention pages before attending. When
+  combined with the paged disk tier (`src/pgdisk.rs`, `src/kvcache_disk.rs`), unselected cold full
+  pages never need to be streamed off disk, cutting both disk IO and attention work on long contexts.
+- **CPU + GPU prefill/decode asymmetry:** at ~3.4B active MoE parameters, the host CPU is a viable
+  decoder alongside the GPU (`src/cpu_moe.rs` already implements CPU expert FFN). Heterogeneous
+  scheduling can split compute-heavy GPU prefill / batched decode / speculative verification from
+  CPU-side decode or drafting to keep both devices busy.
 
 ## Roadmap
 

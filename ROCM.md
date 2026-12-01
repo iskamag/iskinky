@@ -51,8 +51,10 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 ./target/release/inkling info -m ...        # type census + weight placement, no step
 ```
 
+`tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`).
+
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
-`src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+`src/hip_serve.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
 silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
 engine loads the second only for `--kv8` (`INK_KERNELS` overrides both).
