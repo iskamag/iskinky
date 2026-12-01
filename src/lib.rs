@@ -5,6 +5,7 @@ pub mod gguf;
 pub mod hip;
 pub mod kv256k;
 pub mod kv_probe;
+pub mod kvrec;
 pub mod kv_share;
 pub mod metal;
 pub mod tier;

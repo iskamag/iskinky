@@ -484,33 +484,7 @@ pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], p
 /// matrices are bf16-origin F32, so this is exact except where |w| < 2^-17: 0.33% of this file's 35.5M
 /// such values lose their last mantissa bits there (fp16 subnormals have fewer effective bits). Max |w|
 /// is 12.7, well inside fp16's range.
-fn f32_to_f16(u: u32) -> u16 {
-    let sign = ((u >> 16) & 0x8000) as u16;
-    let exp = ((u >> 23) & 0xff) as i32;
-    let mant = u & 0x007f_ffff;
-    if exp == 0xff { return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 }; }
-    let e = exp - 127 + 15;
-    if e >= 0x1f { return sign | 0x7c00; }
-    if e <= 0 {
-        if e < -10 { return sign; }
-        let shift = (14 - e) as u32;            // 14..24, implicit mantissa bit included
-        let m = mant | 0x0080_0000;
-        let half = 1u32 << (shift - 1);
-        let rem = m & ((1u32 << shift) - 1);
-        let mut q = m >> shift;
-        if rem > half || (rem == half && q & 1 == 1) { q += 1; }
-        return sign | q as u16;                 // q == 0x400 promotes to the smallest normal
-    }
-    let mut e = e as u32;
-    let mut m = mant >> 13;
-    let rem = mant & 0x1fff;
-    if rem > 0x1000 || (rem == 0x1000 && m & 1 == 1) {
-        m += 1;
-        if m == 0x400 { m = 0; e += 1; }
-    }
-    if e >= 0x1f { return sign | 0x7c00; }
-    sign | ((e as u16) << 10) | m as u16
-}
+fn f32_to_f16(u: u32) -> u16 { crate::kvrec::f32_to_f16_bits(f32::from_bits(u)) }
 
 struct Pb { data: Vec<u8> }
 impl Pb {
