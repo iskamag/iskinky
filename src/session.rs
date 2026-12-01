@@ -211,12 +211,67 @@ impl<'a> Session<'a> {
 
         while !stop {
             let max_rem = (max - n).min(self.ctx_left().saturating_sub(1)).min(crate::specdec::SPEC_MAX_VERIFY - 1);
+            if !eng.dspark_is_synced(self.stream, self.n_past) && cfg.loop_enabled() && max_rem >= 1 {
+                // Zero-VRAM shared-prefix loop-skipping self-speculation (`--spec-loop`)
+                let k_draft = cfg.loop_draft.min(max_rem);
+                let pos0 = self.n_past;
+                let tv0 = Instant::now();
+                let mut draft_smp = if sampler.greedy() {
+                    None
+                } else {
+                    let seed = (pos0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (tok as u64) ^ 0x517C_C1B7;
+                    Some(Sampler::new(sampler.temp, sampler.top_k, sampler.top_p, eng.softcap, seed))
+                };
+                let (drafts, draft_dists, target_am) = eng.spec_loop_round_on(
+                    self.stream, pos0, tok, k_draft, cfg.loop_mode, draft_smp.as_mut(),
+                );
+                diag_verify_s += tv0.elapsed().as_secs_f64();
+                let ntok = drafts.len() + 1;
+
+                let (emitted, accepted, committed) = if sampler.greedy() {
+                    crate::specdec::verify_greedy(&drafts, &target_am)
+                } else {
+                    let lg_vecs: Vec<Vec<f32>> = (0..ntok).map(|b| eng.batch_logits(b)).collect();
+                    let lg_refs: Vec<&[f32]> = lg_vecs.iter().map(|v| v.as_slice()).collect();
+                    crate::specdec::verify_rejection_stochastic(&drafts, draft_dists.as_ref().unwrap(), &lg_refs, sampler)
+                };
+
+                if diag {
+                    for s in 0..drafts.len().min(8) {
+                        diag_slot_prop[s] += 1;
+                        if s < accepted { diag_slot_acc[s] += 1; }
+                    }
+                }
+
+                let tc0 = Instant::now();
+                eng.commit_spec_loop_on(self.stream, pos0, committed, ntok, cfg.loop_mode);
+                diag_commit_s += tc0.elapsed().as_secs_f64();
+                self.n_past = pos0 + committed;
+
+                self.spec_stats.verify_rounds += 1;
+                self.spec_stats.draft_proposed += drafts.len();
+                self.spec_stats.draft_accepted += accepted;
+
+                let mut last_tok = tok;
+                for &et in &emitted {
+                    self.spec_stats.verify_emitted += 1;
+                    self.history.push(et);
+                    last_tok = et;
+                    n += 1;
+                    if et == eos || !on_token(et) || n >= max || self.ctx_left() < 2 {
+                        stop = true;
+                        break;
+                    }
+                }
+                tok = last_tok;
+                continue;
+            }
             let td0 = Instant::now();
             let (drafts, draft_dists) = if eng.dspark_is_synced(self.stream, self.n_past) && max_rem >= 1 {
                 let d_temp = if sampler.greedy() { 0.0 } else { sampler.temp };
                 let seed = (self.n_past as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (tok as u64);
                 eng.dspark_draft_block(self.stream, self.n_past, tok, max_rem, d_temp, seed)
-            } else if cfg.enabled() {
+            } else if cfg.max_draft > 0 {
                 (crate::specdec::propose_ngram(&self.history, cfg, max_rem), None)
             } else {
                 (Vec::new(), None)
@@ -299,8 +354,11 @@ impl<'a> Session<'a> {
         }
         if diag && self.spec_stats.verify_rounds > 0 {
             let r = self.spec_stats.verify_rounds as f64;
-            let slots: Vec<String> = (0..3).map(|s| format!("s{}={}/{} ({:.1}%)",
-                s, diag_slot_acc[s], diag_slot_prop[s], 100.0 * diag_slot_acc[s] as f64 / diag_slot_prop[s].max(1) as f64)).collect();
+            let slots: Vec<String> = (0..7)
+                .filter(|&s| diag_slot_prop[s] > 0)
+                .map(|s| format!("s{}={}/{} ({:.1}%)",
+                    s, diag_slot_acc[s], diag_slot_prop[s], 100.0 * diag_slot_acc[s] as f64 / diag_slot_prop[s].max(1) as f64))
+                .collect();
             eprintln!("[dspark-diag] per-round avg: draft={:.2} ms | verify={:.2} ms | commit+inj={:.2} ms | {}",
                 1e3 * diag_draft_s / r, 1e3 * diag_verify_s / r, 1e3 * diag_commit_s / r, slots.join(" "));
         }

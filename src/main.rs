@@ -77,9 +77,12 @@ options:
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
-  --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
+  --spec-draft D    max draft tokens per speculative verify step (1..=7, default 3 when --spec-lookup is set)
+  --spec-loop       zero-VRAM 1-pass loop-skipping self-speculation (drafts via Pass 2 KV slots without loopcd, verifies full model)
+  --spec-loop-n K   draft tokens per --spec-loop round (1..=7, default 3)
+  --spec-loop-mode M  --spec-loop draft path: l2t (1-pass Pass 2 KV, default), l02 (Loop 0 -> Loop 2), or l0 (Loop 0 -> Tail)
   --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
-  --dspark-n D      max draft tokens per DSpark round (1..=3, default 3)
+  --dspark-n D      max draft tokens per DSpark round (1..=7, default 4)
   --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
   --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
@@ -102,7 +105,8 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
-    spec_draft: usize, dspark_path: String, dspark_n: usize, mmproj: String, images: Vec<String>, cpu_offload: bool,
+    spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
+    dspark_path: String, dspark_n: usize, mmproj: String, images: Vec<String>, cpu_offload: bool,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
@@ -124,7 +128,8 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0, dspark_path: String::new(), dspark_n: 3, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
+                       spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
+                       dspark_path: String::new(), dspark_n: 4, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {
@@ -163,6 +168,18 @@ fn parse() -> (String, Opts) {
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
+            "--spec-loop" => { if o.spec_loop == inkling::specdec::SpecLoopMode::Off { o.spec_loop = inkling::specdec::SpecLoopMode::L2t; } std::env::set_var("INK_PAGED_KV", "1"); }
+            "--spec-loop-n" => { o.spec_loop_n = v().parse::<usize>().expect("spec-loop-n").clamp(1, inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_loop == inkling::specdec::SpecLoopMode::Off { o.spec_loop = inkling::specdec::SpecLoopMode::L2t; } std::env::set_var("INK_PAGED_KV", "1"); }
+            "--spec-loop-mode" => {
+                o.spec_loop = match v().to_ascii_lowercase().as_str() {
+                    "l2t" | "2t" | "2" => inkling::specdec::SpecLoopMode::L2t,
+                    "l02" | "0-2" | "02" => inkling::specdec::SpecLoopMode::L02,
+                    "l0" | "0" => inkling::specdec::SpecLoopMode::L0,
+                    "off" | "none" => inkling::specdec::SpecLoopMode::Off,
+                    other => panic!("unknown --spec-loop-mode '{other}' (expected l2t|l02|l0|off)"),
+                };
+                if o.spec_loop != inkling::specdec::SpecLoopMode::Off { std::env::set_var("INK_PAGED_KV", "1"); }
+            }
             "--dspark" => { o.dspark_path = v(); std::env::set_var("INK_PAGED_KV", "1"); }
             "--dspark-n" => { o.dspark_n = v().parse::<usize>().expect("dspark-n").clamp(1, inkling::specdec::SPEC_MAX_VERIFY - 1); }
             "--mmproj" => o.mmproj = v(),
@@ -326,7 +343,7 @@ fn run(o: &Opts) {
     }
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
-    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft);
+    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft).with_loop(o.spec_loop, o.spec_loop_n);
     if spec_cfg.enabled() || eng.dspark_enabled() {
         sess.generate_spec(first, o.n, &mut sampler, spec_cfg, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     } else {
@@ -395,7 +412,7 @@ fn bench(o: &Opts) {
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
     let first = sess.prefill(&toks);
-    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft);
+    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft).with_loop(o.spec_loop, o.spec_loop_n);
     if spec_cfg.enabled() {
         sess.generate_spec(first, n, &mut sampler, spec_cfg, |_| true);
     } else {
@@ -764,7 +781,7 @@ fn specprobe(o: &Opts) {
     let base_step = step_ms[step_ms.len() / 2];
     println!("=== 1. verify_batch latency (loop_cd={:.2}) ===", eng.loop_cd.get());
     println!("  single step       : {base_step:6.2} ms (1.00x)");
-    for &t in &[2usize, 3, 4] {
+    for &t in &[2usize, 3, 4, 5, 6, 7, 8] {
         let mut ts = Vec::new();
         for _ in 0..11 {
             let t0 = std::time::Instant::now();
@@ -798,7 +815,8 @@ fn specprobe(o: &Opts) {
         let toks = tk.encode(prompt, true);
         let mut sess = Session::new(&eng, &tk);
         let mut tok = sess.prefill(&toks);
-        let (mut ag0_p2, mut ag1_p2, mut ag0_cd, mut ag1_cd) = (0usize, 0usize, 0usize, 0usize);
+        let (mut ag0_p2, mut ag1_p2, mut ag02_p2, mut ag2n_p2, mut ag2m_p2) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut ag0_cd, mut ag02_cd, mut ag2n_cd, mut ag2m_cd) = (0usize, 0usize, 0usize, 0usize);
         for _ in 0..n_probe {
             let pos = sess.n_past;
             eng.set_tokens(pos, &[tok]);
@@ -834,6 +852,16 @@ fn specprobe(o: &Opts) {
             let t_p1 = eng.token_at(pos + 1);
             restore();
 
+            // Loop 0 -> Loop 2 (skip Loop 1, no loopcd, using Pass 2's KV slots)
+            let t_p02 = eng.step_loop0_to_loop2_on(0, pos);
+            restore();
+
+            // 1-pass l2t (Prelude -> Pass 2 KV slots -> Tail, 24L): msg=None vs msg=Some(prelude)
+            let t_2n = eng.step_l2t_on(0, pos, false);
+            restore();
+            let t_2m = eng.step_l2t_on(0, pos, true);
+            restore();
+
             eng.loop_cd.set(0.0);
             eng.step(pos, true, true).waitUntilCompleted();
             let t_p2 = eng.token_at(pos + 1);
@@ -845,18 +873,28 @@ fn specprobe(o: &Opts) {
 
             if t_p0 == t_p2 { ag0_p2 += 1; }
             if t_p1 == t_p2 { ag1_p2 += 1; }
+            if t_p02 == t_p2 { ag02_p2 += 1; }
+            if t_2n == t_p2 { ag2n_p2 += 1; }
+            if t_2m == t_p2 { ag2m_p2 += 1; }
             if t_p0 == t_cd { ag0_cd += 1; }
-            if t_p1 == t_cd { ag1_cd += 1; }
+            if t_p02 == t_cd { ag02_cd += 1; }
+            if t_2n == t_cd { ag2n_cd += 1; }
+            if t_2m == t_cd { ag2m_cd += 1; }
             sess.n_past += 1;
             tok = t_cd;
             if tok == tk.eos { break; }
         }
         let m = sess.n_past - toks.len();
-        println!("  {name:>5} ({m} tok): pass0==pass2 {:2}/{m} ({:4.1}%), pass1==pass2 {:2}/{m} ({:4.1}%) | vs loop-cd({saved_cd:.2}): pass0 {:4.1}%, pass1 {:4.1}%",
-                 ag0_p2, 100.0 * ag0_p2 as f64 / m.max(1) as f64,
-                 ag1_p2, 100.0 * ag1_p2 as f64 / m.max(1) as f64,
+        println!("  {name:>5} ({m} tok): p0 {:4.1}%, p1 {:4.1}%, L0->L2 {:4.1}%, l2t(no-msg) {:4.1}%, l2t(msg) {:4.1}% | vs cd({saved_cd:.2}): p0 {:4.1}%, L0->L2 {:4.1}%, l2t(no-msg) {:4.1}%, l2t(msg) {:4.1}%",
+                 100.0 * ag0_p2 as f64 / m.max(1) as f64,
+                 100.0 * ag1_p2 as f64 / m.max(1) as f64,
+                 100.0 * ag02_p2 as f64 / m.max(1) as f64,
+                 100.0 * ag2n_p2 as f64 / m.max(1) as f64,
+                 100.0 * ag2m_p2 as f64 / m.max(1) as f64,
                  100.0 * ag0_cd as f64 / m.max(1) as f64,
-                 100.0 * ag1_cd as f64 / m.max(1) as f64);
+                 100.0 * ag02_cd as f64 / m.max(1) as f64,
+                 100.0 * ag2n_cd as f64 / m.max(1) as f64,
+                 100.0 * ag2m_cd as f64 / m.max(1) as f64);
     }
     eng.loop_cd.set(saved_cd);
 
@@ -1749,7 +1787,7 @@ fn run_batch_paged(o: &Opts) {
     let prefix_sharing = !o.independent;
     let chunk_reuse = o.chunk_reuse.unwrap_or(!o.ikv_paths.is_empty());
     let host_cache_mib = o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB);
-    let spec = if o.spec_draft > 0 { inkling::specdec::SpecCfg::lookup(o.spec_draft) } else { inkling::specdec::SpecCfg::default() };
+    let spec = inkling::specdec::SpecCfg::lookup(o.spec_draft).with_loop(o.spec_loop, o.spec_loop_n);
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
         .with_chunk_reuse(chunk_reuse)
@@ -1826,7 +1864,7 @@ fn run_serve_paged_cli(o: &Opts) {
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
-    let spec = if o.spec_draft > 0 { inkling::specdec::SpecCfg::lookup(o.spec_draft) } else { inkling::specdec::SpecCfg::default() };
+    let spec = inkling::specdec::SpecCfg::lookup(o.spec_draft).with_loop(o.spec_loop, o.spec_loop_n);
     let model_id = std::path::Path::new(&o.model)
         .file_name()
         .and_then(|s| s.to_str())

@@ -509,29 +509,37 @@ extern "C" __global__ void k_dspark_swiglu(void * __b0, void * __b1, void * __b2
 // 10. Markov RNN joint projection + gated state update (BF16 [768, 5120])
 // ----------------------------------------------------------------------------
 struct DsJointRnnArgs {
-    uint hidden_off, f_rnn_off, zero_state, pad;
+    uint hidden_off, f_rnn_off, zero_state, prev_tok_idx;
+    uint n_vocab, pad0, pad1, pad2;
 };
 
 // Grid = (DS_RANK=256, 1, 1), block = 32 (1 wave per r in 0..256).
 // Double-buffered state (`state_in` -> `state_out`) prevents cross-block read/write race!
+// Reads `w1_table[prev_toks[prev_tok_idx] * DS_RANK + k]` directly from zero-copy pinned Host RAM
+// so all K greedy Markov steps chain in ONE command buffer with zero host-GPU round-trips!
 // Slots: 0 = joint_proj (BF16), 1 = joint_bias (f32), 2 = state_in (f32 [256]), 3 = state_out (f32 [256]),
-//        4 = w1_prev (f32 [256]), 5 = hidden (f32), 6 = f_rnn (f32), 7 = markov_out (f32 [256]), 8 = DsJointRnnArgs.
+//        4 = w1_table (BF16 [n_vocab, 256] pinned host), 5 = hidden (f32), 6 = f_rnn (f32),
+//        7 = markov_out (f32 [256]), 8 = DsJointRnnArgs, 9 = prev_toks (u32 [8]).
 extern "C" __global__ void k_dspark_joint_rnn(void * __b0, void * __b1, void * __b2, void * __b3,
-                                              void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
+                                              void * __b4, void * __b5, void * __b6, void * __b7,
+                                              void * __b8, void * __b9) {
     const ushort * W = (const ushort *) __b0;
     const float * bias = (const float *) __b1;
     const float * state_in = (const float *) __b2;
     float * state_out = (float *) __b3;
-    const float * w1_prev = (const float *) __b4;
+    const ushort * W1_tbl = (const ushort *) __b4;
     const float * hidden_base = (const float *) __b5;
     const float * f_rnn_base = (const float *) __b6;
     float * markov_out = (float *) __b7;
     const DsJointRnnArgs & a = *(const DsJointRnnArgs *) __b8;
+    const uint * prev_toks = (const uint *) __b9;
 
     const uint r = blockIdx.x;
     const uint lane = threadIdx.x;
     if (r >= DS_RANK) return;
 
+    const uint ptok = min(prev_toks[a.prev_tok_idx], a.n_vocab - 1u);
+    const ushort * w1_prev = W1_tbl + (ulong) ptok * DS_RANK;
     const float * hid = hidden_base + a.hidden_off;
     const float * frnn = f_rnn_base + a.f_rnn_off;
 
@@ -550,7 +558,7 @@ extern "C" __global__ void k_dspark_joint_rnn(void * __b0, void * __b1, void * _
         }
     }
     for (uint k = lane; k < DS_RANK; k += 32u) {
-        const float x = w1_prev[k];
+        const float x = ds_bf16_f32(w1_prev[k]);
         const uint kk = DS_RANK + k;
         s0 += ds_bf16_f32(w0[kk]) * x;
         s1 += ds_bf16_f32(w1[kk]) * x;
@@ -634,7 +642,7 @@ extern "C" __global__ void k_dspark_markov_logits(void * __b0, void * __b1, void
 // 12. Fast 2-stage GPU argmax over [n_vocab] f32 logits (lowest index wins ties)
 // ----------------------------------------------------------------------------
 struct DsArgmaxArgs {
-    uint n_vocab, nparts, pad0, pad1;
+    uint n_vocab, nparts, out_idx, pad1;
 };
 
 // Stage 1: Grid = (nparts, 1, 1), block = 256.
@@ -708,7 +716,7 @@ extern "C" __global__ void k_dspark_argmax2(void * __b0, void * __b1, void * __b
         }
         threadgroup_barrier(0);
     }
-    if (tid == 0) out_tok[0] = si[0];
+    if (tid == 0) out_tok[a.out_idx] = si[0];
 }
 
 #endif

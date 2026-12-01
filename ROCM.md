@@ -217,6 +217,12 @@ Two things learned the hard way and worth keeping:
   to exploit here. Rejected.
 * **`inkling prof`** was deleted: it submits 15 command buffers before waiting for any, so each buffer's span is
   not its own work, and it charges classes with work they do not do.
+* **LDS staging inside `k_mv_loopcd_q8_b`** (staging `(last, early)` int8 vectors per workgroup at 2 rows/wave instead
+  of zero-LDS 1 row/wave): slower than zero-LDS `k_mv_loopcd_q8_b` because reduced occupancy outweighed L1/L2 reuse.
+  Rejected.
+* **Top-k expert pruning on single-token `--spec-loop` draft layers** (running top-4/3/2 experts on discarded Pass 2 +
+  Tail draft layers): minimal latency savings (single-token decode is dominated by dense projections and LM head) while
+  lowering prose acceptance. Rejected; full `TOPK=8` is kept.
 
 ## Metal assumptions that HIP does not share (all were real bugs)
 
