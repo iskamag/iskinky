@@ -20,7 +20,7 @@ use crate::multistream::{json_escape, parse_json, JVal};
 use crate::paged::{seq_page_demand, swa_pages, INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;
-use crate::specdec::{propose_ngram, verify_greedy, verify_rejection_deterministic, SpecCfg, SpecStats};
+use crate::specdec::{propose_ngram, verify_greedy, verify_rejection_deterministic, verify_rejection_stochastic, SpecCfg, SpecStats};
 use crate::tokenizer::Tokenizer;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -263,7 +263,7 @@ pub fn nope_replay_start(prompt_len: usize, matched_chunk_tokens: usize) -> usiz
     frontier_lo.min(matched_aligned)
 }
 
-pub const DEFAULT_HOST_CACHE_MIB: usize = 4096;
+pub const DEFAULT_HOST_CACHE_MIB: usize = 6144;
 const MIN_STITCH_LEN: usize = 2 * KV_BLK;
 const STITCH_ANCHOR: usize = 16;
 
@@ -2636,6 +2636,9 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.prefill_packed(&segs).waitUntilCompleted();
             None
         };
+        if self.eng.dspark_enabled() && segs.len() == 1 {
+            self.eng.dspark_inject_taps(segs[0].seq, segs[0].p0, segs[0].len);
+        }
 
         let mut ev = StepEvent {
             did_prefill: true, did_decode: false, prefill_tokens: total_t, decode_batch: 0,
@@ -2745,6 +2748,9 @@ impl<'a> PagedBatchEngine<'a> {
         };
         self.eng.prefill_packed(&[seg]).waitUntilCompleted();
         self.eng.paged_finish_prefill_on(slot);
+        if self.eng.dspark_enabled() {
+            self.eng.dspark_inject_taps(slot, p0, inject.len());
+        }
         let next_tok = self.eng.read_token_dev_on(slot, p0 + inject.len());
 
         let a = &mut self.active[ai];
@@ -2777,24 +2783,34 @@ impl<'a> PagedBatchEngine<'a> {
         dec_idx.sort_by_key(|&i| self.active[i].id);
         if dec_idx.is_empty() { return StepEvent::default(); }
 
-        // Single-stream lossless speculative decoding (`--spec-lookup`) when B == 1!
+        // Single-stream lossless speculative decoding (`--dspark` or `--spec-lookup`) when B == 1!
         // Automatically falls back to the 2-step pipelined single-stream fast path (`step_single_sampled`)
-        // on n-gram misses, and to batched decode (`step_batch_seqs`) whenever B >= 2.
+        // on misses / unsynced streams, and to batched decode (`step_batch_seqs`) whenever B >= 2.
         if dec_idx.len() == 1 {
             let ai = dec_idx[0];
-            if self.spec.enabled() && self.inflight_b1.is_none() {
+            if (self.spec.enabled() || self.eng.dspark_enabled()) && self.inflight_b1.is_none() {
                 let rem_gen = self.active[ai].max_new.saturating_sub(self.active[ai].output.len());
                 let rem_ctx = self.eng.max_ctx.saturating_sub(self.active[ai].n_past + 2);
-                let max_d = rem_gen.saturating_sub(1).min(rem_ctx);
+                let max_d = rem_gen.saturating_sub(1).min(rem_ctx).min(crate::specdec::SPEC_MAX_VERIFY - 1);
                 if max_d >= 1 && !self.active[ai].output.is_empty() {
-                    let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
-                    hist.extend_from_slice(&self.active[ai].prompt);
-                    hist.extend_from_slice(&self.active[ai].output);
-                    let drafts = propose_ngram(&hist, self.spec, max_d);
+                    let slot = self.active[ai].slot;
+                    let pos = self.active[ai].n_past;
+                    let last_tok = *self.active[ai].output.last().unwrap();
+                    let (drafts, draft_dists) = if self.eng.dspark_is_synced(slot, pos) {
+                        let d_temp = self.active[ai].sample.temp;
+                        let seed = self.active[ai].seed.wrapping_add(
+                            (self.active[ai].output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        );
+                        self.eng.dspark_draft_block(slot, pos, last_tok, max_d, d_temp, seed)
+                    } else if self.spec.enabled() {
+                        let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
+                        hist.extend_from_slice(&self.active[ai].prompt);
+                        hist.extend_from_slice(&self.active[ai].output);
+                        (propose_ngram(&hist, self.spec, max_d), None)
+                    } else {
+                        (Vec::new(), None)
+                    };
                     if !drafts.is_empty() {
-                        let slot = self.active[ai].slot;
-                        let pos = self.active[ai].n_past;
-                        let last_tok = *self.active[ai].output.last().unwrap();
                         let mut vtoks = Vec::with_capacity(1 + drafts.len());
                         vtoks.push(last_tok);
                         vtoks.extend_from_slice(&drafts);
@@ -2817,7 +2833,11 @@ impl<'a> PagedBatchEngine<'a> {
                                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
                                 let lgs: Vec<Vec<f32>> = (0..vtoks.len()).map(|b| self.eng.batch_logits(b)).collect();
                                 let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
-                                verify_rejection_deterministic(&drafts, &refs, &mut smp)
+                                if let Some(ref dists) = draft_dists {
+                                    verify_rejection_stochastic(&drafts, dists, &refs, &mut smp)
+                                } else {
+                                    verify_rejection_deterministic(&drafts, &refs, &mut smp)
+                                }
                             };
                             self.eng.commit_verify_on(slot, pos, n_commit, vtoks.len());
 

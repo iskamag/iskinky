@@ -166,6 +166,8 @@ struct BatchDec {
     ntok: usize,
     /// sorted (token, slot) assignments of this step, the expert tile list and its length
     as_off: u32, tiles_off: u32, ntiles_off: u32,
+    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`): 3 slots × MVB_NT × XQ_MAX bytes
+    xq_off: u32, xd_off: u32,
 }
 
 /// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
@@ -216,11 +218,15 @@ pub const KERNELS: &[&str] = &[
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
-    "k_mv_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
+    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_f16_b", "k_mv_loopcd_q8_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_attn_paged_kv4_b",
+    "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
+    "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv", "k_dspark_attn",
+    "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
+    "k_dspark_argmax1", "k_dspark_argmax2",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -359,6 +365,17 @@ pub const CS_SEQ: usize = N_SLOT * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MvBArgs { a: MvArgs, ntok: u32, tstride: u32, cs_stride: u32, pad: u32 }
+/// pre-quantize unique Q8_0 input slices for `k_mv_q8_b` / `k_mv_loopcd_q8_b`
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MvQuantBArgs {
+    nslot: u32, ntok: u32, tstride: u32, xq_off: u32,
+    xd_off: u32, pad0: u32, pad1: u32, pad2: u32,
+    in_off: [u32; 4],
+    k: [u32; 4],
+}
+/// zero-LDS batched Q8_0 segmented matvec (`k_mv_q8_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MvQ8BArgs { b: MvBArgs, xq_off: u32, xd_off: u32, pad0: u32, pad1: u32 }
 /// expert gate+up / down over every stream (`k_moe_gu_b`, `k_moe_down_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MoeBArgs { a: MoeArgs, ntok: u32, tstride: u32, cs_stride: u32, as_off: u32, tiles_off: u32, ntiles_off: u32, pad: u32 }
@@ -794,6 +811,10 @@ pub struct Engine {
     sparse: RefCell<Option<SparseState>>,
     /// lossless speculative verification & 48-slot CS rollback scratch (allocated lazily on first verify)
     spec: RefCell<Option<SpecScratch>>,
+    /// optional native GPU DSpark block-8 drafter (`--dspark <gguf>`)
+    pub dspark: RefCell<Option<crate::dspark::DsparkEngine>>,
+    /// device scratch `[4, cap, E]` f32 for capturing DSpark target visits `[5, 23, 41, 48]`
+    dspark_taps: RefCell<Option<crate::dspark::DsparkTapBuf>>,
     /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     pub prune: RefCell<Option<Prune>>,
@@ -1179,7 +1200,7 @@ impl Engine {
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), batched: Default::default(),
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
@@ -4489,9 +4510,16 @@ impl Engine {
         let as_off = base as u32;
         let tiles_off = as_off + (ntok * TOPK) as u32;
         let ntiles_off = tiles_off + (ntok * TOPK * 3) as u32;
-        let total = ntiles_off as usize + 4;
+        // 3 slots of pre-quantized Q8_0 activations (aligned to 64 floats)
+        const XQ_MAX: usize = 4096;
+        const Q8_SLOTS: usize = 3;
+        let xq_off = ((ntiles_off as usize + 4).div_ceil(64) * 64) as u32;
+        let xq_floats = (Q8_SLOTS * MVB_NT * XQ_MAX) / 4;
+        let xd_off = xq_off + xq_floats as u32;
+        let xd_floats = Q8_SLOTS * MVB_NT * (XQ_MAX / 32);
+        let total = xd_off as usize + xd_floats;
         let buf = self.gpu.buffer(total * 4);
-        *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off });
+        *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off });
     }
 
     /// bytes the batched decode arena holds
@@ -4725,6 +4753,22 @@ impl Engine {
             "output.weight K={} exceeds LM_XQ_MAX={LM_XQ_MAX}", self.output.k);
         let mut seg = Self::seg(&self.output, in_last, dst);
         let strict = strict_parity();
+        if !strict && self.output.ty == T_Q8_0 && (self.output.k as usize) <= 4096 && self.output.k % 32 == 0 {
+            let qa = MvQuantBArgs {
+                nslot: 2, ntok: ntok as u32, tstride: d.stride as u32,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                in_off: [in_last, in_early, 0, 0],
+                k: [self.output.k, self.output.k, 0, 0],
+            };
+            self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, ntok, 2), 32);
+            let tg = seg.nrows.div_ceil(4);
+            let a = LoopCdMvArgs {
+                seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: ntok as u32,
+                tstride: d.stride as u32, alpha, pad: [d.xq_off, d.xd_off, 0],
+            };
+            self.go(e, C_LMHEAD, "k_mv_loopcd_q8_b", &a, (tg as usize, 1, 1), 128);
+            return;
+        }
         let nr: u32 = if strict { 8 } else { 4 };
         seg.pad[0] = if strict { 0 } else { nr };
         let tg = seg.nrows.div_ceil(4 * nr);
@@ -4762,9 +4806,74 @@ impl Engine {
     /// `k_mv_b` over every stream: same segment list, one weight fetch per row for all tokens
     fn mv_batch(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, d: &BatchDec, ntok: usize, seq_map: u32) {
         if self.skip.get() & (1 << cls) != 0 { return; }
+        let strict = strict_parity();
+        // Zero-LDS Q8_0 fast path: pre-quantize each unique (in_off, K) once into BatchDec scratch
+        // and stream Q8_0 rows at NR=1 row/wave (4 rows/WG, 0 LDS) for full CU occupancy.
+        if !strict && post.post == 0 && !segs.is_empty()
+            && segs.iter().all(|s| s.wtype == T_Q8_0 && s.epi <= 1 && (s.k as usize) <= 4096 && s.k % 32 == 0)
+        {
+            let mut slots: [(u32, u32); 3] = [(0, 0); 3];
+            let mut nslot = 0usize;
+            let mut qidx = [0u32; 12];
+            let mut ok = true;
+            for (i, s) in segs.iter().enumerate() {
+                if let Some(pos) = slots[..nslot].iter().position(|&(o, k)| o == s.in_off && k == s.k) {
+                    qidx[i] = pos as u32;
+                } else if nslot < 3 {
+                    slots[nslot] = (s.in_off, s.k);
+                    qidx[i] = nslot as u32;
+                    nslot += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mut qa = MvQuantBArgs {
+                    nslot: nslot as u32, ntok: ntok as u32, tstride: d.stride as u32,
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                    in_off: [0; 4], k: [0; 4],
+                };
+                let mut max_nb = 0u32;
+                for s in 0..nslot {
+                    qa.in_off[s] = slots[s].0;
+                    qa.k[s] = slots[s].1;
+                    max_nb = max_nb.max(slots[s].1 / 32);
+                }
+                self.go(e, cls, "k_mv_quant_b", &qa, (max_nb as usize, ntok, nslot), 32);
+                let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
+                let mut tg = 0u32;
+                for (i, s) in segs.iter().enumerate() {
+                    a.seg[i] = *s;
+                    a.seg[i].tg_start = tg;
+                    a.seg[i].pad[0] = qidx[i];
+                    tg += s.nrows.div_ceil(4);
+                }
+                let q = MvQ8BArgs {
+                    b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map },
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0,
+                };
+                self.go(e, cls, "k_mv_q8_b", &q, (tg as usize, 1, 1), 128);
+                return;
+            }
+        }
+        // Zero-LDS F16 fast path (router + loop controller down): NR=1 row/wave, 4 rows/WG.
+        if !strict && !segs.is_empty()
+            && segs.iter().all(|s| s.wtype == T_F16 && s.epi == 0 && s.k % 8 == 0)
+        {
+            let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
+            let mut tg = 0u32;
+            for (i, s) in segs.iter().enumerate() {
+                a.seg[i] = *s;
+                a.seg[i].tg_start = tg;
+                tg += s.nrows.div_ceil(4);
+            }
+            let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
+            self.go(e, cls, "k_mv_f16_b", &b, (tg as usize, 1, 1), 128);
+            return;
+        }
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
         let mut tg = 0u32;
-        let strict = strict_parity();
         for (i, s) in segs.iter().enumerate() {
             a.seg[i] = *s;
             a.seg[i].tg_start = tg;
@@ -4955,6 +5064,77 @@ impl Engine {
     // ======================================================================== lossless speculative verification (batched-decode GEMVs)
 
     /// Lazily allocate GPU scratch buffers for speculative verification & 48-slot CS rollback.
+    /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
+    pub fn attach_dspark(&self, path: &str, max_draft: usize) {
+        let cap = self.chunk.max(crate::specdec::SPEC_MAX_VERIFY);
+        let ds = crate::dspark::DsparkEngine::load(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft);
+        let taps = crate::dspark::DsparkTapBuf::new(&self.gpu, cap);
+        *self.dspark.borrow_mut() = Some(ds);
+        *self.dspark_taps.borrow_mut() = Some(taps);
+    }
+
+    #[inline]
+    pub fn dspark_enabled(&self) -> bool {
+        self.dspark.borrow().is_some()
+    }
+
+    pub fn dspark_reset(&self, seq: Option<usize>) {
+        if let Some(ds) = self.dspark.borrow().as_ref() {
+            ds.reset(seq);
+        }
+    }
+
+    pub fn dspark_is_synced(&self, seq: usize, pos: usize) -> bool {
+        self.dspark.borrow().as_ref().is_some_and(|ds| ds.is_synced(seq, pos))
+    }
+
+    pub fn dspark_max_draft(&self) -> usize {
+        self.dspark.borrow().as_ref().map_or(0, |ds| ds.max_draft)
+    }
+
+    /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from the most recent target
+    /// prefill/verify/step pass into DSpark's 3-layer draft KV cache and update `f_rnn`.
+    pub fn dspark_inject_taps(&self, seq: usize, p0: usize, n_tok: usize) {
+        let ds_b = self.dspark.borrow();
+        let taps_b = self.dspark_taps.borrow();
+        if let (Some(ds), Some(taps)) = (ds_b.as_ref(), taps_b.as_ref()) {
+            ds.inject_taps(&self.gpu, taps, seq, p0, n_tok);
+        }
+    }
+
+    /// Draft up to `n_draft` tokens starting at `pos0` from `anchor_tok`.
+    pub fn dspark_draft_block(
+        &self,
+        seq: usize,
+        pos0: usize,
+        anchor_tok: u32,
+        n_draft: usize,
+        temp: f32,
+        rng_seed: u64,
+    ) -> (Vec<u32>, Option<Vec<crate::specdec::DraftDist>>) {
+        let ds_b = self.dspark.borrow();
+        let Some(ds) = ds_b.as_ref() else { return (Vec::new(), None) };
+        ds.draft_block(self, seq, pos0, anchor_tok, n_draft, temp, rng_seed)
+    }
+
+    /// Copy `ntok` target feature rows (`[ntok, E]` f32, strided by `src_stride` floats) into tap slot `tap_idx` (0..4).
+    fn dspark_copy_tap(&self, cb: &CmdBuf, src: &Buf, src_off: u32, src_stride: u32, ntok: usize, tap_idx: usize) {
+        let taps_b = self.dspark_taps.borrow();
+        let Some(taps) = taps_b.as_ref() else { return };
+        if ntok == 0 || ntok > taps.cap { return; }
+        let de = Enc::new(cb);
+        de.pso(&self.gpu.pso("k_dspark_copy_taps"));
+        de.buf(src, 0, 0);
+        de.buf(&taps.buf, 0, 1);
+        de.bytes(&crate::dspark::DsCopyTapsArgs {
+            ntok: ntok as u32,
+            src_off,
+            src_stride,
+            dst_off: taps.tap_off_floats(tap_idx),
+        }, 2);
+        de.dispatch((ntok, E.div_ceil(256), 1), 256);
+    }
+
     fn ensure_spec_scratch(&self) {
         if self.spec.borrow().is_some() { return; }
         let cs_pre = self.gpu.buffer(N_SLOT * NCH * 3 * 4);
@@ -5058,7 +5238,9 @@ impl Engine {
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = alpha != 0.0;
 
+        let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 0); }
             cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], true);
         }
         let prelude = cur;
@@ -5069,6 +5251,8 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
                 cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, true);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -5083,9 +5267,11 @@ impl Engine {
         // 5. Output mix + lm_head (fused --loop-cd if enabled) + greedy argmax into compact token slots.
         if cd {
             self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3); }
             self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
         } else {
             self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
+            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3); }
         }
         let nparts = 128u32;
         let co = self.compact_tok_off() as u32;
@@ -5136,6 +5322,9 @@ impl Engine {
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
+        }
+        if self.dspark_enabled() {
+            self.dspark_inject_taps(seq, pos, acc);
         }
         if self.sparse_on() && seq == 0 {
             let done_pages = (pos + acc) / crate::paged::KV_BLK;
@@ -5638,12 +5827,16 @@ impl Engine {
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
+        let tap_on = self.dspark_enabled();
         let mut trim = [0usize; N_PHYS];
-        if self.hgemm && self.tail.get() && t > 16 { trim[N_PHYS - 1] = t - 8; }
+        if self.hgemm && self.tail.get() && t > 16 && !tap_on { trim[N_PHYS - 1] = t - 8; }
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip], opts); }
+        for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 0); }
+            cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip], opts);
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -5651,7 +5844,11 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0, opts); }
+            for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 2); }
+                cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0, opts);
+            }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
             // contrast tail cannot run here: the tail slots' keys for the earlier tokens of the chunk only
@@ -5670,6 +5867,13 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip], opts); }
+        if tap_on {
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st_all.push(b.vec(cur));
+            let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[j_all], t);
+            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+        }
         if let Some(dv) = snap {
             let mut cx = Cx { e, cb: None };
             self.prefill_contrast(&mut cx, seq, p0 + t - 1, &dv);
@@ -6238,7 +6442,9 @@ impl Engine {
         let mut cur = 0usize;
         let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, segs.len());
 
+        let tap_on = self.dspark_enabled() && segs.len() == 1;
         for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
             cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         let prelude = cur;
@@ -6249,6 +6455,8 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 2); }
                 cur = self.layer_b_packed(&e, total_t, meta_offs, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
@@ -6273,6 +6481,13 @@ impl Engine {
         }
         for ip in LOOP_END..N_PHYS {
             cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        if tap_on {
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st_all.push(b.vec(cur));
+            let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[j_all], total_t);
+            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, total_t, 3);
         }
 
         // Compute logits + GPU argmax/sampling for each segment that finished its prompt.

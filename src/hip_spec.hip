@@ -249,4 +249,6 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
+#include "hip_dspark.hip"
+
 #endif

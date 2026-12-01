@@ -66,16 +66,18 @@ cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching (`--chunk-re
 `tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`).
 
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
-`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_spec.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
 silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
 engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
 
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
-`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--spec-lookup`
+`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--dspark <path>` /
+`--dspark-n <1..3>` (native GPU Inkling-2-Mini DSpark 3-layer block-8 drafter with lossless greedy/stochastic
+verification, sharing the target model's embedding and LM head), `--spec-lookup`
 (lossless n-gram lookup speculative decode in single-stream and `B=1` serving), `--cpu-offload` (dynamic
 CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `batch-paged`/`serve-paged`),
-and `--kv-disk` (paged/dense NVMe spill).
+`--host-cache-mib` (Host-RAM KV spill cache, default `6144` MiB), and `--kv-disk` (paged/dense NVMe spill).
 
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
@@ -105,9 +107,11 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
 
 * `src/hip_dec.hip` -- the decode dots (`k_mv`, `k_moe_gu`, `k_moe_down`, `k_loopcd`), `deq16_any` (adds the
   fp16 parameter-buffer type to the prefill dequantizer) and `k_ctrl_apply_f16`, included by the generated file.
-  The batched decode twins live here too (`k_mv_b`, `k_moe_gu_b`, `k_moe_down_b`,
+  The batched decode twins live here too (`k_mv_b`, `k_mv_quant_b`, `k_mv_q8_b`, `k_mv_f16_b`,
+  `k_mv_loopcd_q8_b`, `k_moe_gu_b`, `k_moe_down_b`,
   `k_ctrl_apply_f16_b`, `k_moe_tiles_dec_b`): one dispatch per kernel over the streams of a batched
-  step, bit-identical per token; see [docs/multi-stream.md](docs/multi-stream.md).
+  step, bit-identical per token; see [docs/multi-stream.md](docs/multi-stream.md). The zero-LDS
+  `k_mv_q8_b`/`k_mv_f16_b`/`k_mv_loopcd_q8_b` fast paths are skipped under `INK_STRICT_PARITY=1`.
   The parameter buffer's router and loop-controller matrices are stored as fp16 (type 1) rather than bf16: half
   the weight bytes, and `dot_f16_w` can use `v_dot2c_f32_f16` where gfx1030 has no bf16 dot.
 * `src/hip_gemm.hip` -- `k_gemm`/`k_moe_gemm` (FMA), `k_gemm_p`/`k_moe_gemm_p`/`k_moe_down_p` (fp16 fdot2),

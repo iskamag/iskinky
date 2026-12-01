@@ -78,6 +78,8 @@ options:
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
   --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
+  --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
+  --dspark-n D      max draft tokens per DSpark round (1..=3, default 3)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
   --out PATH        output path for pack-ikv
@@ -98,7 +100,7 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
-    spec_draft: usize, cpu_offload: bool,
+    spec_draft: usize, dspark_path: String, dspark_n: usize, cpu_offload: bool,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
@@ -120,7 +122,7 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0, cpu_offload: false,
+                       spec_draft: 0, dspark_path: String::new(), dspark_n: 3, cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {
@@ -159,6 +161,8 @@ fn parse() -> (String, Opts) {
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
+            "--dspark" => { o.dspark_path = v(); std::env::set_var("INK_PAGED_KV", "1"); }
+            "--dspark-n" => { o.dspark_n = v().parse::<usize>().expect("dspark-n").clamp(1, inkling::specdec::SPEC_MAX_VERIFY - 1); }
             "--cpu-offload" => o.cpu_offload = true,
             "--ikv" => o.ikv_paths.push(v()),
             "--out" => o.out_path = v(),
@@ -219,6 +223,9 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
     eng.loop_cd_pass.set(o.loop_cd_pass);
     if o.loop_cd != 0.0 {
         eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+    }
+    if !o.dspark_path.is_empty() {
+        eng.attach_dspark(&o.dspark_path, o.dspark_n);
     }
 }
 
@@ -282,7 +289,7 @@ fn run(o: &Opts) {
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
     let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft);
-    if spec_cfg.enabled() {
+    if spec_cfg.enabled() || eng.dspark_enabled() {
         sess.generate_spec(first, o.n, &mut sampler, spec_cfg, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     } else {
         sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
@@ -290,9 +297,10 @@ fn run(o: &Opts) {
     r.end(&mut out);
     let s = sess.stats;
     let p_tps = if s.prompt_time.as_secs_f64() > 0.0 { s.prompt_tokens as f64 / s.prompt_time.as_secs_f64() } else { 0.0 };
-    let sp_note = if spec_cfg.enabled() {
+    let sp_note = if spec_cfg.enabled() || eng.dspark_enabled() {
         let ss = sess.spec_stats;
-        format!(" | spec rounds={} acc={}/{} ({:.1}%) fallback={}", ss.verify_rounds, ss.draft_accepted, ss.draft_proposed, ss.accept_rate() * 100.0, ss.fallback_steps)
+        let tau = if ss.verify_rounds > 0 { ss.verify_emitted as f64 / ss.verify_rounds as f64 } else { 0.0 };
+        format!(" | spec rounds={} acc={}/{} ({:.1}%, tau={:.2}) fallback={}", ss.verify_rounds, ss.draft_accepted, ss.draft_proposed, ss.accept_rate() * 100.0, tau, ss.fallback_steps)
     } else { String::new() };
     eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{}{} | {} at {} tokens",
               s.prompt_tokens, p_tps, s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
