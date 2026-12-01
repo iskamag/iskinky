@@ -74,6 +74,8 @@ options:
   --kv4             hybrid WHT-KV4 for the 8 full-attention slots + 8-bit SWA (implies paged KV + --kv8)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
+  --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
+  --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -87,6 +89,7 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
+    spec_draft: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -105,7 +108,8 @@ fn parse() -> (String, Opts) {
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
-                       kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS };
+                       kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
+                       spec_draft: 0 };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -140,6 +144,8 @@ fn parse() -> (String, Opts) {
             "--kv4" => engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed),
             "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
+            "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
+            "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -255,13 +261,22 @@ fn run(o: &Opts) {
     }
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
-    sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
+    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft);
+    if spec_cfg.enabled() {
+        sess.generate_spec(first, o.n, &mut sampler, spec_cfg, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
+    } else {
+        sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
+    }
     r.end(&mut out);
     let s = sess.stats;
     let p_tps = if s.prompt_time.as_secs_f64() > 0.0 { s.prompt_tokens as f64 / s.prompt_time.as_secs_f64() } else { 0.0 };
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+    let sp_note = if spec_cfg.enabled() {
+        let ss = sess.spec_stats;
+        format!(" | spec rounds={} acc={}/{} ({:.1}%) fallback={}", ss.verify_rounds, ss.draft_accepted, ss.draft_proposed, ss.accept_rate() * 100.0, ss.fallback_steps)
+    } else { String::new() };
+    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{}{} | {} at {} tokens",
               s.prompt_tokens, p_tps, s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
-              if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
+              if sampler.greedy() { " (greedy)" } else { "" }, sp_note, kv_note(&eng, sess.n_past), sess.n_past);
 }
 
 fn chat(o: &Opts) {
@@ -314,11 +329,22 @@ fn bench(o: &Opts) {
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
     let first = sess.prefill(&toks);
-    sess.generate(first, n, &mut sampler, |_| true);
+    let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft);
+    if spec_cfg.enabled() {
+        sess.generate_spec(first, n, &mut sampler, spec_cfg, |_| true);
+    } else {
+        sess.generate(first, n, &mut sampler, |_| true);
+    }
     let s = sess.stats;
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
+    if spec_cfg.enabled() {
+        let ss = sess.spec_stats;
+        println!("spec lookup (D={}): rounds={} emitted={} acc={}/{} ({:.1}%, {:.2} tok/verify) fallback={}",
+                 spec_cfg.max_draft, ss.verify_rounds, ss.verify_emitted, ss.draft_accepted, ss.draft_proposed,
+                 ss.accept_rate() * 100.0, ss.mean_emitted_per_verify(), ss.fallback_steps);
+    }
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
              kv_note(&eng, sess.n_past), sess.n_past, s.peak_scratch as f64 / 1048576.0, eng.mem().1 as f64 / 1048576.0);
     if eng.tier_on() {
@@ -634,6 +660,182 @@ fn vcost(o: &Opts) {
     }
 }
 
+/// dev: speculative decoding probe — measures (1) verify_batch latency at T=2,4,6,8 vs single step,
+/// (2) early-pass (pass 0 & pass 1 vs pass 2) argmax agreement on prose & code, and (3) interleaved
+/// 3-pair A/B speed of `--spec-lookup` vs plain greedy decode.
+fn specprobe(o: &Opts) {
+    std::env::set_var("INK_PAGED_KV", "1");
+    let eng = Engine::load(&o.model, o.ctx.max(2048));
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+
+    // 1. Batched-decode verify cost T=1,2,4,6,8 vs single-token decode step
+    let prompt_toks: Vec<u32> = (0..300).map(|i| 1000 + (i * 7) % 5000).collect();
+    let mut sess = Session::new(&eng, &tk);
+    let _ = sess.prefill(&prompt_toks);
+    let pos0 = sess.n_past;
+    let draft_toks: Vec<u32> = (0..8).map(|i| 2000 + i * 13).collect();
+
+    // Warmup & single-step median (10 runs)
+    let mut step_ms = Vec::new();
+    for _ in 0..11 {
+        eng.cs_snapshot_all(0);
+        eng.set_tokens(pos0, &[draft_toks[0]]);
+        let t0 = std::time::Instant::now();
+        eng.step(pos0, true, true).waitUntilCompleted();
+        let dt = t0.elapsed().as_secs_f64() * 1e3;
+        eng.cs_restore_all(0);
+        {
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            p.seqs[0].n_pos = pos0;
+            p.seqs[0].last_page = [(pos0 - 1) as i64 / 32; 2];
+        }
+        step_ms.push(dt);
+    }
+    step_ms.remove(0);
+    step_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let base_step = step_ms[step_ms.len() / 2];
+    println!("=== 1. verify_batch latency (loop_cd={:.2}) ===", eng.loop_cd.get());
+    println!("  single step       : {base_step:6.2} ms (1.00x)");
+    for &t in &[2usize, 3, 4] {
+        let mut ts = Vec::new();
+        for _ in 0..11 {
+            let t0 = std::time::Instant::now();
+            let _ = eng.verify_batch_on(0, pos0, &draft_toks[..t]);
+            let dt = t0.elapsed().as_secs_f64() * 1e3;
+            eng.commit_verify_on(0, pos0, 1, t);
+            eng.cs_restore_all(0);
+            {
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                p.seqs[0].n_pos = pos0;
+                p.seqs[0].last_page = [(pos0 - 1) as i64 / 32; 2];
+            }
+            ts.push(dt);
+        }
+        ts.remove(0);
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = ts[ts.len() / 2];
+        println!("  verify_batch T={t:2} : {med:6.2} ms = {:4.2} steps ({:5.2} ms/tok at full accept)", med / base_step, med / t as f64);
+    }
+
+    // 2. Early-pass agreement probe (pass 0 = 1 loop, pass 1 = 2 loops vs pass 2 = 3 loops)
+    println!("\n=== 2. Early-pass argmax agreement (pass 0 / pass 1 vs pass 2 target) ===");
+    let domains: &[(&str, &str)] = &[
+        ("prose", "The history of deep-sea exploration began in the nineteenth century when naturalists lowered dredges into the abyssal plains, discovering ecosystems sustained by hydrothermal vents rather than sunlight."),
+        ("code", "pub fn partition_disk_pages(sel: &[u32], res_page: usize) -> (Vec<u32>, Vec<u32>) {\n    let res = res_page as u32;\n    let split = sel.partition_point(|&p| p < res);\n    (sel[..split].to_vec(), sel[split..].to_vec())\n}\n// Explain and extend this Rust function:"),
+    ];
+    let n_probe = 64usize;
+    let saved_cd = eng.loop_cd.get();
+    for &(name, prompt) in domains {
+        let toks = tk.encode(prompt, true);
+        let mut sess = Session::new(&eng, &tk);
+        let mut tok = sess.prefill(&toks);
+        let (mut ag0_p2, mut ag1_p2, mut ag0_cd, mut ag1_cd) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..n_probe {
+            let pos = sess.n_past;
+            eng.set_tokens(pos, &[tok]);
+            eng.cs_snapshot_all(0);
+            let saved_n = { eng.paged.borrow().as_ref().unwrap().seqs[0].n_pos };
+            let saved_lp = { eng.paged.borrow().as_ref().unwrap().seqs[0].last_page };
+            let restore = || {
+                eng.cs_restore_all(0);
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                let new_lp = p.seqs[0].last_page;
+                if new_lp[0] > saved_lp[0] {
+                    if let Some(pid) = p.seqs[0].swa.unset(new_lp[0] as usize) {
+                        p.swa.pages.release(pid);
+                    }
+                }
+                if new_lp[1] > saved_lp[1] {
+                    if let Some(pid) = p.seqs[0].full.unset(new_lp[1] as usize) {
+                        p.full.pages.release(pid);
+                    }
+                }
+                p.seqs[0].n_pos = saved_n;
+                p.seqs[0].last_page = saved_lp;
+            };
+            // alpha = -1.0 -> (1 + a)*z_last - a*z_early = z_early!
+            eng.loop_cd.set(-1.0); eng.loop_cd_pass.set(0);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let t_p0 = eng.token_at(pos + 1);
+            restore();
+
+            eng.loop_cd.set(-1.0); eng.loop_cd_pass.set(1);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let t_p1 = eng.token_at(pos + 1);
+            restore();
+
+            eng.loop_cd.set(0.0);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let t_p2 = eng.token_at(pos + 1);
+            restore();
+
+            eng.loop_cd.set(saved_cd); eng.loop_cd_pass.set(0);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let t_cd = eng.token_at(pos + 1);
+
+            if t_p0 == t_p2 { ag0_p2 += 1; }
+            if t_p1 == t_p2 { ag1_p2 += 1; }
+            if t_p0 == t_cd { ag0_cd += 1; }
+            if t_p1 == t_cd { ag1_cd += 1; }
+            sess.n_past += 1;
+            tok = t_cd;
+            if tok == tk.eos { break; }
+        }
+        let m = sess.n_past - toks.len();
+        println!("  {name:>5} ({m} tok): pass0==pass2 {:2}/{m} ({:4.1}%), pass1==pass2 {:2}/{m} ({:4.1}%) | vs loop-cd({saved_cd:.2}): pass0 {:4.1}%, pass1 {:4.1}%",
+                 ag0_p2, 100.0 * ag0_p2 as f64 / m.max(1) as f64,
+                 ag1_p2, 100.0 * ag1_p2 as f64 / m.max(1) as f64,
+                 100.0 * ag0_cd as f64 / m.max(1) as f64,
+                 100.0 * ag1_cd as f64 / m.max(1) as f64);
+    }
+    eng.loop_cd.set(saved_cd);
+
+    // 3. Interleaved 3-pair A/B of --spec-lookup (D=3) vs plain greedy decode on code-echo prompt
+    println!("\n=== 3. Interleaved 3-pair A/B: --spec-lookup (D=3) vs plain greedy ===");
+    let edit_prompt = concat!(
+        "Repeat the following Rust struct and impl verbatim, changing only `foo` to `bar`:\n```rust\n",
+        "pub struct FooConfig {\n    pub max_pages: usize,\n    pub sink_pages: usize,\n    pub recent_pages: usize,\n    pub top_k: usize,\n}\n",
+        "impl FooConfig {\n    pub fn candidate_range(&self, total_pages: usize) -> Option<(usize, usize)> {\n",
+        "        let keep_fixed = self.sink_pages + self.recent_pages;\n        if total_pages <= keep_fixed + self.top_k { return None; }\n",
+        "        Some((self.sink_pages, total_pages - self.recent_pages))\n    }\n}\n```\n```rust\n"
+    );
+    let toks = tk.encode(edit_prompt, true);
+    let n_gen = 96usize;
+    let mut base_tps = Vec::new();
+    let mut spec_tps = Vec::new();
+    let mut last_ss = inkling::specdec::SpecStats::default();
+    for pair in 0..3 {
+        let mut s_a = Session::new(&eng, &tk);
+        let f_a = s_a.prefill(&toks);
+        let mut smp = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+        let mut tok_a = Vec::new();
+        s_a.generate(f_a, n_gen, &mut smp, |t| { tok_a.push(t); true });
+        let tps_a = s_a.stats.gen_tokens as f64 / s_a.stats.gen_time.as_secs_f64();
+
+        let mut s_b = Session::new(&eng, &tk);
+        let f_b = s_b.prefill(&toks);
+        let mut smp_b = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+        let mut tok_b = Vec::new();
+        s_b.generate_spec(f_b, n_gen, &mut smp_b, inkling::specdec::SpecCfg::lookup(3), |t| { tok_b.push(t); true });
+        let tps_b = s_b.stats.gen_tokens as f64 / s_b.stats.gen_time.as_secs_f64();
+
+        let exact = tok_a == tok_b;
+        println!("  pair {}: plain={tps_a:6.2} tok/s | spec={tps_b:6.2} tok/s ({:.2}x) | exact={exact} | acc={}/{} ({:.1}%)",
+                 pair + 1, tps_b / tps_a, s_b.spec_stats.draft_accepted, s_b.spec_stats.draft_proposed, s_b.spec_stats.accept_rate() * 100.0);
+        base_tps.push(tps_a);
+        spec_tps.push(tps_b);
+        last_ss = s_b.spec_stats;
+    }
+    base_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    spec_tps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("  median: plain={:.2} tok/s | spec={:.2} tok/s ({:.2}x) | rounds={} emitted={} fallback={}",
+             base_tps[1], spec_tps[1], spec_tps[1] / base_tps[1], last_ss.verify_rounds, last_ss.verify_emitted, last_ss.fallback_steps);
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
@@ -642,6 +844,7 @@ fn main() {
         "debug" => debug(&o),
         "routes" => routes(&o),
         "vcost" => vcost(&o),
+        "specprobe" => specprobe(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
             let eng = Engine::load(&o.model, 4096);

@@ -22,6 +22,7 @@ pub mod scr;
 pub mod serve;
 pub mod session;
 pub mod sparse;
+pub mod specdec;
 pub mod tokenizer;
 pub mod unicode_tables;
 pub mod webui;

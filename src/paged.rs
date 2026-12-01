@@ -591,6 +591,68 @@ impl PagedKv {
         copies
     }
 
+    /// Prepare pages for a speculative verify block `[pos .. pos + ntok)` (`1 <= ntok <= 8`) on `seq`.
+    /// Defers SWA page retirement until `commit_verify` so rolling back a newly allocated page never
+    /// evicts a still-live SWA page (`swa.wrap > SWA_PAGES`).
+    pub fn prepare_verify(&mut self, seq: usize, pos: usize, ntok: usize) -> Vec<(usize, u32, u32)> {
+        assert!(ntok >= 1 && ntok <= KV_BLK, "verify block size {ntok} out of range");
+        assert_eq!(pos, self.seqs[seq].n_pos, "verify block must start at seq.n_pos");
+        let mut copies = Vec::new();
+        for p in pos..pos + ntok {
+            let page = p / KV_BLK;
+            for kind in 0..2 {
+                let lastp = self.seqs[seq].last_page[kind];
+                if lastp == page as i64 {
+                    if let Some((src, dst)) = self.cow(seq, kind, page) {
+                        copies.push((kind, src, dst));
+                    }
+                    continue;
+                }
+                assert_eq!(page as i64, lastp + 1, "verify jumped a page (kind {kind}, pos {p})");
+                let (wrap, old) = { let t = self.table(seq, kind); (t.wrap, t.entry(page)) };
+                if old != INVALID {
+                    assert!(wrap > 0, "full-attention page table ran out at {p}");
+                    self.class(kind).release(old);
+                    self.freed += 1;
+                }
+                let pid = self.class(kind).alloc();
+                self.table(seq, kind).set(page, pid);
+                self.seqs[seq].last_page[kind] = page as i64;
+            }
+        }
+        self.seqs[seq].n_pos = pos + ntok;
+        copies
+    }
+
+    /// Finalize a speculative verify block `[pos .. pos + ntok)` keeping the committed prefix
+    /// `[pos .. pos + acc)` (`1 <= acc <= ntok`). Releases any freshly allocated rejected pages
+    /// and retires SWA pages outside the committed window.
+    pub fn commit_verify(&mut self, seq: usize, pos: usize, acc: usize, ntok: usize) {
+        assert!(acc >= 1 && acc <= ntok, "commit_verify acc={acc} ntok={ntok}");
+        assert_eq!(self.seqs[seq].n_pos, pos + ntok, "commit_verify n_pos mismatch");
+        let first_page = pos / KV_BLK;
+        let last_committed = (pos + acc - 1) / KV_BLK;
+        let last_alloc = (pos + ntok - 1) / KV_BLK;
+        for kind in 0..2 {
+            for page in (last_committed + 1)..=last_alloc {
+                if let Some(pid) = self.table(seq, kind).unset(page) {
+                    self.class(kind).pages.release(pid);
+                    self.freed += 1;
+                }
+            }
+            self.seqs[seq].last_page[kind] = last_committed as i64;
+        }
+        for page in first_page..=last_committed {
+            if page >= SWA_PAGES {
+                if let Some(pid) = self.table(seq, 0).unset(page - SWA_PAGES) {
+                    self.class(0).pages.release(pid);
+                    self.freed += 1;
+                }
+            }
+        }
+        self.seqs[seq].n_pos = pos + acc;
+    }
+
     /// copy-on-write: make the page at `page` writable, returning (src, dst) for `k_page_copy` when it
     /// was shared. No-op for a page with a single owner.
     pub fn cow(&mut self, seq: usize, kind: usize, page: usize) -> Option<(u32, u32)> {

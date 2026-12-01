@@ -219,6 +219,7 @@ pub const KERNELS: &[&str] = &[
     "k_mv_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_attn_paged_kv4_b",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -292,6 +293,32 @@ struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, pag
 /// Quest candidate page scorer (`k_score_pages_quest`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
+/// Speculative verify sequential K/V prep (`k_verify_kvprep`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyKvPrepArgs {
+    ntok: u32, tstride: u32, pos0: u32, n_pages: u32, slot: u32, pt_wrap: u32,
+    k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32, cs_off: u32,
+    kdyn_off: i32, vdyn_off: i32,
+    is_kv4: u32, save_hist: u32, hist_slot: u32, pad: u32,
+}
+/// Speculative verify sequential post-conv (`k_verify_postconv`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyPostConvArgs {
+    ntok: u32, tstride: u32, in_off: u32, out_off: u32, convw_off: u32, cs_off: u32,
+    res_off: i32,
+    save_hist: u32, hist_slot: u32, hist_ch_off: u32, pad0: u32, pad1: u32,
+}
+/// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
+
+/// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
+struct SpecScratch {
+    /// Pre-verify snapshot of all 48 slots' 3-tap conv state (`N_SLOT * NCH * 3` floats = 3.66 MiB)
+    cs_pre: Buf,
+    /// Per-slot raw pre-conv inputs `(k, v, wo, moe)` for up to 8 verify tokens (`48 * 8 * NCH` floats = 10.2 MiB)
+    hist: Buf,
+}
 
 /// Always-resident Quest page summaries & selection scratch for paged sparse full-attention.
 struct SparseState {
@@ -763,6 +790,8 @@ pub struct Engine {
     pgd: RefCell<Option<PgDiskState>>,
     /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
     sparse: RefCell<Option<SparseState>>,
+    /// lossless speculative verification & 48-slot CS rollback scratch (allocated lazily on first verify)
+    spec: RefCell<Option<SpecScratch>>,
     /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     pub prune: RefCell<Option<Prune>>,
@@ -1143,7 +1172,7 @@ impl Engine {
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), batched: Default::default(),
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
@@ -4637,7 +4666,8 @@ impl Engine {
             e.buf(&p.tables[0], 0, 8);
             e.buf(&p.tables[1], 0, 9);
         }
-        self.go(e, C_ATTN, "k_attn_paged_b", &ba, (maxsplit, NKV, ntok), 128);
+        let attn_k = if !l.swa && self.kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
+        self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
         e.unbind(8);
         e.unbind(9);
 
@@ -4692,6 +4722,416 @@ impl Engine {
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 32);
         self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        self.last_out.set(out);
+        self.last_mid.set(mid);
+        out
+    }
+
+    // ======================================================================== lossless speculative verification (batched-decode GEMVs)
+
+    /// Lazily allocate GPU scratch buffers for speculative verification & 48-slot CS rollback.
+    fn ensure_spec_scratch(&self) {
+        if self.spec.borrow().is_some() { return; }
+        let cs_pre = self.gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let hist = self.gpu.buffer(N_SLOT * crate::specdec::SPEC_MAX_VERIFY * NCH * 4);
+        *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist });
+    }
+
+    /// Snapshot (`dir = 0`) or restore (`dir = 1`) all 48 slots' 3-tap conv state of `seq` into `spec.cs_pre`.
+    pub fn cs_snapshot_all(&self, seq: usize) {
+        self.ensure_spec_scratch();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        let n = (N_SLOT * NCH * 3) as u32;
+        let off = self.cs_off(seq, 0);
+        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8); }
+        self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    pub fn cs_restore_all(&self, seq: usize) {
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        let n = (N_SLOT * NCH * 3) as u32;
+        let off = self.cs_off(seq, 0);
+        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8); }
+        self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 1, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// Verify `tokens` (`1..=8` consecutive tokens starting at `pos` on stream `seq`) in ONE
+    /// batched-decode GEMV/MoE pass on paged KV, returning the `tokens.len()` greedy target argmaxes.
+    /// Full logits for each verify position `b` remain readable via `self.batch_logits(b)`.
+    /// Caller MUST follow with `self.commit_verify_on(seq, pos, acc, tokens.len())` to finalize
+    /// the accepted prefix `1..=tokens.len()` and roll back conv state & rejected pages!
+    pub fn verify_batch_on(&self, seq: usize, pos: usize, tokens: &[u32]) -> Vec<u32> {
+        let ntok = tokens.len();
+        assert!(self.paged_decode(), "verify_batch_on requires paged KV (INK_PAGED_KV=1)");
+        assert!(ntok >= 1 && ntok <= crate::specdec::SPEC_MAX_VERIFY, "verify block {ntok} out of range 1..=8");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert!(pos + ntok < self.max_ctx, "verify block exceeds max_ctx");
+        assert!(!self.tier_on(), "verify_batch_on does not run with --kv-disk active");
+        assert!(self.prune.borrow().is_none() && self.persona.borrow().is_none() && !fuse_mix());
+
+        self.ensure_spec_scratch();
+        self.batch_arena(ntok);
+        self.set_tokens_on(seq, pos, tokens);
+
+        let items: Vec<(usize, usize)> = (0..ntok).map(|b| (seq, pos + b)).collect();
+        let seq_map = Self::pack_seq_map(&items);
+        let bd = self.batched.borrow();
+        let d = bd.as_ref().unwrap();
+
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind_batch(&e, d);
+
+        // 1. Snapshot all 48 slots' CS of `seq` before verify so partial acceptance can restore exact CS.
+        {
+            let n = (N_SLOT * NCH * 3) as u32;
+            let off = self.cs_off(seq, 0);
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8);
+            self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+            e.unbind(8);
+        }
+
+        // 2. Prepare paged KV tables for [pos .. pos + ntok) (deferred SWA retirement) & sync BOTH parities.
+        let copies = {
+            let mut pg = self.paged.borrow_mut();
+            pg.as_mut().unwrap().prepare_verify(seq, pos, ntok)
+        };
+        for (kind, src, dst) in copies { self.paged_page_copy(&e, kind, src, dst); }
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+
+        // 3. Embed all `ntok` consecutive tokens into slices 0..ntok.
+        for b in 0..ntok {
+            let base = (b * d.stride) as u32;
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: base, out1: base,
+                tok_index: (self.tok_base(seq) + pos + b) as u32, ty: self.tok_embd.ty, eps: self.eps,
+            };
+            self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+        }
+
+        // 4. Forward pass through prelude, 3 loop passes (+ --loop-cd contrast), and tail.
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = alpha != 0.0;
+
+        for ip in 0..LOOP_START {
+            cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], true);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, true);
+            }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            if cd && pass == cd_pass {
+                self.contrast_logits_verify(&e, seq, pos, ntok, seq_map, d, cur, &blocks, prelude);
+            }
+        }
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], true);
+        }
+
+        // 5. Output mix + lm_head (fused --loop-cd if enabled) + greedy argmax into compact token slots.
+        if cd {
+            self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+            self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
+        } else {
+            self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
+        }
+        let nparts = 128u32;
+        let co = self.compact_tok_off() as u32;
+        let mut am = ArgmaxBatchArgs {
+            logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts,
+            tstride: d.stride as u32, ntok: ntok as u32, compact_off: u32::MAX, pad: 0, out_idx: [0; 8],
+        };
+        for b in 0..ntok { am.out_idx[b] = co + b as u32; }
+        self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, ntok, 1), 1024);
+        self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (ntok, 1, 1), 32);
+
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        self.read_compact_tokens(ntok)
+    }
+
+    /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `verify_batch_on`
+    /// call: releases any rejected pages, retires dead SWA pages, and restores all 48 slots' 3-tap
+    /// conv state to exact position `pos + acc` when `acc < ntok`.
+    pub fn commit_verify_on(&self, seq: usize, pos: usize, acc: usize, ntok: usize) {
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            p.commit_verify(seq, pos, acc, ntok);
+        }
+        if acc < ntok {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            self.paged_write_dirty(&e, seq, 0);
+            self.paged_write_dirty(&e, seq, 1);
+            let a = SpecCsRestoreArgs {
+                cs_base: self.cs_off(seq, 0),
+                acc: acc as u32,
+                n_total: (N_SLOT * NCH) as u32,
+                pad: 0,
+            };
+            {
+                let sp = self.spec.borrow();
+                let s = sp.as_ref().unwrap();
+                e.buf(&s.cs_pre, 0, 8);
+                e.buf(&s.hist, 0, 9);
+            }
+            self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
+            e.unbind(8);
+            e.unbind(9);
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        if self.sparse_on() && seq == 0 {
+            let done_pages = (pos + acc) / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, pos + acc);
+        }
+    }
+
+    /// `--loop-cd` contrast tail during `verify_batch_on` (does not record into `spec.hist`).
+    #[allow(clippy::too_many_arguments)]
+    fn contrast_logits_verify(&self, e: &Enc, seq: usize, pos: usize, ntok: usize, seq_map: u32, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
+        self.cs_bak_tok(e, seq, 0, 0);
+        let (mut early, pinned) = (cur, [prelude]);
+        let mut st = blocks.to_vec();
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        for ip in LOOP_END..N_PHYS {
+            early = self.layer_verify_batch(e, seq, pos, ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
+        }
+        self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
+        self.cs_bak_tok(e, seq, 0, 1);
+    }
+
+    /// One layer of a speculative verify block `[pos .. pos + ntok)` on stream `seq`.
+    /// Dense GEMVs (`QKV`, `WO`, `router`), loop controllers, depth mixes, and MoE experts run
+    /// in parallel across all `ntok` tokens; the 4-tap convs (`k_verify_kvprep`, `k_verify_postconv`)
+    /// run sequentially in registers across `0..ntok`, and `k_attn_paged[_kv4]_b` attends with `noown=1`.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_verify_batch(
+        &self, e: &Enc, seq: usize, pos0: usize, ntok: usize, seq_map: u32, d: &BatchDec,
+        slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
+    ) -> usize {
+        self.done.set(self.done.get() + 1);
+        let l = &self.layers[ip];
+        let ar = self.ar;
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = self.cs_off(seq, slot);
+        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
+        let mut st = blocks.clone(); st.push(cur);
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+
+        // ---- attention inputs
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &[]);
+            if l.swa { ja.ncopy[0] = [ar.cat[0] as i32, ar.cat[1] as i32, ar.cat[2] as i32]; }
+            else { for j in 0..3 { ja.ncopy[j][0] = ar.cat[j] as i32; } }
+            let mut jm = self.mix_job(&[b0, b1], lw.msg_query as i32, 4, &ar.msg, &[]);
+            for j in 0..4 { jm.ncopy[j][0] = (ar.cat[j] + E as u32) as i32; }
+            self.mix_batch(e, C_MIXA, &[ja, jm], d, ntok);
+            let mut cj = Vec::new();
+            for j in 0..3 {
+                let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
+                cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
+                                  forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
+            }
+            self.ctrl_dec_batch(e, &cj, d, ntok);
+            xin = ar.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            self.mix_batch(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)], d, ntok);
+            xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
+        }
+        // ---- fused QKV projections (parallel across all `ntok` verify tokens)
+        let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
+                            Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
+        self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
+
+        // ---- sequential 4-tap K/V conv + norm + paged KV write over [pos0 .. pos0 + ntok)
+        let kind = if l.swa { 0 } else { 1 };
+        let use_kv4 = !l.swa && self.kv4;
+        let slot_i = self.slot_kind[slot].1 as u32;
+        let (n_pages, pt_wrap, pt_base, pt_stride, tbl_off) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged decode without a pool");
+            let n = if l.swa { p.swa.n_pages } else { p.full.n_pages };
+            let (b, s) = p.pt_stripe(kind);
+            let tbl = if l.swa { &p.seqs[seq].swa } else { &p.seqs[seq].full };
+            (n as u32, tbl.wrap, b, s, tbl.off)
+        };
+        let vkp = VerifyKvPrepArgs {
+            ntok: ntok as u32, tstride: d.stride as u32, pos0: pos0 as u32,
+            n_pages, slot: slot_i, pt_wrap,
+            k_off: ar.k, v_off: ar.v, kconv_w: l.k_conv, vconv_w: l.v_conv, cs_off: cs_slot,
+            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
+            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
+            is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32, pad: 0,
+        };
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+            e.buf(&p.tables[0], tbl_off * 4, 8);
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 9);
+        }
+        self.go(e, C_ATTN, "k_verify_kvprep", &vkp, (NKV, 1, 1), 128);
+        e.unbind(8);
+        e.unbind(9);
+
+        // ---- causal paged decode attention across all `ntok` verify tokens (`noown = 1`: K/V already in pool)
+        let base = AttnArgs {
+            cs_off: (slot * NCH * 3) as u32,
+            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
+            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
+            q_off: ar.q, k_off: ar.k, v_off: ar.v, r_off: ar.rel, sink_off: ar.sink, part_off: ar.part,
+            kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias,
+            ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, noown: 1, ..Default::default()
+        };
+        let mut ba = PagedAttnBArgs {
+            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+            ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
+            tok: [AttnTok::default(); 8],
+        };
+        let mut maxsplit = 1usize;
+        for b in 0..ntok {
+            let pos = pos0 + b;
+            let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let nkeys = pos + 1 - first_pos;
+            let kps = Self::split_kps(nkeys);
+            let nsplit = nkeys.div_ceil(kps);
+            let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
+            ba.tok[b] = AttnTok {
+                pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
+                nsplit: nsplit as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
+            };
+            maxsplit = maxsplit.max(nsplit);
+        }
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+            e.buf(&p.tables[0], 0, 8);
+            e.buf(&p.tables[1], 0, 9);
+        }
+        let attn_k = if use_kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
+        self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
+        e.unbind(8);
+        e.unbind(9);
+
+        // ---- output projection (raw, parallel) + sequential 4-tap attn_post_conv (+ residual)
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
+        so.epi = 0; so.res_off = -1;
+        self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
+        {
+            let pc = VerifyPostConvArgs {
+                ntok: ntok as u32, tstride: d.stride as u32,
+                in_off: Arena::vec(mid), out_off: Arena::vec(mid),
+                convw_off: l.attn_post_conv, cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
+                res_off: if block_start { -1 } else { Arena::vec(cur) as i32 },
+                save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD) as u32,
+                pad0: 0, pad1: 0,
+            };
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
+            self.go(e, C_WO, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
+            e.unbind(8);
+        }
+        if block_start { blocks.push(cur); }
+
+        // ---- FFN input + router + MoE experts (parallel across `ntok`, skip fused post-conv via pad[2]=1)
+        let mut st = blocks.clone(); st.push(mid);
+        let x_off = if let Some(lw) = ctl {
+            let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
+            jf.ncopy[0][0] = ar.cat[3] as i32;
+            self.mix_batch(e, C_MIXF, &[jf], d, ntok);
+            let job = CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
+                                forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 };
+            self.ctrl_dec_batch(e, &[job], d, ntok);
+            ar.finc
+        } else {
+            let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
+            self.mix_batch(e, C_MIXF, &[jf], d, ntok);
+            ar.fin
+        };
+        let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
+        let rpost = MvArgs { post: 1, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok, seq_map);
+        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
+        let ma = MoeArgs {
+            logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
+            norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
+            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
+            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+            convw_off: l.ffn_post_conv,
+            pad: [dn_rw, strict_parity() as u32, 1], // pad[2]=1: skip fused post-conv, output raw y into Arena::vec(out)
+        };
+        let bma = MoeBArgs {
+            a: ma, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
+            as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map,
+        };
+        let ta = TileArgs {
+            ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
+            tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: [0; 2],
+        };
+        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 32);
+        self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
+        self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        {
+            let pc = VerifyPostConvArgs {
+                ntok: ntok as u32, tstride: d.stride as u32,
+                in_off: Arena::vec(out), out_off: Arena::vec(out),
+                convw_off: l.ffn_post_conv, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+                res_off: Arena::vec(mid) as i32,
+                save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD + E) as u32,
+                pad0: 0, pad1: 0,
+            };
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
+            self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
+            e.unbind(8);
+        }
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
