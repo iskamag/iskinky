@@ -590,6 +590,349 @@ static bool test_cs() {
     return report("CS snapshot and restore is byte-exact", memcmp(cs.data(), orig.data(), n * 4) == 0);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Phase 3c packed prefill kernels: k_packed_kvprep_b, k_packed_state_upd, k_attn_b_packed,
+// k_packed_postconv_b against their single-stream paged counterparts, bit for bit (fp16 & -DKV8).
+static bool test_packed_prefill() {
+    printf("packed prefill: kvprep, state_upd, attn, postconv vs single-stream\n");
+    const uint n_seqs = 3;
+    const uint seg_seq[3] = {2, 0, 1};        // non-trivial order of stream slots
+    const uint seg_p0[3]  = {96, 0, 35};
+    const uint seg_len[3] = {13, 7, 20};      // partial 8-token query tiles + cross-page boundaries
+    const uint T = seg_len[0] + seg_len[1] + seg_len[2];
+    const uint seg_t0[3] = {0, seg_len[0], seg_len[0] + seg_len[1]};
+    const uint n_pages = 32, pt_stride = 16;
+    const uint cs_stride = (2 * NKV * HD + 2 * E) * 3;
+    const size_t NH2 = NH * HD;
+
+    // Arena offsets for T tokens
+    const size_t q_off = 0, k_off = q_off + T * NH2, v_off = k_off + T * NKV * HD, r_off = v_off + T * NKV * HD;
+    const size_t qp_off = r_off + T * NH * NREL;
+    const size_t rp_off = qp_off + T * NH2;
+    const size_t gate_off = rp_off + T * NH * NREL;
+    const size_t sink_off = gate_off + T * NH2;
+    const size_t out_off = sink_off + T * NH;
+    const size_t woy_off = out_off + T * NH2;
+    const size_t res_off = woy_off + T * E;
+    const size_t pc_out_off = res_off + T * E;
+    const size_t a_floats = pc_out_off + T * E;
+
+    std::vector<float> A0(a_floats, 0.0f);
+    for (size_t i = 0; i < T * NH2; i++) { A0[q_off + i] = frnd(); A0[gate_off + i] = frnd(); }
+    for (size_t i = 0; i < T * NKV * HD; i++) { A0[k_off + i] = frnd(); A0[v_off + i] = frnd(); }
+    for (size_t i = 0; i < T * NH * NREL; i++) A0[r_off + i] = frnd();
+    for (size_t i = 0; i < T * NH; i++) A0[sink_off + i] = frnd();
+    for (size_t i = 0; i < T * E; i++) { A0[woy_off + i] = frnd(); A0[res_off + i] = frnd(); }
+
+    const uint qclip_w = 0, relclip_w = (uint) (NH2 * 4), relbias_w = (uint) ((NH2 + NH * NREL) * 4);
+    const size_t conv0 = NH2 + NH * NREL + EXT * NREL;
+    const uint kconv_w = (uint) (conv0 * 4);
+    const uint vconv_w = (uint) ((conv0 + NKV * HD * 4) * 4);
+    const uint pconv_w = (uint) ((conv0 + 2 * NKV * HD * 4) * 4);
+    std::vector<float> PB(conv0 + 2 * NKV * HD * 4 + E * 4 + 8, 0.0f);
+    for (size_t i = 0; i < NH2; i++) PB[i] = 0.5f + 0.5f * fabs(frnd());
+    for (size_t i = 0; i < (size_t) NH * NREL; i++) PB[NH2 + i] = 0.5f + 0.5f * fabs(frnd());
+    for (size_t i = 0; i < (size_t) EXT * NREL; i++) PB[NH2 + NH * NREL + i] = 0.3f * frnd();
+    for (size_t i = conv0; i < PB.size(); i++) PB[i] = frnd();
+
+    std::vector<float> CS0((size_t) n_seqs * cs_stride, 0.0f);
+    for (size_t i = 0; i < CS0.size(); i++) CS0[i] = frnd();
+
+    // Disjoint physical pages for each sequence in the shared pool
+    std::vector<uint> PT((size_t) n_seqs * pt_stride, 0xFFFFFFFFu);
+    uint next_pid = 0;
+    for (uint s = 0; s < n_seqs; s++) {
+        const uint seq = seg_seq[s];
+        const uint last_pg = (seg_p0[s] + seg_len[s] - 1) / 32;
+        for (uint pg = 0; pg <= last_pg; pg++) PT[seq * pt_stride + pg] = next_pid++;
+    }
+    std::vector<kv_t> pool0((size_t) n_pages * 2 * NKV * 32 * HD, (kv_t) 0);
+    for (size_t i = 0; i < pool0.size(); i++) pool0[i] = (kv_t) ((int) (rnd() % 255u) - 127);
+
+    // Build META buffer for packed kernels
+    std::vector<uint> meta;
+    const uint tok_seg_off = (uint) meta.size();
+    for (uint s = 0; s < n_seqs; s++) for (uint j = 0; j < seg_len[s]; j++) meta.push_back(s);
+    const uint seg_seq_off = (uint) meta.size();
+    for (uint s = 0; s < n_seqs; s++) meta.push_back(seg_seq[s]);
+    const uint seg_t0_off = (uint) meta.size();
+    for (uint s = 0; s < n_seqs; s++) meta.push_back(seg_t0[s]);
+    const uint seg_len_off = (uint) meta.size();
+    for (uint s = 0; s < n_seqs; s++) meta.push_back(seg_len[s]);
+    const uint seg_p0_off = (uint) meta.size();
+    for (uint s = 0; s < n_seqs; s++) meta.push_back(seg_p0[s]);
+    const uint qtiles_off = (uint) meta.size();
+    uint n_qtiles = 0;
+    for (uint s = 0; s < n_seqs; s++) {
+        for (uint q = 0; q < seg_len[s]; q += AQT) {
+            const uint nq = std::min((uint) AQT, seg_len[s] - q);
+            meta.push_back(seg_seq[s]);
+            meta.push_back(seg_t0[s] + q);
+            meta.push_back(seg_p0[s] + q);
+            meta.push_back(nq);
+            n_qtiles++;
+        }
+    }
+
+    void * PBd = dev_alloc(PB.size() * 4), * Ad = dev_alloc(A0.size() * 4), * KVd = dev_alloc(pool0.size() * sizeof(kv_t));
+    void * CSd = dev_alloc(CS0.size() * 4), * PTd = dev_alloc(PT.size() * 4), * METAd = dev_alloc(meta.size() * 4);
+    hipMemcpy(PBd, PB.data(), PB.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(PTd, PT.data(), PT.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(METAd, meta.data(), meta.size() * 4, hipMemcpyHostToDevice);
+    void * zero = nullptr;
+
+    // ---- Reference: run single-stream paged kernels on each segment separately
+    std::vector<float> Aref = A0, CSref = CS0;
+    std::vector<kv_t> KVref = pool0;
+    hipMemcpy(KVd, pool0.data(), pool0.size() * sizeof(kv_t), hipMemcpyHostToDevice);
+    hipMemcpy(CSd, CS0.data(), CS0.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(Ad, A0.data(), A0.size() * 4, hipMemcpyHostToDevice);
+    for (uint s = 0; s < n_seqs; s++) {
+        const uint seq = seg_seq[s], t0 = seg_t0[s], len = seg_len[s], p0 = seg_p0[s];
+        void * pt_s = (char *) PTd + (size_t) seq * pt_stride * 4;
+        PagedPrepArgs pa{};
+        pa.a.T = len; pa.a.p0 = p0; pa.a.cs_off = seq * cs_stride;
+        pa.a.q_off = (uint) (q_off + t0 * NH2); pa.a.k_off = (uint) (k_off + t0 * NKV * HD);
+        pa.a.v_off = (uint) (v_off + t0 * NKV * HD); pa.a.r_off = (uint) (r_off + t0 * NH * NREL);
+        pa.a.kdyn_off = -1; pa.a.vdyn_off = -1;
+        pa.a.qp_off = (uint) (qp_off + t0 * NH2); pa.a.rp_off = (uint) (rp_off + t0 * NH * NREL);
+        pa.a.qhalf = 0; pa.a.kconv_w = kconv_w; pa.a.vconv_w = vconv_w; pa.a.qclip_w = qclip_w; pa.a.relclip_w = relclip_w;
+        pa.a.log_alpha = 0.25f; pa.a.log_floor = 128.0f; pa.a.is_full = 1;
+        pa.n_pages = n_pages; pa.slot = 0; pa.pt_wrap = 0;
+        void * dpa = dev_alloc(sizeof pa); hipMemcpy(dpa, &pa, sizeof pa, hipMemcpyHostToDevice);
+        void * a9[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &dpa, &zero, &zero, &pt_s};
+        hipModuleLaunchKernel(fn((const void *) k_kvprep_paged_b), len, NKV, 1, 128, 1, 1, 0, nullptr, a9, nullptr);
+
+        StateArgs su{}; su.x_off = pa.a.k_off; su.ldx = NKV * HD; su.cs_off = seq * cs_stride; su.nch = NKV * HD; su.T = len;
+        void * dsu = dev_alloc(sizeof su); hipMemcpy(dsu, &su, sizeof su, hipMemcpyHostToDevice);
+        void * a6[6] = {&zero, &PBd, &Ad, &KVd, &CSd, &dsu};
+        hipModuleLaunchKernel(fn((const void *) k_state_upd), NKV * HD / 256, 1, 1, 256, 1, 1, 0, nullptr, a6, nullptr);
+        su.x_off = pa.a.v_off; su.cs_off = seq * cs_stride + NKV * HD * 3;
+        hipMemcpy(dsu, &su, sizeof su, hipMemcpyHostToDevice);
+        hipModuleLaunchKernel(fn((const void *) k_state_upd), NKV * HD / 256, 1, 1, 256, 1, 1, 0, nullptr, a6, nullptr);
+
+        PagedBAttnArgs ba{};
+        ba.a.T = len; ba.a.p0 = p0; ba.a.window = 0;
+        ba.a.qp_off = pa.a.qp_off; ba.a.rp_off = pa.a.rp_off;
+        ba.a.sink_off = (uint) (sink_off + t0 * NH); ba.a.gate_off = (uint) (gate_off + t0 * NH2);
+        ba.a.out_off = (uint) (out_off + t0 * NH2); ba.a.relbias_w = relbias_w;
+        ba.n_pages = n_pages; ba.slot = 0; ba.pt_wrap = 0;
+        void * dba = dev_alloc(sizeof ba); hipMemcpy(dba, &ba, sizeof ba, hipMemcpyHostToDevice);
+        void * aa9[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &dba, &zero, &zero, &pt_s};
+        hipModuleLaunchKernel(fn((const void *) k_attn_b_paged), (len + 7) / 8, NKV, 1, 128, 1, 1, 0, nullptr, aa9, nullptr);
+
+        ConvBArgs cv{};
+        cv.y_off = (uint) (woy_off + t0 * E); cv.ldy = E;
+        cv.res_off = (uint) (res_off + t0 * E); cv.out_off = (uint) (pc_out_off + t0 * E);
+        cv.cs_off = seq * cs_stride + 2 * NKV * HD * 3; cv.convw_off = pconv_w; cv.has_res = 1;
+        void * dcv = dev_alloc(sizeof cv); hipMemcpy(dcv, &cv, sizeof cv, hipMemcpyHostToDevice);
+        void * ac6[6] = {&zero, &PBd, &Ad, &KVd, &CSd, &dcv};
+        hipModuleLaunchKernel(fn((const void *) k_postconv_b), E / 256, len, 1, 256, 1, 1, 0, nullptr, ac6, nullptr);
+
+        su.x_off = cv.y_off; su.ldx = E; su.cs_off = cv.cs_off; su.nch = E; su.T = len;
+        hipMemcpy(dsu, &su, sizeof su, hipMemcpyHostToDevice);
+        hipModuleLaunchKernel(fn((const void *) k_state_upd), E / 256, 1, 1, 256, 1, 1, 0, nullptr, a6, nullptr);
+        hipDeviceSynchronize();
+        hipFree(dpa); hipFree(dsu); hipFree(dba); hipFree(dcv);
+    }
+    hipMemcpy(Aref.data(), Ad, A0.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(CSref.data(), CSd, CS0.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(KVref.data(), KVd, pool0.size() * sizeof(kv_t), hipMemcpyDeviceToHost);
+
+    // ---- Packed: one dispatch per kernel over all 3 segments at once
+    hipMemcpy(Ad, A0.data(), A0.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(CSd, CS0.data(), CS0.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(KVd, pool0.data(), pool0.size() * sizeof(kv_t), hipMemcpyHostToDevice);
+
+    PackedKvPrepArgs pka{};
+    pka.a.T = T; pka.a.cs_off = 0;
+    pka.a.q_off = (uint) q_off; pka.a.k_off = (uint) k_off; pka.a.v_off = (uint) v_off; pka.a.r_off = (uint) r_off;
+    pka.a.kdyn_off = -1; pka.a.vdyn_off = -1;
+    pka.a.qp_off = (uint) qp_off; pka.a.rp_off = (uint) rp_off; pka.a.qhalf = 0;
+    pka.a.kconv_w = kconv_w; pka.a.vconv_w = vconv_w; pka.a.qclip_w = qclip_w; pka.a.relclip_w = relclip_w;
+    pka.a.log_alpha = 0.25f; pka.a.log_floor = 128.0f; pka.a.is_full = 1;
+    pka.n_pages = n_pages; pka.slot = 0; pka.pt_wrap = 0; pka.cs_stride = cs_stride;
+    pka.pt_base = 0; pka.pt_stride = pt_stride;
+    pka.tok_seg_off = tok_seg_off; pka.seg_seq_off = seg_seq_off; pka.seg_t0_off = seg_t0_off; pka.seg_p0_off = seg_p0_off;
+    void * dpka = dev_alloc(sizeof pka); hipMemcpy(dpka, &pka, sizeof pka, hipMemcpyHostToDevice);
+    void * pk10[10] = {&zero, &PBd, &Ad, &KVd, &CSd, &dpka, &zero, &zero, &PTd, &METAd};
+    hipModuleLaunchKernel(fn((const void *) k_packed_kvprep_b), T, NKV, 1, 128, 1, 1, 0, nullptr, pk10, nullptr);
+
+    PackedStateArgs psa{};
+    psa.a.x_off = (uint) k_off; psa.a.ldx = NKV * HD; psa.a.cs_off = 0; psa.a.nch = NKV * HD;
+    psa.cs_stride = cs_stride; psa.seg_seq_off = seg_seq_off; psa.seg_t0_off = seg_t0_off; psa.seg_len_off = seg_len_off;
+    void * dpsa = dev_alloc(sizeof psa); hipMemcpy(dpsa, &psa, sizeof psa, hipMemcpyHostToDevice);
+    void * ps9[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &dpsa, &zero, &zero, &METAd};
+    hipModuleLaunchKernel(fn((const void *) k_packed_state_upd), NKV * HD / 256, n_seqs, 1, 256, 1, 1, 0, nullptr, ps9, nullptr);
+    psa.a.x_off = (uint) v_off; psa.a.cs_off = NKV * HD * 3;
+    hipMemcpy(dpsa, &psa, sizeof psa, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_packed_state_upd), NKV * HD / 256, n_seqs, 1, 256, 1, 1, 0, nullptr, ps9, nullptr);
+
+    PackedBAttnArgs pba{};
+    pba.a.window = 0; pba.a.qp_off = (uint) qp_off; pba.a.rp_off = (uint) rp_off;
+    pba.a.sink_off = (uint) sink_off; pba.a.gate_off = (uint) gate_off; pba.a.out_off = (uint) out_off;
+    pba.a.relbias_w = relbias_w;
+    pba.n_pages = n_pages; pba.slot = 0; pba.pt_wrap = 0;
+    pba.pt_base = 0; pba.pt_stride = pt_stride; pba.qtiles_off = qtiles_off;
+    void * dpba = dev_alloc(sizeof pba); hipMemcpy(dpba, &pba, sizeof pba, hipMemcpyHostToDevice);
+    void * pa10[10] = {&zero, &PBd, &Ad, &KVd, &CSd, &dpba, &zero, &zero, &PTd, &METAd};
+    hipModuleLaunchKernel(fn((const void *) k_attn_b_packed), n_qtiles, NKV, 1, 128, 1, 1, 0, nullptr, pa10, nullptr);
+
+    PackedPostConvArgs ppc{};
+    ppc.a.y_off = (uint) woy_off; ppc.a.ldy = E; ppc.a.res_off = (uint) res_off; ppc.a.out_off = (uint) pc_out_off;
+    ppc.a.cs_off = 2 * NKV * HD * 3; ppc.a.convw_off = pconv_w; ppc.a.has_res = 1;
+    ppc.cs_stride = cs_stride; ppc.tok_seg_off = tok_seg_off; ppc.seg_seq_off = seg_seq_off; ppc.seg_t0_off = seg_t0_off;
+    void * dppc = dev_alloc(sizeof ppc); hipMemcpy(dppc, &ppc, sizeof ppc, hipMemcpyHostToDevice);
+    void * pc9[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &dppc, &zero, &zero, &METAd};
+    hipModuleLaunchKernel(fn((const void *) k_packed_postconv_b), E / 256, T, 1, 256, 1, 1, 0, nullptr, pc9, nullptr);
+
+    psa.a.x_off = (uint) woy_off; psa.a.ldx = E; psa.a.cs_off = 2 * NKV * HD * 3; psa.a.nch = E;
+    hipMemcpy(dpsa, &psa, sizeof psa, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_packed_state_upd), E / 256, n_seqs, 1, 256, 1, 1, 0, nullptr, ps9, nullptr);
+
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  packed kernel error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+
+    std::vector<float> Agot(A0.size()), CSgot(CS0.size());
+    std::vector<kv_t> KVgot(pool0.size());
+    hipMemcpy(Agot.data(), Ad, A0.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(CSgot.data(), CSd, CS0.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(KVgot.data(), KVd, pool0.size() * sizeof(kv_t), hipMemcpyDeviceToHost);
+
+    bool ok = true;
+    ok &= report("k_packed_kvprep_b Q/R bit-identical",
+                 memcmp(Agot.data() + qp_off, Aref.data() + qp_off, T * NH2 * 4) == 0
+                 && memcmp(Agot.data() + rp_off, Aref.data() + rp_off, T * NH * NREL * 4) == 0);
+    ok &= report("k_packed_kvprep_b written K/V pages byte-identical", KVgot == KVref);
+    ok &= report("k_attn_b_packed output bit-identical",
+                 memcmp(Agot.data() + out_off, Aref.data() + out_off, T * NH2 * 4) == 0);
+    ok &= report("k_packed_postconv_b output bit-identical",
+                 memcmp(Agot.data() + pc_out_off, Aref.data() + pc_out_off, T * E * 4) == 0);
+    ok &= report("k_packed_state_upd conv state bit-identical",
+                 memcmp(CSgot.data(), CSref.data(), CS0.size() * 4) == 0);
+
+    hipFree(PBd); hipFree(Ad); hipFree(KVd); hipFree(CSd); hipFree(PTd); hipFree(METAd);
+    hipFree(dpka); hipFree(dpsa); hipFree(dpba); hipFree(dppc);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Phase 3c batched GPU argmax (k_argmax_b1/b2) and exact top-k/top-p sampler (k_topk_b/k_sample_topk_b).
+static uint cpu_sample_ref(const std::vector<float> & lg, float temp, uint top_k, float top_p, float softcap, ulong & state) {
+    const uint n = (uint) lg.size();
+    const uint K = std::min(std::max(top_k, 1u), std::min(n, (uint) SAMPLE_MAX_K));
+    std::vector<std::pair<float, uint>> v(n);
+    for (uint i = 0; i < n; i++) v[i] = {lg[i], i};
+    std::partial_sort(v.begin(), v.begin() + K, v.end(), [](const auto & a, const auto & b) {
+        return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+    });
+    if (temp <= 0.0f || K == 1u) return v[0].second;
+    std::vector<float> p(K);
+    for (uint i = 0; i < K; i++) {
+        float x = v[i].first;
+        if (softcap > 0.0f) x = softcap * tanhf(x / softcap);
+        p[i] = x / temp;
+    }
+    const float mx = p[0];
+    float sum = 0.0f;
+    for (uint i = 0; i < K; i++) { p[i] = expf(p[i] - mx); sum += p[i]; }
+    float cum = 0.0f, total = 0.0f;
+    uint cut = K;
+    for (uint i = 0; i < K; i++) {
+        p[i] /= sum;
+        cum += p[i];
+        total += p[i];
+        if (cum >= top_p) { cut = i + 1u; break; }
+    }
+    state += 0x9E3779B97F4A7C15ull;
+    ulong z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    float r = float(z >> 40) / float(1u << 24) * total;
+    for (uint i = 0; i < cut; i++) { r -= p[i]; if (r <= 0.0f) return v[i].second; }
+    return v[cut - 1u].second;
+}
+
+static bool test_gpu_sampling() {
+    printf("batched GPU argmax & top-k/top-p sampling vs CPU reference\n");
+    const uint B = 4, V = 201024;
+    const uint part_off = V, topk_off = V + 512, stride = V + 1024;
+    std::vector<float> A((size_t) B * stride, 0.0f);
+    std::vector<std::vector<float>> lgs(B, std::vector<float>(V));
+    for (uint b = 0; b < B; b++) {
+        for (uint i = 0; i < V; i++) {
+            float x = (b == 3 && i < 400) ? 5.0f : (frnd() * 8.0f);  // stream 3 tests >256 exact bit-equal ties!
+            if (b == 0 && (i == 12345 || i == 99999)) x = 25.0f;     // stream 0 tests exact tie-break (lowest id wins)
+            lgs[b][i] = x;
+            A[(size_t) b * stride + i] = x;
+        }
+    }
+    void * Ad = dev_alloc(A.size() * 4), * TOKSd = dev_alloc(64 * 4), * RNGd = dev_alloc(B * 8);
+    hipMemcpy(Ad, A.data(), A.size() * 4, hipMemcpyHostToDevice);
+    std::vector<ulong> rng_init = {0x1111ull, 0x2222ull, 0x3333ull, 0x4444ull};
+    std::vector<ulong> rng_cpu = rng_init;
+    hipMemcpy(RNGd, rng_init.data(), B * 8, hipMemcpyHostToDevice);
+    void * zero = nullptr;
+
+    // 1. Batched argmax
+    ArgmaxBatchArgs am{};
+    am.logits_off = 0; am.n = V; am.part_off = part_off; am.nparts = 128;
+    am.tstride = stride; am.ntok = B; am.compact_off = 32;
+    for (uint b = 0; b < B; b++) am.out_idx[b] = b * 4 + 1;
+    void * dam = dev_alloc(sizeof am); hipMemcpy(dam, &am, sizeof am, hipMemcpyHostToDevice);
+    void * a6[6] = {&zero, &zero, &Ad, &zero, &zero, &dam};
+    void * a7[7] = {&zero, &zero, &Ad, &zero, &zero, &dam, &TOKSd};
+    hipModuleLaunchKernel(fn((const void *) k_argmax_b1), 128, B, 1, 1024, 1, 1, 0, nullptr, a6, nullptr);
+    hipModuleLaunchKernel(fn((const void *) k_argmax_b2), B, 1, 1, 32, 1, 1, 0, nullptr, a7, nullptr);
+    hipDeviceSynchronize();
+    std::vector<int> toks(64, -1);
+    hipMemcpy(toks.data(), TOKSd, 64 * 4, hipMemcpyDeviceToHost);
+    bool am_ok = true;
+    for (uint b = 0; b < B; b++) {
+        ulong dummy = 0;
+        uint want = cpu_sample_ref(lgs[b], 0.0f, 1, 1.0f, 0.0f, dummy);
+        if ((uint) toks[am.out_idx[b]] != want || (uint) toks[am.compact_off + b] != want) am_ok = false;
+    }
+    bool ok = report("k_argmax_b1/b2 matches CPU argmax (incl. tie-break)", am_ok);
+
+    // 2. GPU top-k + top-p sampling
+    const float temps[4] = {0.0f, 0.7f, 1.0f, 0.9f};
+    const uint  topks[4] = {1u, 40u, 64u, 64u};
+    const float topps[4] = {1.0f, 0.9f, 0.95f, 0.95f};
+    TopkLogitsBArgs tk{};
+    tk.logits_off = 0; tk.n = V; tk.topk_off = topk_off; tk.tstride = stride; tk.ntok = B;
+    for (uint b = 0; b < B; b++) tk.top_k[b] = topks[b];
+    void * dtk = dev_alloc(sizeof tk); hipMemcpy(dtk, &tk, sizeof tk, hipMemcpyHostToDevice);
+    void * atk6[6] = {&zero, &zero, &Ad, &zero, &zero, &dtk};
+    hipModuleLaunchKernel(fn((const void *) k_topk_logits_b), B, 1, 1, 256, 1, 1, 0, nullptr, atk6, nullptr);
+
+    SampleBatchArgs sa{};
+    sa.topk_off = topk_off; sa.tstride = stride; sa.ntok = B; sa.compact_off = 40; sa.softcap = 30.0f;
+    for (uint b = 0; b < B; b++) {
+        sa.s[b] = SampleStream{temps[b], topps[b], topks[b], b * 4 + 2, b, 0};
+    }
+    void * dsa = dev_alloc(sizeof sa); hipMemcpy(dsa, &sa, sizeof sa, hipMemcpyHostToDevice);
+    void * as9[9] = {&zero, &zero, &Ad, &zero, &zero, &dsa, &TOKSd, &zero, &RNGd};
+    hipModuleLaunchKernel(fn((const void *) k_sample_topk_b), B, 1, 1, 128, 1, 1, 0, nullptr, as9, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  sampling kernel error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+
+    hipMemcpy(toks.data(), TOKSd, 64 * 4, hipMemcpyDeviceToHost);
+    std::vector<ulong> rng_gpu(B);
+    hipMemcpy(rng_gpu.data(), RNGd, B * 8, hipMemcpyDeviceToHost);
+    bool samp_ok = true;
+    for (uint b = 0; b < B; b++) {
+        uint want = cpu_sample_ref(lgs[b], temps[b], topks[b], topps[b], sa.softcap, rng_cpu[b]);
+        if ((uint) toks[sa.s[b].out_idx] != want || (uint) toks[sa.compact_off + b] != want || rng_gpu[b] != rng_cpu[b]) {
+            printf("    stream %u mismatch: gpu=%d compact=%d cpu=%u\n", b, toks[sa.s[b].out_idx], toks[sa.compact_off + b], want);
+            samp_ok = false;
+        }
+    }
+    ok &= report("k_topk_b + k_sample_topk_b matches CPU SplitMix64 ref", samp_ok);
+
+    hipFree(Ad); hipFree(TOKSd); hipFree(RNGd); hipFree(dam); hipFree(dtk); hipFree(dsa);
+    return ok;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -626,6 +969,10 @@ int main() {
     ok &= test_io();
     printf("\n");
     ok &= test_cs();
+    printf("\n");
+    ok &= test_packed_prefill();
+    printf("\n");
+    ok &= test_gpu_sampling();
 #ifdef KV8
     printf("\n");
     ok &= test_kv8_copy();
