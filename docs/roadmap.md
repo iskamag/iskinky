@@ -10,9 +10,9 @@ with the concrete code paths; this file is the dependency/status map.
 | 3 | multi-stream serving | phase 3a–3d merged (`src/serve.rs`, `ChunkCache`, packed prefill, GPU sampling) | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | merged (`src/scr.rs`, `src/kvcache_disk.rs`, `O_DIRECT`/`fadvise`, SWA bounded replay) | 2 | [parallelism.md](parallelism.md) |
-| 6 | loop-based speculative decoding + variable loop multiples | planned | 2 (verify path) | [specdec.md](specdec.md) |
-| 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + paged sparse (`ikv` disk-tier aware) | in progress | 2, 5 | [research.md](research.md) |
-| 8 | CPU+GPU heterogeneous prefill/decode scheduling | planned | 2, 3 | [research.md](research.md) |
+| 6 | loop-based speculative decoding + prompt lookup | phase 1–2+4+5 merged (`src/specdec.rs`, `src/hip_spec.hip`, `--spec-lookup`, `specprobe`) | 2 (verify path) | [specdec.md](specdec.md) |
+| 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + paged sparse (`ikv` disk-tier aware) | merged (`src/kv4.rs`, `src/sparse.rs`, `src/hip_kv4.hip`, `--kv4`, `--sparse-topk`) | 2, 5 | [research.md](research.md) |
+| 8 | CPU+GPU heterogeneous prefill/decode scheduling | IQ4_XS/IQ4_NL AVX2 `CpuMoe` + zero-copy mmap + `HostMoeWorker` + `cpugpu` overlap merged | 2, 3 | [research.md](research.md) |
 | 9 | loop-core/pass-exclusive offload tiering | planned, small | - | [research.md](research.md) |
 | 10 | Betelgeuse-style routing oracle | optional | host tier / larger model | [research.md](research.md) |
 

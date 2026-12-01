@@ -832,7 +832,7 @@ pub struct Engine {
     pub n_vocab: usize,
     /// GGUF `rope.dimension_count`: must be 0 (NoPE) for page sharing / relocation
     pub rope_dim: u64,
-    pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub(crate) situ_beta: f32, pub(crate) situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
+    pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub situ_beta: f32, pub situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
 
 /// `#define XQ_MAX 4096` in `src/hip_dec.hip`. `k_mv` stages a Q8_0 segment's activation vector as int8
@@ -1104,12 +1104,17 @@ impl Engine {
         // being pulled over PCIe by k_moe_gu/k_moe_down.
         let mut cpu_moe = crate::cpu_moe::CpuMoe::new(&gpu, whost.dev_ptr() as u64, whost.length());
         if let Some(cm) = cpu_moe.as_mut() {
-            if cm.mode() == crate::cpu_moe::Mode::All {
-                let ts: Vec<(u64, u64, usize, usize)> = layers
+            if matches!(cm.mode(), crate::cpu_moe::Mode::All | crate::cpu_moe::Mode::FirstN(_)) {
+                let ts: Vec<(u64, u64, usize, usize, usize)> = layers
                     .iter()
-                    .map(|l| (l.gu.off, l.dn.off, l.gu.expert_bytes as usize * NEXP, l.dn.expert_bytes as usize * NEXP))
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let gb = g.bytes(g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")));
+                        let db = g.bytes(g.tensor(&format!("blk.{i}.ffn_down_exps.weight")));
+                        (l.gu.off, l.dn.off, gb.as_ptr() as usize, db.as_ptr() as usize, gb.len() + db.len())
+                    })
                     .collect();
-                cm.copy_experts_to_host(&ts, gpu.stream());
+                cm.adopt_mmap_experts(&ts);
             }
             let n_both = layers.iter().filter(|l| cm.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both).count();
             eprintln!(
@@ -4250,18 +4255,20 @@ impl Engine {
         let ar = self.ar;
         let gu_row = l.gu.row_bytes as usize;
         let dn_row = l.dn.row_bytes as usize;
-        let dn_q8 = l.dn.ty == T_Q8_0;
+        let gu_ty = crate::cpu_moe::GuTy::from_gguf(l.gu.ty).expect("cpu_moe: unsupported gate_up quant type");
+        let dn_ty = crate::cpu_moe::DnTy::from_gguf(l.dn.ty).expect("cpu_moe: unsupported down quant type");
         let stream = self.gpu.stream();
         let act = self.act.borrow();
         let arena = act.dev_ptr();
         let yd = unsafe { (arena as *mut u8).add(ar.act as usize * 4) };
-        let mut cm = self.cpu_moe.borrow_mut();
-        let cm = cm.as_mut().unwrap();
-        // the host addresses (for an adopted half-tiered layer that is our own copy of the tensor)
-        let (gp, dp) = cm.expert_ptrs(l.gu.off, l.dn.off).unwrap();
-        let y = cm.layer(stream, arena, ma.x_off, ma.sel_off, gp, gu_row, dp, dn_row, dn_q8, ma.beta, ma.lbeta);
-        unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
-        drop(cm);
+        {
+            let mut cm_ref = self.cpu_moe.borrow_mut();
+            let cm = cm_ref.as_mut().unwrap();
+            // the host addresses (for an adopted half-tiered layer that is our own copy of the tensor)
+            let (gp, dp) = cm.expert_ptrs(l.gu.off, l.dn.off).unwrap();
+            let y = cm.layer(stream, arena, ma.x_off, ma.sel_off, gp, gu_row, gu_ty, dp, dn_row, dn_ty, ma.beta, ma.lbeta);
+            unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
+        }
         let cv = ConvBArgs { y_off: ar.act, ldy: E as u32, res_off: ma.res_off as u32, out_off: ma.out_off, cs_off: ma.cs_off, convw_off: ma.convw_off, has_res: 1, pad: 0 };
         self.go(e, C_DOWN, "k_postconv_b", &cv, (E / 256, 1, 1), 256);
         let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off: ma.cs_off, nch: E as u32, t: 1, pad: [0; 3] };
