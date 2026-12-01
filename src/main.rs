@@ -836,6 +836,123 @@ fn specprobe(o: &Opts) {
              base_tps[1], spec_tps[1], spec_tps[1] / base_tps[1], last_ss.verify_rounds, last_ss.verify_emitted, last_ss.fallback_steps);
 }
 
+/// dev: heterogeneous CPU+GPU prefill/decode asymmetry probe — measures:
+/// 1. AVX2 IQ4_XS + IQ4_NL CPU MoE layer throughput (ms/layer, DDR4 GB/s) on the host CPU.
+/// 2. Concurrent overlap: RX 6800 GPU running 512-tok prefill chunks AT THE SAME TIME as
+///    Zen 2 host cores execute IQ4_XS+IQ4_NL MoE decode layers from host RAM (3-pair interleaved A/B).
+fn cpugpu(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.max(2048));
+    set_loop_cd(&eng, o);
+    eng.reserve(2048, false);
+    eng.ensure_batch(eng.chunk);
+
+    // Grab layer 0's real IQ4_XS gate_up & IQ4_NL down tensors directly from the mmap'd GGUF in host RAM!
+    let l0 = &eng.layers[0];
+    let gu_ty = inkling::cpu_moe::GuTy::from_gguf(l0.gu.ty).expect("unsupported gu quant");
+    let dn_ty = inkling::cpu_moe::DnTy::from_gguf(l0.dn.ty).expect("unsupported dn quant");
+    let gu_bytes = eng.g.bytes(eng.g.tensor("blk.0.ffn_gate_up_exps.weight"));
+    let dn_bytes = eng.g.bytes(eng.g.tensor("blk.0.ffn_down_exps.weight"));
+    let gu_row = l0.gu.row_bytes as usize;
+    let dn_row = l0.dn.row_bytes as usize;
+    let active_bytes_per_layer = engine::TOPK * (2 * engine::FF * gu_row + engine::E * dn_row);
+    let x: Vec<f32> = (0..engine::E).map(|i| ((i as f32 * 0.137).sin()) * 0.5).collect();
+    let sel = [3i32, 17, 31, 49, 64, 83, 101, 122];
+    let w = [0.22f32, 0.18, 0.15, 0.13, 0.11, 0.09, 0.07, 0.05];
+
+    println!("=== 1. AVX2 HostMoeWorker IQ4_XS/IQ4_NL microbenchmark ({gu_ty:?} + {dn_ty:?}, {:.2} MiB/layer) ===",
+             active_bytes_per_layer as f64 / 1048576.0);
+    for &nt in &[1usize, 2, 4, 6] {
+        let mut worker = inkling::cpu_moe::HostMoeWorker::new(nt).expect("AVX2+FMA+F16C required");
+        // Warmup
+        let _ = worker.run_layer(&x, sel, w, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta);
+        let reps = 24usize;
+        let t0 = std::time::Instant::now();
+        for r in 0..reps {
+            let s_rot = [
+                (sel[0] + r as i32 * 5) & 127, (sel[1] + r as i32 * 7) & 127,
+                (sel[2] + r as i32 * 11) & 127, (sel[3] + r as i32 * 13) & 127,
+                (sel[4] + r as i32 * 17) & 127, (sel[5] + r as i32 * 19) & 127,
+                (sel[6] + r as i32 * 23) & 127, (sel[7] + r as i32 * 29) & 127,
+            ];
+            let _ = worker.run_layer(&x, s_rot, w, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta);
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        let ms_layer = dt * 1e3 / reps as f64;
+        let gbps = (reps * active_bytes_per_layer) as f64 / dt / 1e9;
+        let est_48_ms = ms_layer * 48.0;
+        println!("  {nt} threads: {ms_layer:6.3} ms/layer ({gbps:5.2} GB/s) -> 48-layer MoE = {est_48_ms:6.1} ms ({:5.2} tok/s ceiling)", 1e3 / est_48_ms);
+    }
+
+    // 2. Concurrent GPU prefill (512 tok) || CPU MoE decode (48 layer executions = 1 full token's MoE!)
+    println!("\n=== 2. Prefill/Decode Asymmetry: GPU 512-tok prefill || CPU 48-layer IQ4 MoE (3-pair interleaved A/B) ===");
+    let pf_n = eng.chunk.min(512);
+    let pf_toks: Vec<u32> = (0..pf_n).map(|i| (1000 + (i * 11) % 5000) as u32).collect();
+    eng.reset();
+    eng.set_tokens(0, &pf_toks);
+    // Warmup GPU prefill
+    { let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, pf_n, true, true); cb.commit(); cb.waitUntilCompleted(); }
+
+    let cpu_threads = 4usize;
+    let n_cpu_layers = 48usize; // 1 full 48-slot decode token of MoE work on CPU!
+    let mut seq_ms = Vec::new();
+    let mut ovl_ms = Vec::new();
+    for pair in 0..3 {
+        // Sequential A: GPU prefill, then CPU 48-layer MoE
+        let mut worker = inkling::cpu_moe::HostMoeWorker::new(cpu_threads).unwrap();
+        let t0 = std::time::Instant::now();
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill(&cb, 0, pf_n, true, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let gpu_solo = t0.elapsed().as_secs_f64() * 1e3;
+        let tc0 = std::time::Instant::now();
+        for r in 0..n_cpu_layers {
+            let s_rot = [
+                (sel[0] + r as i32 * 5) & 127, (sel[1] + r as i32 * 7) & 127,
+                (sel[2] + r as i32 * 11) & 127, (sel[3] + r as i32 * 13) & 127,
+                (sel[4] + r as i32 * 17) & 127, (sel[5] + r as i32 * 19) & 127,
+                (sel[6] + r as i32 * 23) & 127, (sel[7] + r as i32 * 29) & 127,
+            ];
+            let _ = worker.run_layer(&x, s_rot, w, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta);
+        }
+        let cpu_solo = tc0.elapsed().as_secs_f64() * 1e3;
+        let tot_seq = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Overlapped B: commit GPU prefill AND immediately run CPU 48-layer MoE concurrently before waiting on GPU!
+        let to0 = std::time::Instant::now();
+        let cb2 = eng.gpu.cmd();
+        eng.encode_prefill(&cb2, 0, pf_n, true, true);
+        cb2.commit();
+        let mut cpu_ovl = 0.0f64;
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                let ts = std::time::Instant::now();
+                for r in 0..n_cpu_layers {
+                    let s_rot = [
+                        (sel[0] + r as i32 * 5) & 127, (sel[1] + r as i32 * 7) & 127,
+                        (sel[2] + r as i32 * 11) & 127, (sel[3] + r as i32 * 13) & 127,
+                        (sel[4] + r as i32 * 17) & 127, (sel[5] + r as i32 * 19) & 127,
+                        (sel[6] + r as i32 * 23) & 127, (sel[7] + r as i32 * 29) & 127,
+                    ];
+                    let _ = worker.run_layer(&x, s_rot, w, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta);
+                }
+                ts.elapsed().as_secs_f64() * 1e3
+            });
+            cb2.waitUntilCompleted();
+            cpu_ovl = h.join().unwrap();
+        });
+        let tot_ovl = to0.elapsed().as_secs_f64() * 1e3;
+        let overlap_pct = 100.0 * (tot_seq - tot_ovl).max(0.0) / cpu_solo.max(1e-6);
+        println!("  pair {}: seq={tot_seq:6.1} ms (gpu {gpu_solo:5.1} + cpu {cpu_solo:5.1}) | ovl={tot_ovl:6.1} ms (cpu {cpu_ovl:5.1}) -> {:.2}x ({overlap_pct:.1}% of CPU MoE hidden behind GPU prefill)",
+                 pair + 1, tot_seq / tot_ovl);
+        seq_ms.push(tot_seq);
+        ovl_ms.push(tot_ovl);
+    }
+    seq_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ovl_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("  median: seq={:.1} ms | overlapped={:.1} ms ({:.2}x)", seq_ms[1], ovl_ms[1], seq_ms[1] / ovl_ms[1]);
+}
+
 fn main() {
     let (cmd, o) = parse();
     match cmd.as_str() {
@@ -845,6 +962,7 @@ fn main() {
         "routes" => routes(&o),
         "vcost" => vcost(&o),
         "specprobe" => specprobe(&o),
+        "cpugpu" => cpugpu(&o),
         "prof_pf" => prof_pf(&o),
         "kmoe" => {
             let eng = Engine::load(&o.model, 4096);

@@ -34,11 +34,53 @@ pub const E: usize = crate::engine::E;
 pub const FF: usize = crate::engine::FF;
 pub const TOPK: usize = crate::engine::TOPK;
 
-const QK: usize = 256; // Q4_K elements per block
+const QK: usize = 256; // Q4_K / IQ4_XS elements per block
 const GU_BLOCK: usize = 144; // bytes per Q4_K block
+const GU_IQ4XS_BLOCK: usize = 136; // bytes per IQ4_XS block (fp16 d + u16 scales_h + 4 B scales_l + 128 B qs)
 const DN_Q8_BLOCK: usize = 34; // bytes per Q8_0 block
 const DN_Q5_BLOCK: usize = 22; // bytes per Q5_0 block
+const DN_IQ4NL_BLOCK: usize = 18; // bytes per IQ4_NL block (fp16 d + 16 B qs)
 const QK8: usize = 32; // activation elements per Q8_0/Q8_K chunk
+
+/// ggml non-linear 4-bit codebook shared by IQ4_NL (type 20) and IQ4_XS (type 23).
+const KV_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+
+/// Gate+up expert weight quant type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GuTy { Q4K, Iq4Xs }
+
+/// Down-projection expert weight quant type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DnTy { Q8_0, Q5_0, Iq4Nl }
+
+impl GuTy {
+    pub fn from_gguf(ty: u32) -> Option<Self> {
+        match ty {
+            12 => Some(GuTy::Q4K),   // T_Q4_K
+            23 => Some(GuTy::Iq4Xs), // T_IQ4_XS
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn block_bytes(self) -> usize {
+        match self { GuTy::Q4K => GU_BLOCK, GuTy::Iq4Xs => GU_IQ4XS_BLOCK }
+    }
+}
+
+impl DnTy {
+    pub fn from_gguf(ty: u32) -> Option<Self> {
+        match ty {
+            8 => Some(DnTy::Q8_0),   // T_Q8_0
+            6 => Some(DnTy::Q5_0),   // T_Q5_0
+            20 => Some(DnTy::Iq4Nl), // T_IQ4_NL
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn block_bytes(self) -> usize {
+        match self { DnTy::Q8_0 => DN_Q8_BLOCK, DnTy::Q5_0 => DN_Q5_BLOCK, DnTy::Iq4Nl => DN_IQ4NL_BLOCK }
+    }
+}
 
 const H2D: i32 = 1;
 const D2H: i32 = 2;
@@ -347,6 +389,72 @@ unsafe fn row_q5_0_q8(w: *const u8, nb: usize, ad: *const f32, aq: *const i8) ->
     hsum_f32(acc)
 }
 
+/// One IQ4_XS row (136 B / 256 weights) against a Q8_K activation.
+/// Uses a single `vpshufb` per 32 weights to map 4-bit nibbles through `KV_IQ4NL` (`[-127, 113]`).
+/// Because `KV_IQ4NL` never holds -128, `_mm256_sign_epi8` + `_mm256_maddubs_epi16` never saturates
+/// even when the Q8_K peak activation is -128 (`128 * 127 * 2 = 32512 <= 32767`).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_iq4xs_q8k(w: *const u8, nb: usize, xd: *const f32, xq: *const i8) -> f32 {
+    let lut128 = _mm_loadu_si128(KV_IQ4NL.as_ptr() as *const __m128i);
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let m4_128 = _mm_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let mut accf = 0.0f32;
+    for b in 0..nb {
+        let blk = w.add(b * GU_IQ4XS_BLOCK);
+        let d = h2f(rd_u16(blk));
+        let scales_h = rd_u16(blk.add(2)) as u32;
+        let scales_l = rd_u32(blk.add(4));
+        let qs = blk.add(8);
+        let abase = xq.add(b * QK);
+        let mut blk_i32 = _mm256_setzero_si256();
+        for ib in 0..8usize {
+            let ls = (((scales_l >> (4 * ib)) & 0xFu32) | (((scales_h >> (2 * ib)) & 0x3u32) << 4)) as i32 - 32;
+            let q16 = _mm_loadu_si128(qs.add(16 * ib) as *const __m128i);
+            let lo = _mm_and_si128(q16, m4_128);
+            let hi = _mm_and_si128(_mm_srli_epi16(q16, 4), m4_128);
+            let nib = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+            let vals = _mm256_shuffle_epi8(lut, nib);
+            let a = _mm256_loadu_si256(abase.add(32 * ib) as *const __m256i);
+            let au = _mm256_sign_epi8(a, a);
+            let qv = _mm256_sign_epi8(vals, a);
+            let p16 = _mm256_maddubs_epi16(au, qv);
+            let p32 = _mm256_madd_epi16(p16, ones);
+            blk_i32 = _mm256_add_epi32(blk_i32, _mm256_mullo_epi32(p32, _mm256_set1_epi32(ls)));
+        }
+        accf += *xd.add(b) * d * (hsum_i32(blk_i32) as f32);
+    }
+    accf
+}
+
+/// One IQ4_NL row (18 B / 32 weights) against a Q8_0 activation.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn row_iq4nl_q8(w: *const u8, nb: usize, ad: *const f32, aq: *const i8) -> f32 {
+    let lut128 = _mm_loadu_si128(KV_IQ4NL.as_ptr() as *const __m128i);
+    let lut = _mm256_broadcastsi128_si256(lut128);
+    let m4_128 = _mm_set1_epi8(0x0f);
+    let ones = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..nb {
+        let blk = w.add(b * DN_IQ4NL_BLOCK);
+        let dw = h2f(rd_u16(blk));
+        let q16 = _mm_loadu_si128(blk.add(2) as *const __m128i);
+        let lo = _mm_and_si128(q16, m4_128);
+        let hi = _mm_and_si128(_mm_srli_epi16(q16, 4), m4_128);
+        let nib = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        let vals = _mm256_shuffle_epi8(lut, nib);
+        let a = _mm256_loadu_si256(aq.add(b * QK8) as *const __m256i);
+        let au = _mm256_sign_epi8(a, a);
+        let qv = _mm256_sign_epi8(vals, a);
+        let p16 = _mm256_maddubs_epi16(au, qv);
+        let p32 = _mm256_madd_epi16(p16, ones);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(dw * *ad.add(b)), acc);
+    }
+    hsum_f32(acc)
+}
+
 // ------------------------------------------------------------------------------- scalar references
 
 /// Scalar transcription of `row_q4k_q8k` (same integer algorithm, same order of float combines).
@@ -405,6 +513,49 @@ pub fn row_q5_0_q8_ref(w: &[u8], nb: usize, ad: &[f32], aq: &[i8]) -> f32 {
             let hi = ((qh >> l) & 1) as u8;
             let v = (nib | (hi << 4)) as i32 - 16;
             s += v as i64 * aq[b * QK8 + l] as i64;
+        }
+        acc += dw * ad[b] * s as f32;
+    }
+    acc
+}
+
+pub fn row_iq4xs_q8k_ref(w: &[u8], nb: usize, xd: &[f32], xq: &[i8]) -> f32 {
+    let mut accf = 0.0f32;
+    for b in 0..nb {
+        let blk = &w[b * GU_IQ4XS_BLOCK..];
+        let d = f16_at(blk, 0);
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+        let scales_l = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..136];
+        let a = &xq[b * QK..b * QK + QK];
+        let mut blk_sum = 0i64;
+        for ib in 0..8usize {
+            let ls = (((scales_l >> (4 * ib)) & 0xFu32) | (((scales_h >> (2 * ib)) & 0x3u32) << 4)) as i64 - 32;
+            let mut s = 0i64;
+            for l in 0..16usize {
+                let q = qs[16 * ib + l];
+                let vlo = KV_IQ4NL[(q & 0xF) as usize] as i64;
+                let vhi = KV_IQ4NL[(q >> 4) as usize] as i64;
+                s += vlo * a[32 * ib + l] as i64 + vhi * a[32 * ib + 16 + l] as i64;
+            }
+            blk_sum += ls * s;
+        }
+        accf += xd[b] * d * blk_sum as f32;
+    }
+    accf
+}
+
+pub fn row_iq4nl_q8_ref(w: &[u8], nb: usize, ad: &[f32], aq: &[i8]) -> f32 {
+    let mut acc = 0.0f32;
+    for b in 0..nb {
+        let blk = &w[b * DN_IQ4NL_BLOCK..];
+        let dw = f16_at(blk, 0);
+        let mut s = 0i64;
+        for l in 0..16usize {
+            let q = blk[2 + l];
+            let vlo = KV_IQ4NL[(q & 0xF) as usize] as i64;
+            let vhi = KV_IQ4NL[(q >> 4) as usize] as i64;
+            s += vlo * aq[b * QK8 + l] as i64 + vhi * aq[b * QK8 + 16 + l] as i64;
         }
         acc += dw * ad[b] * s as f32;
     }
@@ -527,9 +678,10 @@ enum Phase {
 struct Job {
     gu: usize,
     gu_row: usize,
+    gu_ty: GuTy,
     dn: usize,
     dn_row: usize,
-    dn_q8: bool,
+    dn_ty: DnTy,
     sel: [i32; TOPK],
     w: [f32; TOPK],
     xd: usize,
@@ -694,7 +846,7 @@ fn run_share(pool: &Pool, id: usize, job: Job) {
 unsafe fn gu_share(j: &Job, b0: usize, b1: usize) {
     let gu = j.gu as *const u8;
     let gu_expert = j.gu_row * 2 * FF;
-    let nb = j.gu_row / GU_BLOCK;
+    let nb = j.gu_row / j.gu_ty.block_bytes();
     let xd = j.xd as *const f32;
     let xq = j.xq as *const i8;
     let xb = j.xb as *const i16;
@@ -705,10 +857,21 @@ unsafe fn gu_share(j: &Job, b0: usize, b1: usize) {
         let e = j.sel[k] as usize;
         let i0 = (b % (FF / QK8)) * QK8;
         let base = gu.add(e * gu_expert);
-        for i in i0..i0 + QK8 {
-            let g = row_q4k_q8k(base.add(i * j.gu_row), nb, xd, xq, xb);
-            let u = row_q4k_q8k(base.add((FF + i) * j.gu_row), nb, xd, xq, xb);
-            *act.add(k * FF + i) = situ(g, u, j.beta, j.lbeta);
+        match j.gu_ty {
+            GuTy::Q4K => {
+                for i in i0..i0 + QK8 {
+                    let g = row_q4k_q8k(base.add(i * j.gu_row), nb, xd, xq, xb);
+                    let u = row_q4k_q8k(base.add((FF + i) * j.gu_row), nb, xd, xq, xb);
+                    *act.add(k * FF + i) = situ(g, u, j.beta, j.lbeta);
+                }
+            }
+            GuTy::Iq4Xs => {
+                for i in i0..i0 + QK8 {
+                    let g = row_iq4xs_q8k(base.add(i * j.gu_row), nb, xd, xq);
+                    let u = row_iq4xs_q8k(base.add((FF + i) * j.gu_row), nb, xd, xq);
+                    *act.add(k * FF + i) = situ(g, u, j.beta, j.lbeta);
+                }
+            }
         }
         // quantize this 32-value block of the intermediate for the down projection
         quantize_q8_0(act.add(k * FF + i0), 1, (j.actd as *mut f32).add(k * (FF / QK8) + b % (FF / QK8)), (j.actq as *mut i8).add(k * FF + i0));
@@ -719,7 +882,7 @@ unsafe fn gu_share(j: &Job, b0: usize, b1: usize) {
 unsafe fn down_share(j: &Job, r0: usize, r1: usize) {
     let dn = j.dn as *const u8;
     let dn_expert = j.dn_row * E;
-    let nb = j.dn_row / if j.dn_q8 { DN_Q8_BLOCK } else { DN_Q5_BLOCK };
+    let nb = j.dn_row / j.dn_ty.block_bytes();
     let actd = j.actd as *const f32;
     let actq = j.actq as *const i8;
     let out = j.out as *mut f32;
@@ -730,7 +893,11 @@ unsafe fn down_share(j: &Job, r0: usize, r1: usize) {
             let base = dn.add(e * dn_expert + r * j.dn_row);
             let ad = actd.add(k * (FF / QK8)); // the intermediate is indexed by slot, the weights by expert
             let aq = actq.add(k * FF);
-            let d = if j.dn_q8 { row_q8_0_q8(base, nb, ad, aq) } else { row_q5_0_q8(base, nb, ad, aq) };
+            let d = match j.dn_ty {
+                DnTy::Q8_0 => row_q8_0_q8(base, nb, ad, aq),
+                DnTy::Q5_0 => row_q5_0_q8(base, nb, ad, aq),
+                DnTy::Iq4Nl => row_iq4nl_q8(base, nb, ad, aq),
+            };
             acc += j.w[k] * d;
         }
         *out.add(r) = acc;
@@ -744,7 +911,9 @@ pub enum Mode {
     Off,
     /// only the experts that live in pinned host memory
     HostTiered,
-    /// every layer, from host copies made at load (frees the VRAM the experts occupied)
+    /// first `n` physical layers on CPU (from host copies made at load)
+    FirstN(usize),
+    /// every layer, from host copies made at load
     All,
 }
 
@@ -785,7 +954,11 @@ impl CpuMoe {
         let mode = match std::env::var("INK_CPU_MOE").ok().as_deref() {
             Some("0") | Some("off") => Mode::Off,
             Some("all") => Mode::All,
-            _ => Mode::HostTiered,
+            Some(s) => match s.parse::<usize>() {
+                Ok(n) if n > 0 => Mode::FirstN(n),
+                _ => Mode::HostTiered,
+            },
+            None => Mode::HostTiered,
         };
         if mode == Mode::Off {
             return None;
@@ -794,14 +967,12 @@ impl CpuMoe {
             eprintln!("[inkling] INK_CPU_MOE: this CPU has no AVX2/FMA/F16C; keeping the GPU expert path");
             return None;
         }
-        // The branch streams the 8 routed experts out of DRAM, so a handful of workers already saturates
-        // the memory controllers and more threads only add contention. Measured on a Ryzen 5 3600
-        // (6 physical / 12 logical), quiet box, ms of compute per layer: 4 threads 1.41, 5 -> 1.50,
-        // 6 -> 1.58, 8 -> 1.64, 12 -> 3.5. INK_CPU_MOE_THREADS overrides.
+        // Default to up to 6 physical cores (IQ4_XS/IQ4_NL scale cleanly to 6 Zen 2 cores at DDR4 peak).
+        // INK_CPU_MOE_THREADS overrides.
         let nthreads = std::env::var("INK_CPU_MOE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| physical_cores().min(4))
+            .unwrap_or_else(|| physical_cores().min(6))
             .clamp(1, 32);
         // the workers borrow the pool through a stable address, so it lives in its own allocation
         let mut pool = Box::new(Pool::new(nthreads - 1));
@@ -865,18 +1036,45 @@ impl CpuMoe {
         }
     }
 
-    /// `Mode::All` support: copy every given expert tensor pair off the device into host memory.
-    /// `tensors` is `(gu_addr, dn_addr, gu_bytes, dn_bytes)`.
-    pub fn copy_experts_to_host(&mut self, tensors: &[(u64, u64, usize, usize)], stream: crate::hip::Stream) {
-        // `tensors` holds (gu, dn, whole gu tensor bytes, whole dn tensor bytes)
-        if self.mode != Mode::All {
-            return;
+    /// Zero-copy `Mode::All` / `Mode::FirstN(n)` binding: point directly at the already-`mmap`'d
+    /// GGUF tensor bytes in host memory instead of allocating and copying GiBs over PCIe.
+    /// `tensors` is `(gu_dev_addr, dn_dev_addr, gu_host_ptr, dn_host_ptr, total_bytes)`.
+    pub fn adopt_mmap_experts(&mut self, tensors: &[(u64, u64, usize, usize, usize)]) {
+        let limit = match self.mode {
+            Mode::All => tensors.len(),
+            Mode::FirstN(n) => n.min(tensors.len()),
+            _ => return,
+        };
+        let mut total = 0usize;
+        let mut count = 0usize;
+        for &(g_dev, d_dev, g_host, d_host, bytes) in &tensors[..limit] {
+            if self.in_host(g_dev) && self.in_host(d_dev) {
+                continue;
+            }
+            self.copies.push(((g_dev, d_dev), (g_host, d_host)));
+            total += bytes;
+            count += 1;
         }
+        eprintln!(
+            "[inkling] INK_CPU_MOE={:?}: {:.2} GiB ({count} layers) of expert weights mapped zero-copy from GGUF",
+            self.mode,
+            total as f64 / (1u64 << 30) as f64,
+        );
+    }
+
+    /// `Mode::All` / `Mode::FirstN(n)` support: copy the selected expert tensor pairs off the device
+    /// into host memory. `tensors` is `(gu_addr, dn_addr, gu_bytes, dn_bytes)`.
+    pub fn copy_experts_to_host(&mut self, tensors: &[(u64, u64, usize, usize)], stream: crate::hip::Stream) {
+        let limit = match self.mode {
+            Mode::All => tensors.len(),
+            Mode::FirstN(n) => n.min(tensors.len()),
+            _ => return,
+        };
         let t0 = std::time::Instant::now();
         let mut total = 0usize;
         let mut made: Vec<Vec<u8>> = Vec::new();
         let mut plan: Vec<(u64, u64, usize, usize)> = Vec::new();
-        for &(g, d, gb, db) in tensors {
+        for &(g, d, gb, db) in &tensors[..limit] {
             if self.in_host(g) && self.in_host(d) {
                 continue; // already host-side
             }
@@ -903,8 +1101,10 @@ impl CpuMoe {
             Box::leak(b.into_boxed_slice());
         }
         eprintln!(
-            "[inkling] INK_CPU_MOE=all: {:.2} GiB of expert weights copied to host RAM in {:.1} ms; VRAM is not released by this mode",
+            "[inkling] INK_CPU_MOE={:?}: {:.2} GiB ({} layers) of expert weights copied to host RAM in {:.1} ms",
+            self.mode,
             total as f64 / (1u64 << 30) as f64,
+            plan.len(),
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
@@ -919,6 +1119,7 @@ impl CpuMoe {
                 let src = (self.arena as *const u8).add(off as usize * 4) as *const std::ffi::c_void;
                 chk_hip(hipMemcpyAsync(self.stage[slot].dev_ptr(), src, words * 4, D2H, stream), "cpu_moe D2H");
             }
+            chk_hip(hipStreamSynchronize(stream), "cpu_moe D2H sync");
         }
         for (i, dst) in dsts.iter_mut().enumerate() {
             let slot = reqs[i].2;
@@ -926,13 +1127,15 @@ impl CpuMoe {
         }
     }
 
-    fn job(&self, sel: [i32; TOPK], w: [f32; TOPK], gu: usize, gu_row: usize, dn: usize, dn_row: usize, dn_q8: bool, beta: f32, lbeta: f32, phase: Phase) -> Job {
+    #[allow(clippy::too_many_arguments)]
+    fn job(&self, sel: [i32; TOPK], w: [f32; TOPK], gu: usize, gu_row: usize, gu_ty: GuTy, dn: usize, dn_row: usize, dn_ty: DnTy, beta: f32, lbeta: f32, phase: Phase) -> Job {
         Job {
             gu,
             gu_row,
+            gu_ty,
             dn,
             dn_row,
-            dn_q8,
+            dn_ty,
             sel,
             w,
             xd: self.xd.as_ptr() as usize,
@@ -952,7 +1155,7 @@ impl CpuMoe {
     /// gate/up + SiTU only (the layer's `dn` stays on the device): returns the intermediate, TOPK*FF.
     #[allow(clippy::too_many_arguments)]
     pub fn layer_gu(&mut self, stream: crate::hip::Stream, arena: *mut std::ffi::c_void, x_off: u32, sel_off: u32,
-                    gu: usize, gu_row: usize, beta: f32, lbeta: f32) -> &[f32] {
+                    gu: usize, gu_row: usize, gu_ty: GuTy, beta: f32, lbeta: f32) -> &[f32] {
         self.arena = arena;
         let mut xh = std::mem::take(&mut self.xh);
         let mut selh = std::mem::take(&mut self.selh);
@@ -961,7 +1164,7 @@ impl CpuMoe {
         self.xh = xh;
         self.selh = selh;
         unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
-        let job = self.job(sel, w, gu, gu_row, 0, 0, true, beta, lbeta, Phase::Gu);
+        let job = self.job(sel, w, gu, gu_row, gu_ty, 0, 0, DnTy::Q8_0, beta, lbeta, Phase::Gu);
         self.pool.run(job);
         &self.act
     }
@@ -970,7 +1173,7 @@ impl CpuMoe {
     /// returns the weighted expert sum, E floats.
     #[allow(clippy::too_many_arguments)]
     pub fn layer_dn(&mut self, stream: crate::hip::Stream, arena: *mut std::ffi::c_void, act_off: u32, sel_off: u32,
-                    dn: usize, dn_row: usize, dn_q8: bool) -> &[f32] {
+                    dn: usize, dn_row: usize, dn_ty: DnTy) -> &[f32] {
         self.arena = arena;
         let mut act = std::mem::take(&mut self.act);
         let mut selh = std::mem::take(&mut self.selh);
@@ -982,7 +1185,7 @@ impl CpuMoe {
         for k in 0..TOPK {
             unsafe { quantize_q8_0(self.act.as_ptr().add(k * FF), FF / QK8, self.actd.as_mut_ptr().add(k * (FF / QK8)), self.actq.as_mut_ptr().add(k * FF)) };
         }
-        let job = self.job(sel, w, 0, 0, dn, dn_row, dn_q8, 0.0, 0.0, Phase::Dn);
+        let job = self.job(sel, w, 0, 0, GuTy::Q4K, dn, dn_row, dn_ty, 0.0, 0.0, Phase::Dn);
         self.pool.run(job);
         &self.y
     }
@@ -1000,9 +1203,10 @@ impl CpuMoe {
         sel_off: u32,
         gu: usize,
         gu_row: usize,
+        gu_ty: GuTy,
         dn: usize,
         dn_row: usize,
-        dn_q8: bool,
+        dn_ty: DnTy,
         beta: f32,
         lbeta: f32,
     ) -> &[f32] {
@@ -1014,7 +1218,111 @@ impl CpuMoe {
         self.xh = xh;
         self.selh = selh;
         unsafe { quantize_q8k(self.xh.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
-        let job = self.job(sel, w, gu, gu_row, dn, dn_row, dn_q8, beta, lbeta, Phase::Both);
+        let job = self.job(sel, w, gu, gu_row, gu_ty, dn, dn_row, dn_ty, beta, lbeta, Phase::Both);
+        self.pool.run(job);
+        &self.y
+    }
+
+    /// Host-only expert FFN execution with zero GPU interaction (used for concurrent CPU-decode +
+    /// GPU-prefill overlap benchmarks and heterogeneous scheduling).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_host_layer(
+        &mut self,
+        x: &[f32],
+        sel: [i32; TOPK],
+        w: [f32; TOPK],
+        gu: usize,
+        gu_row: usize,
+        gu_ty: GuTy,
+        dn: usize,
+        dn_row: usize,
+        dn_ty: DnTy,
+        beta: f32,
+        lbeta: f32,
+    ) -> &[f32] {
+        assert_eq!(x.len(), E);
+        unsafe { quantize_q8k(x.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
+        let job = self.job(sel, w, gu, gu_row, gu_ty, dn, dn_row, dn_ty, beta, lbeta, Phase::Both);
+        self.pool.run(job);
+        &self.y
+    }
+}
+
+/// Standalone `Send` host-only MoE runner (zero HIP handles) so a background CPU thread can execute
+/// MoE decode layers out of host DRAM completely concurrently while the GPU runs prefill chunks!
+pub struct HostMoeWorker {
+    pool: Box<Pool>,
+    nthreads: usize,
+    xd: Vec<f32>,
+    xq: Vec<i8>,
+    xb: Vec<i16>,
+    act: Vec<f32>,
+    actd: Vec<f32>,
+    actq: Vec<i8>,
+    y: Vec<f32>,
+}
+
+impl HostMoeWorker {
+    pub fn new(nthreads: usize) -> Option<Self> {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
+            return None;
+        }
+        let nthreads = nthreads.clamp(1, 32);
+        let mut pool = Box::new(Pool::new(nthreads - 1));
+        pool.start();
+        Some(Self {
+            pool,
+            nthreads,
+            xd: vec![0.0; E / QK],
+            xq: vec![0; E],
+            xb: vec![0; E / 16],
+            act: vec![0.0; TOPK * FF],
+            actd: vec![0.0; TOPK * FF / QK8],
+            actq: vec![0; TOPK * FF],
+            y: vec![0.0; E],
+        })
+    }
+
+    pub fn nthreads(&self) -> usize { self.nthreads }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_layer(
+        &mut self,
+        x: &[f32],
+        sel: [i32; TOPK],
+        w: [f32; TOPK],
+        gu: &[u8],
+        gu_row: usize,
+        gu_ty: GuTy,
+        dn: &[u8],
+        dn_row: usize,
+        dn_ty: DnTy,
+        beta: f32,
+        lbeta: f32,
+    ) -> &[f32] {
+        assert_eq!(x.len(), E);
+        unsafe { quantize_q8k(x.as_ptr(), E / QK, self.xd.as_mut_ptr(), self.xq.as_mut_ptr(), self.xb.as_mut_ptr()) };
+        let job = Job {
+            gu: gu.as_ptr() as usize,
+            gu_row,
+            gu_ty,
+            dn: dn.as_ptr() as usize,
+            dn_row,
+            dn_ty,
+            sel,
+            w,
+            xd: self.xd.as_ptr() as usize,
+            xq: self.xq.as_ptr() as usize,
+            xb: self.xb.as_ptr() as usize,
+            act: self.act.as_ptr() as usize,
+            actd: self.actd.as_ptr() as usize,
+            actq: self.actq.as_ptr() as usize,
+            out: self.y.as_ptr() as usize,
+            beta,
+            lbeta,
+            nthreads: self.nthreads,
+            phase: Phase::Both,
+        };
         self.pool.run(job);
         &self.y
     }
@@ -1220,5 +1528,76 @@ mod tests {
                 assert!((deq - x[b * QK8 + i]).abs() <= ad[b] * 0.5 + 1e-6, "dequant error");
             }
         }
+    }
+
+    fn iq4xs_row(nb: usize, seed: &mut u64) -> Vec<u8> {
+        let mut v = vec![0u8; nb * GU_IQ4XS_BLOCK];
+        for b in 0..nb {
+            let off = b * GU_IQ4XS_BLOCK;
+            let d = 0.005 + 0.015 * rnd(seed).abs();
+            v[off..off + 2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+            for i in 2..GU_IQ4XS_BLOCK {
+                v[off + i] = (*seed & 0xFF) as u8;
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+        }
+        v
+    }
+
+    fn iq4nl_row(nb: usize, seed: &mut u64) -> Vec<u8> {
+        let mut v = vec![0u8; nb * DN_IQ4NL_BLOCK];
+        for b in 0..nb {
+            let off = b * DN_IQ4NL_BLOCK;
+            let d = 0.003 + 0.01 * rnd(seed).abs();
+            v[off..off + 2].copy_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+            for i in 2..DN_IQ4NL_BLOCK {
+                v[off + i] = (*seed & 0xFF) as u8;
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn iq4xs_matches_reference_including_min_i8() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let mut seed = 0x51a7_c0de_1234_5678u64;
+        let nb = E / QK;
+        let mut w = iq4xs_row(nb, &mut seed);
+        // Force worst-case nibble 0 (-127) and 15 (+113) paired with Q8_K activation -128
+        w[8] = 0x00;
+        w[9] = 0xFF;
+        let mut x: Vec<f32> = (0..nb * QK).map(|_| rnd(&mut seed) * 3.0).collect();
+        x[0] = 10.0; // forces xq[0] = -128 (peak)
+        x[1] = 10.0;
+        let mut xd = vec![0.0f32; nb];
+        let mut xq = vec![0i8; nb * QK];
+        let mut xb = vec![0i16; nb * 16];
+        quantize_q8k_ref(&x, &mut xd, &mut xq, &mut xb);
+        assert_eq!(xq[0], -128);
+        let want = row_iq4xs_q8k_ref(&w, nb, &xd, &xq);
+        let got = unsafe { row_iq4xs_q8k(w.as_ptr(), nb, xd.as_ptr(), xq.as_ptr()) };
+        let e = (want - got).abs() / want.abs().max(1e-6);
+        assert!(e < 1e-6, "iq4xs row: ref {want} simd {got} rel {e}");
+    }
+
+    #[test]
+    fn iq4nl_matches_reference() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let mut seed = 0x89ab_cdef_0123_4567u64;
+        let nb = FF / QK8;
+        let w = iq4nl_row(nb, &mut seed);
+        let x: Vec<f32> = (0..FF).map(|_| rnd(&mut seed) * 2.5).collect();
+        let mut ad = vec![0.0f32; nb];
+        let mut aq = vec![0i8; FF];
+        quantize_q8_0_ref(&x, &mut ad, &mut aq);
+        let want = row_iq4nl_q8_ref(&w, nb, &ad, &aq);
+        let got = unsafe { row_iq4nl_q8(w.as_ptr(), nb, ad.as_ptr(), aq.as_ptr()) };
+        let e = (want - got).abs() / want.abs().max(1e-6);
+        assert!(e < 1e-6, "iq4nl row: ref {want} simd {got} rel {e}");
     }
 }

@@ -1,6 +1,6 @@
 # Speculative decoding plan
 
-Status: planned, after the paged-KV foundation. Design first, then a greedy-exact implementation.
+Status: phase 1 (measurement via `inkling specprobe`), phase 2 (lossless prompt/n-gram lookup `--spec-lookup`), phase 4 (lossless deterministic rejection sampling), and phase 5 (paged batched-decode verification via `Engine::verify_batch_on` + exact 48-slot CS rollback via `k_spec_cs_restore` with deferred SWA page retirement) merged. Hidden-state-reusing early-pass LoopSpec remains future work.
 
 ## Constraints
 
