@@ -58,7 +58,7 @@ extern "C" __global__ void k_packed_kvprep_b(
     float * CS = (float *) __b4;
     const PackedKvPrepArgs & pa = *(const PackedKvPrepArgs *) __b5;
     const KvPrepArgs & a = pa.a;
-    const uint * PT = (const uint *) __b8;
+    const uint * ptab = (const uint *) __b8;
     const uint * META = (const uint *) __b9;
 
     __shared__ float red[4][8];
@@ -73,7 +73,7 @@ extern "C" __global__ void k_packed_kvprep_b(
     const int lt = (int) (t - st0);
     const uint pos = sp0 + (t - st0);
     const uint cs_base = seq * pa.cs_stride + a.cs_off;
-    const uint * pt = PT + pa.pt_base + seq * pa.pt_stride;
+    const uint * pt = ptab + pa.pt_base + seq * pa.pt_stride;
 
     const float tau = a.is_full ? 1.0f + a.log_alpha * log(max(1.0f, float(pos + 1) / a.log_floor)) : 1.0f;
     const float * qclip = (const float *) (PB + a.qclip_w);
@@ -208,13 +208,13 @@ extern "C" __global__ void k_attn_b_packed(
     float * A = (float *) __b2;
     kv_t * KV = (kv_t *) __b3;
     const PackedBAttnArgs & pa = *(const PackedBAttnArgs *) __b5;
-    const uint * PT = (const uint *) __b8;
+    const uint * ptab = (const uint *) __b8;
     const uint * META = (const uint *) __b9;
 
     const uint * qt = META + pa.qtiles_off + blockIdx.x * 4;
     const uint seq = qt[0], t0 = qt[1], pfirst = qt[2], nq = qt[3];
     PagedBRow pb;
-    pb.pt = PT + pa.pt_base + seq * pa.pt_stride;
+    pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
