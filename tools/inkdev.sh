@@ -41,6 +41,7 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
                               Run an integration test (e.g. paged_serve, scr_reloc, kvcache_disk_replay,
                               paged_batch, paged_disk_bitexact, dense_disk_bitexact, kv8_quality)
+  nobs-e2e [--port N]         Fast live nobs agent tool-calling smoke test against serve-paged --kv4
   check-all                   Full pre-commit gate: gen + build + unit + harness all + gate
 
 Benchmarking & debugging:
@@ -297,6 +298,31 @@ cmd_clean_gpu() {
   run_in_ink -- bash -c "pkill -9 -f 'target/release/(inkling|deps/)' 2>/dev/null || true; pkill -9 -f 'gemmtest/(iq4|paged|loopcd|attn)' 2>/dev/null || true; sleep 0.5; rocm-smi --showmeminfo vram 2>/dev/null || true"
 }
 
+cmd_nobs_e2e() {
+  local port=8090
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port) port="$2"; shift 2 ;;
+      *) echo "unknown nobs-e2e flag: $1" >&2; exit 2 ;;
+    esac
+  done
+  command -v nobs >/dev/null 2>&1 || { echo "[nobs-e2e] nobs binary not found on host" >&2; exit 1; }
+  local bin="$TARGET_DIR/release/inkling"
+  local tmpd; tmpd="$(mktemp -d /tmp/nobs-e2e.XXXXXX)"
+  trap "cmd_clean_gpu >/dev/null 2>&1 || true; rm -rf '$tmpd'" RETURN EXIT
+  docker exec -d "$CONTAINER" bash -lc "cd '$W_REPO' && INK_VRAM_RESERVE='$VRAM_RESERVE' INK_PAGE_SPLIT=0.45 '$bin' serve-paged -m '$MODEL' --kv4 --cpu-offload -c 16384 -b 4 --port '$port' --effort low >/tmp/nobs-e2e-server.log 2>&1"
+  for _ in $(seq 1 40); do
+    curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1 && break
+    sleep 0.5
+  done
+  curl -sf "http://127.0.0.1:$port/health" >/dev/null || { echo "[nobs-e2e] server failed to start" >&2; exit 1; }
+  (cd "$tmpd" && nobs --run -u --model local:Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf -p "Write fib.py with fib(n) returning the nth Fibonacci number, run python3 -c 'import fib; assert fib.fib(10)==55; print(\"OK\")', and reply with OK.")
+  local stats; stats="$(curl -sf "http://127.0.0.1:$port/stats")"
+  echo "[nobs-e2e] stats: $stats"
+  test -f "$tmpd/fib.py" || { echo "[nobs-e2e] FAIL: fib.py was not created" >&2; exit 1; }
+  python3 -c "import sys, json; s=json.loads(sys.argv[1]); assert s['completed']>=2 and s['cached_prefix_tokens']>0, s; print(f\"[nobs-e2e] PASS: {s['completed']} turns, cached={s['cached_prefix_tokens']}/{s['prompt_tokens']+s['cached_prefix_tokens']} tok\")" "$stats"
+}
+
 main() {
   if [[ $# -lt 1 ]]; then usage; exit 2; fi
   local cmd="$1"; shift
@@ -307,6 +333,7 @@ main() {
     harness) cmd_harness "$@" ;;
     gate) cmd_gate "$@" ;;
     test) cmd_test "$@" ;;
+    nobs-e2e) cmd_nobs_e2e "$@" ;;
     bench) cmd_bench "$@" ;;
     ab) cmd_ab "$@" ;;
     kmoepfq) cmd_kmoepfq "$@" ;;
