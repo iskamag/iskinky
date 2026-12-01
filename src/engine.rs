@@ -919,6 +919,8 @@ pub struct LoadOpts {
     pub streams: usize,
     /// optional Phase 3c page budget for multi-stream serving (`None` = fixed `streams * max_ctx`)
     pub page_budget: Option<crate::paged::PageBudget>,
+    /// extra VRAM bytes withheld from `page_budget` (e.g. for `--dspark` weights + draft KV)
+    pub extra_reserve_bytes: usize,
 }
 
 impl Default for LoadOpts {
@@ -930,6 +932,7 @@ impl Default for LoadOpts {
             sparse: crate::sparse::SparseCfg::default(),
             streams: 1,
             page_budget: None,
+            extra_reserve_bytes: 0,
         }
     }
 }
@@ -946,15 +949,15 @@ impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine {
         let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, sparse, streams, page_budget } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, sparse, streams, page_budget, extra_reserve_bytes } = o;
         let kv4 = kv4_in || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         // Hybrid KV4: 8 full-attention slots use WHT-KV4 while 40 SWA slots stay 8-bit (`--kv8`).
         let kv8 = kv8_in || kv4;
@@ -1248,7 +1251,7 @@ impl Engine {
                 let bdec_bytes = (bdec_stride * streams + streams * TOPK * 4 + 4) * 4;
                 let xq_bytes = (chunk * NH * HD + chunk * (NH * HD / 32) * 4).max(1 << 20);
                 let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + xq_bytes + tbl_bytes;
-                let avail = free.saturating_sub(act_headroom + reserve);
+                let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
                     Some(mib) => {
                         let want = mib << 20;
@@ -3112,6 +3115,7 @@ impl Engine {
         }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
         for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
+        self.dspark_reset(None);
     }
 
     /// Register per-position raw vision embeddings for stream `seq` (injected without `tok_norm` during prefill).
@@ -3197,6 +3201,7 @@ impl Engine {
     pub fn reset_stream(&self, seq: usize) {
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
         self.clear_embd_overrides(seq);
+        self.dspark_reset(Some(seq));
         if seq == 0 {
             self.tier_reset();
             if let Some(st) = self.sparse.borrow().as_ref() {

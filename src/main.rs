@@ -1709,12 +1709,20 @@ fn run_batch_paged(o: &Opts) {
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
+    // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
+    // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
+    let extra_reserve_bytes = if !o.dspark_path.is_empty() {
+        (460 << 20) + o.ctx * 1536
+    } else {
+        0
+    };
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
         kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
+        extra_reserve_bytes,
         ..Default::default()
     });
     set_loop_cd(&eng, o);
@@ -1800,12 +1808,20 @@ fn run_serve_paged_cli(o: &Opts) {
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
+    // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
+    // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
+    let extra_reserve_bytes = if !o.dspark_path.is_empty() {
+        (460 << 20) + o.ctx * 1536
+    } else {
+        0
+    };
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
         kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
+        extra_reserve_bytes,
         ..Default::default()
     });
     set_loop_cd(&eng, o);
