@@ -8,7 +8,7 @@
 //!   INK_KV8=1 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_serve -- --ignored --nocapture
 
-use inkling::engine::{BatchSample, Engine, LoadOpts, PackedSeg, HD, NKV, N_SLOT};
+use inkling::engine::{BatchSample, Engine, LoadOpts, PackedSeg, DEFAULT_LOOP_CD, HD, NKV, N_SLOT};
 use inkling::paged::{row_elems, PageBudget, KV_BLK};
 use inkling::sampler::Sampler;
 use inkling::serve::{PagedBatchEngine, SeqState, ServeReq};
@@ -148,6 +148,7 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         (0.0f32, 0usize, "plain"),
         (1e-30, 0, "--loop-cd 1e-30"),
         (1.0, 2, "--loop-cd 1 --loop-cd-pass 2"),
+        (DEFAULT_LOOP_CD, 0, "--loop-cd 0.35 (default)"),
     ];
     let mut plain_prefill_logits: Option<Vec<Vec<u32>>> = None;
     let mut plain_dec0_logits: Option<Vec<Vec<u32>>> = None;
@@ -252,9 +253,11 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
                 }
             }
             // On decode, BOTH real and contrast run the decode tail, so both no-op modes are bit-identical.
-            let base_d0 = plain_dec0_logits.as_ref().unwrap();
-            for s in 0..4 {
-                assert_bits_eq(&format!("{name} stream {s} decode0 identity vs plain"), &base_d0[s], &dec0[s]);
+            if alpha < 1e-20 || pass == 2 {
+                let base_d0 = plain_dec0_logits.as_ref().unwrap();
+                for s in 0..4 {
+                    assert_bits_eq(&format!("{name} stream {s} decode0 identity vs plain"), &base_d0[s], &dec0[s]);
+                }
             }
         } else {
             plain_prefill_logits = Some(got_logits.into_iter().map(|o| o.unwrap()).collect());
@@ -266,7 +269,8 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         }
         eprintln!("[paged_serve] packed_prefill {name} (kv8={kv8}): 4 streams BIT-EXACT");
     }
-    eng.loop_cd.set(0.0);
+    // Restore default --loop-cd (0.35) so Parts 2-4 exercise the production default end-to-end.
+    eng.loop_cd.set(DEFAULT_LOOP_CD);
     eng.loop_cd_pass.set(0);
 }
 
@@ -601,6 +605,7 @@ fn paged_serve_end_to_end() {
         },
     );
     assert!(eng.paged_decode());
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must default to DEFAULT_LOOP_CD");
     eng.assert_nope("paged_serve_end_to_end");
     let tk = Tokenizer::load(&eng.g);
 

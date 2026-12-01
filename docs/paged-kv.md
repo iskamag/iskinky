@@ -137,9 +137,9 @@ functions (resident floor, cold boundary, staging rounds, file offsets), `src/en
   `n_full * (ctx_pages - pool_pages) * page_bytes`), `kv_bytes()` adds the staging pool and the two cold
   tables, and `kv_disk_bytes(n)` is exactly the spilled pages. `tests/paged_disk_bitexact.rs` asserts all
   three against `pg_disk_layout()`.
-- **Refused:** `--kv-disk` with more than one stream, and a context so short that `hold` cannot round its
-  floor up to a split (that run stays fully resident and says so). `--loop-cd` and the batched decode
-  path stay refused while a tier is on.
+- **Refused:** `--kv-disk` with more than one stream (including `step_batch`), and a context so
+  short that `hold` cannot round its floor up to a split (that run stays fully resident and says so).
+  `--loop-cd` works with both disk tiers (fp16 and `--kv8`).
 
 SWA prefill runs page-direct: the table holds the window plus the chunk, so a chunk of `EXT` tokens
 does not wrap before its early queries read their keys. The dense scratch path is gone.
@@ -171,8 +171,8 @@ does not wrap before its early queries read their keys. The dense scratch path i
   `Engine::paged_finish_prefill` syncs both parity tables after the prompt and retires the chunk's
   own sliding-window pages.
 - Still gated while `INK_PAGED_KV` is set: `qcap` and `prune` (they also need the fp16 attention path,
-  `hatt`, which the ROCm port does not build); `--loop-cd` and the batched decode path (`step_batch`)
-  while a disk tier is on. `Session::resume` is refused. `kv_dump`, `kv_screen` and snapshot/restore
+  `hatt`, which the ROCm port does not build); the batched decode path (`step_batch`) while a disk
+  tier is on (`--kv-disk` is single-stream). `Session::resume` is refused. `kv_dump`, `kv_screen` and snapshot/restore
   read every layout and record width: the dump and screen through `Engine::kv_rows_bytes`, and the
   snapshot's page tables and allocator travel in a meta blob (`src/kvsnap.rs`) beside the raw
   sliding-window pages.
