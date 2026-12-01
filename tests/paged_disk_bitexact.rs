@@ -237,7 +237,7 @@ fn paged_disk_loop_cd_identity() {
     std::env::set_var("INK_PAGED_KV", "1");
     let kv8 = std::env::var("INK_KV8").is_ok();
     KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1, ..Default::default() });
     assert!(eng.paged_decode(), "this test is the paged path");
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let tk = Tokenizer::load(&eng.g);

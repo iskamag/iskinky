@@ -23,8 +23,17 @@ pub fn swa_pages(chunk: usize) -> usize { SWA_PAGES + chunk.div_ceil(KV_BLK) }
 /// first/last logical page a prefill chunk's queries read: full attention from its first position,
 /// sliding-window from the oldest key of the first query's window
 pub fn prefill_range(kind: usize, p0: usize, t: usize) -> (usize, usize) {
+    prefill_range_from(kind, p0, t, 0)
+}
+/// `prefill_range` with an optional key-position floor `min_kpos` (used during SWA bounded replay
+/// so unpopulated pages before `min_kpos` are never allocated or read).
+pub fn prefill_range_from(kind: usize, p0: usize, t: usize, min_kpos: usize) -> (usize, usize) {
     let end = p0 + t;
-    let lo = if kind == 0 { (p0 + 1).saturating_sub(EXT) / KV_BLK } else { p0 / KV_BLK };
+    let lo = if kind == 0 {
+        (p0 + 1).saturating_sub(EXT).max(min_kpos) / KV_BLK
+    } else {
+        p0 / KV_BLK
+    };
     (lo, (end - 1) / KV_BLK)
 }
 pub const SWA_SLOTS: usize = 40;
@@ -192,6 +201,9 @@ pub struct SeqSlot {
     pub last_page: [i64; 2],
     /// positions whose K/V rows are in the pool
     pub n_pos: usize,
+    /// oldest logical position whose SWA K/V row is populated (0 on normal runs; `r0` after
+    /// bounded SWA replay with `swa_replay < EXT` so decode & `--loop-cd` never read unmapped pages)
+    pub swa_min_kpos: usize,
     /// index into the conv-state pool: `cs` selects `[N_SLOT][NCH][3]` floats in `Engine::cs`
     pub cs: usize,
 }
@@ -355,7 +367,7 @@ impl PagedKv {
         let seqs = (0..n_seqs).map(|cs| SeqSlot {
             swa: PageTable::new(vec![INVALID; swa_table_len], swa_table_len as u32, cs * swa_table_len),
             full: PageTable::new(vec![INVALID; n_pages], 0, swa_table_len * n_seqs + cs * n_pages),
-            last_page: [-1, -1], n_pos: 0, cs,
+            last_page: [-1, -1], n_pos: 0, swa_min_kpos: 0, cs,
         }).collect();
         PagedKv { swa, full, kvb, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
     }
@@ -371,7 +383,7 @@ impl PagedKv {
     pub fn clear(&mut self) {
         self.swa.pages = PageFreelist::new(self.swa.n_pages);
         self.full.pages = PageFreelist::new(self.full.n_pages);
-        for s in &mut self.seqs { s.swa.clear(); s.full.clear(); s.last_page = [-1, -1]; s.n_pos = 0; }
+        for s in &mut self.seqs { s.swa.clear(); s.full.clear(); s.last_page = [-1, -1]; s.n_pos = 0; s.swa_min_kpos = 0; }
         self.freed = 0;
     }
 
@@ -384,6 +396,7 @@ impl PagedKv {
             self.seqs[seq].last_page[kind] = -1;
         }
         self.seqs[seq].n_pos = 0;
+        self.seqs[seq].swa_min_kpos = 0;
     }
 
     pub fn free_pages(&self, kind: usize) -> usize {
@@ -394,12 +407,10 @@ impl PagedKv {
     pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
         self.prefill_need_from(seq, kind, p0, t, 0)
     }
-
     /// Like `prefill_need`, clamping SWA (`kind == 0`) read-range lower bound to `min_kpos / KV_BLK`
     /// for bounded SWA replay so pages strictly before `min_kpos` are not counted or allocated.
     pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> usize {
-        let (mut lo, hi) = prefill_range(kind, p0, t);
-        if kind == 0 && min_kpos > 0 { lo = lo.max(min_kpos / KV_BLK); }
+        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
         (lo..=hi).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
     }
@@ -428,7 +439,10 @@ impl PagedKv {
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
     /// maps — its rows are then appended into the existing page.
     pub fn prepare_prefill(&mut self, seq: usize, kind: usize, p0: usize, t: usize) {
-        let copies = self.prepare_prefill_cow(seq, kind, p0, t);
+        self.prepare_prefill_from(seq, kind, p0, t, 0);
+    }
+    pub fn prepare_prefill_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) {
+        let copies = self.prepare_prefill_cow_from(seq, kind, p0, t, min_kpos);
         assert!(copies.is_empty(),
             "prepare_prefill cannot write to a shared page without COW copy; use prepare_prefill_cow");
     }
@@ -443,8 +457,7 @@ impl PagedKv {
     /// Like `prepare_prefill_cow`, clamping SWA (`kind == 0`) lower bound to `min_kpos / KV_BLK`
     /// during bounded SWA replay so unreferenced SWA pages below `min_kpos` are never allocated.
     pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> Vec<(u32, u32)> {
-        let (mut lo, hi) = prefill_range(kind, p0, t);
-        if kind == 0 && min_kpos > 0 { lo = lo.max(min_kpos / KV_BLK); }
+        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
         let write_lo = p0 / KV_BLK;
         let mut copies = Vec::new();
         for page in lo..=hi {

@@ -129,7 +129,11 @@ impl Buf {
         let mut s = self.shadow.borrow_mut();
         if s.is_none() {
             let mut p: *mut c_void = null_mut();
-            unsafe { chk(hipHostMalloc(&mut p, self.len.max(16), HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(shadow)") };
+            let n = self.len.max(16);
+            unsafe {
+                chk(hipHostMalloc(&mut p, n, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(shadow)");
+                std::ptr::write_bytes(p as *mut u8, 0, n);
+            }
             *s = Some(p);
         }
         s.unwrap()
@@ -173,6 +177,8 @@ impl Buf {
     }
     /// the device copy is up to date as far as the host is concerned
     pub fn cleared_down(&self) { self.dirty_down.set(false); }
+    /// mark the device copy newer than the host shadow (e.g. after `write_range`)
+    pub fn mark_dirty_down(&self) { self.dirty_down.set(true); }
     pub fn read_at<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
         let p = self.contents().as_ptr() as *const u8;
         unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }

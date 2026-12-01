@@ -150,7 +150,7 @@ __device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_
             #pragma unroll
             for (int c = 0; c < 2; c++) {
                 const uint kpg = kc + kp + 16 * c;
-                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (a.window == 0 || qp - kpg < a.window);
+                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (kpg >= min_kpos) && (a.window == 0 || qp - kpg < a.window);
                 float acc = s[h][c];
                 const uint dist = qp - kpg;
                 if (ok && dist < EXT) {
@@ -220,10 +220,10 @@ __device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_
     }
 }
 
-__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb) {
+__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
     const uint g = tgp.y, t0 = tgp.x * AQT;
     const uint nq = min((uint) AQT, a.T - t0);
-    k_attn_b_h_tile(PB, A, KV, a, g, t0, nq, a.p0 + t0, tid, pb);
+    k_attn_b_h_tile(PB, A, KV, a, g, t0, nq, a.p0 + t0, tid, pb, min_kpos);
 }
 
 __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {
