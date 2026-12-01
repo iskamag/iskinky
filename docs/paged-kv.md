@@ -101,8 +101,8 @@ are just pids in the same table, so the prefix/suffix cascade is unnecessary.
 
 ## Disk tier (`--kv-disk` with `INK_PAGED_KV=1`)
 
-`--kv-disk` was a dense-only, fp16-only dev feature: the dense rings kept the newest positions and the
-older keys were streamed from a file. The paged version tiers **full-attention pages**, the only K/V a
+`--kv-disk` on the dense rings keeps the newest positions in memory and streams the older keys from a
+file (fp16 or `--kv8` records). The paged version tiers **full-attention pages**, the only K/V a
 bounded window cannot rebuild (33 sliding-window pages stay resident); it works with fp16 and `--kv8`
 pages and is bit-identical to a fully resident paged run. `src/pgdisk.rs` holds the policy as pure
 functions (resident floor, cold boundary, staging rounds, file offsets), `src/engine.rs` the IO.
@@ -170,9 +170,12 @@ does not wrap before its early queries read their keys. The dense scratch path i
 - `Engine.paged` is allocated at load for the whole context; `paged_decode()` means the pool exists.
   `Engine::paged_finish_prefill` syncs both parity tables after the prompt and retires the chunk's
   own sliding-window pages.
-- Gated while `INK_PAGED_KV` is set: `qcap`, `prune`, `kv_dump`, `kv_screen`, `snapshot`/`restore`;
-  `--loop-cd` and the batched decode path (`step_batch`) while a disk tier is on. `Session::resume` is
-  refused.
+- Still gated while `INK_PAGED_KV` is set: `qcap` and `prune` (they also need the fp16 attention path,
+  `hatt`, which the ROCm port does not build); `--loop-cd` and the batched decode path (`step_batch`)
+  while a disk tier is on. `Session::resume` is refused. `kv_dump`, `kv_screen` and snapshot/restore
+  read every layout and record width: the dump and screen through `Engine::kv_rows_bytes`, and the
+  snapshot's page tables and allocator travel in a meta blob (`src/kvsnap.rs`) beside the raw
+  sliding-window pages.
 - `--kv8` pages are the same layout with `kv_t` = int8 rows: the page buffers are sized with `kvb`
   (1), `k_attn_paged_d` reads the row's in-row scale exactly as `k_attn_d` does, and every ingest,
   relocation and page copy is a whole-record byte copy.
@@ -249,6 +252,18 @@ a second prompt after a tiered decode (enter -> merge -> enter). `INK_KV8=1` run
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
       cargo test --release --test paged_disk_bitexact -- --ignored --nocapture
 
+`tests/dense_disk_bitexact.rs` is the same gate for the dense rings' tier (fp16 and `INK_KV8=1`), and
+`tests/kvrec_kernel.rs` checks the host record codec (`src/kvrec.rs`) against rows a real prefill wrote:
+an fp16 record round-trips through the `h16` conversion, a kv8 record's in-row scale covers its values,
+its low-bit parity is the code and re-quantising with that code reproduces the stored integers.
+
+`tests/devtools_kv.rs` runs `kv_dump` and `kv_screen` on the dense rings and on the page pool and
+compares them bit for bit (the layout flag of the child processes), also asserting every dumped row
+against `Engine::kv_rows_bytes`. `tests/paged_snapshot.rs` snapshots a 1100-token paged cache, reruns
+the same 96 decode steps after three restores (one of them from a snapshot taken after a restore) and
+compares every logit bit for bit; `INK_KV8=1` runs the 8-bit pages and `SNAP_STREAMS=2` adds two
+streams' tables.
+
 ## Phases
 
 1. **Phase 1** -- single-stream paged decode, bit-identical, opt-in. Merged.
@@ -261,10 +276,9 @@ a second prompt after a tiered decode (enter -> merge -> enter). `INK_KV8=1` run
 
 ## Blockers / gotchas
 
-- **`--kv8` with the *dense* disk tier** stays refused: that tier streams fp16 records position by
-  position and is fp16-only. The paged disk tier carries kv8 pages, because a page move is a byte copy.
-  The dev tools that read the fp16 cache fail closed under `--kv8`; `Session::resume` is
-  width-agnostic because it trusts the in-process cache.
+- **`--kv8` and the disk tiers.** Both carry kv8 records, because a record move (dense tier) and a
+  page move (paged tier) are whole-row byte copies. The K/V dev tools decode rows with
+  `src/kvrec.rs`; `Session::resume` is width-agnostic because it trusts the in-process cache.
 - `BatchEngine::try_new` asserts `eng.hgemm` (false on ROCm) and its `safe_mem_limit` returns the
   floor on HIP; write a separate paged path.
 - Memory with a 512 MiB reserve: the pools fit 16K fp16 single-stream at the default chunk; 32K
@@ -272,8 +286,8 @@ a second prompt after a tiered decode (enter -> merge -> enter). `INK_KV8=1` run
   prefill chunk (`SWA_PAGES + chunk/32` pages per sequence).
 - The page pool is sized for the whole configured context at load, so a paged run pays its full
   cache up front (dense grows on demand).
-- Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`) assume dense rings and must be
-  gated while paged.
+- `prune`/`qcap` assume dense rings and the fp16 attention path; `kv_dump`, `kv_screen` and
+  snapshot/restore cover both layouts and both record widths.
 - On Linux `F_NOCACHE` is zero; neither disk tier is actually uncached. Use `O_DIRECT`/`fadvise` for
   the paged disk cache (its reads are per-slot page blocks, so they are aligned and direct-IO friendly).
 - The paged disk tier's staging is one slot's pages, so the cold history of the eight full-attention

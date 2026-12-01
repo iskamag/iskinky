@@ -57,9 +57,9 @@ options:
                     where z_early is the same position's logits at the end of an early loop pass
                     (default off, A = 0.25-0.5 recommended; the prefill's first token is unaffected)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
-  --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
-                    temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
-                    tiers the full-attention pages (fp16 or --kv8) instead of the dense rings
+  --kv-disk         keep only half of the K/V cache in memory while generating (fp16 or --kv8); the older half lives
+                    in a temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
+                    tiers the full-attention pages instead of the dense rings
   --kv8             8-bit K/V cache: half the memory, lossy (kernels built with -DKV8; the default is fp16)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
@@ -692,8 +692,9 @@ fn main() {
             eng.reset(); eng.reserve(n + 1, false); eng.ensure_batch(n);
             eng.set_tokens(0, &pt);
             let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, n, false, false); cb.commit(); cb.waitUntilCompleted();
-            println!("last layer, {n} keys, last 48 queries x 24 heads: share of keys within a margin of the best score");
-            for (m, mean, worst) in eng.kv_screen(n, 48, &[8.0, 12.0, 17.0, 25.0]) {
+            let nq = 48.min(n);
+            println!("last layer, {n} keys, last {nq} queries x 24 heads: share of keys within a margin of the best score");
+            for (m, mean, worst) in eng.kv_screen(n, nq, &[8.0, 12.0, 17.0, 25.0]) {
                 println!("  within {m:4.0} logits (weight > e^-{m:.0}): mean {:6.2}% of keys, worst head {:6.2}%", mean * 100.0, worst * 100.0);
             }
         }
@@ -707,7 +708,8 @@ fn main() {
             let (swa, full) = eng.kv_dump(pt.len());
             std::fs::write(format!("{}.swa", o.reference), &swa).unwrap();
             std::fs::write(format!("{}.full", o.reference), &full).unwrap();
-            println!("{} tokens: sliding-window payload {:.1} MiB, full-attention payload {:.1} MiB", pt.len(), swa.len() as f64 / 1048576.0, full.len() as f64 / 1048576.0);
+            println!("{} tokens: sliding-window payload {:.1} MiB, full-attention payload {:.1} MiB ({} bytes per K or V row)",
+                     pt.len(), swa.len() as f64 / 1048576.0, full.len() as f64 / 1048576.0, engine::HD * if eng.kv8 { 1 } else { 2 });
         }
         "kpeak" => {
             let eng = Engine::load(&o.model, 4096);

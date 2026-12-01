@@ -11,8 +11,8 @@
 //! Memory safety: all temporary CPU buffers are bounded well under ~3.2 GiB even at 32K context.
 
 use crate::engine::{
-    slot_of, Engine, Prune, EXT, HD, LOOP_END, LOOP_START, NEXP, NH, NKV, N_PASS, N_PHYS, N_SLOT,
-    TOPK,
+    slot_of, Engine, KvSnapshot, Prune, EXT, HD, LOOP_END, LOOP_START, NEXP, NH, NKV, N_PASS, N_PHYS,
+    N_SLOT, TOPK,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -941,7 +941,7 @@ struct DecodeEval {
 
 fn run_reference_decode(
     eng: &Engine,
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     n: usize,
     first_tok: u32,
     d: usize,
@@ -974,7 +974,7 @@ fn run_reference_decode(
 
 fn eval_decode(
     eng: &Engine,
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     n: usize,
     ref_toks: &[u32],
     ref_logits: &[Vec<f32>],
@@ -1294,7 +1294,7 @@ fn compute_head_far_mean(bak: &KvFullBackup, fi: usize, g: usize, r0: usize, lut
 fn probe_heads(
     eng: &Engine,
     full_slots: &[FullSlotInfo],
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     bak: &KvFullBackup,
     n: usize,
     ref_toks: &[u32],
@@ -2001,7 +2001,7 @@ fn apply_swa_outer_quant(
 fn probe_rotquant(
     eng: &Engine,
     full_slots: &[FullSlotInfo],
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     bak: &KvFullBackup,
     n: usize,
     ref_toks: &[u32],
@@ -2339,7 +2339,7 @@ fn cluster_far_keys_2level(
 fn probe_centroid(
     eng: &Engine,
     full_slots: &[FullSlotInfo],
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     bak: &KvFullBackup,
     n: usize,
     ref_toks: &[u32],
@@ -2832,7 +2832,7 @@ fn score_pages_gqa(
 fn probe_sparse(
     eng: &Engine,
     full_slots: &[FullSlotInfo],
-    snap: &(Vec<u8>, Vec<u8>),
+    snap: &KvSnapshot,
     bak: &KvFullBackup,
     n: usize,
     ref_toks: &[u32],

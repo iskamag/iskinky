@@ -7,6 +7,7 @@ pub mod kv256k;
 pub mod kv_probe;
 pub mod kvrec;
 pub mod kv_share;
+pub mod kvsnap;
 pub mod metal;
 pub mod tier;
 pub mod multistream;

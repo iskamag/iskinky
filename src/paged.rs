@@ -56,6 +56,22 @@ impl PageFreelist {
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
+    /// the free page ids in the order allocations will take them (a snapshot's meta blob stores it)
+    pub fn free_ids(&self) -> impl Iterator<Item = u32> + '_ { self.free.iter().copied() }
+    /// rebuild an allocator from owner counts and a free list, e.g. a snapshot restore: every pid must
+    /// be owned or free exactly once, and the free order is kept
+    pub fn from_parts(n_pages: usize, refs: Vec<u32>, free: Vec<u32>) -> PageFreelist {
+        assert_eq!(refs.len(), n_pages, "owner counts of a {n_pages}-page pool");
+        assert_eq!(free.len(), n_pages - refs.iter().filter(|&&r| r > 0).count(),
+                   "snapshot free list does not complement its page tables");
+        let mut seen = vec![false; n_pages];
+        for &pid in &free {
+            assert!((pid as usize) < n_pages && refs[pid as usize] == 0 && !seen[pid as usize],
+                    "snapshot free list repeats or frees a live page");
+            seen[pid as usize] = true;
+        }
+        PageFreelist { n_pages, refs, free: free.into_iter().collect() }
+    }
     /// a fresh page has one owner
     pub fn alloc(&mut self) -> u32 {
         let pid = self.free.pop_front().expect("paged KV pool exhausted: no free page id");

@@ -69,11 +69,12 @@ pub fn fuse_mix() -> bool {
 }
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
-/// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
-/// stream the older part from a temporary file on every token (`--kv-disk`)
+/// process-wide default for `Engine::load`: keep only part of the K/V cache in memory while generating and
+/// stream the older part from a temporary file on every token (`--kv-disk`; fp16 or --kv8 records)
 pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// one position of one slot in the K/V file: K then V, 8 groups of 128 fp16 each
-const REC: usize = 2 * NKV * HD * 2;
+/// one position of one slot in the K/V file is K then V, 8 groups of HD values; its bytes are
+/// `REC_ELEMS * kvb` (2 per value in fp16, 1 with --kv8)
+const REC_ELEMS: usize = 2 * NKV * HD;
 /// disk-tier (`--kv-disk`) tuning: the smallest context that gets tiered, bytes per file read, reads in flight
 const TIER_MIN: usize = 512;
 const TIER_PIECE: usize = 4 << 20;
@@ -585,6 +586,18 @@ impl VecAlloc {
     }
 }
 
+/// `Engine::snapshot`: the conv state plus the part of the K/V cache a rerun of the decode steps
+/// needs (the sliding-window part). `kv` is raw records, so fp16 and kv8 share the format; on the
+/// paged path `meta` is the page-table/allocator blob `crate::kvsnap` defines, and on the dense rings
+/// it is empty.
+pub struct KvSnapshot { cs: Vec<u8>, kv: Vec<u8>, meta: Vec<u8> }
+impl KvSnapshot {
+    /// the paged page-table blob; empty for a dense snapshot
+    pub fn paged_meta(&self) -> &[u8] { &self.meta }
+    /// bytes of raw K/V records the snapshot holds (the sliding-window part)
+    pub fn payload_len(&self) -> usize { self.kv.len() }
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -878,7 +891,6 @@ impl Engine {
         };
         let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         let tier = if disk && !paged_mode {
-            assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let file = kv_file();
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: TIER_MIN,
@@ -1175,10 +1187,12 @@ impl Engine {
         if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
     }
     /// what the cache would hold in memory for `n` positions without the tier, bytes
+    /// bytes of one K/V record (one position of one slot, K then V)
+    fn rec(&self) -> usize { REC_ELEMS * self.kvb }
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
         if self.paged_decode() { return self.pg_exact_bytes(); }
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * self.rec()
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
@@ -1190,7 +1204,7 @@ impl Engine {
         if !t.on.get() { return 0; }
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
-        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * REC
+        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * self.rec()
     }
     /// (bytes read from the K/V file, time spent reading) since the engine was loaded
     pub fn tier_io(&self) -> (u64, std::time::Duration) {
@@ -1202,13 +1216,14 @@ impl Engine {
     fn tier_targets(&self, n: usize) -> (usize, usize, usize) {
         let c = self.kv_exact_bytes(n);
         // staging: two halves, each at least one split of the longest attention (see `step`)
-        let s = (((c / 16) >> 20).clamp(2, 32) << 20).max(2 * Self::split_kps(n) * REC);
+        let rec = self.rec();
+        let s = (((c / 16) >> 20).clamp(2, 32) << 20).max(2 * Self::split_kps(n) * rec);
         let hot = (c / 2).saturating_sub(s);
         ((n.min(EXT) * hot / c / 64 * 64).max(64), (n * hot / c / 64 * 64).max(64), s)
     }
     fn tier_foff(&self, kind: usize, i: usize, p: usize) -> u64 {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
+        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * self.rec()) as u64
     }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)
@@ -1221,15 +1236,15 @@ impl Engine {
         while p < b { let e = if kind == 0 { b.min((p / EXT + 1) * EXT) } else { b }; v.push((self.tier_foff(kind, i, p), e - p)); p = e; }
         v
     }
-    /// copy one position (16 rows of 128 fp16) between two cache buffers / between a cache buffer and a file record
-    unsafe fn rows_copy(src: *const u8, i: usize, cap_s: usize, idx_s: usize, dst: *mut u8, cap_d: usize, idx_d: usize) {
-        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap_s + idx_s) * HD * 2), dst.add(((i * 2 * NKV + r) * cap_d + idx_d) * HD * 2), HD * 2); }
+    /// copy one position (16 rows of HD values, `kvb` bytes each) between two cache buffers / between a cache buffer and a file record
+    unsafe fn rows_copy(w: usize, src: *const u8, i: usize, cap_s: usize, idx_s: usize, dst: *mut u8, cap_d: usize, idx_d: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap_s + idx_s) * w), dst.add(((i * 2 * NKV + r) * cap_d + idx_d) * w), w); }
     }
-    unsafe fn rows_to_rec(src: *const u8, i: usize, cap: usize, idx: usize, rec: *mut u8) {
-        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap + idx) * HD * 2), rec.add(r * HD * 2), HD * 2); }
+    unsafe fn rows_to_rec(w: usize, src: *const u8, i: usize, cap: usize, idx: usize, rec: *mut u8) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap + idx) * w), rec.add(r * w), w); }
     }
-    unsafe fn rec_to_rows(rec: *const u8, dst: *mut u8, i: usize, cap: usize, idx: usize) {
-        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(rec.add(r * HD * 2), dst.add(((i * 2 * NKV + r) * cap + idx) * HD * 2), HD * 2); }
+    unsafe fn rec_to_rows(w: usize, rec: *const u8, dst: *mut u8, i: usize, cap: usize, idx: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(rec.add(r * w), dst.add(((i * 2 * NKV + r) * cap + idx) * w), w); }
     }
     /// write positions [a, b) of every slot of a kind to the file; `idx(p)` is where position p sits in the kind's buffer now
     fn tier_write(&self, kind: usize, a: usize, b: usize, idx: impl Fn(usize) -> usize) {
@@ -1237,14 +1252,15 @@ impl Engine {
         let t = self.tier.as_ref().unwrap();
         let (buf, capc, nsl) = self.kind_bufs(kind);
         let (src, cap) = (buf.borrow().contents().as_ptr() as *const u8, capc.get());
-        let mut recs = vec![0u8; (b - a).min(2048) * REC];
+        let rec = self.rec();
+        let mut recs = vec![0u8; (b - a).min(2048) * rec];
         for i in 0..nsl {
             let mut p = a;
             while p < b {
                 let e = b.min(p + 2048);
-                for q in p..e { unsafe { Self::rows_to_rec(src, i, cap, idx(q), recs.as_mut_ptr().add((q - p) * REC)); } }
+                for q in p..e { unsafe { Self::rows_to_rec(HD * self.kvb, src, i, cap, idx(q), recs.as_mut_ptr().add((q - p) * rec)); } }
                 let mut o = 0;
-                for (off, n) in self.tier_pieces(kind, i, p, e) { t.file.write_all_at(&recs[o..o + n * REC], off).expect("write the K/V file"); o += n * REC; }
+                for (off, n) in self.tier_pieces(kind, i, p, e) { t.file.write_all_at(&recs[o..o + n * rec], off).expect("write the K/V file"); o += n * rec; }
                 p = e;
             }
         }
@@ -1303,10 +1319,10 @@ impl Engine {
             let cold = (lo + Self::split_kps(n + 1 - first) + 64).min(n);
             self.tier_write(kind, first.max(t.filed[kind].get()), cold, idx_old);
             t.filed[kind].set(cold.max(t.filed[kind].get()));
-            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * 2);
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * self.kvb);
             unsafe {
                 let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
-                for i in 0..nsl { for p in lo.max(first)..n { Self::rows_copy(src, i, old_cap, idx_old(p), dst, h, p % h); } }
+                for i in 0..nsl { for p in lo.max(first)..n { Self::rows_copy(HD * self.kvb, src, i, old_cap, idx_old(p), dst, h, p % h); } }
             }
             *buf.borrow_mut() = nb;
             capc.set(h);
@@ -1329,9 +1345,10 @@ impl Engine {
             let first = if kind == 0 { n.saturating_sub(EXT) } else { 0 };
             let cap = if kind == 0 { (n.min(EXT).div_ceil(64) * 64).clamp(KV_CAP0, EXT) } else { (n.div_ceil(64) * 64).clamp(KV_CAP0, self.max_ctx) };
             let idx_new = |p: usize| if kind == 0 { p % cap } else { p };
-            let nb = self.gpu.buffer(nsl * 2 * NKV * cap * HD * 2);
+            let nb = self.gpu.buffer(nsl * 2 * NKV * cap * HD * self.kvb);
             let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
-            let mut recs = vec![0u8; 2048 * REC];
+            let rec = self.rec();
+            let mut recs = vec![0u8; 2048 * rec];
             let rp = recs.as_mut_ptr();
             let cold_end = lo.max(first).min(n);
             for i in 0..nsl {
@@ -1340,12 +1357,12 @@ impl Engine {
                     let e = cold_end.min(p + 2048);
                     let mut o = 0;
                     let mut jobs: Vec<(u64, usize, *mut u8)> = Vec::new();
-                    for (off, k) in self.tier_pieces(kind, i, p, e) { jobs.push((off, k * REC, unsafe { rp.add(o) })); o += k * REC; }
+                    for (off, k) in self.tier_pieces(kind, i, p, e) { jobs.push((off, k * rec, unsafe { rp.add(o) })); o += k * rec; }
                     self.tier_read(&jobs);
-                    for q in p..e { unsafe { Self::rec_to_rows(rp.add((q - p) * REC), dst, i, cap, idx_new(q)); } }
+                    for q in p..e { unsafe { Self::rec_to_rows(HD * self.kvb, rp.add((q - p) * rec), dst, i, cap, idx_new(q)); } }
                     p = e;
                 }
-                for q in cold_end..n { unsafe { Self::rows_copy(src, i, h, q % h, dst, cap, idx_new(q)); } }
+                for q in cold_end..n { unsafe { Self::rows_copy(HD * self.kvb, src, i, h, q % h, dst, cap, idx_new(q)); } }
             }
             drop(recs);
             *buf.borrow_mut() = nb;
@@ -1363,7 +1380,7 @@ impl Engine {
         self.tier_wait();
         for kind in 0..2 {
             let (buf, capc, nsl) = self.kind_bufs(kind);
-            *buf.borrow_mut() = self.gpu.buffer(nsl * 2 * NKV * KV_CAP0 * HD * 2);
+            *buf.borrow_mut() = self.gpu.buffer(nsl * 2 * NKV * KV_CAP0 * HD * self.kvb);
             capc.set(KV_CAP0);
         }
         *t.stg.borrow_mut() = self.gpu.buffer(16384);
@@ -1388,10 +1405,10 @@ impl Engine {
             let (buf, capc, nsl) = self.kind_bufs(kind);
             let cap = capc.get();
             if h < cap + 64 { continue; }
-            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * 2);
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * self.kvb);
             unsafe {
                 let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
-                for i in 0..nsl { for p in t.lo[kind].get()..pos { Self::rows_copy(src, i, cap, p % cap, dst, h, p % h); } }
+                for i in 0..nsl { for p in t.lo[kind].get()..pos { Self::rows_copy(HD * self.kvb, src, i, cap, p % cap, dst, h, p % h); } }
             }
             *buf.borrow_mut() = nb;
             capc.set(h);
@@ -1428,7 +1445,8 @@ impl Engine {
         // The layer's keys are divided into splits exactly as without the tier (same kps from the window start); the file
         // supplies whole splits up to a boundary b that the hot ring also reaches, so every split sums the same keys in the
         // same order as the in-memory path and the results are bit-identical.
-        let half_recs = t.stg.borrow().length() / 2 / REC;
+        let rec = self.rec();
+        let half_recs = t.stg.borrow().length() / 2 / rec;
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
         let mut order: Vec<usize> = (0..LOOP_START).collect();
@@ -1447,7 +1465,7 @@ impl Engine {
                 while c < b {
                     if room < kps { round += 1; room = half_recs; }
                     let ns = (room / kps).min((b - c) / kps);
-                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + ns * kps, round, off: (half_recs - room) * REC, sp0: sp, ns, kps });
+                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + ns * kps, round, off: (half_recs - room) * rec, sp0: sp, ns, kps });
                     c += ns * kps; sp += ns; room -= ns * kps;
                 }
                 let nsplit = nk.div_ceil(kps);
@@ -1462,7 +1480,7 @@ impl Engine {
                     if room < (lo - c).min(64) { round += 1; room = half_recs; }
                     let n = room.min(lo - c);
                     let (kps, ns) = spl(n);
-                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + n, round, off: (half_recs - room) * REC, sp0: sp, ns, kps });
+                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + n, round, off: (half_recs - room) * rec, sp0: sp, ns, kps });
                     c += n; sp += ns; room -= n;
                 }
                 let (kps, ns) = spl(pos + 1 - lo);
@@ -1512,7 +1530,8 @@ impl Engine {
         let mut jobs = Vec::new();
         for c in plan.iter().filter(|c| c.round == round) {
             let mut o = c.off;
-            for (off, n) in self.tier_pieces(c.kind, c.i, c.c0, c.c1) { jobs.push((off, n * REC, unsafe { base.add(o) })); o += n * REC; }
+            let rec = self.rec();
+            for (off, n) in self.tier_pieces(c.kind, c.i, c.c0, c.c1) { jobs.push((off, n * rec, unsafe { base.add(o) })); o += n * rec; }
         }
         self.tier_read(&jobs);
         t.loaded.set(round);
@@ -1532,43 +1551,76 @@ impl Engine {
             ctx_pages: d.n_pages_max, page_bytes: d.page_bytes, per_half: d.per_half,
         })
     }
-    /// dev/test: the K and V bytes of one KV group's `HD` row of (slot, position) — from the page pool when
-    /// the page is resident, from the disk tier's file when it has been spilled. Raw record bytes (fp16:
-    /// HD halves; kv8: HD bytes with the scale in the first eight), so a difference is a real one.
-    pub fn kv_row_bytes(&self, slot: usize, pos: usize, g: usize) -> (Vec<u8>, Vec<u8>) {
-        let n = HD * self.kvb;
+    /// dev/test: raw bytes of one (slot, K|V, group) over the logical positions [p0, p1), in position
+    /// order. Reads through whichever layout holds the cache: the dense rings, the dense disk tier's
+    /// file, the page pool or the paged disk tier's file. A sliding-window slot holds one window.
+    pub fn kv_rows_bytes(&self, slot: usize, which: usize, g: usize, p0: usize, p1: usize) -> Vec<u8> {
+        assert!(slot < N_SLOT && which < 2 && g < NKV && p0 <= p1, "K/V row range");
+        let w = HD * self.kvb;
         let (swa, i) = self.slot_kind[slot];
-        let page = pos / crate::paged::KV_BLK;
-        let off = pos % crate::paged::KV_BLK;
-        {
-            let d = self.pgd();
-            if let Some(d) = d.as_ref() {
-                if !swa && d.on.get() && page < d.res_page.get() {
-                    // spilled: the file holds the page block the pool had
-                    let at = |which: usize| crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, i, page)
-                        + ((which * NKV + g) * crate::paged::KV_BLK + off) as u64 * n as u64;
-                    let mut k = vec![0u8; n];
-                    let mut v = vec![0u8; n];
-                    d.file.read_exact_at(&mut k, at(0)).expect("read the K/V file");
-                    d.file.read_exact_at(&mut v, at(1)).expect("read the K/V file");
-                    return (k, v);
-                }
-            }
-        }
-        let pg = self.paged.borrow();
-        if let Some(p) = pg.as_ref() {
+        let mut out = Vec::with_capacity((p1 - p0) * w);
+        if self.paged_decode() {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged cache without a pool");
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
-            let pid = table.entry(page);
-            assert_ne!(pid, crate::paged::INVALID, "page of position {pos} is not mapped");
-            let kb = class.row(pid, i, 0, g, off) * self.kvb;
-            let vb = class.row(pid, i, 1, g, off) * self.kvb;
-            return (class.buf.read_range::<u8>(kb, n), class.buf.read_range::<u8>(vb, n));
+            let dref = self.pgd();
+            let spilled = !swa && dref.as_ref().is_some_and(|d| d.on.get());
+            let res = dref.as_ref().map_or(0, |d| d.res_page.get());
+            let mut pos = p0;
+            while pos < p1 {
+                let page = pos / crate::paged::KV_BLK;
+                let off = pos % crate::paged::KV_BLK;
+                let end = (pos - off + crate::paged::KV_BLK).min(p1);
+                let n = end - pos;
+                if spilled && page < res {
+                    // spilled: the file holds the page block the pool had
+                    let d = dref.as_ref().unwrap();
+                    let at = crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, i, page)
+                        + ((which * NKV + g) * crate::paged::KV_BLK + off) as u64 * w as u64;
+                    let mut v = vec![0u8; n * w];
+                    d.file.read_exact_at(&mut v, at).expect("read the K/V file");
+                    out.extend_from_slice(&v);
+                } else {
+                    let idx = table.index_of(page);
+                    assert_eq!(table.page_of[idx], page as i64, "logical page {page} of slot {slot} is not mapped");
+                    let pid = table.entries[idx];
+                    out.extend_from_slice(&class.buf.read_range::<u8>(class.row(pid, i, which, g, off) * self.kvb, n * w));
+                }
+                pos = end;
+            }
+            return out;
         }
         let (kb, vb, cap) = self.kv_slot(slot);
         let buf = if swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
-        let idx = if swa { pos % cap as usize } else { pos };
-        (buf.read_range::<u8>((kb as usize + (g * cap as usize + idx) * HD) * self.kvb, n),
-         buf.read_range::<u8>((vb as usize + (g * cap as usize + idx) * HD) * self.kvb, n))
+        // with the dense tier, positions below the hot ring's start are in the file only
+        let kind = if swa { 0 } else { 1 };
+        let tiered = self.tier.as_ref().is_some_and(|t| t.on.get());
+        let lo = if tiered { self.tier.as_ref().unwrap().lo[kind].get().max(p0) } else { p0 };
+        let cold_end = lo.min(p1);
+        if cold_end > p0 {
+            let t = self.tier.as_ref().unwrap();
+            let at = (which * NKV + g) * w;
+            for (off, n) in self.tier_pieces(kind, i, p0, cold_end) {
+                let mut v = vec![0u8; n * self.rec()];
+                t.file.read_exact_at(&mut v, off).unwrap_or_else(|e| panic!("read the K/V file at {off} for kind {kind} slot {i} positions {p0}..{cold_end}: {e}"));
+                for r in 0..n { out.extend_from_slice(&v[r * self.rec() + at..r * self.rec() + at + w]); }
+            }
+        }
+        let base = (if which == 0 { kb } else { vb }) as usize + g * cap as usize * HD;
+        let mut pos = p0.max(lo);
+        assert!(pos >= p1 || p1 - pos <= cap as usize, "K/V row range wider than the hot ring ({cap} positions)");
+        while pos < p1 {
+            let idx = pos % cap as usize;
+            let run = (cap as usize - idx).min(p1 - pos);
+            out.extend_from_slice(&buf.read_range::<u8>((base + idx * HD) * self.kvb, run * w));
+            pos += run;
+        }
+        out
+    }
+    /// dev/test: the K and V bytes of one KV group's `HD` row of (slot, position). Raw record bytes
+    /// (fp16: HD halves; kv8: HD bytes with the scale in the first eight), so a difference is a real one.
+    pub fn kv_row_bytes(&self, slot: usize, pos: usize, g: usize) -> (Vec<u8>, Vec<u8>) {
+        (self.kv_rows_bytes(slot, 0, g, pos, pos + 1), self.kv_rows_bytes(slot, 1, g, pos, pos + 1))
     }
     /// `--kv-disk`'s answer for the paged cache: the pool a resident run would hold
     fn pg_exact_bytes(&self) -> usize {
@@ -1773,27 +1825,87 @@ impl Engine {
 
     // ======================================================================== dev: key eviction experiments
     pub fn qcap_alloc(&self, n: usize) {
+        assert!(self.hgemm, "query capture (qcap) needs the fp16 attention path (hatt); this build runs the fp32 path");
         self.assert_dense_kv("query capture (qcap)");
         let nf = self.slot_kind.iter().filter(|k| !k.0).count();
         *self.qcap.borrow_mut() = Some((self.gpu.buffer(nf * n * (NH * HD / 2 + NH) * 4), n));
     }
-    /// conv state and sliding-window rings, to rerun the same decode steps
-    pub fn snapshot(&self) -> (Vec<u8>, Vec<u8>) {
-        self.assert_dense_kv("the K/V snapshot");
-        let g = |b: &Buf| unsafe { std::slice::from_raw_parts(b.contents().as_ptr() as *const u8, b.length()).to_vec() };
-        (g(&self.cs), g(&self.kv_swa.borrow()))
+    /// conv state and sliding-window K/V, to rerun the same decode steps; every layout (dense or
+    /// paged, fp16 or kv8). A paged snapshot also carries its page-table meta blob (see `KvSnapshot`).
+    pub fn snapshot(&self) -> KvSnapshot {
+        assert!(!self.tier_on(), "the K/V snapshot needs the whole cache in memory (--kv-disk keeps part of it in a file)");
+        let cs = unsafe { std::slice::from_raw_parts(self.cs.contents().as_ptr() as *const u8, self.cs.length()).to_vec() };
+        let (kv, meta) = if self.paged_decode() {
+            self.paged_snapshot()
+        } else {
+            (self.kv_swa.borrow().read_range::<u8>(0, self.kv_swa.borrow().length()), Vec::new())
+        };
+        KvSnapshot { cs, kv, meta }
     }
-    pub fn restore(&self, s: &(Vec<u8>, Vec<u8>)) {
-        self.assert_dense_kv("the K/V snapshot");
-        unsafe {
-            std::ptr::copy_nonoverlapping(s.0.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.0.len());
-            std::ptr::copy_nonoverlapping(s.1.as_ptr(), self.kv_swa.borrow().contents().as_ptr() as *mut u8, s.1.len());
+    /// put a snapshot back. Like the dense snapshot, the full-attention rows below the snapshot's
+    /// position are not part of it: they must still be in the pool (nothing cleared it in between).
+    pub fn restore(&self, s: &KvSnapshot) {
+        assert!(!self.tier_on(), "the K/V snapshot needs the whole cache in memory (--kv-disk keeps part of it in a file)");
+        unsafe { std::ptr::copy_nonoverlapping(s.cs.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.cs.len()); }
+        if !self.paged_decode() {
+            assert!(s.meta.is_empty(), "a paged snapshot cannot be restored into the dense rings");
+            let kv = self.kv_swa.borrow();
+            assert_eq!(s.kv.len(), kv.length(), "dense K/V snapshot width");
+            unsafe { std::ptr::copy_nonoverlapping(s.kv.as_ptr(), kv.contents().as_ptr() as *mut u8, s.kv.len()); }
+            return;
         }
+        assert!(!s.meta.is_empty(), "a paged K/V snapshot carries the page-table meta blob");
+        let meta = crate::kvsnap::Meta::decode(&s.meta);
+        let pb = crate::paged::page_bytes(self.kvb);
+        let pids = {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().expect("paged restore without a page pool");
+            let pids = meta.apply(p);
+            assert_eq!(pids.len() * p.swa.n_slots * pb, s.kv.len(), "paged K/V snapshot payload width");
+            pids
+        };
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let mut at = 0;
+            for pid in pids {
+                for slot in 0..p.swa.n_slots {
+                    p.swa.buf.write_range((slot * p.swa.n_pages + pid as usize) * pb, &s.kv[at..at + pb]);
+                    at += pb;
+                }
+            }
+        }
+        // every restored entry, both step parities
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        for seq in 0..self.streams { self.paged_write_dirty(&e, seq, 0); self.paged_write_dirty(&e, seq, 1); }
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// the sliding-window pages of every stream as raw blocks, plus the page-table meta blob
+    fn paged_snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged snapshot without a page pool");
+        let meta = crate::kvsnap::capture(p);
+        let pb = crate::paged::page_bytes(self.kvb);
+        let mut kv = Vec::with_capacity(meta.page_count() * p.swa.n_slots * pb);
+        for s in &p.seqs {
+            for &pid in s.swa.entries.iter().filter(|&&pid| pid != crate::paged::INVALID) {
+                for slot in 0..p.swa.n_slots {
+                    kv.extend_from_slice(&p.swa.buf.read_range::<u8>((slot * p.swa.n_pages + pid as usize) * pb, pb));
+                }
+            }
+        }
+        (kv, meta.encode())
     }
     /// Score every far key (older than one window at context `n`) of the full-attention slots by the attention it received
     /// from a sample of the prompt's own queries, keep the best `keep` share per (slot, group) and optionally one summary
     /// key (mean of the evicted keys and values, score bias ln(count)). Returns (far keys, kept per group).
     pub fn prune_build(&self, n: usize, keep: f64, use_sum: bool, nq: usize, mode: &str) -> (usize, usize) {
+        assert!(self.hgemm, "key pruning needs the fp16 attention path and its query capture (hatt); this build runs the fp32 path");
         self.assert_dense_kv("key pruning");
         assert!(!self.kv8 && !self.tier_on() && n > EXT);
         let qc = self.qcap.borrow();
@@ -1867,34 +1979,32 @@ impl Engine {
         *self.prune.borrow_mut() = Some(Prune { bag, rows, r0, lastbias: ((r0 - f).max(1) as f32).ln(), use_sum: use_sum && r0 > f });
         (r0, f)
     }
-    /// dev: how peaked is full attention? After a prefill of `n` tokens (tail mode off) the arena still holds the last layer's
-    /// prepared queries. For the last `nq` query tokens and every head: how many of its keys score within `margin` logits of
-    /// the best one (keys further down contribute less than e^-margin of it). Relative bias is ignored (it only exists within
-    /// 1024 tokens). Returns per margin the mean fraction of keys that are within it, and the worst head's fraction.
+    /// dev: how peaked is full attention? After a prefill of `n` tokens in one chunk (tail mode off) the arena still
+    /// holds the last layer's prepared queries. For the last `nq` query tokens and every head: how many of its keys
+    /// score within `margin` logits of the best one (keys further down contribute less than e^-margin of it).
+    /// Relative bias is ignored (it only exists within 1024 tokens). Returns per margin the mean fraction of keys
+    /// that are within it, and the worst head's fraction. Reads the cache through `kv_rows_bytes`, so it covers
+    /// fp16 and kv8 records, the dense rings and the page pool alike.
     pub fn kv_screen(&self, n: usize, nq: usize, margins: &[f32]) -> Vec<(f32, f64, f64)> {
-        self.assert_dense_kv("kvscreen");
-        assert!(!self.kv8, "this dev tool reads the fp16 cache");
+        assert!(nq > 0 && nq <= n && n <= self.chunk, "kvscreen reads the prepared queries of one prefill chunk");
         let b = self.ba.get();
+        assert!(n <= b.cap, "kvscreen: the batch arena does not hold {n} token rows");
         let slot = N_PHYS - 1;
         assert!(!self.slot_kind[slot].0, "last layer is expected to be a full-attention layer");
-        let (kb, _, cap) = self.kv_slot(slot);
-        let h2f = |h: u16| -> f32 { let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
-            if e == 0 { sg * m * 2f32.powi(-24) } else { sg * (1.0 + m / 1024.0) * 2f32.powi(e - 15) } };
-        let kv = self.kv_full.borrow();
-        let kp = kv.contents().as_ptr() as *const u16;
-        let act = self.act.borrow();
-        let qp = unsafe { (act.contents().as_ptr() as *const u16).add(b.qp as usize * 2) };
-        let sink = unsafe { (act.contents().as_ptr() as *const f32).add(b.sink as usize) };
         let mut within = vec![(0.0f64, 0.0f64); margins.len()];
         let mut cnt = 0usize;
         for g in 0..NKV {
-            // keys of this group as f32
-            let keys: Vec<f32> = (0..n * HD).map(|i| h2f(unsafe { *kp.add(kb as usize + g * cap as usize * HD + i) })).collect();
+            let keys = crate::kvrec::rows_to_f32_vec(&self.kv_rows_bytes(slot, 0, g, 0, n), self.kvb, HD);
             for t in n - nq..n { for hh in 0..3 {
                 let h = g * 3 + hh;
-                let q: Vec<f32> = (0..HD).map(|d| h2f(unsafe { *qp.add((t * NH + h) * HD + d) })).collect();
-                let sc: Vec<f32> = (0..=t).map(|j| { let k = &keys[j * HD..(j + 1) * HD]; q.iter().zip(k).map(|(a, c)| a * c).sum::<f32>() }).collect();
-                let m = sc.iter().cloned().fold(unsafe { *sink.add(t * NH + h) }, f32::max);
+                let (q, sink) = self.prepared_q(t, h);
+                let sc: Vec<f32> = (0..=t).map(|j| {
+                    let k = &keys[j * HD..(j + 1) * HD];
+                    let mut a = [0f32; 8];
+                    for c in (0..HD).step_by(8) { for u in 0..8 { a[u] += q[c + u] * k[c + u]; } }
+                    a.iter().sum::<f32>()
+                }).collect();
+                let m = sc.iter().cloned().fold(sink, f32::max);
                 for (i, &mg) in margins.iter().enumerate() {
                     let f = sc.iter().filter(|&&x| x > m - mg).count() as f64 / sc.len() as f64;
                     within[i].0 += f; within[i].1 = within[i].1.max(f);
@@ -1904,20 +2014,34 @@ impl Engine {
         }
         margins.iter().zip(within).map(|(&m, (s, w))| (m, s / cnt as f64, w)).collect()
     }
-    /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window rings, full-attention rows)
+    /// dev: the prepared query vector of head `head` (0..NH) at arena row `t` of the last prefill chunk,
+    /// and that head's logit sink. Half rows on the fp16 attention path, f32 on the fallback.
+    pub fn prepared_q(&self, t: usize, head: usize) -> (Vec<f32>, f32) {
+        let b = self.ba.get();
+        assert!(t < b.cap && head < NH, "prepared query {t}/{head} outside the batch arena");
+        let act = self.act.borrow();
+        let base = act.contents().as_ptr();
+        let elem = (t * NH + head) * HD;
+        let q = if self.hgemm {
+            let p = unsafe { (base as *const u16).add(b.qp as usize * 2 + elem) };
+            (0..HD).map(|d| crate::kvrec::f16_to_f32(unsafe { *p.add(d) })).collect()
+        } else {
+            unsafe { std::slice::from_raw_parts((base as *const f32).add(b.qp as usize + elem), HD) }.to_vec()
+        };
+        let sink = unsafe { *((base as *const f32).add(b.sink as usize + t * NH + head)) };
+        (q, sink)
+    }
+    /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window, full-attention),
+    /// per slot, K then V, group by group, in position order. Every record width and layout.
     pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
-        self.assert_dense_kv("kvdump");
-        assert!(!self.kv8, "this dev tool reads the fp16 cache");
+        assert!(n <= self.kv_capacity(), "kvdump: {n} positions are not cached");
         let (mut swa, mut full) = (Vec::new(), Vec::new());
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
-            let (kb, vb, cap) = self.kv_slot(slot);
-            let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
-            let base = buf.contents().as_ptr() as *const u8;
-            let rows = if is_swa { n.min(EXT) } else { n };
-            for b in [kb, vb] { for g in 0..NKV {
-                let sl = unsafe { std::slice::from_raw_parts(base.add((b as usize + g * cap as usize * HD) * 2), rows * HD * 2) };
-                if is_swa { swa.extend_from_slice(sl); } else { full.extend_from_slice(sl); }
+            let p0 = if is_swa { n.saturating_sub(EXT) } else { 0 };
+            for which in 0..2 { for g in 0..NKV {
+                let rows = self.kv_rows_bytes(slot, which, g, p0, n);
+                if is_swa { swa.extend_from_slice(&rows); } else { full.extend_from_slice(&rows); }
             } }
         }
         (swa, full)
@@ -2928,7 +3052,7 @@ impl Engine {
             for (k, c) in chunks {
                 self.tier_load(cx, k);
                 let e = &cx.e;
-                let off = ((t.half.get() * (t.stg.borrow().length() / 2) + c.off) / 2) as u32;       // in fp16 elements
+                let off = ((t.half.get() * (t.stg.borrow().length() / 2) + c.off) / self.kvb) as u32;  // in cache elements
                 let a = AttnArgs { nkeys: (c.c1 - c.c0) as u32, first_pos: c.c0 as u32, ring: 0, idx0: c.c0 as u32, k_base: off, v_base: off + (NKV * HD) as u32,
                                    gstr: HD as u32, istr: (2 * NKV * HD) as u32, kps: c.kps as u32, nsplit: x.nsplit as u32, sp0: c.sp0 as u32, noown: 1, pad: 1, ..base };
                 e.buf(&t.stg.borrow(), 0, 3);
