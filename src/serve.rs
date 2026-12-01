@@ -2842,118 +2842,143 @@ impl<'a> PagedBatchEngine<'a> {
                     let slot = self.active[ai].slot;
                     let pos = self.active[ai].n_past;
                     let last_tok = *self.active[ai].output.last().unwrap();
-                    let (drafts, draft_dists) = if self.eng.dspark_is_synced(slot, pos) {
-                        let d_temp = self.active[ai].sample.temp;
+                    let (free_swa, free_full) = {
+                        let pg = self.eng.paged.borrow();
+                        let p = pg.as_ref().unwrap();
+                        (p.free_pages(0), p.free_pages(1))
+                    };
+                    let mut spec_res: Option<(Vec<u32>, usize, usize, usize, bool)> = None;
+                    if free_swa >= 2 && free_full >= 2 {
+                        let s = self.active[ai].sample;
                         let seed = self.active[ai].seed.wrapping_add(
                             (self.active[ai].output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
                         );
-                        self.eng.dspark_draft_block(slot, pos, last_tok, max_d, d_temp, seed)
-                    } else if self.spec.enabled() {
-                        let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
-                        hist.extend_from_slice(&self.active[ai].prompt);
-                        hist.extend_from_slice(&self.active[ai].output);
-                        (propose_ngram(&hist, self.spec, max_d), None)
-                    } else {
-                        (Vec::new(), None)
-                    };
-                    if !drafts.is_empty() {
-                        let mut vtoks = Vec::with_capacity(1 + drafts.len());
-                        vtoks.push(last_tok);
-                        vtoks.extend_from_slice(&drafts);
-
-                        // Ensure page pool has headroom for the speculative tail before verify.
-                        let (free_swa, free_full) = {
-                            let pg = self.eng.paged.borrow();
-                            let p = pg.as_ref().unwrap();
-                            (p.free_pages(0), p.free_pages(1))
-                        };
-                        if free_swa >= 2 && free_full >= 2 {
-                            let am = self.eng.verify_batch_on(slot, pos, &vtoks);
-                            let (emitted, n_acc, n_commit) = if self.active[ai].sample.temp <= 0.0 {
+                        if !self.eng.dspark_is_synced(slot, pos) && self.spec.loop_enabled() {
+                            let k_draft = self.spec.loop_draft.min(max_d);
+                            let mut draft_smp = if s.temp <= 0.0 {
+                                None
+                            } else {
+                                Some(Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed ^ 0x517C_C1B7))
+                            };
+                            let (drafts, draft_dists, am) = self.eng.spec_loop_round_on(
+                                slot, pos, last_tok, k_draft, self.spec.loop_mode, draft_smp.as_mut(),
+                            );
+                            let ntok = drafts.len() + 1;
+                            let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
                                 verify_greedy(&drafts, &am)
                             } else {
-                                let s = self.active[ai].sample;
-                                let seed = self.active[ai].seed.wrapping_add(
-                                    (self.active[ai].output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                                );
                                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
-                                let lgs: Vec<Vec<f32>> = (0..vtoks.len()).map(|b| self.eng.batch_logits(b)).collect();
+                                let lgs: Vec<Vec<f32>> = (0..ntok).map(|b| self.eng.batch_logits(b)).collect();
                                 let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
-                                if let Some(ref dists) = draft_dists {
-                                    verify_rejection_stochastic(&drafts, dists, &refs, &mut smp)
+                                verify_rejection_stochastic(&drafts, draft_dists.as_ref().unwrap(), &refs, &mut smp)
+                            };
+                            spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
+                        } else {
+                            let (drafts, draft_dists) = if self.eng.dspark_is_synced(slot, pos) {
+                                self.eng.dspark_draft_block(slot, pos, last_tok, max_d, s.temp, seed)
+                            } else if self.spec.max_draft > 0 {
+                                let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
+                                hist.extend_from_slice(&self.active[ai].prompt);
+                                hist.extend_from_slice(&self.active[ai].output);
+                                (propose_ngram(&hist, self.spec, max_d), None)
+                            } else {
+                                (Vec::new(), None)
+                            };
+                            if !drafts.is_empty() {
+                                let mut vtoks = Vec::with_capacity(1 + drafts.len());
+                                vtoks.push(last_tok);
+                                vtoks.extend_from_slice(&drafts);
+                                let am = self.eng.verify_batch_on(slot, pos, &vtoks);
+                                let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
+                                    verify_greedy(&drafts, &am)
                                 } else {
-                                    verify_rejection_deterministic(&drafts, &refs, &mut smp)
-                                }
-                            };
-                            self.eng.commit_verify_on(slot, pos, n_commit, vtoks.len());
-
-                            self.stats.spec.verify_rounds += 1;
-                            self.stats.spec.draft_proposed += drafts.len();
-                            self.stats.spec.draft_accepted += n_acc;
-
-                            let mut ev = StepEvent {
-                                did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
-                                emitted: Vec::with_capacity(emitted.len()), finished: Vec::new(),
-                            };
-                            let mut finished = false;
-                            let mut pushed = 0usize;
-                            let mut budget_hit = false;
-                            let new_n_past = pos + n_commit;
-                            {
-                                let a = &mut self.active[ai];
-                                a.n_past = new_n_past;
-                                a.needs_cow_tail = false;
-                                for &tok in &emitted {
-                                    a.output.push(tok);
-                                    if let Some(tb) = a.thinking_budget.as_mut() {
-                                        if tb.observe(tok) { budget_hit = true; }
+                                    let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
+                                    let lgs: Vec<Vec<f32>> = (0..vtoks.len()).map(|b| self.eng.batch_logits(b)).collect();
+                                    let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
+                                    if let Some(ref dists) = draft_dists {
+                                        verify_rejection_stochastic(&drafts, dists, &refs, &mut smp)
+                                    } else {
+                                        verify_rejection_deterministic(&drafts, &refs, &mut smp)
                                     }
-                                    ev.emitted.push((a.id, tok));
-                                    pushed += 1;
-                                    let hit_eos = a.eos == Some(tok);
-                                    if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
-                                        a.state = SeqState::Done;
-                                        finished = true;
-                                        break;
-                                    }
-                                }
-                                if !finished {
-                                    let pending = *a.output.last().unwrap();
-                                    self.eng.set_tokens_on(slot, a.n_past, &[pending]);
-                                }
+                                };
+                                spec_res = Some((emitted, drafts.len(), n_acc, n_commit, false));
                             }
-                            if !finished && budget_hit {
-                                finished = self.maybe_force_close_thinking(ai, &mut ev);
-                            }
-                            self.stats.spec.verify_emitted += pushed;
-                            if finished {
-                                let a = self.active.remove(ai);
-                                if self.prefix_sharing
-                                    && a.swa_min_kpos == 0
-                                    && a.n_past > a.prompt.len()
-                                    && a.n_past >= KV_BLK
-                                    && a.prompt.len() + a.output.len() == a.n_past + 1
-                                {
-                                    let mut full_toks = Vec::with_capacity(a.n_past);
-                                    full_toks.extend_from_slice(&a.prompt);
-                                    full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                                    self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
-                                }
-                                self.eng.reset_stream(a.slot);
-                                self.free_slots.push_back(a.slot);
-                                ev.finished.push(a.id);
-                                self.done.insert(a.id, SeqOutcome {
-                                    id: a.id, state: SeqState::Done, tokens: a.output,
-                                    prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
-                                });
-                                self.stats.completed += 1;
-                            }
-                            self.stats.gen_tokens += pushed;
-                            self.stats.decode_steps += 1;
-                            self.stats.peak_batch = self.stats.peak_batch.max(1);
-                            self.stats.gen_time += t0.elapsed();
-                            return ev;
                         }
+                    }
+                    if let Some((emitted, n_prop, n_acc, n_commit, is_loop)) = spec_res {
+                        let ntok = n_prop + 1;
+                        if is_loop {
+                            self.eng.commit_spec_loop_on(slot, pos, n_commit, ntok, self.spec.loop_mode);
+                        } else {
+                            self.eng.commit_verify_on(slot, pos, n_commit, ntok);
+                        }
+
+                        self.stats.spec.verify_rounds += 1;
+                        self.stats.spec.draft_proposed += n_prop;
+                        self.stats.spec.draft_accepted += n_acc;
+
+                        let mut ev = StepEvent {
+                            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
+                            emitted: Vec::with_capacity(emitted.len()), finished: Vec::new(),
+                        };
+                        let mut finished = false;
+                        let mut pushed = 0usize;
+                        let mut budget_hit = false;
+                        let new_n_past = pos + n_commit;
+                        {
+                            let a = &mut self.active[ai];
+                            a.n_past = new_n_past;
+                            a.needs_cow_tail = false;
+                            for &tok in &emitted {
+                                a.output.push(tok);
+                                if let Some(tb) = a.thinking_budget.as_mut() {
+                                    if tb.observe(tok) { budget_hit = true; }
+                                }
+                                ev.emitted.push((a.id, tok));
+                                pushed += 1;
+                                let hit_eos = a.eos == Some(tok);
+                                if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                                    a.state = SeqState::Done;
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                            if !finished {
+                                let pending = *a.output.last().unwrap();
+                                self.eng.set_tokens_on(slot, a.n_past, &[pending]);
+                            }
+                        }
+                        if !finished && budget_hit {
+                            finished = self.maybe_force_close_thinking(ai, &mut ev);
+                        }
+                        self.stats.spec.verify_emitted += pushed;
+                        if finished {
+                            let a = self.active.remove(ai);
+                            if self.prefix_sharing
+                                && a.swa_min_kpos == 0
+                                && a.n_past > a.prompt.len()
+                                && a.n_past >= KV_BLK
+                                && a.prompt.len() + a.output.len() == a.n_past + 1
+                            {
+                                let mut full_toks = Vec::with_capacity(a.n_past);
+                                full_toks.extend_from_slice(&a.prompt);
+                                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                            }
+                            self.eng.reset_stream(a.slot);
+                            self.free_slots.push_back(a.slot);
+                            ev.finished.push(a.id);
+                            self.done.insert(a.id, SeqOutcome {
+                                id: a.id, state: SeqState::Done, tokens: a.output,
+                                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                            });
+                            self.stats.completed += 1;
+                        }
+                        self.stats.gen_tokens += pushed;
+                        self.stats.decode_steps += 1;
+                        self.stats.peak_batch = self.stats.peak_batch.max(1);
+                        self.stats.gen_time += t0.elapsed();
+                        return ev;
                     }
                     self.stats.spec.fallback_steps += 1;
                 }

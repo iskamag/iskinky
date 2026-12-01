@@ -14,7 +14,7 @@
 #ifndef INKLING_HIP_SPEC_INCLUDED
 #define INKLING_HIP_SPEC_INCLUDED
 
-#define SPEC_MAX_T 4u
+#define SPEC_MAX_T 8u
 #define SPEC_N_SLOT 48u
 #define SPEC_NCH (2u * NKV * HD + 2u * E)
 
@@ -176,7 +176,14 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
 
     for (uint b = 0; b < a.ntok; b++) {
         float * Ab = A + (ulong) b * a.tstride;
-        const float y = Ab[a.in_off + row];
+        float y;
+        if (a.pad0 != 0u) {
+            const float * dp = A + a.pad0 + (ulong) b * (TOPK * E) + row;
+            y = ((dp[0 * E] + dp[1 * E]) + (dp[2 * E] + dp[3 * E]))
+              + ((dp[4 * E] + dp[5 * E]) + (dp[6 * E] + dp[7 * E]));
+        } else {
+            y = Ab[a.in_off + row];
+        }
         if (a.save_hist) {
             HIST[((ulong) a.hist_slot * SPEC_MAX_T + b) * SPEC_NCH + a.hist_ch_off + row] = y;
         }
@@ -193,6 +200,21 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
 struct SpecCsRestoreArgs {
     uint cs_base, acc, n_total, pad;
 };
+
+struct CopyF32Args {
+    uint src_off, dst_off, n, pad;
+};
+
+// Generic device-to-device float slice copy: dst[dst_off + i] = src[src_off + i].
+// Grid = ((n + 255) / 256, 1, 1), block = 256. Slot 2 = dst, 5 = CopyF32Args, 8 = src.
+extern "C" __global__ void k_copy_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                      void * __b6, void * __b7, void * __b8) {
+    float * dst = (float *) __b2;
+    const float * src = (const float *) __b8;
+    const CopyF32Args & a = *(const CopyF32Args *) __b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < a.n) dst[a.dst_off + i] = src[a.src_off + i];
+}
 
 // Restore all 48 slots' 3-tap conv state to exact position (pos0 + acc) from cs_pre + HIST[0..acc).
 // Grid = ((N_SLOT * NCH + 255) / 256, 1, 1), block = 256.

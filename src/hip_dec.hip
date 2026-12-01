@@ -825,6 +825,7 @@ extern "C" __global__ void k_loopcd_kv(void * __b0, void * __b1, void * __b2, vo
 // dotted against every token assigned to that expert); the down twin is per token because its
 // top-k-weighted sum runs in routing-slot order, which an expert order would reassociate.
 #define MVB_NT 4             // sequences per dispatch: the batch decode path's stream limit
+#define MVB_MAX_NT 8         // max tokens per verify dispatch (block-8 speculative verification)
 #define MVB_CTR_STRIDE 64    // counter slots per token in `Engine::ctr`
 
 struct MvBArgs { MvArgs a; uint ntok, tstride, cs_stride, pad; };
@@ -1199,13 +1200,14 @@ extern "C" __global__ void k_mv_quant_b(void * __b0, void * __b1, void * __b2, v
     const float v = A[(ulong)t * a.tstride + a.in_off[s] + (b << 5) + lane];
     const float mx = simd_max(fabsf(v));
     const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
-    signed char * xq = (signed char *)(A + a.xq_off) + (ulong)(s * MVB_NT + t) * XQ_MAX;
-    float * xd = A + a.xd_off + (ulong)(s * MVB_NT + t) * (XQ_MAX / 32);
+    signed char * xq = (signed char *)(A + a.xq_off) + (ulong)(s * MVB_MAX_NT + t) * XQ_MAX;
+    float * xd = A + a.xd_off + (ulong)(s * MVB_MAX_NT + t) * (XQ_MAX / 32);
     if (lane == 0) xd[b] = mx > 0.0f ? (mx / 127.0f) : 0.0f;
     xq[(b << 5) + lane] = (signed char) min(max(__float2int_rn(v * inv), -127), 127);
 }
 
-extern "C" __global__ void k_mv_q8_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+template <int NT>
+__device__ __forceinline__ void k_mv_q8_b_impl(void * __b0, void * __b1, void * __b2, void * __b4, void * __b5) {
     const uchar * W = (const uchar *)__b0;
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;
@@ -1227,10 +1229,10 @@ extern "C" __global__ void k_mv_q8_b(void * __b0, void * __b1, void * __b2, void
     const uchar * wp = W + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong)row * S.row_bytes;
     const uint nb = S.K >> 5;
     const uint qslot = S.pad0;
-    const signed char * xq_s = (const signed char *)(A + Q.xq_off) + (ulong)(qslot * MVB_NT) * XQ_MAX;
-    const float * xd_s = A + Q.xd_off + (ulong)(qslot * MVB_NT) * (XQ_MAX / 32);
+    const signed char * xq_s = (const signed char *)(A + Q.xq_off) + (ulong)(qslot * MVB_MAX_NT) * XQ_MAX;
+    const float * xd_s = A + Q.xd_off + (ulong)(qslot * MVB_MAX_NT) * (XQ_MAX / 32);
 
-    float acc[MVB_NT] = {};
+    float acc[NT] = {};
     #pragma unroll 2
     for (uint b = lane; b < nb; b += 32) {
         const uchar * blk = wp + b * 34;
@@ -1244,7 +1246,7 @@ extern "C" __global__ void k_mv_q8_b(void * __b0, void * __b1, void * __b2, void
         const int w6 = *(const int *)(blk + 26);
         const int w7 = *(const int *)(blk + 30);
         #pragma unroll
-        for (uint t = 0; t < MVB_NT; t++) {
+        for (uint t = 0; t < NT; t++) {
             if (t >= nt) break;
             const signed char * xb = xq_s + (ulong)t * XQ_MAX + (b << 5);
             int isum = 0;
@@ -1268,7 +1270,16 @@ extern "C" __global__ void k_mv_q8_b(void * __b0, void * __b1, void * __b2, void
     }
 }
 
-extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+extern "C" __global__ void k_mv_q8_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_mv_q8_b_impl<4>(__b0, __b1, __b2, __b4, __b5);
+}
+
+extern "C" __global__ void k_mv_q8_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_mv_q8_b_impl<8>(__b0, __b1, __b2, __b4, __b5);
+}
+
+template <int NT>
+__device__ __forceinline__ void k_mv_loopcd_q8_b_impl(void * __b0, void * __b2, void * __b5) {
     const uchar * W = (const uchar *)__b0;
     float * A = (float *)__b2;
     const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
@@ -1281,11 +1292,11 @@ extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b
     const uchar * wp = W + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong)row * S.row_bytes;
     const uint nb = S.K >> 5;
     const signed char * xq0_s = (const signed char *)(A + a.pad[0]);
-    const signed char * xq1_s = xq0_s + (ulong)MVB_NT * XQ_MAX;
+    const signed char * xq1_s = xq0_s + (ulong)MVB_MAX_NT * XQ_MAX;
     const float * xd0_s = A + a.pad[1];
-    const float * xd1_s = xd0_s + (ulong)MVB_NT * (XQ_MAX / 32);
+    const float * xd1_s = xd0_s + (ulong)MVB_MAX_NT * (XQ_MAX / 32);
 
-    float acc0[MVB_NT] = {}, acc1[MVB_NT] = {};
+    float acc0[NT] = {}, acc1[NT] = {};
     #pragma unroll 2
     for (uint b = lane; b < nb; b += 32) {
         const uchar * blk = wp + b * 34;
@@ -1299,7 +1310,7 @@ extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b
         const int w6 = *(const int *)(blk + 26);
         const int w7 = *(const int *)(blk + 30);
         #pragma unroll
-        for (uint t = 0; t < MVB_NT; t++) {
+        for (uint t = 0; t < NT; t++) {
             if (t >= nt) break;
             const signed char * xb0 = xq0_s + (ulong)t * XQ_MAX + (b << 5);
             const signed char * xb1 = xq1_s + (ulong)t * XQ_MAX + (b << 5);
@@ -1335,9 +1346,18 @@ extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b
     }
 }
 
+extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_mv_loopcd_q8_b_impl<4>(__b0, __b2, __b5);
+}
+
+extern "C" __global__ void k_mv_loopcd_q8_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_mv_loopcd_q8_b_impl<8>(__b0, __b2, __b5);
+}
+
 // Zero-LDS batched F16 segmented matvec (router + loop controller down): NR=1 row/wave, 4 rows/WG,
 // no xq/xd LDS, handles optional fused per-token router top-k (`args.post == 1`).
-extern "C" __global__ void k_mv_f16_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+template <int NT>
+__device__ __forceinline__ void k_mv_f16_b_impl(void * __b1, void * __b2, void * __b5, void * __b7) {
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;
     const MvBArgs & B = *(const MvBArgs *)__b5;
@@ -1354,12 +1374,12 @@ extern "C" __global__ void k_mv_f16_b(void * __b0, void * __b1, void * __b2, voi
     const uint row = (tg - S.tg_start) * 4u + sg;
     if (row < S.nrows) {
         const uchar * wp = PB + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong)row * S.row_bytes;
-        float lo[MVB_NT] = {}, hi[MVB_NT] = {};
+        float lo[NT] = {}, hi[NT] = {};
         #pragma unroll 2
         for (uint i = lane * 8; i < S.K; i += 256) {
             const v4u w = *(const v4u *)(wp + 2 * i);
             #pragma unroll
-            for (uint t = 0; t < MVB_NT; t++) {
+            for (uint t = 0; t < NT; t++) {
                 if (t >= nt) break;
                 const float * x = A + (ulong)t * B.tstride + S.in_off + i;
                 lo[t] = d_fdot2(as_type<v2h>(w.x), mk_v2h(*(const v2f *)(x + 0)), lo[t]);
@@ -1377,6 +1397,14 @@ extern "C" __global__ void k_mv_f16_b(void * __b0, void * __b1, void * __b2, voi
         for (uint t = 0; t < nt; t++)
             topk_sg(A + (ulong)t * B.tstride, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
     }
+}
+
+extern "C" __global__ void k_mv_f16_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+    k_mv_f16_b_impl<4>(__b1, __b2, __b5, __b7);
+}
+
+extern "C" __global__ void k_mv_f16_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+    k_mv_f16_b_impl<8>(__b1, __b2, __b5, __b7);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1486,7 +1514,8 @@ __device__ __forceinline__ void dot_q4k_ab(const uchar * const * wp, int nb, con
     }
 }
 
-extern "C" __global__ void k_moe_gu_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+template <int NT>
+__device__ __forceinline__ void k_moe_gu_b_impl(void * __b2, void * __b5) {
     float * A = (float *)__b2;
     MoeBArgs & B = *(MoeBArgs *)__b5;
     const MoeArgs & a = B.a;
@@ -1507,12 +1536,12 @@ extern "C" __global__ void k_moe_gu_b(void * __b0, void * __b1, void * __b2, voi
         wp[GU_COLS + c] = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
     }
     const uint * as = (const uint *)(A + B.as_off) + as0;
-    const float * xs[MVB_NT];
+    const float * xs[NT];
     #pragma unroll
-    for (int t = 0; t < MVB_NT; t++) if (t < cnt) xs[t] = A + a.x_off + (as[t] / TOPK) * B.tstride;
-    float acc[MVB_NT][2 * GU_COLS] = {};
-    if (a.gu_type == 23) dot_iq4xs_ab<2 * GU_COLS, MVB_NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
-    else dot_q4k_ab<2 * GU_COLS, MVB_NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
+    for (int t = 0; t < NT; t++) if (t < cnt) xs[t] = A + a.x_off + (as[t] / TOPK) * B.tstride;
+    float acc[NT][2 * GU_COLS] = {};
+    if (a.gu_type == 23) dot_iq4xs_ab<2 * GU_COLS, NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
+    else dot_q4k_ab<2 * GU_COLS, NT, 2 * GU_COLS>(wp, E / 256, xs, lane, cnt, acc);
     #pragma unroll
     for (int c = 0; c < GU_COLS; c++) {
         if (i0 + c >= FF) continue;
@@ -1526,38 +1555,271 @@ extern "C" __global__ void k_moe_gu_b(void * __b0, void * __b1, void * __b2, voi
     }
 }
 
-// routing tile list of one batched decode step: the T x TOPK assignments sorted by expert, so the
-// gate+up twin fetches each selected expert's rows once. One thread; 32 assignments at T = 4.
+extern "C" __global__ void k_moe_gu_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_gu_b_impl<4>(__b2, __b5);
+}
+
+extern "C" __global__ void k_moe_gu_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_gu_b_impl<8>(__b2, __b5);
+}
+
+// Routing tile list of one batched decode/verify step: 128-thread parallel LDS histogram + wave scan
+// grouping all (T x TOPK <= 64) assignments by expert ID 0..NEXP-1.
 extern "C" __global__ void k_moe_tiles_dec_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *)__b2;
     const TileArgs & t = *(const TileArgs *)__b5;
-    if (threadIdx.x != 0) return;
-    uint es[TOPK * MVB_NT], ids[TOPK * MVB_NT];
-    uint n = 0;
-    for (uint tok = 0; tok < t.ntok; tok++) {
-        for (uint k = 0; k < TOPK; k++) {
-            es[n] = (uint)(int)A[t.sel_off + tok * t.tstride + k];
-            ids[n] = tok * TOPK + k;
-            n++;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5, lane = tid & 31;
+    __shared__ uint cnt[NEXP];
+    __shared__ uint off[NEXP];
+    __shared__ uint wsum_c[4];
+    __shared__ uint wsum_a[4];
+
+    cnt[tid] = 0u;
+    __syncthreads();
+
+    const uint n = t.ntok * TOPK;
+    uint my_e = 0u, my_pos = 0u;
+    if (tid < n) {
+        const uint tok = tid / TOPK, k = tid % TOPK;
+        my_e = (uint)(int)A[t.sel_off + tok * t.tstride + k];
+        my_pos = atomicAdd(&cnt[my_e], 1u);
+    }
+    __syncthreads();
+
+    const uint c = cnt[tid];
+    const uint act = c > 0u ? 1u : 0u;
+    uint sc = c, sa = act;
+    #pragma unroll
+    for (uint d = 1; d < 32; d <<= 1) {
+        const uint vc = __shfl_up(sc, d, 32);
+        const uint va = __shfl_up(sa, d, 32);
+        if (lane >= d) { sc += vc; sa += va; }
+    }
+    if (lane == 31) { wsum_c[sg] = sc; wsum_a[sg] = sa; }
+    __syncthreads();
+
+    uint wc = 0u, wa = 0u;
+    #pragma unroll
+    for (uint w = 0; w < 4; w++) {
+        if (w < sg) { wc += wsum_c[w]; wa += wsum_a[w]; }
+    }
+    const uint my_off = wc + sc - c;
+    const uint my_tile = wa + sa - act;
+    off[tid] = my_off;
+    if (act) {
+        uint * tiles = (uint *)(A + t.tiles_off);
+        tiles[my_tile * 3 + 0] = tid;
+        tiles[my_tile * 3 + 1] = my_off;
+        tiles[my_tile * 3 + 2] = c;
+    }
+    if (tid == NEXP - 1) {
+        ((uint *)(A + t.ntiles_off))[0] = my_tile + act;
+    }
+    __syncthreads();
+
+    if (tid < n) {
+        ((uint *)(A + t.as_off))[off[my_e] + my_pos] = tid;
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Fast int8-activation (`sdot4`) expert gate+up for speculative verify (`IQ4_XS`):
+// pre-quantized x lives at `a.norm_off` (xq, stride XQ_MAX) and `a.ss_off` (xd, stride XQ_MAX/32).
+// 0 bytes LDS; 2x sdot4 per 8 weights instead of 8x int->fp32 converts + 8x fp32 FMAs.
+template <int NT>
+__device__ __forceinline__ void k_moe_gu_verify_b_impl(void * __b2, void * __b5) {
+    float * A = (float *)__b2;
+    const MoeBArgs & B = *(const MoeBArgs *)__b5;
+    const MoeArgs & a = B.a;
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    const uint bid = blockIdx.y;
+    const uint ntiles = ((const uint *)(A + B.ntiles_off))[0];
+    if (bid >= ntiles) return;
+    const uint * tr = (const uint *)(A + B.tiles_off) + bid * 3;
+    const uint e = tr[0], as0 = tr[1], cnt = tr[2];
+    const uint col = blockIdx.x * nw + sg;
+    if (col >= FF) return;
+
+    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong)e * a.gu_expert_bytes;
+    const uchar * wp0 = (const uchar *)base + (ulong)col * a.gu_row_bytes;
+    const uchar * wp1 = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
+    const uint * as = (const uint *)(A + B.as_off) + as0;
+    const signed char * xq_s = (const signed char *)(A + (uint)a.norm_off);
+    const float * xd_s = A + (uint)a.ss_off;
+
+    uint tok_id[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; t++) tok_id[t] = (t < cnt) ? (as[t] / TOPK) : 0u;
+
+    const uint ib = lane >> 2, j = (lane & 3u) << 2;
+    float acc[NT] = {};
+    // Gate row (contiguous 1224 B sweep, halves live accumulators)
+    for (uint b = 0; b < E / 256; b++) {
+        const uint sb = (b << 3) + ib;
+        const uchar * blk = wp0 + b * 136;
+        const uint2 h = *(const uint2 *)blk;
+        const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
+        const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
+        const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
+        uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
+        const int wlo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+        const int whi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) {
+            if (t >= cnt) break;
+            const uint tok = tok_id[t];
+            const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
+            int isum = __builtin_amdgcn_sdot4(wlo, *(const int *)xb, 0, false);
+            isum = __builtin_amdgcn_sdot4(whi, *(const int *)(xb + 16), isum, false);
+            acc[t] += d * xd_s[tok * (XQ_MAX / 32) + sb] * (float)isum;
         }
     }
-    for (uint i = 1; i < n; i++) {
-        const uint e = es[i], id = ids[i];
-        int j = (int)i - 1;
-        while (j >= 0 && es[j] > e) { es[j + 1] = es[j]; ids[j + 1] = ids[j]; j--; }
-        es[j + 1] = e; ids[j + 1] = id;
+    float gt_s[NT];
+    for (uint t = 0; t < cnt; t++) gt_s[t] = simd_sum(acc[t]);
+    #pragma unroll
+    for (uint t = 0; t < NT; t++) acc[t] = 0.0f;
+    // Up row (contiguous 1224 B sweep)
+    for (uint b = 0; b < E / 256; b++) {
+        const uint sb = (b << 3) + ib;
+        const uchar * blk = wp1 + b * 136;
+        const uint2 h = *(const uint2 *)blk;
+        const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
+        const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
+        const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
+        uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
+        const int wlo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+        const int whi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) {
+            if (t >= cnt) break;
+            const uint tok = tok_id[t];
+            const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
+            int isum = __builtin_amdgcn_sdot4(wlo, *(const int *)xb, 0, false);
+            isum = __builtin_amdgcn_sdot4(whi, *(const int *)(xb + 16), isum, false);
+            acc[t] += d * xd_s[tok * (XQ_MAX / 32) + sb] * (float)isum;
+        }
     }
-    uint * as = (uint *)(A + t.as_off);
-    uint * tiles = (uint *)(A + t.tiles_off);
-    uint nt = 0, i = 0;
-    while (i < n) {
-        uint j = i;
-        while (j < n && es[j] == es[i]) { as[j] = ids[j]; j++; }
-        tiles[nt * 3 + 0] = es[i]; tiles[nt * 3 + 1] = i; tiles[nt * 3 + 2] = j - i;
-        nt++;
-        i = j;
+    for (uint t = 0; t < cnt; t++) {
+        const float up = simd_sum(acc[t]);
+        if (lane == 0) {
+            const uint id = as[t];
+            A[a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + col] = situ(gt_s[t], up, a);
+        }
     }
-    ((uint *)(A + t.ntiles_off))[0] = nt;
+}
+
+extern "C" __global__ void k_moe_gu_verify_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_gu_verify_b_impl<4>(__b2, __b5);
+}
+
+extern "C" __global__ void k_moe_gu_verify_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_gu_verify_b_impl<8>(__b2, __b5);
+}
+
+// Pre-quantize all `ntok * TOPK * FF` SiTU activations ONCE per layer into `xq_off`/`xd_off`
+// so `k_moe_down_verify_b` needs 0 bytes LDS and does zero redundant per-WG quantization.
+// Grid = (FF/32, TOPK, ntok), block = 32.
+struct MoeQuantActArgs { uint ntok, tstride, act_off, xq_off, xd_off, pad[3]; };
+
+extern "C" __global__ void k_moe_quant_act_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *)__b2;
+    const MoeQuantActArgs & a = *(const MoeQuantActArgs *)__b5;
+    const uint b = blockIdx.x, k = blockIdx.y, tok = blockIdx.z, lane = threadIdx.x;
+    if (tok >= a.ntok) return;
+    const uint id = tok * TOPK + k;
+    const float v = A[(ulong)tok * a.tstride + a.act_off + k * FF + (b << 5) + lane];
+    const float mx = simd_max(fabsf(v));
+    const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
+    signed char * xq = (signed char *)(A + a.xq_off) + (ulong)id * FF + (b << 5);
+    float * xd = A + a.xd_off + (ulong)id * (FF / 32);
+    if (lane == 0) xd[b] = mx > 0.0f ? (mx / 127.0f) : 0.0f;
+    xq[lane] = (signed char) min(max(__float2int_rn(v * inv), -127), 127);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Expert-grouped tiled IQ4_NL down projection for speculative verify (`T = 1..=8`):
+// 0 bytes LDS (reads pre-quantized SiTU activations from `a.norm_off`/`a.ss_off`),
+// 4 rows/wave (16 rows/WG -> 144 X-blocks), writes `wk * y` into `A[out_off + id * E + row]`
+// (zero atomics; summed deterministically in routing-slot order by `k_verify_postconv`).
+template <int NT>
+__device__ __forceinline__ void k_moe_down_verify_b_impl(void * __b2, void * __b5) {
+    float * A = (float *)__b2;
+    const MoeBArgs & B = *(const MoeBArgs *)__b5;
+    const MoeArgs & a = B.a;
+    const uint bid = blockIdx.y;
+    const uint ntiles = ((const uint *)(A + B.ntiles_off))[0];
+    if (bid >= ntiles) return;
+
+    const uint * tr = (const uint *)(A + B.tiles_off) + bid * 3;
+    const uint e = tr[0], as0 = tr[1], cnt = tr[2];
+    const uint * as = (const uint *)(A + B.as_off) + as0;
+
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint row0 = (blockIdx.x * 4u + sg) * 4u;
+    if (row0 >= E) return;
+
+    const signed char * xq_all = (const signed char *)(A + (uint)a.norm_off);
+    const float * xd_all = A + (uint)a.ss_off;
+    uint ids[NT];
+    float wks[NT];
+    #pragma unroll
+    for (uint t = 0; t < NT; t++) {
+        if (t < cnt) {
+            const uint id = as[t];
+            ids[t] = id;
+            wks[t] = A[(ulong)(id / TOPK) * B.tstride + a.sel_off + TOPK + (id % TOPK)];
+        } else {
+            ids[t] = 0u;
+            wks[t] = 0.0f;
+        }
+    }
+
+    const ulong base = (ulong(a.dn_hi) << 32 | a.dn_lo) + (ulong)e * a.dn_expert_bytes;
+    #pragma unroll
+    for (uint r = 0; r < 4; r++) {
+        const uint row = row0 + r;
+        const uchar * rp = (const uchar *)base + (ulong)row * a.dn_row_bytes;
+        float acc[NT] = {};
+        for (uint b = lane; b < (FF / 32); b += 32) {
+            const uchar * bq = rp + b * 18;
+            const float wd = (float)*(const h16 *)bq;
+            int wlo[4], whi[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+                wlo[i] = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+                whi[i] = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+            }
+            #pragma unroll
+            for (uint t = 0; t < NT; t++) {
+                if (t >= cnt) break;
+                const uint id = ids[t];
+                const signed char * xb = xq_all + (ulong)id * FF + (b << 5);
+                int isum = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    isum = __builtin_amdgcn_sdot4(wlo[i], *(const int *)(xb + 4 * i), isum, false);
+                    isum = __builtin_amdgcn_sdot4(whi[i], *(const int *)(xb + 16 + 4 * i), isum, false);
+                }
+                acc[t] += wd * xd_all[(ulong)id * (FF / 32) + b] * (float)isum;
+            }
+        }
+        for (uint t = 0; t < cnt; t++) {
+            const float y = simd_sum(acc[t]);
+            if (lane == 0) {
+                A[a.out_off + (ulong)ids[t] * E + row] = wks[t] * y;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void k_moe_down_verify_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_down_verify_b_impl<4>(__b2, __b5);
+}
+
+extern "C" __global__ void k_moe_down_verify_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_moe_down_verify_b_impl<8>(__b2, __b5);
 }
 
 // ------------------------------------------------------------------------------------------------

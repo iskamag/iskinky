@@ -10,30 +10,63 @@
 use crate::sampler::Sampler;
 
 /// Maximum verify block size (`1` committed input token + up to `3` speculative drafts = `4`, matching `MVB_NT`).
-pub const SPEC_MAX_VERIFY: usize = 4;
+pub const SPEC_MAX_VERIFY: usize = 8;
 
-/// Speculative decoding configuration. `max_draft == 0` disables speculation.
+/// Loop-skipping self-speculation mode (0 MiB extra model weights).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecLoopMode {
+    /// Disabled.
+    Off,
+    /// Draft with 1 loop pass: `Prelude (6L) -> Pass 2 KV slots (12L, no-msg) -> Tail (6L)` (24L total, no loopcd; reuses Prelude in verify).
+    L2t,
+    /// Draft with 2 loop passes: `Prelude -> Loop 0 -> Loop 2 -> Tail` (36L total, no Loop 1, no loopcd; reuses Prelude + Loop 0 in verify).
+    L02,
+    /// Draft with 1 loop pass: `Prelude -> Loop 0 -> Tail` (24L total, no loopcd; reuses Prelude + Loop 0 + Contrast Tail in verify).
+    L0,
+}
+
+/// Speculative decoding configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpecCfg {
-    /// Maximum number of draft tokens proposed per verify step (`1..=7`, 0 = off).
+    /// Maximum number of prompt/n-gram lookup draft tokens per verify step (`1..=7`, 0 = off).
     pub max_draft: usize,
     /// Minimum n-gram suffix length to match in history (default 3).
     pub min_ngram: usize,
     /// Maximum n-gram suffix length to try first (default 6).
     pub max_ngram: usize,
+    /// Zero-VRAM loop-skipping self-speculation mode (`Off`, `L02`, or `L0`).
+    pub loop_mode: SpecLoopMode,
+    /// Number of draft tokens per `--spec-loop` round (`1..=7`, 0 = off).
+    pub loop_draft: usize,
 }
 
 impl Default for SpecCfg {
     fn default() -> Self {
-        Self { max_draft: 0, min_ngram: 3, max_ngram: 6 }
+        Self { max_draft: 0, min_ngram: 3, max_ngram: 6, loop_mode: SpecLoopMode::Off, loop_draft: 0 }
     }
 }
 
 impl SpecCfg {
-    pub fn enabled(&self) -> bool { self.max_draft > 0 }
+    pub fn enabled(&self) -> bool { self.max_draft > 0 || self.loop_enabled() }
+
+    pub fn loop_enabled(&self) -> bool {
+        self.loop_mode != SpecLoopMode::Off && self.loop_draft > 0
+    }
 
     pub fn lookup(max_draft: usize) -> Self {
-        Self { max_draft: max_draft.min(SPEC_MAX_VERIFY - 1), min_ngram: 3, max_ngram: 6 }
+        Self {
+            max_draft: max_draft.min(SPEC_MAX_VERIFY - 1),
+            min_ngram: 3,
+            max_ngram: 6,
+            loop_mode: SpecLoopMode::Off,
+            loop_draft: 0,
+        }
+    }
+
+    pub fn with_loop(mut self, mode: SpecLoopMode, k: usize) -> Self {
+        self.loop_mode = mode;
+        self.loop_draft = k.min(SPEC_MAX_VERIFY - 1);
+        self
     }
 }
 

@@ -166,8 +166,10 @@ struct BatchDec {
     ntok: usize,
     /// sorted (token, slot) assignments of this step, the expert tile list and its length
     as_off: u32, tiles_off: u32, ntiles_off: u32,
-    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`): 3 slots × MVB_NT × XQ_MAX bytes
+    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`): 3 slots × MVB_MAX_NT × XQ_MAX bytes
     xq_off: u32, xd_off: u32,
+    /// expert-grouped verify down-projection partials `[MVB_MAX_NT][TOPK][E]` floats (summed in `k_verify_postconv`)
+    dn_part_off: u32,
 }
 
 /// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
@@ -218,11 +220,15 @@ pub const KERNELS: &[&str] = &[
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
-    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_f16_b", "k_mv_loopcd_q8_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
+    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_f16_b", "k_mv_f16_b8",
+    "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
+    "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
+    "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
+    "k_moe_tiles_dec_b", "k_attn_paged_b",
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
-    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_attn_paged_kv4_b",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_attn_paged_kv4_b",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv", "k_dspark_attn",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
@@ -319,6 +325,9 @@ struct VerifyPostConvArgs {
 /// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
+/// Generic D2D float slice copy (`k_copy_f32`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
 
 /// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
 struct SpecScratch {
@@ -326,6 +335,8 @@ struct SpecScratch {
     cs_pre: Buf,
     /// Per-slot raw pre-conv inputs `(k, v, wo, moe)` for up to 8 verify tokens (`48 * 8 * NCH` floats = 10.2 MiB)
     hist: Buf,
+    /// Lazy Prelude+Loop-0 CS snapshots (`[8][18 * NCH * 3]` floats = 11.0 MiB) for `--spec-loop` rollback
+    cs_l0: Option<Buf>,
 }
 
 /// Always-resident Quest page summaries & selection scratch for paged sparse full-attention.
@@ -361,6 +372,8 @@ pub struct PrefillOpts {
 // ---- batched decode arg structs (docs/multi-stream.md phase 3b; src/hip_dec.hip, src/hip_paged.hip)
 /// sequences per batched dispatch: `MVB_NT` in src/hip_dec.hip
 pub const MVB_NT: usize = 4;
+/// max tokens per verify dispatch: `MVB_MAX_NT` in src/hip_dec.hip
+pub const MVB_MAX_NT: usize = 8;
 /// conv-state floats per stream: `cs_off(seq, 0)` of stream `seq + 1` minus stream `seq`
 pub const CS_SEQ: usize = N_SLOT * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
@@ -383,6 +396,9 @@ struct MoeBArgs { a: MoeArgs, ntok: u32, tstride: u32, cs_stride: u32, as_off: u
 /// routing tile list of one batched step (`k_moe_tiles_dec_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct TileArgs { ntok: u32, tstride: u32, sel_off: u32, as_off: u32, tiles_off: u32, ntiles_off: u32, pad: [u32; 2] }
+/// pre-quantize MoE SiTU activations once per verify layer (`k_moe_quant_act_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeQuantActArgs { ntok: u32, tstride: u32, act_off: u32, xq_off: u32, xd_off: u32, pad: [u32; 3] }
 /// one stream of a batched decode attention dispatch (`k_attn_paged_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AttnTok { pos: u32, nkeys: u32, first_pos: u32, kps: u32, nsplit: u32, sp0: u32, tau: f32, par: u32 }
@@ -3938,6 +3954,97 @@ impl Engine {
         self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
         cx.e.end();
     }
+
+    /// Single-token draft step skipping Loop 1 (`Prelude -> Loop 0 -> Loop 2 -> Tail`, no loopcd).
+    /// Feeds Loop 0's `bank0` directly into Pass 2's KV/CS slots (`slot_of(2, ip)`).
+    pub fn step_loop0_to_loop2_on(&self, seq: usize, pos: usize) -> u32 {
+        assert!(self.paged_decode(), "step_loop0_to_loop2_on requires paged KV");
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: None };
+        let e = &cx.e;
+        self.bind(e);
+        self.paged_step_prepare(e, seq, pos);
+        let ar = self.ar;
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0),
+                             tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps };
+        self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START { cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        // Loop 0 (slots 6..18)
+        let pinned0 = [prelude];
+        for ip in LOOP_START..LOOP_END {
+            cur = self.layer(&mut cx, seq, pos, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &pinned0);
+        }
+        let bank0 = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+        // Loop 2 directly (skip Loop 1; reuse Pass 2's real KV history in slots 30..42)
+        cur = prelude;
+        blocks = prelude_blocks;
+        let pinned2 = [prelude, bank0.0, bank0.1];
+        for ip in LOOP_START..LOOP_END {
+            cur = self.layer(&mut cx, seq, pos, slot_of(2, ip), ip, cur, &mut blocks, Some(bank0), &mut va, &pinned2);
+        }
+        for ip in LOOP_END..N_PHYS { cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let e = &cx.e;
+        self.output_logits(e, cur, &blocks, ar.logits);
+        let nparts = 128u32;
+        let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                              out_index: (self.tok_base(seq) + pos + 1) as u32, pad: [0; 3] };
+        self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+        self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+        cx.e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        self.token_at_on(seq, pos + 1)
+    }
+
+    /// Single-pass `l2t` probe (`Prelude -> 1 loop pass using Pass 2's KV slots 30..42 -> Tail`, 24L total).
+    /// When `self_msg` is true, passes `Some((prelude_blocks[0], prelude))` through the loop controllers;
+    /// when false, runs with `msg = None` directly into Pass 2's KV/CS slots.
+    pub fn step_l2t_on(&self, seq: usize, pos: usize, self_msg: bool) -> u32 {
+        assert!(self.paged_decode(), "step_l2t_on requires paged KV");
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: None };
+        let e = &cx.e;
+        self.bind(e);
+        self.paged_step_prepare(e, seq, pos);
+        let ar = self.ar;
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: Arena::vec(0), out1: Arena::vec(0),
+                             tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps };
+        self.go(e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START { cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let prelude = cur;
+        let b0 = *blocks.first().unwrap_or(&0);
+        let msg = if self_msg { Some((b0, prelude)) } else { None };
+        let pinned: Vec<usize> = if self_msg { vec![prelude, b0] } else { vec![prelude] };
+        for ip in LOOP_START..LOOP_END {
+            cur = self.layer(&mut cx, seq, pos, slot_of(2, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+        }
+        for ip in LOOP_END..N_PHYS { cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let e = &cx.e;
+        self.output_logits(e, cur, &blocks, ar.logits);
+        let nparts = 128u32;
+        let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                              out_index: (self.tok_base(seq) + pos + 1) as u32, pad: [0; 3] };
+        self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+        self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+        cx.e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        self.token_at_on(seq, pos + 1)
+    }
     fn encode_step_cx(&self, cx: &mut Cx, seq: usize, pos: usize, logits: bool, argmax: bool) {
         assert!(!self.paged_mode || self.paged_decode(),
             "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
@@ -4610,12 +4717,15 @@ impl Engine {
         const XQ_MAX: usize = 4096;
         const Q8_SLOTS: usize = 3;
         let xq_off = ((ntiles_off as usize + 4).div_ceil(64) * 64) as u32;
-        let xq_floats = (Q8_SLOTS * MVB_NT * XQ_MAX) / 4;
+        let xq_floats = (Q8_SLOTS * MVB_MAX_NT * XQ_MAX) / 4;
         let xd_off = xq_off + xq_floats as u32;
-        let xd_floats = Q8_SLOTS * MVB_NT * (XQ_MAX / 32);
-        let total = xd_off as usize + xd_floats;
+        let xd_floats = Q8_SLOTS * MVB_MAX_NT * (XQ_MAX / 32);
+        // Expert-grouped verify down-projection partials: [MVB_MAX_NT][TOPK][E] floats (~576 KiB)
+        let dn_part_off = ((xd_off as usize + xd_floats).div_ceil(64) * 64) as u32;
+        let dn_part_floats = MVB_MAX_NT * TOPK * E;
+        let total = dn_part_off as usize + dn_part_floats;
         let buf = self.gpu.buffer(total * 4);
-        *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off });
+        *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off, dn_part_off });
     }
 
     /// bytes the batched decode arena holds
@@ -4862,17 +4972,25 @@ impl Engine {
                 seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: ntok as u32,
                 tstride: d.stride as u32, alpha, pad: [d.xq_off, d.xd_off, 0],
             };
-            self.go(e, C_LMHEAD, "k_mv_loopcd_q8_b", &a, (tg as usize, 1, 1), 128);
+            let kname = if ntok > MVB_NT { "k_mv_loopcd_q8_b8" } else { "k_mv_loopcd_q8_b" };
+            self.go(e, C_LMHEAD, kname, &a, (tg as usize, 1, 1), 128);
             return;
         }
         let nr: u32 = if strict { 8 } else { 4 };
         seg.pad[0] = if strict { 0 } else { nr };
         let tg = seg.nrows.div_ceil(4 * nr);
-        let a = LoopCdMvArgs {
-            seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: ntok as u32,
-            tstride: d.stride as u32, alpha, pad: [0; 3],
-        };
-        self.go(e, C_LMHEAD, "k_mv_loopcd_b", &a, (tg as usize, 1, 1), 128);
+        for c0 in (0..ntok).step_by(MVB_NT) {
+            let cn = (ntok - c0).min(MVB_NT);
+            let off = (c0 * d.stride) as u32;
+            let mut s = seg;
+            s.in_off += off;
+            s.out_off += off;
+            let a = LoopCdMvArgs {
+                seg: s, early_off: in_early + off, n_vocab: self.n_vocab as u32, ntok: cn as u32,
+                tstride: d.stride as u32, alpha, pad: [0; 3],
+            };
+            self.go(e, C_LMHEAD, "k_mv_loopcd_b", &a, (tg as usize, 1, 1), 128);
+        }
     }
 
     /// The head of a batched step: the output mix and lm_head for every stream, into `dst`.
@@ -4949,7 +5067,8 @@ impl Engine {
                     b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map },
                     xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0,
                 };
-                self.go(e, cls, "k_mv_q8_b", &q, (tg as usize, 1, 1), 128);
+                let kname = if ntok > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
+                self.go(e, cls, kname, &q, (tg as usize, 1, 1), 128);
                 return;
             }
         }
@@ -4965,7 +5084,8 @@ impl Engine {
                 tg += s.nrows.div_ceil(4);
             }
             let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
-            self.go(e, cls, "k_mv_f16_b", &b, (tg as usize, 1, 1), 128);
+            let kname = if ntok > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
+            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
             return;
         }
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
@@ -4982,8 +5102,20 @@ impl Engine {
             a.seg[i].pad[0] = if strict { 0 } else { nr };
             tg += s.nrows.div_ceil(4 * nr);
         }
-        let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
-        self.go(e, cls, "k_mv_b", &b, (tg as usize, 1, 1), 128);
+        for c0 in (0..ntok).step_by(MVB_NT) {
+            let cn = (ntok - c0).min(MVB_NT);
+            let mut ac = a;
+            if c0 > 0 {
+                let off = (c0 * d.stride) as u32;
+                for i in 0..segs.len() {
+                    ac.seg[i].in_off += off;
+                    ac.seg[i].out_off += off;
+                }
+                if ac.post == 1 { ac.sel_off += off; }
+            }
+            let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
+            self.go(e, cls, "k_mv_b", &b, (tg as usize, 1, 1), 128);
+        }
     }
 
     /// `k_mix` over every stream: one block per (job, token), so the Gram/reduction order is the
@@ -5149,7 +5281,7 @@ impl Engine {
                              as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map };
         let ta = TileArgs { ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off, tiles_off: d.tiles_off,
                             ntiles_off: d.ntiles_off, pad: [0; 2] };
-        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 32);
+        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
         self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
         self.last_out.set(out);
@@ -5235,7 +5367,26 @@ impl Engine {
         if self.spec.borrow().is_some() { return; }
         let cs_pre = self.gpu.buffer(N_SLOT * NCH * 3 * 4);
         let hist = self.gpu.buffer(N_SLOT * crate::specdec::SPEC_MAX_VERIFY * NCH * 4);
-        *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist });
+        *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist, cs_l0: None });
+    }
+
+    fn ensure_spec_loop_scratch(&self) {
+        self.ensure_spec_scratch();
+        let mut sp = self.spec.borrow_mut();
+        let s = sp.as_mut().unwrap();
+        if s.cs_l0.is_none() {
+            // 18 slots (Prelude 0..6 + Loop 0 6..18) × NCH × 3 floats × SPEC_MAX_VERIFY snapshots
+            let slots_l0 = LOOP_END; // 18
+            s.cs_l0 = Some(self.gpu.buffer(crate::specdec::SPEC_MAX_VERIFY * slots_l0 * NCH * 3 * 4));
+        }
+    }
+
+    fn copy_f32(&self, e: &Enc, src: &Buf, src_off: u32, dst: &Buf, dst_off: u32, n: u32) {
+        if n == 0 { return; }
+        e.buf(dst, 0, 2);
+        e.buf(src, 0, 8);
+        self.go(e, C_LOOPCD, "k_copy_f32", &CopyF32Args { src_off, dst_off, n, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
     }
 
     /// Snapshot (`dir = 0`) or restore (`dir = 1`) all 48 slots' 3-tap conv state of `seq` into `spec.cs_pre`.
@@ -5286,8 +5437,9 @@ impl Engine {
         self.batch_arena(ntok);
         self.set_tokens_on(seq, pos, tokens);
 
-        let items: Vec<(usize, usize)> = (0..ntok).map(|b| (seq, pos + b)).collect();
-        let seq_map = Self::pack_seq_map(&items);
+        // All verify `mv_batch` dispatches have `epi == 0` (CS is updated solely by `k_verify_kvprep`
+        // and `k_verify_postconv`), so `seq_map` is unused and works for any `ntok <= 8`.
+        let seq_map = 0u32;
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
 
@@ -5428,11 +5580,414 @@ impl Engine {
         }
     }
 
+    /// Zero-VRAM shared-prefix loop-skipping self-speculation round (`--spec-loop`).
+    ///
+    /// Drafts `k_draft` tokens (`1..=7`) from `tok0` at `pos0` using either:
+    /// - `SpecLoopMode::L02`: `Prelude (6L) -> Loop 0 (12L) -> Loop 2 (12L) -> Tail (6L)` (no Loop 1, no loopcd)
+    /// - `SpecLoopMode::L0` : `Prelude (6L) -> Loop 0 (12L) -> Tail (6L)` (no Loop 1/2, no loopcd; reuses
+    ///   Scratch Tail `ar.fout2` as the exact `--loop-cd` contrast vector)
+    ///
+    /// Reuses exact Prelude + Loop 0 KV/CS/hidden states for all `k_draft` drafted tokens, runs
+    /// Prelude + Loop 0 on the 1 bonus token, and verifies ALL `T = k_draft + 1` tokens starting
+    /// directly at Pass 1 (`Loop 1 + Loop 2 + Real Tail` + optional Contrast Tail / fused LoopCD LM head)!
+    ///
+    /// Returns `(drafts, draft_dists, target_argmaxes)`. Full target logits for verify slot `b`
+    /// remain readable via `self.batch_logits(b)`. Caller MUST follow with
+    /// `self.commit_spec_loop_on(seq, pos0, acc, drafts.len() + 1)`.
+    pub fn spec_loop_round_on(
+        &self,
+        seq: usize,
+        pos0: usize,
+        tok0: u32,
+        k_draft: usize,
+        mode: crate::specdec::SpecLoopMode,
+        mut draft_sampler: Option<&mut crate::sampler::Sampler>,
+    ) -> (Vec<u32>, Option<Vec<crate::specdec::DraftDist>>, Vec<u32>) {
+        use crate::specdec::{DraftDist, SpecLoopMode};
+        assert!(mode != SpecLoopMode::Off && k_draft >= 1 && k_draft < crate::specdec::SPEC_MAX_VERIFY);
+        assert!(self.paged_decode(), "spec_loop_round_on requires paged KV");
+        assert!(seq < self.streams && pos0 + k_draft + 1 < self.max_ctx);
+        assert!(!self.tier_on() && self.prune.borrow().is_none() && self.persona.borrow().is_none() && !fuse_mix());
+
+        let ntok = k_draft + 1;
+        self.ensure_spec_loop_scratch();
+        self.batch_arena(ntok);
+
+        let bd = self.batched.borrow();
+        let d = bd.as_ref().unwrap();
+        let is_l2t = mode == SpecLoopMode::L2t;
+        let slots_keep = if is_l2t { LOOP_START } else { LOOP_END }; // 6 for L2t, 18 for L02/L0
+        let cs_l0_stride = (slots_keep * NCH * 3) as u32;
+        let cs_tail_off = (30 * NCH * 3) as u32;
+        let cs_tail_n = (18 * NCH * 3) as u32;
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = alpha != 0.0;
+        let reuse_l0_cd = cd && mode == SpecLoopMode::L0 && cd_pass == 0;
+
+        let greedy = draft_sampler.is_none();
+        let ar = self.ar;
+        let mut drafts = Vec::with_capacity(k_draft);
+        let mut draft_dists = if greedy { None } else { Some(Vec::with_capacity(k_draft)) };
+
+        // Write tok0 at pos0. In greedy mode, setup + all K drafts + bonus + full verify run in ONE
+        // single GPU command buffer (zero intermediate CPU-GPU syncs!): each draft step's k_argmax2
+        // writes `toks[pos0 + b + 1]` directly on GPU for the next step's k_embed!
+        self.set_tokens_on(seq, pos0, &[tok0]);
+
+        let cb_fused = if greedy { Some(self.gpu.cmd()) } else { None };
+        let mut cx_fused = cb_fused.as_ref().map(|cb| Cx { e: Enc::new(cb), cb: None });
+
+        // 0. Snapshot all 48 slots' CS at pos0 and prepare paged KV tables for [pos0 .. pos0 + ntok).
+        {
+            let copies = {
+                let mut pg = self.paged.borrow_mut();
+                pg.as_mut().unwrap().prepare_verify(seq, pos0, ntok)
+            };
+            let run_setup = |e: &Enc| {
+                self.bind(e);
+                let n = (N_SLOT * NCH * 3) as u32;
+                let off = self.cs_off(seq, 0);
+                {
+                    let sp = self.spec.borrow();
+                    e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8);
+                }
+                self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+                e.unbind(8);
+                for &(kind, src, dst) in &copies { self.paged_page_copy(e, kind, src, dst); }
+                self.paged_write_dirty(e, seq, 0);
+                self.paged_write_dirty(e, seq, 1);
+            };
+            if let Some(cx) = cx_fused.as_mut() {
+                run_setup(&cx.e);
+            } else {
+                let cb = self.gpu.cmd();
+                let e = Enc::new(&cb);
+                run_setup(&e);
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+            }
+        }
+
+        // Deterministic VecAlloc indices captured on b = 0 (identical for all b).
+        let mut saved_prelude = 0usize;
+        let mut saved_prelude_blocks: Vec<usize> = Vec::new();
+        let mut saved_bank0 = (0usize, 0usize);
+        let mut saved_cur0 = 0usize;
+        let mut saved_blocks0: Vec<usize> = Vec::new();
+        let mut cur_tok = tok0;
+
+        // 1. Draft `k_draft` tokens autoregressively, saving exact kept prefix states into `d.buf`.
+        for b in 0..k_draft {
+            let pos = pos0 + b;
+            let cb_step = if !greedy {
+                self.set_tokens_on(seq, pos, &[cur_tok]);
+                Some(self.gpu.cmd())
+            } else {
+                None
+            };
+            let mut cx_step = cb_step.as_ref().map(|cb| Cx { e: Enc::new(cb), cb: None });
+            let cx: &mut Cx = if let Some(c) = cx_fused.as_mut() { c } else { cx_step.as_mut().unwrap() };
+            self.bind(&cx.e);
+
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm,
+                out0: Arena::vec(0), out1: Arena::vec(0),
+                tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps,
+            };
+            self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+            self.done.set(0);
+            let mut va = VecAlloc { next: 1, n: N_VEC };
+            let mut blocks: Vec<usize> = Vec::new();
+            let mut cur = 0usize;
+            for ip in 0..LOOP_START {
+                cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            }
+            let prelude = cur;
+            let prelude_blocks = blocks.clone();
+            let (bank0, cur0, blocks0) = if !is_l2t {
+                let pinned0 = [prelude];
+                for ip in LOOP_START..LOOP_END {
+                    cur = self.layer(cx, seq, pos, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &pinned0);
+                }
+                let bk = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+                (bk, cur, blocks.clone())
+            } else {
+                ((0, 0), prelude, prelude_blocks.clone())
+            };
+
+            if b == 0 {
+                saved_prelude = prelude;
+                saved_prelude_blocks = prelude_blocks.clone();
+                saved_bank0 = bank0;
+                saved_cur0 = cur0;
+                saved_blocks0 = blocks0.clone();
+            }
+
+            // Save exact kept CS snapshot (`slots 0..6` for L2t, `0..18` for L02/L0) and arena vectors (`0..N_VEC`)!
+            {
+                let sp = self.spec.borrow();
+                let cs_l0 = sp.as_ref().unwrap().cs_l0.as_ref().unwrap();
+                let act = self.act.borrow();
+                self.copy_f32(&cx.e, &self.cs, self.cs_off(seq, 0), cs_l0, (b as u32) * cs_l0_stride, cs_l0_stride);
+                self.copy_f32(&cx.e, &act, 0, &d.buf, (b * d.stride) as u32, (N_VEC * E) as u32);
+                drop(act);
+                self.bind(&cx.e);
+            }
+
+            // Produce draft token (NO loop-cd!)
+            match mode {
+                SpecLoopMode::L2t => {
+                    let pinned2 = [prelude];
+                    for ip in LOOP_START..LOOP_END {
+                        cur = self.layer(cx, seq, pos, slot_of(2, ip), ip, cur, &mut blocks, None, &mut va, &pinned2);
+                    }
+                    for ip in LOOP_END..N_PHYS {
+                        cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+                    }
+                    self.output_logits(&cx.e, cur, &blocks, ar.logits);
+                }
+                SpecLoopMode::L02 => {
+                    cur = prelude;
+                    blocks = prelude_blocks;
+                    let pinned2 = [prelude, bank0.0, bank0.1];
+                    for ip in LOOP_START..LOOP_END {
+                        cur = self.layer(cx, seq, pos, slot_of(2, ip), ip, cur, &mut blocks, Some(bank0), &mut va, &pinned2);
+                    }
+                    for ip in LOOP_END..N_PHYS {
+                        cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+                    }
+                    self.output_logits(&cx.e, cur, &blocks, ar.logits);
+                }
+                SpecLoopMode::L0 => {
+                    for ip in LOOP_END..N_PHYS {
+                        cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+                    }
+                    self.output_mix(&cx.e, cur, &blocks, ar.fout);
+                    if reuse_l0_cd {
+                        let act = self.act.borrow();
+                        self.copy_f32(&cx.e, &act, ar.fout, &d.buf, (b * d.stride) as u32 + ar.fout2, E as u32);
+                        drop(act);
+                        self.bind(&cx.e);
+                    }
+                    self.mv(&cx.e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                }
+                SpecLoopMode::Off => unreachable!(),
+            }
+
+            if greedy {
+                let nparts = 128u32;
+                let am = ArgmaxArgs {
+                    logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                    out_index: (self.tok_base(seq) + pos + 1) as u32, pad: [0; 3],
+                };
+                self.go(&cx.e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                self.go(&cx.e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+            } else {
+                cx_step.take().unwrap().e.end();
+                let cb = cb_step.unwrap();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let smp = draft_sampler.as_deref_mut().unwrap();
+                let lg = self.logits();
+                let probs = smp.probs(lg);
+                let u = smp.next_u01() as f32;
+                let mut acc = 0.0f32;
+                let mut chosen = probs.first().map_or(0, |&(id, _)| id);
+                for &(id, p) in &probs {
+                    acc += p;
+                    if u <= acc { chosen = id; break; }
+                }
+                draft_dists.as_mut().unwrap().push(DraftDist { probs });
+                drafts.push(chosen);
+                cur_tok = chosen;
+            }
+        }
+
+        // 2. Bonus token kept-prefix (+ Contrast Tail if L0+cd), restore slots 30..48 CS back to pos0,
+        //    then batched verify ALL `ntok` tokens starting at Pass 0 (L2t) or Pass 1 (L02/L0)!
+        let bonus_pos = pos0 + k_draft;
+        let cb_ver = if !greedy {
+            self.set_tokens_on(seq, bonus_pos, &[cur_tok]);
+            Some(self.gpu.cmd())
+        } else {
+            None
+        };
+        let mut cx_ver = cb_ver.as_ref().map(|cb| Cx { e: Enc::new(cb), cb: None });
+        {
+            let cx: &mut Cx = if let Some(c) = cx_fused.as_mut() { c } else { cx_ver.as_mut().unwrap() };
+            self.bind(&cx.e);
+
+            // 2a. Bonus token kept-prefix
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm,
+                out0: Arena::vec(0), out1: Arena::vec(0),
+                tok_index: (self.tok_base(seq) + bonus_pos) as u32, ty: self.tok_embd.ty, eps: self.eps,
+            };
+            self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+            self.done.set(0);
+            let mut va = VecAlloc { next: 1, n: N_VEC };
+            let mut blocks: Vec<usize> = Vec::new();
+            let mut cur = 0usize;
+            for ip in 0..LOOP_START {
+                cur = self.layer(cx, seq, bonus_pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            }
+            let prelude = cur;
+            if !is_l2t {
+                let pinned0 = [prelude];
+                for ip in LOOP_START..LOOP_END {
+                    cur = self.layer(cx, seq, bonus_pos, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &pinned0);
+                }
+            }
+            {
+                let sp = self.spec.borrow();
+                let cs_l0 = sp.as_ref().unwrap().cs_l0.as_ref().unwrap();
+                let act = self.act.borrow();
+                self.copy_f32(&cx.e, &self.cs, self.cs_off(seq, 0), cs_l0, (k_draft as u32) * cs_l0_stride, cs_l0_stride);
+                self.copy_f32(&cx.e, &act, 0, &d.buf, (k_draft * d.stride) as u32, (N_VEC * E) as u32);
+                drop(act);
+                self.bind(&cx.e);
+            }
+            if reuse_l0_cd {
+                for ip in LOOP_END..N_PHYS {
+                    cur = self.layer(cx, seq, bonus_pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+                }
+                self.output_mix(&cx.e, cur, &blocks, ar.fout);
+                let act = self.act.borrow();
+                self.copy_f32(&cx.e, &act, ar.fout, &d.buf, (k_draft * d.stride) as u32 + ar.fout2, E as u32);
+            }
+
+            // 2b. Restore slots 30..48 (Loop 2 + Tail) CS back to pos0 from `spec.cs_pre`
+            {
+                let sp = self.spec.borrow();
+                let cs_pre = &sp.as_ref().unwrap().cs_pre;
+                self.copy_f32(&cx.e, cs_pre, cs_tail_off, &self.cs, self.cs_off(seq, 30), cs_tail_n);
+            }
+
+            // 2c. Batched verify ALL `ntok` tokens starting at Pass 0 (L2t) or Pass 1 (L02/L0)!
+            let e = &cx.e;
+            self.bind_batch(e, d);
+            self.done.set(slots_keep);
+            let seq_map = 0u32;
+
+            // If cd is enabled and Contrast Tail wasn't already computed during L0 drafting (i.e. L02 mode, cd_pass == 0)
+            if !is_l2t && cd && !reuse_l0_cd && cd_pass == 0 {
+                self.contrast_logits_verify(e, seq, pos0, ntok, seq_map, d, saved_cur0, &saved_blocks0, saved_prelude);
+            }
+
+            let mut v_va = VecAlloc { next: 1, n: N_VEC };
+            let mut bank = saved_bank0;
+            let mut cur = saved_prelude;
+            let mut blocks = saved_prelude_blocks.clone();
+            let start_pass = if is_l2t { 0 } else { 1 };
+            for pass in start_pass..N_PASS {
+                cur = saved_prelude;
+                blocks = saved_prelude_blocks.clone();
+                let msg = if pass > 0 { Some(bank) } else { None };
+                let pinned: Vec<usize> = { let mut p = vec![saved_prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+                for ip in LOOP_START..LOOP_END {
+                    cur = self.layer_verify_batch(e, seq, pos0, ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut v_va, &pinned, true);
+                }
+                bank = (*blocks.get(saved_prelude_blocks.len() + 1).unwrap_or(&0), cur);
+                if cd && pass == cd_pass {
+                    self.contrast_logits_verify(e, seq, pos0, ntok, seq_map, d, cur, &blocks, saved_prelude);
+                }
+            }
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_verify_batch(e, seq, pos0, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut v_va, &[], true);
+            }
+
+            if cd {
+                self.output_mix_batch(e, cur, &blocks, self.ar.fout, d, ntok);
+                self.mv_loopcd_batch(e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
+            } else {
+                self.output_logits_batch(e, cur, &blocks, self.ar.logits, d, ntok);
+            }
+
+            let nparts = 128u32;
+            let co = self.compact_tok_off() as u32;
+            let mut am = ArgmaxBatchArgs {
+                logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts,
+                tstride: d.stride as u32, ntok: ntok as u32, compact_off: u32::MAX, pad: 0, out_idx: [0; 8],
+            };
+            for b in 0..ntok { am.out_idx[b] = co + b as u32; }
+            self.go(e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, ntok, 1), 1024);
+            self.go(e, C_ARGMAX, "k_argmax_b2", &am, (ntok, 1, 1), 32);
+        }
+        if let Some(cx) = cx_fused.take() {
+            cx.e.end();
+            let cb = cb_fused.unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+            let raw = self.toks.read_range::<i32>((self.tok_base(seq) + pos0 + 1) * 4, k_draft);
+            for &t in &raw { drafts.push(t as u32); }
+        } else {
+            cx_ver.take().unwrap().e.end();
+            let cb = cb_ver.unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let target_am = self.read_compact_tokens(ntok);
+        (drafts, draft_dists, target_am)
+    }
+
+    /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `spec_loop_round_on`
+    /// call: rolls back rejected KV pages and restores exact 48-slot CS (slots `18..48` via
+    /// `k_spec_cs_restore`, slots `0..18` from `spec.cs_l0[acc - 1]`).
+    pub fn commit_spec_loop_on(&self, seq: usize, pos: usize, acc: usize, ntok: usize, mode: crate::specdec::SpecLoopMode) {
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            p.commit_verify(seq, pos, acc, ntok);
+        }
+        if acc < ntok {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            self.paged_write_dirty(&e, seq, 0);
+            self.paged_write_dirty(&e, seq, 1);
+            let a = SpecCsRestoreArgs {
+                cs_base: self.cs_off(seq, 0),
+                acc: acc as u32,
+                n_total: (N_SLOT * NCH) as u32,
+                pad: 0,
+            };
+            {
+                let sp = self.spec.borrow();
+                let s = sp.as_ref().unwrap();
+                e.buf(&s.cs_pre, 0, 8);
+                e.buf(&s.hist, 0, 9);
+            }
+            self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
+            e.unbind(8);
+            e.unbind(9);
+            // Overwrite kept prefix CS (`slots 0..6` for L2t, `0..18` for L02/L0) from exact snapshot `acc - 1`
+            let slots_keep = if mode == crate::specdec::SpecLoopMode::L2t { LOOP_START } else { LOOP_END };
+            let cs_l0_stride = (slots_keep * NCH * 3) as u32;
+            {
+                let sp = self.spec.borrow();
+                let cs_l0 = sp.as_ref().unwrap().cs_l0.as_ref().unwrap();
+                self.copy_f32(&e, cs_l0, ((acc - 1) as u32) * cs_l0_stride, &self.cs, self.cs_off(seq, 0), cs_l0_stride);
+            }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        if self.sparse_on() && seq == 0 {
+            let done_pages = (pos + acc) / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, pos + acc);
+        }
+    }
+
     /// `--loop-cd` contrast tail during `verify_batch_on` (does not record into `spec.hist`).
     #[allow(clippy::too_many_arguments)]
     fn contrast_logits_verify(&self, e: &Enc, seq: usize, pos: usize, ntok: usize, seq_map: u32, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
         self.cs_bak_tok(e, seq, 0, 0);
-        let (mut early, pinned) = (cur, [prelude]);
+        let (mut early, pinned) = (cur, [prelude, cur]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         for ip in LOOP_END..N_PHYS {
@@ -5625,9 +6180,42 @@ impl Engine {
             ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
             tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: [0; 2],
         };
-        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 32);
-        self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
-        self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
+        if !strict_parity() && l.gu.ty == T_IQ4_XS {
+            let qa = MvQuantBArgs {
+                nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                in_off: [x_off, 0, 0, 0],
+                k: [E as u32, 0, 0, 0],
+            };
+            self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok, 1), 32);
+            let mut bma_gu = bma;
+            bma_gu.a.norm_off = d.xq_off as i32;
+            bma_gu.a.ss_off = d.xd_off as i32;
+            let gu_k = if ntok > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
+            self.go(e, C_GU, gu_k, &bma_gu, (FF / 4, ntok * TOPK, 1), 128);
+        } else {
+            let gu_k = if ntok > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
+            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok * TOPK, 1), 128);
+        }
+        let use_tiled_dn = !strict_parity() && l.dn.ty == T_IQ4_NL;
+        let dn_part_off = if use_tiled_dn {
+            let mqa = MoeQuantActArgs {
+                ntok: ntok as u32, tstride: d.stride as u32, act_off: ar.act,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad: [0; 3],
+            };
+            self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok), 32);
+            let mut bma_dn = bma;
+            bma_dn.a.out_off = d.dn_part_off;
+            bma_dn.a.norm_off = d.xq_off as i32;
+            bma_dn.a.ss_off = d.xd_off as i32;
+            let dn_k = if ntok > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
+            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok * TOPK, 1), 128);
+            d.dn_part_off
+        } else {
+            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+            0
+        };
         {
             let pc = VerifyPostConvArgs {
                 ntok: ntok as u32, tstride: d.stride as u32,
@@ -5635,7 +6223,7 @@ impl Engine {
                 convw_off: l.ffn_post_conv, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                 res_off: Arena::vec(mid) as i32,
                 save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD + E) as u32,
-                pad0: 0, pad1: 0,
+                pad0: dn_part_off, pad1: 0,
             };
             let sp = self.spec.borrow();
             e.buf(&sp.as_ref().unwrap().hist, 0, 8);
