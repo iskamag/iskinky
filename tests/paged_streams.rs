@@ -61,7 +61,7 @@ fn compare(what: &str, a: &[Vec<u32>], b: &[Vec<u32>]) {
 fn two_streams_match_their_single_stream_runs() {
     assert!(std::env::var("INK_PAGED_KV").is_ok(), "this test needs INK_PAGED_KV=1");
     let kv8 = std::env::var("INK_KV8").is_ok();
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 512, kv8, streams: 2 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 512, kv8, streams: 2, ..Default::default() });
     assert_eq!(eng.streams, 2);
     assert!(eng.paged_decode(), "the two-stream path is the paged path");
     let tk = Tokenizer::load(&eng.g);

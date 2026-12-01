@@ -107,7 +107,7 @@ fn case(ctx: usize, n_short: usize, n_long: usize, nq: usize, path: &str) {
     }
     let paged = std::env::var("DEVTOOLS_KV_ROLE").unwrap() == "paged";
     if paged { std::env::set_var("INK_PAGED_KV", "1"); }
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
     assert_eq!(eng.paged_decode(), paged, "layout flag did not take");
     let tk = Tokenizer::load(&eng.g);
     let p = prompt(n_long);

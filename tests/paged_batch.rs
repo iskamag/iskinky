@@ -115,7 +115,7 @@ fn four_streams_match_their_single_stream_runs() {
     let streams: usize = std::env::var("INK_BATCH_STREAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     // 4 x 256 tokens: the sliding-window pool (41 pages x 40 slots per stream) dominates; the weights
     // must still fit so the engine stays fully resident (the batched path has no host tier)
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 256, kv8, streams });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 256, kv8, streams, ..Default::default() });
     assert_eq!(eng.streams, streams);
     assert!(eng.paged_decode(), "the batched path is the paged path");
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");

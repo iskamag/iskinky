@@ -50,7 +50,7 @@ fn run(eng: &Engine, snap: &KvSnapshot, stream: usize, n: usize, feed: &[u32]) -
 
 fn case(ctx: usize, n_prompt: usize, steps: usize, streams: usize) {
     let kv8 = std::env::var("INK_KV8").is_ok();
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams, ..Default::default() });
     assert!(eng.paged_decode(), "this test is the paged path");
     let tk = Tokenizer::load(&eng.g);
     let ps: Vec<Vec<u32>> = (0..streams).map(|s| prompt(n_prompt, s)).collect();

@@ -55,7 +55,7 @@ fn sample_rows(eng: &Engine, n_prompt: usize, n_pos: usize) -> Vec<Row> {
 fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: bool, disk: bool)
     -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>, [usize; 5]) {
     KV_DISK.store(disk, std::sync::atomic::Ordering::Relaxed);
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
     assert!(eng.paged_decode(), "this test is the paged path");
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let tk = Tokenizer::load(&eng.g);
