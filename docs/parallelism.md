@@ -138,11 +138,11 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
 ## Blockers / gotchas
 
 - `--kv8` is opt-in and lossy: build.rs compiles the `-DKV8` kernel `.so` next to the fp16 one and the
-  engine loads it only when the flag is set. `--kv-disk` and the dev tools that read the fp16 cache
-  still refuse an 8-bit cache.
+  engine loads it only when the flag is set. Both disk tiers and the K/V dev tools carry kv8 records as
+  whole rows (`src/kvrec.rs`); `qcap`/`prune` still need the fp16 attention path (`hatt`).
 - `BatchEngine` cannot be reused on ROCm (`hgemm` assert, wrong memory limit).
 - Phase 1/2 double allocation during ingest; cap early context until paged prefill removes it.
-- Existing dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, `tier`, `--kv-disk`, `--loop-cd`)
-  assume dense rings; gate them while paged.
+- `prune`/`qcap` assume dense rings and the fp16 attention path; `kv_dump`, `kv_screen` and
+  snapshot/restore cover dense and paged, fp16 and kv8. `--loop-cd` still refuses both disk tiers.
 - Full-slot K/V cannot be replayed from a bounded window; store or compress it.
 - kv8 scales live inside the row; all page copies must be raw.

@@ -169,8 +169,9 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 - Using int8 prefill consumers for batched decode breaks bit equality; use decode twins.
 - Memory at B>=3: fp16 allows B=4 at ~4K only without the ring; 4x8K pages need `--kv8` (now built
   and quality-gated). Admission must reject, not evict.
-- Dev paths (`prune`, `qcap`, `kv_dump`, `kv_screen`, snapshot/restore, `--kv-disk`,
-  `Session::resume`, persona, tier) stay gated in paged mode.
+- Dev paths still gated in paged mode: `prune`/`qcap` (also fp16-attention-only), `--kv-disk` with more
+  than one stream, `--loop-cd` with a disk tier, `Session::resume`, persona, tier. `kv_dump`,
+  `kv_screen` and snapshot/restore work on pages and read kv8 records.
 - Hidden single-token assumptions: `sel_log` stride, arena row offsets, single logits buffer.
   Build the batch layer on `BArena`/`mix_t`, which already handle `t` tokens.
 - SWA page-direct prefill is the one unproven assumption; verify with
