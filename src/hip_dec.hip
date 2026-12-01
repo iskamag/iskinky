@@ -597,12 +597,16 @@ __device__ __forceinline__ void k_moe_down_body(const uchar * PB, float * A, flo
         if (lane == 0) {
             const uint row = row0 + r;
             if (row >= E) continue;
-            float * h = CS + a.cs_off + row * 3;
-            const float * w = (const float *)(PB + a.convw_off) + row * 4;
-            const float h0 = h[0], h1 = h[1], h2 = h[2];
-            const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
-            h[0] = h1; h[1] = h2; h[2] = y;
-            A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+            if (a.pad2 == 1u) {
+                A[a.out_off + row] = y;
+            } else {
+                float * h = CS + a.cs_off + row * 3;
+                const float * w = (const float *)(PB + a.convw_off) + row * 4;
+                const float h0 = h[0], h1 = h[1], h2 = h[2];
+                const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+                h[0] = h1; h[1] = h2; h[2] = y;
+                A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+            }
         }
     }
 }

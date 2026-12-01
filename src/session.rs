@@ -17,7 +17,10 @@ pub struct Session<'a> {
     pub n_past: usize,
     /// a sampled token not yet fed through the model (it becomes the first input of the next step)
     pending: Option<u32>,
+    /// committed token history for prompt/n-gram lookup speculation
+    pub history: Vec<u32>,
     pub stats: Stats,
+    pub spec_stats: crate::specdec::SpecStats,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -29,20 +32,20 @@ impl<'a> Session<'a> {
     /// Stream 0's session; clears the whole engine (every stream).
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         eng.reset();
-        Session { eng, tk, stream: 0, n_past: 0, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream: 0, n_past: 0, pending: None, history: Vec::new(), stats: Stats::default(), spec_stats: Default::default() }
     }
 
     /// A session on stream `stream` of an engine sized for several sequences. Clears only that
     /// stream; the other streams keep their context.
     pub fn with_stream(eng: &'a Engine, tk: &'a Tokenizer, stream: usize) -> Session<'a> {
         eng.reset_stream(stream);
-        Session { eng, tk, stream, n_past: 0, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream, n_past: 0, pending: None, history: Vec::new(), stats: Stats::default(), spec_stats: Default::default() }
     }
 
     /// Resume a session whose first `n_past` tokens are already committed in `eng`'s KV/conv cache.
     pub fn resume(eng: &'a Engine, tk: &'a Tokenizer, n_past: usize) -> Session<'a> {
         assert!(!eng.paged_mode, "Session::resume trusts a caller-supplied dense cache; the paged path has no such cache to point at");
-        Session { eng, tk, stream: 0, n_past, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream: 0, n_past, pending: None, history: Vec::new(), stats: Stats::default(), spec_stats: Default::default() }
     }
 
     /// Resume a paged-KV session on `stream` whose first `n_past` tokens were populated by
@@ -50,7 +53,7 @@ impl<'a> Session<'a> {
     pub fn resume_paged(eng: &'a Engine, tk: &'a Tokenizer, stream: usize, n_past: usize) -> Session<'a> {
         assert!(eng.paged_decode(), "Session::resume_paged requires INK_PAGED_KV=1");
         assert!(stream < eng.streams, "stream {stream} of {}", eng.streams);
-        Session { eng, tk, stream, n_past, pending: None, stats: Stats::default() }
+        Session { eng, tk, stream, n_past, pending: None, history: Vec::new(), stats: Stats::default(), spec_stats: Default::default() }
     }
 
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
@@ -83,6 +86,7 @@ impl<'a> Session<'a> {
         // INK_PAGED_KV: the prefill wrote the pages; both decode parity tables get the mappings now
         self.eng.paged_finish_prefill_on(self.stream);
         self.n_past = end;
+        self.history.extend_from_slice(&all);
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
         self.eng.token_at_on(self.stream, end)
@@ -164,6 +168,92 @@ impl<'a> Session<'a> {
             }
             self.pending = Some(tok);
         }
+        self.stats.gen_tokens += n;
+        self.stats.gen_time += t0.elapsed();
+        n
+    }
+
+    /// Lossless speculative decoding (prompt/n-gram lookup + batched-decode verify + exact 48-slot CS rollback).
+    /// Requires paged KV (`INK_PAGED_KV=1`); falls back to `generate` if speculation is disabled or paged KV is off.
+    pub fn generate_spec(
+        &mut self,
+        first: u32,
+        max: usize,
+        sampler: &mut Sampler,
+        cfg: crate::specdec::SpecCfg,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> usize {
+        if !cfg.enabled() || !self.eng.paged_decode() || self.eng.tier_on() {
+            return self.generate(first, max, sampler, on_token);
+        }
+        let t0 = Instant::now();
+        let eng = self.eng;
+        let eos = self.tk.eos;
+        eng.release_batch();
+
+        let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        self.history.push(tok);
+        let mut n = 1usize;
+        let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+
+        while !stop {
+            let max_rem = (max - n).min(self.ctx_left().saturating_sub(1));
+            let drafts = crate::specdec::propose_ngram(&self.history, cfg, max_rem);
+            if drafts.is_empty() {
+                // No n-gram match: normal single-token decode step (zero speculation overhead).
+                eng.set_tokens_on(self.stream, self.n_past, &[tok]);
+                eng.gen_reserve(self.n_past);
+                eng.step_on(self.stream, self.n_past, true, sampler.greedy()).waitUntilCompleted();
+                self.n_past += 1;
+                self.spec_stats.fallback_steps += 1;
+                tok = if sampler.greedy() {
+                    eng.token_at_on(self.stream, self.n_past)
+                } else {
+                    sampler.sample(eng.logits())
+                };
+                self.history.push(tok);
+                n += 1;
+                stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
+            } else {
+                // Verify [tok, drafts[0], ..., drafts[d-1]] in ONE batched-decode GEMV pass.
+                let mut block = Vec::with_capacity(1 + drafts.len());
+                block.push(tok);
+                block.extend_from_slice(&drafts);
+                let ntok = block.len();
+                let pos0 = self.n_past;
+                let target_am = eng.verify_batch_on(self.stream, pos0, &block);
+
+                let (emitted, accepted, committed) = if sampler.greedy() {
+                    crate::specdec::verify_greedy(&drafts, &target_am)
+                } else {
+                    let lg_vecs: Vec<Vec<f32>> = (0..ntok).map(|b| eng.batch_logits(b)).collect();
+                    let lg_refs: Vec<&[f32]> = lg_vecs.iter().map(|v| v.as_slice()).collect();
+                    crate::specdec::verify_rejection_deterministic(&drafts, &lg_refs, sampler)
+                };
+
+                eng.commit_verify_on(self.stream, pos0, committed, ntok);
+                self.n_past = pos0 + committed;
+
+                self.spec_stats.verify_rounds += 1;
+                self.spec_stats.draft_proposed += drafts.len();
+                self.spec_stats.draft_accepted += accepted;
+
+                // Emit all verified tokens in exact order; stop immediately on eos / max / callback false.
+                let mut last_tok = tok;
+                for &et in &emitted {
+                    self.spec_stats.verify_emitted += 1;
+                    self.history.push(et);
+                    last_tok = et;
+                    n += 1;
+                    if et == eos || !on_token(et) || n >= max || self.ctx_left() < 2 {
+                        stop = true;
+                        break;
+                    }
+                }
+                tok = last_tok;
+            }
+        }
+        self.pending = Some(tok);
         self.stats.gen_tokens += n;
         self.stats.gen_time += t0.elapsed();
         n

@@ -167,7 +167,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         const bool valid = j < j1;
         const uint p = a.first_pos + min(j, j1 - 1);
         float acc[3] = {0, 0, 0};
-        if (p == a.pos) {
+        if (p == a.pos && owns) {
             for (int c = 0; c < 8; c++) {
                 const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -209,7 +209,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             o[h] *= sc_[h];
         }
 #ifdef KV8
-        { const float vsc = (p == a.pos) ? 1.0f : kv_vscale(KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p)); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
+        { const float vsc = (p == a.pos && owns) ? 1.0f : kv_vscale(KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p)); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
 #endif
 
         // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
@@ -228,7 +228,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             const uint jq = jb + q;
             if (jq >= j1) break;
             const uint pq = a.first_pos + jq;
-            const v4f v = (pq == a.pos) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
+            const v4f v = (pq == a.pos && owns) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
             for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
         }
     }
@@ -542,5 +542,6 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
 
 #include "hip_serve.hip"
 #include "hip_kv4.hip"
+#include "hip_spec.hip"
 
 #endif
