@@ -143,6 +143,6 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
 - `BatchEngine` cannot be reused on ROCm (`hgemm` assert, wrong memory limit).
 - Phase 1/2 double allocation during ingest; cap early context until paged prefill removes it.
 - `prune`/`qcap` assume dense rings and the fp16 attention path; `kv_dump`, `kv_screen` and
-  snapshot/restore cover dense and paged, fp16 and kv8. `--loop-cd` still refuses both disk tiers.
+  snapshot/restore cover dense and paged, fp16 and kv8. `--loop-cd` works with both disk tiers.
 - Full-slot K/V cannot be replayed from a bounded window; store or compress it.
 - kv8 scales live inside the row; all page copies must be raw.

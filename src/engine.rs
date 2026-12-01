@@ -23,6 +23,8 @@ pub const N_PASS: usize = 3;
 pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
+/// default `--loop-cd` contrast weight (useful range 0.25-0.5, see docs/loop-cd.md; 0.0 disables it)
+pub const DEFAULT_LOOP_CD: f32 = 0.35;
 
 /// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
 /// 32-wide consumers take the routing's own tiles. Upper bound over `t * TOPK` assignments, split over NEXP
@@ -636,9 +638,10 @@ pub struct Engine {
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
-    /// `--loop-cd <alpha>`: loop-wise contrastive decoding on the decode path (0 = off), and which loop
-    /// pass the contrast snapshot is taken at. Shaping (`softcap`) stays where it was: it is monotone, so
-    /// capping the contrasted logits is the same as capping both sides.
+    /// `--loop-cd <alpha>`: loop-wise contrastive decoding on prefill's last token and decode steps
+    /// (default `DEFAULT_LOOP_CD`, 0 = off), and which loop pass the contrast snapshot is taken at.
+    /// Shaping (`softcap`) stays where it was: it is monotone, so capping the contrasted logits is the
+    /// same as capping both sides.
     pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
     /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
     cs_bak: Buf,
@@ -675,6 +678,20 @@ fn check_mv_segment(role: &str, ty: u32, k: usize) {
 
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+/// Slot execution order of a decode step, matching `encode_step_cx`. With `--loop-cd`, the contrast
+/// tail (`LOOP_END..N_PHYS`) runs immediately after `cd_pass` finishes and before the real tail, so the
+/// dense disk tier plans cold reads for all 54 executions in the exact order `layer()` runs them.
+pub(crate) fn tier_exec_order(cd: bool, cd_pass: usize) -> Vec<usize> {
+    let cd_pass = cd_pass.min(N_PASS - 1);
+    let mut order: Vec<usize> = (0..LOOP_START).collect();
+    for pass in 0..N_PASS {
+        for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); }
+        if cd && pass == cd_pass { order.extend(LOOP_END..N_PHYS); }
+    }
+    order.extend(LOOP_END..N_PHYS);
+    order
 }
 
 /// `Engine::load_with_opts`: the context, the cache width, and how many independent sequences the
@@ -937,7 +954,7 @@ impl Engine {
             // the prefill's last layer computes only its tail rows (dev probes clear this)
             tail: std::cell::Cell::new(true),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            loop_cd: std::cell::Cell::new(0.0), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
+            loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab,
         };
@@ -1449,9 +1466,7 @@ impl Engine {
         let half_recs = t.stg.borrow().length() / 2 / rec;
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
-        let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
-        order.extend(LOOP_END..N_PHYS);
+        let order = tier_exec_order(logits && self.loop_cd.get() != 0.0, self.loop_cd_pass.get());
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
             let kind = if swa { 0 } else { 1 };
@@ -2861,9 +2876,10 @@ impl Engine {
     /// real tail (which overwrites the K/V at this position with the correct values) and the conv state of
     /// those slots is saved first, then put back: the real tail then sees exactly the inputs it would have
     /// seen without --loop-cd (the ring shift is not idempotent, so without the restore the real tail would
-    /// read a history that had been advanced twice).
+    /// read a history that had been advanced twice). Both `--kv-disk` tiers work: dense `step_on` plans
+    /// cold reads for the contrast tail in execution order, and paged `pg_step_on` replays the cold rounds
+    /// for the full-attention tail layer.
     fn contrast_logits(&self, cx: &mut Cx, seq: usize, pos: usize, cur: usize, blocks: &[usize], prelude: usize) {
-        assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
         self.cs_bak(&cx.e, seq, 0);
         // `prelude` is pinned: passes after this one still feed it to their layers, and the scheduler is
         // the same round-robin pool the step's own layers draw their temporaries from
@@ -2880,7 +2896,7 @@ impl Engine {
     /// tokens of the chunk exist only then -- so both the K/V row at this position and the conv state are
     /// already written and have to be saved and put back around the contrast.
     fn prefill_contrast(&self, cx: &mut Cx, seq: usize, pos: usize, dv: &[usize]) {
-        assert!(!self.tier_on(), "--loop-cd cannot be combined with --kv-disk");
+        assert!(!self.tier_on(), "prefill needs the whole cache in memory: call tier_leave() first");
         let (blocks, cur) = dv.split_at(dv.len() - 1);
         self.cs_bak(&cx.e, seq, 0);
         self.kv_row_bak(&cx.e, seq, pos, 0);
@@ -3307,7 +3323,7 @@ impl Engine {
     // (the gate+up twin also unions the selected experts).
     //
     // Supported configuration: paged K/V, no disk tier, no prune, no persona/LoRA, no CPU experts,
-    // no loop-CD, no fused mix. Prefill stays per stream (`Session::prefill`).
+    // no fused mix. Prefill stays per stream (`Session::prefill`).
 
     /// Allocate (or enlarge) the batched decode arena. Nothing may be in flight on the GPU.
     fn batch_arena(&self, ntok: usize) {
@@ -3452,7 +3468,6 @@ impl Engine {
     /// contrast tail writes at the current position, and every stream's tail conv state is saved and put
     /// back because the 3-tap ring is not idempotent.
     fn contrast_logits_batch(&self, e: &Enc, poss: &[usize], d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
-        assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
         let ntok = poss.len();
         for seq in 0..ntok { self.cs_bak_tok(e, seq, seq, 0); }
         let (mut early, pinned) = (cur, [prelude]);
@@ -4349,6 +4364,34 @@ mod tests {
             let e = std::panic::catch_unwind(|| check_mv_segment("attn_output", T_Q8_0, k)).expect_err("must reject");
             let m = *e.downcast::<String>().expect("assert! with a format string panics with a String");
             assert!(m.contains("attn_output") && m.contains(&k.to_string()) && m.contains(&XQ_MAX.to_string()), "{m}");
+        }
+    }
+
+    #[test]
+    fn default_loop_cd_is_in_recommended_range() {
+        assert!(DEFAULT_LOOP_CD >= 0.25 && DEFAULT_LOOP_CD <= 0.5, "DEFAULT_LOOP_CD = {DEFAULT_LOOP_CD}");
+    }
+
+    #[test]
+    fn tier_exec_order_matches_encode_step() {
+        let plain = tier_exec_order(false, 0);
+        assert_eq!(plain.len(), N_SLOT);
+        assert_eq!(&plain[..LOOP_START], &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(&plain[N_SLOT - (N_PHYS - LOOP_END)..], &[18, 19, 20, 21, 22, 23]);
+        let tail: Vec<usize> = (LOOP_END..N_PHYS).collect();
+        for (req, eff) in [(0usize, 0usize), (1, 1), (2, 2), (5, 2)] {
+            let ord = tier_exec_order(true, req);
+            assert_eq!(ord.len(), N_SLOT + (N_PHYS - LOOP_END));
+            assert!(ord.len() <= 64, "sel_log holds 64 layer executions");
+            // contrast tail sits right after pass `eff`
+            let at = LOOP_START + (eff + 1) * (LOOP_END - LOOP_START);
+            assert_eq!(&ord[at..at + tail.len()], &tail[..], "pass {req}");
+            // real tail still runs last
+            assert_eq!(&ord[ord.len() - tail.len()..], &tail[..], "pass {req}");
+            // removing the contrast tail reproduces the plain execution order
+            let mut stripped = ord.clone();
+            stripped.drain(at..at + tail.len());
+            assert_eq!(stripped, plain, "pass {req}");
         }
     }
 

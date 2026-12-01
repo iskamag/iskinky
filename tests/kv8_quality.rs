@@ -49,6 +49,8 @@ fn cape(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 fn collect(steps: usize, kv8: bool) -> Vec<Vec<f32>> {
     let ctx = 1024;
     let eng = Engine::load_with(&model(), ctx, kv8);
+    // isolate kv8 quantization error from --loop-cd's logit widening on ambiguous positions
+    if std::env::var("KV8Q_LOOP_CD").is_err() { eng.loop_cd.set(0.0); }
     let tk = Tokenizer::load(&eng.g);
     let mut out: Vec<Vec<f32>> = Vec::new();
     for doc in docs(&tk) {
