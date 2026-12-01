@@ -3184,6 +3184,12 @@ impl Engine {
         let p = t.contents_ro_range(i * 4, 4);
         unsafe { *((p.as_ptr() as *const u8).add(i * 4) as *const i32) as u32 }
     }
+    /// Direct 4-byte device read of one emitted token (safe across back-to-back pipelined steps
+    /// without clearing `dirty_down` on unread adjacent token slots).
+    pub fn read_token_dev_on(&self, seq: usize, i: usize) -> u32 {
+        let idx = self.tok_base(seq) + i;
+        self.toks.read_range::<i32>(idx * 4, 1)[0] as u32
+    }
     pub fn logits(&self) -> &[f32] {
         // ROCm: pull only the logits range out of the arena (a whole-buffer sync would copy 4.5 MiB
         // and re-upload it on the next launch, and the sampler reads this every token)
@@ -4523,6 +4529,30 @@ impl Engine {
         let items: Vec<(usize, usize)> = poss.iter().enumerate().map(|(s, &p)| (s, p)).collect();
         let greedy = vec![BatchSample::greedy(); poss.len()];
         self.encode_step_batch_seqs(cb, &items, logits, if argmax { Some(greedy.as_slice()) } else { None });
+    }
+
+    /// Fast single-stream decode step on `seq` (`encode_step_on` — uses the lean single-token
+    /// `k_mv`/`k_moe_gu`/`k_moe_down`/`k_attn_paged*_d` kernels with zero `k_moe_tiles_dec_b`
+    /// overhead) with GPU argmax or GPU top-k/top-p sampling writing directly into
+    /// `TOKS[tok_base(seq) + pos + 1]`. Safe for 2-step GPU pipelining.
+    pub fn step_single_sampled(&self, seq: usize, pos: usize, sample: BatchSample) -> CmdBuf {
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: None };
+        self.encode_step_cx(&mut cx, seq, pos, true, sample.is_greedy());
+        if !sample.is_greedy() {
+            self.encode_batch_sample(
+                &cx.e,
+                &[(seq, pos)],
+                &[sample],
+                0,
+                self.ar.logits,
+                self.ar.amax,
+                None,
+            );
+        }
+        cx.e.end();
+        cb.commit();
+        cb
     }
 
     /// Batched decode step over an arbitrary active subset of streams `items[b] = (seq, pos)` with
