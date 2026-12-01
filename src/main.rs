@@ -60,6 +60,12 @@ options:
   --kv-disk         keep only half of the K/V cache in memory while generating (fp16 or --kv8); the older half lives
                     in a temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
                     tiers the full-attention pages instead of the dense rings
+  --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
+  --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
+  --swa-replay N    SWA bounded replay window in tokens on --kv-cache-load (default 1024; 0 = exact paste if SWA saved)
+  --kv-cache-exact  also persist SWA pages when saving (--kv-cache-save) for zero-replay exact paste
+  --scr-repair W    SCR repair window W tokens at seams when --kv-cache-load prompt differs (default 3)
+  --scr-max-spans K max relocated spans for SCR (default 6)
   --kv8             8-bit K/V cache: half the memory, lossy (kernels built with -DKV8; the default is fp16)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
@@ -72,6 +78,8 @@ struct Opts {
     interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
     eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
+    kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
+    scr_repair: usize, scr_max_spans: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -88,7 +96,9 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: 0.0, loop_cd_pass: 0 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: 0.0, loop_cd_pass: 0,
+                       kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
+                       kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -121,6 +131,12 @@ fn parse() -> (String, Opts) {
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv-cache-save" => o.kv_cache_save = v(),
+            "--kv-cache-load" => o.kv_cache_load = v(),
+            "--swa-replay" => o.swa_replay = v().parse().expect("swa-replay"),
+            "--kv-cache-exact" => o.kv_cache_exact = true,
+            "--scr-repair" => o.scr_repair = v().parse().expect("scr-repair"),
+            "--scr-max-spans" => o.scr_max_spans = v().parse().expect("scr-max-spans"),
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
             "--temp" => { o.temp = v().parse().unwrap(); o.temp_set = true; }
@@ -175,19 +191,65 @@ fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
-    let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let toks = tk.encode(&text, true);
-    eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
-    let first = sess.prefill(&toks);
+    let (mut sess, first) = if !o.kv_cache_load.is_empty() {
+        let path = std::path::Path::new(&o.kv_cache_load);
+        let hdr = inkling::kvcache_disk::read_header(path).expect("read disk KV cache header");
+        let same_toks = hdr.n_tokens as usize == toks.len() && hdr.toks_hash == inkling::kvcache_disk::hash_tokens(&toks);
+        if same_toks {
+            let (_loaded, st) = eng.load_disk_cache(
+                0,
+                path,
+                inkling::kvcache_disk::LoadCacheOpts { swa_replay: o.swa_replay, ..Default::default() },
+            ).expect("load disk KV cache");
+            eprintln!("[inkling] loaded disk KV cache: {} tok ({} full pages pasted, replayed {} tok from {}, direct_io={})",
+                      st.n_tokens, st.n_full_pages, st.replay_tokens, st.replay_start, st.direct_io);
+            (Session::resume_paged(&eng, &tk, 0, st.n_tokens), st.first_token)
+        } else {
+            let (old_toks, st) = eng.load_disk_cache(
+                0,
+                path,
+                inkling::kvcache_disk::LoadCacheOpts { skip_replay: true, compute_logits: false, ..Default::default() },
+            ).expect("load disk KV cache for SCR");
+            let scr_cfg = inkling::scr::ScrConfig {
+                max_spans: o.scr_max_spans,
+                repair_w: o.scr_repair,
+                swa_replay: o.swa_replay,
+                preserve_intact_swa: false,
+                ..Default::default()
+            };
+            let scr = eng.scr_apply(0, &old_toks, &toks, scr_cfg);
+            eprintln!("[inkling] disk KV + SCR: {} -> {} tok | reused {} ({} zc pages, {} row-copied), prefilled {} tok (direct_io={})",
+                      old_toks.len(), toks.len(), scr.plan.reused_tokens, scr.reloc.zero_copy_pages.len(),
+                      scr.reloc.row_copied_tokens, scr.prefilled_tokens, st.direct_io);
+            (Session::resume_paged(&eng, &tk, 0, toks.len()), scr.first_token)
+        }
+    } else {
+        let mut sess = Session::new(&eng, &tk);
+        eng.prepare(toks.len(), toks.len());       // working memory for this prompt, mapped before the prefill starts
+        let first = sess.prefill(&toks);
+        (sess, first)
+    };
+    if !o.kv_cache_save.is_empty() {
+        let st = eng.save_disk_cache(
+            0,
+            std::path::Path::new(&o.kv_cache_save),
+            &toks,
+            inkling::kvcache_disk::SaveOpts { save_cs: true, save_swa: o.kv_cache_exact, next_token: first, ..Default::default() },
+        ).expect("save disk KV cache");
+        eprintln!("[inkling] saved disk KV cache to {}: {} tok, {} full pages, {} swa pages ({:.1} MiB, direct_io={})",
+                  o.kv_cache_save, st.n_tokens, st.n_full_pages, st.n_swa_pages, st.file_bytes as f64 / 1048576.0, st.direct_io);
+    }
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
     sess.generate(first, o.n, &mut sampler, |t| { if !o.quiet { r.push(&tk, t, &mut out); } true });
     r.end(&mut out);
     let s = sess.stats;
+    let p_tps = if s.prompt_time.as_secs_f64() > 0.0 { s.prompt_tokens as f64 / s.prompt_time.as_secs_f64() } else { 0.0 };
     eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
-              s.prompt_tokens, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(), s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
+              s.prompt_tokens, p_tps, s.gen_tokens, s.gen_tokens as f64 / s.gen_time.as_secs_f64(),
               if sampler.greedy() { " (greedy)" } else { "" }, kv_note(&eng, sess.n_past), sess.n_past);
 }
 

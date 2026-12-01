@@ -45,6 +45,14 @@ impl<'a> Session<'a> {
         Session { eng, tk, stream: 0, n_past, pending: None, stats: Stats::default() }
     }
 
+    /// Resume a paged-KV session on `stream` whose first `n_past` tokens were populated by
+    /// persistent disk-cache load (`Engine::load_disk_cache`) or SCR (`Engine::scr_apply`).
+    pub fn resume_paged(eng: &'a Engine, tk: &'a Tokenizer, stream: usize, n_past: usize) -> Session<'a> {
+        assert!(eng.paged_decode(), "Session::resume_paged requires INK_PAGED_KV=1");
+        assert!(stream < eng.streams, "stream {stream} of {}", eng.streams);
+        Session { eng, tk, stream, n_past, pending: None, stats: Stats::default() }
+    }
+
     pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
 
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.

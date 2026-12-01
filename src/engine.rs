@@ -207,7 +207,7 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
-    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set",
+    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
 ];
 
@@ -248,12 +248,12 @@ struct AttnArgs {
 /// page table itself is a bound buffer (slot 8), not an inline pointer.
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
-/// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table)
+/// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table; flags bit 0 = skip_kv_write)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
-/// paged prefill attention (`k_attn_b_paged`): AttnBArgs + pool geometry (slot 8 = page table)
+struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, flags: u32 }
+/// paged prefill attention (`k_attn_b_paged`): AttnBArgs + pool geometry (slot 8 = page table; min_kpos = key floor)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedBAttnArgs { a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
+struct PagedBAttnArgs { a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32 }
 /// dense <-> paged row copy (`k_page_ingest`; `dir` 0 dense->paged, 1 paged->dense) over slots
 /// `slot0 .. slot0 + n_slots` of the kind
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -267,6 +267,21 @@ struct PageCopyArgs { n_pages: u32, src: u32, dst: u32, pad: u32 }
 /// one page-table entry (`k_pt_set`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PtSetArgs { idx: u32, pid: u32, pad: [u32; 2] }
+/// raw K/V row relocation across pages (`k_page_reloc_rows`: SCR / NoPE unaligned spans)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_wrap: u32, dst_wrap: u32, n_slots: u32, pad: u32 }
+
+/// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
+/// The default (`skip_full_kv_write = false, swa_min_kpos = 0`) is bit-identical to normal prefill.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PrefillOpts {
+    /// Do not overwrite full-attention K/V rows (preserves exact pasted/relocated full-slot pages).
+    pub skip_full_kv_write: bool,
+    /// Do not overwrite sliding-window K/V rows (preserves intact SWA tail pages during seam passes).
+    pub skip_swa_kv_write: bool,
+    /// Clamp SWA prefill attention keys to `>= swa_min_kpos` (prevents reading unpopulated pages before `r0`).
+    pub swa_min_kpos: usize,
+}
 
 // ---- batched decode arg structs (docs/multi-stream.md phase 3b; src/hip_dec.hip, src/hip_paged.hip)
 /// sequences per batched dispatch: `MVB_NT` in src/hip_dec.hip
@@ -883,11 +898,8 @@ impl Engine {
         }
         let kv_file = || {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
-            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
-            // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), crate::hip::F_NOCACHE, 1); }
-            let _ = std::fs::remove_file(&path);       // it lives as long as the process
-            file
+            // uncached I/O: F_NOCACHE on macOS, posix_fadvise(DONTNEED) on Linux (avoids F_NOCACHE==0==F_DUPFD)
+            crate::pgdisk::open_temp_uncached(&path).expect("create the K/V file")
         };
         let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         let tier = if disk && !paged_mode {
@@ -1120,6 +1132,202 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+    }
+
+    // ---- SCR & persistent on-disk KV helpers (src/kvcache_disk.rs, src/scr.rs)
+
+    /// RoPE dimension count from GGUF metadata (0 = NoPE; required for page relocation & disk paste).
+    pub fn rope_dim(&self) -> u32 { self.g.u("inkling2_loop.rope.dimension_count") as u32 }
+    /// `(n_swa_slots, n_full_slots)` for the paged pools.
+    pub fn paged_slot_counts(&self) -> (usize, usize) { self.paged_slots() }
+    /// Geometry fingerprint used to reject disk KV caches created by a different model.
+    pub fn model_fingerprint(&self) -> u64 {
+        let (n_swa, n_full) = self.paged_slots();
+        crate::kvcache_disk::model_fingerprint(
+            self.n_vocab, n_full, n_swa, self.rope_dim(),
+            self.log_alpha, self.log_floor, self.tok_embd.rows, self.tok_embd.k,
+        )
+    }
+    /// Copy stream `seq`'s 3-tap conv state (`N_SLOT * NCH * 3 * 4` bytes = 3.66 MiB) to host.
+    pub fn cs_stream_bytes(&self, seq: usize) -> Vec<u8> {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        let len = CS_SEQ * 4;
+        unsafe { std::slice::from_raw_parts((self.cs.contents().as_ptr() as *const u8).add(off), len).to_vec() }
+    }
+    /// Restore stream `seq`'s 3-tap conv state from raw host bytes (`CS_SEQ * 4`).
+    pub fn set_cs_stream_bytes(&self, seq: usize, bytes: &[u8]) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(bytes.len(), CS_SEQ * 4, "conv-state stream width");
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(off), bytes.len()); }
+    }
+    /// Zero stream `seq`'s 3-tap conv state.
+    pub fn zero_cs_stream(&self, seq: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        unsafe { std::ptr::write_bytes((self.cs.contents().as_ptr() as *mut u8).add(off), 0, CS_SEQ * 4); }
+    }
+    /// Read one raw full-attention page (`page_bytes(kvb)`) of `(seq, slot_i, logical_page)` from
+    /// either the paged disk tier file (if spilled) or the resident GPU page pool.
+    pub fn read_full_page_raw(&self, seq: usize, slot_i: usize, page: usize, out: &mut [u8]) {
+        let pb = crate::paged::page_bytes(self.kvb);
+        assert_eq!(out.len(), pb);
+        let dref = self.pgd();
+        let spilled = seq == 0 && dref.as_ref().is_some_and(|d| d.on.get() && page < d.res_page.get());
+        if spilled {
+            let d = dref.as_ref().unwrap();
+            let off = crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, slot_i, page);
+            d.file.read_exact_at(out, off).expect("read spilled full-attention page");
+            return;
+        }
+        drop(dref);
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let idx = p.seqs[seq].full.index_of(page);
+        assert_eq!(p.seqs[seq].full.page_of[idx], page as i64, "full-attention page {page} is not mapped");
+        let pid = p.seqs[seq].full.entries[idx];
+        let raw = p.full.buf.read_range::<u8>((slot_i * p.full.n_pages + pid as usize) * pb, pb);
+        out.copy_from_slice(&raw);
+    }
+    /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
+    pub fn sync_paged_tables(&self, seq: usize) {
+        if !self.paged_mode { return; }
+        self.gpu.sync();
+        {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            p.seqs[seq].swa.dirty[0].clear();
+            p.seqs[seq].swa.dirty[1].clear();
+            p.seqs[seq].full.dirty[0].clear();
+            p.seqs[seq].full.dirty[1].clear();
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// Copy one physical page (`src_pid -> dst_pid`) across all slots of `kind` (0=swa, 1=full) on GPU.
+    pub fn gpu_page_copy(&self, kind: usize, src_pid: u32, dst_pid: u32) {
+        let (n_slots, n_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            (c.n_slots, c.n_pages)
+        };
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            e.buf(&c.buf, 0, 3);
+        }
+        let a = PageCopyArgs { n_pages: n_pages as u32, src: src_pid, dst: dst_pid, pad: 0 };
+        e.pso(&self.gpu.pso("k_page_copy"));
+        e.bytes(&a, 5);
+        e.dispatch((n_slots, 2 * NKV, 1), 128);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// Relocate raw K/V rows on GPU via `k_page_reloc_rows` (fp16 or kv8, never re-quantised).
+    pub fn gpu_reloc_paged_rows(
+        &self,
+        kind: usize,
+        src_pt: &[u32],
+        dst_pt: &[u32],
+        src_wrap: u32,
+        dst_wrap: u32,
+        copies: &[crate::scr::RowReloc],
+    ) {
+        if copies.is_empty() { return; }
+        let mut sb = Vec::with_capacity(src_pt.len() * 4);
+        for &x in src_pt { sb.extend_from_slice(&x.to_le_bytes()); }
+        let mut db = Vec::with_capacity(dst_pt.len() * 4);
+        for &x in dst_pt { db.extend_from_slice(&x.to_le_bytes()); }
+        let sbuf = self.gpu.buffer_with(&sb);
+        let dbuf = self.gpu.buffer_with(&db);
+        let (n_slots, n_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            (c.n_slots, c.n_pages)
+        };
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            e.buf(&c.buf, 0, 3);
+        }
+        e.buf(&sbuf, 0, 8);
+        e.buf(&dbuf, 0, 9);
+        e.pso(&self.gpu.pso("k_page_reloc_rows"));
+        for r in copies {
+            if r.len == 0 { continue; }
+            let a = PageRelocArgs {
+                n: r.len as u32,
+                src_pos0: r.old_pos as u32,
+                dst_pos0: r.new_pos as u32,
+                n_pages: n_pages as u32,
+                src_wrap,
+                dst_wrap,
+                n_slots: n_slots as u32,
+                pad: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((r.len, NKV, n_slots), HD);
+        }
+        e.unbind(8);
+        e.unbind(9);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// Persist stream `seq`'s paged KV cache to `path` (see `crate::kvcache_disk::save_stream`).
+    pub fn save_disk_cache(
+        &self,
+        seq: usize,
+        path: &std::path::Path,
+        toks: &[u32],
+        opts: crate::kvcache_disk::SaveOpts,
+    ) -> std::io::Result<crate::kvcache_disk::SaveStats> {
+        crate::kvcache_disk::save_stream(self, seq, path, toks, opts)
+    }
+    /// Load a persisted paged KV cache into stream `seq` with exact full-slot paste + SWA bounded replay.
+    pub fn load_disk_cache(
+        &self,
+        seq: usize,
+        path: &std::path::Path,
+        opts: crate::kvcache_disk::LoadCacheOpts,
+    ) -> std::io::Result<(Vec<u32>, crate::kvcache_disk::LoadStats)> {
+        crate::kvcache_disk::load_stream(self, seq, path, opts)
+    }
+    /// Apply SCR (Suffix Cache Reuse) & arbitrary NoPE chunk relocation on stream `seq`.
+    pub fn scr_apply(
+        &self,
+        seq: usize,
+        old_toks: &[u32],
+        new_toks: &[u32],
+        cfg: crate::scr::ScrConfig,
+    ) -> crate::scr::ScrStats {
+        crate::scr::apply_scr(self, seq, old_toks, new_toks, cfg)
     }
 
     /// allocate the page this step starts (if any), retire the one that fell out of the ring, and write
@@ -1643,7 +1851,9 @@ impl Engine {
             assert!(p.full.pages.refs(pid) > 0, "spill of an unmapped page {page}");
             for s in 0..nsl {
                 let blk = p.full.buf.read_range::<u8>((s * stride + pid as usize) * pb, pb);
-                d.file.write_all_at(&blk, crate::pgdisk::file_off(np, pb, s, page)).expect("write the K/V file");
+                let off = crate::pgdisk::file_off(np, pb, s, page);
+                d.file.write_all_at(&blk, off).expect("write the K/V file");
+                crate::pgdisk::advise_dontneed(&d.file, off, pb as u64);
             }
             drop(pg);
             let mut pg = self.paged.borrow_mut();
@@ -3858,8 +4068,15 @@ impl Engine {
         self.encode_prefill_on(0, cb, p0, t, logits, argmax)
     }
     pub fn encode_prefill_on(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
+        self.encode_prefill_ex(seq, cb, p0, t, logits, argmax, PrefillOpts::default())
+    }
+    /// Extended paged prefill supporting `PrefillOpts` (SWA bounded replay & SCR repair without
+    /// overwriting exact full-attention K/V or reading unpopulated SWA keys below `swa_min_kpos`).
+    pub fn encode_prefill_ex(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool, opts: PrefillOpts) {
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        assert!(self.paged_mode || (!opts.skip_full_kv_write && !opts.skip_swa_kv_write && opts.swa_min_kpos == 0),
+                "PrefillOpts (SWA bounded replay / SCR) requires INK_PAGED_KV=1");
         // paged prefill: the chunk's attention reads its whole window plus itself, so both must be in
         // the pool. When the free list runs low, drain the queued chunks and retire everything older
         // than this chunk's window; those pages are read by neither this chunk nor the completed ones.
@@ -3867,15 +4084,15 @@ impl Engine {
             let (need, free) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("INK_PAGED_KV prefill without a page pool");
-                (p.prefill_need(seq, 0, p0, t), p.free_pages(0))
+                (p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos), p.free_pages(0))
             };
             if need > free {
                 self.gpu.sync();
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
-                let (lo, _) = crate::paged::prefill_range(0, p0, t);
+                let (lo, _) = crate::paged::prefill_range_from(0, p0, t, opts.swa_min_kpos);
                 p.retire_before(seq, 0, lo);
-                assert!(p.prefill_need(seq, 0, p0, t) <= p.free_pages(0),
+                assert!(p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos) <= p.free_pages(0),
                     "sliding-window page pool too small for a {t}-token prefill chunk");
             }
         }
@@ -3888,8 +4105,8 @@ impl Engine {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
                 p.prepare_prefill(seq, 1, p0, t);
-                p.prepare_prefill(seq, 0, p0, t);
-                p.seqs[seq].n_pos = p0 + t;
+                p.prepare_prefill_from(seq, 0, p0, t, opts.swa_min_kpos);
+                p.seqs[seq].n_pos = p.seqs[seq].n_pos.max(p0 + t);
             }
             self.paged_write_dirty(&e, seq, 0);
             // --loop-cd's contrast tail runs the decode path at the chunk's last position, and a decode
@@ -3915,7 +4132,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in 0..LOOP_START { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip], opts); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -3923,7 +4140,7 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
+            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0, opts); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
             // contrast tail cannot run here: the tail slots' keys for the earlier tokens of the chunk only
@@ -3941,7 +4158,7 @@ impl Engine {
                 snap = Some(dv);
             }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip], opts); }
         if let Some(dv) = snap {
             let mut cx = Cx { e, cb: None };
             self.prefill_contrast(&mut cx, seq, p0 + t - 1, &dv);
@@ -3973,7 +4190,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn layer_b(&self, e: &Enc, seq: usize, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
-               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
+               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize, opts: PrefillOpts) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -4114,7 +4331,8 @@ impl Engine {
                 let p = pg.as_ref().expect("paged prefill without a pool");
                 if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
             };
-            let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, pad: 0 };
+            let flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
+            let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
             self.go(e, C_KVPREP, "k_kvprep_paged_b", &pa, (t, NKV, 1), 128);
         } else {
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
@@ -4145,7 +4363,8 @@ impl Engine {
                 let p = pg.as_ref().expect("paged prefill without a pool");
                 if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
             };
-            let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, pad: 0 };
+            let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
+            let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
             self.go(e, C_ATTN, "k_attn_b_paged", &pa, (t.div_ceil(8), NKV, 1), 128);
             e.unbind(8);
         }
