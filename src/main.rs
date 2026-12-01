@@ -204,6 +204,8 @@ fn run(o: &Opts) {
                 path,
                 inkling::kvcache_disk::LoadCacheOpts { swa_replay: o.swa_replay, ..Default::default() },
             ).expect("load disk KV cache");
+            assert!(sampler.greedy() || st.restored_logits,
+                    "--kv-cache-load exact-paste without saved logits requires --greedy (or --swa-replay > 0)");
             eprintln!("[inkling] loaded disk KV cache: {} tok ({} full pages pasted, replayed {} tok from {}, direct_io={})",
                       st.n_tokens, st.n_full_pages, st.replay_tokens, st.replay_start, st.direct_io);
             (Session::resume_paged(&eng, &tk, 0, st.n_tokens), st.first_token)

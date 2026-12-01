@@ -178,18 +178,22 @@ fn run_short_and_exact_paste(kv8: bool) {
         }
         println!("[short replay kv8={kv8}] {steps} decode steps bit-identical!");
 
-        // 3. Exact-paste mode (`save_swa = true`, `swa_replay = 0`): 0 replay tokens, bit-identical decode!
+        // 3. Exact-paste mode (`save_swa = true`, `swa_replay = 0`): 0 replay tokens, restored logits
+        //    bit-identical (supports non-greedy sampling!), and bit-identical decode!
         let (loaded_e, ste) = eng.load_disk_cache(0, &p_exact, LoadCacheOpts { swa_replay: 0, compute_logits: false, ..Default::default() }).unwrap();
         assert_eq!(loaded_e, toks);
         assert_eq!(ste.replay_tokens, 0);
         assert!(ste.pasted_swa_pages > 0);
+        assert!(ste.restored_logits, "exact-paste load must restore logits for non-greedy sampling");
         assert_eq!(ste.first_token, ref_first);
+        let (_, lg_e_max) = kld_bits(&ref_logits, eng.logits());
+        assert_eq!(lg_e_max, 0.0, "exact-paste restored logits must be bit-identical");
         let dec_e = decode_steps(&eng, n_prompt, &feed);
         for (i, (a, b)) in ref_dec.iter().zip(&dec_e).enumerate() {
             let (_, m) = kld_bits(a, b);
             assert_eq!(m, 0.0, "exact-paste decode step {i} differs (max_abs={m})");
         }
-        println!("[short exact-paste kv8={kv8}] 0 replay tokens, {steps} decode steps bit-identical!");
+        println!("[short exact-paste kv8={kv8}] 0 replay tokens, logits & {steps} decode steps bit-identical!");
     }
 
     let _ = std::fs::remove_file(&p_replay);
@@ -232,9 +236,26 @@ fn run_long_swa_bounded_replay(kv8: bool) {
         (toks, first, lg0, dec, rows, feed)
     };
 
-    // 2. Fresh Engine load: paste full-attention pages raw + SWA bounded replay [376..1400)
+    // 2. Fresh Engine load: test `swa_replay < EXT` FIRST on a cold fresh Engine (with `--loop-cd 0.35`
+    //    active!) so unmapped SWA pages below `r0` are truly `INVALID` in device tables, proving
+    //    `swa_min_kpos` clamping prevents page faults in both `prefill_contrast` and decode!
     {
         let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1 });
+        eng.loop_cd.set(0.35);
+        for swa_replay in [3usize, 256] {
+            let (loaded, st) = eng.load_disk_cache(
+                0,
+                &path,
+                LoadCacheOpts { swa_replay, restore_cs: true, use_direct: true, compute_logits: true, skip_replay: false },
+            ).unwrap();
+            assert_eq!(loaded, toks);
+            assert_eq!(st.replay_tokens, swa_replay);
+            assert_eq!(eng.swa_min_kpos(0), n_prompt - swa_replay);
+            let _ = decode_steps(&eng, n_prompt, &feed[..4]);
+            println!("[long cold-fresh swa_replay={swa_replay} + --loop-cd 0.35 kv8={kv8}] 4 decode steps ok (swa_min_kpos={})", eng.swa_min_kpos(0));
+        }
+        eng.loop_cd.set(0.0);
+
         for (label, swa_replay, restore_cs) in [
             ("EXT=1024 + exact_cs", EXT, true),
             ("EXT=1024 + replayed_cs", EXT, false),

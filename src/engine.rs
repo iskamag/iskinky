@@ -1118,7 +1118,7 @@ impl Engine {
             let mut pg = self.paged.borrow_mut();
             let Some(p) = pg.as_mut() else { return };
             // the decode window keeps SWA_PAGES pages; the chunk's own pages go back to the pool
-            let keep = (p.seqs[seq].n_pos + 1).saturating_sub(EXT) / crate::paged::KV_BLK;
+            let keep = (p.seqs[seq].n_pos + 1).saturating_sub(EXT).max(p.seqs[seq].swa_min_kpos) / crate::paged::KV_BLK;
             p.retire_before(seq, 0, keep);
             p.seqs[seq].swa.mark_all();
             p.seqs[seq].full.mark_all();
@@ -1138,6 +1138,24 @@ impl Engine {
 
     /// RoPE dimension count from GGUF metadata (0 = NoPE; required for page relocation & disk paste).
     pub fn rope_dim(&self) -> u32 { self.g.u("inkling2_loop.rope.dimension_count") as u32 }
+    /// Oldest logical position whose SWA K/V row is populated for `seq` (0 on normal runs).
+    pub fn swa_min_kpos(&self, seq: usize) -> usize {
+        self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].swa_min_kpos)
+    }
+    /// Set the SWA key-position floor for `seq` (bounded SWA replay / SCR).
+    pub fn set_swa_min_kpos(&self, seq: usize, min_kpos: usize) {
+        if let Some(p) = self.paged.borrow_mut().as_mut() {
+            p.seqs[seq].swa_min_kpos = min_kpos;
+        }
+    }
+    /// Restore raw f32 logits (`n_vocab * 4` bytes) into the decode arena (used by exact-paste disk restore).
+    pub fn set_logits_bytes(&self, bytes: &[u8]) {
+        assert_eq!(bytes.len(), self.n_vocab * 4, "logits byte width");
+        let off = self.ar.logits as usize * 4;
+        let a = self.act.borrow();
+        a.write_range(off, bytes);
+        a.mark_dirty_down();
+    }
     /// `(n_swa_slots, n_full_slots)` for the paged pools.
     pub fn paged_slot_counts(&self) -> (usize, usize) { self.paged_slots() }
     /// Geometry fingerprint used to reject disk KV caches created by a different model.
@@ -3293,7 +3311,9 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn", &a, (n2, NKV, 1), 128);
             nsplit = n1 + n2;
         } else {
-            let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+            let swa_floor = if l.swa && self.paged_decode() { self.swa_min_kpos(seq).min(pos) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let nkeys = pos + 1 - first_pos;
             let kps = Self::split_kps(nkeys);
             nsplit = nkeys.div_ceil(kps);
             if self.paged_decode() {
@@ -3788,11 +3808,13 @@ impl Engine {
                                        tok: [AttnTok::default(); 8] };
         let mut maxsplit = 1usize;
         for (s, &pos) in poss.iter().enumerate() {
-            let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+            let swa_floor = if l.swa { self.swa_min_kpos(s).min(pos) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let nkeys = pos + 1 - first_pos;
             let kps = Self::split_kps(nkeys);
             let nsplit = nkeys.div_ceil(kps);
             let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-            ba.tok[s] = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, kps: kps as u32,
+            ba.tok[s] = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
                                   nsplit: nsplit as u32, sp0: 0, tau, par: (pos & 1) as u32 };
             maxsplit = maxsplit.max(nsplit);
         }
@@ -4107,6 +4129,7 @@ impl Engine {
                 p.prepare_prefill(seq, 1, p0, t);
                 p.prepare_prefill_from(seq, 0, p0, t, opts.swa_min_kpos);
                 p.seqs[seq].n_pos = p.seqs[seq].n_pos.max(p0 + t);
+                p.seqs[seq].swa_min_kpos = opts.swa_min_kpos;
             }
             self.paged_write_dirty(&e, seq, 0);
             // --loop-cd's contrast tail runs the decode path at the chunk's last position, and a decode

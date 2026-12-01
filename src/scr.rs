@@ -784,16 +784,23 @@ pub fn apply_scr_plan(
         })
         .collect();
 
+    let want_r0 = new_len.saturating_sub(cfg.swa_replay.min(EXT).max(1));
     for (idx, &(c0, c1)) in compute_spans.iter().enumerate() {
         let is_final_end = idx + 1 == compute_spans.len() && c1 == new_len;
         let contiguous = swa_valid_from.is_some() && swa_valid_to == c0;
-        if !contiguous {
+        let needs_tail_swa_prefix = is_final_end && swa_valid_from.is_none_or(|v| v > want_r0) && c0 > want_r0;
+        if !contiguous || needs_tail_swa_prefix {
             clear_swa();
             eng.zero_cs_stream(seq);
-            let warm0 = c0.saturating_sub(3);
+            let warm0 = if is_final_end {
+                want_r0.min(c0.saturating_sub(3))
+            } else {
+                c0.saturating_sub(3)
+            };
             swa_valid_from = Some(warm0);
             if warm0 < c0 {
-                // Warm up the 3-tap conv seam without overwriting exact relocated full-attention K/V!
+                // Warm up the 3-tap conv seam (and bounded SWA tail prefix when this Compute span
+                // ends at `new_len`) without overwriting exact relocated full-attention K/V!
                 run_range(
                     warm0,
                     c0,
@@ -848,7 +855,7 @@ pub fn apply_scr_plan(
             // Bounded SWA replay over the tail `[want_r0 .. new_len)` with `skip_full_kv_write = true`
             // so relocated full-attention K/V rows are NEVER overwritten.
             let want_r0 = new_len.saturating_sub(cfg.swa_replay.min(EXT).max(1));
-            if swa_valid_from.is_some() && swa_valid_to >= want_r0 && swa_valid_to < new_len {
+            if swa_valid_from.is_some_and(|v| v <= want_r0) && swa_valid_to >= want_r0 && swa_valid_to < new_len {
                 // Continue directly from where the last Compute span ended — zero duplicate work!
                 let min_kpos = swa_valid_from.unwrap();
                 run_range(

@@ -14,7 +14,7 @@
 
 use crate::gguf::Gguf;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier { Device, Host }
@@ -38,7 +38,7 @@ pub struct Weights {
     pub host_base: u64,
 }
 
-static PLACED: OnceLock<Weights> = OnceLock::new();
+static PLACED: RwLock<Option<Weights>> = RwLock::new(None);
 
 fn is_expert(name: &str) -> bool { name.contains("_exps") }
 
@@ -90,12 +90,14 @@ impl Weights {
     }
 }
 
-/// hand the plan to `engine::qw`
-pub fn set_plan(w: Weights) { let _ = PLACED.set(w); }
+/// hand the plan to `engine::qw` (replaces any prior Engine's placement so loading a second Engine
+/// in the same process does not inherit freed device/host base addresses from the first Engine)
+pub fn set_plan(w: Weights) { *PLACED.write().unwrap() = Some(w); }
 
 /// address of a tensor as the kernels see it (`None` before the plan is installed: Metal path)
 pub fn offset_of(name: &str) -> Option<u64> {
-    let w = PLACED.get()?;
+    let guard = PLACED.read().unwrap();
+    let w = guard.as_ref()?;
     let i = *w.by_name.get(name)?;
     let t = &w.tensors[i];
     Some(match t.tier {
@@ -105,4 +107,6 @@ pub fn offset_of(name: &str) -> Option<u64> {
     })
 }
 
-pub fn stats() -> Option<(usize, usize, usize, usize)> { PLACED.get().map(|w| w.summary()) }
+pub fn stats() -> Option<(usize, usize, usize, usize)> {
+    PLACED.read().unwrap().as_ref().map(|w| w.summary())
+}

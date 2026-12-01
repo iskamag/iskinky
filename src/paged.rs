@@ -201,6 +201,9 @@ pub struct SeqSlot {
     pub last_page: [i64; 2],
     /// positions whose K/V rows are in the pool
     pub n_pos: usize,
+    /// oldest logical position whose SWA K/V row is populated (0 on normal runs; `r0` after
+    /// bounded SWA replay with `swa_replay < EXT` so decode & `--loop-cd` never read unmapped pages)
+    pub swa_min_kpos: usize,
     /// index into the conv-state pool: `cs` selects `[N_SLOT][NCH][3]` floats in `Engine::cs`
     pub cs: usize,
 }
@@ -250,7 +253,7 @@ impl PagedKv {
         let seqs = (0..n_seqs).map(|cs| SeqSlot {
             swa: PageTable::new(vec![INVALID; swa_pages], swa_pages as u32, cs * swa_pages),
             full: PageTable::new(vec![INVALID; n_pages], 0, swa_pages * n_seqs + cs * n_pages),
-            last_page: [-1, -1], n_pos: 0, cs,
+            last_page: [-1, -1], n_pos: 0, swa_min_kpos: 0, cs,
         }).collect();
         PagedKv { swa, full, kvb, seqs, max_ctx, tables, table_len: [swa_pages, n_pages], freed: 0 }
     }
@@ -266,7 +269,7 @@ impl PagedKv {
     pub fn clear(&mut self) {
         self.swa.pages = PageFreelist::new(self.swa.n_pages);
         self.full.pages = PageFreelist::new(self.full.n_pages);
-        for s in &mut self.seqs { s.swa.clear(); s.full.clear(); s.last_page = [-1, -1]; s.n_pos = 0; }
+        for s in &mut self.seqs { s.swa.clear(); s.full.clear(); s.last_page = [-1, -1]; s.n_pos = 0; s.swa_min_kpos = 0; }
         self.freed = 0;
     }
 
@@ -279,6 +282,7 @@ impl PagedKv {
             self.seqs[seq].last_page[kind] = -1;
         }
         self.seqs[seq].n_pos = 0;
+        self.seqs[seq].swa_min_kpos = 0;
     }
 
     pub fn free_pages(&self, kind: usize) -> usize {

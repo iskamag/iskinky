@@ -36,6 +36,7 @@ pub const VERSION: u32 = 1;
 pub const FLAG_HAS_CS: u32 = 1 << 0;
 pub const FLAG_HAS_SWA: u32 = 1 << 1;
 pub const FLAG_KV8: u32 = 1 << 2;
+pub const FLAG_HAS_LOGITS: u32 = 1 << 3;
 
 /// FNV-1a 64-bit hash for token sequence and model-geometry fingerprinting.
 pub fn fnv64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
@@ -106,6 +107,8 @@ pub struct DiskCacheHeader {
     pub swa_meta_len: u64,
     pub swa_off: u64,
     pub swa_len: u64,
+    pub logits_off: u64,
+    pub logits_len: u64,
     pub total_bytes: u64,
 }
 
@@ -113,6 +116,7 @@ impl DiskCacheHeader {
     pub fn has_cs(&self) -> bool { (self.flags & FLAG_HAS_CS) != 0 }
     pub fn has_swa(&self) -> bool { (self.flags & FLAG_HAS_SWA) != 0 }
     pub fn is_kv8(&self) -> bool { (self.flags & FLAG_KV8) != 0 }
+    pub fn has_logits(&self) -> bool { (self.flags & FLAG_HAS_LOGITS) != 0 }
 
     /// Compute 4096-byte aligned section offsets for a given cache geometry.
     #[allow(clippy::too_many_arguments)]
@@ -156,16 +160,20 @@ impl DiskCacheHeader {
             (0, 0)
         };
 
-        let (swa_meta_off, swa_meta_len, swa_off, swa_len) = if n_swa_pages > 0 {
+        let (swa_meta_off, swa_meta_len, swa_off, swa_len, logits_off, logits_len) = if n_swa_pages > 0 {
+            flags |= FLAG_HAS_LOGITS;
             let moff = cur;
             let mlen = (n_swa_pages * 8) as u64; // i64 logical page per saved SWA page
             cur = align_up_u64(moff + mlen, a);
             let soff = cur;
             let slen = (n_swa_slots * n_swa_pages * pb) as u64;
             cur = align_up_u64(soff + slen, a);
-            (moff, mlen, soff, slen)
+            let loff = cur;
+            let llen = (n_vocab * 4) as u64;
+            cur = align_up_u64(loff + llen, a);
+            (moff, mlen, soff, slen, loff, llen)
         } else {
-            (0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0)
         };
 
         DiskCacheHeader {
@@ -193,6 +201,8 @@ impl DiskCacheHeader {
             swa_meta_len,
             swa_off,
             swa_len,
+            logits_off,
+            logits_len,
             total_bytes: cur,
         }
     }
@@ -236,6 +246,8 @@ impl DiskCacheHeader {
                 self.swa_meta_len,
                 self.swa_off,
                 self.swa_len,
+                self.logits_off,
+                self.logits_len,
                 self.total_bytes,
             ] {
                 put(&v.to_le_bytes());
@@ -295,6 +307,8 @@ impl DiskCacheHeader {
         let swa_meta_len = read_u64(&mut at);
         let swa_off = read_u64(&mut at);
         let swa_len = read_u64(&mut at);
+        let logits_off = read_u64(&mut at);
+        let logits_len = read_u64(&mut at);
         let total_bytes = read_u64(&mut at);
         let expected_csum = fnv64_bytes(0xcbf2_9ce4_8422_2325u64, &buf[..at]);
         let stored_csum = read_u64(&mut at);
@@ -332,6 +346,8 @@ impl DiskCacheHeader {
             swa_meta_len,
             swa_off,
             swa_len,
+            logits_off,
+            logits_len,
             total_bytes,
         })
     }
@@ -413,6 +429,7 @@ pub struct LoadStats {
     pub replay_start: usize,
     pub replay_tokens: usize,
     pub restored_cs: bool,
+    pub restored_logits: bool,
     pub direct_io: bool,
     pub first_token: u32,
 }
@@ -531,7 +548,7 @@ pub fn save_stream(
         write_aligned_section(&file, hdr.cs_off, &cs)?;
     }
 
-    // 5. Optional exact-paste SWA pages
+    // 5. Optional exact-paste SWA pages (+ final logits for zero-replay sampling)
     if !swa_live.is_empty() {
         let mut meta = Vec::with_capacity(swa_live.len() * 8);
         for &(lpg, _) in &swa_live {
@@ -548,6 +565,14 @@ pub fn save_stream(
                 let off = hdr.swa_off + ((s * swa_live.len() + idx) * pb) as u64;
                 file.write_all_at(&page_ab.as_slice()[..pb], off)?;
             }
+        }
+        drop(pg);
+        if hdr.has_logits() {
+            let lg = eng.logits();
+            let mut lb = Vec::with_capacity(lg.len() * 4);
+            for &x in lg { lb.extend_from_slice(&x.to_le_bytes()); }
+            assert_eq!(lb.len() as u64, hdr.logits_len);
+            write_aligned_section(&file, hdr.logits_off, &lb)?;
         }
     }
 
@@ -679,10 +704,11 @@ pub fn load_stream(
     let mut replay_start = n_tokens;
     let mut replay_tokens = 0usize;
     let mut restored_cs = false;
+    let mut restored_logits = false;
     let mut first_token = hdr.next_token;
 
     if !opts.skip_replay && replay.is_none() && hdr.has_swa() {
-        // Exact-paste mode: paste saved SWA pages + saved conv seam, zero replay!
+        // Exact-paste mode: paste saved SWA pages + saved conv seam (+ saved logits), zero replay!
         let n_swa_saved = hdr.n_swa_pages as usize;
         let meta_bytes = read_aligned_section(&file, hdr.swa_meta_off, hdr.swa_meta_len as usize)?;
         let logical_pages: Vec<i64> = meta_bytes
@@ -702,6 +728,7 @@ pub fn load_stream(
                 pids.push(pid);
             }
             p.seqs[seq].last_page[0] = max_pg;
+            p.seqs[seq].swa_min_kpos = 0;
             pids
         };
         {
@@ -721,6 +748,11 @@ pub fn load_stream(
             let cs = read_aligned_section(&file, hdr.cs_off, hdr.cs_len as usize)?;
             eng.set_cs_stream_bytes(seq, &cs);
             restored_cs = true;
+        }
+        if hdr.has_logits() {
+            let lb = read_aligned_section(&file, hdr.logits_off, hdr.logits_len as usize)?;
+            eng.set_logits_bytes(&lb);
+            restored_logits = true;
         }
         eng.sync_paged_tables(seq);
     } else if let Some((r0, end)) = replay {
@@ -755,6 +787,7 @@ pub fn load_stream(
         eng.paged_finish_prefill_on(seq);
         if opts.compute_logits {
             first_token = eng.token_at_on(seq, end);
+            restored_logits = true;
         }
         if opts.restore_cs && hdr.has_cs() {
             let cs = read_aligned_section(&file, hdr.cs_off, hdr.cs_len as usize)?;
@@ -774,6 +807,7 @@ pub fn load_stream(
             replay_start,
             replay_tokens,
             restored_cs,
+            restored_logits,
             direct_io,
             first_token,
         },
@@ -1070,9 +1104,11 @@ mod tests {
             assert_eq!(back.cs_off % DISK_ALIGN as u64, 0);
             assert_eq!(back.swa_meta_off % DISK_ALIGN as u64, 0);
             assert_eq!(back.swa_off % DISK_ALIGN as u64, 0);
+            assert_eq!(back.logits_off % DISK_ALIGN as u64, 0);
             assert_eq!(back.total_bytes % DISK_ALIGN as u64, 0);
             assert_eq!(back.has_cs(), save_cs);
             assert_eq!(back.has_swa(), swa_pages > 0);
+            assert_eq!(back.has_logits(), swa_pages > 0);
             assert_eq!(back.is_kv8(), kvb == 1);
             assert_eq!(back.n_full_pages as usize, 1500usize.div_ceil(KV_BLK));
         }
