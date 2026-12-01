@@ -439,7 +439,7 @@ pub fn plan_full_reloc(plan: &ScrPlan) -> FullRelocPlan {
 /// Apply `FullRelocPlan` in-place to stream `seq`'s full-attention page table & pool.
 /// Returns `true` if GPU `k_page_reloc_rows` was used for row copies.
 fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: usize) -> bool {
-    let pb = page_bytes(eng.kvb);
+    let pb = if eng.kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(eng.kvb) };
     let (_, n_full_slots) = eng.paged_slot_counts();
     let new_n_pages = reloc.new_n_pages;
 
@@ -574,24 +574,52 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: 
             p.seqs[seq].last_page[1] = if new_n_pages == 0 { -1 } else { new_n_pages as i64 - 1 };
             p.seqs[seq].n_pos = new_len;
         }
-        // Pack rows per destination page on host and write H2D
-        let row_bytes = HD * eng.kvb;
+        // Pack rows per destination page on host and write H2D (supports fp16, --kv8, and --kv4)
         let mut dst_pages: HashMap<usize, Vec<u8>> = HashMap::new();
-        for rc in &reloc.row_copies {
-            for i in 0..rc.len {
-                let sp = rc.old_pos + i;
-                let dp = rc.new_pos + i;
-                let spid = old_entries[sp / KV_BLK];
-                let soff = sp % KV_BLK;
-                let dpg = dp / KV_BLK;
-                let doff = dp % KV_BLK;
-                let src_blk = &staged[&spid];
-                let dst_blk = dst_pages.entry(dpg).or_insert_with(|| vec![0u8; n_full_slots * pb]);
-                for s in 0..n_full_slots {
-                    for wg in 0..2 * NKV {
-                        let s_off = s * pb + (wg * KV_BLK + soff) * row_bytes;
-                        let d_off = s * pb + (wg * KV_BLK + doff) * row_bytes;
-                        dst_blk[d_off..d_off + row_bytes].copy_from_slice(&src_blk[s_off..s_off + row_bytes]);
+        if eng.kv4 {
+            const KV4_BLK_BYTES: usize = crate::kv4::KV4_BLK_BYTES;
+            const KV4_WORDS_B: usize = crate::kv4::KV4_BLK_WORDS_BYTES;
+            for rc in &reloc.row_copies {
+                for i in 0..rc.len {
+                    let sp = rc.old_pos + i;
+                    let dp = rc.new_pos + i;
+                    let spid = old_entries[sp / KV_BLK];
+                    let soff = sp % KV_BLK;
+                    let dpg = dp / KV_BLK;
+                    let doff = dp % KV_BLK;
+                    let src_blk = &staged[&spid];
+                    let dst_blk = dst_pages.entry(dpg).or_insert_with(|| vec![0u8; n_full_slots * pb]);
+                    for s in 0..n_full_slots {
+                        for wg in 0..2 * NKV {
+                            let blk0 = s * pb + wg * KV4_BLK_BYTES;
+                            let sw = blk0 + soff * (HD / 2);
+                            let dw = blk0 + doff * (HD / 2);
+                            dst_blk[dw..dw + (HD / 2)].copy_from_slice(&src_blk[sw..sw + (HD / 2)]);
+                            let ss = blk0 + KV4_WORDS_B + soff * 4;
+                            let ds = blk0 + KV4_WORDS_B + doff * 4;
+                            dst_blk[ds..ds + 4].copy_from_slice(&src_blk[ss..ss + 4]);
+                        }
+                    }
+                }
+            }
+        } else {
+            let row_bytes = HD * eng.kvb;
+            for rc in &reloc.row_copies {
+                for i in 0..rc.len {
+                    let sp = rc.old_pos + i;
+                    let dp = rc.new_pos + i;
+                    let spid = old_entries[sp / KV_BLK];
+                    let soff = sp % KV_BLK;
+                    let dpg = dp / KV_BLK;
+                    let doff = dp % KV_BLK;
+                    let src_blk = &staged[&spid];
+                    let dst_blk = dst_pages.entry(dpg).or_insert_with(|| vec![0u8; n_full_slots * pb]);
+                    for s in 0..n_full_slots {
+                        for wg in 0..2 * NKV {
+                            let s_off = s * pb + (wg * KV_BLK + soff) * row_bytes;
+                            let d_off = s * pb + (wg * KV_BLK + doff) * row_bytes;
+                            dst_blk[d_off..d_off + row_bytes].copy_from_slice(&src_blk[s_off..s_off + row_bytes]);
+                        }
                     }
                 }
             }
@@ -641,6 +669,8 @@ pub fn apply_scr_plan(
     assert!(!new_toks.is_empty() && new_toks.len() < eng.max_ctx, "new_toks length out of context bounds");
 
     eng.gpu.sync();
+    // Invalidate DSpark draft cache for `seq` so same-length edits / image swaps never reuse stale taps.
+    eng.dspark_reset(Some(seq));
     // Leave streaming disk tier if active so every full-attention page is in the pool for relocation/prefill
     eng.tier_leave(old_toks.len());
 
@@ -918,6 +948,29 @@ pub fn apply_scr(
 ) -> ScrStats {
     let plan = plan_scr(old_toks, new_toks, cfg);
     apply_scr_plan(eng, seq, old_toks, new_toks, plan, cfg)
+}
+
+/// Multimodal / content-addressed SCR entry point:
+/// - Diffs `old_keys` -> `new_keys` (where vision token positions carry content-addressed virtual
+///   key tokens from `vision::build_vision_cache_keys`), so identical images relocate cleanly via
+///   zero-copy / `k_kv4_reloc_rows` while swapped images of identical dimensions NEVER falsely match.
+/// - Installs `new_embd_overrides` on `seq` BEFORE any Compute span or SWA seam replay so
+///   `k_embed_override` injects exact vision embeddings at every new/relocated position.
+/// - Feeds `new_real_toks` (real vocab IDs `< 0x8000_0000`) to `k_embed`.
+pub fn apply_scr_with_keys(
+    eng: &Engine,
+    seq: usize,
+    old_keys: &[u32],
+    new_keys: &[u32],
+    new_real_toks: &[u32],
+    new_embd_overrides: &[(usize, Vec<f32>)],
+    cfg: ScrConfig,
+) -> ScrStats {
+    assert_eq!(new_keys.len(), new_real_toks.len(), "new_keys and new_real_toks length mismatch");
+    let plan = plan_scr(old_keys, new_keys, cfg);
+    eng.clear_embd_overrides(seq);
+    eng.set_embd_overrides(seq, new_embd_overrides);
+    apply_scr_plan(eng, seq, old_keys, new_real_toks, plan, cfg)
 }
 
 #[cfg(test)]

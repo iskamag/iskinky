@@ -9,7 +9,7 @@
 
 use crate::sampler::Sampler;
 
-/// Maximum verify block size (`1` committed input token + up to `3` speculative drafts = `4`, matching `MVB_NT`).
+/// Maximum verify block size (`1` committed input token + up to `7` speculative drafts = `8`, matching `MVB_MAX_NT`).
 pub const SPEC_MAX_VERIFY: usize = 8;
 
 /// Loop-skipping self-speculation mode (0 MiB extra model weights).
@@ -34,7 +34,7 @@ pub struct SpecCfg {
     pub min_ngram: usize,
     /// Maximum n-gram suffix length to try first (default 6).
     pub max_ngram: usize,
-    /// Zero-VRAM loop-skipping self-speculation mode (`Off`, `L02`, or `L0`).
+    /// Zero-VRAM loop-skipping self-speculation mode (`Off`, `L2t`, `L02`, or `L0`).
     pub loop_mode: SpecLoopMode,
     /// Number of draft tokens per `--spec-loop` round (`1..=7`, 0 = off).
     pub loop_draft: usize,

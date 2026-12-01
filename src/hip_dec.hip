@@ -1000,6 +1000,7 @@ __device__ __forceinline__ void mv_dot_b(const Seg & S, const uchar * const * wp
 // non-zero byte `v` maps to stream slot `v - 1`. Allows continuous batching to decode any active
 // subset of streams without moving conv states.
 __device__ __forceinline__ uint mvb_seq(uint map, uint t) {
+    if (t >= 4u) return t;
     const uint v = (map >> (t * 8u)) & 0xFFu;
     return v ? (v - 1u) : t;
 }

@@ -190,3 +190,53 @@ fn session_generate_spec_matches_plain_greedy_and_sampled() {
     );
     assert_eq!(out_sr, out_ss, "fixed-seed speculative rejection sampling diverged from base sampler");
 }
+
+#[test]
+#[ignore]
+fn spec_loop_round_exact_all_modes() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts { max_ctx: 1024, kv8: true, kv4: true, streams: 1, ..Default::default() },
+    );
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
+    let tk = Tokenizer::load(&eng.g);
+    let prompt = "Write a short Rust function that reverses a linked list in-place:\n```rust\n";
+    let toks = tk.encode(prompt, true);
+    let n_gen = 48usize;
+
+    // Reference: plain greedy decode with default --loop-cd 0.35 and hybrid --kv4
+    let mut s_ref = Session::new(&eng, &tk);
+    let f_ref = s_ref.prefill(&toks);
+    let mut g_ref = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+    let mut out_ref = Vec::new();
+    s_ref.generate(f_ref, n_gen, &mut g_ref, |t| { out_ref.push(t); true });
+
+    // Every --spec-loop mode (L2t, L02, L0) must match plain decode token-for-token (guards
+    // Tail CS[18..24] restore before verify and exact 48-slot CS rollback on rejected drafts).
+    for mode in [
+        inkling::specdec::SpecLoopMode::L2t,
+        inkling::specdec::SpecLoopMode::L02,
+        inkling::specdec::SpecLoopMode::L0,
+    ] {
+        let mut s_sp = Session::new(&eng, &tk);
+        let f_sp = s_sp.prefill(&toks);
+        let mut g_sp = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+        let mut out_sp = Vec::new();
+        let cfg = SpecCfg::default().with_loop(mode, 4);
+        s_sp.generate_spec(f_sp, n_gen, &mut g_sp, cfg, |t| { out_sp.push(t); true });
+        let ss = s_sp.spec_stats;
+        eprintln!(
+            "[spec-loop {mode:?} kv4+cd] tokens={} exact={} | rounds={} acc={}/{} ({:.1}%) fallback={}",
+            out_sp.len(), out_ref == out_sp, ss.verify_rounds, ss.draft_accepted, ss.draft_proposed,
+            ss.accept_rate() * 100.0, ss.fallback_steps
+        );
+        assert_eq!(out_ref, out_sp, "spec-loop {mode:?} diverged from plain greedy decode!");
+        assert!(ss.verify_rounds > 0, "spec-loop {mode:?} ran zero verify rounds");
+        // Verify exact pending/n_past invariant for multi-turn continuation (guards High #4)
+        assert_eq!(s_sp.n_past, toks.len() + out_sp.len() - 1, "spec-loop {mode:?} over-committed n_past");
+    }
+}

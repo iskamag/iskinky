@@ -20,7 +20,65 @@
 
 use crate::gguf::{Gguf, Tensor, Value};
 use std::ffi::{c_char, c_int, CStr};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// Content-addressed virtual token ID (`bit 31 = 1`) uniquely identifying `(img_hash, tok_idx)`
+/// for KV `ChunkCache` prefix/NoPE matching and SCR relocation. Never passed to `k_embed`
+/// (vocab IDs are `< 0x8000_0000`, so collisions with real text tokens are impossible).
+#[inline]
+pub fn vision_cache_key_tok(img_hash: u64, tok_idx: usize) -> u32 {
+    let mut h = img_hash ^ (tok_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    0x8000_0000u32 | ((h as u32) & 0x7FFF_FFFFu32)
+}
+
+/// Build content-addressed cache-key tokens for a prompt containing vision `embd_overrides`.
+///
+/// Groups contiguous override runs into image spans, hashes each span's embeddings, and replaces
+/// each overridden position with `vision_cache_key_tok(span_hash, local_idx)`. Because `local_idx`
+/// is relative to the image span (not absolute prompt offset), identical images relocated under
+/// SCR or NoPE chunk reuse keep identical keys, while distinct images of identical pixel dimensions
+/// produce disjoint keys with zero false cache collisions.
+pub fn build_vision_cache_keys(prompt: &[u32], overrides: &[(usize, Vec<f32>)]) -> Vec<u32> {
+    let mut keys = prompt.to_vec();
+    if overrides.is_empty() {
+        return keys;
+    }
+    let mut sorted: Vec<(usize, &[f32])> = overrides
+        .iter()
+        .filter(|(p, _)| *p < keys.len())
+        .map(|(p, v)| (*p, v.as_slice()))
+        .collect();
+    sorted.sort_by_key(|&(p, _)| p);
+
+    let mut i = 0usize;
+    while i < sorted.len() {
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].0 == sorted[j - 1].0 + 1 {
+            j += 1;
+        }
+        // Hash this contiguous image span's embeddings (identical to `fnv1a_f32` over flattened embds).
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &(_, v) in &sorted[i..j] {
+            for &x in v {
+                for b in x.to_bits().to_le_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        for (local_idx, &(pos, _)) in sorted[i..j].iter().enumerate() {
+            keys[pos] = vision_cache_key_tok(h, local_idx);
+        }
+        i = j;
+    }
+    keys
+}
 
 extern "C" {
     fn ink_stbi_load_rgb_from_memory(
@@ -181,6 +239,8 @@ pub struct VisionEncoder {
     mm1_b: Option<Vec<f32>>,
     mm2_w: Vec<u16>,          // [proj_dim, 4096] F16
     mm2_b: Option<Vec<f32>>,
+    /// Thread-safe LRU cache of recently encoded images (keyed by 128-bit double hash + `(width, height)`).
+    lru: Mutex<Vec<((u64, u64, usize, usize), Arc<EncodedImage>)>>,
 }
 
 impl VisionEncoder {
@@ -355,13 +415,42 @@ impl VisionEncoder {
             mm1_b,
             mm2_w,
             mm2_b,
+            lru: Mutex::new(Vec::with_capacity(16)),
         })
     }
 
-    /// Encode an image source (`data:...`, file path, or URL) into `[n_tokens, proj_dim]` embeddings.
+    /// Encode an image source (`data:...`, file path, or URL) into `[n_tokens, proj_dim]` embeddings,
+    /// hitting the in-memory LRU cache (`0.000s` CPU encode) on repeat images across multi-turn chats.
     pub fn encode_source(&self, src: &str) -> Result<EncodedImage, String> {
         let img = RgbImage::from_source(src)?;
-        Ok(self.encode(&img))
+        Ok((*self.encode_cached(&img)).clone())
+    }
+
+    /// Encode an in-memory `RgbImage` with a 16-entry thread-safe LRU cache keyed by 128-bit content hash + dims.
+    pub fn encode_cached(&self, img: &RgbImage) -> Arc<EncodedImage> {
+        const MAX_LRU: usize = 16;
+        let (h1, h2) = hash128_rgb(img.width, img.height, &img.rgb);
+        let key = (h1, h2, img.width, img.height);
+        {
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = lru.iter().position(|(k, _)| *k == key) {
+                let entry = lru.remove(pos);
+                let hit = entry.1.clone();
+                lru.push(entry);
+                return hit;
+            }
+        }
+        let enc = Arc::new(self.encode(img));
+        {
+            let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = lru.iter().position(|(k, _)| *k == key) {
+                lru.remove(pos);
+            } else if lru.len() >= MAX_LRU {
+                lru.remove(0);
+            }
+            lru.push((key, enc.clone()));
+        }
+        enc
     }
 
     /// Encode an in-memory `RgbImage` on CPU into `[n_tokens, proj_dim]` embeddings.
@@ -557,6 +646,40 @@ impl VisionEncoder {
 }
 
 // ----------------------------------------------------------------------------- helpers & math
+
+/// 128-bit dual hash (FNV-1a + splitmix-avalanched polynomial mix) over `(width, height, rgb)`
+/// for collision-free in-memory vision LRU caching.
+fn hash128_rgb(w: usize, h: usize, rgb: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = (w as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (h as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ (rgb.len() as u64);
+    for b in (w as u64).to_le_bytes().into_iter().chain((h as u64).to_le_bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+    }
+    let mut chunks = rgb.chunks_exact(8);
+    for c in &mut chunks {
+        let word = u64::from_le_bytes(c.try_into().unwrap());
+        h1 ^= word;
+        h1 = h1.wrapping_mul(0x100000001b3).rotate_left(13);
+        h2 = h2.wrapping_add(word.wrapping_mul(0x94D0_49BB_1331_11EB)).rotate_left(27);
+        h2 = h2.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    }
+    for &b in chunks.remainder() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h2 = h2.rotate_left(7).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h1 ^= h1 >> 30;
+    h1 = h1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h1 ^= h1 >> 27;
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h2 ^= h2 >> 31;
+    (h1, h2)
+}
 
 fn align_up(v: usize, align: usize) -> usize {
     v.div_ceil(align) * align
@@ -1398,5 +1521,33 @@ mod tests {
         let p: Vec<f32> = (0..8).map(|i| i as f32).collect();
         let merged = patch_merge(&p, 4, 2, 1, 2);
         assert_eq!(merged, vec![0.0, 1.0, 4.0, 5.0, 2.0, 3.0, 6.0, 7.0]);
+    }
+
+    #[test]
+    fn vision_cache_keys_are_position_independent_and_collision_free() {
+        let img_a: Vec<Vec<f32>> = (0..16).map(|i| vec![i as f32 * 0.25, -0.5, 1.0]).collect();
+        let img_b: Vec<Vec<f32>> = (0..16).map(|i| vec![i as f32 * 0.25, 0.75, -1.0]).collect();
+
+        // Image A at offset 10
+        let mut p1 = vec![42u32; 40];
+        let ov1: Vec<(usize, Vec<f32>)> = img_a.iter().enumerate().map(|(i, v)| (10 + i, v.clone())).collect();
+        let k1 = build_vision_cache_keys(&p1, &ov1);
+
+        // Same Image A shifted to offset 19 (unaligned relocation!)
+        p1.resize(50, 42);
+        let ov_shift: Vec<(usize, Vec<f32>)> = img_a.iter().enumerate().map(|(i, v)| (19 + i, v.clone())).collect();
+        let k_shift = build_vision_cache_keys(&p1, &ov_shift);
+
+        // Different Image B of identical size at offset 10
+        let ov_b: Vec<(usize, Vec<f32>)> = img_b.iter().enumerate().map(|(i, v)| (10 + i, v.clone())).collect();
+        let k_b = build_vision_cache_keys(&p1[..40], &ov_b);
+
+        for i in 0..16 {
+            assert!(k1[10 + i] >= 0x8000_0000, "vision key must set bit 31");
+            assert_eq!(k1[10 + i], k_shift[19 + i], "relocated identical image must keep exact keys");
+            assert_ne!(k1[10 + i], k_b[10 + i], "distinct same-size images must not collide");
+        }
+        assert_eq!(k1[0], 42);
+        assert_eq!(k1[26], 42);
     }
 }

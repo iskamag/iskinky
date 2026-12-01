@@ -291,7 +291,9 @@ fn run(o: &Opts) {
     let (mut sess, first) = if !o.kv_cache_load.is_empty() {
         let path = std::path::Path::new(&o.kv_cache_load);
         let hdr = inkling::kvcache_disk::read_header(path).expect("read disk KV cache header");
-        let same_toks = hdr.n_tokens as usize == toks.len() && hdr.toks_hash == inkling::kvcache_disk::hash_tokens(&toks);
+        let same_toks = vision_overrides.is_empty()
+            && hdr.n_tokens as usize == toks.len()
+            && hdr.toks_hash == inkling::kvcache_disk::hash_tokens(&toks);
         if same_toks {
             let (_loaded, st) = eng.load_disk_cache(
                 0,
@@ -316,7 +318,12 @@ fn run(o: &Opts) {
                 preserve_intact_swa: false,
                 ..Default::default()
             };
-            let scr = eng.scr_apply(0, &old_toks, &toks, scr_cfg);
+            let scr = if vision_overrides.is_empty() {
+                eng.scr_apply(0, &old_toks, &toks, scr_cfg)
+            } else {
+                let new_keys = inkling::vision::build_vision_cache_keys(&toks, &vision_overrides);
+                inkling::scr::apply_scr_with_keys(&eng, 0, &old_toks, &new_keys, &toks, &vision_overrides, scr_cfg)
+            };
             eprintln!("[inkling] disk KV + SCR: {} -> {} tok | reused {} ({} zc pages, {} row-copied), prefilled {} tok (direct_io={})",
                       old_toks.len(), toks.len(), scr.plan.reused_tokens, scr.reloc.zero_copy_pages.len(),
                       scr.reloc.row_copied_tokens, scr.prefilled_tokens, st.direct_io);
@@ -413,7 +420,7 @@ fn bench(o: &Opts) {
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
     let first = sess.prefill(&toks);
     let spec_cfg = inkling::specdec::SpecCfg::lookup(o.spec_draft).with_loop(o.spec_loop, o.spec_loop_n);
-    if spec_cfg.enabled() {
+    if spec_cfg.enabled() || eng.dspark_enabled() {
         sess.generate_spec(first, n, &mut sampler, spec_cfg, |_| true);
     } else {
         sess.generate(first, n, &mut sampler, |_| true);
@@ -422,10 +429,10 @@ fn bench(o: &Opts) {
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
              s.prompt_tokens, s.prompt_time.as_secs_f64() * 1e3, s.prompt_tokens as f64 / s.prompt_time.as_secs_f64(),
              s.gen_tokens, s.gen_time.as_secs_f64() * 1e3, s.gen_tokens as f64 / s.gen_time.as_secs_f64());
-    if spec_cfg.enabled() {
+    if spec_cfg.enabled() || eng.dspark_enabled() {
         let ss = sess.spec_stats;
-        println!("spec lookup (D={}): rounds={} emitted={} acc={}/{} ({:.1}%, {:.2} tok/verify) fallback={}",
-                 spec_cfg.max_draft, ss.verify_rounds, ss.verify_emitted, ss.draft_accepted, ss.draft_proposed,
+        println!("spec (dspark={}, loop={:?}, lookup_D={}): rounds={} emitted={} acc={}/{} ({:.1}%, {:.2} tok/verify) fallback={}",
+                 eng.dspark_enabled(), spec_cfg.loop_mode, spec_cfg.max_draft, ss.verify_rounds, ss.verify_emitted, ss.draft_accepted, ss.draft_proposed,
                  ss.accept_rate() * 100.0, ss.mean_emitted_per_verify(), ss.fallback_steps);
     }
     println!("memory besides the weights: {} at {} tokens | prefill scratch {:.0} MiB while prefilling, {:.1} MiB while generating",
