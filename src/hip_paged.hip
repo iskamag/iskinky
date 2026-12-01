@@ -483,4 +483,29 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
     pt[a.idx] = a.pid;
 }
 
+// ------------------------------------------------------------------------------------------------
+// --loop-cd on the paged prefill path: the tail slots' K/V row at `pos`, saved to / restored from a raw
+// byte backup. One entry per (slot, K or V); the pool is bound at 3, the backup at 8, the stream's page
+// table at 9. dir 0: pool -> backup, dir 1: backup -> pool. Byte copies only: a kv8 row moves as it is.
+// `dst` is a byte offset; an entry's copy is NKV rows of HD * sizeof(kv_t) bytes.
+struct KvBakPagedArgs { uint n, dir, n_pages, pt_wrap, pos, pad[3]; uint slot[12]; uint dst[12]; };
+
+extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8, void * __b9) {
+    const KvBakPagedArgs & a = *(const KvBakPagedArgs *) __b5;
+    unsigned char * KV = (unsigned char *) __b3;
+    unsigned char * BAK = (unsigned char *) __b8;
+    const uint * pt = (const uint *) __b9;
+    const uint e = blockIdx.y, g = blockIdx.x;
+    if (e >= a.n) return;
+    const uint which = e & 1u, s = a.slot[e];
+    const uint page = a.pos / KV_PAGE, off = a.pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    const ulong row = (((ulong) s * a.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    unsigned char * p = KV + row * sizeof(kv_t);
+    unsigned char * b = BAK + (ulong) a.dst[e] + (ulong) g * (HD * sizeof(kv_t));
+    for (uint i = threadIdx.x; i < HD * sizeof(kv_t); i += blockDim.x)
+        if (a.dir) p[i] = b[i]; else b[i] = p[i];     // dir 1: restore, dir 0: save (Engine::kv_row_bak)
+}
+
 #endif

@@ -1,9 +1,16 @@
 //! Batched decode (phase 3b): four independent sequences on one paged engine, one token per sequence
 //! per dispatch. The same engine runs every stream alone (its own `step_on`) and then all four in one
-//! `step_batch`; every logit of every decode step and every greedy token must match as raw bits.
+//! `step_batch`; every logit of every decode step, every greedy token and every slot's newest K/V row
+//! must match as raw bits. Runs three times: plain, `--loop-cd 1e-30` and `--loop-cd 1 --loop-cd-pass 2`
+//! (both exact no-ops, see docs/loop-cd.md), so the paged row backup and the batched contrast tail are
+//! exercised too.
 //!
 //!   INK_PAGED_KV=1 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_batch -- --ignored --nocapture
+//!
+//! The prefill contrast runs too, and its row/conv-state backup is checked by the same comparison: a
+//! mis-restored prefill row changes the first decode step's logits, which the identity check requires
+//! to be bit-equal to the plain run.
 //!
 //! `INK_KV8=1` runs the 8-bit page variant; `INK_BATCH_TIME=1` adds the interleaved serial/batched
 //! timing of one decode step (three alternations; the numbers a commit message quotes).
@@ -105,38 +112,95 @@ fn compare(what: &str, a: &[u32], b: &[u32], step: usize) {
 fn four_streams_match_their_single_stream_runs() {
     assert!(std::env::var("INK_PAGED_KV").is_ok(), "this test needs INK_PAGED_KV=1");
     let kv8 = std::env::var("INK_KV8").is_ok();
+    let streams: usize = std::env::var("INK_BATCH_STREAMS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     // 4 x 256 tokens: the sliding-window pool (41 pages x 40 slots per stream) dominates; the weights
     // must still fit so the engine stays fully resident (the batched path has no host tier)
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 256, kv8, streams: 4 });
-    assert_eq!(eng.streams, 4);
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 256, kv8, streams });
+    assert_eq!(eng.streams, streams);
     assert!(eng.paged_decode(), "the batched path is the paged path");
     let tk = Tokenizer::load(&eng.g);
-    let prompts: Vec<Vec<u32>> = [(96usize, 0usize), (71, 1), (53, 2), (40, 3)].iter().map(|&(n, s)| prompt(n, s)).collect();
+    let all = [(96usize, 0usize), (71, 1), (53, 2), (40, 3)];
+    let prompts: Vec<Vec<u32>> = all[..streams].iter().map(|&(n, s)| prompt(n, s)).collect();
     let steps = 64;          // the phase's acceptance: 4 x 64 greedy steps bit-exact vs singles
 
     assert_eq!(eng.batch_info(), (0, 0), "no batched arena before the first batched step");
-    let rs = serial(&eng, &tk, &prompts, steps);
-    let rb = batched(&eng, &tk, &prompts, steps);
-    let (arena_streams, arena_bytes) = eng.batch_info();
-    assert_eq!(arena_streams, 4);
-    println!("  batched arena: {arena_streams} slices, {:.1} MiB", arena_bytes as f64 / 1048576.0);
-    for (s, (a, b)) in rs.iter().zip(&rb).enumerate() {
-        println!("  stream {s}: {} steps, feed {:?}..", a.feed.len(), &a.feed[..3]);
-        assert_eq!(a.feed, b.feed, "stream {s}: greedy tokens");
-        assert_eq!(a.logits.len(), b.logits.len(), "stream {s}: step count");
-        for i in 0..a.logits.len() {
-            compare(&format!("stream {s}"), &a.logits[i], &b.logits[i], i);
+
+    // (alpha, pass, name): 0 is the plain path; the other two are exact no-ops of it and must reproduce
+    // it bit for bit while the contrast machinery (K/V row backup on pages, cs backup, batched tail) runs
+    let cases = [(0.0f32, 0usize, "plain"), (1e-30, 0, "--loop-cd 1e-30"), (1.0, 2, "--loop-cd 1 --loop-cd-pass 2")];
+    let mut base: Option<Vec<Run>> = None;
+    for (alpha, pass, name) in cases {
+        eng.loop_cd.set(alpha);
+        eng.loop_cd_pass.set(pass);
+        let rs = serial(&eng, &tk, &prompts, steps);
+        let rb = batched(&eng, &tk, &prompts, steps);
+        if let Some(b0) = &base {
+            // identity: this run's batched logits, tokens and newest K/V rows must equal the plain run's
+            let mut bad_l = None;
+            for (s, (a, b)) in b0.iter().zip(&rb).enumerate() {
+                for i in 0..a.logits.len() {
+                    if let Some(j) = a.logits[i].iter().zip(&b.logits[i]).position(|(x, y)| x != y) {
+                        bad_l = Some(format!("stream {s} step {i} logit {j}: {} vs {}", f32::from_bits(a.logits[i][j]).to_bits(), f32::from_bits(b.logits[i][j]).to_bits()));
+                        break;
+                    }
+                }
+                if bad_l.is_some() { break; }
+            }
+            let bad_t = b0.iter().zip(&rb).position(|(a, b)| a.feed != b.feed);
+            let bad_r = b0.iter().zip(&rb).enumerate().find_map(|(s, (a, b))| {
+                a.last_rows.iter().zip(&b.last_rows).position(|(x, y)| x != y).map(|slot| (s, slot))
+            });
+            println!("  {name}: identity logits {:?}, tokens {:?}, K/V rows {:?}", bad_l.as_deref().map_or("same".into(), |d| d.to_string()), bad_t, bad_r);
         }
-        // every slot's K/V row at the last position: the steps above never attend to it, so this is
-        // the one part of the cache the logit comparison cannot see
-        assert_eq!(a.last_rows.len(), N_SLOT, "stream {s}: slot count");
-        for (slot, (x, y)) in a.last_rows.iter().zip(&b.last_rows).enumerate() {
-            if let Some(j) = x.iter().zip(y).position(|(p, q)| p != q) {
-                panic!("stream {s}: K/V row of slot {slot} differs at byte {j}: {} vs {}", x[j], y[j]);
+        for (s, (a, b)) in rs.iter().zip(&rb).enumerate() {
+            println!("  {name}, stream {s}: {} steps, feed {:?}..", a.feed.len(), &a.feed[..3]);
+            if a.feed != b.feed {
+                let i = a.feed.iter().zip(&b.feed).position(|(x, y)| x != y).unwrap();
+                let mut msg = format!("{name}: stream {s}: first differing feed at step {i}: {} vs {}", a.feed[i], b.feed[i]);
+                if i > 0 {
+                    let d = a.logits[i - 1].iter().zip(&b.logits[i - 1]).position(|(x, y)| x != y);
+                    msg += &format!("; logits[{i} - 1] first diff at {:?}", d);
+                }
+                panic!("{msg}");
+            }
+            assert_eq!(a.logits.len(), b.logits.len(), "{name}: stream {s}: step count");
+            for i in 0..a.logits.len() {
+                compare(&format!("{name} stream {s}"), &a.logits[i], &b.logits[i], i);
+            }
+            // every slot's K/V row at the last position: the steps above never attend to it, so this is
+            // the one part of the cache the logit comparison cannot see
+            assert_eq!(a.last_rows.len(), N_SLOT, "{name}: stream {s}: slot count");
+            for (slot, (x, y)) in a.last_rows.iter().zip(&b.last_rows).enumerate() {
+                if let Some(j) = x.iter().zip(y).position(|(p, q)| p != q) {
+                    panic!("{name}: stream {s}: K/V row of slot {slot} differs at byte {j}: {} vs {}", x[j], y[j]);
+                }
+            }
+        }
+        match base.take() {
+            None => {
+                let (arena_streams, arena_bytes) = eng.batch_info();
+                assert_eq!(arena_streams, streams);
+                println!("  batched arena: {arena_streams} slices, {:.1} MiB", arena_bytes as f64 / 1048576.0);
+                println!("  {name}: {streams} x {steps} batched steps are bit-identical to the single-stream runs");
+                base = Some(rb);
+            }
+            Some(b0) => {
+                // the identity: this run's logits/tokens/rows must equal the plain run's, byte for byte
+                for (s, (a, b)) in b0.iter().zip(&rb).enumerate() {
+                    assert_eq!(a.feed, b.feed, "{name}: stream {s}: identity tokens");
+                    for i in 0..a.logits.len() { compare(&format!("{name} identity stream {s}"), &a.logits[i], &b.logits[i], i); }
+                    for (slot, (x, y)) in a.last_rows.iter().zip(&b.last_rows).enumerate() {
+                        assert_eq!(x, y, "{name}: stream {s}: identity K/V row of slot {slot}");
+                    }
+                }
+                println!("  {name}: identical to the plain run (4 x {steps} steps)");
+                base = Some(b0);
             }
         }
     }
-    println!("  4 x {steps} batched steps are bit-identical to the single-stream runs");
+    let _ = base.take();
+    eng.loop_cd.set(0.0);
+    eng.loop_cd_pass.set(0);
 
     if std::env::var("INK_BATCH_TIME").is_ok() {
         // interleaved A/B: 8 serial steps (one dispatch set per stream) vs 8 batched steps, 3 pairs

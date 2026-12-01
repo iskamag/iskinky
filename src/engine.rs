@@ -265,6 +265,9 @@ struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
 /// --loop-cd (prefill): the tail slots' K/V row at the prefill's last position, saved and restored
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 12], dst: [u32; 12] }
+/// the same row through a page table (`k_loopcd_kv_paged`): pool at 3, backup at 8, table at 9
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvBakPagedArgs { n: u32, dir: u32, n_pages: u32, pt_wrap: u32, pos: u32, pad: [u32; 3], slot: [u32; 12], dst: [u32; 12] }
 /// dev (key eviction experiments): the far keys of the full-attention slots replaced by a selection (`rows` per group,
 /// the last one a summary of the evicted keys with score bias `lastbias`); keys from position `r0` on are untouched
 pub struct Prune { pub(crate) bag: Buf, pub(crate) rows: usize, pub(crate) r0: usize, pub(crate) lastbias: f32, pub(crate) use_sum: bool }
@@ -826,7 +829,8 @@ impl Engine {
             (gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb), gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb))
         };
         let cs = gpu.buffer(streams * N_SLOT * NCH * 3 * 4);
-        let cs_bak = gpu.buffer((N_PHYS - LOOP_END) * NCH * 3 * 4);
+        // one tail set per stream: the batched contrast saves and restores every stream's conv state
+        let cs_bak = gpu.buffer(streams * (N_PHYS - LOOP_END) * NCH * 3 * 4);
         // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
@@ -2439,7 +2443,7 @@ impl Engine {
         assert!(!self.tier_on(), "--loop-cd cannot be combined with --kv-disk");
         let (blocks, cur) = dv.split_at(dv.len() - 1);
         self.cs_bak(&cx.e, seq, 0);
-        self.kv_row_bak(&cx.e, pos, 0);
+        self.kv_row_bak(&cx.e, seq, pos, 0);
         let (mut early, mut st) = (cur[0], blocks.to_vec());
         let mut va = VecAlloc { next: 1, n: N_VEC };
         // the prefill does not use the upload counter (`done`); the decode path derives arena offsets from
@@ -2448,23 +2452,26 @@ impl Engine {
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, dv); }
         self.done.set(saved);
         self.output_logits(&cx.e, early, &st, self.ar.logits2);
-        self.kv_row_bak(&cx.e, pos, 1);
+        self.kv_row_bak(&cx.e, seq, pos, 1);
         self.cs_bak(&cx.e, seq, 1);
     }
 
-    /// --loop-cd: the six tail slots' conv state, out to `cs_bak` (dir 0) or back (dir 1)
-    fn cs_bak(&self, e: &Enc, seq: usize, dir: u32) {
+    /// --loop-cd: the six tail slots' conv state of one stream, out to `cs_bak` (dir 0) or back (dir 1).
+    /// `tok` selects the backup set: a batched step saves every stream's tail.
+    fn cs_bak_tok(&self, e: &Enc, seq: usize, tok: usize, dir: u32) {
         let slot = (NCH * 3) as u32;                                  // conv-state floats per K/V slot
         let (off, n) = (self.cs_off(seq, LOOP_END), ((N_PHYS - LOOP_END) as u32) * slot);
-        e.buf(&self.cs_bak, 0, 8);
+        e.buf(&self.cs_bak, tok * n as usize * 4, 8);
         self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
         e.unbind(8);
     }
+    fn cs_bak(&self, e: &Enc, seq: usize, dir: u32) { self.cs_bak_tok(e, seq, seq, dir) }
 
     /// --loop-cd on the prefill path: the tail slots' K/V row at `pos`, out to `kv_bak` (dir 0) or back
     /// (dir 1). One table entry per (slot, K or V); the sliding-window slots and the full-attention slots
     /// live in different buffers, so they are two dispatches with an entry each per slot.
-    fn kv_row_bak(&self, e: &Enc, pos: usize, dir: u32) {
+    fn kv_row_bak(&self, e: &Enc, seq: usize, pos: usize, dir: u32) {
+        if self.paged_decode() { return self.kv_row_bak_paged(e, seq, pos, dir); }
         let nu = (HD * self.kvb / 4) as u32;                          // uints per kv row (128 halves / 4)
         for (swa, half) in [(true, 0usize), (false, 12 * NKV * nu as usize)] {
             let mut a = KvBakArgs { dir, nu, ..Default::default() };
@@ -2494,6 +2501,36 @@ impl Engine {
             e.unbind(8);
             drop(buf);
         }
+    }
+
+    /// `kv_row_bak` on pages: the same row, addressed through the stream's page table (one dispatch per
+    /// kind, since a kind's slots share a pool and a table). Byte copies, so a kv8 row moves whole.
+    fn kv_row_bak_paged(&self, e: &Enc, seq: usize, pos: usize, dir: u32) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        assert!(seq < p.seqs.len(), "stream {seq} of {}", p.seqs.len());
+        let row = (HD * self.kvb) as u32;                             // bytes of one group's row
+        for (kind, swa) in [(0usize, true), (1, false)] {
+            let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+            let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
+            for slot in LOOP_END..N_PHYS {
+                if self.slot_kind[slot].0 != swa { continue; }
+                for _ in 0..2 {                                    // K and V
+                    let n = a.n as usize;
+                    a.slot[n] = self.slot_kind[slot].1 as u32;
+                    a.dst[n] = (kind * 12 + n) as u32 * NKV as u32 * row;
+                    a.n += 1;
+                }
+            }
+            if a.n == 0 { continue; }
+            e.buf(&class.buf, 0, 3);
+            e.buf(&self.kv_bak, 0, 8);
+            e.buf(&p.tables[pos & 1], table.off * 4, 9);      // this stream's stripe of the table
+            self.go(e, C_LOOPCD, "k_loopcd_kv_paged", &a, (NKV, a.n as usize, 1), 128);
+            e.unbind(8);
+            e.unbind(9);
+        }
+        e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2836,7 +2873,6 @@ impl Engine {
         assert!(self.prune.borrow().is_none(), "prune is a single-stream dev path");
         assert!(self.persona.borrow().is_none(), "persona/LoRA adapters are not part of the batched path");
         assert!(!fuse_mix(), "INK_FUSE_MIX is not part of the batched path");
-        assert!(self.loop_cd.get() == 0.0, "--loop-cd is a single-stream decode path");
         self.batch_arena(poss.len());
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
@@ -2857,6 +2893,10 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
+        // --loop-cd: contrast the logits of pass `cd_pass` against the final pass's (0 = off)
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = logits && alpha != 0.0;
         for ip in 0..LOOP_START { cur = self.layer_batch(&e, poss, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -2869,15 +2909,24 @@ impl Engine {
                 cur = self.layer_batch(&e, poss, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            // the snapshot's arena vectors are handed back to the allocator by the next pass, so the
+            // contrast tail has to run here, exactly as in the single-stream step
+            if cd && pass == cd_pass { self.contrast_logits_batch(&e, poss, d, cur, &blocks, prelude); }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, poss, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         if logits {
-            let ar = self.ar;
-            let mut st = blocks; st.push(cur);
-            let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-            self.mix_batch(&e, C_OMIX, &[j], d, ntok);
-            self.mv_batch(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)], MvArgs::default(), d, ntok);
+            self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
+            if cd {
+                // z = (1 + alpha) * z_last - alpha * z_early, in place, one stream at a time: the argmax
+                // kernels read `logits` per slice, so nothing downstream has to know about the contrast
+                for (seq, _) in poss.iter().enumerate() {
+                    let base = (seq * d.stride) as u32;
+                    let a = LoopCdArgs { dst: base + self.ar.logits, early: base + self.ar.logits2, n: self.n_vocab as u32,
+                                         a: alpha, pad: [0; 3] };
+                    self.go(&e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
+                }
+            }
         }
         if logits && argmax {
             let nparts = 128u32;
@@ -2893,16 +2942,45 @@ impl Engine {
     }
 
     /// One stream's logits of the last batched step (test/dev read; a decode loop reads `token_at`).
-    pub fn batch_logits(&self, seq: usize) -> Vec<f32> {
+    pub fn batch_logits(&self, seq: usize) -> Vec<f32> { self.batch_logits_at(seq, self.ar.logits) }
+    /// One stream's vector at arena offset `off` of the last batched step.
+    pub fn batch_logits_at(&self, seq: usize, off: u32) -> Vec<f32> {
         let bd = self.batched.borrow();
         let d = bd.as_ref().expect("batch_logits before the first batched step");
         assert!(seq < d.ntok, "stream {seq} of {}", d.ntok);
-        d.buf.read_range::<f32>((seq * d.stride + self.ar.logits as usize) * 4, self.n_vocab)
+        d.buf.read_range::<f32>((seq * d.stride + off as usize) * 4, self.n_vocab)
     }
 
     /// state of the batched arena: (streams, bytes) or (0, 0) before the first batched step
     pub fn batch_info(&self) -> (usize, usize) {
         self.batched.borrow().as_ref().map_or((0, 0), |d| (d.ntok, d.buf.length()))
+    }
+
+    /// The head of a batched step: the output mix and lm_head for every stream, into `dst`.
+    fn output_logits_batch(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32, d: &BatchDec, ntok: usize) {
+        let ar = self.ar;
+        let mut st = blocks.to_vec(); st.push(cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+        self.mix_batch(e, C_OMIX, &[j], d, ntok);
+        self.mv_batch(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)], MvArgs::default(), d, ntok);
+    }
+
+    /// `--loop-cd` in a batched step: the contrast pass's logits of every stream, into `logits2`.
+    ///
+    /// Same structure and the same traps as the single-stream `contrast_logits`: the tail runs on each
+    /// stream's snapshot (its slice holds it) before the real tail, which overwrites the K/V rows the
+    /// contrast tail writes at the current position, and every stream's tail conv state is saved and put
+    /// back because the 3-tap ring is not idempotent.
+    fn contrast_logits_batch(&self, e: &Enc, poss: &[usize], d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
+        assert!(!self.tier_on(), "--loop-cd runs the tail twice in one step: it cannot be combined with --kv-disk");
+        let ntok = poss.len();
+        for seq in 0..ntok { self.cs_bak_tok(e, seq, seq, 0); }
+        let (mut early, pinned) = (cur, [prelude]);
+        let mut st = blocks.to_vec();
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, poss, d, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        self.output_logits_batch(e, early, &st, self.ar.logits2, d, ntok);
+        for seq in 0..ntok { self.cs_bak_tok(e, seq, seq, 1); }
     }
 
     /// `k_mv_b` over every stream: same segment list, one weight fetch per row for all tokens
@@ -3300,8 +3378,6 @@ impl Engine {
         self.encode_prefill_on(0, cb, p0, t, logits, argmax)
     }
     pub fn encode_prefill_on(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
-        assert!(!(self.paged_mode && self.loop_cd.get() != 0.0),
-            "--loop-cd snapshots the dense rings and cannot run with INK_PAGED_KV");
         assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         // paged prefill: the chunk's attention reads its whole window plus itself, so both must be in
@@ -3336,6 +3412,9 @@ impl Engine {
                 p.seqs[seq].n_pos = p0 + t;
             }
             self.paged_write_dirty(&e, seq, 0);
+            // --loop-cd's contrast tail runs the decode path at the chunk's last position, and a decode
+            // step reads the table of parity `pos & 1`: both parities must be mapped before it runs
+            if self.loop_cd.get() != 0.0 { self.paged_write_dirty(&e, seq, 1); }
         }
         // --loop-cd: the same contrast for the last position of the chunk, i.e. for the token a prefill
         // hands to the generation loop (the one a user looks at first)

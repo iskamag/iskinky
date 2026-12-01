@@ -33,6 +33,24 @@ Three runnable forms, cheapest first. They exist because the traps above are inv
 * `inkling check` honours `--loop-cd` and walks 48 positions one decode step at a time, hashing every logit;
   the hash must match the unmodified build at alpha 0 and differ at alpha 0.5 (so the check is sensitive).
 
+## Paged K/V and batched decode
+
+The paged cache and the batched decode path keep both self-check forms exact; `tests/paged_batch.rs`
+runs the 4 x 64-step comparison for alpha 0, `1e-30` and `1 --loop-cd-pass 2` (fp16 and `--kv8`).
+
+* **Prefill** on pages: the contrast tail runs the *decode* path at the chunk's last position, so
+  that position's K/V row is snapshotted through the page table (`k_loopcd_kv_paged`, raw byte copies
+  -- a kv8 row moves whole) and the tail slots' conv state is saved and restored, exactly as in the
+  dense path. Both step-parity page tables must hold the chunk's mappings before the tail runs,
+  because a decode step reads the table of parity `pos & 1`.
+* **Decode** on pages needs no row backup: the contrast tail runs before the real tail, which
+  overwrites the same page row. Only the conv state is saved/restored.
+* **Batched decode** runs the tail once for every stream (`contrast_logits_batch`), keeps one conv
+  state backup set per stream, writes the contrast logits into each stream's arena slice and folds
+  them per stream before the per-stream argmax.
+* `--kv-disk` stays refused with `--loop-cd`: the disk tier plans its file reads per layer execution,
+  and the contrast runs the tail a second time in the same step.
+
 ## Where it is applied
 
 Decode, every token, and the prefill's last token (the pass's last row is gathered out of the per-token arena
