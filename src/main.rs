@@ -1642,9 +1642,11 @@ fn paged_batch_size(o: &Opts) -> usize {
 fn run_batch_paged(o: &Opts) {
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
+        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
@@ -1671,9 +1673,11 @@ fn run_batch_paged(o: &Opts) {
     };
 
     let prefix_sharing = !o.independent;
+    let spec = if o.spec_draft > 0 { inkling::specdec::SpecCfg::lookup(o.spec_draft) } else { inkling::specdec::SpecCfg::default() };
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
-        .with_cpu_offload(o.cpu_offload, 256);
+        .with_cpu_offload(o.cpu_offload, 256)
+        .with_spec(spec);
     for (i, p) in prompts.into_iter().enumerate() {
         srv.admit(ServeReq {
             prompt: p,
@@ -1721,15 +1725,23 @@ fn run_batch_paged(o: &Opts) {
 fn run_serve_paged_cli(o: &Opts) {
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
+        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
+    let spec = if o.spec_draft > 0 { inkling::specdec::SpecCfg::lookup(o.spec_draft) } else { inkling::specdec::SpecCfg::default() };
+    let model_id = std::path::Path::new(&o.model)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("inkling-2-mini")
+        .to_string();
     let cfg = ServeHttpCfg {
         port: o.port,
         max_batch: streams,
@@ -1741,6 +1753,8 @@ fn run_serve_paged_cli(o: &Opts) {
         base_seed: o.seed,
         prefix_sharing: !o.independent,
         cpu_offload: o.cpu_offload,
+        spec,
+        model_id,
     };
     serve::run_serve_paged(&eng, tk, cfg);
 }

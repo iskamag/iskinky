@@ -17,6 +17,7 @@ use crate::engine::{BatchSample, Engine, PackedSeg, EXT, MVB_NT};
 use crate::multistream::{json_escape, parse_json, JVal};
 use crate::paged::{seq_page_demand, swa_pages, INVALID, KV_BLK};
 use crate::sampler::Sampler;
+use crate::specdec::{propose_ngram, verify_greedy, verify_rejection_deterministic, SpecCfg, SpecStats};
 use crate::tokenizer::Tokenizer;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -106,6 +107,7 @@ pub struct ServeStats {
     pub cpu_demotions: usize,
     pub cpu_promotions: usize,
     pub cpu_decode_tokens: usize,
+    pub spec: SpecStats,
     pub prompt_time: Duration,
     pub gen_time: Duration,
 }
@@ -497,6 +499,7 @@ pub struct PagedBatchEngine<'a> {
     prefill_demote_thresh: usize,
     cpu_model: Option<Arc<CpuModel>>,
     cpu_worker: Option<CpuOffloadWorker>,
+    spec: SpecCfg,
     chunk_cache: ChunkCache,
     next_id: u64,
     free_slots: VecDeque<usize>,
@@ -545,6 +548,7 @@ impl<'a> PagedBatchEngine<'a> {
             prefill_demote_thresh: 256,
             cpu_model: None,
             cpu_worker: None,
+            spec: SpecCfg::default(),
             chunk_cache: ChunkCache::new(),
             next_id: 1,
             free_slots,
@@ -572,6 +576,17 @@ impl<'a> PagedBatchEngine<'a> {
         } else {
             self.cpu_offload = false;
         }
+    }
+
+    /// Enable lossless n-gram lookup speculative decoding (`--spec-lookup`) when a single sequence
+    /// is actively decoding (`B == 1`); seamlessly switches to batched decode when `B >= 2`.
+    pub fn with_spec(mut self, cfg: SpecCfg) -> Self {
+        self.spec = cfg;
+        self
+    }
+
+    pub fn set_spec(&mut self, cfg: SpecCfg) {
+        self.spec = cfg;
     }
 
     /// Enable or disable automatic Phase 3d exact-prefix sharing & caching (default: enabled).
@@ -1465,6 +1480,102 @@ impl<'a> PagedBatchEngine<'a> {
         dec_idx.sort_by_key(|&i| self.active[i].id);
         if dec_idx.is_empty() { return StepEvent::default(); }
 
+        // Single-stream lossless speculative decoding (`--spec-lookup`) when B == 1!
+        // Automatically falls back to normal batched decode whenever B >= 2.
+        if dec_idx.len() == 1 && self.spec.enabled() {
+            let ai = dec_idx[0];
+            let rem_gen = self.active[ai].max_new.saturating_sub(self.active[ai].output.len());
+            let rem_ctx = self.eng.max_ctx.saturating_sub(self.active[ai].n_past + 2);
+            let max_d = rem_gen.saturating_sub(1).min(rem_ctx);
+            if max_d >= 1 && !self.active[ai].output.is_empty() {
+                let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
+                hist.extend_from_slice(&self.active[ai].prompt);
+                hist.extend_from_slice(&self.active[ai].output);
+                let drafts = propose_ngram(&hist, self.spec, max_d);
+                if !drafts.is_empty() {
+                    let slot = self.active[ai].slot;
+                    let pos = self.active[ai].n_past;
+                    let last_tok = *self.active[ai].output.last().unwrap();
+                    let mut vtoks = Vec::with_capacity(1 + drafts.len());
+                    vtoks.push(last_tok);
+                    vtoks.extend_from_slice(&drafts);
+
+                    // Ensure page pool has headroom for the speculative tail before verify.
+                    let (free_swa, free_full) = {
+                        let pg = self.eng.paged.borrow();
+                        let p = pg.as_ref().unwrap();
+                        (p.free_pages(0), p.free_pages(1))
+                    };
+                    if free_swa >= 2 && free_full >= 2 {
+                        let am = self.eng.verify_batch_on(slot, pos, &vtoks);
+                        let (emitted, n_acc, n_commit) = if self.active[ai].sample.temp <= 0.0 {
+                            verify_greedy(&drafts, &am)
+                        } else {
+                            let s = self.active[ai].sample;
+                            let seed = self.active[ai].seed.wrapping_add(
+                                (self.active[ai].output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                            );
+                            let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
+                            let lgs: Vec<Vec<f32>> = (0..vtoks.len()).map(|b| self.eng.batch_logits(b)).collect();
+                            let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
+                            verify_rejection_deterministic(&drafts, &refs, &mut smp)
+                        };
+                        self.eng.commit_verify_on(slot, pos, n_commit, vtoks.len());
+
+                        self.stats.spec.verify_rounds += 1;
+                        self.stats.spec.draft_proposed += drafts.len();
+                        self.stats.spec.draft_accepted += n_acc;
+
+                        let mut ev = StepEvent {
+                            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
+                            emitted: Vec::with_capacity(emitted.len()), finished: Vec::new(),
+                        };
+                        let mut finished = false;
+                        let mut pushed = 0usize;
+                        let new_n_past = pos + n_commit;
+                        {
+                            let a = &mut self.active[ai];
+                            a.n_past = new_n_past;
+                            a.needs_cow_tail = false;
+                            for &tok in &emitted {
+                                a.output.push(tok);
+                                ev.emitted.push((a.id, tok));
+                                pushed += 1;
+                                let hit_eos = a.eos == Some(tok);
+                                if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                                    a.state = SeqState::Done;
+                                    finished = true;
+                                    break;
+                                }
+                            }
+                            if !finished {
+                                let pending = *a.output.last().unwrap();
+                                self.eng.set_tokens_on(slot, a.n_past, &[pending]);
+                            }
+                        }
+                        self.stats.spec.verify_emitted += pushed;
+                        if finished {
+                            let a = self.active.remove(ai);
+                            self.eng.reset_stream(a.slot);
+                            self.free_slots.push_back(a.slot);
+                            ev.finished.push(a.id);
+                            self.done.insert(a.id, SeqOutcome {
+                                id: a.id, state: SeqState::Done, tokens: a.output,
+                                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                            });
+                            self.stats.completed += 1;
+                        }
+                        self.stats.gen_tokens += pushed;
+                        self.stats.decode_steps += 1;
+                        self.stats.peak_batch = self.stats.peak_batch.max(1);
+                        self.stats.gen_time += t0.elapsed();
+                        return ev;
+                    }
+                }
+                self.stats.spec.fallback_steps += 1;
+            }
+        }
+
         let items: Vec<(usize, usize)> = dec_idx.iter().map(|&i| (self.active[i].slot, self.active[i].n_past)).collect();
         let samps: Vec<BatchSample> = dec_idx.iter().map(|&i| self.active[i].sample).collect();
         self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
@@ -1526,6 +1637,8 @@ pub struct ServeHttpCfg {
     pub base_seed: u64,
     pub prefix_sharing: bool,
     pub cpu_offload: bool,
+    pub spec: SpecCfg,
+    pub model_id: String,
 }
 
 enum ClientMsg {
@@ -1544,21 +1657,30 @@ struct HttpShared {
     incoming: VecDeque<IncomingReq>,
     stats: ServeStats,
     max_ctx: usize,
+    max_full_toks: usize,
     streams: usize,
     kv8: bool,
+    kv4: bool,
     loop_cd: f32,
 }
 
-fn format_chat_prompt(system: &str, effort: &str, user: &str) -> String {
-    let eff = match effort.trim() {
+fn normalize_effort(effort: &str) -> String {
+    match effort.trim() {
         "none" => "0".to_string(),
         "minimal" => "0.1".to_string(),
         "low" => "0.2".to_string(),
         "medium" => "0.7".to_string(),
         "high" => "0.9".to_string(),
         "xhigh" | "max" => "0.99".to_string(),
-        x => x.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99).to_string(),
-    };
+        x => {
+            let n = x.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99);
+            if n == 0.0 { "0".to_string() } else { format!("{n}") }
+        }
+    }
+}
+
+fn format_chat_prompt(system: &str, effort: &str, user: &str) -> String {
+    let eff = normalize_effort(effort);
     let mut s = String::new();
     if !system.is_empty() {
         s += &format!("<|message_system|><|content_text|>{system}<|end_message|>");
@@ -1568,16 +1690,417 @@ fn format_chat_prompt(system: &str, effort: &str, user: &str) -> String {
     s
 }
 
+/// Extract text parts from OpenAI message `content` (string or `[{"type":"text","text":"..."}]`).
+fn extract_message_text(v: &JVal) -> Vec<String> {
+    match v {
+        JVal::Str(s) => vec![s.clone()],
+        JVal::Arr(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                match p {
+                    JVal::Str(s) => out.push(s.clone()),
+                    JVal::Obj(_) => {
+                        let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                        if matches!(ty, "text" | "input_text") {
+                            if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                                out.push(t.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Render an OpenAI `/v1/chat/completions` JSON request using Inkling-2-Mini's exact GGUF
+/// `tokenizer.chat_template`: `tools` (`tool_declare<|content_xml|>`), `reasoning_effort`,
+/// multi-turn `system`/`developer`/`user`/`assistant`/`tool`, `reasoning_content`, and canonical
+/// sorted-key `tool_calls` (`<|content_invoke_tool_json|>`).
+pub fn render_openai_chat_prompt(json: &JVal, default_system: &str, default_effort: &str) -> Result<String, String> {
+    let msgs = json.get("messages").and_then(|v| v.as_arr()).ok_or_else(|| "missing messages".to_string())?;
+    let effort_str = match json.get("reasoning_effort").or_else(|| json.get("effort")) {
+        Some(JVal::Str(s)) => normalize_effort(s),
+        Some(JVal::Num(n)) => {
+            let c = n.clamp(0.0, 0.99);
+            if c == 0.0 { "0".to_string() } else { format!("{c}") }
+        }
+        _ => normalize_effort(default_effort),
+    };
+
+    let mut out = String::new();
+
+    // 1. Optional tools declaration (`<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`)
+    if let Some(tools) = json.get("tools").and_then(|v| v.as_arr()) {
+        if !tools.is_empty() {
+            let mut specs = Vec::with_capacity(tools.len());
+            for tool in tools {
+                let fn_obj = tool.get("function").unwrap_or(tool);
+                let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let desc = fn_obj.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                let params = fn_obj.get("parameters").cloned().unwrap_or(JVal::Obj(Vec::new()));
+                let ty = tool.get("type").and_then(|v| v.as_str()).unwrap_or("function");
+                specs.push(JVal::Obj(vec![
+                    ("description".to_string(), JVal::Str(desc.to_string())),
+                    ("name".to_string(), JVal::Str(name.to_string())),
+                    ("parameters".to_string(), params),
+                    ("type".to_string(), JVal::Str(ty.to_string())),
+                ]));
+            }
+            out.push_str("<|message_system|>tool_declare<|content_xml|>");
+            out.push_str(&JVal::Arr(specs).to_json(true));
+            out.push_str("<|end_message|>");
+        }
+    }
+
+    // Inject default_system only if the caller provided no system/developer message.
+    let has_system = msgs.iter().any(|m| {
+        matches!(m.get("role").and_then(|r| r.as_str()), Some("system") | Some("developer"))
+    });
+    if !has_system && !default_system.is_empty() {
+        out.push_str("<|message_system|><|content_text|>");
+        out.push_str(default_system);
+        out.push_str("<|end_message|>");
+    }
+
+    // Build tool_call_id -> function.name map for resolving `role: "tool"` headers.
+    let mut call_id_to_name: BTreeMap<String, String> = BTreeMap::new();
+    for m in msgs {
+        if m.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+            if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_arr()) {
+                for tc in tcs {
+                    if let (Some(id), Some(name)) = (
+                        tc.get("id").and_then(|v| v.as_str()),
+                        tc.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()),
+                    ) {
+                        call_id_to_name.insert(id.to_string(), name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut effort_emitted = false;
+    for m in msgs {
+        let raw_role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let role = if raw_role == "developer" { "system" } else { raw_role };
+        let base_tok = match role {
+            "system" => "<|message_system|>",
+            "user" => "<|message_user|>",
+            "assistant" => "<|message_model|>",
+            "tool" => "<|message_tool|>",
+            other => return Err(format!("unknown message role: {other}")),
+        };
+        if !effort_emitted && role != "system" {
+            out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+            out.push_str(&effort_str);
+            out.push_str("<|end_message|>");
+            effort_emitted = true;
+        }
+
+        let mut header = base_tok.to_string();
+        if role == "tool" {
+            if let Some(name) = m.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                header.push_str(name);
+            } else if let Some(cid) = m.get("tool_call_id").and_then(|v| v.as_str()) {
+                if let Some(name) = call_id_to_name.get(cid) {
+                    header.push_str(name);
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(name) = m.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                header.push_str(name);
+            }
+        }
+
+        let rc = if role == "assistant" {
+            m.get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(thinking) = rc {
+            out.push_str(&header);
+            out.push_str("<|content_thinking|>");
+            out.push_str(thinking);
+            out.push_str("<|end_message|>");
+        }
+
+        let tcs = if role == "assistant" {
+            m.get("tool_calls").and_then(|v| v.as_arr()).filter(|a| !a.is_empty())
+        } else {
+            None
+        };
+
+        if let Some(cv) = m.get("content") {
+            let parts = extract_message_text(cv);
+            if parts.len() == 1 {
+                let s = &parts[0];
+                if !s.is_empty() || !(role == "assistant" && (tcs.is_some() || rc.is_some())) {
+                    out.push_str(&header);
+                    out.push_str("<|content_text|>");
+                    out.push_str(s);
+                    out.push_str("<|end_message|>");
+                }
+            } else {
+                for p in parts {
+                    out.push_str(&header);
+                    out.push_str("<|content_text|>");
+                    out.push_str(&p);
+                    out.push_str("<|end_message|>");
+                }
+            }
+        } else if role != "assistant" || (tcs.is_none() && rc.is_none()) {
+            out.push_str(&header);
+            out.push_str("<|content_text|><|end_message|>");
+        }
+
+        if let Some(tool_calls) = tcs {
+            for tc in tool_calls {
+                let fn_obj = tc.get("function").unwrap_or(tc);
+                let name = fn_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args_val = match fn_obj.get("arguments") {
+                    Some(JVal::Str(s)) => parse_json(s).unwrap_or(JVal::Obj(Vec::new())),
+                    Some(v @ JVal::Obj(_)) => v.clone(),
+                    _ => JVal::Obj(Vec::new()),
+                };
+                out.push_str("<|message_model|>");
+                out.push_str(name);
+                out.push_str("<|content_invoke_tool_json|>{\"name\":");
+                out.push_str(&json_escape(name));
+                out.push_str(",\"args\":");
+                out.push_str(&args_val.to_json(true));
+                out.push_str("}<|end_message|>");
+            }
+        }
+
+        if role == "assistant" {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+
+    if !effort_emitted {
+        out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+        out.push_str(&effort_str);
+        out.push_str("<|end_message|>");
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamDelta {
+    Reasoning(String),
+    Content(String),
+    ToolCall(ParsedToolCall),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseChannel {
+    Idle,
+    Header,
+    Thinking,
+    Text,
+    ToolJson,
+}
+
+/// Incremental parser for Inkling-2-Mini's native structured output blocks:
+/// - `<|message_model|><|content_thinking|>...<|end_message|>` -> `StreamDelta::Reasoning`
+/// - `<|message_model|><|content_text|>...<|end_message|>` -> `StreamDelta::Content`
+/// - `<|message_model|>{fn}<|content_invoke_tool_json|>{"name":...,"args":...}<|end_message|>` -> `StreamDelta::ToolCall`
+pub struct InklingStreamParser {
+    ch: ParseChannel,
+    header_buf: String,
+    tool_buf: String,
+    byte_buf: Vec<u8>,
+    req_id: u64,
+    tool_idx: usize,
+}
+
+impl InklingStreamParser {
+    pub fn new(req_id: u64) -> Self {
+        Self {
+            ch: ParseChannel::Idle,
+            header_buf: String::new(),
+            tool_buf: String::new(),
+            byte_buf: Vec::new(),
+            req_id,
+            tool_idx: 0,
+        }
+    }
+
+    fn flush_utf8(&mut self, force: bool) -> String {
+        if self.byte_buf.is_empty() {
+            return String::new();
+        }
+        match std::str::from_utf8(&self.byte_buf) {
+            Ok(s) => {
+                let out = s.to_string();
+                self.byte_buf.clear();
+                out
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    let out = std::str::from_utf8(&self.byte_buf[..valid]).unwrap().to_string();
+                    self.byte_buf.drain(..valid);
+                    if force && !self.byte_buf.is_empty() {
+                        let rest = String::from_utf8_lossy(&self.byte_buf).to_string();
+                        self.byte_buf.clear();
+                        return out + &rest;
+                    }
+                    out
+                } else if force || e.error_len().is_some() {
+                    let out = String::from_utf8_lossy(&self.byte_buf).to_string();
+                    self.byte_buf.clear();
+                    out
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+
+    fn finish_tool_call(&mut self) -> Option<ParsedToolCall> {
+        let tail = self.flush_utf8(true);
+        self.tool_buf.push_str(&tail);
+        let raw = self.tool_buf.trim();
+        if raw.is_empty() {
+            self.tool_buf.clear();
+            return None;
+        }
+        let parsed = parse_json(raw).ok();
+        let name = parsed.as_ref()
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.header_buf.trim().to_string());
+        let arguments = parsed.as_ref()
+            .and_then(|v| v.get("args").or_else(|| v.get("arguments")))
+            .map(|v| match v {
+                JVal::Str(s) => s.clone(),
+                other => other.to_json(false),
+            })
+            .unwrap_or_else(|| "{}".to_string());
+        self.tool_buf.clear();
+        self.header_buf.clear();
+        if name.is_empty() {
+            return None;
+        }
+        let id = format!("call_{}_{}", self.req_id, self.tool_idx);
+        self.tool_idx += 1;
+        Some(ParsedToolCall { id, name, arguments })
+    }
+
+    pub fn push_token(&mut self, piece: &[u8], is_special: bool) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        if is_special {
+            let tag = String::from_utf8_lossy(piece);
+            // Flush any pending bytes in the current channel before switching.
+            match self.ch {
+                ParseChannel::Thinking => {
+                    let s = self.flush_utf8(true);
+                    if !s.is_empty() { out.push(StreamDelta::Reasoning(s)); }
+                }
+                ParseChannel::Text => {
+                    let s = self.flush_utf8(true);
+                    if !s.is_empty() { out.push(StreamDelta::Content(s)); }
+                }
+                ParseChannel::ToolJson => {
+                    if tag == "<|end_message|>" || tag == "<|content_model_end_sampling|>" {
+                        if let Some(tc) = self.finish_tool_call() {
+                            out.push(StreamDelta::ToolCall(tc));
+                        }
+                    }
+                }
+                _ => { self.byte_buf.clear(); }
+            }
+            match tag.as_ref() {
+                "<|message_model|>" => {
+                    self.ch = ParseChannel::Header;
+                    self.header_buf.clear();
+                }
+                "<|content_thinking|>" => {
+                    self.ch = ParseChannel::Thinking;
+                }
+                "<|content_text|>" => {
+                    self.ch = ParseChannel::Text;
+                }
+                "<|content_invoke_tool_json|>" => {
+                    self.ch = ParseChannel::ToolJson;
+                    self.tool_buf.clear();
+                }
+                "<|end_message|>" | "<|content_model_end_sampling|>" => {
+                    self.ch = ParseChannel::Idle;
+                    self.header_buf.clear();
+                }
+                _ => {}
+            }
+            return out;
+        }
+
+        self.byte_buf.extend_from_slice(piece);
+        let s = self.flush_utf8(false);
+        if s.is_empty() {
+            return out;
+        }
+        match self.ch {
+            ParseChannel::Header => self.header_buf.push_str(&s),
+            ParseChannel::Thinking => out.push(StreamDelta::Reasoning(s)),
+            ParseChannel::Text | ParseChannel::Idle => out.push(StreamDelta::Content(s)),
+            ParseChannel::ToolJson => self.tool_buf.push_str(&s),
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<StreamDelta> {
+        let mut out = Vec::new();
+        match self.ch {
+            ParseChannel::Thinking => {
+                let s = self.flush_utf8(true);
+                if !s.is_empty() { out.push(StreamDelta::Reasoning(s)); }
+            }
+            ParseChannel::Text | ParseChannel::Idle => {
+                let s = self.flush_utf8(true);
+                if !s.is_empty() { out.push(StreamDelta::Content(s)); }
+            }
+            ParseChannel::ToolJson => {
+                if let Some(tc) = self.finish_tool_call() {
+                    out.push(StreamDelta::ToolCall(tc));
+                }
+            }
+            ParseChannel::Header => { self.byte_buf.clear(); }
+        }
+        out
+    }
+}
+
 /// Start the multi-stream paged HTTP server (`inkling serve-paged`).
-/// Endpoints: `GET /health`, `GET /stats`, `POST /generate`, `POST /v1/completions`,
-/// `POST /v1/chat/completions` (supports both JSON and `"stream": true` SSE, with clean disconnect
-/// cancellation).
+/// Endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /generate`,
+/// `POST /v1/completions`, `POST /v1/chat/completions` (full Inkling-2-Mini chat template,
+/// `tools` / `tool_calls`, `reasoning_content`, and OpenAI `chat.completion.chunk` SSE streaming).
 pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     let addr = format!("0.0.0.0:{}", cfg.port);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+    let max_full_toks = {
+        let pg = eng.paged.borrow();
+        pg.as_ref().map(|p| p.full.n_pages * KV_BLK).unwrap_or(eng.max_ctx)
+    };
     eprintln!(
-        "[inkling serve-paged] listening on http://{addr} (max_batch={}, max_ctx={}, kv8={}, loop_cd={}, prefix_sharing={})",
-        cfg.max_batch, eng.max_ctx, eng.kv8, eng.loop_cd.get(), cfg.prefix_sharing
+        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv8={}, kv4={}, loop_cd={}, prefix_sharing={}, cpu_offload={}, spec_draft={})",
+        cfg.model_id, cfg.max_batch, eng.max_ctx, eng.kv8, eng.kv4, eng.loop_cd.get(), cfg.prefix_sharing, cfg.cpu_offload, cfg.spec.max_draft
     );
 
     let shared = Arc::new((
@@ -1585,8 +2108,10 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             incoming: VecDeque::new(),
             stats: ServeStats::default(),
             max_ctx: eng.max_ctx,
+            max_full_toks,
             streams: cfg.max_batch,
             kv8: eng.kv8,
+            kv4: eng.kv4,
             loop_cd: eng.loop_cd.get(),
         }),
         Condvar::new(),
@@ -1612,7 +2137,8 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     // GPU scheduler loop on the main thread.
     let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
         .with_prefix_sharing(cfg.prefix_sharing)
-        .with_cpu_offload(cfg.cpu_offload, 256);
+        .with_cpu_offload(cfg.cpu_offload, 256)
+        .with_spec(cfg.spec);
     let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<std::sync::atomic::AtomicBool>)> = BTreeMap::new();
 
     loop {
@@ -1675,6 +2201,28 @@ fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str,
     let _ = stream.flush();
 }
 
+fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    loop {
+        let mut sz_line = String::new();
+        if reader.read_line(&mut sz_line).unwrap_or(0) == 0 { return Err(()); }
+        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+        if sz == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len() + sz > limit { return Err(()); }
+        let start = out.len();
+        out.resize(start + sz, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| ())?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
+}
+
 fn handle_http_conn(
     mut stream: TcpStream,
     shared: Arc<(Mutex<HttpShared>, Condvar)>,
@@ -1687,9 +2235,11 @@ fn handle_http_conn(
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 { return; }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 { return; }
-    let (method, path) = (parts[0], parts[1]);
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_len = 0usize;
+    let mut is_chunked = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
@@ -1698,6 +2248,8 @@ fn handle_http_conn(
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             }
         }
     }
@@ -1705,8 +2257,21 @@ fn handle_http_conn(
     if method == "GET" && path == "/health" {
         let g = shared.0.lock().unwrap();
         let body = format!(
-            "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"loop_cd\":{}}}\n",
-            g.streams, g.max_ctx, g.kv8, g.loop_cd
+            "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"kv4\":{},\"loop_cd\":{}}}\n",
+            g.streams, g.max_ctx, g.kv8, g.kv4, g.loop_cd
+        );
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if method == "GET" && (path == "/v1/models" || path == "/models") {
+        let (max_ctx, model_id) = {
+            let g = shared.0.lock().unwrap();
+            (g.max_ctx, cfg.model_id.clone())
+        };
+        let body = format!(
+            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"max_model_len\":{max_ctx}}}]}}\n",
+            json_escape(&model_id)
         );
         write_http_response(&mut stream, "200 OK", "application/json", &body);
         return;
@@ -1715,13 +2280,15 @@ fn handle_http_conn(
     if method == "GET" && path == "/stats" {
         let s = shared.0.lock().unwrap().stats;
         let body = format!(
-            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{}}}\n",
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
             s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
             s.prompt_tokens, s.cached_prefix_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
             s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
             s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens,
             s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
-            s.reserved_swa_pages, s.reserved_full_pages
+            s.reserved_swa_pages, s.reserved_full_pages,
+            s.cpu_demotions, s.cpu_promotions, s.cpu_decode_tokens,
+            s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted
         );
         write_http_response(&mut stream, "200 OK", "application/json", &body);
         return;
@@ -1732,11 +2299,23 @@ fn handle_http_conn(
         return;
     }
 
-    let mut body_bytes = vec![0u8; content_len.min(4 << 20)];
-    if reader.read_exact(&mut body_bytes).is_err() {
-        write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"short body\"}\n");
-        return;
-    }
+    const MAX_BODY: usize = 16 << 20;
+    let body_bytes = if is_chunked {
+        match read_chunked_body(&mut reader, MAX_BODY) {
+            Ok(b) => b,
+            Err(()) => {
+                write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"bad chunked body\"}\n");
+                return;
+            }
+        }
+    } else {
+        let mut b = vec![0u8; content_len.min(MAX_BODY)];
+        if reader.read_exact(&mut b).is_err() {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"short body\"}\n");
+            return;
+        }
+        b
+    };
     let body_str = String::from_utf8_lossy(&body_bytes);
     let json = match parse_json(&body_str) {
         Ok(v) => v,
@@ -1749,8 +2328,13 @@ fn handle_http_conn(
 
     let raw = json.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
     let want_stream = json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-    let max_new = json.get("max_tokens").or_else(|| json.get("max_new"))
-        .and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(128);
+    let req_model = json.get("model").and_then(|v| v.as_str()).unwrap_or(&cfg.model_id).to_string();
+    let max_new_raw = json.get("max_completion_tokens")
+        .or_else(|| json.get("max_tokens"))
+        .or_else(|| json.get("max_new"))
+        .and_then(|v| v.as_f64())
+        .map(|x| x.max(1.0) as usize)
+        .unwrap_or(2048);
     let temp = json.get("temperature").or_else(|| json.get("temp"))
         .and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_temp);
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
@@ -1758,19 +2342,13 @@ fn handle_http_conn(
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
 
     let prompt_text = if path == "/v1/chat/completions" {
-        if let Some(JVal::Arr(msgs)) = json.get("messages") {
-            let mut sys = cfg.default_system.clone();
-            let mut user_parts = Vec::new();
-            for m in msgs {
-                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                if role == "system" { sys = content.to_string(); }
-                else { user_parts.push(content.to_string()); }
+        match render_openai_chat_prompt(&json, &cfg.default_system, &cfg.default_effort) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{{\"error\":{}}}\n", json_escape(&e));
+                write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+                return;
             }
-            format_chat_prompt(&sys, &cfg.default_effort, &user_parts.join("\n"))
-        } else {
-            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing messages\"}\n");
-            return;
         }
     } else if let Some(p) = json.get("prompt").and_then(|v| v.as_str()) {
         if raw { p.to_string() } else { format_chat_prompt(&cfg.default_system, &cfg.default_effort, p) }
@@ -1780,6 +2358,21 @@ fn handle_http_conn(
     };
 
     let prompt_toks = tk.encode(&prompt_text, true);
+    let (max_ctx, max_full_toks) = {
+        let g = shared.0.lock().unwrap();
+        (g.max_ctx, g.max_full_toks)
+    };
+    let cap_toks = max_ctx.min(max_full_toks);
+    if prompt_toks.len() + 2 >= cap_toks {
+        let msg = format!(
+            "{{\"error\":{{\"message\":\"prompt length {} exceeds context limit {}\",\"type\":\"invalid_request_error\"}}}}\n",
+            prompt_toks.len(), cap_toks
+        );
+        write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+        return;
+    }
+    let max_new = max_new_raw.min(cap_toks - prompt_toks.len() - 2).max(1);
+
     let req = ServeReq {
         prompt: prompt_toks,
         max_new,
@@ -1796,57 +2389,179 @@ fn handle_http_conn(
         cvar.notify_one();
     }
 
+    let cmpl_id = format!("chatcmpl-{seed_bump}");
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1700000000);
+
     if want_stream {
         let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(hdr.as_bytes()).is_err() {
             cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                ClientMsg::Token(t) => {
-                    if t == tk.eos { continue; }
-                    let piece = String::from_utf8_lossy(&tk.decode_bytes(t)).to_string();
-                    let line = format!("data: {{\"token\":{t},\"text\":{}}}\n\n", json_escape(&piece));
-                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        if path == "/v1/chat/completions" {
+            let mut parser = InklingStreamParser::new(seed_bump);
+            let mut sent_role = false;
+            let mut tool_count = 0usize;
+            let send_delta = |stream: &mut TcpStream, delta_json: &str| -> bool {
+                let line = format!(
+                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta_json},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(&cmpl_id), json_escape(&req_model)
+                );
+                stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+            };
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ClientMsg::Token(t) => {
+                        let piece = tk.decode_bytes(t);
+                        let is_sp = tk.is_special(t) || t == tk.eos;
+                        for d in parser.push_token(&piece, is_sp) {
+                            let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                            let dj = match d {
+                                StreamDelta::Reasoning(s) => format!("{{{role_pfx}\"reasoning_content\":{}}}", json_escape(&s)),
+                                StreamDelta::Content(s) => format!("{{{role_pfx}\"content\":{}}}", json_escape(&s)),
+                                StreamDelta::ToolCall(tc) => {
+                                    let idx = tool_count;
+                                    tool_count += 1;
+                                    format!(
+                                        "{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}",
+                                        json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                                    )
+                                }
+                            };
+                            if !send_delta(&mut stream, &dj) {
+                                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                    ClientMsg::Done(out) => {
+                        for d in parser.finish() {
+                            let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                            let dj = match d {
+                                StreamDelta::Reasoning(s) => format!("{{{role_pfx}\"reasoning_content\":{}}}", json_escape(&s)),
+                                StreamDelta::Content(s) => format!("{{{role_pfx}\"content\":{}}}", json_escape(&s)),
+                                StreamDelta::ToolCall(tc) => {
+                                    let idx = tool_count;
+                                    tool_count += 1;
+                                    format!(
+                                        "{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}",
+                                        json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                                    )
+                                }
+                            };
+                            let _ = send_delta(&mut stream, &dj);
+                        }
+                        let finish_reason = if tool_count > 0 { "tool_calls" } else if out.tokens.len() >= max_new && out.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
+                        let total_toks = out.prompt_tokens + out.tokens.len();
+                        let end_line = format!(
+                            "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n\ndata: [DONE]\n\n",
+                            json_escape(&cmpl_id), json_escape(&req_model), json_escape(finish_reason),
+                            out.prompt_tokens, out.tokens.len(), total_toks, out.cached_prefix_tokens
+                        );
+                        let _ = stream.write_all(end_line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
+                    ClientMsg::Error(e) => {
+                        let line = format!("data: {{\"error\":{{\"message\":{}}}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
                         return;
                     }
                 }
-                ClientMsg::Done(out) => {
-                    let line = format!(
-                        "data: {{\"done\":true,\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n\ndata: [DONE]\n\n",
-                        out.prompt_tokens, out.cached_prefix_tokens, out.tokens.len()
-                    );
-                    let _ = stream.write_all(line.as_bytes());
-                    let _ = stream.flush();
-                    return;
-                }
-                ClientMsg::Error(e) => {
-                    let line = format!("data: {{\"error\":{}}}\n\n", json_escape(&e));
-                    let _ = stream.write_all(line.as_bytes());
-                    let _ = stream.flush();
-                    return;
+            }
+        } else {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ClientMsg::Token(t) => {
+                        if t == tk.eos { continue; }
+                        let piece = String::from_utf8_lossy(&tk.decode_bytes(t)).to_string();
+                        let line = format!("data: {{\"token\":{t},\"text\":{}}}\n\n", json_escape(&piece));
+                        if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                    ClientMsg::Done(out) => {
+                        let line = format!(
+                            "data: {{\"done\":true,\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n\ndata: [DONE]\n\n",
+                            out.prompt_tokens, out.cached_prefix_tokens, out.tokens.len()
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
+                    ClientMsg::Error(e) => {
+                        let line = format!("data: {{\"error\":{}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
                 }
             }
         }
     } else {
-        let mut out_toks = Vec::new();
         while let Ok(msg) = rx.recv() {
             match msg {
-                ClientMsg::Token(t) => out_toks.push(t),
+                ClientMsg::Token(_) => {}
                 ClientMsg::Done(outcome) => {
-                    let bytes: Vec<u8> = outcome.tokens.iter()
-                        .take_while(|&&t| t != tk.eos)
-                        .flat_map(|&t| tk.decode_bytes(t))
-                        .collect();
-                    let text = String::from_utf8_lossy(&bytes);
                     let body = if path == "/v1/chat/completions" {
+                        let mut parser = InklingStreamParser::new(seed_bump);
+                        let mut reasoning = String::new();
+                        let mut content = String::new();
+                        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+                        for &t in &outcome.tokens {
+                            let piece = tk.decode_bytes(t);
+                            let is_sp = tk.is_special(t) || t == tk.eos;
+                            for d in parser.push_token(&piece, is_sp) {
+                                match d {
+                                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                                    StreamDelta::Content(s) => content.push_str(&s),
+                                    StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                                }
+                            }
+                        }
+                        for d in parser.finish() {
+                            match d {
+                                StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                                StreamDelta::Content(s) => content.push_str(&s),
+                                StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                            }
+                        }
+                        let mut msg_fields = vec![format!("\"role\":\"assistant\"")];
+                        if !reasoning.is_empty() {
+                            msg_fields.push(format!("\"reasoning_content\":{}", json_escape(&reasoning)));
+                        }
+                        if content.is_empty() && !tool_calls.is_empty() {
+                            msg_fields.push("\"content\":null".to_string());
+                        } else {
+                            msg_fields.push(format!("\"content\":{}", json_escape(&content)));
+                        }
+                        if !tool_calls.is_empty() {
+                            let tcs_json: Vec<String> = tool_calls.iter().map(|tc| {
+                                format!(
+                                    "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                                    json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                                )
+                            }).collect();
+                            msg_fields.push(format!("\"tool_calls\":[{}]", tcs_json.join(",")));
+                        }
+                        let finish_reason = if !tool_calls.is_empty() { "tool_calls" } else if outcome.tokens.len() >= max_new && outcome.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
+                        let total_toks = outcome.prompt_tokens + outcome.tokens.len();
                         format!(
-                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"completion_tokens\":{}}}}}\n",
-                            json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
+                            "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{{}}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}}}\n",
+                            json_escape(&cmpl_id), json_escape(&req_model), msg_fields.join(","), json_escape(finish_reason),
+                            outcome.prompt_tokens, outcome.tokens.len(), total_toks, outcome.cached_prefix_tokens
                         )
                     } else {
+                        let bytes: Vec<u8> = outcome.tokens.iter()
+                            .take_while(|&&t| t != tk.eos)
+                            .flat_map(|&t| tk.decode_bytes(t))
+                            .collect();
+                        let text = String::from_utf8_lossy(&bytes);
                         format!(
                             "{{\"text\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n",
                             json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
@@ -1856,13 +2571,12 @@ fn handle_http_conn(
                     return;
                 }
                 ClientMsg::Error(e) => {
-                    let body = format!("{{\"error\":{}}}\n", json_escape(&e));
+                    let body = format!("{{\"error\":{{\"message\":{}}}}}\n", json_escape(&e));
                     write_http_response(&mut stream, "429 Too Many Requests", "application/json", &body);
                     return;
                 }
             }
         }
-        let _ = out_toks;
     }
 }
 
@@ -2125,5 +2839,67 @@ mod tests {
         assert_eq!(ChunkCache::argmax_low_tie(&[1.0, 5.0, 5.0, 2.0]), 1);
         assert_eq!(ChunkCache::argmax_low_tie(&[f32::NEG_INFINITY, 0.0, 0.0]), 1);
         assert_eq!(ChunkCache::argmax_low_tie(&[3.0, 3.0, 3.0]), 0);
+    }
+
+    #[test]
+    fn openai_chat_template_renders_tools_and_multiturn_tool_calls() {
+        let req = r#"{
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "run cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}],
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "List files"},
+                {"role": "assistant", "reasoning_content": "Let me run ls", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"z\":1,\"a\":\"ls\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "README.md\n"}
+            ]
+        }"#;
+        let v = parse_json(req).unwrap();
+        let rendered = render_openai_chat_prompt(&v, "", "high").unwrap();
+        assert!(rendered.starts_with("<|message_system|>tool_declare<|content_xml|>"));
+        assert!(rendered.contains("\"name\":\"bash\""));
+        assert!(rendered.contains("<|message_system|><|content_text|>Be brief.<|end_message|>"));
+        assert!(rendered.contains("<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"));
+        assert!(rendered.contains("<|message_model|><|content_thinking|>Let me run ls<|end_message|>"));
+        assert!(rendered.contains("<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"a\":\"ls\",\"z\":1}}<|end_message|><|content_model_end_sampling|>"));
+        assert!(rendered.contains("<|message_tool|>bash<|content_text|>README.md\n<|end_message|>"));
+    }
+
+    #[test]
+    fn inkling_stream_parser_splits_thinking_tool_calls_and_text() {
+        let mut p = InklingStreamParser::new(7);
+        let tokens: &[(&[u8], bool)] = &[
+            (b"<|message_model|>", true),
+            (b"<|content_thinking|>", true),
+            (b"Checking ", false),
+            (b"dir.", false),
+            (b"<|end_message|>", true),
+            (b"<|message_model|>", true),
+            (b"bash", false),
+            (b"<|content_invoke_tool_json|>", true),
+            (b"{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}", false),
+            (b"<|end_message|>", true),
+            (b"<|message_model|>", true),
+            (b"<|content_text|>", true),
+            (b"Done!", false),
+            (b"<|end_message|>", true),
+            (b"<|content_model_end_sampling|>", true),
+        ];
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tcs = Vec::new();
+        for &(b, sp) in tokens {
+            for d in p.push_token(b, sp) {
+                match d {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => tcs.push(tc),
+                }
+            }
+        }
+        assert_eq!(reasoning, "Checking dir.");
+        assert_eq!(content, "Done!");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "bash");
+        assert_eq!(tcs[0].arguments, "{\"cmd\":\"ls\"}");
     }
 }

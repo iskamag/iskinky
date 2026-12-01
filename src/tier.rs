@@ -46,18 +46,32 @@ fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+/// Execution-count priority for expert placement on `inkling2_loop`:
+/// - Non-expert tensors always stay on `Device` (priority 0).
+/// - Loop-core layers (`LOOP_START..LOOP_END` = `6..18`) execute `N_PASS = 3` times per token, so
+///   they are pinned to `Device` ahead of 1x stem (`0..6`) and tail (`18..24`) layers (priority 1).
+/// - 1x stem/tail layers spill first (priority 2), grouped by layer (`gu` + `dn` stay paired so
+///   `CpuMoe` can run whole offloaded layers without split-side PCIe traffic).
+fn expert_tier_key(name: &str, expert: bool) -> (u8, u32, &str) {
+    if !expert {
+        return (0, 0, name);
+    }
+    let l = layer_of(name) as usize;
+    let in_loop = l >= crate::engine::LOOP_START && l < crate::engine::LOOP_END;
+    if in_loop {
+        (1, u32::MAX - l as u32, name)
+    } else {
+        (2, u32::MAX - l as u32, name)
+    }
+}
+
 /// Decide where every tensor lives. `budget` is the number of bytes available for weights.
 pub fn plan(g: &Gguf, budget: usize) -> Weights {
     let mut ts: Vec<Tensor> = g.tensors.values().map(|t| Tensor {
         name: t.name.clone(), file_off: t.file_off, bytes: t.nbytes, off: 0,
         tier: Tier::Device, expert: is_expert(&t.name),
     }).collect();
-    // non-experts first (they must be resident), then experts from the last layer backwards so the
-    // overflow is concentrated in as few layers as possible
-    ts.sort_by(|a, b| {
-        (a.expert, if a.expert { u32::MAX - layer_of(&a.name) } else { 0 }, &a.name)
-            .cmp(&(b.expert, if b.expert { u32::MAX - layer_of(&b.name) } else { 0 }, &b.name))
-    });
+    ts.sort_by(|a, b| expert_tier_key(&a.name, a.expert).cmp(&expert_tier_key(&b.name, b.expert)));
     let (mut dev, mut host) = (0usize, 0usize);
     for t in ts.iter_mut() {
         let n = ((t.bytes as usize) + 255) / 256 * 256;
@@ -109,4 +123,30 @@ pub fn offset_of(name: &str) -> Option<u64> {
 
 pub fn stats() -> Option<(usize, usize, usize, usize)> {
     PLACED.read().unwrap().as_ref().map(|w| w.summary())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_core_experts_pin_ahead_of_stem_and_tail() {
+        let mut names = vec![
+            ("token_embd.weight", false),
+            ("blk.0.ffn_gate_up_exps.weight", true),
+            ("blk.5.ffn_down_exps.weight", true),
+            ("blk.6.ffn_gate_up_exps.weight", true),
+            ("blk.17.ffn_down_exps.weight", true),
+            ("blk.18.ffn_gate_up_exps.weight", true),
+            ("blk.23.ffn_down_exps.weight", true),
+        ];
+        names.sort_by(|a, b| expert_tier_key(a.0, a.1).cmp(&expert_tier_key(b.0, b.1)));
+        let ordered: Vec<&str> = names.into_iter().map(|(n, _)| n).collect();
+        // Non-expert first, then 3x loop core (17, 6), then 1x tail/stem (23, 18, 5, 0)
+        assert_eq!(ordered[0], "token_embd.weight");
+        assert_eq!(ordered[1], "blk.17.ffn_down_exps.weight");
+        assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[3], "blk.23.ffn_down_exps.weight");
+        assert_eq!(ordered[6], "blk.0.ffn_gate_up_exps.weight");
+    }
 }

@@ -271,6 +271,63 @@ impl JVal {
     pub fn as_arr(&self) -> Option<&[JVal]> {
         if let JVal::Arr(v) = self { Some(v) } else { None }
     }
+    pub fn as_obj(&self) -> Option<&[(String, JVal)]> {
+        if let JVal::Obj(v) = self { Some(v) } else { None }
+    }
+    /// Serialize compact JSON (`separators=(",", ":")`), optionally sorting object keys lexicographically
+    /// to match Inkling-2-Mini's exact GGUF chat template canonicalization (`tojson(sort_keys=true)`).
+    pub fn to_json(&self, sort_keys: bool) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, sort_keys);
+        out
+    }
+    fn write_json(&self, out: &mut String, sort_keys: bool) {
+        match self {
+            JVal::Null => out.push_str("null"),
+            JVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JVal::Num(n) => {
+                if n.is_finite() {
+                    if *n == n.trunc() && n.abs() < 9.007e15 {
+                        out.push_str(&format!("{}", *n as i64));
+                    } else {
+                        out.push_str(&format!("{n}"));
+                    }
+                } else {
+                    out.push_str("null");
+                }
+            }
+            JVal::Str(s) => out.push_str(&json_escape(s)),
+            JVal::Arr(items) => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    v.write_json(out, sort_keys);
+                }
+                out.push(']');
+            }
+            JVal::Obj(pairs) => {
+                out.push('{');
+                if sort_keys {
+                    let mut idx: Vec<usize> = (0..pairs.len()).collect();
+                    idx.sort_by(|&a, &b| pairs[a].0.cmp(&pairs[b].0));
+                    for (pos, i) in idx.into_iter().enumerate() {
+                        if pos > 0 { out.push(','); }
+                        out.push_str(&json_escape(&pairs[i].0));
+                        out.push(':');
+                        pairs[i].1.write_json(out, sort_keys);
+                    }
+                } else {
+                    for (i, (k, v)) in pairs.iter().enumerate() {
+                        if i > 0 { out.push(','); }
+                        out.push_str(&json_escape(k));
+                        out.push(':');
+                        v.write_json(out, sort_keys);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
 }
 
 pub fn parse_json(s: &str) -> Result<JVal, String> {
