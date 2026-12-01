@@ -71,6 +71,9 @@ options:
   --scr-repair W    SCR repair window W tokens at seams when --kv-cache-load prompt differs (default 3)
   --scr-max-spans K max relocated spans for SCR (default 6)
   --kv8             8-bit K/V cache: half the memory, lossy (kernels built with -DKV8; the default is fp16)
+  --kv4             hybrid WHT-KV4 for the 8 full-attention slots + 8-bit SWA (implies paged KV + --kv8)
+  --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
+  --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -134,6 +137,9 @@ fn parse() -> (String, Opts) {
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv4" => engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
+            "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -325,8 +331,17 @@ fn bench(o: &Opts) {
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
-    if eng.tier_on() { format!("K/V cache {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB)", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n))) }
-    else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
+    let tag = if eng.kv4 { " [kv4-full+kv8-swa]" } else if eng.kv8 { " [kv8]" } else { "" };
+    if eng.tier_on() {
+        let sp = if eng.sparse_on() {
+            let (rp, sp) = eng.sparse_disk_stats();
+            let pct = 100.0 * sp as f64 / (rp + sp).max(1) as f64;
+            format!(", sparse disk {rp} read / {sp} skipped ({pct:.0}%)")
+        } else { String::new() };
+        format!("K/V cache{tag} {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB{sp})", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n)))
+    } else {
+        format!("K/V cache{tag} {:.0} MiB", mib(eng.mem().0))
+    }
 }
 
 
@@ -1260,6 +1275,7 @@ fn run_batch_paged(o: &Opts) {
         kv8,
         streams,
         page_budget: Some(PageBudget::from_env()),
+        ..Default::default()
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
@@ -1330,6 +1346,7 @@ fn run_serve_paged_cli(o: &Opts) {
         kv8,
         streams,
         page_budget: Some(PageBudget::from_env()),
+        ..Default::default()
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);

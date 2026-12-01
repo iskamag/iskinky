@@ -72,8 +72,14 @@ pub fn fuse_mix() -> bool {
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the K/V cache in memory while generating and
-/// stream the older part from a temporary file on every token (`--kv-disk`; fp16 or --kv8 records)
+/// stream the older part from a temporary file on every token (`--kv-disk`; fp16, --kv8 or --kv4 records)
 pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// hybrid WHT-KV4 (8 full-attention slots) + KV8 (40 SWA slots), implies paged mode (`--kv4` / `INK_KV4_FULL=1`)
+pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
+pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// always-kept trailing recent full-attention pages for sparse decode (`--sparse-recent R` / `INK_SPARSE_RECENT=R`)
+pub static SPARSE_RECENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(crate::sparse::DEFAULT_RECENT_PAGES);
 /// one position of one slot in the K/V file is K then V, 8 groups of HD values; its bytes are
 /// `REC_ELEMS * kvb` (2 per value in fp16, 1 with --kv8)
 const REC_ELEMS: usize = 2 * NKV * HD;
@@ -211,6 +217,8 @@ pub const KERNELS: &[&str] = &[
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_ctrl_apply_f16_b", "k_moe_gu_b", "k_moe_down_b", "k_moe_tiles_dec_b", "k_attn_paged_b",
+    "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
+    "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
 ];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
@@ -272,6 +280,36 @@ struct PtSetArgs { idx: u32, pid: u32, pad: [u32; 2] }
 /// raw K/V row relocation across pages (`k_page_reloc_rows`: SCR / NoPE unaligned spans)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_wrap: u32, dst_wrap: u32, n_slots: u32, pad: u32 }
+/// deferred split-K combine for WHT-KV4 (`k_attn_combine_kv4`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u32 }
+/// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged[_kv4]_sparse_d`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
+/// Quest per-page summary builder (`k_summarize_full_pages`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, is_kv4: u32 }
+/// Quest candidate page scorer (`k_score_pages_quest`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
+
+/// Always-resident Quest page summaries & selection scratch for paged sparse full-attention.
+struct SparseState {
+    cfg: crate::sparse::SparseCfg,
+    max_pages: usize,
+    n_slots: usize,
+    /// `[n_slots][max_pages][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
+    sum_buf: Buf,
+    /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
+    scores_buf: Buf,
+    /// host-pinned `[max_pages]` u32 selected logical page indices read by `k_attn_paged*_sparse_d`
+    sel_buf: Buf,
+    /// complete logical pages `[0 .. summarized_to)` whose summaries are already built
+    summarized_to: Cell<usize>,
+    /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
+    disk_pages_read: Cell<u64>,
+    disk_pages_skipped: Cell<u64>,
+}
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
 /// The default (`skip_full_kv_write = false, swa_min_kpos = 0`) is bit-identical to normal prefill.
@@ -723,6 +761,8 @@ pub struct Engine {
     /// `--kv-disk` with `INK_PAGED_KV=1`: the full-attention pages that are not resident, and the staging
     /// pool a step streams them into
     pgd: RefCell<Option<PgDiskState>>,
+    /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
+    sparse: RefCell<Option<SparseState>>,
     /// dev: capture of the full-attention layers' prepared queries and sinks during a prefill (per slot: n x 24 x 128 fp16, n x 24 f32)
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     pub prune: RefCell<Option<Prune>>,
@@ -731,7 +771,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pf_legacy: bool, pf_f16: bool,
+    pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pub tensor: bool, pub hgemm: bool, pf_legacy: bool, pf_f16: bool,
     /// last-layer tail mode of the prefill (dev tools switch it off to profile full layers)
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
@@ -810,6 +850,10 @@ pub struct LoadOpts {
     pub max_ctx: usize,
     /// keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact)
     pub kv8: bool,
+    /// hybrid WHT-KV4 for the 8 full-attention slots while 40 SWA slots stay 8-bit (`--kv4`; implies paged + kv8)
+    pub kv4: bool,
+    /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
+    pub sparse: crate::sparse::SparseCfg,
     /// independent sequences: per-sequence page tables, conv state and token rows
     pub streams: usize,
     /// optional Phase 3c page budget for multi-stream serving (`None` = fixed `streams * max_ctx`)
@@ -818,20 +862,42 @@ pub struct LoadOpts {
 
 impl Default for LoadOpts {
     fn default() -> Self {
-        LoadOpts { max_ctx: 4096, kv8: false, streams: 1, page_budget: None }
+        LoadOpts {
+            max_ctx: 4096,
+            kv8: false,
+            kv4: false,
+            sparse: crate::sparse::SparseCfg::default(),
+            streams: 1,
+            page_budget: None,
+        }
     }
+}
+
+fn env_sparse_cfg() -> crate::sparse::SparseCfg {
+    let top_k = SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed)
+        .max(std::env::var("INK_SPARSE_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let recent_pages = std::env::var("INK_SPARSE_RECENT").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| SPARSE_RECENT.load(std::sync::atomic::Ordering::Relaxed));
+    crate::sparse::SparseCfg { top_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
 }
 
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: KV8.load(std::sync::atomic::Ordering::Relaxed), streams: 1, page_budget: None })
+        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, streams: 1, page_budget: None })
+        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8, streams, page_budget } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, sparse, streams, page_budget } = o;
+        let kv4 = kv4_in || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        // Hybrid KV4: 8 full-attention slots use WHT-KV4 while 40 SWA slots stay 8-bit (`--kv8`).
+        let kv8 = kv8_in || kv4;
+        let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
         assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
@@ -854,16 +920,18 @@ impl Engine {
         // must hold the window plus one unaligned slack page for decode, and a prefill chunk's own
         // pages beside it (paged::swa_pages). Both kinds write and read pages directly; there is no
         // dense ring in paged mode.
-        let paged_mode = page_budget.is_some() || std::env::var("INK_PAGED_KV").is_ok();
+        let paged_mode = page_budget.is_some() || kv4 || sparse.enabled() || std::env::var("INK_PAGED_KV").is_ok();
         if paged_mode {
             assert_eq!(rope_dim, 0,
                 "INK_PAGED_KV needs a NoPE model: page rows are relocatable only if K/V carry no position");
             assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
-            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){}",
-                if page_budget.is_some() { "page-budgeted" } else { "INK_PAGED_KV=1" },
-                streams, if kv8 { " (kv8 pages)" } else { "" });
+            let kv_tag = if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
+            let sp_tag = if sparse.enabled() { format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages) } else { String::new() };
+            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{sp_tag}",
+                if page_budget.is_some() { "page-budgeted" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
+                streams);
         }
         assert!(paged_mode || streams == 1,
             "the dense K/V rings are one sequence's; {streams} streams need INK_PAGED_KV=1");
@@ -1039,7 +1107,7 @@ impl Engine {
         let pgd = if disk && paged_mode {
             assert_eq!(streams, 1, "--kv-disk is a single-stream K/V cache");
             let pages = max_ctx.div_ceil(crate::paged::KV_BLK);
-            let page_bytes = crate::paged::page_bytes(kvb);
+            let page_bytes = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb) };
             let per_half = crate::pgdisk::per_half(Engine::split_kps(max_ctx));
             Some(PgDiskState {
                 file: kv_file(), n_pages_max: pages, hold: crate::pgdisk::hold_pages(pages), page_bytes, n_slots: n_full,
@@ -1048,6 +1116,20 @@ impl Engine {
                 tabs: [gpu.buffer_host(pages * 4), gpu.buffer_host(pages * 4)],
                 cur: Cell::new(None), pending: RefCell::new([None, None]), rounds: RefCell::new(Vec::new()),
                 boundary: Cell::new((0, 0)), read_bytes: Cell::new(0), read_time: Cell::new(Default::default()),
+            })
+        } else { None };
+        let sparse_state = if sparse.enabled() {
+            let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+            Some(SparseState {
+                cfg: sparse,
+                max_pages,
+                n_slots: n_full,
+                sum_buf: gpu.buffer(crate::sparse::summary_table_bytes(n_full, max_pages)),
+                scores_buf: gpu.buffer_host(max_pages * NKV * 4),
+                sel_buf: gpu.buffer_host(max_pages * 4),
+                summarized_to: Cell::new(0),
+                disk_pages_read: Cell::new(0),
+                disk_pages_skipped: Cell::new(0),
             })
         } else { None };
         let eng = Engine {
@@ -1060,8 +1142,8 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), batched: Default::default(),
+            ar, kv8, kv4, kvb, ba: Default::default(), chunk,
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), batched: Default::default(),
             rng, packed_meta: Default::default(),
             // ROCm: the Metal-4 tensor-unit GEMMs (k_gemm_t / k_gemm_sg / k_moe_sg, MPP + simdgroup_matrix)
             // are not part of the port; the plain fp32 paths (k_gemm / k_moe_gemm / k_attn_b) are.
@@ -1081,6 +1163,8 @@ impl Engine {
         let mut eng = eng;
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
+            let swa_pb = crate::paged::page_bytes(kvb0);
+            let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
             // A prefill keeps its chunk's own pages live beside the window, so each sequence's
             // sliding-window table length is `swa_pages(chunk)`.
             let swa_tbl = crate::paged::swa_pages(chunk);
@@ -1112,25 +1196,25 @@ impl Engine {
                 // Allow extra capacity beyond `streams * max_ctx` for prefix cache when VRAM permits.
                 let swa_max = (swa_tbl * streams).max(swa_min) * 2;
                 let full_max = (full_tbl * streams).max(full_min) * 2;
-                let (n_swa_pages, n_full_pages) = crate::paged::budget_pages(
-                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, kvb0, pb.swa_split,
+                let (n_swa_pages, n_full_pages) = crate::paged::budget_pages_hybrid(
+                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_pb, pb.swa_split,
                 ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
-                let swa_mib = (n_swa * n_swa_pages * crate::paged::page_bytes(kvb0)) as f64 / 1048576.0;
-                let full_mib = (n_full * n_full_pages * crate::paged::page_bytes(kvb0)) as f64 / 1048576.0;
+                let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
+                let full_mib = (n_full * n_full_pages * full_pb) as f64 / 1048576.0;
                 eprintln!(
                     "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
                     budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
-                    if kv8 { " (kv8)" } else { "" },
+                    if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
                 );
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted(
-                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0,
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid(
+                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4,
                 ));
             } else {
-                let pool = crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, swa_tbl, kvb0);
+                let pool = crate::paged::pool_bytes_hybrid(max_ctx, n_swa, n_full, streams, swa_tbl, swa_pb, full_pb);
                 assert!(pool + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
                     pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0));
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4));
             }
         }
         eng.ensure_batch(64);
@@ -1176,6 +1260,8 @@ impl Engine {
             + self.paged.borrow().as_ref().map_or(0, |p| p.bytes())
             // the paged disk tier's staging pool and cold page tables are K/V memory too
             + pgd.as_ref().map_or(0, |d| if d.on.get() { d.stg.borrow().length() + d.tabs[0].length() + d.tabs[1].length() } else { 0 })
+            // paged sparse Quest summary table (always resident even when cold pages spill to disk)
+            + self.sparse.borrow().as_ref().map_or(0, |s| s.sum_buf.length())
     }
     /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
     /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
@@ -1297,6 +1383,11 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
     }
 
     // ---- SCR & persistent on-disk KV helpers (src/kvcache_disk.rs, src/scr.rs)
@@ -1399,6 +1490,11 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
     }
     /// Copy one physical page (`src_pid -> dst_pid`) across all slots of `kind` (0=swa, 1=full) on GPU.
     pub fn gpu_page_copy(&self, kind: usize, src_pid: u32, dst_pid: u32) {
@@ -1418,7 +1514,8 @@ impl Engine {
             e.buf(&c.buf, 0, 3);
         }
         let a = PageCopyArgs { n_pages: n_pages as u32, src: src_pid, dst: dst_pid, pad: 0 };
-        e.pso(&self.gpu.pso("k_page_copy"));
+        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        e.pso(&self.gpu.pso(kname));
         e.bytes(&a, 5);
         e.dispatch((n_slots, 2 * NKV, 1), 128);
         e.unbind(3);
@@ -1460,7 +1557,8 @@ impl Engine {
         }
         e.buf(&sbuf, 0, 8);
         e.buf(&dbuf, 0, 9);
-        e.pso(&self.gpu.pso("k_page_reloc_rows"));
+        let kv4_reloc = kind == 1 && self.kv4;
+        e.pso(&self.gpu.pso(if kv4_reloc { "k_kv4_reloc_rows" } else { "k_page_reloc_rows" }));
         for r in copies {
             if r.len == 0 { continue; }
             let a = PageRelocArgs {
@@ -1474,7 +1572,7 @@ impl Engine {
                 pad: 0,
             };
             e.bytes(&a, 5);
-            e.dispatch((r.len, NKV, n_slots), HD);
+            e.dispatch((r.len, NKV, n_slots), if kv4_reloc { 32 } else { HD });
         }
         e.unbind(8);
         e.unbind(9);
@@ -1524,7 +1622,8 @@ impl Engine {
             (class.n_pages as u32, class.n_slots)
         };
         let a = PageCopyArgs { n_pages, src, dst, pad: 0 };
-        self.go(e, C_KVPREP, "k_page_copy", &a, (n_slots, 2 * NKV, 1), 128);
+        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        self.go(e, C_KVPREP, kname, &a, (n_slots, 2 * NKV, 1), 128);
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
@@ -1568,6 +1667,11 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
     }
 
     /// Phase 3d: share `n_tokens` of prefix state (full-attention pages, live SWA window pages, and
@@ -1938,6 +2042,7 @@ impl Engine {
     pub fn step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         assert!(!self.tier_on() || seq == 0, "--kv-disk is a single-stream K/V cache");
         if self.pg_tier_on() { return self.pg_step_on(seq, pos, logits, argmax); }
+        if self.sparse_on() && seq == 0 { return self.sparse_step_on(seq, pos, logits, argmax); }
         let cb = self.gpu.cmd();
         if !self.tier_on() { self.encode_step_on(seq, &cb, pos, logits, argmax); cb.commit(); return cb; }
         let t = self.tier.as_ref().unwrap();
@@ -2140,7 +2245,9 @@ impl Engine {
     /// `--kv-disk`'s answer for the paged cache: the pool a resident run would hold
     fn pg_exact_bytes(&self) -> usize {
         let (n_swa, n_full) = self.paged_slots();
-        crate::paged::pool_bytes(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages(self.chunk), self.kvb)
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        crate::paged::pool_bytes_hybrid(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages(self.chunk), swa_pb, full_pb)
     }
     /// write pages [from, to) of the full-attention kind to the file and release them. Their rows are
     /// final: the caller only spills pages below `pgdisk::done_page`. GPU may still be reading them (a
@@ -2240,6 +2347,9 @@ impl Engine {
             let dref = self.pgd();
             assert!(last + 1 - res <= dref.as_ref().unwrap().hold + 2, "the compact pool cannot hold the resident pages");
         }
+        if self.sparse_on() {
+            self.summarize_full_pages(0, res.max(n / crate::paged::KV_BLK), n);
+        }
         self.pg_spill(0, res);
         // the pool keeps the pages [res, last] at fresh pids in order; a page that stays resident is a
         // raw byte copy per slot, a page below `res` is already in the file
@@ -2270,7 +2380,8 @@ impl Engine {
         d.on.set(true);
         d.cur.set(None);
         eprintln!("[inkling] --kv-disk (paged): {} of {} full-attention pages resident, {} in the K/V file ({:.0} MiB of page pool{}, staging {:.0} MiB)",
-                  last + 1 - res, d.n_pages_max, res, (nsl * pool * pb) as f64 / 1048576.0, if self.kv8 { " (kv8)" } else { "" },
+                  last + 1 - res, d.n_pages_max, res, (nsl * pool * pb) as f64 / 1048576.0,
+                  if self.kv4 { " (kv4)" } else if self.kv8 { " (kv8)" } else { "" },
                   (2 * d.per_half * pb) as f64 / 1048576.0);
     }
     /// A paged decode step with the disk tier: spill what fell out of the resident window, plan the cold
@@ -2287,9 +2398,15 @@ impl Engine {
             assert!(floor * crate::paged::KV_BLK <= pos, "the cold boundary is past the newest key at {pos}");
             if floor > d.res_page.get() {
                 drop(dref);
+                if self.sparse_on() {
+                    self.summarize_full_pages(0, floor.max(pos / crate::paged::KV_BLK), pos);
+                }
                 self.pg_spill(self.pgd().as_ref().unwrap().res_page.get(), floor);
                 let dref = self.pgd();
                 dref.as_ref().unwrap().res_page.set(floor);
+            } else if self.sparse_on() && pos > 0 && pos % crate::paged::KV_BLK == 0 {
+                drop(dref);
+                self.summarize_full_pages(0, pos / crate::paged::KV_BLK, pos);
             }
             let dref = self.pgd();
             let d = dref.as_ref().unwrap();
@@ -2338,6 +2455,168 @@ impl Engine {
         for page in r.page0..r.page1 {
             unsafe { *pt.add(page) = (r.half * ph + page - r.page0) as u32 };
         }
+    }
+
+    // ======================================================================== paged sparse full-attention (Quest summaries + disk-tier skipping)
+    /// Whether paged sparse full-attention (`--sparse-topk K`) is enabled.
+    pub fn sparse_on(&self) -> bool { self.sparse.borrow().is_some() }
+
+    /// Telemetry for paged sparse + `--kv-disk` (`ikv`) interaction: `(cold_pages_read, cold_pages_skipped)`.
+    pub fn sparse_disk_stats(&self) -> (u64, u64) {
+        self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
+    }
+
+    /// Build always-resident Quest min/max summaries for complete full-attention pages `[summarized_to .. upto_pages)`.
+    /// Called after prefill, at decode page boundaries, and before `pg_spill` moves cold pages to disk.
+    fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
+        let (page0, n_todo, max_pages, n_slots) = {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
+            let prev = st.summarized_to.get();
+            let end = upto_pages.min(st.max_pages);
+            if end <= prev { return; }
+            (prev, end - prev, st.max_pages, st.n_slots)
+        };
+        self.gpu.sync();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("sparse summary without paged pool");
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            e.buf(&p.full.buf, 0, 3);
+            e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
+            e.buf(&st.sum_buf, 0, 9);
+            e.pso(&self.gpu.pso("k_summarize_full_pages"));
+            for slot_i in 0..n_slots {
+                let a = QuestSumArgs {
+                    n_pages: p.full.n_pages as u32,
+                    max_pages: max_pages as u32,
+                    slot: slot_i as u32,
+                    pt_wrap: p.seqs[seq].full.wrap,
+                    page0: page0 as u32,
+                    n_todo: n_todo as u32,
+                    n_pos: n_pos as u32,
+                    is_kv4: self.kv4 as u32,
+                };
+                e.bytes(&a, 5);
+                e.dispatch((n_todo, NKV, 1), 128);
+            }
+        }
+        e.unbind(3);
+        e.unbind(8);
+        e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.summarized_to.set(page0 + n_todo);
+        }
+    }
+
+    /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` so `layer()` can flush & read scores).
+    fn sparse_step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        if pos > 0 && pos % crate::paged::KV_BLK == 0 {
+            self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
+        }
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
+        let Cx { e, cb } = cx;
+        e.end();
+        let cb = cb.unwrap();
+        cb.commit();
+        cb
+    }
+
+    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K,
+    /// and write the sorted selected logical pages into `sparse.sel_buf`.
+    fn sparse_score_and_select(&self, cx: &mut Cx, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
+        let (cfg, max_pages, c0, c1) = {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
+            let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
+            (st.cfg, st.max_pages, c0, c1)
+        };
+        let n_cand = c1 - c0;
+        {
+            let e = &cx.e;
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let qa = QuestScoreArgs {
+                slot: slot_i as u32,
+                max_pages: max_pages as u32,
+                cand_start: c0 as u32,
+                n_cand: n_cand as u32,
+                q_off,
+                qclip_w,
+                is_kv4: self.kv4 as u32,
+                pad: 0,
+                tau,
+                pad1: [0; 3],
+            };
+            e.buf(&st.sum_buf, 0, 8);
+            e.buf(&st.scores_buf, 0, 9);
+            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+            e.unbind(8);
+            e.unbind(9);
+        }
+        // Flush current command buffer to read back the tiny (n_cand * NKV * 4 B) score array from pinned RAM.
+        let ncb = self.gpu.cmd();
+        let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+        oe.end();
+        let ocb = cx.cb.replace(ncb).unwrap();
+        ocb.commit();
+        ocb.waitUntilCompleted();
+        self.bind(&cx.e);
+
+        let sel = {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let raw = unsafe { std::slice::from_raw_parts(st.scores_buf.dev_ptr() as *const f32, n_cand * NKV) };
+            let mut cand_scores = Vec::with_capacity(n_cand);
+            for ci in 0..n_cand {
+                let mut mx = f32::NEG_INFINITY;
+                for g in 0..NKV { mx = mx.max(raw[ci * NKV + g]); }
+                cand_scores.push(mx);
+            }
+            let sel = crate::sparse::select_pages(total_pages, cfg, &cand_scores);
+            let dst = unsafe { std::slice::from_raw_parts_mut(st.sel_buf.dev_ptr() as *mut u32, sel.len()) };
+            dst.copy_from_slice(&sel);
+            sel
+        };
+        sel
+    }
+
+    /// Stage ONLY the selected cold pages `cold_sel[r.sel0..r.sel1]` from `--kv-disk` into staging half `r.half`,
+    /// skipping all unselected cold pages on disk.
+    fn pg_sparse_round(&self, cx: &mut Cx, r: crate::sparse::SparseDiskRound, cold_sel: &[u32], slot_i: usize, parity: usize) {
+        let dref = self.pgd();
+        let d = dref.as_ref().expect("sparse staging without a disk tier");
+        let ncb = self.gpu.cmd();
+        let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+        oe.end();
+        let ocb = cx.cb.replace(ncb).unwrap();
+        ocb.commit();
+        if let Some(h) = d.cur.replace(Some(r.half)) { d.pending.borrow_mut()[h] = Some(ocb); }
+        if let Some(cb) = d.pending.borrow_mut()[r.half].take() { cb.waitUntilCompleted(); }
+        self.bind(&cx.e);
+        let (pb, np, ph) = (d.page_bytes, d.n_pages_max, d.per_half);
+        let stg = d.stg.borrow();
+        let pt = d.tabs[parity].dev_ptr() as *mut u32;
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for (local_i, &logical_page) in cold_sel[r.sel0..r.sel1].iter().enumerate() {
+            let spid = r.half * ph + local_i;
+            let dst = unsafe { std::slice::from_raw_parts_mut((stg.dev_ptr() as *mut u8).add(spid * pb), pb) };
+            d.file.read_exact_at(dst, crate::pgdisk::file_off(np, pb, slot_i, logical_page as usize)).expect("read sparse K/V page");
+            unsafe { *pt.add(logical_page as usize) = spid as u32; }
+            total_bytes += pb;
+        }
+        d.read_bytes.set(d.read_bytes.get() + total_bytes as u64);
+        d.read_time.set(d.read_time.get() + t0.elapsed());
     }
 
     // ======================================================================== dev: key eviction experiments
@@ -2572,6 +2851,11 @@ impl Engine {
             self.gpu.sync();
             p.clear();
         }
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.summarized_to.set(0);
+            st.disk_pages_read.set(0);
+            st.disk_pages_skipped.set(0);
+        }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
@@ -2579,7 +2863,14 @@ impl Engine {
     /// Nothing may be in flight on the GPU.
     pub fn reset_stream(&self, seq: usize) {
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
-        if seq == 0 { self.tier_reset(); }
+        if seq == 0 {
+            self.tier_reset();
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.summarized_to.set(0);
+                st.disk_pages_read.set(0);
+                st.disk_pages_skipped.set(0);
+            }
+        }
         if self.paged_decode() {
             self.gpu.sync();
             let mut pg = self.paged.borrow_mut();
@@ -3484,16 +3775,18 @@ impl Engine {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged pool");
         assert!(seq < p.seqs.len(), "stream {seq} of {}", p.seqs.len());
-        let row = (HD * self.kvb) as u32;                             // bytes of one group's row
         for (kind, swa) in [(0usize, true), (1, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+            let use_kv4 = !swa && self.kv4;
+            let base_off = (kind * 12 * NKV * HD * self.kvb) as u32;
+            let row = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
             for slot in LOOP_END..N_PHYS {
                 if self.slot_kind[slot].0 != swa { continue; }
                 for _ in 0..2 {                                    // K and V
                     let n = a.n as usize;
                     a.slot[n] = self.slot_kind[slot].1 as u32;
-                    a.dst[n] = (kind * 12 + n) as u32 * NKV as u32 * row;
+                    a.dst[n] = base_off + n as u32 * NKV as u32 * row;
                     a.n += 1;
                 }
             }
@@ -3501,7 +3794,7 @@ impl Engine {
             e.buf(&class.buf, 0, 3);
             e.buf(&self.kv_bak, 0, 8);
             e.buf(&p.tables[pos & 1], table.off * 4, 9);      // this stream's stripe of the table
-            self.go(e, C_LOOPCD, "k_loopcd_kv_paged", &a, (NKV, a.n as usize, 1), 128);
+            self.go(e, C_LOOPCD, if use_kv4 { "k_loopcd_kv4_paged" } else { "k_loopcd_kv_paged" }, &a, (NKV, a.n as usize, 1), if use_kv4 { 32 } else { 128 });
             e.unbind(8);
             e.unbind(9);
         }
@@ -3622,19 +3915,122 @@ impl Engine {
             let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
             let nkeys = pos + 1 - first_pos;
             let kps = Self::split_kps(nkeys);
-            nsplit = nkeys.div_ceil(kps);
+            let mut nsplit_local = nkeys.div_ceil(kps);
             if self.paged_decode() {
                 // same split-K geometry over the page table; only the K/V row address differs from k_attn_d
                 let parity = pos & 1;
                 let tiered = !l.swa && self.pg_tier_on();
-                let (stage_pages, slot_i) = if tiered {
+                let use_kv4 = !l.swa && self.kv4;
+                let slot_i = self.slot_kind[slot].1;
+                let total_pages = pos / crate::paged::KV_BLK + 1;
+                let sparse_active = !l.swa && seq == 0 && cx.cb.is_some()
+                    && self.sparse.borrow().as_ref().is_some_and(|st| {
+                        st.cfg.candidate_range(total_pages).is_some_and(|(_, c1)| st.summarized_to.get() >= c1)
+                    });
+                let (stage_pages, res_page) = if tiered {
                     let d = self.pgd();
                     let d = d.as_ref().unwrap();
-                    (2 * d.per_half, self.slot_kind[slot].1)
-                } else { (0, self.slot_kind[slot].1) };
-                if tiered {
+                    (2 * d.per_half, d.res_page.get())
+                } else { (0, 0) };
+
+                if sparse_active {
+                    // Paged sparse full-attention: score candidate pages on GPU via Quest summaries,
+                    // pick top-K + sink + recent, and (when --kv-disk is on) stream ONLY selected cold pages!
+                    // Using MAX_SPLIT (pps = 1 for <=256 selected pages) puts 1 logical page per split in
+                    // both resident and --kv-disk paths so the split-K reduction is bit-for-bit identical (0e0)
+                    // and better saturates GPU CUs.
+                    let sel = self.sparse_score_and_select(cx, slot_i, total_pages, ar.q, l.q_clip, tau);
+                    let kname = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
+                    if tiered {
+                        let (cold_sel, hot_sel) = crate::sparse::partition_disk_pages(&sel, res_page);
+                        assert!(!hot_sel.is_empty(), "current position page must be resident");
+                        if let Some(st) = self.sparse.borrow().as_ref() {
+                            st.disk_pages_read.set(st.disk_pages_read.get() + cold_sel.len() as u64);
+                            st.disk_pages_skipped.set(st.disk_pages_skipped.get() + res_page.saturating_sub(cold_sel.len()) as u64);
+                        }
+                        let per_half = { self.pgd().as_ref().unwrap().per_half };
+                        let (pps_c, nsp_c) = if cold_sel.is_empty() { (1, 0) } else {
+                            let (p, _) = crate::sparse::sparse_split_pages(cold_sel.len(), MAX_SPLIT / 2);
+                            let p = p.min(per_half).max(1);
+                            (p, cold_sel.len().div_ceil(p))
+                        };
+                        let (pps_h, nsp_h) = crate::sparse::sparse_split_pages(hot_sel.len(), MAX_SPLIT - nsp_c);
+                        let tot_sp = nsp_c + nsp_h;
+                        nsplit_local = tot_sp;
+                        let rounds = crate::sparse::sparse_disk_rounds(cold_sel.len(), pps_c, per_half);
+                        for r in rounds {
+                            self.pg_sparse_round(cx, r, &cold_sel, slot_i, parity);
+                            let e = &cx.e;
+                            let d = self.pgd();
+                            let db = d.as_ref().unwrap();
+                            let st_ref = self.sparse.borrow();
+                            let st = st_ref.as_ref().unwrap();
+                            let sa = SparseAttnArgs {
+                                pa: PagedAttnArgs {
+                                    a: AttnArgs { nkeys: ((r.sel1 - r.sel0) * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
+                                                  kps: (pps_c * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: r.split0 as u32,
+                                                  noown: 1, pad: 1, ..base },
+                                    n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32,
+                                },
+                                n_sel: (r.sel1 - r.sel0) as u32, pps: pps_c as u32, sel_off: r.sel0 as u32, pad0: 0,
+                            };
+                            e.buf(&db.stg.borrow(), 0, 3);
+                            e.buf(&db.tabs[parity], 0, 8);
+                            e.buf(&st.sel_buf, 0, 9);
+                            drop(st_ref);
+                            drop(d);
+                            self.go(e, C_ATTN, kname, &sa, (r.split1 - r.split0, NKV, 1), 128);
+                            e.unbind(9);
+                        }
+                        let e = &cx.e;
+                        let (n_pages, wrap) = {
+                            let pg = self.paged.borrow();
+                            let p = pg.as_ref().unwrap();
+                            (p.full.n_pages as u32, p.seqs[seq].full.wrap)
+                        };
+                        let sa = SparseAttnArgs {
+                            pa: PagedAttnArgs {
+                                a: AttnArgs { nkeys: (hot_sel.len() * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
+                                              kps: (pps_h * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: nsp_c as u32,
+                                              pad: 1, ..base },
+                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                            },
+                            n_sel: hot_sel.len() as u32, pps: pps_h as u32, sel_off: cold_sel.len() as u32, pad0: 0,
+                        };
+                        self.bind_paged(e, seq, false, parity);
+                        { let st = self.sparse.borrow(); e.buf(&st.as_ref().unwrap().sel_buf, 0, 9); }
+                        self.go(e, C_ATTN, kname, &sa, (nsp_h, NKV, 1), 128);
+                        e.unbind(8);
+                        e.unbind(9);
+                    } else {
+                        // Resident sparse full-attention: 1 page per split (pps=1 for <=256 selected pages),
+                        // matching the tiered split-K reduction order bit-for-bit.
+                        let (pps, nsp) = crate::sparse::sparse_split_pages(sel.len(), MAX_SPLIT);
+                        nsplit_local = nsp;
+                        let e = &cx.e;
+                        self.bind_paged(e, seq, false, parity);
+                        { let st = self.sparse.borrow(); e.buf(&st.as_ref().unwrap().sel_buf, 0, 9); }
+                        let (n_pages, wrap) = {
+                            let pg = self.paged.borrow();
+                            let p = pg.as_ref().unwrap();
+                            (p.full.n_pages as u32, p.seqs[seq].full.wrap)
+                        };
+                        let sa = SparseAttnArgs {
+                            pa: PagedAttnArgs {
+                                a: AttnArgs { nkeys: (sel.len() * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
+                                              kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsp as u32, pad: 0, ..base },
+                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                            },
+                            n_sel: sel.len() as u32, pps: pps as u32, sel_off: 0, pad0: 0,
+                        };
+                        self.go(e, C_ATTN, kname, &sa, (nsp, NKV, 1), 128);
+                        e.unbind(8);
+                        e.unbind(9);
+                    }
+                } else if tiered {
                     // the cold splits read the file: each staging round is its own dispatch over the same
                     // split-K geometry, and the resident pages finish the remaining splits
+                    let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
                     let (b, rkps) = { let d = self.pgd(); d.as_ref().unwrap().boundary.get() };
                     let sp0 = b / rkps;
                     let rounds: Vec<crate::pgdisk::Round> = self.pgd().as_ref().unwrap().rounds.borrow().clone();
@@ -3644,13 +4040,13 @@ impl Engine {
                         let d = self.pgd();
                         let db = d.as_ref().unwrap();
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: ((r.split1 - r.split0) * rkps) as u32, first_pos: (r.split0 * rkps) as u32,
-                                                               ring: 0, kps: rkps as u32, nsplit: nsplit as u32, sp0: r.split0 as u32,
+                                                               ring: 0, kps: rkps as u32, nsplit: nsplit_local as u32, sp0: r.split0 as u32,
                                                                noown: 1, pad: 1, ..base },
-                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: 0 };
+                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32 };
                         e.buf(&db.stg.borrow(), 0, 3);
                         e.buf(&db.tabs[parity], 0, 8);
                         drop(d);
-                        self.go(e, C_ATTN, "k_attn_paged_d", &pa, (r.split1 - r.split0, NKV, 1), 128);
+                        self.go(e, C_ATTN, kname, &pa, (r.split1 - r.split0, NKV, 1), 128);
                     }
                     let e = &cx.e;
                     let (n_pages, wrap) = {
@@ -3659,12 +4055,13 @@ impl Engine {
                         (p.full.n_pages as u32, p.seqs[seq].full.wrap)
                     };
                     let pa = PagedAttnArgs { a: AttnArgs { nkeys: (pos + 1 - b) as u32, first_pos: b as u32, ring: 0,
-                                                           kps: rkps as u32, nsplit: nsplit as u32, sp0: sp0 as u32, pad: 1, ..base },
+                                                           kps: rkps as u32, nsplit: nsplit_local as u32, sp0: sp0 as u32, pad: 1, ..base },
                                              n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
                     self.bind_paged(e, seq, false, parity);
-                    self.go(e, C_ATTN, "k_attn_paged_d", &pa, (nsplit - sp0, NKV, 1), 128);
+                    self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
                 } else {
+                    let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
                     self.bind_paged(e, seq, l.swa, parity);
                     let (n_pages, wrap) = {
                         let pg = self.paged.borrow();
@@ -3672,25 +4069,32 @@ impl Engine {
                         if l.swa { (p.swa.n_pages as u32, p.seqs[seq].swa.wrap) } else { (p.full.n_pages as u32, p.seqs[seq].full.wrap) }
                     };
                     let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
-                                                           kps: kps as u32, nsplit: nsplit as u32, pad: 0, ..base },
-                                             n_pages, slot: self.slot_kind[slot].1 as u32, pt_wrap: wrap, pad: 0 };
-                    self.go(e, C_ATTN, "k_attn_paged_d", &pa, (nsplit, NKV, 1), 128);
+                                                           kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
+                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                    self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
                     e.unbind(8);
                 }
             } else {
                 // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
                 self.bind_kv(e, l.swa);
-                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit as u32,
+                let aa = AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: l.swa as u32, kps: kps as u32, nsplit: nsplit_local as u32,
                                     pad: 0, ..base };
                 // k_attn_d is src/hip_attn.hip's copy of the generated kernel with the value pass's eight
                 // loads issued up front (bit-identical; the tier and prune paths above keep k_attn)
-                self.go(e, C_ATTN, "k_attn_d", &aa, (nsplit, NKV, 1), 128);
+                self.go(e, C_ATTN, "k_attn_d", &aa, (nsplit_local, NKV, 1), 128);
             }
+            nsplit = nsplit_local;
         }
         let e = &cx.e;
-        if self.tier_on() || self.prune.borrow().is_some() {
+        let need_combine = self.dense_tier_on() || (!l.swa && self.pg_tier_on()) || self.prune.borrow().is_some();
+        if need_combine {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
-            self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+            if !l.swa && self.kv4 {
+                let c4 = CombineKv4Args { c: ca, slot: self.slot_kind[slot].1 as u32, pad0: 0, pad1: 0, pad2: 0 };
+                self.go(e, C_COMB, "k_attn_combine_kv4", &c4, (NH, 1, 1), 128);
+            } else {
+                self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
+            }
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;
@@ -4767,7 +5171,8 @@ impl Engine {
             };
             let flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
             let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
-            self.go(e, C_KVPREP, "k_kvprep_paged_b", &pa, (t, NKV, 1), 128);
+            let kname = if !l.swa && self.kv4 { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
+            self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
         } else {
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         }
@@ -4799,7 +5204,8 @@ impl Engine {
             };
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
             let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
-            self.go(e, C_ATTN, "k_attn_b_paged", &pa, (t.div_ceil(8), NKV, 1), 128);
+            let kname = if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" };
+            self.go(e, C_ATTN, kname, &pa, (t.div_ceil(8), NKV, 1), 128);
             e.unbind(8);
         }
         else if hatt {
