@@ -59,8 +59,8 @@ engine loads the second only for `--kv8` (`INK_KERNELS` overrides both).
 
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
-in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, see
-[docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, with `--kv-disk` for the paged disk
+tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
 (the consumers `inkling kmoepfq` measures), and `INK_FUSE_MIX` (the neutral FFN-mix fusion, kept for reference).
@@ -72,8 +72,10 @@ A K/V row is `HD` int8s with a per-(group, position) scale packed into the low b
 eight bytes (`kv_code`/`kv_scale`/`kv_quant` in the generated kernels), so it is half the fp16 cache and
 still one self-contained record: copy, relocate and page-share are whole-row byte copies. The flag is
 opt-in and lossy; the fp16 path is untouched, `--kv8` is not the default and 4-bit activations are not
-involved. `--kv-disk` and the dev tools that read fp16 rows refuse it rather than read the wrong
-width; `Session::resume` is width-agnostic because it trusts the in-process cache. Quality (KLD,
+involved. The dev tools that read fp16 rows, and the dense half of `--kv-disk`, refuse it rather than
+read the wrong width; the paged disk tier (`--kv-disk` with `INK_PAGED_KV=1`) carries kv8 pages because
+a page move is a byte copy. `Session::resume` is width-agnostic because it trusts the in-process
+cache. Quality (KLD,
 max-abs, argmax) against fp16 is measured by `tests/kv8_quality.rs` and the gate text is checked in
 both modes.
 

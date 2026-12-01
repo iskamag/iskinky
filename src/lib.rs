@@ -11,6 +11,7 @@ pub mod tier;
 pub mod multistream;
 pub mod offload;
 pub mod paged;
+pub mod pgdisk;
 pub mod persona;
 pub mod sampler;
 pub mod session;
