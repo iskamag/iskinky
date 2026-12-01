@@ -76,7 +76,7 @@ options:
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
   --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
-  --hetero-cpu      dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
+  --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -90,7 +90,7 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
-    spec_draft: usize, hetero_cpu: bool,
+    spec_draft: usize, cpu_offload: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -110,7 +110,7 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0, hetero_cpu: false };
+                       spec_draft: 0, cpu_offload: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -147,7 +147,7 @@ fn parse() -> (String, Opts) {
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
-            "--hetero-cpu" => o.hetero_cpu = true,
+            "--cpu-offload" => o.cpu_offload = true,
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -1673,7 +1673,7 @@ fn run_batch_paged(o: &Opts) {
     let prefix_sharing = !o.independent;
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
-        .with_hetero_cpu(o.hetero_cpu, 256);
+        .with_cpu_offload(o.cpu_offload, 256);
     for (i, p) in prompts.into_iter().enumerate() {
         srv.admit(ServeReq {
             prompt: p,
@@ -1740,7 +1740,7 @@ fn run_serve_paged_cli(o: &Opts) {
         default_system: o.system.clone(),
         base_seed: o.seed,
         prefix_sharing: !o.independent,
-        hetero_cpu: o.hetero_cpu,
+        cpu_offload: o.cpu_offload,
     };
     serve::run_serve_paged(&eng, tk, cfg);
 }

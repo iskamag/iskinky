@@ -5,13 +5,13 @@
 //!    6 pure-CPU steps (`CpuDecoder::step`) -> promote back to GPU (`Engine::promote_stream_to_gpu`) ->
 //!    6 GPU steps, verifying KLD + argmax parity across the entire GPU -> CPU -> GPU round-trip
 //!    (tested for BOTH `--kv8` and hybrid `--kv4`, under default `--loop-cd 0.35`)!
-//! 2. `hetero_scheduler_demotes_during_long_prefill_and_promotes_back`:
-//!    Runs `PagedBatchEngine::with_hetero_cpu(true, 256)` with a live GPU decoding stream and an
+//! 2. `cpu_offload_scheduler_demotes_during_long_prefill_and_promotes_back`:
+//!    Runs `PagedBatchEngine::with_cpu_offload(true, 256)` with a live GPU decoding stream and an
 //!    incoming 1024-token prefill: verifies the decoding stream is demoted to CPU, emits tokens
 //!    concurrently while the GPU runs prefill, and is automatically promoted right back to GPU
 //!    once prefill finishes (0 page leaks, exact completion)!
 //!
-//! Run: `tools/inkdev.sh test hetero_promote`
+//! Run: `tools/inkdev.sh test cpu_offload_promote`
 
 use inkling::cpu_decode::{CpuDecoder, CpuModel};
 use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
@@ -154,7 +154,7 @@ fn cpu_decoder_matches_gpu_and_roundtrips_promote_demote() {
 
 #[test]
 #[ignore]
-fn hetero_scheduler_demotes_during_long_prefill_and_promotes_back() {
+fn cpu_offload_scheduler_demotes_during_long_prefill_and_promotes_back() {
     let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -181,7 +181,7 @@ fn hetero_scheduler_demotes_during_long_prefill_and_promotes_back() {
 
     let mut srv = PagedBatchEngine::new(&eng, 4)
         .with_prefix_sharing(false)
-        .with_hetero_cpu(true, 256);
+        .with_cpu_offload(true, 256);
 
     // 1. Admit short decoding stream and advance it into Decoding (2 GPU decode steps).
     let id1 = srv.admit(ServeReq::greedy(short_prompt, 24, Some(tk.eos))).unwrap();

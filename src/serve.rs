@@ -493,7 +493,7 @@ pub struct PagedBatchEngine<'a> {
     tracker: AdmissionTracker,
     prefix_sharing: bool,
     chunk_reuse: bool,
-    hetero_cpu: bool,
+    cpu_offload: bool,
     prefill_demote_thresh: usize,
     cpu_model: Option<Arc<CpuModel>>,
     cpu_worker: Option<CpuOffloadWorker>,
@@ -541,7 +541,7 @@ impl<'a> PagedBatchEngine<'a> {
             tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap),
             prefix_sharing: true,
             chunk_reuse: false,
-            hetero_cpu: false,
+            cpu_offload: false,
             prefill_demote_thresh: 256,
             cpu_model: None,
             cpu_worker: None,
@@ -557,20 +557,20 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Enable dynamic CPU↔GPU decode demotion during long prefills (`>= prefill_demote_thresh` tokens)
     /// with automatic promotion back to the GPU as soon as the GPU finishes prefilling (or has a free slot).
-    pub fn with_hetero_cpu(mut self, enabled: bool, prefill_demote_thresh: usize) -> Self {
-        self.set_hetero_cpu(enabled, prefill_demote_thresh);
+    pub fn with_cpu_offload(mut self, enabled: bool, prefill_demote_thresh: usize) -> Self {
+        self.set_cpu_offload(enabled, prefill_demote_thresh);
         self
     }
 
-    pub fn set_hetero_cpu(&mut self, enabled: bool, prefill_demote_thresh: usize) {
+    pub fn set_cpu_offload(&mut self, enabled: bool, prefill_demote_thresh: usize) {
         self.prefill_demote_thresh = prefill_demote_thresh.max(1);
         if enabled {
             if self.cpu_model.is_none() {
                 self.cpu_model = CpuModel::from_engine(self.eng).map(Arc::new);
             }
-            self.hetero_cpu = self.cpu_model.is_some();
+            self.cpu_offload = self.cpu_model.is_some();
         } else {
-            self.hetero_cpu = false;
+            self.cpu_offload = false;
         }
     }
 
@@ -759,7 +759,7 @@ impl<'a> PagedBatchEngine<'a> {
     /// Demote one active GPU decoding stream to a background `CpuDecoder` thread so it keeps
     /// generating tokens concurrently while the GPU executes a long prefill chunk.
     fn maybe_demote_for_prefill(&mut self, prefill_tokens: usize) {
-        if !self.hetero_cpu || prefill_tokens < self.prefill_demote_thresh || self.cpu_worker.is_some() {
+        if !self.cpu_offload || prefill_tokens < self.prefill_demote_thresh || self.cpu_worker.is_some() {
             return;
         }
         let Some(model) = self.cpu_model.as_ref().cloned() else { return };
@@ -917,7 +917,7 @@ impl<'a> PagedBatchEngine<'a> {
     /// 1. Admit FCFS requests while slots and page budget allow (evicting LRU cache entries if needed).
     /// 2. Promote any CPU-offloaded decode stream back to the GPU when no long prefill blocks it.
     /// 3. Run either ONE packed/chunked prefill step (demoting a GPU decode stream to CPU concurrently
-    ///    if the prefill is long and `--hetero-cpu` is enabled) OR ONE batched decode step.
+    ///    if the prefill is long and `--cpu-offload` is enabled) OR ONE batched decode step.
     pub fn step(&mut self) -> StepEvent {
         let mut admit_ev = StepEvent::default();
         self.try_admit_fcfs(&mut admit_ev);
@@ -1525,7 +1525,7 @@ pub struct ServeHttpCfg {
     pub default_system: String,
     pub base_seed: u64,
     pub prefix_sharing: bool,
-    pub hetero_cpu: bool,
+    pub cpu_offload: bool,
 }
 
 enum ClientMsg {
@@ -1612,7 +1612,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     // GPU scheduler loop on the main thread.
     let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
         .with_prefix_sharing(cfg.prefix_sharing)
-        .with_hetero_cpu(cfg.hetero_cpu, 256);
+        .with_cpu_offload(cfg.cpu_offload, 256);
     let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<std::sync::atomic::AtomicBool>)> = BTreeMap::new();
 
     loop {
