@@ -1263,10 +1263,16 @@ impl Engine {
                 let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
                 let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
                 let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, false, kvb0).end as usize * 4;
+                let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
                 let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
-                let bdec_bytes = (bdec_stride * streams + streams * TOPK * 4 + 4) * 4;
+                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * 4 + 4) * 4;
+                // Reserve lazy SpecScratch headroom (cs_pre + hist + cs_l0) so first --spec-loop /
+                // Block-8 verify round never OOMs an auto-sized page pool.
+                let spec_scratch_bytes = (N_SLOT * NCH * 3
+                    + N_SLOT * NCH * crate::specdec::SPEC_MAX_VERIFY
+                    + LOOP_END * NCH * 3 * crate::specdec::SPEC_MAX_VERIFY) * 4;
                 let xq_bytes = (chunk * NH * HD + chunk * (NH * HD / 32) * 4).max(1 << 20);
-                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + xq_bytes + tbl_bytes;
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes;
                 let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
                     Some(mib) => {
@@ -5582,18 +5588,22 @@ impl Engine {
 
     /// Zero-VRAM shared-prefix loop-skipping self-speculation round (`--spec-loop`).
     ///
-    /// Drafts `k_draft` tokens (`1..=7`) from `tok0` at `pos0` using either:
-    /// - `SpecLoopMode::L02`: `Prelude (6L) -> Loop 0 (12L) -> Loop 2 (12L) -> Tail (6L)` (no Loop 1, no loopcd)
-    /// - `SpecLoopMode::L0` : `Prelude (6L) -> Loop 0 (12L) -> Tail (6L)` (no Loop 1/2, no loopcd; reuses
-    ///   Scratch Tail `ar.fout2` as the exact `--loop-cd` contrast vector)
+    /// Drafts `k_draft` tokens (`1..=7`) from `tok0` at `pos0` using one of:
+    /// - `SpecLoopMode::L2t`: `Prelude (6L) -> Pass 2 KV slots (12L, no-msg) -> Tail (6L)` (no loopcd;
+    ///   reuses exact Prelude `slots 0..6` in verify)
+    /// - `SpecLoopMode::L02`: `Prelude (6L) -> Loop 0 (12L) -> Loop 2 (12L) -> Tail (6L)` (no Loop 1, no loopcd;
+    ///   reuses exact Prelude + Loop 0 `slots 0..18` in verify)
+    /// - `SpecLoopMode::L0` : `Prelude (6L) -> Loop 0 (12L) -> Tail (6L)` (no Loop 1/2, no loopcd;
+    ///   reuses exact Prelude + Loop 0 `slots 0..18` in verify)
     ///
-    /// Reuses exact Prelude + Loop 0 KV/CS/hidden states for all `k_draft` drafted tokens, runs
-    /// Prelude + Loop 0 on the 1 bonus token, and verifies ALL `T = k_draft + 1` tokens starting
-    /// directly at Pass 1 (`Loop 1 + Loop 2 + Real Tail` + optional Contrast Tail / fused LoopCD LM head)!
+    /// Restores every non-kept slot's conv state (`slots_keep..48`, including Tail `18..24` and
+    /// Pass 2 `36..48`) back to `pos0` from `spec.cs_pre`, then verifies ALL `T = k_draft + 1`
+    /// tokens starting directly at Pass 0 (`L2t`) or Pass 1 (`L02`/`L0`) + Real Tail + optional
+    /// Contrast Tail / fused LoopCD LM head!
     ///
     /// Returns `(drafts, draft_dists, target_argmaxes)`. Full target logits for verify slot `b`
     /// remain readable via `self.batch_logits(b)`. Caller MUST follow with
-    /// `self.commit_spec_loop_on(seq, pos0, acc, drafts.len() + 1)`.
+    /// `self.commit_spec_loop_on(seq, pos0, acc, drafts.len() + 1, mode)`.
     pub fn spec_loop_round_on(
         &self,
         seq: usize,
@@ -5618,12 +5628,13 @@ impl Engine {
         let is_l2t = mode == SpecLoopMode::L2t;
         let slots_keep = if is_l2t { LOOP_START } else { LOOP_END }; // 6 for L2t, 18 for L02/L0
         let cs_l0_stride = (slots_keep * NCH * 3) as u32;
-        let cs_tail_off = (30 * NCH * 3) as u32;
-        let cs_tail_n = (18 * NCH * 3) as u32;
+        // Restore EVERY non-kept slot (`slots_keep..48`), crucially including Tail `slots 18..24`
+        // (`slot_of(0, 18..24) == 18..24`) and Pass 2 `slots 36..48` touched during drafting!
+        let cs_restore_off = (slots_keep * NCH * 3) as u32;
+        let cs_restore_n = ((N_SLOT - slots_keep) * NCH * 3) as u32;
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = alpha != 0.0;
-        let reuse_l0_cd = cd && mode == SpecLoopMode::L0 && cd_pass == 0;
 
         let greedy = draft_sampler.is_none();
         let ar = self.ar;
@@ -5766,14 +5777,7 @@ impl Engine {
                     for ip in LOOP_END..N_PHYS {
                         cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
                     }
-                    self.output_mix(&cx.e, cur, &blocks, ar.fout);
-                    if reuse_l0_cd {
-                        let act = self.act.borrow();
-                        self.copy_f32(&cx.e, &act, ar.fout, &d.buf, (b * d.stride) as u32 + ar.fout2, E as u32);
-                        drop(act);
-                        self.bind(&cx.e);
-                    }
-                    self.mv(&cx.e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                    self.output_logits(&cx.e, cur, &blocks, ar.logits);
                 }
                 SpecLoopMode::Off => unreachable!(),
             }
@@ -5807,7 +5811,7 @@ impl Engine {
             }
         }
 
-        // 2. Bonus token kept-prefix (+ Contrast Tail if L0+cd), restore slots 30..48 CS back to pos0,
+        // 2. Bonus token kept-prefix, restore all non-kept slots (`slots_keep..48`) CS back to pos0,
         //    then batched verify ALL `ntok` tokens starting at Pass 0 (L2t) or Pass 1 (L02/L0)!
         let bonus_pos = pos0 + k_draft;
         let cb_ver = if !greedy {
@@ -5852,20 +5856,13 @@ impl Engine {
                 drop(act);
                 self.bind(&cx.e);
             }
-            if reuse_l0_cd {
-                for ip in LOOP_END..N_PHYS {
-                    cur = self.layer(cx, seq, bonus_pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
-                }
-                self.output_mix(&cx.e, cur, &blocks, ar.fout);
-                let act = self.act.borrow();
-                self.copy_f32(&cx.e, &act, ar.fout, &d.buf, (k_draft * d.stride) as u32 + ar.fout2, E as u32);
-            }
 
-            // 2b. Restore slots 30..48 (Loop 2 + Tail) CS back to pos0 from `spec.cs_pre`
+            // 2b. Restore every non-kept slot (`slots_keep..48`, including Tail `18..24` and Pass 2 `36..48`)
+            //     CS back to exact `pos0` state from `spec.cs_pre`.
             {
                 let sp = self.spec.borrow();
                 let cs_pre = &sp.as_ref().unwrap().cs_pre;
-                self.copy_f32(&cx.e, cs_pre, cs_tail_off, &self.cs, self.cs_off(seq, 30), cs_tail_n);
+                self.copy_f32(&cx.e, cs_pre, cs_restore_off, &self.cs, self.cs_off(seq, slots_keep), cs_restore_n);
             }
 
             // 2c. Batched verify ALL `ntok` tokens starting at Pass 0 (L2t) or Pass 1 (L02/L0)!
@@ -5874,8 +5871,9 @@ impl Engine {
             self.done.set(slots_keep);
             let seq_map = 0u32;
 
-            // If cd is enabled and Contrast Tail wasn't already computed during L0 drafting (i.e. L02 mode, cd_pass == 0)
-            if !is_l2t && cd && !reuse_l0_cd && cd_pass == 0 {
+            // If cd is enabled and Pass 0 already ran during kept-prefix (`L02`/`L0`, `cd_pass == 0`),
+            // run exact batched Contrast Tail now (against the cleanly restored Tail CS[18..24] at pos0).
+            if !is_l2t && cd && cd_pass == 0 {
                 self.contrast_logits_verify(e, seq, pos0, ntok, seq_map, d, saved_cur0, &saved_blocks0, saved_prelude);
             }
 
@@ -5936,8 +5934,8 @@ impl Engine {
     }
 
     /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `spec_loop_round_on`
-    /// call: rolls back rejected KV pages and restores exact 48-slot CS (slots `18..48` via
-    /// `k_spec_cs_restore`, slots `0..18` from `spec.cs_l0[acc - 1]`).
+    /// call: rolls back rejected KV pages and restores exact 48-slot CS (verified slots via
+    /// `k_spec_cs_restore`, kept prefix `slots 0..6` for `L2t` or `0..18` for `L02`/`L0` from `spec.cs_l0[acc - 1]`).
     pub fn commit_spec_loop_on(&self, seq: usize, pos: usize, acc: usize, ntok: usize, mode: crate::specdec::SpecLoopMode) {
         {
             let mut pg = self.paged.borrow_mut();

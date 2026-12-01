@@ -210,7 +210,7 @@ impl<'a> Session<'a> {
         let mut diag_commit_s = 0.0f64;
 
         while !stop {
-            let max_rem = (max - n).min(self.ctx_left().saturating_sub(1)).min(crate::specdec::SPEC_MAX_VERIFY - 1);
+            let max_rem = (max - n).saturating_sub(1).min(self.ctx_left().saturating_sub(1)).min(crate::specdec::SPEC_MAX_VERIFY - 1);
             if !eng.dspark_is_synced(self.stream, self.n_past) && cfg.loop_enabled() && max_rem >= 1 {
                 // Zero-VRAM shared-prefix loop-skipping self-speculation (`--spec-loop`)
                 let k_draft = cfg.loop_draft.min(max_rem);
@@ -243,26 +243,30 @@ impl<'a> Session<'a> {
                     }
                 }
 
-                let tc0 = Instant::now();
-                eng.commit_spec_loop_on(self.stream, pos0, committed, ntok, cfg.loop_mode);
-                diag_commit_s += tc0.elapsed().as_secs_f64();
-                self.n_past = pos0 + committed;
-
-                self.spec_stats.verify_rounds += 1;
-                self.spec_stats.draft_proposed += drafts.len();
-                self.spec_stats.draft_accepted += accepted;
-
+                // Emit tokens and stop at EOS / max / callback false BEFORE committing KV/CS so
+                // multi-turn `Session` never over-commits past the final emitted pending token.
                 let mut last_tok = tok;
+                let mut pushed = 0usize;
                 for &et in &emitted {
                     self.spec_stats.verify_emitted += 1;
                     self.history.push(et);
                     last_tok = et;
                     n += 1;
-                    if et == eos || !on_token(et) || n >= max || self.ctx_left() < 2 {
+                    pushed += 1;
+                    if et == eos || !on_token(et) || n >= max || eng.max_ctx.saturating_sub(pos0 + pushed) < 2 {
                         stop = true;
                         break;
                     }
                 }
+                let actual_commit = pushed.min(committed).max(1);
+                let tc0 = Instant::now();
+                eng.commit_spec_loop_on(self.stream, pos0, actual_commit, ntok, cfg.loop_mode);
+                diag_commit_s += tc0.elapsed().as_secs_f64();
+                self.n_past = pos0 + actual_commit;
+
+                self.spec_stats.verify_rounds += 1;
+                self.spec_stats.draft_proposed += drafts.len();
+                self.spec_stats.draft_accepted += accepted.min(actual_commit.saturating_sub(1));
                 tok = last_tok;
                 continue;
             }
@@ -328,27 +332,30 @@ impl<'a> Session<'a> {
                     }
                 }
 
-                let tc0 = Instant::now();
-                eng.commit_verify_on(self.stream, pos0, committed, ntok);
-                diag_commit_s += tc0.elapsed().as_secs_f64();
-                self.n_past = pos0 + committed;
-
-                self.spec_stats.verify_rounds += 1;
-                self.spec_stats.draft_proposed += drafts.len();
-                self.spec_stats.draft_accepted += accepted;
-
-                // Emit all verified tokens in exact order; stop immediately on eos / max / callback false.
+                // Emit verified tokens in exact order; stop on eos / max / callback false BEFORE
+                // committing KV/CS + DSpark taps so multi-turn state never over-commits.
                 let mut last_tok = tok;
+                let mut pushed = 0usize;
                 for &et in &emitted {
                     self.spec_stats.verify_emitted += 1;
                     self.history.push(et);
                     last_tok = et;
                     n += 1;
-                    if et == eos || !on_token(et) || n >= max || self.ctx_left() < 2 {
+                    pushed += 1;
+                    if et == eos || !on_token(et) || n >= max || eng.max_ctx.saturating_sub(pos0 + pushed) < 2 {
                         stop = true;
                         break;
                     }
                 }
+                let actual_commit = pushed.min(committed).max(1);
+                let tc0 = Instant::now();
+                eng.commit_verify_on(self.stream, pos0, actual_commit, ntok);
+                diag_commit_s += tc0.elapsed().as_secs_f64();
+                self.n_past = pos0 + actual_commit;
+
+                self.spec_stats.verify_rounds += 1;
+                self.spec_stats.draft_proposed += drafts.len();
+                self.spec_stats.draft_accepted += accepted.min(actual_commit.saturating_sub(1));
                 tok = last_tok;
             }
         }
