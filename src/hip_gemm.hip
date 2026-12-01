@@ -1543,57 +1543,71 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q8(void * __b0, void
 #define DQNC  32                                  /* assignments per block */
 
 struct DqStage {
-    int w[DQBLK * 8 * DQROW];                     /* [blk][dword][row] */
-    int a[DQBLK * 8 * DQNC];                      /* [blk][dword][column] */
+    int2  w[DQBLK * 4 * DQROW];                   /* [kstep][row], 8 int8 each (ds_read_b64) */
+    int2  a[DQBLK * 4 * DQNC];                    /* [kstep][column], 8 int8 each */
     float wd[DQBLK * DQROW];                      /* per-32-block weight scales */
     float xd[DQBLK * DQNC];                       /* per-32-block activation scales */
 };
 
-// DQKC values of every one of the block's DQROW rows as int8
+__device__ __forceinline__ int dq_pack4_i8(float4 v, float inv) {
+    const uchar c0 = (uchar)(signed char) min(max(__float2int_rn(v.x * inv), -127), 127);
+    const uchar c1 = (uchar)(signed char) min(max(__float2int_rn(v.y * inv), -127), 127);
+    const uchar c2 = (uchar)(signed char) min(max(__float2int_rn(v.z * inv), -127), 127);
+    const uchar c3 = (uchar)(signed char) min(max(__float2int_rn(v.w * inv), -127), 127);
+    return (int)((uint)c0 | ((uint)c1 << 8) | ((uint)c2 << 16) | ((uint)c3 << 24));
+}
+
+// DQKC values of every one of the block's DQROW rows as int8, staged as four int2 units per 32-value block
 __device__ __forceinline__ void dqstage_w(DqStage & S, uint tid, const uchar * wb, uint row0, uint nrows,
                                           uint row_bytes, uint wtype, uint k0, uint K) {
+    const int2 zero = make_int2(0, 0);
     for (int t = tid; t < DQROW * DQBLK; t += DQPT) {
         const uint R = (uint) t / DQBLK, blk = (uint) t % DQBLK;
         const uint r = row0 + R, k = k0 + blk * 32;
         const bool ok = r < nrows && k + 32 <= K;
-        const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
-        __attribute__((aligned(16))) signed char q[32];
-        S.wd[blk * DQROW + R] = ok ? dq8_block(wrow, wtype, k, q) : 0.0f;
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int v = 0;
-            if (ok) __builtin_memcpy(&v, q + 4 * d, 4);
-            S.w[(blk * 8 + d) * DQROW + R] = v;
+        if (ok) {
+            const uchar * wrow = wb + (ulong) r * row_bytes;
+            __attribute__((aligned(16))) signed char q[32];
+            S.wd[blk * DQROW + R] = dq8_block(wrow, wtype, k, q);
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.w[(blk * 4 + st) * DQROW + R] = *(const int2 *) (q + 8 * st);
+        } else {
+            S.wd[blk * DQROW + R] = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.w[(blk * 4 + st) * DQROW + R] = zero;
         }
     }
 }
 
-// DQKC values of every live assignment column as int8, quantised here (one amax per 32-value block)
+// DQKC values of every live assignment column as int8, single-pass float4 loads + int2 LDS stores
 __device__ __forceinline__ void dqstage_x(DqStage & S, uint tid, const float * base, uint stride, uint koff,
                                           uint live, const uint * perm, uint as0) {
+    const int2 zero = make_int2(0, 0);
     for (int t = tid; t < DQNC * DQBLK; t += DQPT) {
         const uint col = (uint) t / DQBLK, blk = (uint) t % DQBLK;
         const uint kk = blk * 32;
-        __attribute__((aligned(16))) signed char q[32];
         if (col < live) {
             const uint src = perm ? perm[as0 + col] : as0 + col;
-            const float * row = base + (ulong) src * stride + koff + kk;
+            const float4 * x4 = (const float4 *) (base + (ulong) src * stride + koff + kk);
+            float4 v[8];
             float mx = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(row[i]));
+            for (int i = 0; i < 8; i++) {
+                v[i] = x4[i];
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+            }
             const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
             S.xd[blk * DQNC + col] = mx > 0.0f ? mx / 127.0f : 0.0f;
             #pragma unroll
-            for (int i = 0; i < 32; i++) q[i] = (signed char) min(max(__float2int_rn(row[i] * inv), -127), 127);
+            for (int st = 0; st < 4; st++)
+                S.a[(blk * 4 + st) * DQNC + col] = make_int2(dq_pack4_i8(v[2 * st], inv), dq_pack4_i8(v[2 * st + 1], inv));
         } else {
             S.xd[blk * DQNC + col] = 0.0f;
-            for (int i = 0; i < 32; i++) q[i] = 0;
-        }
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int v;
-            __builtin_memcpy(&v, q + 4 * d, 4);
-            S.a[(blk * 8 + d) * DQNC + col] = v;
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.a[(blk * 4 + st) * DQNC + col] = zero;
         }
     }
 }
@@ -1601,21 +1615,23 @@ __device__ __forceinline__ void dqstage_x(DqStage & S, uint tid, const float * b
 // NCOL = the lane's live 8-column groups; the int32 block sums are folded into fp32 once per 32 values
 template <int NCOL>
 __device__ __forceinline__ void dq_tile(const DqStage & S, uint nloc0, uint mloc0, float acc[DQNP][4]) {
-    #pragma unroll
+    #pragma unroll 1
     for (int blk = 0; blk < DQBLK; blk++) {
         int is[DQNP][NCOL];
         #pragma unroll
         for (int i = 0; i < DQNP; i++) for (int j = 0; j < NCOL; j++) is[i][j] = 0;
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int av[NCOL];
+        #pragma unroll 1
+        for (int st = 0; st < 4; st++) {
+            const uint ks = blk * 4 + st;
+            int2 av[NCOL];
             #pragma unroll
-            for (int j = 0; j < NCOL; j++) av[j] = S.a[(blk * 8 + d) * DQNC + mloc0 + DQMQ * j];
+            for (int j = 0; j < NCOL; j++) av[j] = S.a[ks * DQNC + mloc0 + DQMQ * j];
             #pragma unroll
             for (int i = 0; i < DQNP; i++) {
-                const int wv = S.w[(blk * 8 + d) * DQROW + nloc0 + DQNQ * i];
+                const int2 wv = S.w[ks * DQROW + nloc0 + DQNQ * i];
                 #pragma unroll
-                for (int j = 0; j < NCOL; j++) is[i][j] = sdot4i(wv, av[j], is[i][j]);
+                for (int j = 0; j < NCOL; j++)
+                    is[i][j] = sdot4i(wv.x, av[j].x, sdot4i(wv.y, av[j].y, is[i][j]));
             }
         }
         #pragma unroll
@@ -1627,7 +1643,7 @@ __device__ __forceinline__ void dq_tile(const DqStage & S, uint nloc0, uint mloc
     }
 }
 
-extern "C" __global__ void __launch_bounds__(DQPT) k_moe_down_q(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+extern "C" __global__ void __launch_bounds__(DQPT, 2) k_moe_down_q(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *)__b2;
     const MoeGemmArgs & a = *(const MoeGemmArgs *)__b5;
     __shared__ DqStage S;
