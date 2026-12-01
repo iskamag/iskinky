@@ -305,15 +305,18 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     float * CS = (float *) __b4;
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
-    const uint * ptab = (const uint *) (B.tok[blockIdx.z].par ? __b9 : __b8);
     const uint tok = blockIdx.z;
     const AttnTok & T = B.tok[tok];
     if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
+    const uint par = T.par & 1u;
+    const uint sm = (T.par >> 8) & 0xFFu;
+    const uint seq = sm ? (sm - 1u) : tok;
+    const uint * ptab = (const uint *) (par ? __b9 : __b8);
     PagedAttnArgs pa = B.pa;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + tok * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl(PB, A + tok * B.tstride, KV, ptab + B.pt_base + tok * B.pt_stride, CS + tok * B.cs_stride,
+    k_attn_paged_d_impl(PB, A + tok * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, CS + seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -507,5 +510,7 @@ extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __
     for (uint i = threadIdx.x; i < HD * sizeof(kv_t); i += blockDim.x)
         if (a.dir) p[i] = b[i]; else b[i] = p[i];     // dir 1: restore, dir 0: save (Engine::kv_row_bak)
 }
+
+#include "hip_serve.hip"
 
 #endif

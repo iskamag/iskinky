@@ -1,7 +1,8 @@
 # Loop-wise contrastive decoding (`--loop-cd`)
 
 `z = (1 + alpha) * z_last - alpha * z_early`, where `z_early` is the logit vector implied by an earlier pass of
-the looped block (arXiv 2609.24196). Off by default: `--loop-cd <alpha>`, `--loop-cd-pass <p>` (default 0).
+the looped block (arXiv 2609.24196). Enabled by default (`--loop-cd 0.35`, `--loop-cd-pass 0`); pass
+`--loop-cd 0` to disable (required to match the llama.cpp reference gate).
 
 ## Which z_early
 
@@ -35,8 +36,9 @@ Three runnable forms, cheapest first. They exist because the traps above are inv
 
 ## Paged K/V and batched decode
 
-The paged cache and the batched decode path keep both self-check forms exact; `tests/paged_batch.rs`
-runs the 4 x 64-step comparison for alpha 0, `1e-30` and `1 --loop-cd-pass 2` (fp16 and `--kv8`).
+The paged cache, the batched decode path, and both `--kv-disk` tiers (dense and paged, fp16 and
+`--kv8`) keep both self-check forms exact; `tests/paged_batch.rs`, `tests/dense_disk_bitexact.rs`
+and `tests/paged_disk_bitexact.rs` run alpha 0, `1e-30`, `1 --loop-cd-pass 2` and the default alpha.
 
 * **Prefill** on pages: the contrast tail runs the *decode* path at the chunk's last position, so
   that position's K/V row is snapshotted through the page table (`k_loopcd_kv_paged`, raw byte copies
@@ -48,8 +50,12 @@ runs the 4 x 64-step comparison for alpha 0, `1e-30` and `1 --loop-cd-pass 2` (f
 * **Batched decode** runs the tail once for every stream (`contrast_logits_batch`), keeps one conv
   state backup set per stream, writes the contrast logits into each stream's arena slice and folds
   them per stream before the per-stream argmax.
-* `--kv-disk` stays refused with `--loop-cd`: the disk tier plans its file reads per layer execution,
-  and the contrast runs the tail a second time in the same step.
+* **Disk tiers (`--kv-disk`)** work on both dense rings and paged caches (fp16 and `--kv8`): dense
+  `step_on` inserts the contrast tail (`LOOP_END..N_PHYS`) into its per-execution cold-read plan at
+  `cd_pass` (54 executions instead of 48), and paged `pg_step_on` replays the cold rounds for the
+  full-attention tail layer (layer 23); in both, the real tail overwrites the current position's K/V
+  after conv state is restored. Prefill always leaves the disk tier first (`tier_leave`), so prefill
+  contrast runs against the in-memory cache.
 
 ## Where it is applied
 
@@ -57,8 +63,9 @@ Decode, every token, and the prefill's last token (the pass's last row is gather
 and the contrast tail runs at the end of the chunk). With the chat template that token is the forced
 `<|content_thinking|>`, so a templated turn barely moves; with `--raw` it does.
 
-Not covered: batched decode and `--kv-disk` refuse `--loop-cd` at startup. The conv history the prefill contrast
-reads at that position is the final pass's, since the prefill never ran an earlier pass through the tail.
+Note: the conv history the prefill contrast reads at that position is the final pass's, since the
+prefill never ran an earlier pass through the tail. The Metal-only `BatchEngine` (`src/batch.rs`)
+does not implement `--loop-cd`.
 
 ## Cost and behaviour
 

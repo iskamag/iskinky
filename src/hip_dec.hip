@@ -993,6 +993,14 @@ __device__ __forceinline__ void mv_dot_b(const Seg & S, const uchar * const * wp
     else dot_bf16_bt<NR, NT>(wp, S.K, xs, lane, nt, acc);
 }
 
+// Stream slot index for batch token `t`: 0 in byte `t` defaults to `t` (backwards-compatible),
+// non-zero byte `v` maps to stream slot `v - 1`. Allows continuous batching to decode any active
+// subset of streams without moving conv states.
+__device__ __forceinline__ uint mvb_seq(uint map, uint t) {
+    const uint v = (map >> (t * 8u)) & 0xFFu;
+    return v ? (v - 1u) : t;
+}
+
 // ------------------------------------------------------------------------------------------------
 // segmented matvec over T tokens: body of k_mv with the token loop inside the block loop
 extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
@@ -1050,7 +1058,7 @@ extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * 
             } else {
                 for (uint rr = 0; rr < nr; rr++) {
                     const float y = simd_sum(sumf[t][rr]);
-                    if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, At, CS + t * B.cs_stride, PB);
+                    if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, At, CS + mvb_seq(B.pad, t) * B.cs_stride, PB);
                 }
             }
         }
@@ -1359,5 +1367,5 @@ extern "C" __global__ void k_moe_down_b(void * __b0, void * __b1, void * __b2, v
     const uint tok = blockIdx.y;
     if (tok >= B.ntok) return;
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    k_moe_down_body(PB, A + tok * B.tstride, CS + tok * B.cs_stride, B.a, sg, lane, nw);
+    k_moe_down_body(PB, A + tok * B.tstride, CS + mvb_seq(B.pad, tok) * B.cs_stride, B.a, sg, lane, nw);
 }

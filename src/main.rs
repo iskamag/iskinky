@@ -1,5 +1,7 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::{self, Engine};
+use inkling::engine::{self, BatchSample, Engine, LoadOpts};
+use inkling::paged::PageBudget;
+use inkling::serve::{self, PagedBatchEngine, ServeHttpCfg, ServeReq};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
@@ -24,6 +26,8 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
+  batch-paged       ROCm paged multi-stream batch generation (-b N, -p TEXT or --prompts FILE)
+  serve-paged       ROCm paged multi-stream HTTP/SSE server (--port N, -b N)
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
@@ -53,9 +57,9 @@ options:
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
-  --loop-cd A       loop-wise contrastive decoding on decode steps: z = (1 + A) * z_last - A * z_early,
+  --loop-cd A       loop-wise contrastive decoding: z = (1 + A) * z_last - A * z_early,
                     where z_early is the same position's logits at the end of an early loop pass
-                    (default off, A = 0.25-0.5 recommended; the prefill's first token is unaffected)
+                    (default 0.35; 0 = off, 0.25-0.5 recommended)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
   --kv-disk         keep only half of the K/V cache in memory while generating (fp16 or --kv8); the older half lives
                     in a temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
@@ -88,7 +92,7 @@ fn parse() -> (String, Opts) {
                        ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
                        webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
                        contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: 0.0, loop_cd_pass: 0 };
+                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0 };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -161,14 +165,13 @@ fn first_turn(o: &Opts, user: &str) -> String {
 
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
-/// --loop-cd: loop-wise contrastive decoding on the decode path (a no-op unless asked for)
+/// --loop-cd: loop-wise contrastive decoding on prefill's last token and decode steps (0 disables)
 fn set_loop_cd(eng: &Engine, o: &Opts) {
-    if o.loop_cd == 0.0 { return; }
-    // --kv-disk plans the file reads per layer execution; the contrast runs the tail twice
-    assert!(!engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed), "--loop-cd cannot be combined with --kv-disk");
     eng.loop_cd.set(o.loop_cd);
     eng.loop_cd_pass.set(o.loop_cd_pass);
-    eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+    if o.loop_cd != 0.0 {
+        eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+    }
 }
 
 fn run(o: &Opts) {
@@ -275,6 +278,7 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 /// n_vocab values per compared position, in order.
 fn kld(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);        // prefill GEMM KLD compares prefill paths without decode contrast tail
     let tk = Tokenizer::load(&eng.g);
     let text = if o.prompt.len() > 1 && std::path::Path::new(&o.prompt).is_file() {
         std::fs::read_to_string(&o.prompt).unwrap()
@@ -428,6 +432,7 @@ fn stats(name: &str, v: &[f32]) {
 
 fn debug(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(&o.prompt, true);
@@ -459,6 +464,7 @@ fn debug(o: &Opts) {
 
 fn prof_pf(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     eng.set_tokens(0, &(0..8192).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
@@ -504,6 +510,7 @@ fn prof_pf(o: &Opts) {
 /// dev: greedy-generate and log tokens + per-layer expert routing of every step (for speculation analysis)
 fn routes(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);        // routes() reads the 48 real layer executions from sel_log
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -530,6 +537,7 @@ fn routes(o: &Opts) {
 /// dev: cost of a batched pass of T tokens vs one decode step
 fn vcost(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
@@ -631,6 +639,7 @@ fn main() {
             // dev: what does evicting far keys of the full-attention layers cost? Prefill the prompt, decode -n tokens with the
             // whole cache (the reference), then decode the same tokens again with only a share of the far keys kept.
             let eng = Engine::load(&o.model, o.ctx);
+            set_loop_cd(&eng, &o);
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
             let pt = tk.encode(&first_turn(&o, &o.prompt), true);
@@ -743,6 +752,8 @@ fn main() {
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
         "batch" => run_batch(&o),
+        "batch-paged" => run_batch_paged(&o),
+        "serve-paged" => run_serve_paged_cli(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
@@ -786,6 +797,7 @@ fn main() {
 
 fn run_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);
     let tk = Tokenizer::load(&eng.g);
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let n = if o.n_set { o.n } else { 256 };
@@ -839,6 +851,7 @@ fn run_batch(o: &Opts) {
 
 fn bench_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 64 };
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
@@ -893,6 +906,7 @@ fn bench_batch(o: &Opts) {
 
 fn check_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
@@ -1020,6 +1034,7 @@ fn check_batch(o: &Opts) {
 
 fn prof_batch(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.loop_cd.set(0.0);
     let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
     let ctx_pos = if o.n_set { o.n } else { 256 };
     let shared = o.shared || !o.independent;
@@ -1161,4 +1176,109 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
+}
+
+fn paged_batch_size(o: &Opts) -> usize {
+    let raw = o.batch.split(',').next().unwrap_or("4").parse::<usize>().unwrap_or(4);
+    // Default Opts.batch is "64" (for Metal batch); clamp cleanly to ROCm MVB_NT (4).
+    let clamped = raw.clamp(1, engine::MVB_NT);
+    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_NT {
+        eprintln!("[inkling] batch-paged/serve-paged: clamping -b {raw} to max_batch={clamped}");
+    }
+    clamped
+}
+
+fn run_batch_paged(o: &Opts) {
+    let streams = paged_batch_size(o);
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        streams,
+        page_budget: Some(PageBudget::from_env()),
+    });
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+    let n = if o.n_set { o.n } else { 128 };
+    let sample = if o.temp <= 0.0 {
+        BatchSample::greedy()
+    } else {
+        BatchSample { temp: o.temp, top_k: o.top_k, top_p: o.top_p }
+    };
+    let prompts: Vec<Vec<u32>> = if !o.prompts_file.is_empty() {
+        let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        lines.iter().map(|p| {
+            let text = if o.raw { p.clone() } else { first_turn(o, p) };
+            tk.encode(&text, true)
+        }).collect()
+    } else {
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        (0..streams).map(|_| toks.clone()).collect()
+    };
+
+    let prefix_sharing = !o.independent;
+    let mut srv = PagedBatchEngine::new(&eng, streams).with_prefix_sharing(prefix_sharing);
+    for (i, p) in prompts.into_iter().enumerate() {
+        srv.admit(ServeReq {
+            prompt: p,
+            max_new: n,
+            sample,
+            seed: o.seed.wrapping_add(i as u64),
+            eos: Some(tk.eos),
+        }).unwrap_or_else(|e| { eprintln!("admit request {i} rejected: {e}"); std::process::exit(1); });
+    }
+    let t0 = std::time::Instant::now();
+    let outcomes = srv.run();
+    let elapsed = t0.elapsed();
+    let st = srv.stats();
+
+    if !o.quiet {
+        let mut out = std::io::stdout();
+        for (i, res) in outcomes.iter().enumerate() {
+            println!("=== [{i}] (id={}, prompt={}, cached={}, gen={}) ===",
+                     res.id, res.prompt_tokens, res.cached_prefix_tokens, res.tokens.len());
+            let mut r = Renderer::new(!o.hide_thinking, o.raw);
+            for &t in &res.tokens { if t == tk.eos { break; } r.push(&tk, t, &mut out); }
+            r.end(&mut out);
+            println!();
+        }
+    }
+    eprintln!(
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}",
+        outcomes.len(), st.peak_batch,
+        st.prompt_tokens, st.cached_prefix_tokens, st.prefix_hits,
+        st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
+        st.gen_tokens, st.decode_steps,
+        st.gen_tokens as f64 / st.gen_time.as_secs_f64().max(1e-9),
+        st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
+        elapsed,
+        st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
+    );
+}
+
+fn run_serve_paged_cli(o: &Opts) {
+    let streams = paged_batch_size(o);
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        streams,
+        page_budget: Some(PageBudget::from_env()),
+    });
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+    let cfg = ServeHttpCfg {
+        port: o.port,
+        max_batch: streams,
+        default_temp: if o.temp_set { o.temp } else { 0.0 },
+        default_top_k: o.top_k,
+        default_top_p: o.top_p,
+        default_effort: o.effort.clone(),
+        default_system: o.system.clone(),
+        base_seed: o.seed,
+        prefix_sharing: !o.independent,
+    };
+    serve::run_serve_paged(&eng, tk, cfg);
 }

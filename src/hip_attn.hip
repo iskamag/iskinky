@@ -104,15 +104,14 @@ __device__ __forceinline__ void at_load(AttnStage & S, const float * A, const At
     if (tid < AQT * 3) { const uint tt = tid / 3, h = tid % 3; S.sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
 }
 
-// `pb` non-null: read K/V through the page table (k_attn_b_paged); null: the dense rings (k_attn_b)
-__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb) {
+// `pb` non-null: read K/V through the page table (k_attn_b_paged / k_attn_b_packed); null: dense rings (k_attn_b)
+__device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_t * KV, const AttnBArgs & a, uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
     __shared__ AttnStage S;
-    const uint g = tgp.y, t0 = tgp.x * AQT;
-    const uint nq = min((uint) AQT, a.T - t0);
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1), r0 = rg * 3;
     at_load(S, A, a, g, t0, nq, tid);
-    const uint plast = a.p0 + t0 + nq - 1, pfirst = a.p0 + t0, qp = pfirst + rg;
-    const uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
+    const uint plast = pfirst + nq - 1, qp = pfirst + rg;
+    const uint kstart_w = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
+    const uint kstart = kstart_w > min_kpos ? kstart_w : min_kpos;
     const float * relb = (const float *) (PB + a.relbias_w);
     float o[3][8], m[3], l[3];
     #pragma unroll
@@ -219,6 +218,12 @@ __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_
             }
         }
     }
+}
+
+__device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb) {
+    const uint g = tgp.y, t0 = tgp.x * AQT;
+    const uint nq = min((uint) AQT, a.T - t0);
+    k_attn_b_h_tile(PB, A, KV, a, g, t0, nq, a.p0 + t0, tid, pb);
 }
 
 __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {
