@@ -7,6 +7,7 @@ pub mod hip;
 pub mod kv256k;
 pub mod kv4;
 pub mod kvcache_disk;
+pub mod ikv;
 pub mod kv_probe;
 pub mod kvrec;
 pub mod kv_share;

@@ -1651,6 +1651,44 @@ impl Engine {
         let raw = p.full.buf.read_range::<u8>((slot_i * p.full.n_pages + pid as usize) * pb, pb);
         out.copy_from_slice(&raw);
     }
+    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` on full).
+    pub fn kind_page_bytes(&self, kind: usize) -> usize {
+        if kind == 1 && self.kv4 {
+            crate::kv4::KV4_PAGE_BYTES
+        } else {
+            crate::paged::page_bytes(self.kvb)
+        }
+    }
+    /// Read all slots' raw bytes (`n_slots_of_kind * kind_page_bytes(kind)`) for physical page `pid`.
+    pub fn read_page_all_slots_raw(&self, kind: usize, pid: u32) -> Vec<u8> {
+        let (n_swa, n_full) = self.paged_slots();
+        let n_slots = if kind == 0 { n_swa } else { n_full };
+        let pb = self.kind_page_bytes(kind);
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let class = if kind == 0 { &p.swa } else { &p.full };
+        let stride = class.n_pages;
+        let mut out = vec![0u8; n_slots * pb];
+        for s in 0..n_slots {
+            let chunk = class.buf.read_range::<u8>((s * stride + pid as usize) * pb, pb);
+            out[s * pb..(s + 1) * pb].copy_from_slice(&chunk);
+        }
+        out
+    }
+    /// Write all slots' raw bytes (`n_slots_of_kind * kind_page_bytes(kind)`) into physical page `pid`.
+    pub fn write_page_all_slots_raw(&self, kind: usize, pid: u32, data: &[u8]) {
+        let (n_swa, n_full) = self.paged_slots();
+        let n_slots = if kind == 0 { n_swa } else { n_full };
+        let pb = self.kind_page_bytes(kind);
+        assert_eq!(data.len(), n_slots * pb, "write_page_all_slots_raw size mismatch");
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let class = if kind == 0 { &p.swa } else { &p.full };
+        let stride = class.n_pages;
+        for s in 0..n_slots {
+            class.buf.write_range((s * stride + pid as usize) * pb, &data[s * pb..(s + 1) * pb]);
+        }
+    }
     /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
     pub fn sync_paged_tables(&self, seq: usize) {
         if !self.paged_mode { return; }
@@ -5535,8 +5573,16 @@ impl Engine {
             let (copies_full, copies_swa) = {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
-                let cf = p.prepare_prefill_cow(seq, 1, p0, t);
-                let cs = p.prepare_prefill_cow_from(seq, 0, p0, t, opts.swa_min_kpos);
+                let cf = if opts.skip_full_kv_write {
+                    Vec::new()
+                } else {
+                    p.prepare_prefill_cow(seq, 1, p0, t)
+                };
+                let cs = if opts.skip_swa_kv_write {
+                    Vec::new()
+                } else {
+                    p.prepare_prefill_cow_from(seq, 0, p0, t, opts.swa_min_kpos)
+                };
                 p.seqs[seq].n_pos = p.seqs[seq].n_pos.max(p0 + t);
                 p.seqs[seq].swa_min_kpos = opts.swa_min_kpos;
                 (cf, cs)

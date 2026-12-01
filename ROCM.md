@@ -55,8 +55,12 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 ```
 
 `serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models`, `POST /generate`, `POST /v1/completions`,
-and OpenAI `POST /v1/chat/completions` (Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`,
-`reasoning_content`, `chat.completion.chunk` SSE, and automatic `ChunkCache` prefix reuse across turns).
+OpenAI `POST /v1/chat/completions` (Inkling-2-Mini's GGUF chat/tool template, `tools`/`tool_calls`,
+`reasoning_content`, `chat.completion.chunk` SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`,
+`POST /v1/ikv/pack`). `ChunkCache` combines GPU refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling &
+auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`), multi-turn decode-end context caching, and
+cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching (`--chunk-reuse`, `--ikv`, `pack-ikv`,
+`inspect-ikv`).
 
 `tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`).
 
