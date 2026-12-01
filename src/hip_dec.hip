@@ -637,6 +637,126 @@ extern "C" __global__ void k_loopcd(void * __b0, void * __b1, void * __b2, void 
     for (uint j = i; j < a.n; j++) A[a.dst + j] = A[a.dst + j] * s - A[a.early + j] * a.a;
 }
 
+// Fused --loop-cd lm_head: reads output.weight once for both the final post-tail vector (`seg.in_off`)
+// and the deferred contrast post-tail vector (`early_off`), and folds `y_last * (1 + alpha) - y_early * alpha`
+// in registers before writing `seg.out_off`. Bit-identical to running two k_mv dispatches + k_loopcd.
+struct LoopCdMvArgs { Seg seg; uint early_off, n_vocab, ntok, tstride; float alpha; uint pad[3]; };
+
+template <int NR>
+__device__ __forceinline__ void dot_q8_0_2(const uchar * const * wp, int nb,
+                                           const signed char * xq0, const float * xd0,
+                                           const signed char * xq1, const float * xd1,
+                                           uint lane, float * acc0, float * acc1) {
+    float s0[NR] = {}, s1[NR] = {};
+    #pragma unroll 2
+    for (int b = lane; b < nb; b += 32) {
+        const signed char * xb0 = xq0 + b * 32;
+        const signed char * xb1 = xq1 + b * 32;
+        const float d0 = xd0[b], d1 = xd1[b];
+        #pragma unroll
+        for (int rr = 0; rr < NR; rr++) {
+            const uchar * blk = wp[rr] + b * 34;
+            const float wd = (float)*(const h16 *)blk;
+            int i0 = 0, i1 = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int w = *(const int *)(blk + 2 + 4 * i);
+                i0 = __builtin_amdgcn_sdot4(w, *(const int *)(xb0 + 4 * i), i0, false);
+                i1 = __builtin_amdgcn_sdot4(w, *(const int *)(xb1 + 4 * i), i1, false);
+            }
+            s0[rr] += wd * d0 * (float)i0;
+            s1[rr] += wd * d1 * (float)i1;
+        }
+    }
+    #pragma unroll
+    for (int rr = 0; rr < NR; rr++) { acc0[rr] += s0[rr]; acc1[rr] += s1[rr]; }
+}
+
+template <int NR>
+__device__ __forceinline__ void dot_q6k_2(const uchar * const * wp, int nb, const float * x0, const float * x1,
+                                          uint lane, float * acc0, float * acc1) {
+    const uint h = lane >> 4, j = lane & 15u, k = 2 * j;
+    for (int ib = 0; ib < nb; ib++) {
+        const float * xp0 = x0 + ib * 256 + h * 128 + k;
+        const float * xp1 = x1 + ib * 256 + h * 128 + k;
+        const v2f a0 = *(const v2f *)(xp0),      a1 = *(const v2f *)(xp0 + 32);
+        const v2f a2 = *(const v2f *)(xp0 + 64), a3 = *(const v2f *)(xp0 + 96);
+        const v2f b0 = *(const v2f *)(xp1),      b1 = *(const v2f *)(xp1 + 32);
+        const v2f b2 = *(const v2f *)(xp1 + 64), b3 = *(const v2f *)(xp1 + 96);
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            const uchar * b = wp[r] + ib * 210;
+            const uint qa = *(const ushort *)(b + 64 * h + k);
+            const uint qb = *(const ushort *)(b + 64 * h + 32 + k);
+            const uint qh = *(const ushort *)(b + 128 + 32 * h + k);
+            const uchar * sc = b + 192 + 8 * h;
+            const uint is = j >> 3;
+            const float s0 = (float)(signed char)sc[is], s1 = (float)(signed char)sc[is + 2];
+            const float s2 = (float)(signed char)sc[is + 4], s3 = (float)(signed char)sc[is + 6];
+            const float d = (float)*(const h16 *)(b + 208);
+            const uint i0 = (qa & 0xFFu), i1 = (qb & 0xFFu), i2 = (qh & 0xFFu);
+            const uint i3 = (qa >> 8) & 0xFFu, i4 = (qb >> 8) & 0xFFu, i5 = (qh >> 8) & 0xFFu;
+            const float v00 = (float)(int)((i0 & 0xFu) | ((i2 & 0x03u) << 4)) - 32.0f;
+            const float v01 = (float)(int)((i1 & 0xFu) | ((i2 & 0x0Cu) << 2)) - 32.0f;
+            const float v02 = (float)(int)((i0 >> 4)   | (i2 & 0x30u))       - 32.0f;
+            const float v03 = (float)(int)((i1 >> 4)   | ((i2 & 0xC0u) >> 2)) - 32.0f;
+            const float v10 = (float)(int)((i3 & 0xFu) | ((i5 & 0x03u) << 4)) - 32.0f;
+            const float v11 = (float)(int)((i4 & 0xFu) | ((i5 & 0x0Cu) << 2)) - 32.0f;
+            const float v12 = (float)(int)((i3 >> 4)   | (i5 & 0x30u))       - 32.0f;
+            const float v13 = (float)(int)((i4 >> 4)   | ((i5 & 0xC0u) >> 2)) - 32.0f;
+            acc0[r] += d * (s0 * (a0.x * v00 + a0.y * v10) + s1 * (a1.x * v01 + a1.y * v11)
+                          + s2 * (a2.x * v02 + a2.y * v12) + s3 * (a3.x * v03 + a3.y * v13));
+            acc1[r] += d * (s0 * (b0.x * v00 + b0.y * v10) + s1 * (b1.x * v01 + b1.y * v11)
+                          + s2 * (b2.x * v02 + b2.y * v12) + s3 * (b3.x * v03 + b3.y * v13));
+        }
+    }
+}
+
+extern "C" __global__ void k_mv_loopcd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *)__b0;
+    float * A = (float *)__b2;
+    const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
+    const Seg & S = a.seg;
+    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
+    const uint row0 = tg * (DMV_NSG * nr) + sg * nr;
+    __shared__ signed char xq0[XQ_MAX], xq1[XQ_MAX];
+    __shared__ float xd0[XQ_MAX / 32], xd1[XQ_MAX / 32];
+    if (S.wtype == 8) {
+        quant_x_i8(A + S.in_off, S.K, xq0, xd0, threadIdx.x, blockDim.x);
+        quant_x_i8(A + a.early_off, S.K, xq1, xd1, threadIdx.x, blockDim.x);
+        __syncthreads();
+    }
+    if (row0 >= S.nrows) return;
+    const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+    const uchar * wp[DMV_NR];
+    #pragma unroll
+    for (int rr = 0; rr < DMV_NR; rr++) {
+        const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
+        wp[rr] = W + wbase + (ulong)r2 * S.row_bytes;
+    }
+    float acc0[DMV_NR] = {}, acc1[DMV_NR] = {};
+    if (S.wtype == 8) {
+        if (nr == DMV_NR) dot_q8_0_2<DMV_NR>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
+        else if (nr == 4) dot_q8_0_2<4>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
+        else dot_q8_0_2<2>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
+    } else {
+        const float * x0 = A + S.in_off, * x1 = A + a.early_off;
+        if (nr == DMV_NR) dot_q6k_2<DMV_NR>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
+        else if (nr == 4) dot_q6k_2<4>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
+        else dot_q6k_2<2>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
+    }
+    const float scale = 1.0f + a.alpha;
+    for (uint rr = 0; rr < nr; rr++) {
+        const float y0 = simd_sum(acc0[rr]);
+        const float y1 = simd_sum(acc1[rr]);
+        if (lane == 0 && row0 + rr < S.nrows) {
+            const uint row = row0 + rr;
+            A[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
+        }
+    }
+}
+
 // The contrast tail re-runs layers 18..24 at the same position, and their K/V conv state (a 3-tap ring,
 // shifted by every layer it runs through) is per slot, so it advances a second time. Saving the tail
 // slots' conv state before the contrast tail and putting it back before the real tail keeps the real
@@ -947,6 +1067,109 @@ extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * 
     if (args.post == 1 && last_tg(CTR + args.ctr, ntg, sg * 32 + lane, &flag) && sg == 0) {
         for (uint t = 0; t < nt; t++)
             topk_sg(A + t * B.tstride, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
+    }
+}
+
+// Batched fused --loop-cd lm_head: reads output.weight once across all `ntok` streams' (last, early)
+// hidden-state pairs and folds `y_last * (1 + alpha) - y_early * alpha` per stream into `logits`.
+#define LM_XQ_MAX 3072
+
+template <int NR>
+__device__ __forceinline__ void dot_q8_0_cd_b(const uchar * const * wp, int nb,
+                                              const signed char xq[][LM_XQ_MAX], const float xd[][LM_XQ_MAX / 32],
+                                              uint lane, uint nt, float acc0[MVB_NT][DMV_NR], float acc1[MVB_NT][DMV_NR]) {
+    float s0[MVB_NT][NR], s1[MVB_NT][NR];
+    #pragma unroll
+    for (int t = 0; t < MVB_NT; t++) for (int r = 0; r < NR; r++) { s0[t][r] = 0; s1[t][r] = 0; }
+    #pragma unroll 2
+    for (int b = lane; b < nb; b += 32) {
+        #pragma unroll
+        for (int rr = 0; rr < NR; rr++) {
+            const uchar * blk = wp[rr] + b * 34;
+            const float wd = (float)*(const h16 *)blk;
+            int w[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) w[i] = *(const int *)(blk + 2 + 4 * i);
+            #pragma unroll
+            for (int t = 0; t < MVB_NT; t++) {
+                if (t >= nt) break;
+                const signed char * xb0 = xq[2 * t + 0] + b * 32;
+                const signed char * xb1 = xq[2 * t + 1] + b * 32;
+                int i0 = 0, i1 = 0;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    i0 = __builtin_amdgcn_sdot4(w[i], *(const int *)(xb0 + 4 * i), i0, false);
+                    i1 = __builtin_amdgcn_sdot4(w[i], *(const int *)(xb1 + 4 * i), i1, false);
+                }
+                s0[t][rr] += wd * xd[2 * t + 0][b] * (float)i0;
+                s1[t][rr] += wd * xd[2 * t + 1][b] * (float)i1;
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < MVB_NT; t++) for (int rr = 0; rr < NR; rr++) { acc0[t][rr] += s0[t][rr]; acc1[t][rr] += s1[t][rr]; }
+}
+
+extern "C" __global__ void k_mv_loopcd_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * W = (const uchar *)__b0;
+    float * A = (float *)__b2;
+    const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
+    const Seg & S = a.seg;
+    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint nt = a.ntok;
+    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
+    const uint row0 = tg * (DMV_NSG * nr) + sg * nr;
+    __shared__ signed char xq[2 * MVB_NT][LM_XQ_MAX];
+    __shared__ float xd[2 * MVB_NT][LM_XQ_MAX / 32];
+    if (S.wtype == 8) {
+        for (uint t = 0; t < nt; t++) {
+            quant_x_i8(A + t * a.tstride + S.in_off, S.K, xq[2 * t + 0], xd[2 * t + 0], threadIdx.x, blockDim.x);
+            quant_x_i8(A + t * a.tstride + a.early_off, S.K, xq[2 * t + 1], xd[2 * t + 1], threadIdx.x, blockDim.x);
+        }
+        __syncthreads();
+    }
+    if (row0 >= S.nrows) return;
+    const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
+    const uchar * wp[DMV_NR];
+    #pragma unroll
+    for (int rr = 0; rr < DMV_NR; rr++) {
+        const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
+        wp[rr] = W + wbase + (ulong)r2 * S.row_bytes;
+    }
+    float acc0[MVB_NT][DMV_NR] = {}, acc1[MVB_NT][DMV_NR] = {};
+    if (S.wtype == 8) {
+        if (nr == DMV_NR) dot_q8_0_cd_b<DMV_NR>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
+        else if (nr == 4) dot_q8_0_cd_b<4>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
+        else dot_q8_0_cd_b<2>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
+    } else {
+        const float * xs0[MVB_NT], * xs1[MVB_NT];
+        #pragma unroll
+        for (int t = 0; t < MVB_NT; t++) if (t < nt) {
+            xs0[t] = A + t * a.tstride + S.in_off;
+            xs1[t] = A + t * a.tstride + a.early_off;
+        }
+        if (nr == DMV_NR) {
+            dot_q6k_bt<DMV_NR, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
+            dot_q6k_bt<DMV_NR, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
+        } else if (nr == 4) {
+            dot_q6k_bt<4, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
+            dot_q6k_bt<4, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
+        } else {
+            dot_q6k_bt<2, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
+            dot_q6k_bt<2, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
+        }
+    }
+    const float scale = 1.0f + a.alpha;
+    for (uint t = 0; t < nt; t++) {
+        float * At = A + t * a.tstride;
+        for (uint rr = 0; rr < nr; rr++) {
+            const float y0 = simd_sum(acc0[t][rr]);
+            const float y1 = simd_sum(acc1[t][rr]);
+            if (lane == 0 && row0 + rr < S.nrows) {
+                const uint row = row0 + rr;
+                At[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
+            }
+        }
     }
 }
 

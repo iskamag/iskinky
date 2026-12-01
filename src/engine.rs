@@ -196,7 +196,7 @@ pub const KERNELS: &[&str] = &[
     "k_copy_prefix_kv", "k_copy_kv_to_paged", "k_broadcast_cs", "k_zero_cs_slots",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b", "k_packed_attn_h", "k_out_mix_gather",
     "k_plora_merge_pb", "k_plora_lin_a", "k_plora_lin_b", "k_postconv_dec",
-    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv",
+    "k_plora_moe_a_dec", "k_moe_gu_lora", "k_moe_down_lora", "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
     "k_plora_moe_a13_pf", "k_moe_sg8_lora", "k_moe_sg4_lora", "k_plora_moe_a2_pf", "k_plora_moe_b2_pf",
     "k_moe_route6", "k_moe_dir_gu_dyn4", "k_moe_dir_gu_dyn8", "k_moe_dir_dn_dyn4", "k_moe_dir_dn_dyn8",
     "k_moe_sg2", "k_moe_sg1",
@@ -372,8 +372,12 @@ pub struct PackedSeg {
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// --loop-cd: z = (1 + a) * z_last - a * z_early, in place on the final logits vector
+#[allow(dead_code)]
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LoopCdArgs { dst: u32, early: u32, n: u32, a: f32, pad: [u32; 3] }
+/// --loop-cd fused lm_head (`k_mv_loopcd` / `k_mv_loopcd_b`): reads output.weight once for both vectors
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LoopCdMvArgs { seg: Seg, early_off: u32, n_vocab: u32, ntok: u32, tstride: u32, alpha: f32, pad: [u32; 3] }
 /// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
@@ -622,7 +626,7 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub logits2: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub logits2: u32, pub amax: u32, pub plora_tmp: u32, pub plora_wo: u32, pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -641,7 +645,7 @@ impl Arena {
         let ctrlg = [take(64), take(64), take(64), take(64)];
         let ssp = [take(128), take(128), take(128), take(128)];
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
-        let fin = take(E); let finc = take(E); let fout = take(E);
+        let fin = take(E); let finc = take(E); let fout = take(E); let fout2 = take(E);
         let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
@@ -649,7 +653,7 @@ impl Arena {
         let amax = take(2 * 256);
         let plora_tmp = take(512);
         let plora_wo = take(E);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, rlog, sel, sel_log, act, part, logits, logits2, amax, plora_tmp, plora_wo, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, logits, logits2, amax, plora_tmp, plora_wo, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -752,6 +756,8 @@ pub struct Engine {
 /// this writes past that array -- and nothing in the kernel checks. `xq_max_matches_the_kernel` keeps the
 /// two numbers together.
 pub(crate) const XQ_MAX: usize = 4096;
+/// `#define LM_XQ_MAX 3072` in `src/hip_dec.hip` (batched fused --loop-cd lm_head activation staging)
+pub(crate) const LM_XQ_MAX: usize = 3072;
 
 /// one `k_mv` segment has to fit the int8 activation staging buffer (see `XQ_MAX`)
 fn check_mv_segment(role: &str, ty: u32, k: usize) {
@@ -3110,12 +3116,13 @@ impl Engine {
 
         let e = &cx.e;
         if logits {
-            self.output_logits(e, cur, &blocks, ar.logits);
             if cd {
-                // z = (1 + alpha) * z_last - alpha * z_early, in place: the argmax kernel and the sampler both
-                // read `ar.logits`, so nothing downstream has to know about the contrast
-                let a = LoopCdArgs { dst: ar.logits, early: ar.logits2, n: self.n_vocab as u32, a: alpha, pad: [0; 3] };
-                self.go(e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
+                // Fused --loop-cd lm_head: output_mix into ar.fout, then read output.weight ONCE for
+                // both ar.fout (final) and ar.fout2 (deferred early contrast), folding in registers.
+                self.output_mix(e, cur, &blocks, ar.fout);
+                self.mv_loopcd(e, ar.fout, ar.fout2, ar.logits, alpha);
+            } else {
+                self.output_logits(e, cur, &blocks, ar.logits);
             }
         }
         if logits && argmax {
@@ -3127,18 +3134,34 @@ impl Engine {
         }
     }
 
+    /// Final output mix + RMSNorm on a hidden state, into `dst` (2304 floats).
+    fn output_mix(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32) {
+        let mut st = blocks.to_vec();
+        st.push(cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[dst], &[self.output_norm as i32]);
+        self.mix(e, C_OMIX, &[j]);
+    }
+
+    /// Fused --loop-cd lm_head: one pass over output.weight for `(in_last, in_early)` -> `dst`.
+    fn mv_loopcd(&self, e: &Enc, in_last: u32, in_early: u32, dst: u32, alpha: f32) {
+        let mut seg = Self::seg(&self.output, in_last, dst);
+        let strict = strict_parity();
+        let nr: u32 = if strict { 8 } else if seg.wtype == T_Q8_0 { 4 } else { 8 };
+        seg.pad[0] = if strict { 0 } else { nr };
+        let tg = seg.nrows.div_ceil(4 * nr);
+        let a = LoopCdMvArgs { seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: 1, tstride: 0, alpha, pad: [0; 3] };
+        self.go(e, C_LMHEAD, "k_mv_loopcd", &a, (tg as usize, 1, 1), 128);
+    }
+
     /// The head of the model: the final output mix and lm_head on a hidden state, into `dst`.
     fn output_logits(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32) {
         let ar = self.ar;
-        let mut st = blocks.to_vec();
-        st.push(cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix(e, C_OMIX, &[j]);
+        self.output_mix(e, cur, blocks, ar.fout);
         self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)]);
     }
 
-    /// `--loop-cd`: the contrast pass's logits, i.e. the model's real answer at that pass -- the tail layers
-    /// run on the snapshot's hidden state and block list and the head is applied to *their* output.
+    /// `--loop-cd`: the contrast pass's post-tail hidden vector into `ar.fout2` (deferring lm_head
+    /// so `mv_loopcd` reads output.weight once for both passes).
     ///
     /// The tail writes this position's K/V and advances the per-slot conv state, so it runs *before* the
     /// real tail (which overwrites the K/V at this position with the correct values) and the conv state of
@@ -3155,11 +3178,11 @@ impl Engine {
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
-        self.output_logits(&cx.e, early, &st, self.ar.logits2);
+        self.output_mix(&cx.e, early, &st, self.ar.fout2);
         self.cs_bak(&cx.e, seq, 1);
     }
 
-    /// --loop-cd at the prefill's last position: the gathered snapshot through the tail, into `logits2`.
+    /// --loop-cd at the prefill's last position: the gathered snapshot through the tail, into `ar.fout2`.
     /// Unlike the decode path this runs *after* the real tail, because the tail slots' keys for the earlier
     /// tokens of the chunk exist only then -- so both the K/V row at this position and the conv state are
     /// already written and have to be saved and put back around the contrast.
@@ -3175,7 +3198,7 @@ impl Engine {
         let saved = self.done.replace(0);
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, dv); }
         self.done.set(saved);
-        self.output_logits(&cx.e, early, &st, self.ar.logits2);
+        self.output_mix(&cx.e, early, &st, self.ar.fout2);
         self.kv_row_bak(&cx.e, seq, pos, 1);
         self.cs_bak(&cx.e, seq, 1);
     }
@@ -3718,16 +3741,11 @@ impl Engine {
         for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         if logits {
-            self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
             if cd {
-                // z = (1 + alpha) * z_last - alpha * z_early, in place, one stream at a time: the argmax
-                // / sampling kernels read `logits` per slice, so nothing downstream knows about contrast
-                for b in 0..ntok {
-                    let base = (b * d.stride) as u32;
-                    let a = LoopCdArgs { dst: base + self.ar.logits, early: base + self.ar.logits2, n: self.n_vocab as u32,
-                                         a: alpha, pad: [0; 3] };
-                    self.go(&e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
-                }
+                self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+                self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
+            } else {
+                self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
             }
         }
         if let Some(samps) = sampling {
@@ -3806,16 +3824,37 @@ impl Engine {
         self.batched.borrow().as_ref().map_or((0, 0), |d| (d.ntok, d.buf.length()))
     }
 
+    /// Final output mix + RMSNorm for every stream, into `dst` (per-slice offset).
+    fn output_mix_batch(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32, d: &BatchDec, ntok: usize) {
+        let mut st = blocks.to_vec(); st.push(cur);
+        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[dst], &[self.output_norm as i32]);
+        self.mix_batch(e, C_OMIX, &[j], d, ntok);
+    }
+
+    /// Batched fused --loop-cd lm_head: one pass over output.weight for all streams' (last, early) pairs.
+    fn mv_loopcd_batch(&self, e: &Enc, in_last: u32, in_early: u32, dst: u32, alpha: f32, d: &BatchDec, ntok: usize) {
+        assert!(self.output.ty != T_Q8_0 || self.output.k as usize <= LM_XQ_MAX,
+            "output.weight K={} exceeds LM_XQ_MAX={LM_XQ_MAX}", self.output.k);
+        let mut seg = Self::seg(&self.output, in_last, dst);
+        let strict = strict_parity();
+        let nr: u32 = if strict { 8 } else { 4 };
+        seg.pad[0] = if strict { 0 } else { nr };
+        let tg = seg.nrows.div_ceil(4 * nr);
+        let a = LoopCdMvArgs {
+            seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: ntok as u32,
+            tstride: d.stride as u32, alpha, pad: [0; 3],
+        };
+        self.go(e, C_LMHEAD, "k_mv_loopcd_b", &a, (tg as usize, 1, 1), 128);
+    }
+
     /// The head of a batched step: the output mix and lm_head for every stream, into `dst`.
     fn output_logits_batch(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32, d: &BatchDec, ntok: usize) {
         let ar = self.ar;
-        let mut st = blocks.to_vec(); st.push(cur);
-        let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
-        self.mix_batch(e, C_OMIX, &[j], d, ntok);
+        self.output_mix_batch(e, cur, blocks, ar.fout, d, ntok);
         self.mv_batch(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)], MvArgs::default(), d, ntok, 0);
     }
 
-    /// `--loop-cd` in a batched step: the contrast pass's logits of every stream, into `logits2`.
+    /// `--loop-cd` in a batched step: the contrast pass's post-tail hidden vector of every stream into `ar.fout2`.
     ///
     /// Same structure and the same traps as the single-stream `contrast_logits`: the tail runs on each
     /// stream's snapshot (its slice holds it) before the real tail, which overwrites the K/V rows the
@@ -3828,7 +3867,7 @@ impl Engine {
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned); }
-        self.output_logits_batch(e, early, &st, self.ar.logits2, d, ntok);
+        self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 1); }
     }
 
@@ -4327,10 +4366,10 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
-            self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             if cd {
-                let a = LoopCdArgs { dst: ar.logits, early: ar.logits2, n: self.n_vocab as u32, a: alpha, pad: [0; 3] };
-                self.go(&e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
+                self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
+            } else {
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
             if argmax {
                 let nparts = 128u32;
@@ -4940,10 +4979,10 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
-            self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             if cd {
-                let a = LoopCdArgs { dst: ar.logits, early: ar.logits2, n: self.n_vocab as u32, a: alpha, pad: [0; 3] };
-                self.go(&e, C_LOOPCD, "k_loopcd", &a, (self.n_vocab.div_ceil(4 * 256), 1, 1), 256);
+                self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
+            } else {
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
             if capture_multi_logits {
                 let bd = self.batched.borrow();
@@ -5203,6 +5242,9 @@ mod tests {
         let line = src.lines().find(|l| l.trim_start().starts_with("#define XQ_MAX")).expect("#define XQ_MAX in src/hip_dec.hip");
         let n: usize = line.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define XQ_MAX <number>");
         assert_eq!(n, XQ_MAX, "src/hip_dec.hip has XQ_MAX = {n}, src/engine.rs has {XQ_MAX}");
+        let line2 = src.lines().find(|l| l.trim_start().starts_with("#define LM_XQ_MAX")).expect("#define LM_XQ_MAX in src/hip_dec.hip");
+        let n2: usize = line2.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define LM_XQ_MAX <number>");
+        assert_eq!(n2, LM_XQ_MAX, "src/hip_dec.hip has LM_XQ_MAX = {n2}, src/engine.rs has {LM_XQ_MAX}");
     }
 
     #[test]
