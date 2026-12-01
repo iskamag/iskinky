@@ -1249,7 +1249,7 @@ fn handle_http_conn(
     let json = match parse_json(&body_str) {
         Ok(v) => v,
         Err(e) => {
-            let msg = format!("{{\"error\":\"{}\"}}\n", json_escape(&e));
+            let msg = format!("{{\"error\":{}}}\n", json_escape(&e));
             write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
             return;
         }
@@ -1315,7 +1315,7 @@ fn handle_http_conn(
                 ClientMsg::Token(t) => {
                     if t == tk.eos { continue; }
                     let piece = String::from_utf8_lossy(&tk.decode_bytes(t)).to_string();
-                    let line = format!("data: {{\"token\":{t},\"text\":\"{}\"}}\n\n", json_escape(&piece));
+                    let line = format!("data: {{\"token\":{t},\"text\":{}}}\n\n", json_escape(&piece));
                     if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
                         cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         return;
@@ -1331,7 +1331,7 @@ fn handle_http_conn(
                     return;
                 }
                 ClientMsg::Error(e) => {
-                    let line = format!("data: {{\"error\":\"{}\"}}\n\n", json_escape(&e));
+                    let line = format!("data: {{\"error\":{}}}\n\n", json_escape(&e));
                     let _ = stream.write_all(line.as_bytes());
                     let _ = stream.flush();
                     return;
@@ -1351,12 +1351,12 @@ fn handle_http_conn(
                     let text = String::from_utf8_lossy(&bytes);
                     let body = if path == "/v1/chat/completions" {
                         format!(
-                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"completion_tokens\":{}}}}}\n",
+                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"completion_tokens\":{}}}}}\n",
                             json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
                         )
                     } else {
                         format!(
-                            "{{\"text\":\"{}\",\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n",
+                            "{{\"text\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n",
                             json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
                         )
                     };
@@ -1364,7 +1364,7 @@ fn handle_http_conn(
                     return;
                 }
                 ClientMsg::Error(e) => {
-                    let body = format!("{{\"error\":\"{}\"}}\n", json_escape(&e));
+                    let body = format!("{{\"error\":{}}}\n", json_escape(&e));
                     write_http_response(&mut stream, "429 Too Many Requests", "application/json", &body);
                     return;
                 }

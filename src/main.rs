@@ -1,5 +1,7 @@
 use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::{self, Engine};
+use inkling::engine::{self, BatchSample, Engine, LoadOpts};
+use inkling::paged::PageBudget;
+use inkling::serve::{self, PagedBatchEngine, ServeHttpCfg, ServeReq};
 use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
 use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
@@ -24,6 +26,8 @@ commands:
   persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
   persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
   batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
+  batch-paged       ROCm paged multi-stream batch generation (-b N, -p TEXT or --prompts FILE)
+  serve-paged       ROCm paged multi-stream HTTP/SSE server (--port N, -b N)
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
@@ -743,6 +747,8 @@ fn main() {
         "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
         "batch" => run_batch(&o),
+        "batch-paged" => run_batch_paged(&o),
+        "serve-paged" => run_serve_paged_cli(&o),
         "bench-batch" => bench_batch(&o),
         "check-batch" => check_batch(&o),
         "prof-batch" => prof_batch(&o),
@@ -1161,4 +1167,109 @@ fn run_serve(o: &Opts) {
         "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
     };
     webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
+}
+
+fn paged_batch_size(o: &Opts) -> usize {
+    let raw = o.batch.split(',').next().unwrap_or("4").parse::<usize>().unwrap_or(4);
+    // Default Opts.batch is "64" (for Metal batch); clamp cleanly to ROCm MVB_NT (4).
+    let clamped = raw.clamp(1, engine::MVB_NT);
+    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_NT {
+        eprintln!("[inkling] batch-paged/serve-paged: clamping -b {raw} to max_batch={clamped}");
+    }
+    clamped
+}
+
+fn run_batch_paged(o: &Opts) {
+    let streams = paged_batch_size(o);
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        streams,
+        page_budget: Some(PageBudget::from_env()),
+    });
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+    let n = if o.n_set { o.n } else { 128 };
+    let sample = if o.temp <= 0.0 {
+        BatchSample::greedy()
+    } else {
+        BatchSample { temp: o.temp, top_k: o.top_k, top_p: o.top_p }
+    };
+    let prompts: Vec<Vec<u32>> = if !o.prompts_file.is_empty() {
+        let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
+            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        lines.iter().map(|p| {
+            let text = if o.raw { p.clone() } else { first_turn(o, p) };
+            tk.encode(&text, true)
+        }).collect()
+    } else {
+        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+        let toks = tk.encode(&text, true);
+        (0..streams).map(|_| toks.clone()).collect()
+    };
+
+    let prefix_sharing = !o.independent;
+    let mut srv = PagedBatchEngine::new(&eng, streams).with_prefix_sharing(prefix_sharing);
+    for (i, p) in prompts.into_iter().enumerate() {
+        srv.admit(ServeReq {
+            prompt: p,
+            max_new: n,
+            sample,
+            seed: o.seed.wrapping_add(i as u64),
+            eos: Some(tk.eos),
+        }).unwrap_or_else(|e| { eprintln!("admit request {i} rejected: {e}"); std::process::exit(1); });
+    }
+    let t0 = std::time::Instant::now();
+    let outcomes = srv.run();
+    let elapsed = t0.elapsed();
+    let st = srv.stats();
+
+    if !o.quiet {
+        let mut out = std::io::stdout();
+        for (i, res) in outcomes.iter().enumerate() {
+            println!("=== [{i}] (id={}, prompt={}, cached={}, gen={}) ===",
+                     res.id, res.prompt_tokens, res.cached_prefix_tokens, res.tokens.len());
+            let mut r = Renderer::new(!o.hide_thinking, o.raw);
+            for &t in &res.tokens { if t == tk.eos { break; } r.push(&tk, t, &mut out); }
+            r.end(&mut out);
+            println!();
+        }
+    }
+    eprintln!(
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}",
+        outcomes.len(), st.peak_batch,
+        st.prompt_tokens, st.cached_prefix_tokens, st.prefix_hits,
+        st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
+        st.gen_tokens, st.decode_steps,
+        st.gen_tokens as f64 / st.gen_time.as_secs_f64().max(1e-9),
+        st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
+        elapsed,
+        st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
+    );
+}
+
+fn run_serve_paged_cli(o: &Opts) {
+    let streams = paged_batch_size(o);
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        streams,
+        page_budget: Some(PageBudget::from_env()),
+    });
+    set_loop_cd(&eng, o);
+    let tk = Tokenizer::load(&eng.g);
+    let cfg = ServeHttpCfg {
+        port: o.port,
+        max_batch: streams,
+        default_temp: if o.temp_set { o.temp } else { 0.0 },
+        default_top_k: o.top_k,
+        default_top_p: o.top_p,
+        default_effort: o.effort.clone(),
+        default_system: o.system.clone(),
+        base_seed: o.seed,
+        prefix_sharing: !o.independent,
+    };
+    serve::run_serve_paged(&eng, tk, cfg);
 }
