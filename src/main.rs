@@ -76,6 +76,7 @@ options:
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
   --spec-draft D    max draft tokens per speculative verify step (1..=3, default 3 when --spec-lookup is set)
+  --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -89,7 +90,7 @@ struct Opts {
     kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
-    spec_draft: usize,
+    spec_draft: usize, cpu_offload: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -109,7 +110,7 @@ fn parse() -> (String, Opts) {
                        policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
-                       spec_draft: 0 };
+                       spec_draft: 0, cpu_offload: false };
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -146,6 +147,7 @@ fn parse() -> (String, Opts) {
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
+            "--cpu-offload" => o.cpu_offload = true,
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -883,6 +885,34 @@ fn cpugpu(o: &Opts) {
         println!("  {nt} threads: {ms_layer:6.3} ms/layer ({gbps:5.2} GB/s) -> 48-layer MoE = {est_48_ms:6.1} ms ({:5.2} tok/s ceiling)", 1e3 / est_48_ms);
     }
 
+    // 1b. Batched expert-grouped HostMoeWorker::run_layer_batch (T=4 tokens sharing weights)
+    println!("\n=== 1b. Batched Expert-Grouped HostMoeWorker (T=4, 6 threads, IQ4_XS+IQ4_NL) ===");
+    {
+        let mut worker = inkling::cpu_moe::HostMoeWorker::new(6).unwrap();
+        let xs_owned: Vec<Vec<f32>> = (0..4)
+            .map(|t| (0..engine::E).map(|i| (((i + t * 31) as f32) * 0.137).sin() * 0.5).collect())
+            .collect();
+        let xs_refs: Vec<&[f32]> = xs_owned.iter().map(|v| v.as_slice()).collect();
+        let ws4 = [w; 4];
+        let mut outs = vec![0.0f32; 4 * engine::E];
+        for (label, sels) in [
+            ("full-reuse (8 uniq)", [[3,17,31,49,64,83,101,122], [3,17,31,49,64,83,101,122], [3,17,31,49,64,83,101,122], [3,17,31,49,64,83,101,122]]),
+            ("code-like (12 uniq)", [[3,17,31,49,64,83,101,122], [3,17,31,49,64,83,105,125], [3,17,31,49,64,88,105,110], [3,17,31,49,68,88,105,115]]),
+            ("mixed     (18 uniq)", [[3,17,31,49,64,83,101,122], [3,17,31,52,68,85,104,125], [3,20,35,52,70,89,108,126], [17,24,38,70,89,108,126,127]]),
+        ] {
+            let uniq = worker.run_layer_batch(&xs_refs, &sels, &ws4, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta, &mut outs);
+            let reps = 8usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                let _ = worker.run_layer_batch(&xs_refs, &sels, &ws4, gu_bytes, gu_row, gu_ty, dn_bytes, dn_row, dn_ty, eng.situ_beta, eng.situ_lbeta, &mut outs);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let ms_tok_layer = dt * 1e3 / (reps * 4) as f64;
+            let est_48 = ms_tok_layer * 48.0;
+            println!("  T=4 {label} (uniq={uniq:2}): {ms_tok_layer:5.3} ms/tok/layer -> 48L = {est_48:5.1} ms ({:5.2} tok/s ceiling)", 1e3 / est_48);
+        }
+    }
+
     // 2. Concurrent GPU prefill (512 tok) || CPU MoE decode (48 layer executions = 1 full token's MoE!)
     println!("\n=== 2. Prefill/Decode Asymmetry: GPU 512-tok prefill || CPU 48-layer IQ4 MoE (3-pair interleaved A/B) ===");
     let pf_n = eng.chunk.min(512);
@@ -951,6 +981,27 @@ fn cpugpu(o: &Opts) {
     seq_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     ovl_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!("  median: seq={:.1} ms | overlapped={:.1} ms ({:.2}x)", seq_ms[1], ovl_ms[1], seq_ms[1] / ovl_ms[1]);
+
+    // 3. Full standalone AVX2 CpuDecoder throughput (all 48/54 layers, zero GPU!)
+    println!("\n=== 3. Full Standalone AVX2 CpuDecoder (all layers, zero-copy mmap, 6 threads) ===");
+    if let Some(cm) = inkling::cpu_decode::CpuModel::from_engine(&eng).map(std::sync::Arc::new) {
+        let mut dec = inkling::cpu_decode::CpuDecoder::new(std::sync::Arc::clone(&cm), 6);
+        for &(label, cd) in &[("loop-cd=0.00 (48L)", 0.0f32), ("loop-cd=0.35 (54L)", 0.35f32)] {
+            let mut st = inkling::cpu_decode::CpuStreamState::empty(&cm, 1);
+            // 2 warmup tokens (faults mmap pages into page cache)
+            let (mut tok, _) = dec.step(&mut st, 1, cd, 0);
+            let (t2, _) = dec.step(&mut st, tok, cd, 0);
+            tok = t2;
+            let ntok = 8usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..ntok {
+                let (nt, _) = dec.step(&mut st, tok, cd, 0);
+                tok = nt;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            println!("  {label}: {:.2} tok/s ({:.1} ms/tok over {ntok} warm toks)", ntok as f64 / dt, dt * 1e3 / ntok as f64);
+        }
+    }
 }
 
 fn main() {
@@ -1620,7 +1671,9 @@ fn run_batch_paged(o: &Opts) {
     };
 
     let prefix_sharing = !o.independent;
-    let mut srv = PagedBatchEngine::new(&eng, streams).with_prefix_sharing(prefix_sharing);
+    let mut srv = PagedBatchEngine::new(&eng, streams)
+        .with_prefix_sharing(prefix_sharing)
+        .with_cpu_offload(o.cpu_offload, 256);
     for (i, p) in prompts.into_iter().enumerate() {
         srv.admit(ServeReq {
             prompt: p,
@@ -1646,8 +1699,13 @@ fn run_batch_paged(o: &Opts) {
             println!();
         }
     }
+    let cpu_note = if st.cpu_demotions > 0 {
+        format!(" | cpu offload: {} demote / {} promote / {} tok", st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens)
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}",
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}",
         outcomes.len(), st.peak_batch,
         st.prompt_tokens, st.cached_prefix_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
@@ -1656,6 +1714,7 @@ fn run_batch_paged(o: &Opts) {
         st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
         elapsed,
         st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
+        cpu_note,
     );
 }
 
@@ -1681,6 +1740,7 @@ fn run_serve_paged_cli(o: &Opts) {
         default_system: o.system.clone(),
         base_seed: o.seed,
         prefix_sharing: !o.independent,
+        cpu_offload: o.cpu_offload,
     };
     serve::run_serve_paged(&eng, tk, cfg);
 }

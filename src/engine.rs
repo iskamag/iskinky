@@ -644,6 +644,7 @@ pub struct Layer {
     pub gu: QW, pub dn: QW,
 }
 
+#[derive(Clone, Copy)]
 pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
 
 /// f32 bits -> IEEE fp16 bits, round to nearest even, subnormals preserved. The router/controller
@@ -1366,9 +1367,157 @@ impl Engine {
     }
     // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
-    fn paged_slots(&self) -> (usize, usize) {
+    pub(crate) fn paged_slots(&self) -> (usize, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         (n_swa, N_SLOT - n_swa)
+    }
+    /// Copy `self.pb` (norms, conv weights, fp16 router/controllers, rel_bias) to host for `CpuModel`.
+    pub(crate) fn pb_bytes(&self) -> Vec<u8> {
+        self.pb.read_range::<u8>(0, self.pb.length())
+    }
+
+    /// Demote a live GPU paged sequence `seq` to host RAM (`CpuStreamState`) and release all of its
+    /// GPU KV pages immediately so VRAM and the GPU stream slot become free for prefill or other streams.
+    pub fn demote_stream_to_cpu(&self, seq: usize, next_tok: u32) -> crate::cpu_decode::CpuStreamState {
+        assert!(self.paged_decode(), "demote_stream_to_cpu requires paged KV");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert!(!self.tier_on(), "demote_stream_to_cpu does not support active --kv-disk tier");
+        self.gpu.sync();
+
+        let (n_swa, n_full) = self.paged_slots();
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        let cs_off = self.cs_off(seq, 0) as usize;
+        let cs = self.cs.read_range::<f32>(cs_off * 4, N_SLOT * NCH * 3);
+
+        let (n_pos, swa_min_kpos, swa_pages, full_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let ss = &p.seqs[seq];
+            let mut swa_map = std::collections::HashMap::new();
+            let swa_stride = p.swa.n_pages;
+            for idx in 0..ss.swa.entries.len() {
+                let page = ss.swa.page_of[idx];
+                let pid = ss.swa.entries[idx];
+                if page >= 0 && pid != crate::paged::INVALID {
+                    let mut buf = vec![0u8; n_swa * swa_pb];
+                    for s in 0..n_swa {
+                        let chunk = p.swa.buf.read_range::<u8>((s * swa_stride + pid as usize) * swa_pb, swa_pb);
+                        buf[s * swa_pb..(s + 1) * swa_pb].copy_from_slice(&chunk);
+                    }
+                    swa_map.insert(page as usize, buf);
+                }
+            }
+            let mut full_map = std::collections::HashMap::new();
+            let full_stride = p.full.n_pages;
+            for idx in 0..ss.full.entries.len() {
+                let page = ss.full.page_of[idx];
+                let pid = ss.full.entries[idx];
+                if page >= 0 && pid != crate::paged::INVALID {
+                    let mut buf = vec![0u8; n_full * full_pb];
+                    for s in 0..n_full {
+                        let chunk = p.full.buf.read_range::<u8>((s * full_stride + pid as usize) * full_pb, full_pb);
+                        buf[s * full_pb..(s + 1) * full_pb].copy_from_slice(&chunk);
+                    }
+                    full_map.insert(page as usize, buf);
+                }
+            }
+            (ss.n_pos, ss.swa_min_kpos, swa_map, full_map)
+        };
+
+        // Release GPU pages & zero stream slot CS so VRAM and stream slot are immediately reusable.
+        self.reset_stream(seq);
+
+        crate::cpu_decode::CpuStreamState {
+            n_pos,
+            swa_min_kpos,
+            next_tok,
+            kv8: self.kv8,
+            kv4: self.kv4,
+            n_swa,
+            n_full,
+            swa_page_bytes: swa_pb,
+            full_page_bytes: full_pb,
+            cs,
+            swa_pages,
+            full_pages,
+        }
+    }
+
+    /// Promote a host-side `CpuStreamState` back onto GPU paged stream `seq`: allocates fresh GPU
+    /// pages, uploads raw page bytes and 48-slot CS, and syncs both decode parity page tables so
+    /// the stream can immediately resume GPU decode at full speed!
+    pub fn promote_stream_to_gpu(&self, seq: usize, state: &crate::cpu_decode::CpuStreamState) {
+        assert!(self.paged_decode(), "promote_stream_to_gpu requires paged KV");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
+        assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
+        self.reset_stream(seq);
+
+        let (n_swa, n_full) = self.paged_slots();
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        assert_eq!(state.swa_page_bytes, swa_pb);
+        assert_eq!(state.full_page_bytes, full_pb);
+
+        // Upload 48-slot CS
+        let cs_off = self.cs_off(seq, 0) as usize;
+        self.cs.write_range(cs_off * 4, &state.cs);
+
+        // Allocate GPU pages and upload raw page bytes for every live SWA & full page
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            let swa_stride = p.swa.n_pages;
+            let full_stride = p.full.n_pages;
+
+            let mut swa_keys: Vec<usize> = state.swa_pages.keys().copied().collect();
+            swa_keys.sort_unstable();
+            let mut last_swa = -1i64;
+            for page in swa_keys {
+                let buf = &state.swa_pages[&page];
+                let pid = p.swa.alloc();
+                for s in 0..n_swa {
+                    p.swa.buf.write_range((s * swa_stride + pid as usize) * swa_pb, &buf[s * swa_pb..(s + 1) * swa_pb]);
+                }
+                p.seqs[seq].swa.set(page, pid);
+                last_swa = last_swa.max(page as i64);
+            }
+
+            let mut full_keys: Vec<usize> = state.full_pages.keys().copied().collect();
+            full_keys.sort_unstable();
+            let mut last_full = -1i64;
+            for page in full_keys {
+                let buf = &state.full_pages[&page];
+                let pid = p.full.alloc();
+                for s in 0..n_full {
+                    p.full.buf.write_range((s * full_stride + pid as usize) * full_pb, &buf[s * full_pb..(s + 1) * full_pb]);
+                }
+                p.seqs[seq].full.set(page, pid);
+                last_full = last_full.max(page as i64);
+            }
+
+            p.seqs[seq].n_pos = state.n_pos;
+            p.seqs[seq].swa_min_kpos = state.swa_min_kpos;
+            p.seqs[seq].last_page = [last_swa, last_full];
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+
+        // Sync both decode parity page tables on GPU
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        if self.sparse_on() && seq == 0 {
+            let done_pages = state.n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, state.n_pos);
+        }
     }
     /// the paged pool exists and decode must go through `k_attn_paged_d`
     pub fn paged_decode(&self) -> bool { self.paged.borrow().is_some() }
