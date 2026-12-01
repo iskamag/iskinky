@@ -183,6 +183,7 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
                 len: cuts[s],
                 want_logits: cuts[s] == prompts[s].len(),
                 sample: BatchSample::greedy(),
+                swa_min_kpos: 0,
             })
             .collect();
         let t1: usize = segs1.iter().map(|s| s.len).sum();
@@ -202,6 +203,7 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
                 len: prompts[s].len() - cuts[s],
                 want_logits: true,
                 sample: BatchSample::greedy(),
+                swa_min_kpos: 0,
             })
             .collect();
         let t2: usize = segs2.iter().map(|s| s.len).sum();
@@ -309,7 +311,7 @@ fn run_scheduler_mixed_sampling_and_cancel(eng: &Engine, tk: &Tokenizer, kv8: bo
         ids.push(sched.admit(req).expect("admit"));
     }
 
-    let oversized = ServeReq::greedy(synth_prompt(600, 999), 16, None);
+    let oversized = ServeReq::greedy(synth_prompt(2000, 999), 16, None);
     assert!(sched.admit(oversized).is_err(), "oversized request must be rejected");
 
     let mut consecutive_prefills_while_decoding = 0usize;
@@ -502,15 +504,73 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
     }
 }
 
+/// Part 4: Generalized `ChunkCache` — position-free NoPE full-slot chunk reuse (zero SWA pages
+/// pinned) + bounded 1024-token SWA replay on a >1024-token prompt with reordered `[B, A]` chunks.
+fn run_chunk_cache_nope_reuse_and_bounded_swa_replay(eng: &Engine, kv8: bool) {
+    let (init_swa, init_full) = {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        (p.free_pages(0), p.free_pages(1))
+    };
+
+    let chunk_a = synth_prompt(128, 801);
+    let chunk_b = synth_prompt(128, 802);
+    let suffix = synth_prompt(1024, 803);
+
+    // Reordered assembly [B (128), A (128), suffix (1024)] = 1280 tokens.
+    // All 256 tokens (8 full pages) of [B, A] sit > EXT (1024) behind prompt_len, so all 8 full
+    // pages are reused zero-compute while bounded SWA replay runs only over 256..1280.
+    let mut prompt = Vec::with_capacity(1280);
+    prompt.extend_from_slice(&chunk_b);
+    prompt.extend_from_slice(&chunk_a);
+    prompt.extend_from_slice(&suffix);
+
+    {
+        let mut sched = PagedBatchEngine::new(eng, 4)
+            .with_prefix_sharing(true)
+            .with_chunk_reuse(true);
+        sched.pin_chunk(&chunk_a).expect("pin chunk A");
+        sched.pin_chunk(&chunk_b).expect("pin chunk B");
+
+        // Verify NoPE chunks pin ZERO SWA pages and exactly 4 + 4 = 8 full-attention pages!
+        let st_pin = sched.stats();
+        assert_eq!(st_pin.free_swa_pages, init_swa, "pin_chunk must not pin any SWA pages");
+        assert_eq!(st_pin.free_full_pages, init_full - 8, "pin_chunk must pin exactly 8 full pages");
+        assert_eq!(st_pin.chunk_entries, 2);
+
+        let id = sched.admit(ServeReq::greedy(prompt, 8, None)).expect("admit chunk-reused req");
+        let outs = sched.run();
+        let o = outs.iter().find(|x| x.id == id).expect("chunk-reused outcome");
+        assert_eq!(o.state, SeqState::Done);
+        assert_eq!(o.cached_prefix_tokens, 256, "expected 256 NoPE chunk tokens reused");
+        assert_eq!(o.tokens.len(), 8);
+
+        let st = sched.stats();
+        assert_eq!(st.chunk_hits, 1);
+        assert_eq!(st.chunk_reused_tokens, 256);
+        assert_eq!(st.free_swa_pages, init_swa, "SWA leak after bounded replay run");
+        assert_eq!(st.free_full_pages, init_full - 8, "only the 2 pinned chunks should remain in full pool");
+        eprintln!(
+            "[paged_serve] ChunkCache NoPE reuse + bounded SWA replay (kv8={kv8}): reused={} tok (8 full pages, 0 SWA pinned), gen={:?}",
+            st.chunk_reused_tokens, o.tokens
+        );
+    }
+
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().unwrap();
+    assert_eq!(p.free_pages(0), init_swa, "SWA leak after ChunkCache drop");
+    assert_eq!(p.free_pages(1), init_full, "full leak after ChunkCache drop");
+}
+
 #[test]
 #[ignore]
 fn paged_serve_end_to_end() {
     let kv8 = kv8_flag();
-    let budget = PageBudget { total_mib: Some(512), swa_split: Some(0.5) };
+    let budget = PageBudget { total_mib: Some(640), swa_split: Some(0.55) };
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
-            max_ctx: 512,
+            max_ctx: 1536,
             kv8,
             streams: 4,
             page_budget: Some(budget),
@@ -524,4 +584,5 @@ fn paged_serve_end_to_end() {
     run_packed_prefill_bit_exact(&eng, &tk, kv8);
     run_scheduler_mixed_sampling_and_cancel(&eng, &tk, kv8);
     run_prefix_sharing_cow_and_nope(&eng, &tk, kv8);
+    run_chunk_cache_nope_reuse_and_bounded_swa_replay(&eng, kv8);
 }

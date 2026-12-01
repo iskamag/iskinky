@@ -355,7 +355,7 @@ impl Default for BatchSample {
 }
 
 /// One sequence segment in a packed multi-sequence prefill batch (`Engine::encode_prefill_packed`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PackedSeg {
     pub seq: usize,
     pub p0: usize,
@@ -363,6 +363,8 @@ pub struct PackedSeg {
     /// Compute final-token logits and write next token to `TOKS[tok_base(seq) + p0 + len]`.
     pub want_logits: bool,
     pub sample: BatchSample,
+    /// Optional lower key-position clamp for SWA attention during bounded SWA replay (0 = disabled).
+    pub swa_min_kpos: usize,
 }
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -4793,6 +4795,8 @@ impl Engine {
         let qtiles_off = meta.len() as u32;
         const AQT: usize = 8;
         let mut n_qtiles = 0usize;
+        let mut qtile_klo: Vec<u32> = Vec::new();
+        let any_klo = segs.iter().any(|s| s.swa_min_kpos > 0);
         for (si, s) in segs.iter().enumerate() {
             let mut q = 0usize;
             while q < s.len {
@@ -4801,10 +4805,16 @@ impl Engine {
                 meta.push((seg_t0[si] + q) as u32);
                 meta.push((s.p0 + q) as u32);
                 meta.push(nq as u32);
+                if any_klo { qtile_klo.push(s.swa_min_kpos as u32); }
                 n_qtiles += 1;
                 q += AQT;
             }
         }
+        let qtile_klo_off = if any_klo {
+            let off = meta.len() as u32;
+            meta.extend_from_slice(&qtile_klo);
+            off
+        } else { 0u32 };
         self.ensure_packed_meta(meta.len());
         {
             let m = self.packed_meta.borrow();
@@ -4849,7 +4859,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, n_qtiles, segs.len());
+        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, segs.len());
 
         for ip in 0..LOOP_START {
             cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
@@ -4938,7 +4948,7 @@ impl Engine {
         &self,
         e: &Enc,
         t: usize,
-        meta_offs: (u32, u32, u32, u32, u32, u32, usize, usize),
+        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, usize),
         slot: usize,
         ip: usize,
         cur: usize,
@@ -4947,7 +4957,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
-        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, n_qtiles, n_segs) = meta_offs;
+        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, n_segs) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -5030,7 +5040,7 @@ impl Engine {
             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
         };
         let pba = PackedBAttnArgs {
-            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: 0, pt_base, pt_stride, qtiles_off, pad1: 0,
+            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { qtile_klo_off } else { 0 }, pt_base, pt_stride, qtiles_off, pad1: 0,
         };
         self.go(e, C_ATTN, "k_attn_b_packed", &pba, (n_qtiles, NKV, 1), 128);
         e.unbind(9);

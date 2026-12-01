@@ -92,6 +92,9 @@ pub struct ServeStats {
     pub prefix_hits: usize,
     pub prefix_entries: usize,
     pub prefix_evictions: usize,
+    pub chunk_hits: usize,
+    pub chunk_entries: usize,
+    pub chunk_reused_tokens: usize,
     pub free_swa_pages: usize,
     pub free_full_pages: usize,
     pub total_swa_pages: usize,
@@ -230,8 +233,18 @@ impl AdmissionTracker {
 }
 
 // ============================================================================
-// Phase 3d PrefixCache (refcounted pages + 48-slot AoS conv seam)
+// Phase 3d ChunkCache (exact-prefix + position-free NoPE full-slot chunks)
 // ============================================================================
+
+/// Compute the page-aligned bounded SWA replay start position for NoPE chunk reuse.
+/// All pages strictly before `replay_start` sit > `EXT` (1024) tokens behind `prompt_len`, so
+/// their SWA keys are never read by the trailing frontier or subsequent decode steps; only their
+/// 8 NoPE full-attention pages are needed.
+pub fn nope_replay_start(prompt_len: usize, matched_chunk_tokens: usize) -> usize {
+    let matched_aligned = (matched_chunk_tokens / KV_BLK) * KV_BLK;
+    let frontier_lo = (prompt_len.saturating_sub(EXT) / KV_BLK) * KV_BLK;
+    frontier_lo.min(matched_aligned)
+}
 
 struct PrefixEntry {
     tokens: Vec<u32>,
@@ -243,24 +256,36 @@ struct PrefixEntry {
     last_used: u64,
 }
 
-struct PrefixCache {
-    entries: Vec<PrefixEntry>,
+/// Position-independent NoPE chunk entry: pins ONLY the 8 full-attention pages (zero SWA pages).
+struct NopeChunkEntry {
+    tokens: Vec<u32>,
+    full_pids: Vec<u32>,
+    last_used: u64,
+}
+
+struct NopeChunkMatch {
+    chunk_indices: Vec<usize>,
+    replay_start: usize,
+}
+
+struct ChunkCache {
+    prefixes: Vec<PrefixEntry>,
+    chunks: Vec<NopeChunkEntry>,
     clock: u64,
     evictions: usize,
 }
 
-impl PrefixCache {
-    fn new() -> PrefixCache {
-        PrefixCache { entries: Vec::new(), clock: 0, evictions: 0 }
+impl ChunkCache {
+    fn new() -> ChunkCache {
+        ChunkCache { prefixes: Vec::new(), chunks: Vec::new(), clock: 0, evictions: 0 }
     }
 
-    /// Find the longest cached prefix matching `prompt`:
-    /// - strict prefix (`entry.tokens.len() < prompt.len()`), OR
-    /// - exact full-prompt match (`entry.tokens == prompt`) when `first_logits` matches the
-    ///   engine's current `--loop-cd` settings.
-    fn find_match(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(usize, bool)> {
+    /// Exact-prefix match (special case: chunk starts at pos 0 with matching predecessor -> bit-exact,
+    /// zero replay). Matches either a strict prefix (`len < prompt.len()`) or an exact full-prompt hit
+    /// when `first_logits` matches the engine's current `--loop-cd` settings.
+    fn find_prefix(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(usize, bool)> {
         let mut best: Option<(usize, usize, bool)> = None; // (idx, len, exact)
-        for (i, e) in self.entries.iter().enumerate() {
+        for (i, e) in self.prefixes.iter().enumerate() {
             let elen = e.tokens.len();
             if elen == 0 || elen > prompt.len() { continue; }
             if &prompt[..elen] != e.tokens.as_slice() { continue; }
@@ -276,43 +301,93 @@ impl PrefixCache {
         best.map(|(i, _, exact)| (i, exact))
     }
 
-    fn touch(&mut self, idx: usize) {
+    /// Greedily match a contiguous sequence of cached NoPE full-slot chunks from offset 0 of `prompt`.
+    /// Returns `Some` only when `replay_start > 0` (at least one full-attention page can be reused
+    /// zero-compute outside the trailing 1024-token SWA boundary).
+    fn match_nope_chunks(&self, prompt: &[u32]) -> Option<NopeChunkMatch> {
+        if self.chunks.is_empty() || prompt.len() <= EXT { return None; }
+        let mut off = 0usize;
+        let mut indices = Vec::new();
+        while off < prompt.len() {
+            let rem = &prompt[off..];
+            let mut best: Option<(usize, usize)> = None;
+            for (i, c) in self.chunks.iter().enumerate() {
+                let clen = c.tokens.len();
+                if clen > 0 && clen <= rem.len() && &rem[..clen] == c.tokens.as_slice() {
+                    if best.map_or(true, |(_, bl)| clen > bl) {
+                        best = Some((i, clen));
+                    }
+                }
+            }
+            let Some((ci, clen)) = best else { break };
+            indices.push(ci);
+            off += clen;
+        }
+        let replay_start = nope_replay_start(prompt.len(), off);
+        if replay_start == 0 { return None; }
+        Some(NopeChunkMatch { chunk_indices: indices, replay_start })
+    }
+
+    fn touch_prefix(&mut self, idx: usize) {
         self.clock += 1;
-        self.entries[idx].last_used = self.clock;
+        self.prefixes[idx].last_used = self.clock;
     }
 
-    fn contains_exact(&self, tokens: &[u32]) -> bool {
-        self.entries.iter().any(|e| e.tokens.as_slice() == tokens)
+    fn touch_chunk(&mut self, idx: usize) {
+        self.clock += 1;
+        self.chunks[idx].last_used = self.clock;
     }
 
-    /// Evict the least-recently-used entry (skipping `skip_idx`), preferring entries that will
-    /// actually return at least one page to the freelist (`refs == 1`). Returns true if an entry
-    /// was evicted.
-    fn evict_one_lru(&mut self, eng: &Engine, skip_idx: Option<usize>) -> bool {
-        if self.entries.is_empty() { return false; }
-        let mut best_freeing: Option<(usize, u64)> = None;
-        let mut best_any: Option<(usize, u64)> = None;
+    fn contains_exact_prefix(&self, tokens: &[u32]) -> bool {
+        self.prefixes.iter().any(|e| e.tokens.as_slice() == tokens)
+    }
+
+    fn contains_exact_chunk(&self, tokens: &[u32]) -> bool {
+        self.chunks.iter().any(|e| e.tokens.as_slice() == tokens)
+    }
+
+    /// Evict the least-recently-used cache entry across both prefix and NoPE chunk entries
+    /// (skipping protected indices), preferring entries that actually free at least one page (`refs == 1`).
+    fn evict_one_lru(&mut self, eng: &Engine, skip_prefix: Option<usize>, skip_chunks: &[usize]) -> bool {
+        if self.prefixes.is_empty() && self.chunks.is_empty() { return false; }
+        let mut best_freeing: Option<(bool, usize, u64)> = None; // (is_chunk, idx, last_used)
+        let mut best_any: Option<(bool, usize, u64)> = None;
         {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().expect("paged pool");
-            for (i, e) in self.entries.iter().enumerate() {
-                if skip_idx == Some(i) { continue; }
+            for (i, e) in self.prefixes.iter().enumerate() {
+                if skip_prefix == Some(i) { continue; }
                 let frees = e.swa_pids.iter().any(|&(_, pid)| p.pid_refs(0, pid) == 1)
                     || e.full_pids.iter().any(|&pid| p.pid_refs(1, pid) == 1);
-                if frees && best_freeing.map_or(true, |(_, t)| e.last_used < t) {
-                    best_freeing = Some((i, e.last_used));
+                if frees && best_freeing.map_or(true, |(_, _, t)| e.last_used < t) {
+                    best_freeing = Some((false, i, e.last_used));
                 }
-                if best_any.map_or(true, |(_, t)| e.last_used < t) {
-                    best_any = Some((i, e.last_used));
+                if best_any.map_or(true, |(_, _, t)| e.last_used < t) {
+                    best_any = Some((false, i, e.last_used));
+                }
+            }
+            for (i, c) in self.chunks.iter().enumerate() {
+                if skip_chunks.contains(&i) { continue; }
+                let frees = c.full_pids.iter().any(|&pid| p.pid_refs(1, pid) == 1);
+                if frees && best_freeing.map_or(true, |(_, _, t)| c.last_used < t) {
+                    best_freeing = Some((true, i, c.last_used));
+                }
+                if best_any.map_or(true, |(_, _, t)| c.last_used < t) {
+                    best_any = Some((true, i, c.last_used));
                 }
             }
         }
-        let Some((idx, _)) = best_freeing.or(best_any) else { return false };
-        let e = self.entries.swap_remove(idx);
+        let Some((is_chunk, idx, _)) = best_freeing.or(best_any) else { return false };
         let mut pg = eng.paged.borrow_mut();
         let p = pg.as_mut().expect("paged pool");
-        for &(_, pid) in &e.swa_pids { p.unpin_pid(0, pid); }
-        for &pid in &e.full_pids { p.unpin_pid(1, pid); }
+        if is_chunk {
+            let c = self.chunks.swap_remove(idx);
+            for &pid in &c.full_pids { p.unpin_pid(1, pid); }
+        } else {
+            let e = self.prefixes.swap_remove(idx);
+            for &(_, pid) in &e.swa_pids { p.unpin_pid(0, pid); }
+            for &pid in &e.full_pids { p.unpin_pid(1, pid); }
+        }
         self.evictions += 1;
         true
     }
@@ -320,12 +395,16 @@ impl PrefixCache {
     fn clear(&mut self, eng: &Engine) {
         let mut pg = eng.paged.borrow_mut();
         if let Some(p) = pg.as_mut() {
-            for e in self.entries.drain(..) {
+            for e in self.prefixes.drain(..) {
                 for &(_, pid) in &e.swa_pids { p.unpin_pid(0, pid); }
                 for &pid in &e.full_pids { p.unpin_pid(1, pid); }
             }
+            for c in self.chunks.drain(..) {
+                for &pid in &c.full_pids { p.unpin_pid(1, pid); }
+            }
         } else {
-            self.entries.clear();
+            self.prefixes.clear();
+            self.chunks.clear();
         }
     }
 }
@@ -358,15 +437,18 @@ struct ActiveSeq {
     output: Vec<u32>,
     /// Optional explicit prefix split point `P` (multiple of 32) to cache once reached.
     cache_split_at: Option<usize>,
+    /// Lower SWA key position bound when prefilling after NoPE full-slot chunk assembly (0 = disabled).
+    swa_min_kpos: usize,
 }
 
 /// Multi-stream paged serving engine with FCFS no-overcommit scheduler, packed prefill,
-/// GPU sampling, and Phase 3d refcounted prefix sharing + COW.
+/// GPU sampling, and Phase 3d `ChunkCache` (exact-prefix sharing + COW + NoPE full-slot chunks).
 pub struct PagedBatchEngine<'a> {
     pub eng: &'a Engine,
     tracker: AdmissionTracker,
     prefix_sharing: bool,
-    prefix_cache: PrefixCache,
+    chunk_reuse: bool,
+    chunk_cache: ChunkCache,
     next_id: u64,
     free_slots: VecDeque<usize>,
     queue: VecDeque<QueuedReq>,
@@ -381,7 +463,7 @@ impl<'a> Drop for PagedBatchEngine<'a> {
         for a in self.active.drain(..) {
             self.eng.reset_stream(a.slot);
         }
-        self.prefix_cache.clear(self.eng);
+        self.chunk_cache.clear(self.eng);
     }
 }
 
@@ -403,7 +485,8 @@ impl<'a> PagedBatchEngine<'a> {
             eng,
             tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap),
             prefix_sharing: true,
-            prefix_cache: PrefixCache::new(),
+            chunk_reuse: false,
+            chunk_cache: ChunkCache::new(),
             next_id: 1,
             free_slots,
             queue: VecDeque::new(),
@@ -413,7 +496,7 @@ impl<'a> PagedBatchEngine<'a> {
         }
     }
 
-    /// Enable or disable automatic Phase 3d prefix sharing & caching (default: enabled).
+    /// Enable or disable automatic Phase 3d exact-prefix sharing & caching (default: enabled).
     pub fn with_prefix_sharing(mut self, enabled: bool) -> Self {
         self.prefix_sharing = enabled;
         self
@@ -421,6 +504,18 @@ impl<'a> PagedBatchEngine<'a> {
 
     pub fn set_prefix_sharing(&mut self, enabled: bool) {
         self.prefix_sharing = enabled;
+    }
+
+    /// Enable or disable opt-in NoPE full-slot chunk reuse + bounded 1024-token SWA replay
+    /// (default: false; exact-prefix reuse stays bit-exact, while NoPE chunk reuse assembles
+    /// position-free full-attention pages for chunks > 1024 tokens behind the frontier).
+    pub fn with_chunk_reuse(mut self, enabled: bool) -> Self {
+        self.chunk_reuse = enabled;
+        self
+    }
+
+    pub fn set_chunk_reuse(&mut self, enabled: bool) {
+        self.chunk_reuse = enabled;
     }
 
     /// Enqueue a new generation request (FCFS). Rejects immediately with `Err` if the request's
@@ -463,7 +558,7 @@ impl<'a> PagedBatchEngine<'a> {
         false
     }
 
-    /// Explicitly prefill and pin a shared prefix into the `PrefixCache` (asserts `rope_dim == 0`).
+    /// Explicitly prefill and pin an exact prefix into the `ChunkCache` (asserts `rope_dim == 0`).
     /// Requires at least one free stream slot.
     pub fn pin_prefix(&mut self, tokens: &[u32]) -> Result<(), String> {
         self.eng.assert_nope("pin_prefix");
@@ -471,7 +566,7 @@ impl<'a> PagedBatchEngine<'a> {
         if tokens.len() >= self.eng.max_ctx {
             return Err(format!("prefix length {} >= max_ctx {}", tokens.len(), self.eng.max_ctx));
         }
-        if self.prefix_cache.contains_exact(tokens) { return Ok(()); }
+        if self.chunk_cache.contains_exact_prefix(tokens) { return Ok(()); }
         let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for pin_prefix".to_string())?;
         self.eng.gpu.sync();
         self.eng.reset_stream(slot);
@@ -481,7 +576,7 @@ impl<'a> PagedBatchEngine<'a> {
         while p0 < tokens.len() {
             let t = (tokens.len() - p0).min(self.eng.chunk);
             let last = p0 + t == tokens.len();
-            let seg = PackedSeg { seq: slot, p0, len: t, want_logits: last, sample: BatchSample::greedy() };
+            let seg = PackedSeg { seq: slot, p0, len: t, want_logits: last, sample: BatchSample::greedy(), swa_min_kpos: 0 };
             self.eng.prefill_packed(&[seg]).waitUntilCompleted();
             p0 += t;
         }
@@ -494,6 +589,59 @@ impl<'a> PagedBatchEngine<'a> {
         self.capture_prefix_from_slot(slot, tokens, first_logits);
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
+        Ok(())
+    }
+
+    /// Prefill a standalone page-aligned chunk (`tokens.len() % KV_BLK == 0`) and pin ONLY its
+    /// 8 NoPE full-attention pages into `ChunkCache` (zero SWA pages pinned; asserts `rope_dim == 0`).
+    /// The chunk can then be assembled at arbitrary page-aligned positions via page-table edits
+    /// when `with_chunk_reuse(true)` is enabled.
+    pub fn pin_chunk(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.eng.assert_nope("pin_chunk");
+        if tokens.is_empty() || tokens.len() % KV_BLK != 0 {
+            return Err(format!("NoPE chunk length {} must be a positive multiple of {KV_BLK}", tokens.len()));
+        }
+        if tokens.len() >= self.eng.max_ctx {
+            return Err(format!("chunk length {} >= max_ctx {}", tokens.len(), self.eng.max_ctx));
+        }
+        if self.chunk_cache.contains_exact_chunk(tokens) { return Ok(()); }
+        let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for pin_chunk".to_string())?;
+        self.eng.gpu.sync();
+        self.eng.reset_stream(slot);
+        self.eng.set_tokens_on(slot, 0, tokens);
+        self.eng.ensure_batch(tokens.len().min(self.eng.chunk));
+        let mut p0 = 0usize;
+        while p0 < tokens.len() {
+            let t = (tokens.len() - p0).min(self.eng.chunk);
+            let seg = PackedSeg { seq: slot, p0, len: t, want_logits: false, sample: BatchSample::greedy(), swa_min_kpos: 0 };
+            self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+            p0 += t;
+        }
+        self.eng.paged_finish_prefill_on(slot);
+        let n_full = tokens.len() / KV_BLK;
+        let full_pids = {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            let mut fp = Vec::with_capacity(n_full);
+            for logical in 0..n_full {
+                let idx = p.seqs[slot].full.index_of(logical);
+                assert_eq!(p.seqs[slot].full.page_of[idx], logical as i64, "missing full page {logical}");
+                let pid = p.seqs[slot].full.entries[idx];
+                p.pin_pid(1, pid);
+                fp.push(pid);
+            }
+            fp
+        };
+        // Immediately release all SWA pages and stream state — only the full-attention pages stay pinned!
+        self.eng.reset_stream(slot);
+        self.free_slots.push_back(slot);
+        self.chunk_cache.clock += 1;
+        let clk = self.chunk_cache.clock;
+        self.chunk_cache.chunks.push(NopeChunkEntry {
+            tokens: tokens.to_vec(),
+            full_pids,
+            last_used: clk,
+        });
         Ok(())
     }
 
@@ -549,8 +697,9 @@ impl<'a> PagedBatchEngine<'a> {
             prefilling: self.active.iter().filter(|a| a.state == SeqState::Prefilling).count(),
             decoding: self.active.iter().filter(|a| a.state == SeqState::Decoding).count(),
             done: self.done.len(),
-            prefix_entries: self.prefix_cache.entries.len(),
-            prefix_evictions: self.prefix_cache.evictions,
+            prefix_entries: self.chunk_cache.prefixes.len(),
+            prefix_evictions: self.chunk_cache.evictions,
+            chunk_entries: self.chunk_cache.chunks.len(),
             free_swa_pages: free_swa,
             free_full_pages: free_full,
             total_swa_pages: tot_swa,
@@ -585,12 +734,17 @@ impl<'a> PagedBatchEngine<'a> {
         let cd_pass = self.eng.loop_cd_pass.get();
         while !self.queue.is_empty() && !self.free_slots.is_empty() {
             let head = self.queue.front().unwrap();
-            let m = if self.prefix_sharing {
-                self.prefix_cache.find_match(&head.req.prompt, cd_bits, cd_pass)
+            let pm = if self.prefix_sharing {
+                self.chunk_cache.find_prefix(&head.req.prompt, cd_bits, cd_pass)
             } else { None };
-            let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = m {
-                let e = &self.prefix_cache.entries[idx];
+            let cm = if pm.is_none() && self.chunk_reuse {
+                self.chunk_cache.match_nope_chunks(&head.req.prompt)
+            } else { None };
+            let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = pm {
+                let e = &self.chunk_cache.prefixes[idx];
                 (e.swa_pids.len(), e.full_pids.len(), e.tokens.len() % KV_BLK != 0)
+            } else if let Some(ref nm) = cm {
+                (0, nm.replay_start / KV_BLK, false)
             } else { (0, 0, false) };
 
             let fits = loop {
@@ -607,9 +761,10 @@ impl<'a> PagedBatchEngine<'a> {
                 ) {
                     break true;
                 }
-                // Evict unreferenced LRU prefix cache entries before blocking FCFS admission.
-                let skip = m.map(|(idx, _)| idx);
-                if !self.prefix_cache.evict_one_lru(self.eng, skip) {
+                // Evict unreferenced LRU cache entries before blocking FCFS admission.
+                let skip_p = pm.map(|(idx, _)| idx);
+                let skip_c: &[usize] = cm.as_ref().map_or(&[], |m| &m.chunk_indices);
+                if !self.chunk_cache.evict_one_lru(self.eng, skip_p, skip_c) {
                     break false;
                 }
             };
@@ -620,13 +775,18 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.reset_stream(slot);
             self.eng.set_stream_rng(slot, q.req.seed);
 
-            // Re-check prefix match after any evictions (indices may have swap_removed).
-            let m2 = if self.prefix_sharing {
-                self.prefix_cache.find_match(&q.req.prompt, cd_bits, cd_pass)
+            // Re-check cache match after any evictions (indices may have swap_removed).
+            let pm2 = if self.prefix_sharing {
+                self.chunk_cache.find_prefix(&q.req.prompt, cd_bits, cd_pass)
+            } else { None };
+            let cm2 = if pm2.is_none() && self.chunk_reuse {
+                self.chunk_cache.match_nope_chunks(&q.req.prompt)
             } else { None };
 
-            if let Some((idx, exact)) = m2 {
+            if let Some((idx, exact)) = pm2 {
                 self.attach_cached_prefix(q, slot, idx, exact);
+            } else if let Some(nm) = cm2 {
+                self.attach_nope_chunks(q, slot, nm);
             } else {
                 self.eng.set_tokens_on(slot, 0, &q.req.prompt);
                 self.active.push(ActiveSeq {
@@ -643,17 +803,56 @@ impl<'a> PagedBatchEngine<'a> {
                     needs_cow_tail: false,
                     output: Vec::new(),
                     cache_split_at: None,
+                    swa_min_kpos: 0,
                 });
             }
             self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
         }
     }
 
+    /// Assemble position-free NoPE full-attention pages for `0..nm.replay_start` (>1024 tokens behind
+    /// the frontier, zero SWA pages) and schedule bounded SWA tail replay for `nm.replay_start..prompt.len()`.
+    fn attach_nope_chunks(&mut self, q: QueuedReq, slot: usize, nm: NopeChunkMatch) {
+        self.eng.assert_nope("NoPE chunk reuse");
+        let n_reuse_pages = nm.replay_start / KV_BLK;
+        let mut full_pids = Vec::with_capacity(n_reuse_pages);
+        for &ci in &nm.chunk_indices {
+            self.chunk_cache.touch_chunk(ci);
+            for &pid in &self.chunk_cache.chunks[ci].full_pids {
+                if full_pids.len() < n_reuse_pages {
+                    full_pids.push(pid);
+                }
+            }
+        }
+        assert_eq!(full_pids.len(), n_reuse_pages);
+        self.eng.assemble_full_pages(slot, &full_pids);
+        self.eng.set_tokens_on(slot, nm.replay_start, &q.req.prompt[nm.replay_start..]);
+        self.stats.chunk_hits += 1;
+        self.stats.chunk_reused_tokens += nm.replay_start;
+        self.stats.cached_prefix_tokens += nm.replay_start;
+        self.active.push(ActiveSeq {
+            id: q.id,
+            slot,
+            state: SeqState::Prefilling,
+            prompt: q.req.prompt,
+            max_new: q.req.max_new,
+            sample: q.req.sample,
+            seed: q.req.seed,
+            eos: q.req.eos,
+            n_past: nm.replay_start,
+            cached_prefix_tokens: nm.replay_start,
+            needs_cow_tail: false,
+            output: Vec::new(),
+            cache_split_at: None,
+            swa_min_kpos: nm.replay_start,
+        });
+    }
+
     fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_idx: usize, exact: bool) {
         self.eng.assert_nope("prefix cache reuse");
-        self.prefix_cache.touch(cache_idx);
+        self.chunk_cache.touch_prefix(cache_idx);
         let (plen, full_pids, swa_pids, cs_seam, first_logits) = {
-            let e = &self.prefix_cache.entries[cache_idx];
+            let e = &self.chunk_cache.prefixes[cache_idx];
             (
                 e.tokens.len(),
                 e.full_pids.clone(),
@@ -708,6 +907,7 @@ impl<'a> PagedBatchEngine<'a> {
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
+                swa_min_kpos: 0,
             };
             self.stats.gen_tokens += 1;
             let hit_eos = seq.eos == Some(first_tok);
@@ -740,14 +940,15 @@ impl<'a> PagedBatchEngine<'a> {
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
+                swa_min_kpos: 0,
             });
         }
     }
 
     /// Snapshot and pin `slot`'s full-attention pages, live SWA window pages, and 48-slot conv seam
-    /// at its current `n_pos == tokens.len()` into `PrefixCache`.
+    /// at its current `n_pos == tokens.len()` into `ChunkCache` (exact-prefix entry).
     fn capture_prefix_from_slot(&mut self, slot: usize, tokens: &[u32], first_logits: Option<(Vec<f32>, u32, usize)>) {
-        if tokens.is_empty() || self.prefix_cache.contains_exact(tokens) { return; }
+        if tokens.is_empty() || self.chunk_cache.contains_exact_prefix(tokens) { return; }
         let plen = tokens.len();
         let (full_pids, swa_pids) = {
             let mut pg = self.eng.paged.borrow_mut();
@@ -772,9 +973,9 @@ impl<'a> PagedBatchEngine<'a> {
             (fp, sp)
         };
         let cs_seam = self.eng.snapshot_stream_cs(slot);
-        self.prefix_cache.clock += 1;
-        let clk = self.prefix_cache.clock;
-        self.prefix_cache.entries.push(PrefixEntry {
+        self.chunk_cache.clock += 1;
+        let clk = self.chunk_cache.clock;
+        self.chunk_cache.prefixes.push(PrefixEntry {
             tokens: tokens.to_vec(),
             full_pids,
             swa_pids,
@@ -805,7 +1006,7 @@ impl<'a> PagedBatchEngine<'a> {
             for p_b in others {
                 let lcp = p_a.iter().zip(p_b).take_while(|(x, y)| x == y).count();
                 let aligned = (lcp.min(p_a.len().saturating_sub(1)) / KV_BLK) * KV_BLK;
-                if aligned >= KV_BLK && !self.prefix_cache.contains_exact(&p_a[..aligned]) {
+                if aligned >= KV_BLK && !self.chunk_cache.contains_exact_prefix(&p_a[..aligned]) {
                     if best.map_or(true, |(_, bl)| aligned > bl) {
                         best = Some((ai, aligned));
                     }
@@ -816,7 +1017,7 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// Before running a prefill chunk, check if any fresh (`n_past == 0`) active sequence can now
-    /// attach a newly-cached prefix from `PrefixCache`.
+    /// attach a newly-cached prefix from `ChunkCache`.
     fn try_attach_fresh_active_prefixes(&mut self) {
         if !self.prefix_sharing { return; }
         let cd_bits = self.eng.loop_cd.get().to_bits();
@@ -824,7 +1025,7 @@ impl<'a> PagedBatchEngine<'a> {
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].state == SeqState::Prefilling && self.active[i].n_past == 0 {
-                if let Some((cidx, exact)) = self.prefix_cache.find_match(&self.active[i].prompt, cd_bits, cd_pass) {
+                if let Some((cidx, exact)) = self.chunk_cache.find_prefix(&self.active[i].prompt, cd_bits, cd_pass) {
                     let a = self.active.remove(i);
                     let q = QueuedReq {
                         id: a.id,
@@ -865,6 +1066,7 @@ impl<'a> PagedBatchEngine<'a> {
             let take = aligned.min(self.eng.chunk);
             segs.push(PackedSeg {
                 seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
+                swa_min_kpos: a.swa_min_kpos,
             });
             active_indices.push(ai);
             if a.n_past + take == aligned {
@@ -883,6 +1085,7 @@ impl<'a> PagedBatchEngine<'a> {
                 segs.push(PackedSeg {
                     seq: a.slot, p0: a.n_past, len: take,
                     want_logits: finishes_prompt, sample: a.sample,
+                    swa_min_kpos: a.swa_min_kpos,
                 });
                 active_indices.push(i);
                 if a.cache_split_at == Some(a.n_past + take) {
@@ -927,7 +1130,7 @@ impl<'a> PagedBatchEngine<'a> {
             if seg.want_logits {
                 self.eng.paged_finish_prefill_on(a.slot);
                 let first_tok = self.eng.token_at_on(a.slot, a.n_past);
-                if self.prefix_sharing && a.prompt.len() >= KV_BLK {
+                if self.prefix_sharing && a.swa_min_kpos == 0 && a.prompt.len() >= KV_BLK {
                     let fl = captured_logits.as_ref().and_then(|v| v[si].clone()).map(|lg| (lg, cd_bits, cd_pass));
                     cache_captures.push((a.slot, a.prompt.clone(), fl));
                 }
@@ -1224,10 +1427,11 @@ fn handle_http_conn(
     if method == "GET" && path == "/stats" {
         let s = shared.0.lock().unwrap().stats;
         let body = format!(
-            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{}}}\n",
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{}}}\n",
             s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
             s.prompt_tokens, s.cached_prefix_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
             s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
+            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens,
             s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
             s.reserved_swa_pages, s.reserved_full_pages
         );
@@ -1534,5 +1738,38 @@ mod tests {
         let r2 = simulate(0xdeadbeef);
         assert_eq!(r1, r2, "scheduler must be 100% deterministic");
         assert!(r1.2 <= 1, "at most 1 prefill chunk between decode steps, saw {}", r1.2);
+    }
+
+    #[test]
+    fn chunk_cache_nope_match_and_replay_boundary() {
+        // Boundary math: only pages strictly > EXT (1024) behind prompt_len are reused without SWA.
+        assert_eq!(nope_replay_start(512, 512), 0);
+        assert_eq!(nope_replay_start(1024, 1024), 0);
+        assert_eq!(nope_replay_start(1055, 1024), 0); // 1055 - 1024 = 31 < 32
+        assert_eq!(nope_replay_start(1056, 1024), 32); // 1 full page reused, 1024 replayed
+        assert_eq!(nope_replay_start(1280, 256), 256); // entire 256-tok chunk reused, 1024-tok suffix replayed
+        assert_eq!(nope_replay_start(1280, 128), 128); // capped by matched_chunk_tokens
+        assert_eq!(nope_replay_start(1536, 1152), 512); // 512 reused (16 full pages), 1024 replayed
+
+        // Multi-chunk greedy matching with arbitrary chunk order ([B, A] + suffix).
+        let mut cc = ChunkCache::new();
+        let a: Vec<u32> = (0..256).map(|i| 1000 + i).collect();
+        let b: Vec<u32> = (0..128).map(|i| 2000 + i).collect();
+        cc.chunks.push(NopeChunkEntry { tokens: a.clone(), full_pids: (10..18).collect(), last_used: 1 });
+        cc.chunks.push(NopeChunkEntry { tokens: b.clone(), full_pids: (20..24).collect(), last_used: 2 });
+
+        // Prompt <= EXT -> None (no page sits outside the 1024-token SWA window).
+        let mut short = b.clone();
+        short.extend_from_slice(&a);
+        assert!(cc.match_nope_chunks(&short).is_none());
+
+        // Prompt [B (128), A (256), suffix (1024)] = 1408 tokens -> matches B + A = 384 tokens!
+        // frontier_lo = (1408 - 1024)/32*32 = 384 -> all 384 tokens (12 full pages) reused!
+        let mut long = b.clone();
+        long.extend_from_slice(&a);
+        long.extend((0..1024).map(|i| 3000 + i));
+        let m = cc.match_nope_chunks(&long).expect("should match [B, A]");
+        assert_eq!(m.chunk_indices, vec![1, 0]);
+        assert_eq!(m.replay_start, 384);
     }
 }

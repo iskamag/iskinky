@@ -213,12 +213,13 @@ extern "C" __global__ void k_attn_b_packed(
 
     const uint * qt = META + pa.qtiles_off + blockIdx.x * 4;
     const uint seq = qt[0], t0 = qt[1], pfirst = qt[2], nq = qt[3];
+    const uint min_kpos = (pa.a.window > 0 && pa.pad0 != 0) ? META[pa.pad0 + blockIdx.x] : 0;
     PagedBRow pb;
     pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    k_attn_b_h_tile(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb);
+    k_attn_b_h_tile(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
 // ------------------------------------------------------------------------------------------------
