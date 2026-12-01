@@ -321,8 +321,8 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
 // Prefill: full-attention slots write and read their pages directly (the sliding-window slots keep the
 // dense window ring + scratch path, and commit their final window to pages after each chunk).
 
-struct PagedPrepArgs { KvPrepArgs a; uint n_pages, slot, pt_wrap, pad; };
-struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, pad; };
+struct PagedPrepArgs { KvPrepArgs a; uint n_pages, slot, pt_wrap, flags; };
+struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; };
 
 // at_stage's paged row (declared in src/hip_attn.hip): page table index -> pool row of key position p
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which) {
@@ -382,21 +382,23 @@ __device__ __forceinline__ void k_kvprep_paged_b_impl(const uchar * PB, float * 
         else A[a.qp_off + t * (NH * HD) + (g * 3 + h) * HD + tid] = q[h] * f;
     }
     if (tid < 48) A[a.rp_off + t * (NH * NREL) + (g * 3 + tid / 16) * NREL + tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
-    const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
-    const float k = kv[0] * kf, v = kv[1] * vf;
-    const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
-    const uint pid = pt[pg_index(page, pa.pt_wrap)];
-    const ulong base = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    if ((pa.flags & 1u) == 0u) {
+        const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
+        const float k = kv[0] * kf, v = kv[1] * vf;
+        const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+        const uint pid = pt[pg_index(page, pa.pt_wrap)];
+        const ulong base = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
 #ifdef KV8
-    // the same code, scale and quantisation as k_kvprep_b's row (src/kernels.hip)
-    const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
-    const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
-    KV[base + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
-    KV[base + NKV * (KV_PAGE * HD) + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
+        // the same code, scale and quantisation as k_kvprep_b's row (src/kernels.hip)
+        const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+        const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+        KV[base + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
+        KV[base + NKV * (KV_PAGE * HD) + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
 #else
-    KV[base + tid] = h16(k);
-    KV[base + NKV * (KV_PAGE * HD) + tid] = h16(v);
+        KV[base + tid] = h16(k);
+        KV[base + NKV * (KV_PAGE * HD) + tid] = h16(v);
 #endif
+    }
 }
 
 extern "C" __global__ void k_kvprep_paged_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
@@ -419,7 +421,7 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
-    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap; pb.min_kpos = pa.min_kpos;
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_h_body(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb);
 }
@@ -506,6 +508,33 @@ extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __
     unsigned char * b = BAK + (ulong) a.dst[e] + (ulong) g * (HD * sizeof(kv_t));
     for (uint i = threadIdx.x; i < HD * sizeof(kv_t); i += blockDim.x)
         if (a.dir) p[i] = b[i]; else b[i] = p[i];     // dir 1: restore, dir 0: save (Engine::kv_row_bak)
+}
+
+// ------------------------------------------------------------------------------------------------
+// SCR / NoPE arbitrary chunk relocation: copy `n` raw K/V rows (fp16 or kv8, never re-quantised)
+// from logical positions [src_pos0, src_pos0 + n) through src_pt (slot 8) to [dst_pos0, dst_pos0 + n)
+// through dst_pt (slot 9), across all `n_slots` of the kind in pool `P` (slot 3).
+// Source and destination pids for any written page must be disjoint (guaranteed by the planner).
+// grid = (n, NKV, n_slots), block = HD (128).
+struct PageRelocArgs { uint n, src_pos0, dst_pos0, n_pages, src_wrap, dst_wrap, n_slots, pad; };
+
+extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8, void * __b9) {
+    kv_t * P = (kv_t *) __b3;
+    const PageRelocArgs & a = *(const PageRelocArgs *) __b5;
+    const uint * src_pt = (const uint *) __b8;
+    const uint * dst_pt = (const uint *) __b9;
+    const uint i = blockIdx.x, g = blockIdx.y, slot = blockIdx.z, tid = threadIdx.x;
+    if (i >= a.n || slot >= a.n_slots || tid >= HD) return;
+    const uint sp = a.src_pos0 + i, dp = a.dst_pos0 + i;
+    const uint spid = src_pt[pg_index(sp / KV_PAGE, a.src_wrap)], soff = sp % KV_PAGE;
+    const uint dpid = dst_pt[pg_index(dp / KV_PAGE, a.dst_wrap)], doff = dp % KV_PAGE;
+    #pragma unroll
+    for (uint which = 0; which < 2; which++) {
+        const ulong s = (((ulong) slot * a.n_pages + spid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) soff * HD + tid;
+        const ulong d = (((ulong) slot * a.n_pages + dpid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) doff * HD + tid;
+        P[d] = P[s];
+    }
 }
 
 #endif

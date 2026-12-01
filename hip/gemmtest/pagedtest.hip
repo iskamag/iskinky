@@ -590,6 +590,148 @@ static bool test_cs() {
     return report("CS snapshot and restore is byte-exact", memcmp(cs.data(), orig.data(), n * 4) == 0);
 }
 
+// ------------------------------------------------------------------------------------------------
+// SCR / bounded replay primitives: k_page_reloc_rows (raw unaligned row relocation across pages),
+// k_kvprep_paged_b skip_kv_write (flags = 1), and k_attn_b_paged min_kpos floor.
+static bool test_scr_reloc_and_replay() {
+    printf("SCR row relocation and bounded-replay kernel flags\n");
+    bool ok = true;
+    const uint n_slots = 3, n_pages = 16;
+    const size_t pool_elems = (size_t) n_slots * n_pages * 2 * NKV * 32 * HD;
+    std::vector<kv_t> pool(pool_elems, (kv_t) 0);
+    // Fill source pages (pids 0..4 -> logical pages 0..4, positions 0..128) with deterministic bytes
+    for (uint s = 0; s < n_slots; s++) for (uint p = 0; p < 4; p++)
+        for (uint wg = 0; wg < 2 * NKV; wg++) for (uint off = 0; off < 32; off++) {
+            kv_t * row = pool.data() + (((size_t) s * n_pages + p) * 2 * NKV + wg) * (32 * HD) + (size_t) off * HD;
+            for (uint d = 0; d < HD; d++) {
+#ifdef KV8
+                row[d] = (kv_t) ((int) ((s * 31 + p * 17 + wg * 7 + off * 3 + d) % 251) - 125);
+#else
+                row[d] = h16(frnd());
+#endif
+            }
+        }
+    // Relocate 75 rows from src_pos0=19 (spans pages 0,1,2) -> dst_pos0=45 (spans pages 1,2,3)
+    // using disjoint destination pids 8..12.
+    std::vector<uint> src_pt(8, 0xffffffffu), dst_pt(8, 0xffffffffu);
+    for (uint p = 0; p < 4; p++) src_pt[p] = p;
+    for (uint p = 0; p < 5; p++) dst_pt[p] = 8 + p;
+    void * P = dev_alloc(pool.size() * sizeof(kv_t));
+    void * SPT = dev_alloc(src_pt.size() * 4), * DPT = dev_alloc(dst_pt.size() * 4);
+    hipMemcpy(P, pool.data(), pool.size() * sizeof(kv_t), hipMemcpyHostToDevice);
+    hipMemcpy(SPT, src_pt.data(), src_pt.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(DPT, dst_pt.data(), dst_pt.size() * 4, hipMemcpyHostToDevice);
+    PageRelocArgs ra{};
+    ra.n = 75; ra.src_pos0 = 19; ra.dst_pos0 = 45; ra.n_pages = n_pages;
+    ra.src_wrap = 0; ra.dst_wrap = 0; ra.n_slots = n_slots;
+    void * rargs = dev_alloc(sizeof ra);
+    hipMemcpy(rargs, &ra, sizeof ra, hipMemcpyHostToDevice);
+    void * zero = nullptr;
+    void * args[10] = {&zero, &zero, &zero, &P, &zero, &rargs, &zero, &zero, &SPT, &DPT};
+    hipModuleLaunchKernel(fn((const void *) k_page_reloc_rows), ra.n, NKV, n_slots, HD, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) {
+        printf("  k_page_reloc_rows error: %s\n", hipGetErrorString(hipGetLastError()));
+        return false;
+    }
+    std::vector<kv_t> got(pool.size());
+    hipMemcpy(got.data(), P, got.size() * sizeof(kv_t), hipMemcpyDeviceToHost);
+    bool reloc_ok = true;
+    for (uint s = 0; s < n_slots; s++) for (uint i = 0; i < ra.n; i++) {
+        const uint sp = ra.src_pos0 + i, dp = ra.dst_pos0 + i;
+        const uint spid = src_pt[sp / 32], soff = sp % 32;
+        const uint dpid = dst_pt[dp / 32], doff = dp % 32;
+        for (uint which = 0; which < 2; which++) for (uint g = 0; g < NKV; g++) {
+            const kv_t * src = pool.data() + (((size_t) s * n_pages + spid) * 2 * NKV + which * NKV + g) * (32 * HD) + (size_t) soff * HD;
+            const kv_t * dst = got.data() + (((size_t) s * n_pages + dpid) * 2 * NKV + which * NKV + g) * (32 * HD) + (size_t) doff * HD;
+            if (memcmp(src, dst, HD * sizeof(kv_t)) != 0) reloc_ok = false;
+        }
+    }
+    ok &= report("k_page_reloc_rows unaligned multi-page copy is byte-exact", reloc_ok);
+
+    // k_kvprep_paged_b with flags = 1 (skip_kv_write) must leave KV untouched while matching Q/R
+    const uint T = 16, p0 = 64;
+    const uint pb_floats = NH * HD + NH * NREL + 2 * NKV * HD * 4 + EXT * NREL;
+    std::vector<float> pb_h(pb_floats);
+    for (float & x : pb_h) x = 0.25f * frnd();
+    const uint a_q = 0, a_k = a_q + T * NH * HD, a_v = a_k + T * NKV * HD, a_r = a_v + T * NKV * HD;
+    const uint a_qp0 = a_r + T * NH * NREL, a_rp0 = a_qp0 + T * NH * HD;
+    const uint a_qp1 = a_rp0 + T * NH * NREL, a_rp1 = a_qp1 + T * NH * HD;
+    const uint a_sink = a_rp1 + T * NH * NREL, a_gate = a_sink + T * NH;
+    const uint a_out0 = a_gate + T * NH * HD, a_out1 = a_out0 + T * NH * HD;
+    const uint a_tot = a_out1 + T * NH * HD;
+    std::vector<float> ah(a_tot, 0.0f), csh(2 * NKV * HD * 3, 0.0f);
+    for (uint i = 0; i < a_qp0; i++) ah[i] = 0.5f * frnd();
+    for (uint i = a_sink; i < a_out0; i++) ah[i] = 0.5f * frnd();
+    for (float & x : csh) x = 0.5f * frnd();
+    void * PB = dev_alloc(pb_h.size() * 4), * A = dev_alloc(a_tot * 4), * CS = dev_alloc(csh.size() * 4);
+    hipMemcpy(PB, pb_h.data(), pb_h.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(A, ah.data(), a_tot * 4, hipMemcpyHostToDevice);
+    hipMemcpy(CS, csh.data(), csh.size() * 4, hipMemcpyHostToDevice);
+    KvPrepArgs ka{};
+    ka.T = T; ka.p0 = p0; ka.q_off = a_q; ka.k_off = a_k; ka.v_off = a_v; ka.r_off = a_r;
+    ka.kdyn_off = -1; ka.vdyn_off = -1; ka.qp_off = a_qp0; ka.rp_off = a_rp0;
+    ka.qclip_w = 0; ka.relclip_w = NH * HD * 4;
+    ka.kconv_w = (NH * HD + NH * NREL) * 4; ka.vconv_w = (NH * HD + NH * NREL + NKV * HD * 4) * 4;
+    ka.log_alpha = 0.1f; ka.log_floor = 128.0f; ka.is_full = 1;
+    // Sentinel pattern in page 2 (pid 2) before skip_kv_write
+    std::vector<kv_t> before(pool.size());
+    hipMemcpy(before.data(), P, before.size() * sizeof(kv_t), hipMemcpyDeviceToHost);
+    PagedPrepArgs ppa{}; ppa.a = ka; ppa.n_pages = n_pages; ppa.slot = 0; ppa.pt_wrap = 0; ppa.flags = 1;
+    void * ppargs = dev_alloc(sizeof ppa);
+    hipMemcpy(ppargs, &ppa, sizeof ppa, hipMemcpyHostToDevice);
+    void * ka0[9] = {&zero, &PB, &A, &P, &CS, &ppargs, &zero, &zero, &SPT};
+    hipModuleLaunchKernel(fn((const void *) k_kvprep_paged_b), T, NKV, 1, 128, 1, 1, 0, nullptr, ka0, nullptr);
+    hipDeviceSynchronize();
+    std::vector<kv_t> after(pool.size());
+    hipMemcpy(after.data(), P, after.size() * sizeof(kv_t), hipMemcpyDeviceToHost);
+    ok &= report("k_kvprep_paged_b flags=1 (skip_kv_write) preserves KV bytes",
+                 memcmp(before.data(), after.data(), before.size() * sizeof(kv_t)) == 0);
+    // Run again with flags=0 into a_qp1/a_rp1 and confirm Q/R are bit-identical
+    ppa.a.qp_off = a_qp1; ppa.a.rp_off = a_rp1; ppa.flags = 0;
+    hipMemcpy(ppargs, &ppa, sizeof ppa, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_kvprep_paged_b), T, NKV, 1, 128, 1, 1, 0, nullptr, ka0, nullptr);
+    hipDeviceSynchronize();
+    hipMemcpy(ah.data(), A, a_tot * 4, hipMemcpyDeviceToHost);
+    const bool qr_eq = memcmp(&ah[a_qp0], &ah[a_qp1], T * NH * HD * 4) == 0 &&
+                       memcmp(&ah[a_rp0], &ah[a_rp1], T * NH * NREL * 4) == 0;
+    ok &= report("k_kvprep_paged_b skip_kv_write produces bit-identical Q/R", qr_eq);
+
+    // k_attn_b_paged min_kpos: page 0 & 1 unmapped (0xffffffff) in bad_pt; min_kpos = 64 must not touch them
+    std::vector<uint> bad_pt = src_pt;
+    bad_pt[0] = 0xffffffffu; bad_pt[1] = 0xffffffffu;
+    void * BPT = dev_alloc(bad_pt.size() * 4);
+    hipMemcpy(BPT, bad_pt.data(), bad_pt.size() * 4, hipMemcpyHostToDevice);
+    AttnBArgs ba{};
+    ba.T = T; ba.p0 = p0; ba.window = EXT; ba.qp_off = a_qp0; ba.rp_off = a_rp0;
+    ba.sink_off = a_sink; ba.gate_off = a_gate; ba.out_off = a_out0;
+    ba.relbias_w = (NH * HD + NH * NREL + 2 * NKV * HD * 4) * 4;
+    PagedBAttnArgs bpa{}; bpa.a = ba; bpa.n_pages = n_pages; bpa.slot = 0; bpa.pt_wrap = 0; bpa.min_kpos = p0;
+    void * bpargs = dev_alloc(sizeof bpa);
+    hipMemcpy(bpargs, &bpa, sizeof bpa, hipMemcpyHostToDevice);
+    void * aa0[9] = {&zero, &PB, &A, &P, &zero, &bpargs, &zero, &zero, &BPT};
+    hipModuleLaunchKernel(fn((const void *) k_attn_b_paged), (T + 7) / 8, NKV, 1, 128, 1, 1, 0, nullptr, aa0, nullptr);
+    // Compare against a shifted-to-0 reference where page 0 holds the same keys (p0=0, min_kpos=0)
+    std::vector<uint> ref_pt(8, 0xffffffffu);
+    ref_pt[0] = src_pt[2];
+    void * RPT = dev_alloc(ref_pt.size() * 4);
+    hipMemcpy(RPT, ref_pt.data(), ref_pt.size() * 4, hipMemcpyHostToDevice);
+    bpa.a.p0 = 0; bpa.a.out_off = a_out1; bpa.min_kpos = 0;
+    hipMemcpy(bpargs, &bpa, sizeof bpa, hipMemcpyHostToDevice);
+    void * aa1[9] = {&zero, &PB, &A, &P, &zero, &bpargs, &zero, &zero, &RPT};
+    hipModuleLaunchKernel(fn((const void *) k_attn_b_paged), (T + 7) / 8, NKV, 1, 128, 1, 1, 0, nullptr, aa1, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) {
+        printf("  k_attn_b_paged min_kpos error: %s\n", hipGetErrorString(hipGetLastError()));
+        return false;
+    }
+    hipMemcpy(ah.data(), A, a_tot * 4, hipMemcpyDeviceToHost);
+    ok &= report("k_attn_b_paged min_kpos clamps keys cleanly (bit-identical to p0=0)",
+                 memcmp(&ah[a_out0], &ah[a_out1], T * NH * HD * 4) == 0);
+
+    hipFree(P); hipFree(SPT); hipFree(DPT); hipFree(rargs);
+    hipFree(PB); hipFree(A); hipFree(CS); hipFree(ppargs); hipFree(BPT); hipFree(RPT); hipFree(bpargs);
+    return ok;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -626,6 +768,8 @@ int main() {
     ok &= test_io();
     printf("\n");
     ok &= test_cs();
+    printf("\n");
+    ok &= test_scr_reloc_and_replay();
 #ifdef KV8
     printf("\n");
     ok &= test_kv8_copy();

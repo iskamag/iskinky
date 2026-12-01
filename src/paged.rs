@@ -23,8 +23,17 @@ pub fn swa_pages(chunk: usize) -> usize { SWA_PAGES + chunk.div_ceil(KV_BLK) }
 /// first/last logical page a prefill chunk's queries read: full attention from its first position,
 /// sliding-window from the oldest key of the first query's window
 pub fn prefill_range(kind: usize, p0: usize, t: usize) -> (usize, usize) {
+    prefill_range_from(kind, p0, t, 0)
+}
+/// `prefill_range` with an optional key-position floor `min_kpos` (used during SWA bounded replay
+/// so unpopulated pages before `min_kpos` are never allocated or read).
+pub fn prefill_range_from(kind: usize, p0: usize, t: usize, min_kpos: usize) -> (usize, usize) {
     let end = p0 + t;
-    let lo = if kind == 0 { (p0 + 1).saturating_sub(EXT) / KV_BLK } else { p0 / KV_BLK };
+    let lo = if kind == 0 {
+        (p0 + 1).saturating_sub(EXT).max(min_kpos) / KV_BLK
+    } else {
+        p0 / KV_BLK
+    };
     (lo, (end - 1) / KV_BLK)
 }
 pub const SWA_SLOTS: usize = 40;
@@ -278,7 +287,10 @@ impl PagedKv {
 
     /// pages of a prefill chunk's read range that are not mapped yet
     pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
-        let (lo, hi) = prefill_range(kind, p0, t);
+        self.prefill_need_from(seq, kind, p0, t, 0)
+    }
+    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> usize {
+        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
         (lo..=hi).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
     }
@@ -307,7 +319,10 @@ impl PagedKv {
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
     /// maps — its rows are then appended into the existing page.
     pub fn prepare_prefill(&mut self, seq: usize, kind: usize, p0: usize, t: usize) {
-        let (lo, hi) = prefill_range(kind, p0, t);
+        self.prepare_prefill_from(seq, kind, p0, t, 0);
+    }
+    pub fn prepare_prefill_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) {
+        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
         for page in lo..=hi {
             let idx = self.table(seq, kind).index_of(page);
             let old = self.table(seq, kind).page_of[idx];

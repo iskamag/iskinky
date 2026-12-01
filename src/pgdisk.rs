@@ -102,6 +102,168 @@ pub fn file_len(n_pages_max: usize, page_bytes: usize, n_slots: usize) -> u64 {
     file_off(n_pages_max, page_bytes, n_slots, 0)
 }
 
+/// Alignment for direct / page-aligned disk I/O (4 KiB matches Linux block & page size;
+/// both fp16 128 KiB and kv8 64 KiB page blocks are exact multiples of this).
+pub const DISK_ALIGN: usize = 4096;
+
+pub fn align_up(v: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (v + align - 1) & !(align - 1)
+}
+
+pub fn align_up_u64(v: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (v + align - 1) & !(align - 1)
+}
+
+/// Drop `[off, off + len)` (`len == 0` -> whole file) from the OS page cache on Linux.
+/// Replaces the broken macOS `F_NOCACHE` (`0 == F_DUPFD` on Linux!) fcntl.
+pub fn advise_dontneed(file: &std::fs::File, off: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(
+                file.as_raw_fd(),
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, off, len);
+    }
+}
+
+/// Hint sequential read-ahead on Linux when streaming persisted pages back from disk.
+pub fn advise_sequential(file: &std::fs::File, off: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(
+                file.as_raw_fd(),
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_SEQUENTIAL,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, off, len);
+    }
+}
+
+/// Open a temporary uncached K/V tier file (unlinked immediately so it lives as long as the process).
+/// Uses `F_NOCACHE` on macOS and `posix_fadvise(POSIX_FADV_DONTNEED)` on Linux (avoiding the
+/// `F_NOCACHE == 0 == F_DUPFD` bug on Linux).
+pub fn open_temp_uncached(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::fcntl(file.as_raw_fd(), crate::hip::F_NOCACHE, 1);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        advise_dontneed(&file, 0, 0);
+    }
+    let _ = std::fs::remove_file(path);
+    Ok(file)
+}
+
+/// Open a persistent cache file for reading. On Linux with `direct = true`, tries `O_DIRECT` first
+/// and falls back cleanly to buffered + `posix_fadvise` if the filesystem rejects `O_DIRECT`
+/// (e.g. tmpfs / overlayfs). Returns `(file, using_direct_io)`.
+pub fn open_persistent_read(path: &std::path::Path, direct: bool) -> std::io::Result<(std::fs::File, bool)> {
+    #[cfg(target_os = "linux")]
+    if direct {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
+            Ok(f) => return Ok((f, true)),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let f = std::fs::OpenOptions::new().read(true).open(path)?;
+    #[cfg(target_os = "macos")]
+    if direct {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(f.as_raw_fd(), crate::hip::F_NOCACHE, 1); }
+    }
+    advise_sequential(&f, 0, 0);
+    Ok((f, false))
+}
+
+/// Open a persistent cache file for creating/writing. Same `O_DIRECT` + graceful fallback as
+/// `open_persistent_read`. Returns `(file, using_direct_io)`.
+pub fn open_persistent_write(path: &std::path::Path, direct: bool) -> std::io::Result<(std::fs::File, bool)> {
+    #[cfg(target_os = "linux")]
+    if direct {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+        {
+            Ok(f) => return Ok((f, true)),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+    #[cfg(target_os = "macos")]
+    if direct {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(f.as_raw_fd(), crate::hip::F_NOCACHE, 1); }
+    }
+    Ok((f, false))
+}
+
+/// A `DISK_ALIGN`-aligned byte buffer for `O_DIRECT` file reads and writes.
+pub struct AlignedBuf {
+    ptr: *mut u8,
+    len: usize,
+    layout: std::alloc::Layout,
+}
+
+impl AlignedBuf {
+    pub fn zeroed(len: usize) -> AlignedBuf {
+        let alloc_len = align_up(len.max(DISK_ALIGN), DISK_ALIGN);
+        let layout = std::alloc::Layout::from_size_align(alloc_len, DISK_ALIGN).expect("aligned layout");
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "AlignedBuf allocation failed ({alloc_len} bytes)");
+        AlignedBuf { ptr, len: alloc_len, layout }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        unsafe { std::alloc::dealloc(self.ptr, self.layout); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +428,40 @@ mod tests {
             assert_eq!(free.live(), last + 1 - res);
         }
         assert_eq!(free.live(), hold, "the frontier keeps exactly `hold` pages");
+    }
+
+    #[test]
+    fn alignment_and_aligned_buf_are_4k_aligned() {
+        assert_eq!(align_up(0, DISK_ALIGN), 0);
+        assert_eq!(align_up(1, DISK_ALIGN), DISK_ALIGN);
+        assert_eq!(align_up(4096, DISK_ALIGN), 4096);
+        assert_eq!(align_up(4097, DISK_ALIGN), 8192);
+        assert_eq!(align_up_u64(65536, DISK_ALIGN as u64), 65536);
+        let ab = AlignedBuf::zeroed(100);
+        assert_eq!(ab.len(), DISK_ALIGN);
+        assert_eq!((ab.as_slice().as_ptr() as usize) % DISK_ALIGN, 0);
+        assert!(ab.as_slice().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn persistent_open_round_trips_aligned_io() {
+        use std::os::unix::fs::FileExt;
+        let path = std::env::temp_dir().join(format!("inkling-pgdisk-test-{}.bin", std::process::id()));
+        let mut wbuf = AlignedBuf::zeroed(DISK_ALIGN);
+        for (i, b) in wbuf.as_mut_slice().iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+        }
+        {
+            let (f, _direct) = open_persistent_write(&path, true).expect("open_persistent_write");
+            f.write_all_at(wbuf.as_slice(), 0).expect("write aligned");
+            advise_dontneed(&f, 0, DISK_ALIGN as u64);
+        }
+        {
+            let (f, _direct) = open_persistent_read(&path, true).expect("open_persistent_read");
+            let mut rbuf = AlignedBuf::zeroed(DISK_ALIGN);
+            f.read_exact_at(rbuf.as_mut_slice(), 0).expect("read aligned");
+            assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

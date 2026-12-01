@@ -47,8 +47,9 @@ __device__ __forceinline__ float at_fdot2(v2h a, v2h b, float c) { return __buil
 __device__ __forceinline__ v2h at_pair(const int4 u, int i) { return *(const v2h *) (((const uint *) &u) + i); }
 
 // Paged prefill attention (full-attention slots): the row lookup is defined in src/hip_paged.hip,
-// which is included after this file. `wrap` is 0 for a full-attention table.
-struct PagedBRow { const uint * pt; uint n_pages, slot, wrap; };
+// which is included after this file. `wrap` is 0 for a full-attention table. `min_kpos` clamps the
+// oldest key position attended to (0 on normal prefill; r0 during SWA bounded replay).
+struct PagedBRow { const uint * pt; uint n_pages, slot, wrap, min_kpos; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which);
 
 // one 16-byte unit of K and V: 8 halves of key row `p`
@@ -112,7 +113,9 @@ __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1), r0 = rg * 3;
     at_load(S, A, a, g, t0, nq, tid);
     const uint plast = a.p0 + t0 + nq - 1, pfirst = a.p0 + t0, qp = pfirst + rg;
-    const uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
+    const uint kfloor = pb ? pb->min_kpos : 0u;
+    uint kstart = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
+    if (kstart < kfloor) kstart = kfloor;
     const float * relb = (const float *) (PB + a.relbias_w);
     float o[3][8], m[3], l[3];
     #pragma unroll
@@ -151,7 +154,7 @@ __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_
             #pragma unroll
             for (int c = 0; c < 2; c++) {
                 const uint kpg = kc + kp + 16 * c;
-                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (a.window == 0 || qp - kpg < a.window);
+                const bool ok = (kp + 16 * c < nk) && (rg < nq) && (kpg <= qp) && (kpg >= kfloor) && (a.window == 0 || qp - kpg < a.window);
                 float acc = s[h][c];
                 const uint dist = qp - kpg;
                 if (ok && dist < EXT) {
