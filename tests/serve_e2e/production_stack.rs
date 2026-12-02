@@ -343,6 +343,88 @@ fn production_stack_unified_e2e() {
 
     let _ = std::fs::remove_file(&ikv_path);
 
+    // 3e. Exercise ALL new QUALIA02 v2 levers (GAIN, PB, RouterLogit, CtrlLatent, AttnGatePre,
+    //     MixIn, RouteSoft/CtrlProbe/ResProbe gates, CTRLSCALE, LowRank, LogitBias) and verify
+    //     GPU <-> CpuDecoder parity + zero page leaks!
+    {
+        use inkling::qualia::*;
+        let v2_path = std::env::temp_dir().join(format!("inkling_v2_levers_{}.q2", std::process::id()));
+        let qv2 = QualiaFile {
+            ternary: vec![
+                TernaryEdit { layer: 12, target: TernaryTarget::CtrlGain, expert: 3, index: 5, op: TernaryOp::Flip },
+            ],
+            gains: vec![
+                GainEdit { layer: 10, target: TernaryTarget::AttnK, expert: 0, index: 3, scale_f16: inkling::kvrec::f32_to_f16_bits(0.75) },
+            ],
+            biases: vec![
+                BiasEdit { layer: 15, pass_mask: 0x04, target: BiasTarget::RouterLogit, flags: 0, gate_id: NO_GATE, scale: 1.0, data: vec![-0.05; 128] },
+                BiasEdit { layer: 12, pass_mask: 0x04, target: BiasTarget::CtrlLatent, flags: 3 << BIAS_CTRL_SHIFT, gate_id: NO_GATE, scale: 1.0, data: vec![0.1; 64] },
+                BiasEdit { layer: 9, pass_mask: 0x04, target: BiasTarget::AttnGatePre, flags: 0, gate_id: NO_GATE, scale: 1.0, data: vec![-0.2; 24] },
+                BiasEdit { layer: 14, pass_mask: 0x02, target: BiasTarget::MixIn, flags: 0, gate_id: NO_GATE, scale: 0.02, data: vec![0.1; QUALIA_E] },
+                BiasEdit { layer: 15, pass_mask: 0x04, target: BiasTarget::PostFfn, flags: 0, gate_id: 0, scale: 0.15, data: vec![0.05; QUALIA_E] },
+                BiasEdit { layer: 12, pass_mask: 0x04, target: BiasTarget::PostAttn, flags: 0, gate_id: 1, scale: 0.1, data: vec![-0.05; QUALIA_E] },
+                BiasEdit { layer: 14, pass_mask: 0x02, target: BiasTarget::PostFfn, flags: BIAS_FLAG_NO_CD_TAIL, gate_id: 2, scale: 0.1, data: vec![0.04; QUALIA_E] },
+            ],
+            pbs: vec![
+                PbEdit { kind: PbKind::ExpBias, layer: 14, op: PbOp::Add, idx: 7, value: -0.05 },
+                PbEdit { kind: PbKind::FfnPostConv, layer: 14, op: PbOp::Scale, idx: 3, value: 0.95 },
+            ],
+            gates: vec![
+                Gate { kind: GateKind::RouteSoft, combine: GateCombine::And, exec: 39, flags: 0, params: GateParams::RouteSoft(vec![(87, 0.0, 4.0), (12, 0.2, 4.0)]) },
+                Gate { kind: GateKind::CtrlProbe, combine: GateCombine::And, exec: 36, flags: 0, params: GateParams::Probe { w: vec![0.05; 64], theta: 0.0, gamma: 2.0 } },
+                Gate { kind: GateKind::ResProbe, combine: GateCombine::And, exec: 26, flags: 0, params: GateParams::Probe { w: vec![0.01; QUALIA_E], theta: 0.0, gamma: 1.0 } },
+            ],
+            ctrlscales: vec![CtrlScale { layer: 12, ctrl: 3, pass_mask: 0x04, kappa: 0.85 }],
+            lowranks: vec![LowRank { layer: 14, pass_mask: 0x04, target: BiasTarget::PostFfn, gate_id: NO_GATE, r: 2, a: vec![0.002; 2 * QUALIA_E], b: vec![0.002; 2 * QUALIA_E] }],
+            logits: vec![LogitBias { tok: 100, delta: 0.5 }, LogitBias { tok: 101, delta: -0.5 }],
+            meta: r#"{"name":"e2e-v2-all-levers"}"#.into(),
+        };
+        qv2.save(&v2_path).expect("save v2 levers cartridge");
+        eng.apply_qualia(v2_path.to_str().unwrap());
+        let _ = std::fs::remove_file(&v2_path);
+
+        let p_v2 = tk.encode(
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+             <|message_user|><|content_text|>Say hello.<|end_message|>",
+            true,
+        );
+        // 1) Collect 4 GPU reference steps with all QUALIA02 v2 levers active
+        let (feed_v2, ref_v2) = {
+            eng.reset_stream(0);
+            let mut s = Session::new(&eng, &tk);
+            let mut tok = s.prefill(&p_v2);
+            let mut pos = p_v2.len();
+            let mut feed = vec![tok];
+            let mut lgs = Vec::new();
+            for _ in 0..4 {
+                eng.set_tokens_on(0, pos, &[tok]);
+                eng.step(pos, true, true).waitUntilCompleted();
+                lgs.push(eng.logits().to_vec());
+                tok = eng.token_at_on(0, pos + 1);
+                feed.push(tok);
+                pos += 1;
+            }
+            eng.reset_stream(0);
+            (feed, lgs)
+        };
+        // 2) Prefill -> demote to CPU -> run 4 CPU steps -> compare KLD
+        let mut s = Session::new(&eng, &tk);
+        let _ = s.prefill(&p_v2);
+        let mut cpu_st = eng.demote_stream_to_cpu(0, feed_v2[0]);
+        let cpu_m = Arc::new(CpuModel::from_engine(&eng).expect("CpuModel with all QUALIA02 v2 levers"));
+        let mut cpu_dec = CpuDecoder::new(cpu_m, 6);
+        let mut sum_kld = 0.0f64;
+        for i in 0..4 {
+            let (_c_tok, c_log) = cpu_dec.step(&mut cpu_st, feed_v2[i], eng.loop_cd.get(), eng.loop_cd_pass.get());
+            let (kl, _, _) = kld(&ref_v2[i], c_log, eng.softcap);
+            sum_kld += kl;
+        }
+        let mean_v2_kld = sum_kld / 4.0;
+        eprintln!("[prod_stack] QUALIA02 all-levers GPU<->CPU parity: mean KLD={mean_v2_kld:.6}");
+        assert!(mean_v2_kld < 0.02, "QUALIA02 all-levers CPU KLD too high: {mean_v2_kld}");
+        eng.reset_stream(0);
+    }
+
     // 4. Zero page leaks after PagedBatchEngine drop!
     let (end_swa, end_full) = {
         let pg = eng.paged.borrow();

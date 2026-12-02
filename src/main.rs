@@ -21,6 +21,9 @@ commands:
   serve-paged       ROCm paged multi-stream HTTP/SSE server (--port N, -b N)
   pack-ikv          compile a text/file into a BOS-stripped .ikv KV cartridge (-f FILE --out PATH)
   inspect-ikv       inspect header metadata of an .ikv KV cartridge (--ikv PATH)
+  mmproj-encode     encode an image via CPU ViT to .npy + JSON sidecar (--mmproj M --image X --out E.npy)
+  probe             capture per-exec activations to .npy + meta.json (--probe-spec S --prompt P -n N --out DIR)
+  steer             quick one-off direction steering sweep (--dir D.npy --execs E --alpha A [--think-only] [--base-q Q])
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
@@ -64,9 +67,17 @@ options:
   --spec-loop-mode M  --spec-loop draft path: l2t (1-pass Pass 2 KV, default), l02 (Loop 0 -> Loop 2), or l0 (Loop 0 -> Tail)
   --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
   --dspark-n D      max draft tokens per DSpark round (1..=7, default 5 with adaptive K)
-  --qualia PATH     apply a .qualia ternary weight-edit + static residual-bias cartridge at load time (non-destructive)
+  --qualia PATH     apply a .qualia (QUALIA02) weight/PB/gated-bias cartridge at load time (non-destructive)
   --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
-  --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
+  --image PATH      attach image file/URL/data-URL to `run` / `mmproj-encode` prompt (repeatable)
+  --embd-override P mount a [n_tok, E] f32 .npy embedding block at <|content_image|> positions (no tok_norm)
+  --scores          with `routes --ref out.jsonl`, dump per-exec 128-expert router logits & biases as JSONL
+  --probe-spec PATH JSON tap spec for `probe` (keys: taps, execs)
+  --dir PATH        direction .npy ([E] or [48, E] f32) for `steer`
+  --execs CSV       comma-separated exec indices (0..47) for `steer`
+  --alpha F         steering scale multiplier for `steer` (default 0.06)
+  --think-only      gate `steer` biases to <|content_thinking|> tokens
+  --base-q PATH     optional base .qualia cartridge to merge before `steer` biases
   --cpu-offload     dynamic CPU<->GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
   --out PATH        output path for pack-ikv
@@ -86,6 +97,8 @@ struct Opts {
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
     dspark_path: String, dspark_n: usize, qualia_path: String, mmproj: String, images: Vec<String>, cpu_offload: bool,
+    embd_override: String, scores: bool, probe_spec: String,
+    steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
@@ -103,6 +116,8 @@ fn parse() -> (String, Opts) {
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
                        dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
+                       embd_override: String::new(), scores: false, probe_spec: String::new(),
+                       steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     let mut kv_explicit = false;
@@ -154,6 +169,14 @@ fn parse() -> (String, Opts) {
             "--qualia" => o.qualia_path = v(),
             "--mmproj" => o.mmproj = v(),
             "--image" => o.images.push(v()),
+            "--embd-override" => o.embd_override = v(),
+            "--scores" => o.scores = true,
+            "--probe-spec" => o.probe_spec = v(),
+            "--dir" => o.steer_dir = v(),
+            "--execs" => o.steer_execs = v(),
+            "--alpha" => o.steer_alpha = v().parse().expect("alpha"),
+            "--think-only" => o.steer_think_only = true,
+            "--base-q" => o.base_q = v(),
             "--cpu-offload" => o.cpu_offload = true,
             "--ikv" => o.ikv_paths.push(v()),
             "--out" => o.out_path = v(),
@@ -280,6 +303,58 @@ fn run(o: &Opts) {
             toks.extend(tk.encode("<|end_message|>", true));
         }
         toks.extend(tk.encode(&format!("<|message_user|><|content_text|>{}<|end_message|>", o.prompt), true));
+    } else if !o.embd_override.is_empty() {
+        let (shape, flat) = inkling::npy::read_npy_f32(&o.embd_override).unwrap_or_else(|e| {
+            eprintln!("error reading --embd-override '{}': {e}", o.embd_override);
+            std::process::exit(2);
+        });
+        assert!(
+            shape.len() == 2 && shape[1] == engine::E,
+            "--embd-override expected shape [n_tokens, {}], got {shape:?}",
+            engine::E
+        );
+        let n_img = shape[0];
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &v in &flat {
+            for b in v.to_le_bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        eprintln!("[embd-override] loaded {}: [{n_img}, {}] hash={h:016x}", o.embd_override, engine::E);
+        let placeholder_tok = tk.encode("<|unused_200054|>", true).first().copied().unwrap_or(0);
+        if o.raw {
+            toks = tk.encode(&o.prompt, true);
+            let img_tok = tk.encode("<|content_image|>", true).first().copied();
+            let pos0 = img_tok
+                .and_then(|t| toks.iter().position(|&x| x == t).map(|i| i + 1))
+                .unwrap_or(0);
+            if pos0 + n_img > toks.len() || toks[pos0..pos0 + n_img].iter().any(|&t| t != placeholder_tok) {
+                let mut spliced = Vec::with_capacity(toks.len() + n_img);
+                spliced.extend_from_slice(&toks[..pos0]);
+                spliced.resize(pos0 + n_img, placeholder_tok);
+                spliced.extend_from_slice(&toks[pos0..]);
+                toks = spliced;
+            }
+            for i in 0..n_img {
+                vision_overrides.push((pos0 + i, flat[i * engine::E..(i + 1) * engine::E].to_vec()));
+            }
+        } else {
+            let mut prefix = String::new();
+            if !o.system.is_empty() {
+                prefix += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system);
+            }
+            prefix += &format!("<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>", effort_str(&o.effort));
+            toks.extend(tk.encode(&prefix, true));
+            toks.extend(tk.encode("<|message_user|><|content_image|>", true));
+            let pos0 = toks.len();
+            toks.resize(pos0 + n_img, placeholder_tok);
+            for i in 0..n_img {
+                vision_overrides.push((pos0 + i, flat[i * engine::E..(i + 1) * engine::E].to_vec()));
+            }
+            toks.extend(tk.encode("<|end_message|>", true));
+            toks.extend(tk.encode(&format!("<|message_user|><|content_text|>{}<|end_message|>", o.prompt), true));
+        }
     } else {
         let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
         toks = tk.encode(&text, true);
@@ -772,10 +847,16 @@ fn prof_pf(o: &Opts) {
     println!("  sum of isolated classes: {tot:.1} ms");
 }
 
-/// dev: greedy-generate and log tokens + per-layer expert routing of every step (for speculation analysis)
+/// dev: greedy-generate and log tokens + per-layer expert routing (and optional `--scores` JSONL)
 fn routes(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    if !o.qualia_path.is_empty() {
+        eng.apply_qualia(&o.qualia_path);
+    }
     eng.loop_cd.set(0.0);        // routes() reads the 48 real layer executions from sel_log
+    if o.scores {
+        eng.enable_route_logits();
+    }
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
@@ -783,7 +864,14 @@ fn routes(o: &Opts) {
     let mut sess = Session::new(&eng, &tk);
     let mut tok = sess.prefill(&prompt);
     let mut out = String::new();
-    for t in &prompt { out += &format!("P {t}\n"); }
+    let layer_biases: Vec<[f32; engine::NEXP]> = if o.scores {
+        (0..engine::N_PHYS).map(|ip| eng.layer_exp_bias(ip)).collect()
+    } else {
+        Vec::new()
+    };
+    if !o.scores {
+        for t in &prompt { out += &format!("P {t}\n"); }
+    }
     for _ in 0..o.n {
         let pos = sess.n_past;
         eng.set_tokens(pos, &[tok]);
@@ -792,11 +880,172 @@ fn routes(o: &Opts) {
         cb.commit(); cb.waitUntilCompleted();
         sess.n_past += 1;
         let r = eng.routes();
-        out += &format!("G {tok} {}\n", r.iter().map(|x| x.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"));
+        if o.scores {
+            let rl = eng.route_logits();
+            for exec in 0..inkling::qualia::N_EXEC {
+                let (ip, _) = inkling::qualia::exec_to_layer_pass(exec);
+                let top8: Vec<String> = r[exec].iter().map(|e| e.to_string()).collect();
+                let logits_s: Vec<String> = rl[exec].iter().map(|v| format!("{v:.6}")).collect();
+                let bias_s: Vec<String> = layer_biases[ip].iter().map(|v| format!("{v:.6}")).collect();
+                out += &format!(
+                    "{{\"tok\":{tok},\"pos\":{pos},\"exec\":{exec},\"top8\":[{}],\"logit\":[{}],\"bias\":[{}]}}\n",
+                    top8.join(","), logits_s.join(","), bias_s.join(","),
+                );
+            }
+        } else {
+            out += &format!("G {tok} {}\n", r.iter().map(|x| x.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"));
+        }
         tok = eng.token_at(pos + 1);
         if tok == tk.eos { break; }
     }
     std::fs::write(&o.reference, out).unwrap();
+}
+
+/// Local mechinterp P0 parity oracle: encode an image via CPU AVX2 ViT into `<out>.npy` + sidecar JSON.
+fn mmproj_encode(o: &Opts) {
+    if o.mmproj.is_empty() || o.images.is_empty() || o.out_path.is_empty() {
+        eprintln!("usage: inkling mmproj-encode --mmproj <gguf> --image <img_path> --out <out.npy>");
+        std::process::exit(2);
+    }
+    let vision = inkling::vision::VisionEncoder::load(&o.mmproj).expect("load mmproj");
+    let enc = vision.encode_source(&o.images[0]).expect("encode image");
+    inkling::npy::write_npy_f32(&o.out_path, &[enc.n_tokens, enc.proj_dim], &enc.embds)
+        .expect("write .npy embeddings");
+    let sidecar_path = std::path::Path::new(&o.out_path).with_extension("json");
+    let sidecar = format!(
+        "{{\"grid_h\":{},\"grid_w\":{},\"proj_dim\":{},\"n_tokens\":{},\"image_hash\":\"{:016x}\"}}\n",
+        enc.grid_h, enc.grid_w, enc.proj_dim, enc.n_tokens, enc.hash
+    );
+    std::fs::write(&sidecar_path, &sidecar).expect("write sidecar json");
+    eprintln!(
+        "[mmproj-encode] wrote {} ([{}, {}], grid {}x{}, hash={:016x}) + {}",
+        o.out_path, enc.n_tokens, enc.proj_dim, enc.grid_h, enc.grid_w, enc.hash, sidecar_path.display()
+    );
+}
+
+/// Dev-only local activation prober: captures requested taps across requested execs into `.npy` + `meta.json`.
+fn probe(o: &Opts) {
+    if o.probe_spec.is_empty() || o.out_path.is_empty() {
+        eprintln!("usage: inkling probe -m MODEL --probe-spec spec.json -p PROMPT -n N --out DIR");
+        std::process::exit(2);
+    }
+    let spec_txt = std::fs::read_to_string(&o.probe_spec).expect("read --probe-spec");
+    let jv = inkling::json::parse_json(&spec_txt).expect("parse --probe-spec JSON");
+    let taps: Vec<String> = jv.get("taps").and_then(|v| v.as_arr())
+        .expect("probe spec missing 'taps' array")
+        .iter().map(|x| x.as_str().expect("tap string").to_string()).collect();
+    let execs: Vec<usize> = jv.get("execs").and_then(|v| v.as_arr())
+        .expect("probe spec missing 'execs' array")
+        .iter().map(|x| x.as_u64().expect("exec u64") as usize).collect();
+
+    let eng = Engine::load(&o.model, o.ctx);
+    set_loop_cd(&eng, o);
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(eng.chunk);
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
+    let prompt = tk.encode(&text, true);
+    let mut sess = Session::new(&eng, &tk);
+    let mut tok = sess.prefill(&prompt);
+
+    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone()));
+    let mut gen_toks = Vec::new();
+    let max_n = if o.n_set { o.n } else { 32 };
+    for _ in 0..max_n {
+        eng.probe.borrow_mut().as_mut().unwrap().begin_step();
+        let pos = sess.n_past;
+        eng.set_tokens(pos, &[tok]);
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        sess.n_past += 1;
+        eng.probe.borrow_mut().as_mut().unwrap().finish_step();
+        gen_toks.push(tok);
+        tok = eng.token_at(pos + 1);
+        if tok == tk.eos { break; }
+    }
+
+    let out_dir = std::path::Path::new(&o.out_path);
+    std::fs::create_dir_all(out_dir).expect("create probe out dir");
+    let pc = eng.probe.borrow_mut().take().unwrap();
+    for tap in &pc.taps {
+        let dim = engine::probe_tap_dim(tap);
+        let data = &pc.captured[tap];
+        let p = out_dir.join(format!("{tap}.npy"));
+        inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
+    }
+    let meta = format!(
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"tokens\":[{}]}}\n",
+        inkling::json::json_escape(&o.model),
+        eng.model_fingerprint(),
+        pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
+        pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
+        pc.n_tokens,
+        gen_toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+    );
+    std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
+    eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
+}
+
+/// Thin local steering sweep driver: synthesizes a temporary QUALIA02 cartridge from `--dir` + `--execs` + `--alpha`.
+fn steer(o: &Opts) {
+    if o.steer_dir.is_empty() || o.steer_execs.is_empty() {
+        eprintln!("usage: inkling steer -m MODEL --dir d.npy --execs 38,40 --alpha 0.06 [--think-only] [--base-q base.q2] -p PROMPT -n N");
+        std::process::exit(2);
+    }
+    let (shape, flat) = inkling::npy::read_npy_f32(&o.steer_dir).expect("read --dir .npy");
+    let execs: Vec<usize> = o.steer_execs.split(',').filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().parse::<usize>().expect("exec index")).collect();
+    let mut qf = if !o.base_q.is_empty() {
+        inkling::qualia::QualiaFile::load(&o.base_q).expect("load --base-q")
+    } else {
+        inkling::qualia::QualiaFile::default()
+    };
+    let flags = if o.steer_think_only { inkling::qualia::BIAS_FLAG_THINK_ONLY } else { 0 };
+    for &ex in &execs {
+        assert!(ex < inkling::qualia::N_EXEC, "exec {ex} >= 48");
+        let (layer, pass) = inkling::qualia::exec_to_layer_pass(ex);
+        let vec = if shape == [engine::E] {
+            flat.clone()
+        } else if shape == [inkling::qualia::N_EXEC, engine::E] {
+            flat[ex * engine::E..(ex + 1) * engine::E].to_vec()
+        } else {
+            panic!("--dir shape must be [{}] or [48, {}], got {shape:?}", engine::E, engine::E);
+        };
+        qf.biases.push(inkling::qualia::BiasEdit {
+            layer: layer as u8,
+            pass_mask: 1u8 << pass,
+            target: inkling::qualia::BiasTarget::PostFfn,
+            flags,
+            gate_id: inkling::qualia::NO_GATE,
+            scale: o.steer_alpha,
+            data: vec,
+        });
+    }
+    let tmp = std::env::temp_dir().join(format!("inkling_steer_{}.q2", std::process::id()));
+    qf.save(&tmp).expect("write temp QUALIA02");
+    let mut o2 = Opts {
+        model: o.model.clone(), prompt: o.prompt.clone(), n: o.n, ctx: o.ctx, raw: o.raw,
+        effort: o.effort.clone(), reference: o.reference.clone(), quiet: o.quiet, stop: o.stop,
+        system: o.system.clone(), temp: o.temp, top_p: o.top_p, top_k: o.top_k, seed: o.seed,
+        hide_thinking: o.hide_thinking, n_set: o.n_set, batch: o.batch.clone(),
+        prompts_file: o.prompts_file.clone(), independent: o.independent, port: o.port,
+        temp_set: o.temp_set, loop_cd: o.loop_cd, loop_cd_pass: o.loop_cd_pass,
+        kv_cache_save: o.kv_cache_save.clone(), kv_cache_load: o.kv_cache_load.clone(),
+        swa_replay: o.swa_replay, kv_cache_exact: o.kv_cache_exact, scr_repair: o.scr_repair,
+        scr_max_spans: o.scr_max_spans, spec_draft: o.spec_draft, spec_loop: o.spec_loop,
+        spec_loop_n: o.spec_loop_n, dspark_path: o.dspark_path.clone(), dspark_n: o.dspark_n,
+        qualia_path: tmp.to_string_lossy().into_owned(), mmproj: o.mmproj.clone(),
+        images: o.images.clone(), cpu_offload: o.cpu_offload, embd_override: o.embd_override.clone(),
+        scores: false, probe_spec: String::new(), steer_dir: String::new(),
+        steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
+        base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
+        bos_sink: o.bos_sink, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib,
+    };
+    if !o2.temp_set { o2.temp = 0.0; }
+    run(&o2);
+    let _ = std::fs::remove_file(&tmp);
 }
 
 /// dev: cost of a batched pass of T tokens vs one decode step
@@ -1190,6 +1439,9 @@ fn main() {
         "kld" => kld(&o),
         "debug" => debug(&o),
         "routes" => routes(&o),
+        "mmproj-encode" => mmproj_encode(&o),
+        "probe" => probe(&o),
+        "steer" => steer(&o),
         "vcost" => vcost(&o),
         "specprobe" => specprobe(&o),
         "cpugpu" => cpugpu(&o),

@@ -262,6 +262,190 @@ extern "C" __global__ void k_add_bias_f32(void * __b0, void * __b1, void * __b2,
     }
 }
 
+// ============================================================================
+// `.qualia v2` (`QUALIA02`) steering & self-gating kernels
+// ============================================================================
+
+struct TopkStridedArgs {
+    uint logits_off, bias_off, sel_off, tstride, ntok;
+    float wscale;
+    uint pad[2];
+};
+
+// Standalone top-k router selection on strided decode/batch/verify arena slices when a
+// `RouterLogit` bias or `RouteSoft` gate runs between router matvec and top-k.
+// Grid = (ntok, 1, 1), block = 32. Slot 1 = PB, 2 = A, 5 = TopkStridedArgs.
+extern "C" __global__ void k_topk_strided(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    const TopkStridedArgs & a = *(const TopkStridedArgs *) __b5;
+    const uint t = blockIdx.x;
+    if (t >= a.ntok) return;
+    topk_sg(A + (ulong) t * a.tstride, PB, a.logits_off, a.bias_off, a.sel_off, a.wscale, (ushort) threadIdx.x);
+}
+
+struct RouteSoftArgs {
+    uint rlog_off, param_off, gate_off, tstride, ntok, n_exp, pad[2];
+};
+
+// Evaluate a `RouteSoft` gate per token:
+//   s[t] = max_{j < n_exp} sigmoid(gamma_j * (rlog[t, e_j] - theta_j))
+// Param buffer (__b8) stores `n_exp` triples of (uint e, float theta, float gamma) at `param_off`.
+// Grid = (ntok, 1, 1), block = 32. Slot 2 = A, 5 = RouteSoftArgs, 8 = params, 9 = gate_vals.
+extern "C" __global__ void k_route_soft_mask(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8, void * __b9) {
+    const float * A = (const float *) __b2;
+    const RouteSoftArgs & a = *(const RouteSoftArgs *) __b5;
+    const uint * P = (const uint *) __b8 + a.param_off;
+    float * G = (float *) __b9;
+    const uint t = blockIdx.x;
+    if (t >= a.ntok) return;
+    const float * rlog = A + (ulong) t * a.tstride + a.rlog_off;
+    float mx = 0.0f;
+    for (uint j = threadIdx.x; j < a.n_exp; j += 32u) {
+        const uint e = P[j * 3u + 0u];
+        const float theta = __uint_as_float(P[j * 3u + 1u]);
+        const float gamma = __uint_as_float(P[j * 3u + 2u]);
+        const float s = sigm(gamma * (rlog[e] - theta));
+        mx = fmaxf(mx, s);
+    }
+    mx = simd_max(mx);
+    if (threadIdx.x == 0u) G[a.gate_off + t] = mx;
+}
+
+struct ProbeGateArgs {
+    uint in_off, param_off, gate_off, tstride, ntok, dim;
+    float theta, gamma;
+};
+
+// Evaluate a linear `CtrlProbe` (dim 64) or `ResProbe` (dim 2304) gate per token:
+//   s[t] = sigmoid(gamma * (dot(w, x[t]) - theta))
+// Grid = (ntok, 1, 1), block = 256. Slot 2 = A, 5 = ProbeGateArgs, 8 = params, 9 = gate_vals.
+extern "C" __global__ void k_probe_gate_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                            void * __b6, void * __b7, void * __b8, void * __b9) {
+    const float * A = (const float *) __b2;
+    const ProbeGateArgs & a = *(const ProbeGateArgs *) __b5;
+    const float * W = (const float *) __b8 + a.param_off;
+    float * G = (float *) __b9;
+    const uint t = blockIdx.x;
+    if (t >= a.ntok) return;
+    const float * x = A + (ulong) t * a.tstride + a.in_off;
+    float acc = 0.0f;
+    for (uint i = threadIdx.x; i < a.dim; i += 256u) acc += W[i] * x[i];
+    __shared__ float sh[8];
+    const float dotv = tg_sum(acc, sh, (ushort)(threadIdx.x >> 5), (ushort)(threadIdx.x & 31u), 8);
+    if (threadIdx.x == 0u) G[a.gate_off + t] = sigm(a.gamma * (dotv - a.theta));
+}
+
+struct GatedBiasArgs {
+    uint out_off, bias_off, gate_off, tstride, ntok, dim, mask_lo, mask_hi, mode_off, pad;
+};
+
+// Gated `.qualia` bias injection: A[t * tstride + out_off + i] += G[gate_off + t] * B[bias_off + i],
+// with optional `<|content_thinking|>` mask (`mode_off & 3`: 0=none, 1=64-bit inline, 2=bitset in __b9).
+// Grid = ((dim + 255) / 256, ntok, 1), block = 256.
+// Slot 2 = A, 5 = GatedBiasArgs, 8 = B, 9 = optional think bitset, 10 = gate_vals.
+extern "C" __global__ void k_gated_bias_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                            void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
+    float * A = (float *) __b2;
+    const GatedBiasArgs & a = *(const GatedBiasArgs *) __b5;
+    const float * B = (const float *) __b8;
+    const float * G = (const float *) __b10;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (i < a.dim && t < a.ntok) {
+        const uint mode = a.mode_off & 3u;
+        if (mode != 0u) {
+            const uint gt = t + (a.mode_off >> 2);
+            if (mode == 1u) {
+                uint word = (gt < 32u) ? a.mask_lo : a.mask_hi;
+                if (((word >> (gt & 31u)) & 1u) == 0u) return;
+            } else {
+                const uint * bits = (const uint *) __b9;
+                if (((bits[gt >> 5] >> (gt & 31u)) & 1u) == 0u) return;
+            }
+        }
+        A[(ulong) t * a.tstride + a.out_off + i] += G[a.gate_off + t] * B[a.bias_off + i];
+    }
+}
+
+struct ScaleF32Args {
+    uint out_off, tstride, ntok, dim;
+    float scale;
+    uint pad[3];
+};
+
+// In-place scalar multiply for `.qualia` `CTRLSCALE`: A[t * tstride + out_off + i] *= scale.
+// Grid = ((dim + 255) / 256, ntok, 1), block = 256. Slot 2 = A, 5 = ScaleF32Args.
+extern "C" __global__ void k_scale_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const ScaleF32Args & a = *(const ScaleF32Args *) __b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (i < a.dim && t < a.ntok) {
+        A[(ulong) t * a.tstride + a.out_off + i] *= a.scale;
+    }
+}
+
+struct LowRankArgs {
+    uint x_off, a_off, b_off, out_off, tstride, ntok, dim, r, gate_off, has_gate, pad[2];
+};
+
+// Low-rank residual adapter (`r <= 64`): out[t] += s * B^T (A x[t]).
+// Grid = (ntok, 1, 1), block = 256. Slot 2 = A, 5 = LowRankArgs, 8 = lr_buf, 9 = optional gate_vals.
+extern "C" __global__ void k_lowrank_add_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8, void * __b9) {
+    float * A = (float *) __b2;
+    const LowRankArgs & a = *(const LowRankArgs *) __b5;
+    const float * LR = (const float *) __b8;
+    const uint t = blockIdx.x;
+    if (t >= a.ntok) return;
+    const float s = a.has_gate ? ((const float *) __b9)[a.gate_off + t] : 1.0f;
+    if (s == 0.0f) return;
+    const float * x = A + (ulong) t * a.tstride + a.x_off;
+    float * out = A + (ulong) t * a.tstride + a.out_off;
+    const float * Amat = LR + a.a_off;
+    const float * Bmat = LR + a.b_off;
+
+    __shared__ float tmp[64];
+    __shared__ float sh[8];
+    const uint tid = threadIdx.x;
+    const ushort sg = (ushort)(tid >> 5), lane = (ushort)(tid & 31u);
+    for (uint k = 0u; k < a.r; k++) {
+        const float * ak = Amat + (ulong) k * a.dim;
+        float acc = 0.0f;
+        for (uint i = tid; i < a.dim; i += 256u) acc += ak[i] * x[i];
+        const float d = tg_sum(acc, sh, sg, lane, 8);
+        if (tid == 0u) tmp[k] = d * s;
+        __syncthreads();
+    }
+    for (uint i = tid; i < a.dim; i += 256u) {
+        float sum = 0.0f;
+        for (uint k = 0u; k < a.r; k++) sum += Bmat[(ulong) k * a.dim + i] * tmp[k];
+        out[i] += sum;
+    }
+}
+
+struct LogitBiasArgs {
+    uint logits_off, tstride, ntok, n_pairs;
+};
+
+// Sparse pre-softmax additive logit bias: A[t * tstride + logits_off + tok_j] += delta_j.
+// Grid = ((n_pairs + 255) / 256, ntok, 1), block = 256. Slot 2 = A, 5 = LogitBiasArgs, 8 = pairs.
+extern "C" __global__ void k_add_logit_bias_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                void * __b6, void * __b7, void * __b8) {
+    float * A = (float *) __b2;
+    const LogitBiasArgs & a = *(const LogitBiasArgs *) __b5;
+    const uint * P = (const uint *) __b8;
+    const uint j = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (j < a.n_pairs && t < a.ntok) {
+        const uint tok = P[j * 2u + 0u];
+        const float delta = __uint_as_float(P[j * 2u + 1u]);
+        A[(ulong) t * a.tstride + a.logits_off + tok] += delta;
+    }
+}
+
 // Restore all 48 slots' 3-tap conv state to exact position (pos0 + acc) from cs_pre + HIST[0..acc).
 // Grid = ((N_SLOT * NCH + 255) / 256, 1, 1), block = 256.
 // Slot 4 = CS, 5 = SpecCsRestoreArgs, 8 = cs_pre ([48 * NCH * 3] floats), 9 = HIST ([48 * 8 * NCH] floats).

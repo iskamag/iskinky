@@ -94,13 +94,14 @@ struct CpuQualiaBias {
     layer: usize,
     pass_mask: u8,
     target: crate::qualia::BiasTarget,
-    think_only: bool,
+    flags: u8,
+    gate_id: u16,
     scaled: Vec<f32>,
 }
 
 /// Immutable host-side model descriptor (`Send + Sync`, zero HIP handles).
 /// Keeps `pb` (~75.6 MiB) on host and borrows raw pointers to `Engine::g`'s `mmap`'d GGUF weights
-/// (or a private COW `mmap` when `.qualia` ternary weight edits are active).
+/// (or a private COW `mmap` when `.qualia` weight edits are active).
 ///
 /// SAFETY: `CpuModel` must not outlive the `Engine` (specifically its `Gguf` mmap) from which it
 /// was built. `PagedBatchEngine` and tests hold `&Engine` for the lifetime of `Arc<CpuModel>`.
@@ -108,6 +109,10 @@ pub struct CpuModel {
     pb: Vec<u8>,
     cow_map: Option<(usize, usize)>,
     qualia_biases: Vec<CpuQualiaBias>,
+    qualia_gates: Vec<crate::qualia::Gate>,
+    qualia_ctrlscales: Vec<crate::qualia::CtrlScale>,
+    qualia_lowranks: Vec<crate::qualia::LowRank>,
+    qualia_logits: Vec<crate::qualia::LogitBias>,
     tok_think_open: Option<u32>,
     tok_think_close: Vec<u32>,
     tok_embd: HostMat,
@@ -157,9 +162,17 @@ impl CpuModel {
         {
             return None;
         }
-        let (ternary_edits, bias_edits) = eng.qualia_edits_for_cpu();
-        let has_ternary = ternary_edits.iter().any(|e| e.op != crate::qualia::TernaryOp::Keep);
-        let (map_base, cow_map) = if has_ternary {
+        let qf = eng.qualia_edits_for_cpu();
+        let is_gguf_target = |t: crate::qualia::TernaryTarget| !matches!(
+            t,
+            crate::qualia::TernaryTarget::CtrlDown
+                | crate::qualia::TernaryTarget::CtrlGain
+                | crate::qualia::TernaryTarget::CtrlForget
+                | crate::qualia::TernaryTarget::MsgQuery
+        );
+        let has_gguf_edits = qf.ternary.iter().any(|e| e.op != crate::qualia::TernaryOp::Keep && is_gguf_target(e.target))
+            || qf.gains.iter().any(|g| g.scale_f16 != 0x3C00 && is_gguf_target(g.target));
+        let (map_base, cow_map) = if has_gguf_edits {
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -174,23 +187,48 @@ impl CpuModel {
                 return None;
             }
             let base = ptr as *mut u8;
-            for ed in &ternary_edits {
-                if ed.op == crate::qualia::TernaryOp::Keep { continue; }
-                let l = &eng.layers[ed.layer as usize];
-                let (tname, qw, is_expert, row_idx) = match ed.target {
-                    crate::qualia::TernaryTarget::MoeUp => (format!("blk.{}.ffn_gate_up_exps.weight", ed.layer), &l.gu, true, FF + ed.index as usize),
-                    crate::qualia::TernaryTarget::MoeGate => (format!("blk.{}.ffn_gate_up_exps.weight", ed.layer), &l.gu, true, ed.index as usize),
-                    crate::qualia::TernaryTarget::MoeDown => (format!("blk.{}.ffn_down_exps.weight", ed.layer), &l.dn, true, ed.index as usize),
-                    crate::qualia::TernaryTarget::AttnQ => (format!("blk.{}.attn_q.weight", ed.layer), &l.wq, false, ed.index as usize),
-                    crate::qualia::TernaryTarget::AttnO => (format!("blk.{}.attn_output.weight", ed.layer), &l.wo, false, ed.index as usize),
-                    crate::qualia::TernaryTarget::AttnGate => (format!("blk.{}.attn_gate.weight", ed.layer), &l.wgate, false, ed.index as usize),
+            let resolve_row = |layer: u8, target: crate::qualia::TernaryTarget, expert: u16, index: u16| -> Option<(usize, usize, u32)> {
+                let l = &eng.layers[layer as usize];
+                let (tname, qw, is_expert, row_idx) = match target {
+                    crate::qualia::TernaryTarget::MoeUp => (format!("blk.{layer}.ffn_gate_up_exps.weight"), &l.gu, true, FF + index as usize),
+                    crate::qualia::TernaryTarget::MoeGate => (format!("blk.{layer}.ffn_gate_up_exps.weight"), &l.gu, true, index as usize),
+                    crate::qualia::TernaryTarget::MoeDown => (format!("blk.{layer}.ffn_down_exps.weight"), &l.dn, true, index as usize),
+                    crate::qualia::TernaryTarget::AttnQ => (format!("blk.{layer}.attn_q.weight"), &l.wq, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnO => (format!("blk.{layer}.attn_output.weight"), &l.wo, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnGate => (format!("blk.{layer}.attn_gate.weight"), &l.wgate, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnK => (format!("blk.{layer}.attn_k.weight"), &l.wk, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnV => (format!("blk.{layer}.attn_v.weight"), &l.wv, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnSink => (format!("blk.{layer}.attn_sink_proj.weight"), &l.wsink, false, index as usize),
+                    crate::qualia::TernaryTarget::AttnRel => (format!("blk.{layer}.attn_rel.weight"), &l.wrel, false, index as usize),
+                    crate::qualia::TernaryTarget::KConvProj => (format!("blk.{layer}.attn_k_conv_proj.weight"), l.kconvp.as_ref()?, false, index as usize),
+                    crate::qualia::TernaryTarget::VConvProj => (format!("blk.{layer}.attn_v_conv_proj.weight"), l.vconvp.as_ref()?, false, index as usize),
+                    _ => return None,
                 };
                 let t = eng.g.tensor(&tname);
-                let exp_off = if is_expert { (ed.expert as usize) * (qw.expert_bytes as usize) } else { 0 };
+                let exp_off = if is_expert { (expert as usize) * (qw.expert_bytes as usize) } else { 0 };
                 let rb = qw.row_bytes as usize;
-                let off = t.file_off as usize + exp_off + row_idx * rb;
+                Some((t.file_off as usize + exp_off + row_idx * rb, rb, qw.ty))
+            };
+            for ed in &qf.ternary {
+                if ed.op == crate::qualia::TernaryOp::Keep || !is_gguf_target(ed.target) { continue; }
+                let Some((off, rb, ty)) = resolve_row(ed.layer, ed.target, ed.expert, ed.index) else {
+                    unsafe { libc::munmap(ptr, eng.g.map_len); }
+                    return None;
+                };
                 let row = unsafe { std::slice::from_raw_parts_mut(base.add(off), rb) };
-                if crate::qualia::patch_quant_row(row, qw.ty, ed.op).is_err() {
+                if crate::qualia::patch_quant_row(row, ty, ed.op).is_err() {
+                    unsafe { libc::munmap(ptr, eng.g.map_len); }
+                    return None;
+                }
+            }
+            for g in &qf.gains {
+                if g.scale_f16 == 0x3C00 || !is_gguf_target(g.target) { continue; }
+                let Some((off, rb, ty)) = resolve_row(g.layer, g.target, g.expert, g.index) else {
+                    unsafe { libc::munmap(ptr, eng.g.map_len); }
+                    return None;
+                };
+                let row = unsafe { std::slice::from_raw_parts_mut(base.add(off), rb) };
+                if crate::qualia::patch_quant_row_gain(row, ty, g.scale_f16).is_err() {
                     unsafe { libc::munmap(ptr, eng.g.map_len); }
                     return None;
                 }
@@ -271,14 +309,25 @@ impl CpuModel {
                 dn_ty,
             });
         }
-        let qualia_biases: Vec<CpuQualiaBias> = bias_edits.iter().filter_map(|be| {
-            if be.data.len() != E { return None; }
+        let qualia_biases: Vec<CpuQualiaBias> = qf.biases.iter().filter_map(|be| {
+            if be.scale == 0.0 { return None; }
+            let scaled = if be.target == crate::qualia::BiasTarget::AttnGatePre && be.data.len() == 24 {
+                let mut exp = Vec::with_capacity(3072);
+                for &h in &be.data {
+                    let sv = h * be.scale;
+                    for _ in 0..128 { exp.push(sv); }
+                }
+                exp
+            } else {
+                be.data.iter().map(|&v| v * be.scale).collect()
+            };
             Some(CpuQualiaBias {
                 layer: be.layer as usize,
                 pass_mask: be.pass_mask,
                 target: be.target,
-                think_only: (be.flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0,
-                scaled: be.data.iter().map(|&v| v * be.scale).collect(),
+                flags: be.flags,
+                gate_id: be.gate_id,
+                scaled,
             })
         }).collect();
         let pb = eng.pb_bytes();
@@ -289,6 +338,10 @@ impl CpuModel {
             pb,
             cow_map,
             qualia_biases,
+            qualia_gates: qf.gates,
+            qualia_ctrlscales: qf.ctrlscales,
+            qualia_lowranks: qf.lowranks,
+            qualia_logits: qf.logits,
             tok_think_open: eng.tok_think_open,
             tok_think_close: eng.tok_think_close.clone(),
             tok_embd,
@@ -333,14 +386,96 @@ impl CpuModel {
     }
 
     #[inline]
-    fn apply_qualia_bias(&self, ip: usize, slot: usize, target: crate::qualia::BiasTarget, in_think: bool, out: &mut [f32]) {
+    fn apply_qualia_bias(
+        &self, ip: usize, slot: usize, target: crate::qualia::BiasTarget, ctrl_filter: Option<usize>,
+        in_think: bool, in_cd_tail: bool, gate_vals: &[f32], out: &mut [f32],
+    ) {
         if self.qualia_biases.is_empty() { return; }
-        let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
-        let bit = 1u8 << pass;
+        let pass = crate::qualia::slot_to_pass(slot);
+        let bit = 1u8 << pass.min(7);
         for b in &self.qualia_biases {
-            if b.layer == ip && b.target == target && (b.pass_mask & bit) != 0 && (!b.think_only || in_think) {
-                for r in 0..E {
-                    out[r] += b.scaled[r];
+            if b.layer != ip || b.target != target || (b.pass_mask != 0xFF && (b.pass_mask & bit) == 0) {
+                continue;
+            }
+            if in_cd_tail && (b.flags & crate::qualia::BIAS_FLAG_NO_CD_TAIL) != 0 {
+                continue;
+            }
+            if (b.flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0 && !in_think {
+                continue;
+            }
+            if let Some(c) = ctrl_filter {
+                if ((b.flags >> crate::qualia::BIAS_CTRL_SHIFT) & 3) as usize != c {
+                    continue;
+                }
+            }
+            let s = if b.gate_id == crate::qualia::NO_GATE { 1.0 } else { gate_vals[b.gate_id as usize] };
+            if s == 0.0 { continue; }
+            for (dst, &v) in out.iter_mut().zip(&b.scaled) {
+                *dst += s * v;
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_qualia_route_soft(&self, ip: usize, slot: usize, rlog: &[f32], gate_vals: &mut [f32]) {
+        if self.qualia_gates.is_empty() { return; }
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        for (i, g) in self.qualia_gates.iter().enumerate() {
+            if g.kind == crate::qualia::GateKind::RouteSoft && g.exec as usize == exec {
+                if let crate::qualia::GateParams::RouteSoft(ref exps) = g.params {
+                    let mut mx = 0.0f32;
+                    for &(e, theta, gamma) in exps {
+                        mx = mx.max(sigm(gamma * (rlog[e as usize] - theta)));
+                    }
+                    gate_vals[i] = mx;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_qualia_probe(&self, ip: usize, slot: usize, kind: crate::qualia::GateKind, flag_match: u16, mask: u16, x: &[f32], gate_vals: &mut [f32]) {
+        if self.qualia_gates.is_empty() { return; }
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        for (i, g) in self.qualia_gates.iter().enumerate() {
+            if g.kind == kind && g.exec as usize == exec && (g.flags & mask) == flag_match {
+                if let crate::qualia::GateParams::Probe { ref w, theta, gamma } = g.params {
+                    let dotv: f32 = w.iter().zip(x).map(|(&a, &b)| a * b).sum();
+                    gate_vals[i] = sigm(gamma * (dotv - theta));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn ctrl_scale_kappa(&self, ip: usize, slot: usize, ctrl: usize) -> f32 {
+        if self.qualia_ctrlscales.is_empty() { return 1.0; }
+        let bit = 1u8 << crate::qualia::slot_to_pass(slot).min(7);
+        let mut k = 1.0f32;
+        for c in &self.qualia_ctrlscales {
+            if c.layer as usize == ip && c.ctrl as usize == ctrl && (c.pass_mask == 0xFF || (c.pass_mask & bit) != 0) {
+                k *= c.kappa;
+            }
+        }
+        k
+    }
+
+    #[inline]
+    fn apply_qualia_lowrank(&self, ip: usize, slot: usize, target: crate::qualia::BiasTarget, gate_vals: &[f32], x: &[f32], out: &mut [f32]) {
+        if self.qualia_lowranks.is_empty() { return; }
+        let bit = 1u8 << crate::qualia::slot_to_pass(slot).min(7);
+        for lr in &self.qualia_lowranks {
+            if lr.layer as usize != ip || lr.target != target || (lr.pass_mask != 0xFF && (lr.pass_mask & bit) == 0) {
+                continue;
+            }
+            let s = if lr.gate_id == crate::qualia::NO_GATE { 1.0 } else { gate_vals[lr.gate_id as usize] };
+            if s == 0.0 { continue; }
+            for k in 0..lr.r as usize {
+                let ak = &lr.a[k * E..(k + 1) * E];
+                let bk = &lr.b[k * E..(k + 1) * E];
+                let d: f32 = ak.iter().zip(x).map(|(&a, &xv)| a * xv).sum::<f32>() * s;
+                for (dst, &bv) in out.iter_mut().zip(bk) {
+                    *dst += bv * d;
                 }
             }
         }
@@ -1202,12 +1337,15 @@ pub struct CpuDecoder {
     moe_actu: Vec<u8>,
     moe_out: Vec<f32>,
     logits: Vec<f32>,
+    gate_vals: Vec<f32>,
+    in_cd_tail: bool,
 }
 
 impl CpuDecoder {
     pub fn new(model: Arc<CpuModel>, nthreads: usize) -> Self {
         let nt = nthreads.clamp(1, 32);
         let n_vocab = model.n_vocab;
+        let n_gates = model.qualia_gates.len();
         Self {
             model,
             pool: CpuPool::new(nt),
@@ -1238,6 +1376,8 @@ impl CpuDecoder {
             moe_actu: vec![0; TOPK * FF],
             moe_out: vec![0.0; E],
             logits: vec![0.0; n_vocab],
+            gate_vals: vec![0.0; n_gates],
+            in_cd_tail: false,
         }
     }
 
@@ -1376,11 +1516,22 @@ impl CpuDecoder {
         (outs, ncopies)
     }
 
-    fn ctrl_apply(&self, lw: &LoopW, c: usize, u: &[f32], msg: &[f32], u_norm: &[f32], m_norm: &[f32], norm_w: i32) -> Vec<f32> {
-        let m = &self.model;
+    fn ctrl_apply(&mut self, ip: usize, slot: usize, in_think: bool, lw: &LoopW, c: usize, u: &[f32], msg: &[f32], u_norm: &[f32], m_norm: &[f32], norm_w: i32) -> Vec<f32> {
+        let m = Arc::clone(&self.model);
+        let kappa = m.ctrl_scale_kappa(ip, slot, c);
+        let msg_scaled: Option<Vec<f32>> = if kappa != 1.0 {
+            Some(msg.iter().map(|&v| v * kappa).collect())
+        } else {
+            None
+        };
+        let msg_ref = msg_scaled.as_deref().unwrap_or(msg);
         let mut cat = [0.0f32; 2 * E];
         cat[..E].copy_from_slice(u_norm);
-        cat[E..].copy_from_slice(m_norm);
+        if kappa != 1.0 {
+            for i in 0..E { cat[E + i] = m_norm[i] * kappa; }
+        } else {
+            cat[E..].copy_from_slice(m_norm);
+        }
         let down = m.pb_u16(lw.down[c], 64 * 2 * E);
         let mut g = [0.0f32; 64];
         self.pool.run(TaskKind::F16MatVec {
@@ -1390,6 +1541,8 @@ impl CpuDecoder {
             k: 2 * E,
             out: g.as_mut_ptr() as usize,
         });
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::CtrlLatent, Some(c), in_think, self.in_cd_tail, &self.gate_vals, &mut g);
+        m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::CtrlProbe, c as u16, 3, &g, &mut self.gate_vals);
         let gain = m.pb_u16(lw.gain[c], E * 64);
         let forget = m.pb_u16(lw.forget[c], E * 64);
         let mut out = vec![0.0f32; E];
@@ -1398,7 +1551,7 @@ impl CpuDecoder {
             forget: forget.as_ptr() as usize,
             g: g.as_ptr() as usize,
             u: u.as_ptr() as usize,
-            msg: msg.as_ptr() as usize,
+            msg: msg_ref.as_ptr() as usize,
             out: out.as_mut_ptr() as usize,
         });
         if norm_w >= 0 {
@@ -1431,7 +1584,7 @@ impl CpuDecoder {
         st_refs.push(cur);
 
         // ---- attention inputs (+ optional loop control)
-        let (xin0, xin1, xin2, msg_vec, msg_norm) = if let Some(lw) = ctl {
+        let (mut xin0, mut xin1, mut xin2, msg_vec, msg_norm) = if let Some(lw) = ctl {
             let (b0, b1) = msg.unwrap();
             let (inp, inp_n) = self.mix(&st_refs, l.attn_res_query, l.n_attn_q, &[], true);
             let (ms, ms_n) = self.mix(&[b0, b1], lw.msg_query as i32, 4, &[], true);
@@ -1441,9 +1594,9 @@ impl CpuDecoder {
             let un0 = &inp_n[0];
             let un1 = if l.swa { &inp_n[0] } else { &inp_n[1] };
             let un2 = if l.swa { &inp_n[0] } else { &inp_n[2] };
-            let c0 = self.ctrl_apply(&lw, 0, u0, &ms[0], un0, &ms_n[0], norms[0]);
-            let c1 = self.ctrl_apply(&lw, 1, u1, &ms[1], un1, &ms_n[1], norms[1]);
-            let c2 = self.ctrl_apply(&lw, 2, u2, &ms[2], un2, &ms_n[2], norms[2]);
+            let c0 = self.ctrl_apply(ip, slot, state.in_think, &lw, 0, u0, &ms[0], un0, &ms_n[0], norms[0]);
+            let c1 = self.ctrl_apply(ip, slot, state.in_think, &lw, 1, u1, &ms[1], un1, &ms_n[1], norms[1]);
+            let c2 = self.ctrl_apply(ip, slot, state.in_think, &lw, 2, u2, &ms[2], un2, &ms_n[2], norms[2]);
             (c0, c1, c2, Some(ms[3].clone()), Some(ms_n[3].clone()))
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
@@ -1458,6 +1611,14 @@ impl CpuDecoder {
                 (c0, c1, c2, None, None)
             }
         };
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin0);
+        if !l.swa {
+            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin1);
+            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin2);
+        } else if ctl.is_some() {
+            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin1);
+            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin2);
+        }
 
         // ---- QKV + gate + rel + sink (+ kdyn/vdyn for full layers)
         let mut q_buf = std::mem::take(&mut self.q_buf);
@@ -1504,6 +1665,7 @@ impl CpuDecoder {
                 self.matvec_q8(l.wv, &xin2, &mut v_buf);
             }
         }
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::AttnGatePre, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut gate_buf);
 
         // ---- Attention across NKV=8 groups in parallel
         let tau = if l.swa {
@@ -1561,7 +1723,9 @@ impl CpuDecoder {
             mid[r] = if block_start { v } else { cur[r] + v };
         }
         self.wo_out = wo_out;
-        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostAttn, state.in_think, &mut mid);
+        m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::ResProbe, 0, 1, &mid, &mut self.gate_vals);
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostAttn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut mid);
+        m.apply_qualia_lowrank(ip, slot, crate::qualia::BiasTarget::PostAttn, &self.gate_vals, &xin0, &mut mid);
         if block_start {
             blocks.push(cur.to_vec());
         }
@@ -1571,7 +1735,7 @@ impl CpuDecoder {
         st_f.push(&mid);
         let x_ffn = if let Some(lw) = ctl {
             let (fin, fin_n) = self.mix(&st_f, l.ffn_res_query as i32, 1, &[], true);
-            self.ctrl_apply(&lw, 3, &fin[0], msg_vec.as_ref().unwrap(), &fin_n[0], msg_norm.as_ref().unwrap(), l.ffn_norm as i32)
+            self.ctrl_apply(ip, slot, state.in_think, &lw, 3, &fin[0], msg_vec.as_ref().unwrap(), &fin_n[0], msg_norm.as_ref().unwrap(), l.ffn_norm as i32)
         } else {
             let (mut fin, _) = self.mix(&st_f, l.ffn_res_query as i32, 1, &[l.ffn_norm as i32], false);
             fin.remove(0)
@@ -1588,6 +1752,8 @@ impl CpuDecoder {
             k: E,
             out: rlg.as_mut_ptr() as usize,
         });
+        m.eval_qualia_route_soft(ip, slot, &rlg, &mut self.gate_vals);
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::RouterLogit, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut rlg);
         let mut pr = [0.0f32; NEXP];
         let mut sc = [0.0f32; NEXP];
         for e in 0..NEXP {
@@ -1669,7 +1835,9 @@ impl CpuDecoder {
             state.cs[ci + 2] = y;
             out[r] = mid[r] + (y + conv) * CONV_SCL_SWA;
         }
-        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostFfn, state.in_think, &mut out);
+        m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::ResProbe, 1, 1, &out, &mut self.gate_vals);
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostFfn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut out);
+        m.apply_qualia_lowrank(ip, slot, crate::qualia::BiasTarget::PostFfn, &self.gate_vals, &x_ffn, &mut out);
         out
     }
 
@@ -1720,9 +1888,11 @@ impl CpuDecoder {
                 let cs_bak = state.cs[tail_cs_start..tail_cs_end].to_vec();
                 let mut early = cur.clone();
                 let mut st_e = blocks.clone();
+                self.in_cd_tail = true;
                 for ip in LOOP_END..N_PHYS {
                     early = self.run_layer(state, pos, ip, ip, &early, &mut st_e, None);
                 }
+                self.in_cd_tail = false;
                 fout_early = Some(self.output_mix(&early, &st_e));
                 state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&cs_bak);
             }
@@ -1754,6 +1924,11 @@ impl CpuDecoder {
             alpha: if cd { loop_cd } else { 0.0 },
             out: self.logits.as_mut_ptr() as usize,
         });
+        for lg in &self.model.qualia_logits {
+            if (lg.tok as usize) < self.logits.len() {
+                self.logits[lg.tok as usize] += lg.delta;
+            }
+        }
 
         let mut best_i = 0usize;
         let mut best_v = f32::NEG_INFINITY;

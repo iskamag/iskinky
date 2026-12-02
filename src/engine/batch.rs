@@ -178,6 +178,7 @@ impl Engine {
             } else {
                 self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
             }
+            self.apply_qualia_logits(&e, self.ar.logits, d.stride as u32, ntok);
         }
         if let Some(samps) = sampling {
             if logits {
@@ -328,7 +329,9 @@ impl Engine {
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
+        self.in_cd_tail.set(true);
         for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 1); }
     }
@@ -449,13 +452,20 @@ impl Engine {
 
     /// the loop controllers of one layer over every stream: `k_mv_b` on the fp16 controller rows, then
     /// `k_ctrl_apply_f16_b` for the gain/forget apply and the fused RMSNorm
-    pub(super) fn ctrl_dec_batch(&self, e: &Enc, jobs: &[CtrlJob], d: &BatchDec, ntok: usize) {
+    pub(super) fn ctrl_dec_batch(&self, e: &Enc, ip: usize, slot: usize, jobs: &[CtrlJob], d: &BatchDec, ntok: usize) {
         let ar = self.ar;
-        let segs: Vec<Seg> = jobs.iter().map(|j| {
-            let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
+        let ctrls: Vec<usize> = jobs.iter().map(|j| ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap()).collect();
+        for (j, &c) in jobs.iter().zip(&ctrls) {
+            self.apply_qualia_ctrl_scale(e, ip, slot, c, j.m_off, ar.cat[c] + E as u32, d.stride as u32, ntok);
+        }
+        let segs: Vec<Seg> = jobs.iter().zip(&ctrls).map(|(j, &c)| {
             Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
         }).collect();
         self.mv_batch(e, C_CTRLD, &segs, MvArgs::default(), d, ntok, 0);
+        for (j, &c) in jobs.iter().zip(&ctrls) {
+            self.apply_qualia_ctrl_bias(e, ip, slot, c, j.out_off, d.stride as u32, ntok, 0);
+            self.eval_qualia_ctrl_probe(e, ip, slot, c, j.out_off, d.stride as u32, ntok);
+        }
         let mut a = CtrlArgs { n_c: jobs.len() as u32, tstride: d.stride as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
         self.go(e, C_CTRLA, "k_ctrl_apply_f16_b", &a, (E / 32, jobs.len(), ntok), 256);
@@ -496,18 +506,26 @@ impl Engine {
                 cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
                                   forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
             }
-            self.ctrl_dec_batch(e, &cj, d, ntok);
+            self.ctrl_dec_batch(e, ip, slot, &cj, d, ntok);
             xin = ar.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
             self.mix_batch(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)], d, ntok);
             xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
         }
+        if l.swa {
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], d.stride as u32, ntok, 0);
+        } else {
+            for j in 0..3 {
+                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], d.stride as u32, ntok, 0);
+            }
+        }
         // ---- fused projections (one dispatch over every stream)
         let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
                             Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
         self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, d.stride as u32, ntok, 0);
 
         // ---- paged decode attention, one dispatch over (widest split count, kv groups, streams)
         let kind = if l.swa { 0 } else { 1 };
@@ -559,7 +577,9 @@ impl Engine {
         so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
         self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
+        self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], Arena::vec(mid), d.stride as u32, ntok);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input: depth mix (+ control) -> normalized
@@ -570,17 +590,23 @@ impl Engine {
             self.mix_batch(e, C_MIXF, &[jf], d, ntok);
             let job = CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
                                 forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 };
-            self.ctrl_dec_batch(e, &[job], d, ntok);
+            self.ctrl_dec_batch(e, ip, slot, &[job], d, ntok);
             ar.finc
         } else {
             let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
             self.mix_batch(e, C_MIXF, &[jf], d, ntok);
             ar.fin
         };
-        // ---- router with fused per-token top-k
+        // ---- router with fused per-token top-k (split only when RouterLogit bias or RouteSoft gate active)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: 1, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let split_router = self.qualia_needs_split_router(ip, slot);
+        let rpost = MvArgs { post: (!split_router) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok, seq_map);
+        if split_router {
+            self.eval_qualia_route_soft(e, ip, slot, ar.rlog, d.stride as u32, ntok);
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, ar.rlog, d.stride as u32, ntok, 0);
+            self.run_topk_strided(e, ar.rlog, l.exp_bias, sel, d.stride as u32, ntok);
+        }
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
@@ -603,7 +629,9 @@ impl Engine {
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
         self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x_off, Arena::vec(out), d.stride as u32, ntok);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
@@ -611,55 +639,188 @@ impl Engine {
 
     // ======================================================================== lossless speculative verification (batched-decode GEMVs)
 
-    /// Lazily allocate GPU scratch buffers for speculative verification & 48-slot CS rollback.
-    /// Apply a `.qualia` ternary weight-edit + static residual-bias cartridge in-place on resident weights.
-    /// Non-destructive (never mutates the GGUF on disk); ternary edits run at 0.00 ms runtime overhead.
+    /// Patch one weight row (targets 0..=11 in `self.w`/`self.whost`, targets 12..=15 in `self.pb`).
+    fn patch_qualia_row<F>(&self, layer: u8, target: crate::qualia::TernaryTarget, expert: u16, index: u16, patch: F)
+    where
+        F: FnOnce(&mut [u8], u32) -> Result<(), String>,
+    {
+        use crate::qualia::TernaryTarget;
+        assert!((layer as usize) < N_PHYS, ".qualia layer {layer} >= {N_PHYS}");
+        let l = &self.layers[layer as usize];
+        match target {
+            TernaryTarget::CtrlDown | TernaryTarget::CtrlGain | TernaryTarget::CtrlForget | TernaryTarget::MsgQuery => {
+                assert!(
+                    (LOOP_START..LOOP_END).contains(&(layer as usize)),
+                    ".qualia {:?} requires loop layer {LOOP_START}..{LOOP_END}, got L{layer}",
+                    target
+                );
+                let lw = &self.loops[layer as usize - LOOP_START];
+                let ctrl = expert as usize;
+                assert!(ctrl < 4, ".qualia {:?} ctrl index {ctrl} >= 4", target);
+                let (base_off, nrows, rb, ty) = match target {
+                    TernaryTarget::CtrlDown => (lw.down[ctrl] as usize, 64usize, 2 * E * 2, T_F16),
+                    TernaryTarget::CtrlGain => (lw.gain[ctrl] as usize, E, 64 * 2, T_F16),
+                    TernaryTarget::CtrlForget => (lw.forget[ctrl] as usize, E, 64 * 2, T_F16),
+                    TernaryTarget::MsgQuery => (lw.msg_query as usize, 4usize, E * 4, 0u32),
+                    _ => unreachable!(),
+                };
+                let row_idx = index as usize;
+                assert!(row_idx < nrows, ".qualia {:?} row {row_idx} >= {nrows}", target);
+                let byte_off = base_off + row_idx * rb;
+                let mut row = self.pb.read_range::<u8>(byte_off, rb);
+                patch(&mut row, ty).unwrap_or_else(|e| panic!(".qualia patch L{layer} {target:?}: {e}"));
+                self.pb.write_range(byte_off, &row);
+            }
+            _ => {
+                let (qw, is_expert, row_idx): (&QW, bool, usize) = match target {
+                    TernaryTarget::MoeUp => (&l.gu, true, FF + index as usize),
+                    TernaryTarget::MoeGate => (&l.gu, true, index as usize),
+                    TernaryTarget::MoeDown => (&l.dn, true, index as usize),
+                    TernaryTarget::AttnQ => (&l.wq, false, index as usize),
+                    TernaryTarget::AttnO => (&l.wo, false, index as usize),
+                    TernaryTarget::AttnGate => (&l.wgate, false, index as usize),
+                    TernaryTarget::AttnK => (&l.wk, false, index as usize),
+                    TernaryTarget::AttnV => (&l.wv, false, index as usize),
+                    TernaryTarget::AttnSink => (&l.wsink, false, index as usize),
+                    TernaryTarget::AttnRel => (&l.wrel, false, index as usize),
+                    TernaryTarget::KConvProj => (l.kconvp.as_ref().unwrap_or_else(|| panic!("L{layer} has no kconvp")), false, index as usize),
+                    TernaryTarget::VConvProj => (l.vconvp.as_ref().unwrap_or_else(|| panic!("L{layer} has no vconvp")), false, index as usize),
+                    _ => unreachable!(),
+                };
+                assert!(row_idx < qw.rows as usize, ".qualia row {row_idx} >= {} for {target:?}", qw.rows);
+                let dev_base = self.w.dev_ptr() as u64;
+                let dev_end = dev_base + self.w.length() as u64;
+                let host_base = self.whost.dev_ptr() as u64;
+                let (buf, base_off) = if is_expert {
+                    assert!((expert as usize) < NEXP, ".qualia expert {expert} >= {NEXP}");
+                    let exp_off = (expert as usize) * (qw.expert_bytes as usize);
+                    if qw.off >= dev_base && qw.off < dev_end {
+                        (&self.w, (qw.off - dev_base) as usize + exp_off)
+                    } else {
+                        (&self.whost, (qw.off - host_base) as usize + exp_off)
+                    }
+                } else {
+                    (&self.w, qw.off as usize)
+                };
+                let rb = qw.row_bytes as usize;
+                let byte_off = base_off + row_idx * rb;
+                let mut row = buf.read_range::<u8>(byte_off, rb);
+                patch(&mut row, qw.ty).unwrap_or_else(|e| panic!(".qualia patch L{layer} {target:?}: {e}"));
+                buf.write_range(byte_off, &row);
+            }
+        }
+    }
+
+    /// Apply one `PbEdit` directly onto `self.pb` (keeping transposed SoA conv twins in sync).
+    fn apply_pb_edit(&self, p: crate::qualia::PbEdit) {
+        use crate::qualia::{PbKind, PbOp};
+        let patch_f32 = |byte_off: usize| {
+            let mut v = self.pb.read_range::<f32>(byte_off, 1)[0];
+            v = match p.op { PbOp::Add => v + p.value, PbOp::Scale => v * p.value };
+            self.pb.write_range(byte_off, &v.to_le_bytes());
+        };
+        let patch_f16 = |byte_off: usize| {
+            let raw = self.pb.read_range::<u8>(byte_off, 2);
+            let mut v = crate::kvrec::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+            v = match p.op { PbOp::Add => v + p.value, PbOp::Scale => v * p.value };
+            self.pb.write_range(byte_off, &crate::kvrec::f32_to_f16_bits(v).to_le_bytes());
+        };
+        let idx = p.idx as usize;
+        if p.kind == PbKind::OutputResQuery {
+            patch_f32(self.output_res_query as usize + idx * 4);
+            return;
+        }
+        assert!((p.layer as usize) < N_PHYS, ".qualia PB layer {} >= {N_PHYS}", p.layer);
+        let l = &self.layers[p.layer as usize];
+        match p.kind {
+            PbKind::ExpBias => patch_f32(l.exp_bias as usize + idx * 4),
+            PbKind::AttnNorm => { assert!(l.attn_norm >= 0); patch_f32(l.attn_norm as usize + idx * 4); }
+            PbKind::QInpNorm => { assert!(l.q_inp_norm >= 0); patch_f32(l.q_inp_norm as usize + idx * 4); }
+            PbKind::KInpNorm => { assert!(l.k_inp_norm >= 0); patch_f32(l.k_inp_norm as usize + idx * 4); }
+            PbKind::VInpNorm => { assert!(l.v_inp_norm >= 0); patch_f32(l.v_inp_norm as usize + idx * 4); }
+            PbKind::FfnNorm => patch_f32(l.ffn_norm as usize + idx * 4),
+            PbKind::AttnResQuery => { assert!(l.attn_res_query >= 0); patch_f32(l.attn_res_query as usize + idx * 4); }
+            PbKind::FfnResQuery => patch_f32(l.ffn_res_query as usize + idx * 4),
+            PbKind::OutputResQuery => unreachable!(),
+            PbKind::QClip => patch_f32(l.q_clip as usize + idx * 4),
+            PbKind::RelClip => patch_f32(l.rel_clip as usize + idx * 4),
+            PbKind::RelBiasTable => patch_f32(l.rel_bias as usize + idx * 4),
+            PbKind::KConv => {
+                patch_f32(l.k_conv as usize + idx * 4);
+                let dim = NKV * HD;
+                patch_f32(l.k_conv_t as usize + ((idx % 4) * dim + (idx / 4)) * 4);
+            }
+            PbKind::VConv => {
+                patch_f32(l.v_conv as usize + idx * 4);
+                let dim = NKV * HD;
+                patch_f32(l.v_conv_t as usize + ((idx % 4) * dim + (idx / 4)) * 4);
+            }
+            PbKind::AttnPostConv => {
+                patch_f32(l.attn_post_conv as usize + idx * 4);
+                patch_f32(l.attn_post_conv_t as usize + ((idx % 4) * E + (idx / 4)) * 4);
+            }
+            PbKind::FfnPostConv => {
+                patch_f32(l.ffn_post_conv as usize + idx * 4);
+                patch_f32(l.ffn_post_conv_t as usize + ((idx % 4) * E + (idx / 4)) * 4);
+            }
+            PbKind::CtrlDown | PbKind::CtrlGain | PbKind::CtrlForget | PbKind::MsgQuery => {
+                assert!((LOOP_START..LOOP_END).contains(&(p.layer as usize)), ".qualia PB {:?} requires loop layer", p.kind);
+                let lw = &self.loops[p.layer as usize - LOOP_START];
+                match p.kind {
+                    PbKind::CtrlDown => {
+                        let per = 64 * 2 * E;
+                        patch_f16(lw.down[idx / per] as usize + (idx % per) * 2);
+                    }
+                    PbKind::CtrlGain => {
+                        let per = E * 64;
+                        patch_f16(lw.gain[idx / per] as usize + (idx % per) * 2);
+                    }
+                    PbKind::CtrlForget => {
+                        let per = E * 64;
+                        patch_f16(lw.forget[idx / per] as usize + (idx % per) * 2);
+                    }
+                    PbKind::MsgQuery => patch_f32(lw.msg_query as usize + idx * 4),
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    /// Apply a `.qualia` (`QUALIA02`) cartridge in-place on resident weights/PB and build GPU steering tables.
+    /// Non-destructive (never mutates the GGUF on disk); unloaded path has 0 overhead and fingerprint 0.
     pub fn apply_qualia(&self, path: &str) {
-        use crate::qualia::{patch_quant_row, QualiaBiases, QualiaFile, TernaryOp, TernaryTarget};
+        use crate::qualia::{
+            patch_quant_row, patch_quant_row_gain, QualiaBiases, QualiaFile, QualiaGates,
+            QualiaLogits, QualiaLowRanks, TernaryOp,
+        };
         let t0 = std::time::Instant::now();
         let qf = QualiaFile::load(path).unwrap_or_else(|e| panic!("load .qualia {path}: {e}"));
-        let dev_base = self.w.dev_ptr() as u64;
-        let dev_end = dev_base + self.w.length() as u64;
-        let host_base = self.whost.dev_ptr() as u64;
 
         let mut n_flip = 0usize;
         let mut n_zero = 0usize;
-        for ed in &qf.ternary {
+        for &ed in &qf.ternary {
             if ed.op == TernaryOp::Keep { continue; }
-            assert!((ed.layer as usize) < N_PHYS, ".qualia layer {} >= {N_PHYS}", ed.layer);
-            let l = &self.layers[ed.layer as usize];
-            let (qw, is_expert, row_idx): (&QW, bool, usize) = match ed.target {
-                TernaryTarget::MoeUp => (&l.gu, true, FF + ed.index as usize),
-                TernaryTarget::MoeGate => (&l.gu, true, ed.index as usize),
-                TernaryTarget::MoeDown => (&l.dn, true, ed.index as usize),
-                TernaryTarget::AttnQ => (&l.wq, false, ed.index as usize),
-                TernaryTarget::AttnO => (&l.wo, false, ed.index as usize),
-                TernaryTarget::AttnGate => (&l.wgate, false, ed.index as usize),
-            };
-            assert!(row_idx < qw.rows as usize, ".qualia row {row_idx} >= {} for {:?}", qw.rows, ed.target);
-            let (buf, base_off) = if is_expert {
-                assert!((ed.expert as usize) < NEXP, ".qualia expert {} >= {NEXP}", ed.expert);
-                let exp_off = (ed.expert as usize) * (qw.expert_bytes as usize);
-                if qw.off >= dev_base && qw.off < dev_end {
-                    (&self.w, (qw.off - dev_base) as usize + exp_off)
-                } else {
-                    (&self.whost, (qw.off - host_base) as usize + exp_off)
-                }
-            } else {
-                (&self.w, qw.off as usize)
-            };
-            let rb = qw.row_bytes as usize;
-            let byte_off = base_off + row_idx * rb;
-            let mut row = buf.read_range::<u8>(byte_off, rb);
-            patch_quant_row(&mut row, qw.ty, ed.op)
-                .unwrap_or_else(|e| panic!(".qualia patch L{} {:?}: {e}", ed.layer, ed.target));
-            buf.write_range(byte_off, &row);
+            self.patch_qualia_row(ed.layer, ed.target, ed.expert, ed.index, |row, ty| {
+                patch_quant_row(row, ty, ed.op)
+            });
             match ed.op {
                 TernaryOp::Flip => n_flip += 1,
                 TernaryOp::Zero => n_zero += 1,
                 TernaryOp::Keep => {}
             }
         }
+        let mut n_gain = 0usize;
+        for &g in &qf.gains {
+            if g.scale_f16 == 0x3C00 { continue; }
+            self.patch_qualia_row(g.layer, g.target, g.expert, g.index, |row, ty| {
+                patch_quant_row_gain(row, ty, g.scale_f16)
+            });
+            n_gain += 1;
+        }
+        for &p in &qf.pbs {
+            self.apply_pb_edit(p);
+        }
+
         let raw_bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read .qualia {path}: {e}"));
         let mut qh = self.qualia_fp.get();
         if qh == 0 { qh = 0xcbf2_9ce4_8422_2325u64; }
@@ -669,24 +830,51 @@ impl Engine {
         }
         if qh == 0 { qh = 1; }
         self.qualia_fp.set(qh);
+
+        let gate_base = self.qualia_gates_src.borrow().len() as u16;
         self.qualia_ternary.borrow_mut().extend(qf.ternary.iter().copied());
-        self.qualia_bias_edits.borrow_mut().extend(qf.biases.iter().cloned());
-        let all_biases = self.qualia_bias_edits.borrow();
-        let biases = QualiaBiases::build(&self.gpu, &all_biases, E);
-        let n_biases = qf.biases.len();
-        *self.qualia_biases.borrow_mut() = biases;
+        self.qualia_gains.borrow_mut().extend(qf.gains.iter().copied());
+        self.qualia_gates_src.borrow_mut().extend(qf.gates.iter().cloned());
+        self.qualia_ctrlscales.borrow_mut().extend(qf.ctrlscales.iter().copied());
+        self.qualia_logits_src.borrow_mut().extend(qf.logits.iter().copied());
+        for bi in &qf.biases {
+            let mut b = bi.clone();
+            if b.gate_id != crate::qualia::NO_GATE { b.gate_id += gate_base; }
+            self.qualia_bias_edits.borrow_mut().push(b);
+        }
+        for lr in &qf.lowranks {
+            let mut l = lr.clone();
+            if l.gate_id != crate::qualia::NO_GATE { l.gate_id += gate_base; }
+            self.qualia_lowranks_src.borrow_mut().push(l);
+        }
+
+        *self.qualia_biases.borrow_mut() = QualiaBiases::build(&self.gpu, &self.qualia_bias_edits.borrow(), E);
+        *self.qualia_gates.borrow_mut() = QualiaGates::build(&self.gpu, &self.qualia_gates_src.borrow());
+        *self.qualia_lowranks.borrow_mut() = QualiaLowRanks::build(&self.gpu, &self.qualia_lowranks_src.borrow());
+        *self.qualia_logits.borrow_mut() = QualiaLogits::build(&self.gpu, &self.qualia_logits_src.borrow());
         self.gpu.sync();
         let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
         eprintln!(
-            "[qualia] loaded {name}: {} ternary ({n_flip} flip, {n_zero} zero), {n_biases} bias(es) in {:.1}ms{}",
+            "[qualia] loaded {name} (v2): {} ternary ({n_flip} flip, {n_zero} zero), {n_gain} gain, {} bias, {} pb, {} gate, {} ctrlscale, {} lowrank, {} logit in {:.1}ms{}",
             n_flip + n_zero,
+            qf.biases.len(), qf.pbs.len(), qf.gates.len(), qf.ctrlscales.len(), qf.lowranks.len(), qf.logits.len(),
             t0.elapsed().as_secs_f64() * 1e3,
             if qf.meta.is_empty() { String::new() } else { format!(" | {}", qf.meta) },
         );
     }
 
-    pub(crate) fn qualia_edits_for_cpu(&self) -> (Vec<crate::qualia::TernaryEdit>, Vec<crate::qualia::BiasEdit>) {
-        (self.qualia_ternary.borrow().clone(), self.qualia_bias_edits.borrow().clone())
+    pub(crate) fn qualia_edits_for_cpu(&self) -> crate::qualia::QualiaFile {
+        crate::qualia::QualiaFile {
+            ternary: self.qualia_ternary.borrow().clone(),
+            gains: self.qualia_gains.borrow().clone(),
+            biases: self.qualia_bias_edits.borrow().clone(),
+            pbs: Vec::new(), // PB edits are already resident in `self.pb` copied by `CpuModel::from_engine`
+            gates: self.qualia_gates_src.borrow().clone(),
+            ctrlscales: self.qualia_ctrlscales.borrow().clone(),
+            lowranks: self.qualia_lowranks_src.borrow().clone(),
+            logits: self.qualia_logits_src.borrow().clone(),
+            meta: String::new(),
+        }
     }
 
     /// Synchronize stream `seq`'s `<|content_thinking|>` state across `0..n_toks` (used after
@@ -853,6 +1041,154 @@ impl Engine {
         self.set_think_bits_from_vec(&bits);
     }
 
+    /// True when router matvec must run with `post=0` so `RouterLogit` bias, `RouteSoft` gate,
+    /// `probe`, or `routes --scores` can inspect/edit `rlog` before top-k selection.
+    #[inline]
+    pub(super) fn qualia_needs_split_router(&self, ip: usize, slot: usize) -> bool {
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        let has_rb = self.qualia_biases.borrow().as_ref().is_some_and(|b| b.has_router_at(exec));
+        let has_rs = self.qualia_gates.borrow().as_ref().is_some_and(|g| g.has_route_soft_at(exec));
+        let has_rl = self.route_logits_buf.borrow().is_some();
+        let has_pr = self.probe.borrow().as_ref().is_some_and(|p| p.wants("rlog", exec));
+        has_rb || has_rs || has_rl || has_pr
+    }
+
+    #[inline]
+    pub(super) fn run_topk_strided(&self, e: &Enc, logits_off: u32, bias_off: u32, sel_off: u32, tstride: u32, ntok: usize) {
+        let a = TopkStridedArgs { logits_off, bias_off, sel_off, tstride, ntok: ntok as u32, wscale: self.wscale, pad: [0; 2] };
+        self.go(e, C_TOPK, "k_topk_strided", &a, (ntok, 1, 1), 32);
+    }
+
+    #[inline]
+    pub(super) fn eval_qualia_route_soft(&self, e: &Enc, ip: usize, slot: usize, rlog_off: u32, tstride: u32, ntok: usize) {
+        let qg = self.qualia_gates.borrow();
+        let Some(ref g) = *qg else { return; };
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        if !g.has_route_soft_at(exec) { return; }
+        let cap = g.ensure_cap(&self.gpu, ntok);
+        e.buf(&g.param_buf, 0, 8);
+        {
+            let vb = g.vals_buf.borrow();
+            e.buf(&vb, 0, 9);
+        }
+        for ent in &g.entries {
+            if ent.kind == crate::qualia::GateKind::RouteSoft && ent.exec as usize == exec {
+                let a = RouteSoftArgs {
+                    rlog_off,
+                    param_off: ent.param_off,
+                    gate_off: (ent.id as usize * cap) as u32,
+                    tstride,
+                    ntok: ntok as u32,
+                    n_exp: ent.n,
+                    pad: [0; 2],
+                };
+                self.go(e, C_LOOPCD, "k_route_soft_mask", &a, (ntok, 1, 1), 32);
+            }
+        }
+        e.unbind(9);
+        e.unbind(8);
+    }
+
+    #[inline]
+    pub(super) fn eval_qualia_ctrl_probe(&self, e: &Enc, ip: usize, slot: usize, ctrl_idx: usize, g_off: u32, tstride: u32, ntok: usize) {
+        let qg = self.qualia_gates.borrow();
+        let Some(ref g) = *qg else { return; };
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        if !g.has_ctrl_probe_at(exec) { return; }
+        let cap = g.ensure_cap(&self.gpu, ntok);
+        let mut bound = false;
+        for ent in &g.entries {
+            if ent.kind == crate::qualia::GateKind::CtrlProbe && ent.exec as usize == exec && (ent.flags & 3) as usize == ctrl_idx {
+                if !bound {
+                    e.buf(&g.param_buf, 0, 8);
+                    let vb = g.vals_buf.borrow();
+                    e.buf(&vb, 0, 9);
+                    bound = true;
+                }
+                let a = ProbeGateArgs {
+                    in_off: g_off,
+                    param_off: ent.param_off,
+                    gate_off: (ent.id as usize * cap) as u32,
+                    tstride,
+                    ntok: ntok as u32,
+                    dim: ent.n,
+                    theta: ent.theta,
+                    gamma: ent.gamma,
+                };
+                self.go(e, C_LOOPCD, "k_probe_gate_f32", &a, (ntok, 1, 1), 256);
+            }
+        }
+        if bound { e.unbind(9); e.unbind(8); }
+    }
+
+    #[inline]
+    pub(super) fn eval_qualia_res_probe(&self, e: &Enc, ip: usize, slot: usize, is_ffn: bool, res_off: u32, tstride: u32, ntok: usize) {
+        let qg = self.qualia_gates.borrow();
+        let Some(ref g) = *qg else { return; };
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        if !g.has_res_probe_at(exec) { return; }
+        let cap = g.ensure_cap(&self.gpu, ntok);
+        let want_flag = is_ffn as u16;
+        let mut bound = false;
+        for ent in &g.entries {
+            if ent.kind == crate::qualia::GateKind::ResProbe && ent.exec as usize == exec && (ent.flags & 1) == want_flag {
+                if !bound {
+                    e.buf(&g.param_buf, 0, 8);
+                    let vb = g.vals_buf.borrow();
+                    e.buf(&vb, 0, 9);
+                    bound = true;
+                }
+                let a = ProbeGateArgs {
+                    in_off: res_off,
+                    param_off: ent.param_off,
+                    gate_off: (ent.id as usize * cap) as u32,
+                    tstride,
+                    ntok: ntok as u32,
+                    dim: ent.n,
+                    theta: ent.theta,
+                    gamma: ent.gamma,
+                };
+                self.go(e, C_LOOPCD, "k_probe_gate_f32", &a, (ntok, 1, 1), 256);
+            }
+        }
+        if bound { e.unbind(9); e.unbind(8); }
+    }
+
+    #[inline]
+    pub(super) fn apply_qualia_ctrl_scale(
+        &self, e: &Enc, ip: usize, slot: usize, ctrl_idx: usize, msg_off: u32, cat_m_off: u32, tstride: u32, ntok: usize,
+    ) {
+        let cs = self.qualia_ctrlscales.borrow();
+        if cs.is_empty() { return; }
+        let pass = crate::qualia::slot_to_pass(slot);
+        let pbit = 1u8 << pass.min(7);
+        let mut kappa = 1.0f32;
+        for c in cs.iter() {
+            if c.layer as usize == ip && c.ctrl as usize == ctrl_idx && (c.pass_mask == 0xFF || (c.pass_mask & pbit) != 0) {
+                kappa *= c.kappa;
+            }
+        }
+        if kappa == 1.0 { return; }
+        let a = ScaleF32Args { out_off: msg_off, tstride, ntok: ntok as u32, dim: E as u32, scale: kappa, pad: [0; 3] };
+        self.go(e, C_LOOPCD, "k_scale_f32", &a, (E.div_ceil(256), ntok, 1), 256);
+        if cat_m_off != msg_off {
+            let b = ScaleF32Args { out_off: cat_m_off, ..a };
+            self.go(e, C_LOOPCD, "k_scale_f32", &b, (E.div_ceil(256), ntok, 1), 256);
+        }
+    }
+
+    #[inline]
+    pub(super) fn apply_qualia_ctrl_bias(
+        &self, e: &Enc, ip: usize, slot: usize, ctrl_idx: usize, out_off: u32, tstride: u32, ntok: usize, tok_off: usize,
+    ) {
+        let qb = self.qualia_biases.borrow();
+        let Some(ref b) = *qb else { return; };
+        let pass = crate::qualia::slot_to_pass(slot);
+        let exec = crate::qualia::exec_of(ip, pass);
+        if !b.has_ctrl_at(exec) { return; }
+        self.apply_qualia_bias_inner(e, b, ip, pass, crate::qualia::BiasTarget::CtrlLatent, Some(ctrl_idx), out_off, tstride, ntok, tok_off);
+    }
+
     #[inline]
     pub(super) fn apply_qualia_bias(
         &self,
@@ -867,18 +1203,44 @@ impl Engine {
     ) {
         let qb = self.qualia_biases.borrow();
         let Some(ref b) = *qb else { return; };
-        let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
+        let pass = crate::qualia::slot_to_pass(slot);
+        self.apply_qualia_bias_inner(e, b, ip, pass, target, None, out_off, tstride, ntok, tok_off);
+    }
+
+    fn apply_qualia_bias_inner(
+        &self,
+        e: &Enc,
+        b: &crate::qualia::QualiaBiases,
+        ip: usize,
+        pass: usize,
+        target: crate::qualia::BiasTarget,
+        ctrl_filter: Option<usize>,
+        out_off: u32,
+        tstride: u32,
+        ntok: usize,
+        tok_off: usize,
+    ) {
+        let in_cd = self.in_cd_tail.get();
         let tmode = self.qualia_think_mode.get();
         let tmask = self.qualia_think_mask.get();
         let mut bound8 = false;
         let mut bound9 = false;
-        for (bias_off, flags) in b.matching(ip, pass, target) {
-            let (mask_lo, mask_hi, kmode) = if (flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0 {
+        let mut bound10 = false;
+        for ent in b.matching(ip, pass, target) {
+            if in_cd && (ent.flags & crate::qualia::BIAS_FLAG_NO_CD_TAIL) != 0 {
+                continue;
+            }
+            if let Some(c) = ctrl_filter {
+                if ((ent.flags >> crate::qualia::BIAS_CTRL_SHIFT) & 3) as usize != c {
+                    continue;
+                }
+            }
+            let (mask_lo, mask_hi, kmode) = if (ent.flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0 {
                 match tmode {
-                    0 => continue, // zero thinking tokens -> 0 us overhead!
-                    1 => (0u32, 0u32, 0u32), // all tokens in thinking -> unconditional
-                    2 => (tmask as u32, (tmask >> 32) as u32, 1u32), // inline 64-bit mask
-                    _ => (0u32, 0u32, 2u32), // bitset in slot 9
+                    0 => continue,
+                    1 => (0u32, 0u32, 0u32),
+                    2 => (tmask as u32, (tmask >> 32) as u32, 1u32),
+                    _ => (0u32, 0u32, 2u32),
                 }
             } else {
                 (0u32, 0u32, 0u32)
@@ -892,20 +1254,153 @@ impl Engine {
                 e.buf(&tb, 0, 9);
                 bound9 = true;
             }
-            let a = AddBiasArgs {
+            if ent.gate_id == crate::qualia::NO_GATE {
+                let a = AddBiasArgs {
+                    out_off,
+                    bias_off: ent.float_off,
+                    tstride,
+                    ntok: ntok as u32,
+                    dim: ent.dim,
+                    mask_lo,
+                    mask_hi,
+                    mode_off: kmode | ((tok_off as u32) << 2),
+                };
+                self.go(e, C_LOOPCD, "k_add_bias_f32", &a, ((ent.dim as usize).div_ceil(256), ntok, 1), 256);
+            } else {
+                let qg = self.qualia_gates.borrow();
+                let g = qg.as_ref().expect("bias references gate without QualiaGates");
+                let cap = g.ensure_cap(&self.gpu, ntok);
+                if !bound10 {
+                    let vb = g.vals_buf.borrow();
+                    e.buf(&vb, 0, 10);
+                    bound10 = true;
+                }
+                let a = GatedBiasArgs {
+                    out_off,
+                    bias_off: ent.float_off,
+                    gate_off: (ent.gate_id as usize * cap) as u32,
+                    tstride,
+                    ntok: ntok as u32,
+                    dim: ent.dim,
+                    mask_lo,
+                    mask_hi,
+                    mode_off: kmode | ((tok_off as u32) << 2),
+                    pad: 0,
+                };
+                self.go(e, C_LOOPCD, "k_gated_bias_f32", &a, ((ent.dim as usize).div_ceil(256), ntok, 1), 256);
+            }
+        }
+        if bound10 { e.unbind(10); }
+        if bound9 { e.unbind(9); }
+        if bound8 { e.unbind(8); }
+    }
+
+    #[inline]
+    pub(super) fn apply_qualia_lowrank(
+        &self, e: &Enc, ip: usize, slot: usize, target: crate::qualia::BiasTarget,
+        x_off: u32, out_off: u32, tstride: u32, ntok: usize,
+    ) {
+        let ql = self.qualia_lowranks.borrow();
+        let Some(ref lr) = *ql else { return; };
+        let pass = crate::qualia::slot_to_pass(slot);
+        let mut bound8 = false;
+        let mut bound9 = false;
+        for ent in lr.matching(ip, pass, target) {
+            if !bound8 {
+                e.buf(&lr.buf, 0, 8);
+                bound8 = true;
+            }
+            let (has_gate, gate_off) = if ent.gate_id != crate::qualia::NO_GATE {
+                let qg = self.qualia_gates.borrow();
+                let g = qg.as_ref().expect("lowrank references gate without QualiaGates");
+                let cap = g.ensure_cap(&self.gpu, ntok);
+                let vb = g.vals_buf.borrow();
+                e.buf(&vb, 0, 9);
+                bound9 = true;
+                (1u32, (ent.gate_id as usize * cap) as u32)
+            } else {
+                // Always bind slot 9 so hipModuleLaunchKernel passes all 10 declared args.
+                e.buf(&lr.buf, 0, 9);
+                bound9 = true;
+                (0u32, 0u32)
+            };
+            let a = LowRankArgs {
+                x_off,
+                a_off: ent.a_off,
+                b_off: ent.b_off,
                 out_off,
-                bias_off,
                 tstride,
                 ntok: ntok as u32,
                 dim: E as u32,
-                mask_lo,
-                mask_hi,
-                mode_off: kmode | ((tok_off as u32) << 2),
+                r: ent.r as u32,
+                gate_off,
+                has_gate,
+                pad: [0; 2],
             };
-            self.go(e, C_LOOPCD, "k_add_bias_f32", &a, (E.div_ceil(256), ntok, 1), 256);
+            self.go(e, C_LOOPCD, "k_lowrank_add_f32", &a, (ntok, 1, 1), 256);
         }
         if bound9 { e.unbind(9); }
         if bound8 { e.unbind(8); }
+    }
+
+    #[inline]
+    pub(super) fn apply_qualia_logits(&self, e: &Enc, logits_off: u32, tstride: u32, ntok: usize) {
+        let ql = self.qualia_logits.borrow();
+        let Some(ref lg) = *ql else { return; };
+        e.buf(&lg.buf, 0, 8);
+        let a = LogitBiasArgs { logits_off, tstride, ntok: ntok as u32, n_pairs: lg.count };
+        self.go(e, C_LOOPCD, "k_add_logit_bias_f32", &a, ((lg.count as usize).div_ceil(256), ntok, 1), 256);
+        e.unbind(8);
+    }
+
+    /// Dev-only activation probe copy during single-stream decode (`None` in production = 0 overhead).
+    #[inline]
+    pub(super) fn record_probe_tap(&self, e: &Enc, tap: &str, exec: usize, src_off: u32, dim: usize) {
+        let mut pb = self.probe.borrow_mut();
+        let Some(ref mut p) = *pb else { return; };
+        if !p.wants(tap, exec) { return; }
+        let dst_off = p.cursor as u32;
+        p.cursor += dim;
+        p.step_records.push((tap.to_string(), exec, dst_off as usize, dim));
+        let act = self.act.borrow();
+        self.copy_f32(e, &act, src_off, &p.stage, dst_off, dim as u32);
+        e.buf(&act, 0, 2); // restore slot 2 to `self.act`!
+    }
+
+    /// Enable dev-only 48-exec router logit capture for `routes --scores`.
+    pub fn enable_route_logits(&self) {
+        if self.route_logits_buf.borrow().is_none() {
+            *self.route_logits_buf.borrow_mut() = Some(self.gpu.buffer(crate::qualia::N_EXEC * NEXP * 4));
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_route_logits(&self, e: &Enc, exec: usize, rlog_off: u32) {
+        let rb = self.route_logits_buf.borrow();
+        let Some(ref dst) = *rb else { return; };
+        let act = self.act.borrow();
+        self.copy_f32(e, &act, rlog_off, dst, (exec * NEXP) as u32, NEXP as u32);
+        e.buf(&act, 0, 2); // restore slot 2 to `self.act`!
+    }
+
+    /// Read captured router logits `[48][128]` f32 after a single-stream decode step (`enable_route_logits`).
+    pub fn route_logits(&self) -> Vec<[f32; NEXP]> {
+        let rb = self.route_logits_buf.borrow();
+        let dst = rb.as_ref().expect("route_logits called before enable_route_logits");
+        let raw = dst.read_range::<f32>(0, crate::qualia::N_EXEC * NEXP);
+        raw.chunks_exact(NEXP).map(|c| {
+            let mut arr = [0.0f32; NEXP];
+            arr.copy_from_slice(c);
+            arr
+        }).collect()
+    }
+
+    /// Read the per-layer expert bias `[128]` f32 for physical layer `ip` from `self.pb`.
+    pub fn layer_exp_bias(&self, ip: usize) -> [f32; NEXP] {
+        let raw = self.pb.read_range::<f32>(self.layers[ip].exp_bias as usize, NEXP);
+        let mut arr = [0.0f32; NEXP];
+        arr.copy_from_slice(&raw);
+        arr
     }
 
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
