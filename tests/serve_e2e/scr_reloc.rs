@@ -312,8 +312,8 @@ fn scr_same_length_length_change_and_nope_reorder() {
         let _ = argmax(eng.logits());
     }
 
-    // Drop `eng` before loading a cold fresh `eng2` (14 GiB model fits once in 16 GiB VRAM)
-    drop(eng);
+    // Reset stream 0 on the same engine instead of reloading 14 GiB weights.
+    eng.reset_stream(0);
 
     // ------------------------------------------------------------------
     // 4. Trailing edit + append on > EXT context (1400 -> 1420, edit [1300..1420))
@@ -321,44 +321,42 @@ fn scr_same_length_length_change_and_nope_reorder() {
     //    [1300..1420) so prefill_contrast and decode never hit unmapped SWA pages!
     // ------------------------------------------------------------------
     {
-        let eng2 = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 2048, kv8, streams: 1, ..Default::default() });
-        let tk2 = Tokenizer::load(&eng2.g);
-        let old_toks = make_chunk(&tk2, "history of maritime navigation and celestial charts", 1400);
-        let tail_edit = make_chunk(&tk2, "modern satellite altimetry and inertial guidance", 120);
+        let old_toks = make_chunk(&tk, "history of maritime navigation and celestial charts", 1400);
+        let tail_edit = make_chunk(&tk, "modern satellite altimetry and inertial guidance", 120);
         let mut new_toks = old_toks[..1300].to_vec();
         new_toks.extend_from_slice(&tail_edit);
         assert_eq!(new_toks.len(), 1420);
 
-        let mut s = Session::new(&eng2, &tk2);
+        let mut s = Session::new(&eng, &tk);
         s.prefill(&old_toks);
 
         // Snapshot surviving prefix full-attention rows before trailing SCR edit
         let mut before = Vec::new();
         for &sl in &fslots {
             for &p in &[0usize, 32, 512, 1024, 1299] {
-                before.push((sl, p, eng2.kv_row_bytes(sl, p, 0)));
+                before.push((sl, p, eng.kv_row_bytes(sl, p, 0)));
             }
         }
 
-        eng2.loop_cd.set(0.35);
-        let st = eng2.scr_apply(0, &old_toks, &new_toks, ScrConfig { repair_w: 3, ..Default::default() });
-        assert_no_page_leaks(&eng2, 0, new_toks.len());
+        eng.loop_cd.set(0.35);
+        let st = eng.scr_apply(0, &old_toks, &new_toks, ScrConfig { repair_w: 3, ..Default::default() });
+        assert_no_page_leaks(&eng, 0, new_toks.len());
         assert!(st.reloc.zero_copy_pages.len() >= 40, "expected >=40 zero-copy prefix pages");
 
         for (sl, p, (ok, ov)) in &before {
-            let (nk, nv) = eng2.kv_row_bytes(*sl, *p, 0);
+            let (nk, nv) = eng.kv_row_bytes(*sl, *p, 0);
             assert_eq!((&nk, &nv), (ok, ov), "trailing-edit SCR modified full-attention row slot={sl} pos={p}");
         }
         // Run 4 decode steps with --loop-cd 0.35 active
         let mut tok = st.first_token;
         for i in 0..4 {
-            eng2.set_tokens_on(0, new_toks.len() + i, &[tok]);
-            eng2.step_on(0, new_toks.len() + i, true, false).waitUntilCompleted();
-            tok = argmax(eng2.logits());
+            eng.set_tokens_on(0, new_toks.len() + i, &[tok]);
+            eng.step_on(0, new_toks.len() + i, true, false).waitUntilCompleted();
+            tok = argmax(eng.logits());
         }
-        eng2.loop_cd.set(0.0);
+        eng.loop_cd.set(0.0);
         println!("[SCR trailing edit+append 1400->1420 + --loop-cd 0.35 kv8={kv8}] zc_pages={} prefilled={} swa_min_kpos={} 4 decode steps ok!",
-                 st.reloc.zero_copy_pages.len(), st.prefilled_tokens, eng2.swa_min_kpos(0));
+                 st.reloc.zero_copy_pages.len(), st.prefilled_tokens, eng.swa_min_kpos(0));
     }
 
     println!("=== ALL scr_reloc CHECKS PASSED (kv8={kv8}) ===");

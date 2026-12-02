@@ -1,18 +1,11 @@
 //! Packed WHT-KV4 prefill bit-exactness + auto single-stream `--spec-lookup` in `PagedBatchEngine`.
-//!
-//! Run: `./tools/inkdev.sh test paged_serve_kv4`
+//! Shared onto `ikv_swarm_cache`'s `--kv4` Engine to avoid a redundant 14 GiB Engine::load.
 
-use inkling::engine::{Engine, LoadOpts};
-use inkling::paged::PageBudget;
+use inkling::engine::Engine;
 use inkling::serve::{PagedBatchEngine, ServeReq};
 use inkling::session::Session;
 use inkling::specdec::SpecCfg;
 use inkling::tokenizer::Tokenizer;
-
-fn model() -> String {
-    std::env::var("INK_MODEL")
-        .unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
-}
 
 fn synth_prompt(n: usize, salt: usize) -> Vec<u32> {
     (0..n)
@@ -47,29 +40,13 @@ fn single_stream_greedy(eng: &Engine, tk: &Tokenizer, prompt: &[u32], steps: usi
     out
 }
 
-#[test]
-#[ignore]
-fn paged_serve_kv4_packed_and_spec_lookup() {
-    let budget = PageBudget { total_mib: Some(512), swa_split: Some(0.55) };
-    let eng = Engine::load_with_opts(
-        &model(),
-        LoadOpts {
-            max_ctx: 1536,
-            kv8: true,
-            kv4: true,
-            streams: 4,
-            page_budget: Some(budget),
-            ..Default::default()
-        },
-    );
-    let tk = Tokenizer::load(&eng.g);
-
+pub fn check_kv4_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
     // 1. Packed KV4 prefill must match single-stream KV4 paged prefill token-for-token!
     let p0 = synth_prompt(73, 1);
     let p1 = synth_prompt(109, 2);
-    let ref_g0 = single_stream_greedy(&eng, &tk, &p0, 8);
-    let ref_g1 = single_stream_greedy(&eng, &tk, &p1, 8);
-    let mut sched = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false);
+    let ref_g0 = single_stream_greedy(eng, tk, &p0, 8);
+    let ref_g1 = single_stream_greedy(eng, tk, &p1, 8);
+    let mut sched = PagedBatchEngine::new(eng, 4).with_prefix_sharing(false);
     let id0 = sched.admit(ServeReq::greedy(p0, 8, None)).unwrap();
     let id1 = sched.admit(ServeReq::greedy(p1, 8, None)).unwrap();
     let outs = sched.run();
@@ -83,11 +60,11 @@ fn paged_serve_kv4_packed_and_spec_lookup() {
         "Repeat the exact function verbatim:\n```python\ndef sieve_of_eratosthenes(n):\n    if n < 2:\n        return []\n    is_prime = [True] * (n + 1)\n    is_prime[0] = is_prime[1] = False\n    for p in range(2, int(n ** 0.5) + 1):\n        if is_prime[p]:\n            for m in range(p * p, n + 1, p):\n                is_prime[m] = False\n    return [i for i, ok in enumerate(is_prime) if ok]\n```\nExact copy:\n```python\n",
         true,
     );
-    let mut base = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false);
+    let mut base = PagedBatchEngine::new(eng, 4).with_prefix_sharing(false);
     base.admit(ServeReq::greedy(code_prompt.clone(), 48, Some(tk.eos))).unwrap();
     let base_out = base.run();
 
-    let mut spec = PagedBatchEngine::new(&eng, 4)
+    let mut spec = PagedBatchEngine::new(eng, 4)
         .with_prefix_sharing(false)
         .with_spec(SpecCfg::lookup(3));
     spec.admit(ServeReq::greedy(code_prompt, 48, Some(tk.eos))).unwrap();

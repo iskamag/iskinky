@@ -162,7 +162,7 @@ fn paged_prefill_is_bit_identical() {
     for chunk in [256usize, 1024] {
         for role_name in ["dense", "paged"] {
             let st = std::process::Command::new(&exe)
-                .args(["--exact", "paged_prefill_is_bit_identical", "--ignored", "--nocapture"])
+                .args(["--exact", "prefill_bitexact::paged_prefill_is_bit_identical", "--ignored", "--nocapture"])
                 .env("PAGED_PF_ROLE", role_name).env("PAGED_PF_CTX", ctx.to_string())
                 .env("PAGED_PF_NS", ns.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(","))
                 .env("PAGED_PF_CHUNK", chunk.to_string())

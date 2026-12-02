@@ -1,19 +1,20 @@
-//! The dense disk tier (`--kv-disk` on the position rings) is bit-identical to a resident run, fp16
-//! and kv8: the same prompt and teacher-forced tokens, every logit of every step compared as raw f32
-//! bits plus the K/V rows of positions that live in the file. Needs the IQ4_XS model and a GPU;
+//! Paged decode with and without the disk tier (`--kv-disk` + `INK_PAGED_KV=1`), bit for bit: the same
+//! prompt, the same teacher-forced tokens, every logit of every step compared as raw f32 bits plus the
+//! K/V rows of full-attention slots the tier has spilled to its file. Needs the IQ4_XS model and a GPU;
 //! ignored by default.
 //!
 //!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
-//!     cargo test --release --test dense_disk_bitexact -- --ignored --nocapture
+//!     cargo test --release --test paged_disk_bitexact -- --ignored --nocapture
 //!
-//! `INK_KV8=1` runs the 8-bit cache. Two processes: the resident run writes the reference, the tiered
-//! run replays the tokens -- the first engine has to be gone before the second one is mapped.
+//! `INK_KV8=1` runs the 8-bit page variant. `PAGED_DISK_FULL=1` adds the 2K-context case. Two processes:
+//! the resident run writes the reference, the tiered run replays the tokens — the first engine has to be
+//! gone before the second one is mapped.
 
 use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK, HD, N_SLOT};
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
-/// Serialize the two 14 GiB GPU tests in this binary so `cargo test --test dense_disk_bitexact -- --ignored`
+/// Serialize the two 14 GiB GPU tests in this binary so `cargo test --test paged_disk_bitexact -- --ignored`
 /// does not OOM without `--test-threads=1` (child processes run in separate address spaces).
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -28,50 +29,53 @@ type Row = (usize, usize, Vec<u8>, Vec<u8>);
 
 fn sample_rows(eng: &Engine, n_prompt: usize, n_pos: usize) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
-    // the tier writes the cold part of both kinds to the file: sample the oldest positions, the
-    // boundary area and the newest rows (which are in the hot ring)
+    // full-attention slots hold every position: sample a page that was spilled first (position 0), ones
+    // from the middle of the prompt and the newest
     for slot in 0..N_SLOT {
-        let (swa, _) = eng.slot_kind[slot];
-        let oldest = if swa { n_pos.saturating_sub(inkling::engine::EXT) } else { 0 };
-        for pos in [oldest, oldest + 1, n_prompt / 2, n_prompt, n_pos / 2, n_pos - 1] {
+        if eng.slot_kind[slot].0 { continue; }
+        for pos in [0, n_prompt / 3, n_prompt / 2, n_prompt, n_pos / 2, n_pos - 1] {
             if pos < n_pos && !out.iter().any(|r| r.0 == slot && r.1 == pos) {
                 let (k, v) = eng.kv_row_bytes(slot, pos, 0);
                 out.push((slot, pos, k, v));
             }
         }
     }
+    // sliding-window slots only keep their window: the newest position
+    for slot in 0..N_SLOT {
+        if !eng.slot_kind[slot].0 { continue; }
+        let (k, v) = eng.kv_row_bytes(slot, n_pos - 1, 0);
+        out.push((slot, n_pos - 1, k, v));
+    }
     println!("  {} rows sampled ({} bytes per K or V row)", out.len(), HD * if eng.kv8 { 1 } else { 2 });
     out
 }
 
-/// Prefill and run `steps` decode steps. Returns the logits after the prefill and after every step,
-/// the tokens, the sampled K/V rows and the K/V byte accounting of the run.
+/// Prefill and run `steps` decode steps. Returns the logits after the prefill and after every step, the
+/// tokens, the sampled K/V rows and the K/V byte accounting of the run.
 fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: bool, disk: bool)
-    -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>, [usize; 4]) {
+    -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>, [usize; 5]) {
     KV_DISK.store(disk, std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8, streams: 1, ..Default::default() });
-    assert!(!eng.paged_decode(), "this test is the dense path");
+    assert!(eng.paged_decode(), "this test is the paged path");
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let tk = Tokenizer::load(&eng.g);
     let mut s = Session::new(&eng, &tk);
     s.prefill(prompt);
     let mut out = vec![eng.logits().to_vec()];
     let mut fed = Vec::with_capacity(steps);
-    let mut warm = false;
     for i in 0..steps {
         let t = match feed { Some(f) => f[i], None => eng.logits().iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32 };
         fed.push(t);
         eng.set_tokens(s.n_past, &[t]);
-        eng.gen_reserve(s.n_past);       // the tier is entered (or resized) here, with nothing in flight
+        eng.gen_reserve(s.n_past);       // --kv-disk swaps the pool in here, with nothing in flight
         eng.step(s.n_past, true, false).waitUntilCompleted();
         out.push(eng.logits().to_vec());
         s.n_past += 1;
-        warm |= eng.dense_tier_on();
     }
-    // a second prefill after a tiered decode: `tier_leave` puts the whole cache back in memory for the
-    // prefill and the first decode step after it enters the tier again
-    let more: Vec<u32> = prompt[..32].iter().map(|&t| t.wrapping_mul(31).wrapping_add(7) % 50_000).collect();
-    s.prefill(&more);
+    // a second prompt after a tiered decode: the prefill brings every spilled page back into the pool
+    // and the decode after it tiers again (enter -> leave -> enter)
+    let more = prompt[..32].to_vec();
+    s.prefill(&all_more(&more, steps));
     out.push(eng.logits().to_vec());
     for _ in 0..8 {
         let t = match feed { Some(f) => f[fed.len()], None => eng.logits().iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32 };
@@ -83,15 +87,28 @@ fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: 
         s.n_past += 1;
     }
     let rows = sample_rows(&eng, prompt.len(), s.n_past);
-    let acc = [eng.kv_bytes(), eng.kv_exact_bytes(s.n_past), eng.kv_disk_bytes(s.n_past), warm as usize];
-    if disk {
-        assert!(warm, "the tier never engaged: this case does not exercise it");
-        assert!(acc[2] > 0, "no position is only in the file");
-    } else {
-        assert_eq!(acc[2], 0, "nothing is on disk without --kv-disk");
-    }
+    // accounting: the pool, the file and the staging must add up to the layout the tier reports
+    let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
+    let n_full = N_SLOT - n_swa;
+    let swa_pages = inkling::paged::swa_pages(eng.chunk);
+    let ctx_pages = eng.max_ctx.div_ceil(inkling::paged::KV_BLK);
+    let (pool, spilled, staging, pb) = match eng.pg_disk_layout() {
+        Some(l) => (l.pool_pages, l.spilled_pages, if eng.pg_tier_on() { l.staging_bytes() } else { 0 }, l.page_bytes),
+        None => (ctx_pages, 0, 0, inkling::paged::page_bytes(if eng.kv8 { 1 } else { 2 })),
+    };
+    let expected_pool = (n_swa * swa_pages + n_full * pool) * pb + (swa_pages + ctx_pages) * 8;
+    println!("  layout: {spilled} of {ctx_pages} full pages in the file, pool {pool} pages, staging {staging} bytes, disk {} bytes",
+             spilled * n_full * pb);
+    assert_eq!(eng.paged_bytes(), expected_pool, "paged_bytes does not match the layout");
+    // + 32: the two 16-byte placeholders the dense rings leave behind in paged mode
+    assert_eq!(eng.kv_bytes(), eng.paged_bytes() + staging + 32, "kv_bytes does not match the layout");
+    assert_eq!(eng.kv_disk_bytes(s.n_past), spilled * n_full * pb, "kv_disk_bytes does not match the file");
+    let acc = [eng.paged_bytes(), eng.kv_bytes(), eng.kv_disk_bytes(s.n_past), spilled, ctx_pages];
     (out, fed, rows, acc)
 }
+
+/// the second prefill's tokens: distinct from the first prompt so the rows cannot agree by accident
+fn all_more(seed: &[u32], steps: usize) -> Vec<u32> { seed.iter().map(|&t| (t.wrapping_mul(31).wrapping_add(steps as u32)) % 50_000).collect() }
 
 fn compare(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     let mut worst = 0f32;
@@ -144,26 +161,27 @@ fn load(path: &str) -> (Vec<Vec<f32>>, Vec<u32>, Vec<Row>) {
 }
 
 fn case(ctx: usize, n_prompt: usize, steps: usize, path: &str) {
-    if std::env::var("DENSE_DISK_ROLE").is_err() {
+    let pr = prompt(n_prompt);
+    if std::env::var("PAGED_DISK_ROLE").is_err() {
         let exe = std::env::current_exe().unwrap();
         for role in ["resident", "disk"] {
             let st = std::process::Command::new(&exe)
-                .args(["--exact", "dense_disk_is_bit_identical", "--ignored", "--nocapture"])
-                .env("DENSE_DISK_ROLE", role).env("DENSE_DISK_CTX", ctx.to_string())
-                .env("DENSE_DISK_NS", n_prompt.to_string()).env("DENSE_DISK_STEPS", steps.to_string())
-                .env("DENSE_DISK_FILE", path)
-                .env_remove("INK_PAGED_KV")
+                .args(["--exact", "paged_disk::paged_disk_is_bit_identical", "--ignored", "--nocapture"])
+                .env("PAGED_DISK_ROLE", role).env("PAGED_DISK_CTX", ctx.to_string())
+                .env("PAGED_DISK_NS", n_prompt.to_string()).env("PAGED_DISK_STEPS", steps.to_string())
+                .env("PAGED_DISK_FILE", path)
                 .status().unwrap();
             assert!(st.success(), "{role} pass failed");
         }
         return;
     }
-    let role = std::env::var("DENSE_DISK_ROLE").unwrap();
+    let role = std::env::var("PAGED_DISK_ROLE").unwrap();
     let kv8 = std::env::var("INK_KV8").is_ok();
-    let pr = prompt(n_prompt);
+    std::env::set_var("INK_PAGED_KV", "1");
     if role == "resident" {
         let (logits, fed, rows, acc) = collect(ctx, &pr, None, steps, kv8, false);
-        eprintln!("resident: K/V {} bytes (all in memory {})", acc[0], acc[1]);
+        assert_eq!(acc[2], 0, "nothing is on disk without --kv-disk");
+        eprintln!("resident: paged {} bytes, K/V {} bytes", acc[0], acc[1]);
         dump(path, &logits, &fed, &rows);
     } else {
         let (ref_logits, fed, ref_rows) = load(path);
@@ -176,52 +194,51 @@ fn case(ctx: usize, n_prompt: usize, steps: usize, path: &str) {
             if rk != k || rv != v {
                 let dk: Vec<usize> = (0..rk.len()).filter(|&d| rk[d] != k[d]).collect();
                 let dv: Vec<usize> = (0..rv.len()).filter(|&d| rv[d] != v[d]).collect();
-                println!("slot {s} pos {p} DIFFERS: {} K bytes, {} V bytes; ref K {:?} got K {:?}",
-                         dk.len(), dv.len(), &rk[..8], &k[..8]);
+                println!("slot {s} pos {p} DIFFERS: {} K bytes, {} V bytes {:?}", dk.len(), dv.len(), &dv[..dv.len().min(8)]);
                 bad += 1;
             }
         }
         println!("{} sampled K/V rows: {bad} differ", rows.len());
         let worst = compare(&ref_logits, &logits);
         println!("ctx {ctx}: {} positions x {} logits, max abs diff {worst:e}", ref_logits.len(), ref_logits[0].len());
-        println!("tiered: K/V {} bytes in memory, {} bytes on disk, {} on disk all-in-memory", acc[0], acc[2], acc[1]);
         assert!(worst == 0.0, "ctx {ctx}: the tiered logits differ from the resident ones");
-        assert_eq!(bad, 0, "a row only in the file differs from the resident one");
+        assert_eq!(bad, 0, "a spilled K/V row differs from the resident one");
+        assert!(acc[3] > 0, "no page left the pool: this case does not exercise the tier ({} of {} pages spilled)", acc[3], acc[4]);
+        println!("tiered: paged {} bytes, K/V {} bytes, {} bytes of pages only on disk", acc[0], acc[1], acc[2]);
     }
 }
 
 #[test]
 #[ignore]
-fn dense_disk_is_bit_identical() {
+fn paged_disk_is_bit_identical() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let envn = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-    if std::env::var("DENSE_DISK_ROLE").is_ok() {
-        let ctx = envn("DENSE_DISK_CTX", 1024);
-        case(ctx, envn("DENSE_DISK_NS", 700), envn("DENSE_DISK_STEPS", 96), &std::env::var("DENSE_DISK_FILE").unwrap());
+    if std::env::var("PAGED_DISK_ROLE").is_ok() {
+        let ctx = envn("PAGED_DISK_CTX", 1024);
+        case(ctx, envn("PAGED_DISK_NS", 700), envn("PAGED_DISK_STEPS", 96), &std::env::var("PAGED_DISK_FILE").unwrap());
         return;
     }
     let dir = std::env::temp_dir();
-    let tag = if std::env::var("INK_KV8").is_ok() { "kv8" } else { "fp16" };
-    case(1024, 700, 96, &format!("{}/dense-disk-1024-{tag}.bin", dir.to_str().unwrap()));
-    // a prompt that fits entirely before the tier is entered: everything is spilled at `TIER_MIN`
-    case(1088, 512, 96, &format!("{}/dense-disk-1088-{tag}.bin", dir.to_str().unwrap()));
-    // past the sliding window: the swa ring wraps, so its file reads cross the ring seam
-    if std::env::var("DENSE_DISK_FULL").is_ok() {
-        case(2112, 1200, 96, &format!("{}/dense-disk-2112-{tag}.bin", dir.to_str().unwrap()));
-    }
+    let dir = dir.to_str().unwrap().to_string();
+    case(1024, 700, 96, &format!("{dir}/paged-disk-1024.bin"));
+    // a pool that starts out holding the whole prompt: the first steps read every key from the pool and
+    // only later from the file (the combine is the fused one until the first page leaves)
+    case(1088, 512, 96, &format!("{dir}/paged-disk-1088.bin"));
+    // a 2K context spills four times as many pages and divides the cold part into several rounds
+    if std::env::var("PAGED_DISK_FULL").is_ok() { case(2112, 1500, 128, &format!("{dir}/paged-disk-2112.bin")); }
 }
 
 /// `--loop-cd` identity (`1e-30` and `1 --loop-cd-pass 2`) and default contrast (`DEFAULT_LOOP_CD`) on
-/// dense resident and dense `--kv-disk` (fp16 and `INK_KV8=1`), single process.
+/// paged resident and paged `--kv-disk` (fp16 and `INK_KV8=1`), single process.
 #[test]
 #[ignore]
-fn dense_disk_loop_cd_identity() {
+fn paged_disk_loop_cd_identity() {
     let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::remove_var("INK_PAGED_KV");
+    std::env::set_var("INK_PAGED_KV", "1");
     let kv8 = std::env::var("INK_KV8").is_ok();
     KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 1024, kv8, streams: 1, ..Default::default() });
-    assert!(!eng.paged_decode(), "this test is the dense path");
+    assert!(eng.paged_decode(), "this test is the paged path");
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let tk = Tokenizer::load(&eng.g);
 
@@ -244,15 +261,17 @@ fn dense_disk_loop_cd_identity() {
             eng.step(s.n_past, true, false).waitUntilCompleted();
             out.push(eng.logits().to_vec());
             s.n_past += 1;
-            warm |= eng.dense_tier_on();
+            warm |= eng.pg_tier_on();
         }
-        assert_eq!(warm, expect_tier, "dense tier engagement mismatch (expect_tier={expect_tier})");
-        if expect_tier { assert!(eng.kv_disk_bytes(s.n_past) > 0, "no position is only in the file"); }
+        assert_eq!(warm, expect_tier, "paged tier engagement mismatch (expect_tier={expect_tier})");
+        if expect_tier {
+            assert!(eng.pg_disk_layout().is_some_and(|l| l.spilled_pages > 0), "no page left the pool");
+        }
         let rows = sample_rows(&eng, pr.len(), s.n_past);
         (out, fed, rows)
     };
 
-    for (label, n_prompt, steps, expect_tier) in [("dense-resident", 128usize, 16usize, false), ("dense-disk", 700, 32, true)] {
+    for (label, n_prompt, steps, expect_tier) in [("paged-resident", 128usize, 16usize, false), ("paged-disk", 700, 32, true)] {
         let pr = prompt(n_prompt);
         let (base_l, fed, base_r) = run_one(&pr, steps, None, 0.0, 0, expect_tier);
         for (alpha, pass, name, check_from) in [

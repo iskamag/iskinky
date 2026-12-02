@@ -150,7 +150,7 @@ fn pair(tag: &str, steps: usize, paged: bool, path: &str) {
     if std::env::var("KV8Q_ROLE").is_err() {
         for role in ["fp16", "kv8"] {
             let st = std::process::Command::new(&exe)
-                .args(["--exact", "kv8_quality_against_fp16", "--ignored", "--nocapture"])
+                .args(["--exact", "kv8_quality::kv8_quality_against_fp16", "--ignored", "--nocapture"])
                 .env("KV8Q_ROLE", role).env("KV8Q_STEPS", steps.to_string())
                 .env("KV8Q_PAGED", if paged { "1" } else { "0" }).env("KV8Q_FILE", path)
                 .status().unwrap();

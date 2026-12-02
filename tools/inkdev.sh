@@ -39,8 +39,8 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   gate [--kv8] [--paged] [--strict-only] [--default-only]
                               Run both ref/iq4xs-gate.md prompts with --loop-cd 0 and check char-exact parity
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
-                              Run an integration test (e.g. paged_serve, scr_reloc, kvcache_disk_replay,
-                              paged_batch, paged_disk_bitexact, dense_disk_bitexact, kv8_quality)
+                              Run one of the 5 consolidated GPU suites (paged_core, serve_e2e,
+                              specdec_exact, disk_tier_e2e, misc_kernels); pass a subtest filter after --
   nobs-e2e [--port N]         Fast live nobs agent tool-calling smoke test against serve-paged --kv4
   check-all                   Full pre-commit gate: gen + build + unit + harness all + gate
 
@@ -210,7 +210,7 @@ cmd_test() {
       *) extra+=("$1"); shift ;;
     esac
   done
-  run_in_ink --gpu "${envs[@]}" -- cargo test --release --test "$suite" -- --ignored --nocapture "${extra[@]}"
+  run_in_ink --gpu "${envs[@]}" -- cargo test --release --test "$suite" -- --ignored --nocapture --test-threads=1 "${extra[@]}"
 }
 
 cmd_bench() {
