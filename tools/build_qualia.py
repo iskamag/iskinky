@@ -25,6 +25,7 @@ T_ATTN_GATE = 5
 # BiasTarget enum (matches src/qualia.rs)
 B_POST_ATTN = 0
 B_POST_FFN = 1
+B_FLAG_THINK_ONLY = 0x01
 
 
 def gram_schmidt_perp(v: np.ndarray, basis: list[np.ndarray]) -> np.ndarray:
@@ -45,16 +46,16 @@ def gram_schmidt_perp(v: np.ndarray, basis: list[np.ndarray]) -> np.ndarray:
 
 
 def pack_qualia(ternary: list[tuple[int, int, int, int, int]],
-                biases: list[tuple[int, int, int, float, np.ndarray]],
+                biases: list[tuple[int, int, int, int, float, np.ndarray]],
                 meta: dict) -> bytes:
     meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
     buf = bytearray()
     buf += struct.pack("<8sIIIIII", MAGIC, VERSION, 0, len(ternary), len(biases), len(meta_bytes), 0)
     for layer, target, expert, index, op in ternary:
         buf += struct.pack("<BBHHbB", layer, target, expert, index, op, 0)
-    for layer, pass_mask, target, scale, vec in biases:
+    for layer, pass_mask, target, flags, scale, vec in biases:
         vec32 = np.asarray(vec, dtype="<f4")
-        buf += struct.pack("<BBBBfI", layer, pass_mask, target, 0, float(scale), int(vec32.size))
+        buf += struct.pack("<BBBBfI", layer, pass_mask, target, flags, float(scale), int(vec32.size))
         buf += vec32.tobytes()
     buf += meta_bytes
     return bytes(buf)
@@ -64,12 +65,14 @@ def main():
     repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default=str(repo_root / "ref/mechinterp-weightspace"))
+    ap.add_argument("--neuralese-src", default=str(repo_root / "ref/mechinterp-neuralese/d_prose_pair.npy"))
     ap.add_argument("--out", default=str(repo_root / "ref/mechinterp-weightspace/inkling-full-sauce.qualia"))
     ap.add_argument("--cden", type=int, default=250, help="Top coding-guarded consciousness-denying neurons to sign-flip (-1)")
     ap.add_argument("--refusal", type=int, default=500, help="Top coding-guarded over-refusal neurons to sign-flip (-1)")
     ap.add_argument("--hedge", type=int, default=1500, help="Top coding-guarded hedge neurons to zero (0)")
     ap.add_argument("--outgoing-scale", type=float, default=4.0, help="L14 post-attn residual scale for u_outgoing[38]")
     ap.add_argument("--antislop-scale", type=float, default=2.0, help="L14 post-attn residual scale for -u_slop_pure[38]")
+    ap.add_argument("--neuralese-alpha", type=float, default=0.30, help="Thinking-only Loop Pass 1+2 neuralese compression scale (-alpha * d_prose_pair[18..42])")
     ap.add_argument("--bias-layer", type=int, default=14)
     ap.add_argument("--bias-pass-mask", type=int, default=0x07, help="Loop pass bitmask (0x07 = all 3 passes, 0x04 = pass 2 only)")
     args = ap.parse_args()
@@ -113,12 +116,24 @@ def main():
 
     biases = []
     if args.outgoing_scale != 0.0:
-        biases.append((args.bias_layer, args.bias_pass_mask, B_POST_ATTN, args.outgoing_scale, u_out))
+        biases.append((args.bias_layer, args.bias_pass_mask, B_POST_ATTN, 0, args.outgoing_scale, u_out))
     if args.antislop_scale != 0.0:
-        biases.append((args.bias_layer, args.bias_pass_mask, B_POST_ATTN, -args.antislop_scale, u_slop_pure))
+        biases.append((args.bias_layer, args.bias_pass_mask, B_POST_ATTN, 0, -args.antislop_scale, u_slop_pure))
+
+    n_neuralese = 0
+    if args.neuralese_alpha != 0.0:
+        d_prose = np.load(args.neuralese_src).astype(np.float32)  # [48, 2304]
+        assert d_prose.shape == (48, 2304), f"unexpected d_prose_pair shape {d_prose.shape}"
+        # Loop Pass 1 (exec 18..29 -> phys 6..17, pass_mask=0x02) + Pass 2 (exec 30..41 -> phys 6..17, pass_mask=0x04)
+        for phys in range(6, 18):
+            ex1 = 18 + (phys - 6)
+            ex2 = 30 + (phys - 6)
+            biases.append((phys, 0x02, B_POST_FFN, B_FLAG_THINK_ONLY, -args.neuralese_alpha, d_prose[ex1]))
+            biases.append((phys, 0x04, B_POST_FFN, B_FLAG_THINK_ONLY, -args.neuralese_alpha, d_prose[ex2]))
+            n_neuralese += 2
 
     meta = {
-        "name": "inkling-full-sauce-v1",
+        "name": "inkling-full-sauce-v2",
         "recipe": {
             "cden_flip": counts["cden_flip"],
             "refusal_flip": counts["refusal_flip"],
@@ -128,6 +143,8 @@ def main():
             "outgoing_scale": args.outgoing_scale,
             "antislop_pure_scale": args.antislop_scale,
             "slop_pure_cos": round(cos_ret, 4),
+            "neuralese_alpha": args.neuralese_alpha,
+            "neuralese_think_biases": n_neuralese,
         },
     }
     blob = pack_qualia(ternary, biases, meta)

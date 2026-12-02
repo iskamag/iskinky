@@ -329,7 +329,9 @@ struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, pad: [u32; 3] }
+struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 16], seq_id: [u32; 16], close_toks: [u32; 12] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32 }
 
 /// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
 struct SpecScratch {
@@ -874,6 +876,17 @@ pub struct Engine {
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
     /// optional `.qualia` static per-layer residual biases (`--qualia <path>`)
     qualia_biases: RefCell<Option<crate::qualia::QualiaBiases>>,
+    /// special token IDs for `<|content_thinking|>` gating of `BIAS_FLAG_THINK_ONLY` biases
+    tok_think_open: Option<u32>,
+    tok_think_close: Vec<u32>,
+    /// per-stream `(next_pos_to_scan, in_think)` cursor over `self.toks`
+    stream_think: RefCell<Vec<(usize, bool)>>,
+    /// active thinking-gate mode for current dispatch: 0=none, 1=all, 2=inline64, 3=buf9
+    qualia_think_mode: std::cell::Cell<u32>,
+    qualia_think_mask: std::cell::Cell<u64>,
+    /// per-stream GPU-visible thinking state (`[streams] u32`) updated in-stream by `k_think_upd`
+    qualia_think_state: Buf,
+    qualia_think_bits: RefCell<Buf>,
     pub layers: Vec<Layer>,
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
@@ -1251,6 +1264,31 @@ impl Engine {
                 disk_pages_skipped: Cell::new(0),
             })
         } else { None };
+        let mut tok_think_open = None;
+        let mut tok_think_close = Vec::new();
+        if let Some(crate::gguf::Value::AS(vocab)) = g.kv.get("tokenizer.ggml.tokens") {
+            for (i, s) in vocab.iter().enumerate() {
+                match s.as_str() {
+                    "<|content_thinking|>" => tok_think_open = Some(i as u32),
+                    "<|end_message|>"
+                    | "<|content_text|>"
+                    | "<|content_model_end_sampling|>"
+                    | "<|content_tool_call|>"
+                    | "<|content_tool_error|>"
+                    | "<|content_xml|>"
+                    | "<|content_invoke_tool_json|>"
+                    | "<|content_invoke_tool_text|>"
+                    | "<|message_user|>"
+                    | "<|message_system|>"
+                    | "<|message_model|>"
+                    | "<|message_tool|>" => tok_think_close.push(i as u32),
+                    _ => {}
+                }
+            }
+        }
+        let qualia_think_state = gpu.buffer_host((streams * 4).max(64));
+        unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
+        let qualia_think_bits = gpu.buffer_host(1024);
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -1260,7 +1298,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), qualia_biases: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), qualia_biases: RefCell::new(None), tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
@@ -3181,6 +3219,8 @@ impl Engine {
         }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
         for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
+        for st in self.stream_think.borrow_mut().iter_mut() { *st = (0, false); }
+        unsafe { std::ptr::write_bytes(self.qualia_think_state.contents().as_ptr() as *mut u8, 0, self.qualia_think_state.length()); }
         self.dspark_reset(None);
     }
 
@@ -3267,6 +3307,8 @@ impl Engine {
     pub fn reset_stream(&self, seq: usize) {
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
         self.clear_embd_overrides(seq);
+        self.stream_think.borrow_mut()[seq] = (0, false);
+        unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = 0; }
         self.dspark_reset(Some(seq));
         if seq == 0 {
             self.tier_reset();
@@ -3294,6 +3336,12 @@ impl Engine {
     }
     pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_on(0, start, toks) }
     pub fn set_tokens_on(&self, seq: usize, start: usize, toks: &[u32]) {
+        {
+            let mut st = self.stream_think.borrow_mut();
+            if start < st[seq].0 {
+                st[seq] = (0, false);
+            }
+        }
         let start = self.tok_base(seq) + start;
         let p = self.toks.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
@@ -4013,6 +4061,7 @@ impl Engine {
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
         let e = &cx.e;
         self.bind(e);
+        self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         self.paged_step_prepare(e, seq, pos);
         let ar = self.ar;
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
@@ -4063,6 +4112,7 @@ impl Engine {
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
         let e = &cx.e;
         self.bind(e);
+        self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         self.paged_step_prepare(e, seq, pos);
         let ar = self.ar;
         let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
@@ -4100,6 +4150,7 @@ impl Engine {
             "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
         let e = &cx.e;
         self.bind(e);
+        self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         // paged: allocate this step's page and refresh its page tables before any layer reads them
         if self.paged_decode() { self.paged_step_prepare(e, seq, pos); }
         let ar = self.ar;
@@ -4631,7 +4682,7 @@ impl Engine {
             so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
             self.mv(e, C_WO, &[so]);
         }
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), 0, 1);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), 0, 1, 0);
         if block_start { blocks.push(cur); }
         // ---- FFN input: depth mix (+ control) -> normalized
         let mut st = blocks.clone(); st.push(mid);
@@ -4719,7 +4770,7 @@ impl Engine {
             let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1, 0);
         self.last_out.set(out); self.last_mid.set(mid);
         out
     }
@@ -4885,6 +4936,7 @@ impl Engine {
         let seq_map = Self::pack_seq_map(items);
         let e = Enc::new(cb);
         self.bind_batch(&e, d);
+        self.encode_qualia_think_gpu(&e, items);
         // page mappings (+ COW if needed) first: both decode parities end up holding what this step reads
         for &(seq, pos) in items { self.paged_step_prepare(&e, seq, pos); }
         for (b, &(seq, pos)) in items.iter().enumerate() {
@@ -5307,7 +5359,7 @@ impl Engine {
         so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
         self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input: depth mix (+ control) -> normalized
@@ -5351,7 +5403,7 @@ impl Engine {
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
         self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
@@ -5422,6 +5474,163 @@ impl Engine {
     }
 
     #[inline]
+    fn advance_think_tok(&self, cur: bool, tok: u32) -> bool {
+        if self.tok_think_open == Some(tok) {
+            true
+        } else if self.tok_think_close.contains(&tok) {
+            false
+        } else {
+            cur
+        }
+    }
+
+    #[inline]
+    fn has_think_only_qualia(&self) -> bool {
+        self.qualia_biases.borrow().as_ref().is_some_and(|b| b.has_think_only)
+    }
+
+    /// Advance stream `seq`'s `<|content_thinking|>` cursor up through token index `pos` (inclusive)
+    /// and return whether `pos` is inside `<|content_thinking|>`.
+    fn sync_think_state(&self, seq: usize, pos: usize) -> bool {
+        let mut st = self.stream_think.borrow_mut();
+        let (mut next_p, mut in_think) = st[seq];
+        if pos < next_p {
+            next_p = 0;
+            in_think = false;
+        }
+        let base = self.tok_base(seq);
+        let ptr = self.toks.contents().as_ptr() as *const i32;
+        while next_p <= pos {
+            let tok = unsafe { *ptr.add(base + next_p) } as u32;
+            in_think = self.advance_think_tok(in_think, tok);
+            next_p += 1;
+        }
+        st[seq] = (next_p, in_think);
+        in_think
+    }
+
+    fn set_think_bits_from_vec(&self, bits: &[bool]) {
+        let n = bits.len();
+        let n_true = bits.iter().filter(|&&b| b).count();
+        if n_true == 0 {
+            self.qualia_think_mode.set(0);
+            self.qualia_think_mask.set(0);
+        } else if n_true == n {
+            self.qualia_think_mode.set(1);
+            self.qualia_think_mask.set(u64::MAX);
+        } else if n <= 64 {
+            let mut m = 0u64;
+            for (i, &b) in bits.iter().enumerate() {
+                if b { m |= 1u64 << i; }
+            }
+            self.qualia_think_mode.set(2);
+            self.qualia_think_mask.set(m);
+        } else {
+            let n_words = n.div_ceil(32);
+            let need_bytes = (n_words * 4).max(1024);
+            {
+                let mut buf = self.qualia_think_bits.borrow_mut();
+                if buf.length() < need_bytes {
+                    *buf = self.gpu.buffer_host(need_bytes);
+                }
+                let p = buf.contents().as_ptr() as *mut u32;
+                unsafe { std::ptr::write_bytes(p, 0, n_words); }
+                for (i, &b) in bits.iter().enumerate() {
+                    if b {
+                        unsafe { *p.add(i >> 5) |= 1u32 << (i & 31); }
+                    }
+                }
+            }
+            self.qualia_think_mode.set(3);
+            self.qualia_think_mask.set(0);
+        }
+    }
+
+    /// GPU-stream-ordered `<|content_thinking|>` update for pipelined single/batched decode.
+    /// Safe under 2-step greedy/sampled pipelining because `k_think_upd` reads `TOKS` on the GPU
+    /// stream after any preceding `k_argmax2` / `k_sample` write completes in stream order.
+    fn encode_qualia_think_gpu(&self, e: &Enc, items: &[(usize, usize)]) {
+        if !self.has_think_only_qualia() {
+            self.qualia_think_mode.set(0);
+            return;
+        }
+        let Some(tok_open) = self.tok_think_open else {
+            self.qualia_think_mode.set(0);
+            return;
+        };
+        assert!(items.len() <= 16, "k_think_upd supports up to 16 streams");
+        let mut a = ThinkUpdArgs {
+            ntok: items.len() as u32,
+            tok_open,
+            n_close: self.tok_think_close.len().min(12) as u32,
+            pad: 0,
+            tok_idx: [0; 16],
+            seq_id: [0; 16],
+            close_toks: [0; 12],
+        };
+        for (b, &(seq, pos)) in items.iter().enumerate() {
+            a.tok_idx[b] = (self.tok_base(seq) + pos) as u32;
+            a.seq_id[b] = seq as u32;
+            // Invalidate host cursor since GPU will advance `qualia_think_state[seq]` asynchronously.
+            self.stream_think.borrow_mut()[seq] = (0, false);
+        }
+        for (c, &ct) in self.tok_think_close.iter().take(12).enumerate() {
+            a.close_toks[c] = ct;
+        }
+        e.buf(&self.qualia_think_state, 0, 8);
+        {
+            let tb = self.qualia_think_bits.borrow();
+            e.buf(&tb, 0, 9);
+        }
+        self.go(e, C_LOOPCD, "k_think_upd", &a, (1, 1, 1), 32);
+        e.unbind(9);
+        e.unbind(8);
+        self.qualia_think_mode.set(3);
+        self.qualia_think_mask.set(0);
+    }
+
+    fn prepare_qualia_think_span(&self, seq: usize, p0: usize, n: usize) {
+        if !self.has_think_only_qualia() {
+            self.qualia_think_mode.set(0);
+            return;
+        }
+        let mut cur = if p0 == 0 { false } else { self.sync_think_state(seq, p0 - 1) };
+        let base = self.tok_base(seq);
+        let ptr = self.toks.contents().as_ptr() as *const i32;
+        let mut bits = Vec::with_capacity(n);
+        for i in 0..n {
+            let tok = unsafe { *ptr.add(base + p0 + i) } as u32;
+            cur = self.advance_think_tok(cur, tok);
+            bits.push(cur);
+        }
+        self.stream_think.borrow_mut()[seq] = (p0 + n, cur);
+        unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = cur as u32; }
+        self.set_think_bits_from_vec(&bits);
+    }
+
+    fn prepare_qualia_think_packed(&self, segs: &[PackedSeg]) {
+        if !self.has_think_only_qualia() {
+            self.qualia_think_mode.set(0);
+            return;
+        }
+        let total: usize = segs.iter().map(|s| s.len).sum();
+        let mut bits = Vec::with_capacity(total);
+        let ptr = self.toks.contents().as_ptr() as *const i32;
+        for s in segs {
+            let mut cur = if s.p0 == 0 { false } else { self.sync_think_state(s.seq, s.p0 - 1) };
+            let base = self.tok_base(s.seq);
+            for i in 0..s.len {
+                let tok = unsafe { *ptr.add(base + s.p0 + i) } as u32;
+                cur = self.advance_think_tok(cur, tok);
+                bits.push(cur);
+            }
+            self.stream_think.borrow_mut()[s.seq] = (s.p0 + s.len, cur);
+            unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(s.seq) = cur as u32; }
+        }
+        self.set_think_bits_from_vec(&bits);
+    }
+
+    #[inline]
     fn apply_qualia_bias(
         &self,
         e: &Enc,
@@ -5431,22 +5640,49 @@ impl Engine {
         out_off: u32,
         tstride: u32,
         ntok: usize,
+        tok_off: usize,
     ) {
         let qb = self.qualia_biases.borrow();
         let Some(ref b) = *qb else { return; };
         let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
-        let mut bound = false;
-        for bias_off in b.matching(ip, pass, target) {
-            if !bound {
+        let tmode = self.qualia_think_mode.get();
+        let tmask = self.qualia_think_mask.get();
+        let mut bound8 = false;
+        let mut bound9 = false;
+        for (bias_off, flags) in b.matching(ip, pass, target) {
+            let (mask_lo, mask_hi, kmode) = if (flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0 {
+                match tmode {
+                    0 => continue, // zero thinking tokens -> 0 us overhead!
+                    1 => (0u32, 0u32, 0u32), // all tokens in thinking -> unconditional
+                    2 => (tmask as u32, (tmask >> 32) as u32, 1u32), // inline 64-bit mask
+                    _ => (0u32, 0u32, 2u32), // bitset in slot 9
+                }
+            } else {
+                (0u32, 0u32, 0u32)
+            };
+            if !bound8 {
                 e.buf(&b.buf, 0, 8);
-                bound = true;
+                bound8 = true;
             }
-            let a = AddBiasArgs { out_off, bias_off, tstride, ntok: ntok as u32, dim: E as u32, pad: [0; 3] };
+            if !bound9 {
+                let tb = self.qualia_think_bits.borrow();
+                e.buf(&tb, 0, 9);
+                bound9 = true;
+            }
+            let a = AddBiasArgs {
+                out_off,
+                bias_off,
+                tstride,
+                ntok: ntok as u32,
+                dim: E as u32,
+                mask_lo,
+                mask_hi,
+                mode_off: kmode | ((tok_off as u32) << 2),
+            };
             self.go(e, C_LOOPCD, "k_add_bias_f32", &a, (E.div_ceil(256), ntok, 1), 256);
         }
-        if bound {
-            e.unbind(8);
-        }
+        if bound9 { e.unbind(9); }
+        if bound8 { e.unbind(8); }
     }
 
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
@@ -5593,6 +5829,7 @@ impl Engine {
         self.ensure_spec_scratch();
         self.batch_arena(ntok);
         self.set_tokens_on(seq, pos, tokens);
+        self.prepare_qualia_think_span(seq, pos, tokens.len());
 
         // All verify `mv_batch` dispatches have `epi == 0` (CS is updated solely by `k_verify_kvprep`
         // and `k_verify_postconv`), so `seq_map` is unused and works for any `ntok <= 8`.
@@ -5702,6 +5939,10 @@ impl Engine {
             let mut pg = self.paged.borrow_mut();
             let p = pg.as_mut().unwrap();
             p.commit_verify(seq, pos, acc, ntok);
+        }
+        if self.has_think_only_qualia() && pos + acc > 0 {
+            let st = self.sync_think_state(seq, pos + acc - 1);
+            unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = st as u32; }
         }
         if acc < ntok {
             let cb = self.gpu.cmd();
@@ -6096,6 +6337,10 @@ impl Engine {
             let p = pg.as_mut().unwrap();
             p.commit_verify(seq, pos, acc, ntok);
         }
+        if self.has_think_only_qualia() && pos + acc > 0 {
+            let st = self.sync_think_state(seq, pos + acc - 1);
+            unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = st as u32; }
+        }
         if acc < ntok {
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
@@ -6291,7 +6536,7 @@ impl Engine {
             self.go(e, C_WO, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
             e.unbind(8);
         }
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input + router + MoE experts (parallel across `ntok`, skip fused post-conv via pad[2]=1)
@@ -6383,7 +6628,7 @@ impl Engine {
             self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
             e.unbind(8);
         }
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
@@ -6603,6 +6848,7 @@ impl Engine {
         assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         assert!(self.paged_mode || (!opts.skip_full_kv_write && !opts.skip_swa_kv_write && opts.swa_min_kpos == 0),
                 "PrefillOpts (SWA bounded replay / SCR) requires INK_PAGED_KV=1");
+        self.prepare_qualia_think_span(seq, p0, t);
         // paged prefill: the chunk's attention reads its whole window plus itself, so both must be in
         // the pool. When the free list runs low, drain the queued chunks and retire everything older
         // than this chunk's window; those pages are read by neither this chunk nor the completed ones.
@@ -6954,7 +7200,7 @@ impl Engine {
         self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, sh(vo(mid), E), es, n);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, sh(vo(mid), E), es, n, t - n);
         if block_start { blocks.push(cur); }
         // ---- FFN input
         let mut st: Vec<u32> = blocks.iter().map(|&v| sh(vo(v), E)).collect(); st.push(sh(vo(mid), E));
@@ -7097,7 +7343,7 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, sh(vo(out), E), es, n);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, sh(vo(out), E), es, n, t - n);
         out
     }
 
@@ -7161,6 +7407,7 @@ impl Engine {
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
         let total_t: usize = segs.iter().map(|s| s.len).sum();
         assert!(total_t >= 1 && total_t <= self.chunk, "packed prefill total {total_t} exceeds chunk {}", self.chunk);
+        self.prepare_qualia_think_packed(segs);
         assert!(total_t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
         for (i, s) in segs.iter().enumerate() {
             assert!(s.len >= 1, "empty packed prefill segment");
@@ -7526,7 +7773,7 @@ impl Engine {
         };
         self.go(e, C_WOPOST, "k_packed_state_upd", &su_wo, (E / 256, n_segs, 1), 256);
         e.unbind(8);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input + router + MoE experts (100% token-local across all T packed tokens)
@@ -7609,7 +7856,7 @@ impl Engine {
         };
         self.go(e, C_FFNPOST, "k_packed_state_upd", &su_ffn, (E / 256, n_segs, 1), 256);
         e.unbind(8);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
         out
     }
 }

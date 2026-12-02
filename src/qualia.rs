@@ -19,7 +19,8 @@
 //!   Ternary records (n_ternary * 8 B):
 //!     layer: u8, target: u8, expert: u16, index: u16, op: i8, pad: u8
 //!   Bias records (n_biases * (12 + 4 * dim) B):
-//!     layer: u8, pass_mask: u8, target: u8, pad: u8, scale: f32, dim: u32, data: [f32; dim]
+//!     layer: u8, pass_mask: u8, target: u8, flags: u8, scale: f32, dim: u32, data: [f32; dim]
+//!     (flags bit 0 = BIAS_FLAG_THINK_ONLY: apply only to tokens inside `<|content_thinking|>`)
 //!   Metadata: meta_len UTF-8 bytes (optional JSON description)
 
 use std::fs;
@@ -30,6 +31,8 @@ use crate::hip::{Buf, Gpu};
 
 pub const QUALIA_MAGIC: &[u8; 8] = b"QUALIA01";
 pub const QUALIA_VERSION: u32 = 1;
+/// Bias flag bit 0: apply only to tokens inside `<|content_thinking|>` (e.g. neuralese steering).
+pub const BIAS_FLAG_THINK_ONLY: u8 = 0x01;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +109,7 @@ pub struct BiasEdit {
     pub layer: u8,
     pub pass_mask: u8,
     pub target: BiasTarget,
+    pub flags: u8,
     pub scale: f32,
     pub data: Vec<f32>,
 }
@@ -170,6 +174,7 @@ impl QualiaFile {
             let layer = b[off];
             let pass_mask = b[off + 1];
             let target = BiasTarget::from_u8(b[off + 2])?;
+            let flags = b[off + 3];
             let scale = f32::from_le_bytes(b[off + 4..off + 8].try_into().unwrap());
             let dim = u32::from_le_bytes(b[off + 8..off + 12].try_into().unwrap()) as usize;
             off += 12;
@@ -183,7 +188,7 @@ impl QualiaFile {
                 data.push(f32::from_le_bytes(b[o..o + 4].try_into().unwrap()));
             }
             off += d_bytes;
-            biases.push(BiasEdit { layer, pass_mask, target, scale, data });
+            biases.push(BiasEdit { layer, pass_mask, target, flags, scale, data });
         }
 
         if off + meta_len > b.len() {
@@ -215,7 +220,7 @@ impl QualiaFile {
             out.push(bi.layer);
             out.push(bi.pass_mask);
             out.push(bi.target as u8);
-            out.push(0);
+            out.push(bi.flags);
             out.extend_from_slice(&bi.scale.to_le_bytes());
             out.extend_from_slice(&(bi.data.len() as u32).to_le_bytes());
             for &v in &bi.data {
@@ -284,26 +289,27 @@ pub fn patch_quant_row(row: &mut [u8], ty: u32, op: TernaryOp) -> Result<(), Str
 /// GPU-resident table of pre-scaled `.qualia` residual bias vectors.
 pub struct QualiaBiases {
     pub buf: Buf,
-    entries: Vec<(u8, u8, BiasTarget, u32)>, // (layer, pass_mask, target, float_off)
+    pub has_think_only: bool,
+    entries: Vec<(u8, u8, BiasTarget, u8, u32)>, // (layer, pass_mask, target, flags, float_off)
 }
 
 impl QualiaBiases {
-    /// Merge any biases targeting the same `(layer, pass_mask, target)` and upload once to GPU.
+    /// Merge any biases targeting the same `(layer, pass_mask, target, flags)` and upload once to GPU.
     pub fn build(gpu: &Gpu, biases: &[BiasEdit], dim: usize) -> Option<Self> {
         if biases.is_empty() {
             return None;
         }
-        let mut merged: Vec<(u8, u8, BiasTarget, Vec<f32>)> = Vec::new();
+        let mut merged: Vec<(u8, u8, BiasTarget, u8, Vec<f32>)> = Vec::new();
         for b in biases {
             assert_eq!(b.data.len(), dim, ".qualia bias dim {} != engine E={dim}", b.data.len());
             if b.scale == 0.0 { continue; }
-            if let Some(slot) = merged.iter_mut().find(|x| x.0 == b.layer && x.1 == b.pass_mask && x.2 == b.target) {
-                for (dst, &v) in slot.3.iter_mut().zip(&b.data) {
+            if let Some(slot) = merged.iter_mut().find(|x| x.0 == b.layer && x.1 == b.pass_mask && x.2 == b.target && x.3 == b.flags) {
+                for (dst, &v) in slot.4.iter_mut().zip(&b.data) {
                     *dst += b.scale * v;
                 }
             } else {
                 let scaled: Vec<f32> = b.data.iter().map(|&v| b.scale * v).collect();
-                merged.push((b.layer, b.pass_mask, b.target, scaled));
+                merged.push((b.layer, b.pass_mask, b.target, b.flags, scaled));
             }
         }
         if merged.is_empty() {
@@ -311,22 +317,24 @@ impl QualiaBiases {
         }
         let mut flat: Vec<f32> = Vec::with_capacity(merged.len() * dim);
         let mut entries = Vec::with_capacity(merged.len());
-        for (layer, pass_mask, target, vec) in merged {
+        let mut has_think_only = false;
+        for (layer, pass_mask, target, flags, vec) in merged {
+            if (flags & BIAS_FLAG_THINK_ONLY) != 0 { has_think_only = true; }
             let off = flat.len() as u32;
             flat.extend_from_slice(&vec);
-            entries.push((layer, pass_mask, target, off));
+            entries.push((layer, pass_mask, target, flags, off));
         }
         let bytes = unsafe { std::slice::from_raw_parts(flat.as_ptr() as *const u8, flat.len() * 4) };
-        Some(Self { buf: gpu.buffer_with(bytes), entries })
+        Some(Self { buf: gpu.buffer_with(bytes), has_think_only, entries })
     }
 
-    /// Return all matching bias float offsets for `(phys_layer, pass, target)`.
+    /// Return all matching `(bias_float_off, flags)` for `(phys_layer, pass, target)`.
     #[inline]
-    pub fn matching(&self, layer: usize, pass: usize, target: BiasTarget) -> impl Iterator<Item = u32> + '_ {
+    pub fn matching(&self, layer: usize, pass: usize, target: BiasTarget) -> impl Iterator<Item = (u32, u8)> + '_ {
         let pbit = 1u8 << (pass.min(7));
-        self.entries.iter().filter_map(move |&(l, pm, t, off)| {
+        self.entries.iter().filter_map(move |&(l, pm, t, flags, off)| {
             if l as usize == layer && t == target && (pm == 0xFF || (pm & pbit) != 0) {
-                Some(off)
+                Some((off, flags))
             } else {
                 None
             }
@@ -346,7 +354,8 @@ mod tests {
                 TernaryEdit { layer: 16, target: TernaryTarget::MoeUp, expert: 87, index: 143, op: TernaryOp::Zero },
             ],
             biases: vec![
-                BiasEdit { layer: 14, pass_mask: 0x07, target: BiasTarget::PostAttn, scale: 4.0, data: vec![0.25, -0.5, 1.0] },
+                BiasEdit { layer: 14, pass_mask: 0x07, target: BiasTarget::PostAttn, flags: 0, scale: 4.0, data: vec![0.25, -0.5, 1.0] },
+                BiasEdit { layer: 10, pass_mask: 0x02, target: BiasTarget::PostFfn, flags: BIAS_FLAG_THINK_ONLY, scale: -0.3, data: vec![1.0, 2.0, -0.5] },
             ],
             meta: r#"{"name":"test-qualia"}"#.into(),
         };
