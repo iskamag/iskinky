@@ -909,7 +909,7 @@ pub struct Engine {
     qualia_think_bits: RefCell<Buf>,
     pub layers: Vec<Layer>,
     pub(crate) loops: Vec<LoopW>,
-    pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
+    pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pf_legacy: bool, pf_f16: bool,
     pub skip: std::cell::Cell<u32>,
@@ -1170,7 +1170,12 @@ impl Engine {
         let tok_norm = pb.f32(&g, "token_embd_norm.weight");
         let output_norm = pb.f32(&g, "output_norm.weight");
         let output_res_query = pb.f32(&g, "output_res_query.weight");
-        let tok_embd = qw(&g, "token_embd.weight");
+        let mut tok_embd = qw(&g, "token_embd.weight");
+        let tok_embd_host = crate::tier::is_host("token_embd.weight");
+        if tok_embd_host {
+            // `k_embed` and `k_dspark_build_inp` index relative to their bound buffer 0 (`whost`).
+            tok_embd.off = crate::tier::host_offset_of("token_embd.weight").expect("token_embd host offset");
+        }
         let output = qw(&g, "output.weight");
         assert!(matches!(tok_embd.ty, T_Q4_K | T_Q8_0), "token_embd type {} (k_embed has Q4_K and Q8_0 rows)", type_name(tok_embd.ty));
         assert!(matches!(output.ty, T_Q6_K | T_Q8_0), "output type {} (k_mv has Q6_K and Q8_0 dots)", type_name(output.ty));
@@ -1316,7 +1321,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qualia_biases: RefCell::new(None), qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_bias_edits: RefCell::new(Vec::new()), tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qualia_biases: RefCell::new(None), qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_bias_edits: RefCell::new(Vec::new()), tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),

@@ -1015,7 +1015,7 @@ impl DsparkEngine {
 
             // 1. Build input block: [rms_norm(target_embd[anchor], tok_norm), mask_0..mask_{k-1}]
             e.pso(&self.psos.build_inp);
-            e.buf(&eng.w, 0, 0);
+            e.buf(eng.tok_embd_buf(), 0, 0);
             e.buf(&self.tok_norm, 0, 1);
             e.buf(&self.mask_embd, 0, 2);
             e.buf(&self.x_buf, 0, 3);
@@ -1499,7 +1499,7 @@ impl DsparkEngine {
             for it in &items {
                 let n_blk = 1 + it.k_draft;
                 e.pso(&self.psos.build_inp);
-                e.buf(&eng.w, 0, 0);
+                e.buf(eng.tok_embd_buf(), 0, 0);
                 e.buf(&self.tok_norm, 0, 1);
                 e.buf(&self.mask_embd, 0, 2);
                 e.buf(&self.x_buf, it.tok0 * DS_E * 4, 3);

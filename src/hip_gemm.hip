@@ -1346,6 +1346,41 @@ __device__ __forceinline__ void gu_tile_live(const St & S, uint nloc0, uint mloc
     else gu_tile<1, NC>(S, nloc0, mloc0, half, accg, accu);
 }
 
+// Register-prefetched IQ4_XS 32-weight block fetch + expand (hides DRAM latency behind the dot loop,
+// bit-exact vs dq8_block, 0 scratch spills).
+struct Iq4xsBlk { int4 qs; uint sh; uint sl4; h16 d; };
+
+__device__ __forceinline__ Iq4xsBlk pf_iq4xs_fetch(const uchar * wb, uint row, uint nrows, uint row_bytes, uint k, uint K) {
+    Iq4xsBlk r;
+    if (row < nrows && k + 32 <= K) {
+        const uchar * b = wb + (ulong) row * row_bytes + (k / 256) * 136;
+        r.qs = *(const int4 *) (b + 8 + 16 * ((k % 256) / 32));
+        r.sh = (uint) *(const ushort *) (b + 2);
+        r.sl4 = *(const uint *) (b + 4);
+        r.d = *(const h16 *) b;
+    } else {
+        r.qs = make_int4(0, 0, 0, 0);
+        r.sh = 0; r.sl4 = 0; r.d = (h16) 0;
+    }
+    return r;
+}
+
+__device__ __forceinline__ float pf_iq4xs_expand(const Iq4xsBlk & r, uint k, signed char * o) {
+    const uint ib = (k % 256) / 32;
+    const uint sl = ((r.sl4 >> (8 * (ib >> 1))) >> (4 * (ib & 1))) & 0xFu;
+    const int ls = (int) (sl | (((r.sh >> (2 * ib)) & 3u) << 4));
+    const int * qs = (const int *) &r.qs;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const uint u = (uint) qs[i];
+        const int lo = iq4_lut16((int) (u & 0x0F0F0F0Fu));
+        const int hi = iq4_lut16((int) ((u >> 4) & 0x0F0F0F0Fu));
+        __builtin_memcpy(o + 4 * i, &lo, 4);
+        __builtin_memcpy(o + 16 + 4 * i, &hi, 4);
+    }
+    return (float) r.d * (float) (ls - 32);
+}
+
 // ----------------------------------------------------------------------------- k_moe_gemm_q9 (gate+up)
 extern "C" __global__ void __launch_bounds__(PT, 2) k_moe_gemm_q9(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *) __b2;
@@ -1374,13 +1409,45 @@ extern "C" __global__ void __launch_bounds__(PT, 2) k_moe_gemm_q9(void * __b0, v
     #pragma unroll
     for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { accg[i][j] = 0.0f; accu[i][j] = 0.0f; }
 
-    for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
-        pstage_w2<PT>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        if (a.pad != 0) pstage_xq2<PNCOL, PT>(S, tid, Q, QS, a.K, k0, live, perm, as0);
-        else pstage_xf2<PNCOL, PT>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
-        __syncthreads();
-        if (mloc0 < live) gu_tile_live<PNCOL>(S, rloc, mloc0, half, live, accg, accu);
-        __syncthreads();
+    if (a.wtype == 23) {
+        const uint R0 = tid / PBLK, blk0 = tid % PBLK;
+        const uint R1 = (tid + PT) / PBLK, blk1 = (tid + PT) % PBLK;
+        const uint wrow0 = prow(R0, row0, split, gap);
+        const uint wrow1 = prow(R1, row0, split, gap);
+        Iq4xsBlk cur0 = pf_iq4xs_fetch(ebase, wrow0, a.nrows, a.row_bytes, 32 * blk0, a.K);
+        Iq4xsBlk cur1 = pf_iq4xs_fetch(ebase, wrow1, a.nrows, a.row_bytes, 32 * blk1, a.K);
+        for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+            {
+                __attribute__((aligned(16))) signed char q[32];
+                S.wd[blk0 * PNROW + R0] = (wrow0 < a.nrows && k0 + 32 * blk0 + 32 <= a.K) ? pf_iq4xs_expand(cur0, k0 + 32 * blk0, q) : 0.0f;
+                #pragma unroll
+                for (int st = 0; st < 4; st++) S.w[(blk0 * 4 + st) * PNROW + R0] = (wrow0 < a.nrows && k0 + 32 * blk0 + 32 <= a.K) ? *(const int2 *) (q + 8 * st) : make_int2(0, 0);
+            }
+            {
+                __attribute__((aligned(16))) signed char q[32];
+                S.wd[blk1 * PNROW + R1] = (wrow1 < a.nrows && k0 + 32 * blk1 + 32 <= a.K) ? pf_iq4xs_expand(cur1, k0 + 32 * blk1, q) : 0.0f;
+                #pragma unroll
+                for (int st = 0; st < 4; st++) S.w[(blk1 * 4 + st) * PNROW + R1] = (wrow1 < a.nrows && k0 + 32 * blk1 + 32 <= a.K) ? *(const int2 *) (q + 8 * st) : make_int2(0, 0);
+            }
+            if (a.pad != 0) pstage_xq2<PNCOL, PT>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+            else pstage_xf2<PNCOL, PT>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+            const uint kn = k0 + PKC8;
+            Iq4xsBlk nxt0 = pf_iq4xs_fetch(ebase, wrow0, a.nrows, a.row_bytes, kn + 32 * blk0, a.K);
+            Iq4xsBlk nxt1 = pf_iq4xs_fetch(ebase, wrow1, a.nrows, a.row_bytes, kn + 32 * blk1, a.K);
+            __syncthreads();
+            if (mloc0 < live) gu_tile_live<PNCOL>(S, rloc, mloc0, half, live, accg, accu);
+            __syncthreads();
+            cur0 = nxt0; cur1 = nxt1;
+        }
+    } else {
+        for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+            pstage_w2<PT>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+            if (a.pad != 0) pstage_xq2<PNCOL, PT>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+            else pstage_xf2<PNCOL, PT>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+            __syncthreads();
+            if (mloc0 < live) gu_tile_live<PNCOL>(S, rloc, mloc0, half, live, accg, accu);
+            __syncthreads();
+        }
     }
 
     // Compute SiTU in-place inside accg (avoiding a 16-VGPR `act[4][4]` array), then store.
@@ -1444,17 +1511,43 @@ extern "C" __global__ void __launch_bounds__(PT10, 2) k_moe_gemm_q10(void * __b0
     #pragma unroll
     for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { accg[i][j] = 0.0f; accu[i][j] = 0.0f; }
 
-    for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
-        pstage_w2<PT10>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        if (a.pad != 0) pstage_xq2<PC10, PT10>(S, tid, Q, QS, a.K, k0, live, perm, as0);
-        else pstage_xf2<PC10, PT10>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
-        __syncthreads();
-        if (mloc0 < live) {
-            const uint h0 = (wave >> 2) * 32;
-            const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
-            gu_tile_live<PC10>(S, rloc, mloc0, half, livh, accg, accu);
+    if (a.wtype == 23) {
+        const uint R = tid / PBLK, blk = tid % PBLK;
+        const uint wrow = prow(R, row0, split, gap);
+        Iq4xsBlk cur = pf_iq4xs_fetch(ebase, wrow, a.nrows, a.row_bytes, 32 * blk, a.K);
+        for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+            {
+                __attribute__((aligned(16))) signed char q[32];
+                const bool ok = wrow < a.nrows && k0 + 32 * blk + 32 <= a.K;
+                S.wd[blk * PNROW + R] = ok ? pf_iq4xs_expand(cur, k0 + 32 * blk, q) : 0.0f;
+                #pragma unroll
+                for (int st = 0; st < 4; st++) S.w[(blk * 4 + st) * PNROW + R] = ok ? *(const int2 *) (q + 8 * st) : make_int2(0, 0);
+            }
+            if (a.pad != 0) pstage_xq2<PC10, PT10>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+            else pstage_xf2<PC10, PT10>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+            Iq4xsBlk next = pf_iq4xs_fetch(ebase, wrow, a.nrows, a.row_bytes, k0 + PKC8 + 32 * blk, a.K);
+            __syncthreads();
+            if (mloc0 < live) {
+                const uint h0 = (wave >> 2) * 32;
+                const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
+                gu_tile_live<PC10>(S, rloc, mloc0, half, livh, accg, accu);
+            }
+            __syncthreads();
+            cur = next;
         }
-        __syncthreads();
+    } else {
+        for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+            pstage_w2<PT10>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+            if (a.pad != 0) pstage_xq2<PC10, PT10>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+            else pstage_xf2<PC10, PT10>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+            __syncthreads();
+            if (mloc0 < live) {
+                const uint h0 = (wave >> 2) * 32;
+                const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
+                gu_tile_live<PC10>(S, rloc, mloc0, half, livh, accg, accu);
+            }
+            __syncthreads();
+        }
     }
 
     // Compute SiTU in-place inside accg (avoiding a 16-VGPR `act[4][4]` array), then store.
