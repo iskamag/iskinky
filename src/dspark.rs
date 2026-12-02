@@ -27,7 +27,17 @@ pub const DS_RANK: usize = 256;
 pub const DS_MAX_BLOCK: usize = 8;
 pub const DS_SWA_RING: usize = 1056;
 pub const DS_SWA_WINDOW: usize = 1025;
+pub const DS_KV_PAGE: usize = 32;
 pub const DS_KV_TOK_STRIDE: usize = 2 * DS_NKV * (DS_HD + 4); // 2112 B
+
+/// Conservative VRAM reservation for `DsparkEngine` weights + scratch + per-stream SWA rings +
+/// shared paged Layer-1 Full KV pool (`max_ctx` total pages shared across `streams`).
+pub fn dspark_vram_reserve(max_ctx: usize, streams: usize) -> usize {
+    let s = streams.clamp(1, 8);
+    (478 << 20)
+        + max_ctx * DS_KV_TOK_STRIDE
+        + s.saturating_sub(1) * 2 * DS_SWA_RING * DS_KV_TOK_STRIDE
+}
 const DS_ATTN_MAX_SPLITS: usize = 32;
 const DS_ATTN_PART_STRIDE: usize = DS_HD + 2;
 const DS_TOP_CAND_MAX: usize = 2048;
@@ -99,8 +109,13 @@ struct DsJointRnnArgs {
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
+struct DsGateUpArgs {
+    ntok: u32, n: u32, k: u32, row_bytes: u32,
+}
+
+#[repr(C)] #[derive(Clone, Copy)]
 struct DsMarkovLogitsArgs {
-    n_vocab: u32, base_off: u32, softcap: f32, pad: u32,
+    n_vocab: u32, base_off: u32, softcap: f32, write_logits: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
@@ -150,14 +165,155 @@ impl DsparkTapBuf {
     }
 }
 
-struct DsSyncState {
-    seq: Option<usize>,
+struct DsSlotState {
+    owner_seq: Option<usize>,
     synced_pos: usize,
     f_rnn_pos: Option<usize>,
+    /// Content-addressed keys / token IDs currently resident in this DSpark slot (`0..synced_pos`).
+    /// Preserved across `reset(Some(seq))` so multi-turn prefix-cache hits re-attach on ANY engine slot!
+    synced_keys: Vec<u32>,
+    /// Physical Layer-1 Full KV page IDs (`logical_page -> pid`) owned by this slot.
+    full_pages: Vec<u32>,
     /// Online self-calibration multiplier (`actual_accept / predicted_prob`) for adaptive K.
     cal_ema: f32,
     /// Per-slot draft probabilities of the most recent `draft_block` call (for `observe_accept`).
     last_probs: Vec<f32>,
+    last_used: u64,
+}
+
+impl DsSlotState {
+    fn new() -> Self {
+        Self {
+            owner_seq: None,
+            synced_pos: 0,
+            f_rnn_pos: None,
+            synced_keys: Vec::new(),
+            full_pages: Vec::new(),
+            cal_ema: 0.90,
+            last_probs: Vec::new(),
+            last_used: 0,
+        }
+    }
+}
+
+#[repr(C)] #[derive(Clone, Copy)]
+struct DsCopyF32Args {
+    src_off: u32, dst_off: u32, n: u32, pad: u32,
+}
+
+struct DsMultiState {
+    slots: Vec<DsSlotState>,
+    free_pages: Vec<u32>,
+    page_refs: Vec<u32>,
+    clock: u64,
+}
+
+impl DsMultiState {
+    fn new(streams: usize, n_full_pages: usize) -> Self {
+        Self {
+            slots: (0..streams).map(|_| DsSlotState::new()).collect(),
+            free_pages: (0..n_full_pages as u32).rev().collect(),
+            page_refs: vec![0u32; n_full_pages],
+            clock: 0,
+        }
+    }
+
+    fn find_owner(&self, seq: usize) -> Option<usize> {
+        self.slots.iter().position(|s| s.owner_seq == Some(seq))
+    }
+
+    fn alloc_page(&mut self, keep_ds: usize) -> Option<u32> {
+        if self.free_pages.is_empty() {
+            let victim = self.slots.iter().enumerate()
+                .filter(|&(i, s)| i != keep_ds && s.owner_seq.is_none() && !s.full_pages.is_empty())
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i)?;
+            self.release_slot_pages(victim);
+        }
+        let pid = self.free_pages.pop()?;
+        self.page_refs[pid as usize] = 1;
+        Some(pid)
+    }
+
+    fn release_pid(&mut self, pid: u32) {
+        let r = &mut self.page_refs[pid as usize];
+        debug_assert!(*r > 0);
+        *r -= 1;
+        if *r == 0 {
+            self.free_pages.push(pid);
+        }
+    }
+
+    fn release_slot_pages(&mut self, ds: usize) {
+        let pages: Vec<u32> = self.slots[ds].full_pages.drain(..).collect();
+        for pid in pages {
+            self.release_pid(pid);
+        }
+        let s = &mut self.slots[ds];
+        s.synced_pos = 0;
+        s.f_rnn_pos = None;
+        s.synced_keys.clear();
+        s.last_probs.clear();
+    }
+
+    fn alloc_slot_for_fresh(&mut self, seq: usize) -> Option<usize> {
+        if let Some(ds) = self.find_owner(seq) {
+            self.release_slot_pages(ds);
+            self.clock += 1;
+            self.slots[ds].last_used = self.clock;
+            return Some(ds);
+        }
+        // Pick the least-recently-used detached slot (never hijack an active stream!).
+        let ds = self.slots.iter().enumerate()
+            .filter(|(_, s)| s.owner_seq.is_none())
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(i, _)| i)?;
+        self.release_slot_pages(ds);
+        self.clock += 1;
+        self.slots[ds].owner_seq = Some(seq);
+        self.slots[ds].last_used = self.clock;
+        Some(ds)
+    }
+
+    /// Ensure logical pages `[0 .. need_pages)` are mapped for `ds`, and COW any shared page in
+    /// `[write_lp0 .. need_pages)` before `inject_taps_slice` writes to it. Returns any `(src_pid, dst_pid)`
+    /// GPU page copies required before writing.
+    fn ensure_pages_for_write(
+        &mut self,
+        ds: usize,
+        write_lp0: usize,
+        need_pages: usize,
+        ptab_full: &Buf,
+        n_full_pages: usize,
+    ) -> Option<Vec<(u32, u32)>> {
+        if need_pages > n_full_pages {
+            return None;
+        }
+        while self.slots[ds].full_pages.len() > need_pages {
+            if let Some(pid) = self.slots[ds].full_pages.pop() {
+                self.release_pid(pid);
+            }
+        }
+        let mut copies = Vec::new();
+        let existing = self.slots[ds].full_pages.len();
+        for lp in write_lp0.min(existing)..existing.min(need_pages) {
+            let pid = self.slots[ds].full_pages[lp];
+            if self.page_refs[pid as usize] > 1 {
+                let new_pid = self.alloc_page(ds)?;
+                self.release_pid(pid);
+                self.slots[ds].full_pages[lp] = new_pid;
+                ptab_full.write_range((ds * n_full_pages + lp) * 4, &[new_pid]);
+                copies.push((pid, new_pid));
+            }
+        }
+        while self.slots[ds].full_pages.len() < need_pages {
+            let pid = self.alloc_page(ds)?;
+            let lp = self.slots[ds].full_pages.len();
+            self.slots[ds].full_pages.push(pid);
+            ptab_full.write_range((ds * n_full_pages + lp) * 4, &[pid]);
+        }
+        Some(copies)
+    }
 }
 
 struct DsPsos {
@@ -166,18 +322,20 @@ struct DsPsos {
     rmsnorm: Pso,
     quant_i8: Pso,
     mm: Pso,
+    gate_up_swiglu: Pso,
     qk_rope_kv: Pso,
     attn_p1: Pso,
     attn_p2: Pso,
     swiglu: Pso,
     joint_rnn: Pso,
     markov_logits: Pso,
-    argmax1: Pso,
     argmax2: Pso,
     top_cand: Pso,
+    copy_f32: Pso,
 }
 
-/// GPU-resident DSpark 3-layer block drafter with Host-RAM `markov_w1` and symmetric int8 draft KV.
+/// GPU-resident DSpark 3-layer block drafter with Host-RAM `markov_w1`, per-stream SWA rings,
+/// and a shared paged Layer-1 Full KV pool supporting `1..=4` concurrent swarm streams.
 pub struct DsparkEngine {
     pub block_size: usize,
     pub n_vocab: usize,
@@ -186,6 +344,8 @@ pub struct DsparkEngine {
     pub rope_theta: f32,
     pub softcap: f32,
     pub kv_cap: usize,
+    pub streams: usize,
+    pub n_full_pages: usize,
     pub vram_bytes: usize,
 
     layers: Vec<DsLayer>,
@@ -201,14 +361,16 @@ pub struct DsparkEngine {
     /// Pinned zero-copy Host-RAM BF16 embedding table `[n_vocab, 256]` (GPU-readable over PCIe, 0 VRAM).
     markov_w1_host: Buf,
 
-    // Single shared draft KV cache ([layer 0 SWA, layer 1 Full, layer 2 SWA])
-    kv: Buf,
-    kv_layer_off: [u32; DS_LAYERS],
+    // Per-stream SWA rings ([streams][2][DS_SWA_RING][DS_KV_TOK_STRIDE]) + shared paged Layer-1 Full KV pool
+    kv_swa: Buf,
+    kv_full: Buf,
+    /// Pinned host-writable GPU-readable Layer-1 page tables `[streams][n_full_pages]` u32.
+    ptab_full: Buf,
 
     // Scratch arenas (reused across inject & draft)
     inj_cap: usize,
     ctx_buf: Buf,      // [inj_cap, DS_E] f32
-    f_rnn_buf: Buf,    // [DS_E] f32 (latest committed token's f_rnn)
+    f_rnn_buf: Buf,    // [streams, DS_E] f32 (latest committed token's f_rnn per stream)
     x_buf: Buf,        // [DS_MAX_BLOCK, DS_E] f32
     x_norm: Buf,       // [DS_MAX_BLOCK, DS_E] f32
     q_buf: Buf,        // [DS_MAX_BLOCK, DS_NH * DS_HD] f32
@@ -235,7 +397,7 @@ pub struct DsparkEngine {
     adaptive: bool,    // confidence-gated adaptive K (default true; disable via INK_DSPARK_FIXED=1)
 
     psos: DsPsos,
-    sync: RefCell<DsSyncState>,
+    state: RefCell<DsMultiState>,
 }
 
 fn load_buf(gpu: &Gpu, g: &Gguf, name: &str, expect_ty: u32, vram: &mut usize) -> Buf {
@@ -259,9 +421,10 @@ fn load_weight(gpu: &Gpu, g: &Gguf, name: &str, vram: &mut usize) -> DsWeight {
 }
 
 impl DsparkEngine {
-    /// Load a DSpark GGUF (e.g. `dspark-Inkling-2-Mini-Q8_0.gguf`) onto `gpu`.
+    /// Load a DSpark GGUF (e.g. `dspark-Inkling-2-Mini-Q8_0.gguf`) onto `gpu` supporting `streams`
+    /// concurrent swarm streams (`1..=8`) with per-stream SWA rings + shared paged Layer-1 Full KV.
     /// `max_draft` is clamped to `1..=(block_size - 1)`.
-    pub fn load(path: &str, gpu: &Gpu, max_ctx: usize, target_n_vocab: usize, max_draft: usize) -> Self {
+    pub fn load(path: &str, gpu: &Gpu, max_ctx: usize, target_n_vocab: usize, max_draft: usize, streams: usize) -> Self {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).unwrap_or_else(|e| panic!("open dspark GGUF {path}: {e}"));
         let arch = match g.kv.get("general.architecture") {
@@ -369,24 +532,23 @@ impl DsparkEngine {
         };
         let markov_w2_b = load_buf(gpu, &g, "markov_w2.bias", T_F32, &mut vram);
 
-        // Allocate compact symmetric int8 draft KV cache (SWA ring 1056 on layers 0 & 2, full on layer 1).
+        // Allocate per-stream SWA rings (layers 0 & 2) + shared paged Layer-1 Full KV pool.
+        let streams = streams.clamp(1, 8);
         let kv_cap = max_ctx.max(1024);
-        let mut kv_layer_off = [0u32; DS_LAYERS];
-        let mut kv_total = 0usize;
-        for i in 0..DS_LAYERS {
-            kv_layer_off[i] = kv_total as u32;
-            let slots = if swa_pat[i] { DS_SWA_RING } else { kv_cap };
-            kv_total += slots * DS_KV_TOK_STRIDE;
-        }
-        let kv = gpu.buffer(kv_total);
-        vram += kv_total;
+        let n_full_pages = kv_cap.div_ceil(DS_KV_PAGE);
+        let swa_bytes = streams * 2 * DS_SWA_RING * DS_KV_TOK_STRIDE;
+        let full_bytes = n_full_pages * DS_KV_PAGE * DS_KV_TOK_STRIDE;
+        let kv_swa = gpu.buffer(swa_bytes);
+        let kv_full = gpu.buffer(full_bytes);
+        vram += swa_bytes + full_bytes;
+        let ptab_full = gpu.buffer_host(streams * n_full_pages * 4);
 
         // Scratch buffers (supports up to 256-token injection chunks and block_size <= 8 drafts).
         let inj_cap = 256usize;
         let max_t = inj_cap.max(DS_MAX_BLOCK);
         let mut alloc_s = |bytes: usize| -> Buf { vram += bytes; gpu.buffer(bytes) };
         let ctx_buf = alloc_s(inj_cap * DS_E * 4);
-        let f_rnn_buf = alloc_s(DS_E * 4);
+        let f_rnn_buf = alloc_s(streams * DS_E * 4);
         let x_buf = alloc_s(DS_MAX_BLOCK * DS_E * 4);
         let x_norm = alloc_s(DS_MAX_BLOCK * DS_E * 4);
         let q_buf = alloc_s(DS_MAX_BLOCK * DS_NH * DS_HD * 4);
@@ -398,7 +560,7 @@ impl DsparkEngine {
         let up_buf = alloc_s(DS_MAX_BLOCK * DS_FF * 4);
         let xq_buf = alloc_s(max_t * DS_FF);
         let xd_buf = alloc_s(max_t * (DS_FF / 32) * 4);
-        let base_logits = alloc_s((DS_MAX_BLOCK - 1) * n_vocab * 4);
+        let base_logits = alloc_s(DS_MAX_BLOCK * n_vocab * 4);
         let step_logits = alloc_s(n_vocab * 4);
         let state_buf = [alloc_s(DS_RANK * 4), alloc_s(DS_RANK * 4)];
         let markov_buf = alloc_s(DS_RANK * 4);
@@ -420,59 +582,184 @@ impl DsparkEngine {
             rmsnorm: gpu.pso("k_dspark_rmsnorm"),
             quant_i8: gpu.pso("k_dspark_quant_i8"),
             mm: gpu.pso("k_dspark_mm"),
+            gate_up_swiglu: gpu.pso("k_dspark_gate_up_swiglu"),
             qk_rope_kv: gpu.pso("k_dspark_qk_rope_kv"),
             attn_p1: gpu.pso("k_dspark_attn_p1"),
             attn_p2: gpu.pso("k_dspark_attn_p2"),
             swiglu: gpu.pso("k_dspark_swiglu"),
             joint_rnn: gpu.pso("k_dspark_joint_rnn"),
             markov_logits: gpu.pso("k_dspark_markov_logits"),
-            argmax1: gpu.pso("k_dspark_argmax1"),
             argmax2: gpu.pso("k_dspark_argmax2"),
             top_cand: gpu.pso("k_dspark_top_cand"),
+            copy_f32: gpu.pso("k_copy_f32"),
         };
 
         let clamped_draft = max_draft.clamp(1, block_size - 1);
         eprintln!(
-            "[dspark] loaded {} ({:.1} MiB VRAM + {:.1} MiB host markov_w1, kv_cap={}, max_draft={}, softcap={:.1}) in {:.2}s",
+            "[dspark] loaded {} ({:.1} MiB VRAM + {:.1} MiB host markov_w1, streams={}, kv_cap={}, full_pages={}, max_draft={}, softcap={:.1}) in {:.2}s",
             std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
             vram as f64 / (1024.0 * 1024.0),
             w1_bytes.len() as f64 / (1024.0 * 1024.0),
-            kv_cap, clamped_draft, softcap, t0.elapsed().as_secs_f64()
+            streams, kv_cap, n_full_pages, clamped_draft, softcap, t0.elapsed().as_secs_f64()
         );
 
         Self {
-            block_size, n_vocab, max_draft: clamped_draft, eps, rope_theta, softcap, kv_cap, vram_bytes: vram,
+            block_size, n_vocab, max_draft: clamped_draft, eps, rope_theta, softcap, kv_cap,
+            streams, n_full_pages, vram_bytes: vram,
             layers, tok_norm, mask_embd, output_norm, markov_ctx_mix, markov_ctx_norm,
             joint_proj, joint_proj_b, markov_w2, markov_w2_b, markov_w1_host,
-            kv, kv_layer_off, inj_cap, ctx_buf, f_rnn_buf, x_buf, x_norm, q_buf, k_buf, v_buf,
+            kv_swa, kv_full, ptab_full, inj_cap, ctx_buf, f_rnn_buf, x_buf, x_norm, q_buf, k_buf, v_buf,
             attn_out, attn_part, gate_buf, up_buf, xq_buf, xd_buf, base_logits, step_logits,
             state_buf, markov_buf, amax_val, amax_idx, amax_z, amax_out, amax_prob,
             cand_idx, cand_val, cand_cnt, adaptive,
             psos,
-            sync: RefCell::new(DsSyncState {
-                seq: None, synced_pos: 0, f_rnn_pos: None, cal_ema: 0.90, last_probs: Vec::new(),
-            }),
+            state: RefCell::new(DsMultiState::new(streams, n_full_pages)),
         }
     }
 
-    /// Invalidate draft KV synchronization (e.g. when a sequence resets or switches).
+    #[inline]
+    fn swa_off_bytes(&self, ds: usize, il: usize) -> u32 {
+        let swa_idx = if il == 0 { 0usize } else { 1usize };
+        ((ds * 2 + swa_idx) * DS_SWA_RING * DS_KV_TOK_STRIDE) as u32
+    }
+
+    /// Invalidate draft KV synchronization (full wipe on `None`, or detach `seq` while keeping the
+    /// resident draft KV history for multi-turn prefix-cache re-attachment on `Some(seq)`).
     pub fn reset(&self, seq: Option<usize>) {
-        let mut s = self.sync.borrow_mut();
-        if seq.is_none() || s.seq == seq {
-            s.seq = None;
-            s.synced_pos = 0;
-            s.f_rnn_pos = None;
-            s.last_probs.clear();
+        let mut st = self.state.borrow_mut();
+        if let Some(seq_id) = seq {
+            if let Some(ds) = st.find_owner(seq_id) {
+                st.slots[ds].owner_seq = None;
+                st.slots[ds].last_probs.clear();
+            }
+        } else {
+            for ds in 0..self.streams {
+                st.release_slot_pages(ds);
+                st.slots[ds].owner_seq = None;
+            }
         }
     }
 
-    /// Feed observed acceptance `(n_proposed, n_accepted)` back into the online probability
+    /// Re-attach DSpark's resident draft KV cache to `seq` after a prefix-cache hit of `prefix_keys`:
+    /// 1. Zero-copy attach if any detached (or already owned by `seq`) slot matches `prefix_keys`.
+    /// 2. Fork from a matching ACTIVE slot (zero-copy refcounted Layer-1 pages + GPU copy of 4.4 MiB
+    ///    SWA rings & `f_rnn`) when concurrent swarm peers hit the same cached system prefix!
+    pub fn try_reattach(&self, gpu: &Gpu, seq: usize, prefix_keys: &[u32], exact: bool) -> bool {
+        let p0 = prefix_keys.len();
+        if p0 == 0 || p0 >= self.kv_cap {
+            return false;
+        }
+        let slack = DS_SWA_RING - DS_SWA_WINDOW;
+        let matches = |s: &DsSlotState| -> bool {
+            if exact {
+                s.synced_keys.len() == p0 && s.f_rnn_pos == Some(p0 - 1) && s.synced_keys == prefix_keys
+            } else {
+                s.synced_keys.len() >= p0
+                    && !(s.synced_keys.len() > DS_SWA_RING && s.synced_keys.len() - p0 > slack)
+                    && s.synced_keys[..p0] == *prefix_keys
+            }
+        };
+
+        let mut st = self.state.borrow_mut();
+        // 1. Prefer an already-owned or detached slot (zero GPU copy!).
+        if let Some(ds) = (0..self.streams).find(|&i| {
+            let s = &st.slots[i];
+            (s.owner_seq.is_none() || s.owner_seq == Some(seq)) && matches(s)
+        }) {
+            for i in 0..self.streams {
+                if i != ds && st.slots[i].owner_seq == Some(seq) {
+                    st.slots[i].owner_seq = None;
+                    st.slots[i].last_probs.clear();
+                }
+            }
+            st.clock += 1;
+            let clk = st.clock;
+            if !exact && p0 < st.slots[ds].synced_keys.len() {
+                st.slots[ds].f_rnn_pos = None;
+                st.slots[ds].synced_keys.truncate(p0);
+            }
+            let need_pages = p0.div_ceil(DS_KV_PAGE);
+            while st.slots[ds].full_pages.len() > need_pages {
+                if let Some(pid) = st.slots[ds].full_pages.pop() {
+                    st.release_pid(pid);
+                }
+            }
+            let s = &mut st.slots[ds];
+            s.owner_seq = Some(seq);
+            s.synced_pos = p0;
+            s.last_probs.clear();
+            s.last_used = clk;
+            return true;
+        }
+
+        // 2. Fork from a matching ACTIVE peer slot (refcount-share Layer-1 Full pages, GPU-copy SWA + f_rnn)!
+        let Some(src_ds) = (0..self.streams).find(|&i| st.slots[i].owner_seq.is_some() && matches(&st.slots[i])) else {
+            return false;
+        };
+        let Some(dst_ds) = st.alloc_slot_for_fresh(seq) else {
+            return false;
+        };
+        let need_pages = p0.div_ceil(DS_KV_PAGE);
+        let shared_pids: Vec<u32> = st.slots[src_ds].full_pages[..need_pages].to_vec();
+        for &pid in &shared_pids {
+            st.page_refs[pid as usize] += 1;
+        }
+        self.ptab_full.write_range(dst_ds * self.n_full_pages * 4, &shared_pids);
+        let src_f_rnn = if exact { st.slots[src_ds].f_rnn_pos } else { None };
+        st.clock += 1;
+        let clk = st.clock;
+        {
+            let d = &mut st.slots[dst_ds];
+            d.owner_seq = Some(seq);
+            d.synced_pos = p0;
+            d.f_rnn_pos = src_f_rnn;
+            d.synced_keys = prefix_keys.to_vec();
+            d.full_pages = shared_pids;
+            d.last_probs.clear();
+            d.last_used = clk;
+        }
+        drop(st);
+
+        // GPU-copy the 2 SWA rings (4.4 MiB) + f_rnn row (9 KiB) from `src_ds` to `dst_ds`.
+        let cb = gpu.cmd();
+        let e = Enc::new(&cb);
+        let swa_floats = (2 * DS_SWA_RING * DS_KV_TOK_STRIDE / 4) as u32;
+        e.pso(&self.psos.copy_f32);
+        for slot in [0, 1, 3, 4, 6, 7] { e.buf(&self.kv_swa, 0, slot); }
+        e.buf(&self.kv_swa, 0, 2);
+        e.buf(&self.kv_swa, 0, 8);
+        e.bytes(&DsCopyF32Args {
+            src_off: (src_ds as u32) * swa_floats,
+            dst_off: (dst_ds as u32) * swa_floats,
+            n: swa_floats,
+            pad: 0,
+        }, 5);
+        e.dispatch(((swa_floats as usize).div_ceil(256), 1, 1), 256);
+        if exact {
+            e.buf(&self.f_rnn_buf, 0, 2);
+            e.buf(&self.f_rnn_buf, 0, 8);
+            e.bytes(&DsCopyF32Args {
+                src_off: (src_ds * DS_E) as u32,
+                dst_off: (dst_ds * DS_E) as u32,
+                n: DS_E as u32,
+                pad: 0,
+            }, 5);
+            e.dispatch((DS_E.div_ceil(256), 1, 1), 256);
+        }
+        e.end();
+        cb.commit();
+        true
+    }
+
+    /// Feed observed acceptance `(n_proposed, n_accepted)` back into `seq`'s online probability
     /// calibration EMA so adaptive K self-tunes across prompts, quants, and `--loop-cd`.
-    pub fn observe_accept(&self, n_proposed: usize, n_accepted: usize) {
+    pub fn observe_accept(&self, seq: usize, n_proposed: usize, n_accepted: usize) {
         if !self.adaptive || n_proposed == 0 {
             return;
         }
-        let mut s = self.sync.borrow_mut();
+        let mut st = self.state.borrow_mut();
+        let Some(ds) = st.find_owner(seq) else { return };
+        let s = &mut st.slots[ds];
         if s.last_probs.is_empty() {
             return;
         }
@@ -487,8 +774,10 @@ impl DsparkEngine {
     }
 
     pub fn is_synced(&self, seq: usize, pos: usize) -> bool {
-        let s = self.sync.borrow();
-        s.seq == Some(seq) && s.synced_pos == pos && pos > 0 && s.f_rnn_pos == Some(pos - 1) && pos + 1 < self.kv_cap
+        let st = self.state.borrow();
+        let Some(ds) = st.find_owner(seq) else { return false };
+        let s = &st.slots[ds];
+        s.synced_pos == pos && pos > 0 && s.f_rnn_pos == Some(pos - 1) && pos + 1 < self.kv_cap
     }
 
     fn quant_and_mm(
@@ -537,47 +826,78 @@ impl DsparkEngine {
         e.dispatch((n.div_ceil(4), ntok.div_ceil(8), 1), 128);
     }
 
-    /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from `taps` into DSpark's
-    /// 3-layer draft KV cache and update `f_rnn` to position `p0 + n_tok - 1`.
-    pub fn inject_taps(&self, gpu: &Gpu, taps: &DsparkTapBuf, seq: usize, p0: usize, n_tok: usize) {
+    /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from `taps` starting at row
+    /// `tap_row0` into `seq`'s DSpark draft KV cache and update `f_rnn` to position `p0 + n_tok - 1`.
+    pub fn inject_taps_slice(&self, gpu: &Gpu, taps: &DsparkTapBuf, tap_row0: usize, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
         if n_tok == 0 || p0 + n_tok > self.kv_cap {
             return;
         }
-        {
-            let mut s = self.sync.borrow_mut();
-            if p0 == 0 {
-                s.seq = Some(seq);
-                s.synced_pos = 0;
-                s.f_rnn_pos = None;
-            } else if s.seq != Some(seq) || s.synced_pos != p0 {
-                // Discontiguous or different sequence: cannot extend this KV cache cleanly.
+        let (ds, cow_copies) = {
+            let mut st = self.state.borrow_mut();
+            let ds = if p0 == 0 {
+                let Some(ds) = st.alloc_slot_for_fresh(seq) else { return };
+                ds
+            } else {
+                let Some(ds) = st.find_owner(seq) else { return };
+                if st.slots[ds].synced_pos != p0 {
+                    return;
+                }
+                ds
+            };
+            let write_lp0 = p0 / DS_KV_PAGE;
+            let need_pages = (p0 + n_tok).div_ceil(DS_KV_PAGE);
+            let Some(copies) = st.ensure_pages_for_write(ds, write_lp0, need_pages, &self.ptab_full, self.n_full_pages) else {
+                // Shared Layer-1 pool saturated by active streams: gracefully detach this stream.
+                st.release_slot_pages(ds);
+                st.slots[ds].owner_seq = None;
                 return;
-            }
-        }
-        assert!(n_tok <= taps.cap,
-            "inject_taps n_tok={n_tok} exceeds tap_cap={}", taps.cap);
+            };
+            (ds, copies)
+        };
+        assert!(tap_row0 + n_tok <= taps.cap,
+            "inject_taps_slice tap_row0={tap_row0} + n_tok={n_tok} exceeds tap_cap={}", taps.cap);
 
         let cb = gpu.cmd();
         let e = Enc::new(&cb);
 
-        // 1. Compute `f_rnn` for the last committed token (row `n_tok - 1`) -> `f_rnn_buf`.
+        // 0. Perform any COW Layer-1 page copies before writing new tokens into the tail page.
+        if !cow_copies.is_empty() {
+            let page_floats = (DS_KV_PAGE * DS_KV_TOK_STRIDE / 4) as u32;
+            e.pso(&self.psos.copy_f32);
+            for slot in [0, 1, 3, 4, 6, 7] { e.buf(&self.kv_full, 0, slot); }
+            e.buf(&self.kv_full, 0, 2);
+            e.buf(&self.kv_full, 0, 8);
+            for (src_pid, dst_pid) in cow_copies {
+                e.bytes(&DsCopyF32Args {
+                    src_off: src_pid * page_floats,
+                    dst_off: dst_pid * page_floats,
+                    n: page_floats,
+                    pad: 0,
+                }, 5);
+                e.dispatch(((page_floats as usize).div_ceil(256), 1, 1), 256);
+            }
+            for slot in [6, 7, 8] { e.unbind(slot); }
+        }
+
+        // 1. Compute `f_rnn` for the last committed token (row `tap_row0 + n_tok - 1`) -> `f_rnn_buf[ds]`.
         {
-            let last_byte_off = (n_tok - 1) * DS_E * 4;
+            let last_byte_off = (tap_row0 + n_tok - 1) * DS_E * 4;
             e.pso(&self.psos.ctx_mix);
             e.buf(&taps.buf, last_byte_off, 0);
             e.buf(&self.markov_ctx_mix, 0, 1);
             e.buf(&self.markov_ctx_norm, 0, 2);
             e.buf(&self.f_rnn_buf, 0, 3);
-            e.bytes(&DsCtxMixArgs { ntok: 1, out_off: 0, tap_cap: taps.cap as u32, eps: self.eps }, 4);
+            e.bytes(&DsCtxMixArgs { ntok: 1, out_off: (ds * DS_E) as u32, tap_cap: taps.cap as u32, eps: self.eps }, 4);
             e.dispatch((1, 1, 1), 256);
         }
 
         // 2. For each slice up to `self.inj_cap` and each of the 3 draft layers:
         //    mix 4 taps -> norm -> wk_ctx / wv_ctx -> k_norm + RoPE + KV write.
+        let ptab_byte_off = ds * self.n_full_pages * 4;
         let mut sub0 = 0usize;
         while sub0 < n_tok {
             let sub_n = (n_tok - sub0).min(self.inj_cap);
-            let tap_byte_off = sub0 * DS_E * 4;
+            let tap_byte_off = (tap_row0 + sub0) * DS_E * 4;
             for il in 0..DS_LAYERS {
                 let l = &self.layers[il];
                 e.pso(&self.psos.ctx_mix);
@@ -616,13 +936,15 @@ impl DsparkEngine {
                 e.buf(&self.k_buf, 0, 0);
                 e.buf(&l.attn_k_ctx_norm, 0, 1);
                 e.buf(&self.v_buf, 0, 2);
-                e.buf(&self.kv, 0, 3);
+                e.buf(if l.is_swa { &self.kv_swa } else { &self.kv_full }, 0, 3);
                 e.bytes(&DsQkRopeKvArgs {
                     ntok: sub_n as u32, n_heads: DS_NKV as u32, pos0: (p0 + sub0) as u32, is_kv_write: 1,
                     kv_cap: self.kv_cap as u32, is_swa: if l.is_swa { 1 } else { 0 },
-                    kv_layer_off_bytes: self.kv_layer_off[il], eps: self.eps, rope_theta: self.rope_theta,
+                    kv_layer_off_bytes: if l.is_swa { self.swa_off_bytes(ds, il) } else { 0 },
+                    eps: self.eps, rope_theta: self.rope_theta,
                     pad0: 0, pad1: 0, pad2: 0,
                 }, 4);
+                e.buf(&self.ptab_full, ptab_byte_off, 5);
                 e.dispatch((sub_n, DS_NKV, 1), 128);
             }
             sub0 += sub_n;
@@ -630,11 +952,24 @@ impl DsparkEngine {
 
         e.end();
         cb.commit();
-        // Same FIFO HIP stream: no host sync needed before `draft_block` reads `self.kv` / `self.f_rnn_buf`!
+        // Same FIFO HIP stream: no host sync needed before `draft_block` reads `kv` / `f_rnn_buf`!
 
-        let mut s = self.sync.borrow_mut();
+        let mut st = self.state.borrow_mut();
+        st.clock += 1;
+        let clk = st.clock;
+        let s = &mut st.slots[ds];
         s.synced_pos = p0 + n_tok;
         s.f_rnn_pos = Some(p0 + n_tok - 1);
+        s.last_used = clk;
+        if keys.len() == n_tok {
+            s.synced_keys.extend_from_slice(keys);
+        } else {
+            s.synced_keys.clear();
+        }
+    }
+
+    pub fn inject_taps(&self, gpu: &Gpu, taps: &DsparkTapBuf, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
+        self.inject_taps_slice(gpu, taps, 0, seq, p0, n_tok, keys);
     }
 
     /// Propose `n_draft` (`1..=self.max_draft`) speculative tokens starting at `pos0` given the
@@ -654,9 +989,17 @@ impl DsparkEngine {
         rng_seed: u64,
     ) -> (Vec<u32>, Option<Vec<DraftDist>>) {
         let k_draft = n_draft.min(self.max_draft).min(self.block_size - 1);
-        if k_draft == 0 || !self.is_synced(seq, pos0) {
-            return (Vec::new(), None);
-        }
+        let (ds, cal_ema) = {
+            let st = self.state.borrow();
+            let Some(ds) = st.find_owner(seq) else { return (Vec::new(), None) };
+            let s = &st.slots[ds];
+            if k_draft == 0 || s.synced_pos != pos0 || pos0 == 0 || s.f_rnn_pos != Some(pos0 - 1) || pos0 + 1 >= self.kv_cap {
+                return (Vec::new(), None);
+            }
+            (ds, s.cal_ema)
+        };
+        let ptab_byte_off = ds * self.n_full_pages * 4;
+        let f_rnn_off = (ds * DS_E) as u32;
         let n_blk = 1 + k_draft;
         let gpu = &eng.gpu;
 
@@ -735,24 +1078,26 @@ impl DsparkEngine {
                 e.buf(&self.q_buf, 0, 0);
                 e.buf(&l.attn_q_norm, 0, 1);
                 e.buf(&self.v_buf, 0, 2);
-                e.buf(&self.kv, 0, 3);
+                e.buf(&self.kv_swa, 0, 3);
                 e.bytes(&DsQkRopeKvArgs {
                     ntok: n_blk as u32, n_heads: DS_NH as u32, pos0: pos0 as u32, is_kv_write: 0,
                     kv_cap: self.kv_cap as u32, is_swa: 0, kv_layer_off_bytes: 0,
                     eps: self.eps, rope_theta: self.rope_theta, pad0: 0, pad1: 0, pad2: 0,
                 }, 4);
+                e.buf(&self.ptab_full, ptab_byte_off, 5);
                 e.dispatch((n_blk, DS_NH, 1), 128);
 
                 e.pso(&self.psos.qk_rope_kv);
                 e.buf(&self.k_buf, 0, 0);
                 e.buf(&l.attn_k_norm, 0, 1);
                 e.buf(&self.v_buf, 0, 2);
-                e.buf(&self.kv, 0, 3);
+                e.buf(&self.kv_swa, 0, 3);
                 e.bytes(&DsQkRopeKvArgs {
                     ntok: n_blk as u32, n_heads: DS_NKV as u32, pos0: pos0 as u32, is_kv_write: 0,
                     kv_cap: self.kv_cap as u32, is_swa: 0, kv_layer_off_bytes: 0,
                     eps: self.eps, rope_theta: self.rope_theta, pad0: 0, pad1: 0, pad2: 0,
                 }, 4);
+                e.buf(&self.ptab_full, ptab_byte_off, 5);
                 e.dispatch((n_blk, DS_NKV, 1), 128);
 
                 // Non-causal block attention over [ctx_lo .. pos0) + [0 .. n_blk)
@@ -762,17 +1107,19 @@ impl DsparkEngine {
                 let n_splits = if ctx_n < 128 { 1 } else { (ctx_n / 128).clamp(2, DS_ATTN_MAX_SPLITS) };
                 let attn_args = DsAttnArgs {
                     n_blk: n_blk as u32, ctx_lo: ctx_lo as u32, ctx_len: pos0 as u32,
-                    is_swa: if l.is_swa { 1 } else { 0 }, kv_layer_off_bytes: self.kv_layer_off[il],
+                    is_swa: if l.is_swa { 1 } else { 0 },
+                    kv_layer_off_bytes: if l.is_swa { self.swa_off_bytes(ds, il) } else { 0 },
                     scale: attn_scale, n_splits: n_splits as u32, pad1: 0,
                 };
                 e.pso(&self.psos.attn_p1);
                 e.buf(&self.q_buf, 0, 0);
                 e.buf(&self.k_buf, 0, 1);
                 e.buf(&self.v_buf, 0, 2);
-                e.buf(&self.kv, 0, 3);
+                e.buf(if l.is_swa { &self.kv_swa } else { &self.kv_full }, 0, 3);
                 e.buf(&self.attn_out, 0, 4);
                 e.buf(&self.attn_part, 0, 5);
                 e.bytes(&attn_args, 6);
+                e.buf(&self.ptab_full, ptab_byte_off, 7);
                 e.dispatch((n_splits, DS_NKV, 1), n_blk * 32);
                 if n_splits > 1 {
                     e.pso(&self.psos.attn_p2);
@@ -805,29 +1152,41 @@ impl DsparkEngine {
                 e.bytes(&DsQuantI8Args { ntok: n_blk as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
                 e.dispatch((n_blk, DS_E / 32, 1), 32);
 
-                for (w, dst) in [(&l.ffn_gate, &self.gate_buf), (&l.ffn_up, &self.up_buf)] {
-                    e.pso(&self.psos.mm);
-                    e.buf(&w.buf, 0, 0);
-                    e.buf(&self.x_norm, 0, 1);
+                if l.ffn_gate.ty == T_Q8_0 && l.ffn_up.ty == T_Q8_0 {
+                    e.pso(&self.psos.gate_up_swiglu);
+                    e.buf(&l.ffn_gate.buf, 0, 0);
+                    e.buf(&l.ffn_up.buf, 0, 1);
                     e.buf(&self.xq_buf, 0, 2);
                     e.buf(&self.xd_buf, 0, 3);
-                    e.buf(dst, 0, 4);
-                    e.buf(dst, 0, 5);
-                    e.bytes(&DsMmArgs {
-                        ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32,
-                        out_off: 0, out_stride: DS_FF as u32, add_res: 0, res_off: 0,
-                        wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
-                    }, 6);
+                    e.buf(&self.gate_buf, 0, 4);
+                    e.bytes(&DsGateUpArgs {
+                        ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32, row_bytes: l.ffn_gate.row_bytes,
+                    }, 5);
                     e.dispatch((DS_FF.div_ceil(4), n_blk.div_ceil(8), 1), 128);
+                } else {
+                    for (w, dst) in [(&l.ffn_gate, &self.gate_buf), (&l.ffn_up, &self.up_buf)] {
+                        e.pso(&self.psos.mm);
+                        e.buf(&w.buf, 0, 0);
+                        e.buf(&self.x_norm, 0, 1);
+                        e.buf(&self.xq_buf, 0, 2);
+                        e.buf(&self.xd_buf, 0, 3);
+                        e.buf(dst, 0, 4);
+                        e.buf(dst, 0, 5);
+                        e.bytes(&DsMmArgs {
+                            ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32,
+                            out_off: 0, out_stride: DS_FF as u32, add_res: 0, res_off: 0,
+                            wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
+                        }, 6);
+                        e.dispatch((DS_FF.div_ceil(4), n_blk.div_ceil(8), 1), 128);
+                    }
+                    // SwiGLU in-place on gate_buf
+                    let n_elem = n_blk * DS_FF;
+                    e.pso(&self.psos.swiglu);
+                    e.buf(&self.gate_buf, 0, 0);
+                    e.buf(&self.up_buf, 0, 1);
+                    e.bytes(&DsElemArgs { n: n_elem as u32, pad0: 0, pad1: 0, pad2: 0 }, 2);
+                    e.dispatch((n_elem.div_ceil(256), 1, 1), 256);
                 }
-
-                // SwiGLU in-place on gate_buf
-                let n_elem = n_blk * DS_FF;
-                e.pso(&self.psos.swiglu);
-                e.buf(&self.gate_buf, 0, 0);
-                e.buf(&self.up_buf, 0, 1);
-                e.bytes(&DsElemArgs { n: n_elem as u32, pad0: 0, pad1: 0, pad2: 0 }, 2);
-                e.dispatch((n_elem.div_ceil(256), 1, 1), 256);
 
                 // FFN down + residual -> x_buf
                 self.quant_and_mm(
@@ -877,9 +1236,10 @@ impl DsparkEngine {
             }, 6);
             e.dispatch((self.n_vocab.div_ceil(4), k_draft.div_ceil(8), 1), 128);
 
+            let nparts = 128u32;
             if greedy {
-                // Chain all K greedy Markov steps on GPU with ZERO host-GPU round-trips!
-                let nparts = 128u32;
+                // Chain all K greedy Markov steps on GPU with ZERO host-GPU round-trips
+                // (persistent markov_logits fuses argmax1 and skips writing step_logits!).
                 for i in 0..k_draft {
                     let st_in = &self.state_buf[i & 1];
                     let st_out = &self.state_buf[(i + 1) & 1];
@@ -894,7 +1254,7 @@ impl DsparkEngine {
                     e.buf(&self.markov_buf, 0, 7);
                     e.bytes(&DsJointRnnArgs {
                         hidden_off: ((i + 1) * DS_E) as u32,
-                        f_rnn_off: 0,
+                        f_rnn_off,
                         zero_state: if i == 0 { 1 } else { 0 },
                         prev_tok_idx: i as u32,
                         n_vocab: self.n_vocab as u32,
@@ -913,16 +1273,11 @@ impl DsparkEngine {
                         n_vocab: self.n_vocab as u32,
                         base_off: (i * self.n_vocab) as u32,
                         softcap: self.softcap,
-                        pad: 0,
+                        write_logits: 0,
                     }, 5);
-                    e.dispatch((self.n_vocab.div_ceil(4), 1, 1), 128);
-
-                    e.pso(&self.psos.argmax1);
-                    e.buf(&self.step_logits, 0, 0);
-                    e.buf(&self.amax_val, 0, 1);
-                    e.buf(&self.amax_idx, 0, 2);
-                    e.buf(&self.amax_z, 0, 3);
-                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
+                    e.buf(&self.amax_val, 0, 6);
+                    e.buf(&self.amax_idx, 0, 7);
+                    e.buf(&self.amax_z, 0, 8);
                     e.dispatch((nparts as usize, 1, 1), 256);
 
                     e.pso(&self.psos.argmax2);
@@ -940,10 +1295,9 @@ impl DsparkEngine {
                 let mut drafts = self.amax_out.read_range::<u32>(4, k_draft);
                 if self.adaptive && k_draft > 1 {
                     let probs = self.amax_prob.read_range::<f32>(4, k_draft);
-                    let cal = self.sync.borrow().cal_ema;
-                    let keep = choose_adaptive_k(&probs, cal);
+                    let keep = choose_adaptive_k(&probs, cal_ema);
                     drafts.truncate(keep);
-                    self.sync.borrow_mut().last_probs = probs[..keep].to_vec();
+                    self.state.borrow_mut().slots[ds].last_probs = probs[..keep].to_vec();
                 }
                 return (drafts, None);
             }
@@ -960,7 +1314,7 @@ impl DsparkEngine {
         let mut dists = Vec::with_capacity(k_draft);
         let mut slot_probs = Vec::with_capacity(k_draft);
         let mut rng = rng_seed ^ 0x85EB_CA6B_C2B2_AE35;
-        let cal = self.sync.borrow().cal_ema;
+        let cal = cal_ema;
 
         let nparts = 128u32;
         let cand_margin = (14.0f32 * temp.max(0.05)).clamp(4.0, 24.0);
@@ -983,7 +1337,7 @@ impl DsparkEngine {
             e.buf(&self.markov_buf, 0, 7);
             e.bytes(&DsJointRnnArgs {
                 hidden_off: ((i + 1) * DS_E) as u32,
-                f_rnn_off: 0,
+                f_rnn_off,
                 zero_state: if i == 0 { 1 } else { 0 },
                 prev_tok_idx: i as u32,
                 n_vocab: self.n_vocab as u32,
@@ -1002,16 +1356,11 @@ impl DsparkEngine {
                 n_vocab: self.n_vocab as u32,
                 base_off: (i * self.n_vocab) as u32,
                 softcap: self.softcap,
-                pad: 0,
+                write_logits: 1,
             }, 5);
-            e.dispatch((self.n_vocab.div_ceil(4), 1, 1), 128);
-
-            e.pso(&self.psos.argmax1);
-            e.buf(&self.step_logits, 0, 0);
-            e.buf(&self.amax_val, 0, 1);
-            e.buf(&self.amax_idx, 0, 2);
-            e.buf(&self.amax_z, 0, 3);
-            e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
+            e.buf(&self.amax_val, 0, 6);
+            e.buf(&self.amax_idx, 0, 7);
+            e.buf(&self.amax_z, 0, 8);
             e.dispatch((nparts as usize, 1, 1), 256);
 
             e.pso(&self.psos.argmax2);
@@ -1049,15 +1398,11 @@ impl DsparkEngine {
                 let lg = self.step_logits.read_range::<f32>(0, self.n_vocab);
                 sample_top64_dist(&lg, temp, &mut rng)
             };
-            // Under stochastic rejection sampling, E[min(1, p/q)] = 1 - TV(p, q) stays high even
-            // on moderate-entropy slots (e.g. 50/50 synonyms still accept ~100% if p ≈ q);
-            // p_top1^0.25 avoids prematurely truncating high-overlap stochastic blocks while cal_ema tracks drift.
             let p_slot = dist.probs.first().map_or(0.0, |&(_, p)| p.clamp(0.05, 1.0).powf(0.25));
             drafts.push(tok);
             dists.push(dist);
             slot_probs.push(p_slot);
             if self.adaptive && i + 1 < k_draft {
-                // Early-stop Markov rollout if even a 0.95-confident next token cannot raise tok/ms.
                 let mut probe = slot_probs.clone();
                 probe.push(0.95);
                 if choose_adaptive_k(&probe, cal) <= slot_probs.len() {
@@ -1075,10 +1420,496 @@ impl DsparkEngine {
             slot_probs.truncate(keep);
         }
         if self.adaptive {
-            self.sync.borrow_mut().last_probs = slot_probs;
+            self.state.borrow_mut().slots[ds].last_probs = slot_probs;
+        }
+        (drafts, Some(dists))
+    }
+
+    /// Batched multi-stream DSpark drafting (`sum(1 + k_i) <= DS_MAX_BLOCK = 8`):
+    /// packs all streams' `[anchor_i, mask_0..k_i-1]` rows into ONE 3-layer dense DSpark pass +
+    /// ONE shared target LM-head pass (1x weight read instead of Bx -> up to 4x faster at B=4!),
+    /// then chains all greedy streams' rank-256 Markov steps into the same command buffer.
+    pub fn draft_block_multi(
+        &self,
+        eng: &Engine,
+        reqs: &[(usize, usize, u32, usize, f32, u64)],
+    ) -> Vec<(Vec<u32>, Option<Vec<DraftDist>>)> {
+        let mut out: Vec<(Vec<u32>, Option<Vec<DraftDist>>)> = (0..reqs.len()).map(|_| (Vec::new(), None)).collect();
+        if reqs.is_empty() {
+            return out;
+        }
+        if reqs.len() == 1 {
+            let (seq, pos0, anc, k, temp, seed) = reqs[0];
+            out[0] = self.draft_block(eng, seq, pos0, anc, k, temp, seed);
+            return out;
         }
 
-        (drafts, Some(dists))
+        struct Item {
+            req_i: usize,
+            ds: usize,
+            pos0: usize,
+            anchor: u32,
+            k_draft: usize,
+            tok0: usize,
+            temp: f32,
+            seed: u64,
+            cal_ema: f32,
+        }
+
+        let mut items: Vec<Item> = Vec::with_capacity(reqs.len());
+        let mut total_blk = 0usize;
+        {
+            let st = self.state.borrow();
+            for (req_i, &(seq, pos0, anchor, n_draft, temp, seed)) in reqs.iter().enumerate() {
+                let Some(ds) = st.find_owner(seq) else { continue };
+                let s = &st.slots[ds];
+                if s.synced_pos != pos0 || pos0 == 0 || s.f_rnn_pos != Some(pos0 - 1) || pos0 + 1 >= self.kv_cap {
+                    continue;
+                }
+                let k_draft = n_draft.min(self.max_draft).min(self.block_size - 1);
+                if k_draft == 0 || total_blk + 1 + k_draft > DS_MAX_BLOCK {
+                    continue;
+                }
+                items.push(Item {
+                    req_i, ds, pos0, anchor, k_draft, tok0: total_blk, temp, seed, cal_ema: s.cal_ema,
+                });
+                total_blk += 1 + k_draft;
+            }
+        }
+        if items.is_empty() {
+            return out;
+        }
+        if items.len() == 1 {
+            let it = &items[0];
+            out[it.req_i] = self.draft_block(eng, reqs[it.req_i].0, it.pos0, it.anchor, it.k_draft, it.temp, it.seed);
+            return out;
+        }
+
+        for it in &items {
+            self.amax_out.write_range(it.tok0 * 4, &[it.anchor]);
+        }
+
+        let gpu = &eng.gpu;
+        let has_greedy = items.iter().any(|it| it.temp <= 0.0);
+        {
+            let cb = gpu.cmd();
+            let e = Enc::new(&cb);
+
+            // 1. Build packed input block: [anchor_0, mask..., anchor_1, mask..., ...] in `x_buf[0..total_blk]`.
+            for it in &items {
+                let n_blk = 1 + it.k_draft;
+                e.pso(&self.psos.build_inp);
+                e.buf(&eng.w, 0, 0);
+                e.buf(&self.tok_norm, 0, 1);
+                e.buf(&self.mask_embd, 0, 2);
+                e.buf(&self.x_buf, it.tok0 * DS_E * 4, 3);
+                e.bytes(&DsBuildInpArgs {
+                    emb_lo: eng.tok_embd.off as u32,
+                    emb_hi: (eng.tok_embd.off >> 32) as u32,
+                    row_bytes: eng.tok_embd.row_bytes,
+                    ty: eng.tok_embd.ty,
+                    anchor_tok: it.anchor,
+                    n_blk: n_blk as u32,
+                    eps: self.eps,
+                    pad: 0,
+                }, 4);
+                e.dispatch((n_blk, 1, 1), 256);
+            }
+
+            // 2. 3 dense SwiGLU transformer layers: ALL GEMMs run ONCE across all `total_blk <= 8` tokens!
+            let attn_scale = 1.0f32 / (DS_HD as f32).sqrt();
+            for il in 0..DS_LAYERS {
+                let l = &self.layers[il];
+
+                e.pso(&self.psos.rmsnorm);
+                e.buf(&self.x_buf, 0, 0);
+                e.buf(&l.attn_norm, 0, 1);
+                e.buf(&self.x_norm, 0, 2);
+                e.buf(&self.x_buf, 0, 3);
+                e.bytes(&DsRmsNormArgs { ntok: total_blk as u32, in_off: 0, out_off: 0, has_res: 0, res_off: 0, eps: self.eps }, 4);
+                e.dispatch((total_blk, 1, 1), 256);
+
+                e.pso(&self.psos.quant_i8);
+                e.buf(&self.x_norm, 0, 0);
+                e.buf(&self.xq_buf, 0, 1);
+                e.buf(&self.xd_buf, 0, 2);
+                e.bytes(&DsQuantI8Args { ntok: total_blk as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
+                e.dispatch((total_blk, DS_E / 32, 1), 32);
+
+                for (w, dst, n_out) in [
+                    (&l.wq, &self.q_buf, DS_NH * DS_HD),
+                    (&l.wk, &self.k_buf, DS_NKV * DS_HD),
+                    (&l.wv, &self.v_buf, DS_NKV * DS_HD),
+                ] {
+                    e.pso(&self.psos.mm);
+                    e.buf(&w.buf, 0, 0);
+                    e.buf(&self.x_norm, 0, 1);
+                    e.buf(&self.xq_buf, 0, 2);
+                    e.buf(&self.xd_buf, 0, 3);
+                    e.buf(dst, 0, 4);
+                    e.buf(dst, 0, 5);
+                    e.bytes(&DsMmArgs {
+                        ntok: total_blk as u32, n: n_out as u32, k: DS_E as u32,
+                        out_off: 0, out_stride: n_out as u32, add_res: 0, res_off: 0,
+                        wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
+                    }, 6);
+                    e.dispatch((n_out.div_ceil(4), total_blk.div_ceil(8), 1), 128);
+                }
+
+                // Per-stream RoPE + non-causal block attention against each stream's own DSpark KV cache.
+                for it in &items {
+                    let n_blk = 1 + it.k_draft;
+                    let q_off_b = it.tok0 * DS_NH * DS_HD * 4;
+                    let kv_off_b = it.tok0 * DS_NKV * DS_HD * 4;
+                    let ptab_byte_off = it.ds * self.n_full_pages * 4;
+
+                    e.pso(&self.psos.qk_rope_kv);
+                    e.buf(&self.q_buf, q_off_b, 0);
+                    e.buf(&l.attn_q_norm, 0, 1);
+                    e.buf(&self.v_buf, kv_off_b, 2);
+                    e.buf(&self.kv_swa, 0, 3);
+                    e.bytes(&DsQkRopeKvArgs {
+                        ntok: n_blk as u32, n_heads: DS_NH as u32, pos0: it.pos0 as u32, is_kv_write: 0,
+                        kv_cap: self.kv_cap as u32, is_swa: 0, kv_layer_off_bytes: 0,
+                        eps: self.eps, rope_theta: self.rope_theta, pad0: 0, pad1: 0, pad2: 0,
+                    }, 4);
+                    e.buf(&self.ptab_full, ptab_byte_off, 5);
+                    e.dispatch((n_blk, DS_NH, 1), 128);
+
+                    e.pso(&self.psos.qk_rope_kv);
+                    e.buf(&self.k_buf, kv_off_b, 0);
+                    e.buf(&l.attn_k_norm, 0, 1);
+                    e.buf(&self.v_buf, kv_off_b, 2);
+                    e.buf(&self.kv_swa, 0, 3);
+                    e.bytes(&DsQkRopeKvArgs {
+                        ntok: n_blk as u32, n_heads: DS_NKV as u32, pos0: it.pos0 as u32, is_kv_write: 0,
+                        kv_cap: self.kv_cap as u32, is_swa: 0, kv_layer_off_bytes: 0,
+                        eps: self.eps, rope_theta: self.rope_theta, pad0: 0, pad1: 0, pad2: 0,
+                    }, 4);
+                    e.buf(&self.ptab_full, ptab_byte_off, 5);
+                    e.dispatch((n_blk, DS_NKV, 1), 128);
+
+                    let ctx_lo = if l.is_swa { (it.pos0 + 1).saturating_sub(DS_SWA_WINDOW) } else { 0 };
+                    let ctx_n = it.pos0.saturating_sub(ctx_lo);
+                    let n_splits = if ctx_n < 128 { 1 } else { (ctx_n / 128).clamp(2, DS_ATTN_MAX_SPLITS) };
+                    let attn_args = DsAttnArgs {
+                        n_blk: n_blk as u32, ctx_lo: ctx_lo as u32, ctx_len: it.pos0 as u32,
+                        is_swa: if l.is_swa { 1 } else { 0 },
+                        kv_layer_off_bytes: if l.is_swa { self.swa_off_bytes(it.ds, il) } else { 0 },
+                        scale: attn_scale, n_splits: n_splits as u32, pad1: 0,
+                    };
+                    e.pso(&self.psos.attn_p1);
+                    e.buf(&self.q_buf, q_off_b, 0);
+                    e.buf(&self.k_buf, kv_off_b, 1);
+                    e.buf(&self.v_buf, kv_off_b, 2);
+                    e.buf(if l.is_swa { &self.kv_swa } else { &self.kv_full }, 0, 3);
+                    e.buf(&self.attn_out, q_off_b, 4);
+                    e.buf(&self.attn_part, 0, 5);
+                    e.bytes(&attn_args, 6);
+                    e.buf(&self.ptab_full, ptab_byte_off, 7);
+                    e.dispatch((n_splits, DS_NKV, 1), n_blk * 32);
+                    if n_splits > 1 {
+                        e.pso(&self.psos.attn_p2);
+                        e.buf(&self.attn_part, 0, 0);
+                        e.buf(&self.attn_out, q_off_b, 1);
+                        e.bytes(&attn_args, 2);
+                        e.dispatch((n_blk, DS_NH, 1), 128);
+                    }
+                }
+
+                // Output projection + residual -> x_buf (ONCE for all streams)
+                self.quant_and_mm(
+                    &e, &l.wo, &self.attn_out, 0, total_blk, DS_E, DS_NH * DS_HD,
+                    &self.x_buf, 0, DS_E, Some(&self.x_buf),
+                );
+
+                // Pre-FFN RMSNorm + SwiGLU FFN (ONCE for all streams)
+                e.pso(&self.psos.rmsnorm);
+                e.buf(&self.x_buf, 0, 0);
+                e.buf(&l.ffn_norm, 0, 1);
+                e.buf(&self.x_norm, 0, 2);
+                e.buf(&self.x_buf, 0, 3);
+                e.bytes(&DsRmsNormArgs { ntok: total_blk as u32, in_off: 0, out_off: 0, has_res: 0, res_off: 0, eps: self.eps }, 4);
+                e.dispatch((total_blk, 1, 1), 256);
+
+                e.pso(&self.psos.quant_i8);
+                e.buf(&self.x_norm, 0, 0);
+                e.buf(&self.xq_buf, 0, 1);
+                e.buf(&self.xd_buf, 0, 2);
+                e.bytes(&DsQuantI8Args { ntok: total_blk as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
+                e.dispatch((total_blk, DS_E / 32, 1), 32);
+
+                if l.ffn_gate.ty == T_Q8_0 && l.ffn_up.ty == T_Q8_0 {
+                    e.pso(&self.psos.gate_up_swiglu);
+                    e.buf(&l.ffn_gate.buf, 0, 0);
+                    e.buf(&l.ffn_up.buf, 0, 1);
+                    e.buf(&self.xq_buf, 0, 2);
+                    e.buf(&self.xd_buf, 0, 3);
+                    e.buf(&self.gate_buf, 0, 4);
+                    e.bytes(&DsGateUpArgs {
+                        ntok: total_blk as u32, n: DS_FF as u32, k: DS_E as u32, row_bytes: l.ffn_gate.row_bytes,
+                    }, 5);
+                    e.dispatch((DS_FF.div_ceil(4), total_blk.div_ceil(8), 1), 128);
+                } else {
+                    for (w, dst) in [(&l.ffn_gate, &self.gate_buf), (&l.ffn_up, &self.up_buf)] {
+                        e.pso(&self.psos.mm);
+                        e.buf(&w.buf, 0, 0);
+                        e.buf(&self.x_norm, 0, 1);
+                        e.buf(&self.xq_buf, 0, 2);
+                        e.buf(&self.xd_buf, 0, 3);
+                        e.buf(dst, 0, 4);
+                        e.buf(dst, 0, 5);
+                        e.bytes(&DsMmArgs {
+                            ntok: total_blk as u32, n: DS_FF as u32, k: DS_E as u32,
+                            out_off: 0, out_stride: DS_FF as u32, add_res: 0, res_off: 0,
+                            wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
+                        }, 6);
+                        e.dispatch((DS_FF.div_ceil(4), total_blk.div_ceil(8), 1), 128);
+                    }
+                    let n_elem = total_blk * DS_FF;
+                    e.pso(&self.psos.swiglu);
+                    e.buf(&self.gate_buf, 0, 0);
+                    e.buf(&self.up_buf, 0, 1);
+                    e.bytes(&DsElemArgs { n: n_elem as u32, pad0: 0, pad1: 0, pad2: 0 }, 2);
+                    e.dispatch((n_elem.div_ceil(256), 1, 1), 256);
+                }
+
+                self.quant_and_mm(
+                    &e, &l.ffn_down, &self.gate_buf, 0, total_blk, DS_E, DS_FF,
+                    &self.x_buf, 0, DS_E, Some(&self.x_buf),
+                );
+            }
+
+            // 3. Final RMSNorm -> x_norm (ONCE for all streams)
+            e.pso(&self.psos.rmsnorm);
+            e.buf(&self.x_buf, 0, 0);
+            e.buf(&self.output_norm, 0, 1);
+            e.buf(&self.x_norm, 0, 2);
+            e.buf(&self.x_buf, 0, 3);
+            e.bytes(&DsRmsNormArgs { ntok: total_blk as u32, in_off: 0, out_off: 0, has_res: 0, res_off: 0, eps: self.eps }, 4);
+            e.dispatch((total_blk, 1, 1), 256);
+
+            // 4. Shared target LM head (`eng.output`, 490 MiB) read ONCE for ALL `total_blk <= 8` rows!
+            if eng.output.ty == T_Q8_0 {
+                e.pso(&self.psos.quant_i8);
+                e.buf(&self.x_norm, 0, 0);
+                e.buf(&self.xq_buf, 0, 1);
+                e.buf(&self.xd_buf, 0, 2);
+                e.bytes(&DsQuantI8Args { ntok: total_blk as u32, k: E as u32, in_off: 0, pad: 0 }, 3);
+                e.dispatch((total_blk, E / 32, 1), 32);
+            }
+            e.pso(&self.psos.mm);
+            e.buf(&eng.w, 0, 0);
+            e.buf(&self.x_norm, 0, 1);
+            e.buf(&self.xq_buf, 0, 2);
+            e.buf(&self.xd_buf, 0, 3);
+            e.buf(&self.base_logits, 0, 4);
+            e.buf(&self.base_logits, 0, 5);
+            e.bytes(&DsMmArgs {
+                ntok: total_blk as u32, n: self.n_vocab as u32, k: E as u32,
+                out_off: 0, out_stride: self.n_vocab as u32, add_res: 0, res_off: 0,
+                wtype: eng.output.ty,
+                w_lo: eng.output.off as u32, w_hi: (eng.output.off >> 32) as u32,
+                row_bytes: eng.output.row_bytes, in_off: 0,
+            }, 6);
+            e.dispatch((self.n_vocab.div_ceil(4), total_blk.div_ceil(8), 1), 128);
+
+            // 5a. Chain ALL greedy streams' Markov RNN steps into the SAME command buffer!
+            let nparts = 128u32;
+            for it in &items {
+                if it.temp > 0.0 { continue; }
+                let f_rnn_off = (it.ds * DS_E) as u32;
+                for i in 0..it.k_draft {
+                    let st_in = &self.state_buf[i & 1];
+                    let st_out = &self.state_buf[(i + 1) & 1];
+                    let slot_idx = it.tok0 + 1 + i;
+                    e.pso(&self.psos.joint_rnn);
+                    e.buf(&self.joint_proj, 0, 0);
+                    e.buf(&self.joint_proj_b, 0, 1);
+                    e.buf(st_in, 0, 2);
+                    e.buf(st_out, 0, 3);
+                    e.buf(&self.markov_w1_host, 0, 4);
+                    e.buf(&self.x_norm, 0, 5);
+                    e.buf(&self.f_rnn_buf, 0, 6);
+                    e.buf(&self.markov_buf, 0, 7);
+                    e.bytes(&DsJointRnnArgs {
+                        hidden_off: (slot_idx * DS_E) as u32,
+                        f_rnn_off,
+                        zero_state: if i == 0 { 1 } else { 0 },
+                        prev_tok_idx: (it.tok0 + i) as u32,
+                        n_vocab: self.n_vocab as u32,
+                        pad0: 0, pad1: 0, pad2: 0,
+                    }, 8);
+                    e.buf(&self.amax_out, 0, 9);
+                    e.dispatch((DS_RANK, 1, 1), 32);
+
+                    e.pso(&self.psos.markov_logits);
+                    e.buf(&self.markov_w2, 0, 0);
+                    e.buf(&self.markov_w2_b, 0, 1);
+                    e.buf(&self.markov_buf, 0, 2);
+                    e.buf(&self.base_logits, 0, 3);
+                    e.buf(&self.step_logits, 0, 4);
+                    e.bytes(&DsMarkovLogitsArgs {
+                        n_vocab: self.n_vocab as u32,
+                        base_off: (slot_idx * self.n_vocab) as u32,
+                        softcap: self.softcap,
+                        write_logits: 0,
+                    }, 5);
+                    e.buf(&self.amax_val, 0, 6);
+                    e.buf(&self.amax_idx, 0, 7);
+                    e.buf(&self.amax_z, 0, 8);
+                    e.dispatch((nparts as usize, 1, 1), 256);
+
+                    e.pso(&self.psos.argmax2);
+                    e.buf(&self.amax_val, 0, 0);
+                    e.buf(&self.amax_idx, 0, 1);
+                    e.buf(&self.amax_z, 0, 2);
+                    e.buf(&self.amax_out, 0, 3);
+                    e.buf(&self.amax_prob, 0, 4);
+                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: slot_idx as u32, pad1: 0 }, 5);
+                    e.dispatch((1, 1, 1), 128);
+                }
+            }
+
+            e.end();
+            cb.commit();
+            if has_greedy {
+                cb.waitUntilCompleted();
+            }
+        }
+
+        // Read back all greedy streams' drafts.
+        for it in &items {
+            if it.temp > 0.0 { continue; }
+            let mut drafts = self.amax_out.read_range::<u32>((it.tok0 + 1) * 4, it.k_draft);
+            if self.adaptive && it.k_draft > 1 {
+                let probs = self.amax_prob.read_range::<f32>((it.tok0 + 1) * 4, it.k_draft);
+                let keep = choose_adaptive_k(&probs, it.cal_ema);
+                drafts.truncate(keep);
+                self.state.borrow_mut().slots[it.ds].last_probs = probs[..keep].to_vec();
+            }
+            out[it.req_i] = (drafts, None);
+        }
+
+        // 5b. Run stochastic top-64 Markov draws for any non-greedy streams (reusing precomputed base_logits!).
+        let nparts = 128u32;
+        for it in &items {
+            if it.temp <= 0.0 { continue; }
+            let mut drafts = Vec::with_capacity(it.k_draft);
+            let mut dists = Vec::with_capacity(it.k_draft);
+            let mut slot_probs = Vec::with_capacity(it.k_draft);
+            let mut rng = it.seed ^ 0x85EB_CA6B_C2B2_AE35;
+            let f_rnn_off = (it.ds * DS_E) as u32;
+            let cand_margin = (14.0f32 * it.temp.max(0.05)).clamp(4.0, 24.0);
+
+            for i in 0..it.k_draft {
+                self.cand_cnt.write_range(0, &[0u32]);
+                let cb = gpu.cmd();
+                let e = Enc::new(&cb);
+                let st_in = &self.state_buf[i & 1];
+                let st_out = &self.state_buf[(i + 1) & 1];
+                let slot_idx = it.tok0 + 1 + i;
+
+                e.pso(&self.psos.joint_rnn);
+                e.buf(&self.joint_proj, 0, 0);
+                e.buf(&self.joint_proj_b, 0, 1);
+                e.buf(st_in, 0, 2);
+                e.buf(st_out, 0, 3);
+                e.buf(&self.markov_w1_host, 0, 4);
+                e.buf(&self.x_norm, 0, 5);
+                e.buf(&self.f_rnn_buf, 0, 6);
+                e.buf(&self.markov_buf, 0, 7);
+                e.bytes(&DsJointRnnArgs {
+                    hidden_off: (slot_idx * DS_E) as u32,
+                    f_rnn_off,
+                    zero_state: if i == 0 { 1 } else { 0 },
+                    prev_tok_idx: (it.tok0 + i) as u32,
+                    n_vocab: self.n_vocab as u32,
+                    pad0: 0, pad1: 0, pad2: 0,
+                }, 8);
+                e.buf(&self.amax_out, 0, 9);
+                e.dispatch((DS_RANK, 1, 1), 32);
+
+                e.pso(&self.psos.markov_logits);
+                e.buf(&self.markov_w2, 0, 0);
+                e.buf(&self.markov_w2_b, 0, 1);
+                e.buf(&self.markov_buf, 0, 2);
+                e.buf(&self.base_logits, 0, 3);
+                e.buf(&self.step_logits, 0, 4);
+                e.bytes(&DsMarkovLogitsArgs {
+                    n_vocab: self.n_vocab as u32,
+                    base_off: (slot_idx * self.n_vocab) as u32,
+                    softcap: self.softcap,
+                    write_logits: 1,
+                }, 5);
+                e.buf(&self.amax_val, 0, 6);
+                e.buf(&self.amax_idx, 0, 7);
+                e.buf(&self.amax_z, 0, 8);
+                e.dispatch((nparts as usize, 1, 1), 256);
+
+                e.pso(&self.psos.argmax2);
+                e.buf(&self.amax_val, 0, 0);
+                e.buf(&self.amax_idx, 0, 1);
+                e.buf(&self.amax_z, 0, 2);
+                e.buf(&self.amax_out, 0, 3);
+                e.buf(&self.amax_prob, 0, 4);
+                e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: slot_idx as u32, pad1: 0 }, 5);
+                e.dispatch((1, 1, 1), 128);
+
+                e.pso(&self.psos.top_cand);
+                e.buf(&self.step_logits, 0, 0);
+                e.buf(&self.amax_val, 0, 1);
+                e.buf(&self.cand_idx, 0, 2);
+                e.buf(&self.cand_val, 0, 3);
+                e.buf(&self.cand_cnt, 0, 4);
+                e.bytes(&DsTopCandArgs {
+                    n_vocab: self.n_vocab as u32,
+                    max_out: DS_TOP_CAND_MAX as u32,
+                    margin: cand_margin,
+                    pad: 0,
+                }, 5);
+                e.dispatch((nparts as usize, 1, 1), 256);
+
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                let cnt = self.cand_cnt.read_range::<u32>(0, 1)[0] as usize;
+                let (tok, dist) = if cnt >= 1 && cnt <= DS_TOP_CAND_MAX {
+                    let cidx = self.cand_idx.read_range::<u32>(0, cnt);
+                    let cval = self.cand_val.read_range::<f32>(0, cnt);
+                    sample_top64_from_cands(&cidx, &cval, it.temp, &mut rng)
+                } else {
+                    let lg = self.step_logits.read_range::<f32>(0, self.n_vocab);
+                    sample_top64_dist(&lg, it.temp, &mut rng)
+                };
+                let p_slot = dist.probs.first().map_or(0.0, |&(_, p)| p.clamp(0.05, 1.0).powf(0.25));
+                drafts.push(tok);
+                dists.push(dist);
+                slot_probs.push(p_slot);
+                if self.adaptive && i + 1 < it.k_draft {
+                    let mut probe = slot_probs.clone();
+                    probe.push(0.95);
+                    if choose_adaptive_k(&probe, it.cal_ema) <= slot_probs.len() {
+                        break;
+                    }
+                }
+                if i + 1 < it.k_draft {
+                    self.amax_out.write_range(slot_idx * 4, &[tok]);
+                }
+            }
+            if self.adaptive && drafts.len() > 1 {
+                let keep = choose_adaptive_k(&slot_probs, it.cal_ema);
+                drafts.truncate(keep);
+                dists.truncate(keep);
+                slot_probs.truncate(keep);
+            }
+            if self.adaptive {
+                self.state.borrow_mut().slots[it.ds].last_probs = slot_probs;
+            }
+            out[it.req_i] = (drafts, Some(dists));
+        }
+
+        out
     }
 }
 

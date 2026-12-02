@@ -222,6 +222,29 @@ extern "C" __global__ void k_attn_b_packed(
     k_attn_b_h_tile(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
+// 16-query-token packed prefill attention (256 threads = 8 waves, halves K/V global loads & dequant; bit-identical!)
+extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    const PackedBAttnArgs & pa = *(const PackedBAttnArgs *) __b5;
+    const uint * ptab = (const uint *) __b8;
+    const uint * META = (const uint *) __b9;
+
+    const uint * qt = META + pa.qtiles_off + blockIdx.x * 4;
+    const uint seq = qt[0], t0 = qt[1], pfirst = qt[2], nq = qt[3];
+    const uint min_kpos = (pa.a.window > 0 && pa.pad0 != 0) ? META[pa.pad0 + blockIdx.x] : 0;
+    PagedBRow pb;
+    pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
+    pb.n_pages = pa.n_pages;
+    pb.slot = pa.slot;
+    pb.wrap = pa.pt_wrap;
+    k_attn_b_h_tile_t<16, 256>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
+}
+
 // ------------------------------------------------------------------------------------------------
 // 2. Batched GPU argmax & exact top-k/top-p sampler
 //

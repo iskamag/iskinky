@@ -326,6 +326,90 @@ extern "C" __global__ void k_dspark_mm(void * __b0, void * __b1, void * __b2, vo
 }
 
 // ----------------------------------------------------------------------------
+// 6b. Fused Q8_0 FFN gate + up + SwiGLU:
+//     Reads `xq`/`xd` ONCE per 32-value block for both `W_gate` and `W_up`,
+//     computes `silu(gate) * up` in registers, writes directly to `out`.
+//     Replaces 3 dispatches (`mm(gate)` + `mm(up)` + `swiglu`) & eliminates `up_buf` DRAM traffic.
+// ----------------------------------------------------------------------------
+struct DsGateUpArgs {
+    uint ntok, N, K, row_bytes;
+};
+
+// Grid = ((N + 3) / 4, (ntok + 7) / 8, 1), block = 128 (4 waves -> 4 output rows per WG).
+// Slots: 0 = W_gate (u8), 1 = W_up (u8), 2 = xq (i8), 3 = xd (f32), 4 = out (f32), 5 = DsGateUpArgs.
+extern "C" __global__ void k_dspark_gate_up_swiglu(void * __b0, void * __b1, void * __b2,
+                                                    void * __b3, void * __b4, void * __b5) {
+    const uchar * Wg = (const uchar *) __b0;
+    const uchar * Wu = (const uchar *) __b1;
+    const signed char * xq = (const signed char *) __b2;
+    const float * xd = (const float *) __b3;
+    float * out = (float *) __b4;
+    const DsGateUpArgs & a = *(const DsGateUpArgs *) __b5;
+
+    const uint wave = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31;
+    const uint row = blockIdx.x * 4u + wave;
+    if (row >= a.N) return;
+
+    const uint t0 = blockIdx.y * 8u;
+    const uint nt = min(8u, a.ntok - t0);
+    const uint nb = a.K >> 5;
+    const uchar * wg_row = Wg + (ulong) row * (ulong) a.row_bytes;
+    const uchar * wu_row = Wu + (ulong) row * (ulong) a.row_bytes;
+
+    float accg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float accu[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    #pragma unroll 2
+    for (uint b = lane; b < nb; b += 32u) {
+        const uchar * bg = wg_row + (ulong) b * 34u;
+        const uchar * bu = wu_row + (ulong) b * 34u;
+        const float wdg = (float) (*(const h16 *) bg);
+        const float wdu = (float) (*(const h16 *) bu);
+        const int g0 = *(const int *) (bg +  2), g1 = *(const int *) (bg +  6);
+        const int g2 = *(const int *) (bg + 10), g3 = *(const int *) (bg + 14);
+        const int g4 = *(const int *) (bg + 18), g5 = *(const int *) (bg + 22);
+        const int g6 = *(const int *) (bg + 26), g7 = *(const int *) (bg + 30);
+        const int u0 = *(const int *) (bu +  2), u1 = *(const int *) (bu +  6);
+        const int u2 = *(const int *) (bu + 10), u3 = *(const int *) (bu + 14);
+        const int u4 = *(const int *) (bu + 18), u5 = *(const int *) (bu + 22);
+        const int u6 = *(const int *) (bu + 26), u7 = *(const int *) (bu + 30);
+
+        #pragma unroll
+        for (uint ti = 0; ti < 8u; ti++) {
+            if (ti >= nt) break;
+            const uint t = t0 + ti;
+            const signed char * xb = xq + (ulong) t * a.K + (b << 5);
+            const int x0 = *(const int *) (xb +  0), x1 = *(const int *) (xb +  4);
+            const int x2 = *(const int *) (xb +  8), x3 = *(const int *) (xb + 12);
+            const int x4 = *(const int *) (xb + 16), x5 = *(const int *) (xb + 20);
+            const int x6 = *(const int *) (xb + 24), x7 = *(const int *) (xb + 28);
+            int sg = 0, su = 0;
+            sg = __builtin_amdgcn_sdot4(g0, x0, sg, false); su = __builtin_amdgcn_sdot4(u0, x0, su, false);
+            sg = __builtin_amdgcn_sdot4(g1, x1, sg, false); su = __builtin_amdgcn_sdot4(u1, x1, su, false);
+            sg = __builtin_amdgcn_sdot4(g2, x2, sg, false); su = __builtin_amdgcn_sdot4(u2, x2, su, false);
+            sg = __builtin_amdgcn_sdot4(g3, x3, sg, false); su = __builtin_amdgcn_sdot4(u3, x3, su, false);
+            sg = __builtin_amdgcn_sdot4(g4, x4, sg, false); su = __builtin_amdgcn_sdot4(u4, x4, su, false);
+            sg = __builtin_amdgcn_sdot4(g5, x5, sg, false); su = __builtin_amdgcn_sdot4(u5, x5, su, false);
+            sg = __builtin_amdgcn_sdot4(g6, x6, sg, false); su = __builtin_amdgcn_sdot4(u6, x6, su, false);
+            sg = __builtin_amdgcn_sdot4(g7, x7, sg, false); su = __builtin_amdgcn_sdot4(u7, x7, su, false);
+            const float xsc = xd[(ulong) t * nb + b];
+            accg[ti] += wdg * xsc * (float) sg;
+            accu[ti] += wdu * xsc * (float) su;
+        }
+    }
+
+    for (uint ti = 0; ti < nt; ti++) {
+        const float gt = simd_sum(accg[ti]);
+        const float up = simd_sum(accu[ti]);
+        if (lane == 0) {
+            const uint t = t0 + ti;
+            out[(ulong) t * a.N + row] = (gt / (1.0f + expf(-gt))) * up;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // 7. Per-head RMSNorm + NeoX RoPE (and optional symmetric i8 draft KV write)
 // ----------------------------------------------------------------------------
 struct DsQkRopeKvArgs {
@@ -337,13 +421,15 @@ struct DsQkRopeKvArgs {
 };
 
 // Grid = (ntok, n_heads, 1), block = 128 (4 waves).
-// Slots: 0 = K_or_Q (f32), 1 = head_norm_w ([128] f32), 2 = V (f32), 3 = KV (u8), 4 = DsQkRopeKvArgs.
-extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4) {
+// Slots: 0 = K_or_Q (f32), 1 = head_norm_w ([128] f32), 2 = V (f32), 3 = KV (u8), 4 = DsQkRopeKvArgs,
+//        5 = ptab (const uint*, paged Layer-1 logical-page -> physical-page table when is_kv_write && !is_swa).
+extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * X = (float *) __b0;
     const float * nw = (const float *) __b1;
     const float * V = (const float *) __b2;
     uchar * KV = (uchar *) __b3;
     const DsQkRopeKvArgs & a = *(const DsQkRopeKvArgs *) __b4;
+    const uint * ptab = (const uint *) __b5;
 
     const uint t = blockIdx.x;
     const uint h = blockIdx.y;
@@ -397,8 +483,10 @@ extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * 
     const float vinv = vmax > 0.0f ? (127.0f / vmax) : 0.0f;
 
     const uint pos_i = a.pos0 + t;
-    const uint slot = a.is_swa ? (pos_i % DS_SWA_RING) : pos_i;
-    if (!a.is_swa && slot >= a.kv_cap) return;
+    if (!a.is_swa && pos_i >= a.kv_cap) return;
+    const uint slot = a.is_swa
+        ? (pos_i % DS_SWA_RING)
+        : (ptab[pos_i >> 5] * 32u + (pos_i & 31u));
 
     uchar * tok_ptr = KV + (ulong) a.kv_layer_off_bytes + (ulong) slot * DS_KV_TOK_STRIDE;
     uchar * kptr = tok_ptr + (ulong) h * DS_KV_HEAD_STRIDE;
@@ -428,9 +516,9 @@ struct DsAttnArgs {
 };
 
 // Stage 1: Grid = (n_splits, DS_NKV, 1), block = n_blk * 32.
-// Slots: 0 = Q, 1 = K_blk, 2 = V_blk, 3 = KV, 4 = out, 5 = part, 6 = DsAttnArgs.
+// Slots: 0 = Q, 1 = K_blk, 2 = V_blk, 3 = KV, 4 = out, 5 = part, 6 = DsAttnArgs, 7 = ptab (full layer).
 extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b2, void * __b3,
-                                            void * __b4, void * __b5, void * __b6) {
+                                            void * __b4, void * __b5, void * __b6, void * __b7) {
     const float * Q = (const float *) __b0;
     const float * Kb = (const float *) __b1;
     const float * Vb = (const float *) __b2;
@@ -438,6 +526,7 @@ extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b
     float * out = (float *) __b4;
     float * part = (float *) __b5;
     const DsAttnArgs & a = *(const DsAttnArgs *) __b6;
+    const uint * ptab = (const uint *) __b7;
 
     const uint sp = blockIdx.x;
     const uint kvh = blockIdx.y;
@@ -466,7 +555,9 @@ extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b
     const uchar * kv_layer = KV + (ulong) a.kv_layer_off_bytes;
 
     for (uint pos = p_lo; pos < p_hi; pos++) {
-        const uint slot = a.is_swa ? (pos % DS_SWA_RING) : pos;
+        const uint slot = a.is_swa
+            ? (pos % DS_SWA_RING)
+            : (ptab[pos >> 5] * 32u + (pos & 31u));
         const uchar * tok_ptr = kv_layer + (ulong) slot * DS_KV_TOK_STRIDE;
         const uchar * kptr = tok_ptr + (ulong) kvh * DS_KV_HEAD_STRIDE;
         const uchar * vptr = tok_ptr + (ulong) (DS_NKV + kvh) * DS_KV_HEAD_STRIDE;
@@ -694,61 +785,111 @@ extern "C" __global__ void k_dspark_joint_rnn(void * __b0, void * __b1, void * _
 }
 
 // ----------------------------------------------------------------------------
-// 11. Markov output bias + softcap(base_logits + w2_i8 @ markov + b, 30.0)
-//     `markov_w2` is quantized at load time to symmetric per-row int8:
-//     256 signed bytes + 1 f32 scale = 260 bytes/row (halves VRAM & HBM traffic: 102 -> 52 MB).
+// 11. Persistent fused Markov logits + online-softmax argmax1:
+//     `markov_w2` is symmetric per-row int8 (260 B/row). Launching 128 blocks x 256 threads
+//     quantizes `markov[256]` only 128 times (vs 50,256x), fuses argmax1 directly in registers,
+//     and skips writing `step_logits` in greedy mode (`write_logits == 0`, -8 MB DRAM/round).
 // ----------------------------------------------------------------------------
 #define DS_W2_ROW_BYTES (DS_RANK + 4u)
 
 struct DsMarkovLogitsArgs {
     uint n_vocab, base_off;
     float softcap;
-    uint pad;
+    uint write_logits;
 };
 
-// Grid = ((n_vocab + 3) / 4, 1, 1), block = 128 (4 waves -> 4 vocab rows per WG).
-// Slots: 0 = markov_w2_i8 (u8 [n_vocab * 260]), 1 = markov_w2_b (f32), 2 = markov (f32 [256]),
-//        3 = base_logits (f32), 4 = out_logits (f32), 5 = DsMarkovLogitsArgs.
-extern "C" __global__ void k_dspark_markov_logits(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+// Grid = (128, 1, 1), block = 256 (8 waves/WG -> 1024 waves total).
+// Slots: 0 = markov_w2_i8, 1 = markov_w2_b, 2 = markov (f32 [256]), 3 = base_logits (f32),
+//        4 = out_logits (f32, written iff write_logits != 0), 5 = DsMarkovLogitsArgs,
+//        6 = part_val (f32 [128]), 7 = part_idx (u32 [128]), 8 = part_z (f32 [128]).
+extern "C" __global__ void k_dspark_markov_logits(void * __b0, void * __b1, void * __b2,
+                                                  void * __b3, void * __b4, void * __b5,
+                                                  void * __b6, void * __b7, void * __b8) {
     const uchar * W2 = (const uchar *) __b0;
     const float * b2 = (const float *) __b1;
     const float * mk = (const float *) __b2;
     const float * base = (const float *) __b3;
     float * out = (float *) __b4;
     const DsMarkovLogitsArgs & a = *(const DsMarkovLogitsArgs *) __b5;
+    float * pv = (float *) __b6;
+    uint * pi = (uint *) __b7;
+    float * pz = (float *) __b8;
 
     const uint tid = threadIdx.x;
     const uint wave = tid >> 5;
     const uint lane = tid & 31;
 
     __shared__ signed char mq[DS_RANK];
-    __shared__ float red[4];
-    const float mv0 = mk[tid];
-    const float mv1 = mk[tid + 128u];
-    const float wm = simd_max(fmaxf(fabsf(mv0), fabsf(mv1)));
+    __shared__ float red[8];
+    const float mv = mk[tid];
+    const float wm = simd_max(fabsf(mv));
     if (lane == 0) red[wave] = wm;
     threadgroup_barrier(0);
-    const float mmax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    float mmax = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) mmax = fmaxf(mmax, red[w]);
     const float msc = (mmax > 0.0f) ? (mmax / 127.0f) : 0.0f;
     const float minv = (mmax > 0.0f) ? (127.0f / mmax) : 0.0f;
-    mq[tid] = (signed char) min(max(__float2int_rn(mv0 * minv), -127), 127);
-    mq[tid + 128u] = (signed char) min(max(__float2int_rn(mv1 * minv), -127), 127);
+    mq[tid] = (signed char) min(max(__float2int_rn(mv * minv), -127), 127);
     threadgroup_barrier(0);
 
-    const uint row = blockIdx.x * 4u + wave;
-    if (row >= a.n_vocab) return;
+    const int m0 = *(const int *) (mq + lane * 8u);
+    const int m1 = *(const int *) (mq + lane * 8u + 4u);
+    const uint stride = gridDim.x * 8u;
+    float bv = -1e38f;
+    uint bi = 0u;
+    float bz = 0.0f;
 
-    const uchar * wr = W2 + (ulong) row * DS_W2_ROW_BYTES;
-    const float wsc = *(const float *) (wr + DS_RANK);
-    const int * w4 = (const int *) (wr + lane * 8u);
-    const int * m4 = (const int *) (mq + lane * 8u);
-    int isum = __builtin_amdgcn_sdot4(w4[0], m4[0], 0, false);
-    isum = __builtin_amdgcn_sdot4(w4[1], m4[1], isum, false);
-    const float acc = simd_sum((float) isum) * (wsc * msc);
+    for (uint row = blockIdx.x * 8u + wave; row < a.n_vocab; row += stride) {
+        const uchar * wr = W2 + (ulong) row * DS_W2_ROW_BYTES;
+        const float wsc = *(const float *) (wr + DS_RANK);
+        const int * w4 = (const int *) (wr + lane * 8u);
+        int isum = __builtin_amdgcn_sdot4(w4[0], m0, 0, false);
+        isum = __builtin_amdgcn_sdot4(w4[1], m1, isum, false);
+        const float acc = simd_sum((float) isum) * (wsc * msc);
+        if (lane == 0) {
+            float v = base[(ulong) a.base_off + row] + acc + b2[row];
+            if (a.softcap > 0.0f) v = a.softcap * tanhf(v / a.softcap);
+            if (a.write_logits) out[row] = v;
+            if (v > bv || (v == bv && row < bi)) {
+                bz = (v - bv < 12.0f) ? (bz * __expf(bv - v) + 1.0f) : 1.0f;
+                bv = v;
+                bi = row;
+            } else if (bv - v < 12.0f) {
+                bz += __expf(v - bv);
+            }
+        }
+    }
+
+    __shared__ float sv[8];
+    __shared__ uint si[8];
+    __shared__ float sz[8];
     if (lane == 0) {
-        float v = base[(ulong) a.base_off + row] + acc + b2[row];
-        if (a.softcap > 0.0f) v = a.softcap * tanhf(v / a.softcap);
-        out[row] = v;
+        sv[wave] = bv;
+        si[wave] = bi;
+        sz[wave] = bz;
+    }
+    threadgroup_barrier(0);
+    if (tid == 0) {
+        float tv = sv[0];
+        uint ti = si[0];
+        float tz = sz[0];
+        for (int w = 1; w < 8; w++) {
+            const float ov = sv[w];
+            const uint oi = si[w];
+            const float oz = sz[w];
+            const float mx = fmaxf(tv, ov);
+            const float z = ((mx - tv < 12.0f) ? (tz * __expf(tv - mx)) : 0.0f)
+                          + ((mx - ov < 12.0f) ? (oz * __expf(ov - mx)) : 0.0f);
+            if (ov > tv || (ov == tv && oi < ti)) {
+                tv = ov;
+                ti = oi;
+            }
+            tz = z;
+        }
+        pv[blockIdx.x] = tv;
+        pi[blockIdx.x] = ti;
+        pz[blockIdx.x] = tz;
     }
 }
 

@@ -1671,7 +1671,7 @@ extern "C" __global__ void k_moe_tiles_dec_b(void * __b0, void * __b1, void * __
 // ------------------------------------------------------------------------------------------------
 // Fast int8-activation (`sdot4`) expert gate+up for speculative verify (`IQ4_XS`):
 // pre-quantized x lives at `a.norm_off` (xq, stride XQ_MAX) and `a.ss_off` (xd, stride XQ_MAX/32).
-// 0 bytes LDS, 48 VGPRs (full RDNA2 wave occupancy -> ~478 GB/s HBM on RX 6800).
+// 2 rows/wave (8 rows/WG -> 144 X-blocks, halves xq_s L2 traffic & empty-tile WG dispatch overhead).
 template <int NT>
 __device__ __forceinline__ void k_moe_gu_verify_b_impl(void * __b2, void * __b5) {
     float * A = (float *)__b2;
@@ -1683,12 +1683,14 @@ __device__ __forceinline__ void k_moe_gu_verify_b_impl(void * __b2, void * __b5)
     if (bid >= ntiles) return;
     const uint * tr = (const uint *)(A + B.tiles_off) + bid * 3;
     const uint e = tr[0], as0 = tr[1], cnt = tr[2];
-    const uint col = blockIdx.x * nw + sg;
-    if (col >= FF) return;
+    const uint col0 = (blockIdx.x * nw + sg) * 2u;
+    if (col0 >= FF) return;
 
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong)e * a.gu_expert_bytes;
-    const uchar * wp0 = (const uchar *)base + (ulong)col * a.gu_row_bytes;
-    const uchar * wp1 = (const uchar *)base + (ulong)(FF + col) * a.gu_row_bytes;
+    const uchar * wg0 = (const uchar *)base + (ulong)col0 * a.gu_row_bytes;
+    const uchar * wg1 = wg0 + a.gu_row_bytes;
+    const uchar * wu0 = (const uchar *)base + (ulong)(FF + col0) * a.gu_row_bytes;
+    const uchar * wu1 = wu0 + a.gu_row_bytes;
     const uint * as = (const uint *)(A + B.as_off) + as0;
     const signed char * xq_s = (const signed char *)(A + (uint)a.norm_off);
     const float * xd_s = A + (uint)a.ss_off;
@@ -1698,58 +1700,99 @@ __device__ __forceinline__ void k_moe_gu_verify_b_impl(void * __b2, void * __b5)
     for (uint t = 0; t < NT; t++) tok_id[t] = (t < cnt) ? (as[t] / TOPK) : 0u;
 
     const uint ib = lane >> 2, j = (lane & 3u) << 2;
-    float acc[NT] = {};
-    // Gate row (contiguous 1224 B sweep, halves live accumulators)
+    float acc0[NT] = {}, acc1[NT] = {};
+    // Gate rows (col0, col0 + 1): load xq/xd ONCE per token across both rows!
     for (uint b = 0; b < E / 256; b++) {
         const uint sb = (b << 3) + ib;
-        const uchar * blk = wp0 + b * 136;
-        const uint2 h = *(const uint2 *)blk;
-        const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
-        const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
-        const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
-        uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
-        const int wlo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
-        const int whi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+        const uchar * b0 = wg0 + b * 136;
+        const uchar * b1 = wg1 + b * 136;
+        const uint2 h0 = *(const uint2 *)b0;
+        const uint2 h1 = *(const uint2 *)b1;
+        const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
+        const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
+        const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
+        const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
+        const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
+        const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
+        uint u0, u1;
+        __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
+        __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
+        const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
+        const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
+        const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
+        const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
         #pragma unroll
         for (uint t = 0; t < NT; t++) {
             if (t >= cnt) break;
             const uint tok = tok_id[t];
             const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
-            int isum = __builtin_amdgcn_sdot4(wlo, *(const int *)xb, 0, false);
-            isum = __builtin_amdgcn_sdot4(whi, *(const int *)(xb + 16), isum, false);
-            acc[t] += d * xd_s[tok * (XQ_MAX / 32) + sb] * (float)isum;
+            const int xlo = *(const int *)xb;
+            const int xhi = *(const int *)(xb + 16);
+            const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
+            int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
+            i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
+            int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
+            i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
+            acc0[t] += d0 * xdv * (float)i0;
+            acc1[t] += d1 * xdv * (float)i1;
         }
     }
-    float gt_s[NT];
-    for (uint t = 0; t < cnt; t++) gt_s[t] = simd_sum(acc[t]);
+    float gt0[NT], gt1[NT];
     #pragma unroll
-    for (uint t = 0; t < NT; t++) acc[t] = 0.0f;
-    // Up row (contiguous 1224 B sweep)
+    for (uint t = 0; t < NT; t++) {
+        if (t < cnt) {
+            gt0[t] = simd_sum(acc0[t]);
+            gt1[t] = simd_sum(acc1[t]);
+        }
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+    // Up rows (FF + col0, FF + col0 + 1)
     for (uint b = 0; b < E / 256; b++) {
         const uint sb = (b << 3) + ib;
-        const uchar * blk = wp1 + b * 136;
-        const uint2 h = *(const uint2 *)blk;
-        const uint sl = (h.y >> (8 * (ib >> 1))) & 0xFFu;
-        const int ls = (int)(((sl >> (4 * (ib & 1))) & 0xFu) | (((h.x >> (16 + 2 * ib)) & 3u) << 4));
-        const float d = (float)as_type<h16>((ushort)(h.x & 0xFFFFu)) * (float)(ls - 32);
-        uint u; __builtin_memcpy(&u, blk + 8 + 4 * lane, 4);
-        const int wlo = iq4_lut16((int)(u & 0x0F0F0F0Fu));
-        const int whi = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+        const uchar * b0 = wu0 + b * 136;
+        const uchar * b1 = wu1 + b * 136;
+        const uint2 h0 = *(const uint2 *)b0;
+        const uint2 h1 = *(const uint2 *)b1;
+        const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
+        const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
+        const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
+        const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
+        const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
+        const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
+        uint u0, u1;
+        __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
+        __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
+        const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
+        const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
+        const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
+        const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
         #pragma unroll
         for (uint t = 0; t < NT; t++) {
             if (t >= cnt) break;
             const uint tok = tok_id[t];
             const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
-            int isum = __builtin_amdgcn_sdot4(wlo, *(const int *)xb, 0, false);
-            isum = __builtin_amdgcn_sdot4(whi, *(const int *)(xb + 16), isum, false);
-            acc[t] += d * xd_s[tok * (XQ_MAX / 32) + sb] * (float)isum;
+            const int xlo = *(const int *)xb;
+            const int xhi = *(const int *)(xb + 16);
+            const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
+            int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
+            i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
+            int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
+            i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
+            acc0[t] += d0 * xdv * (float)i0;
+            acc1[t] += d1 * xdv * (float)i1;
         }
     }
-    for (uint t = 0; t < cnt; t++) {
-        const float up = simd_sum(acc[t]);
+    #pragma unroll
+    for (uint t = 0; t < NT; t++) {
+        if (t >= cnt) break;
+        const float up0 = simd_sum(acc0[t]);
+        const float up1 = simd_sum(acc1[t]);
         if (lane == 0) {
             const uint id = as[t];
-            A[a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + col] = situ(gt_s[t], up, a);
+            float * dst = A + a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + col0;
+            dst[0] = situ(gt0[t], up0, a);
+            dst[1] = situ(gt1[t], up1, a);
         }
     }
 }

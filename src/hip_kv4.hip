@@ -198,10 +198,11 @@ extern "C" __global__ void k_kvprep_kv4_b(void * __b0, void * __b1, void * __b2,
 // ================================================================================================
 // 2. Prefill full-attention over WHT-KV4 pages: rotated Q is already in A[qp_off], K/V stay rotated
 //    through fdot2 + softmax + V accumulate, and only the <= 24 final output rows are inverse-WHT'd.
-__device__ __forceinline__ void at_stage_kv4(AttnStage & S, const uchar * KV4, const PagedBRow & pb, uint g, uint kc, uint nk, uint tid) {
+template <int QT, int TH>
+__device__ __forceinline__ void at_stage_kv4_t(AttnStageT<QT> & S, const uchar * KV4, const PagedBRow & pb, uint g, uint kc, uint nk, uint tid) {
     #pragma unroll
-    for (uint q = 0; q < AT_NK * AT_NU / 128; q++) {
-        const uint i = tid + q * 128, j = i >> 4, du = i & 15;
+    for (uint q = 0; q < AT_NK * AT_NU / TH; q++) {
+        const uint i = tid + q * TH, j = i >> 4, du = i & 15;
         const uint p = kc + min(j, nk - 1);
         const uint page = p / KV_PAGE, off = p % KV_PAGE;
         const uint pid = pb.pt[pg_index(page, pb.wrap)];
@@ -225,15 +226,15 @@ __device__ __forceinline__ void at_stage_kv4(AttnStage & S, const uchar * KV4, c
     }
 }
 
-__device__ __forceinline__ void k_attn_b_kv4_tile(
+template <int QT, int TH>
+__device__ __forceinline__ void k_attn_b_kv4_tile_t(
     const uchar * PB, float * A, const uchar * KV4, const AttnBArgs & a,
     uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow & pb, uint min_kpos)
 {
-    __shared__ AttnStage S;
-    const ushort sg = tid >> 5, lane = tid & 31;
+    __shared__ AttnStageT<QT> S;
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1), r0 = rg * 3;
 
-    at_load(S, A, a, g, t0, nq, tid);
+    at_load_t<QT, TH>(S, A, a, g, t0, nq, tid);
     const uint plast = pfirst + nq - 1, qp = pfirst + rg;
     const uint kstart_w = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
     const uint kstart = kstart_w > min_kpos ? kstart_w : min_kpos;
@@ -246,7 +247,7 @@ __device__ __forceinline__ void k_attn_b_kv4_tile(
 
     for (uint kc = kstart; kc <= plast; kc += AT_NK) {
         const uint nk = min((uint) AT_NK, plast + 1 - kc);
-        at_stage_kv4(S, KV4, pb, g, kc, nk, tid);
+        at_stage_kv4_t<QT, TH>(S, KV4, pb, g, kc, nk, tid);
         threadgroup_barrier(0);
         float s[3][2];
         #pragma unroll
@@ -315,23 +316,27 @@ __device__ __forceinline__ void k_attn_b_kv4_tile(
             l[h] += ls;
         }
         threadgroup_barrier(0);
-        for (uint j = 0; j < nk; j++) {
+        #pragma unroll 4
+        for (int j = 0; j < AT_NK; j++) {
             const int4 v = S.vs[j * AT_NU + kp];
-            const float p0 = S.ss[r0 + 0][j], p1 = S.ss[r0 + 1][j], p2 = S.ss[r0 + 2][j];
+            const v4f va = mk_v4f(*(const v4h *) &v.x), vb = mk_v4f(*(const v4h *) &v.z);
             #pragma unroll
-            for (int b = 0; b < 4; b++) {
-                const v2f vf = __builtin_convertvector(at_pair(v, b), v2f);
-                o[0][2 * b + 0] += p0 * vf.x; o[0][2 * b + 1] += p0 * vf.y;
-                o[1][2 * b + 0] += p1 * vf.x; o[1][2 * b + 1] += p1 * vf.y;
-                o[2][2 * b + 0] += p2 * vf.x; o[2][2 * b + 1] += p2 * vf.y;
+            for (int h = 0; h < 3; h++) {
+                const float p = S.ss[r0 + h][j];
+                o[h][0] += p * va.x; o[h][1] += p * va.y; o[h][2] += p * va.z; o[h][3] += p * va.w;
+                o[h][4] += p * vb.x; o[h][5] += p * vb.y; o[h][6] += p * vb.z; o[h][7] += p * vb.w;
             }
         }
         threadgroup_barrier(0);
     }
 
     float * obuf = (float *) S.ks;
-    float * wsh = (float *) S.vs;
-    const float sign = kv4_rademacher_sign(pb.slot, g, tid);
+    float * wsh_base = (float *) S.vs;
+    const uint ngrp = TH / 128u;
+    const uint grp = tid >> 7;
+    const ushort ltid = (ushort) (tid & 127u), lsg = ltid >> 5, llane = ltid & 31u;
+    float * wsh = wsh_base + grp * HD;
+    const float sign = kv4_rademacher_sign(pb.slot, g, ltid);
     for (int h = 0; h < 3; h++) {
         if (rg < nq) {
             const float inv_l = 1.0f / l[h];
@@ -340,14 +345,25 @@ __device__ __forceinline__ void k_attn_b_kv4_tile(
         }
         threadgroup_barrier(0);
         const uint H = g * 3 + h;
-        for (uint tt = 0; tt < nq; tt++) {
-            const float val = kv4_wht128_tg(obuf[tt * HD + tid], tid, sg, lane, wsh) * sign;
-            const ulong gi = (ulong) (t0 + tt) * (NH * HD) + (ulong) H * HD + tid;
-            const float gt = a.ghalf ? float(((const h16 *) (A + a.gate_off))[gi]) : A[a.gate_off + gi];
-            A[a.out_off + gi] = val * sigm(gt);
+        for (uint tt0 = 0; tt0 < nq; tt0 += ngrp) {
+            const uint tt = tt0 + grp;
+            const float in_v = (tt < nq) ? obuf[tt * HD + ltid] : 0.0f;
+            const float val = kv4_wht128_tg(in_v, ltid, lsg, llane, wsh) * sign;
+            if (tt < nq) {
+                const ulong gi = (ulong) (t0 + tt) * (NH * HD) + (ulong) H * HD + ltid;
+                const float gt = a.ghalf ? float(((const h16 *) (A + a.gate_off))[gi]) : A[a.gate_off + gi];
+                A[a.out_off + gi] = val * sigm(gt);
+            }
         }
         threadgroup_barrier(0);
     }
+}
+
+__device__ __forceinline__ void k_attn_b_kv4_tile(
+    const uchar * PB, float * A, const uchar * KV4, const AttnBArgs & a,
+    uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow & pb, uint min_kpos)
+{
+    k_attn_b_kv4_tile_t<AQT, 128>(PB, A, KV4, a, g, t0, nq, pfirst, tid, pb, min_kpos);
 }
 
 extern "C" __global__ void k_attn_b_kv4(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
@@ -361,6 +377,20 @@ extern "C" __global__ void k_attn_b_kv4(void * __b0, void * __b1, void * __b2, v
     PagedBRow pb;
     pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     k_attn_b_kv4_tile(PB, A, KV4, a, g, t0, nq, a.p0 + t0, (ushort) threadIdx.x, pb, pa.min_kpos);
+}
+
+// 16-query-token WHT-KV4 prefill attention (256 threads = 8 waves, halves K/V DRAM & KV4 dequant; bit-identical!)
+extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_kv4_16(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    const uchar * KV4 = (const uchar *) __b3;
+    PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
+    const uint * pt = (const uint *) __b8;
+    const AttnBArgs & a = pa.a;
+    const uint g = blockIdx.y, t0 = blockIdx.x * 16u, nq = min(16u, a.T - t0);
+    PagedBRow pb;
+    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    k_attn_b_kv4_tile_t<16, 256>(PB, A, KV4, a, g, t0, nq, a.p0 + t0, (ushort) threadIdx.x, pb, pa.min_kpos);
 }
 
 // Packed multi-sequence WHT-KV4 K/V prep (bit-exact against k_kvprep_kv4_b). Grid: (T, NKV, 1), block 128.
@@ -475,6 +505,28 @@ extern "C" __global__ void k_attn_b_kv4_packed(
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
     k_attn_b_kv4_tile(PB, A, KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, pb, min_kpos);
+}
+
+// 16-query-token packed WHT-KV4 prefill attention (256 threads = 8 waves, halves K/V DRAM & KV4 dequant; bit-identical!)
+extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_kv4_packed16(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    const uchar * KV4 = (const uchar *) __b3;
+    const PackedBAttnArgs & pa = *(const PackedBAttnArgs *) __b5;
+    const uint * ptab = (const uint *) __b8;
+    const uint * META = (const uint *) __b9;
+    const uint * qt = META + pa.qtiles_off + blockIdx.x * 4;
+    const uint seq = qt[0], t0 = qt[1], pfirst = qt[2], nq = qt[3];
+    const uint min_kpos = (pa.a.window > 0 && pa.pad0 != 0) ? META[pa.pad0 + blockIdx.x] : 0;
+    PagedBRow pb;
+    pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
+    pb.n_pages = pa.n_pages;
+    pb.slot = pa.slot;
+    pb.wrap = pa.pt_wrap;
+    k_attn_b_kv4_tile_t<16, 256>(PB, A, KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, pb, min_kpos);
 }
 
 // ================================================================================================

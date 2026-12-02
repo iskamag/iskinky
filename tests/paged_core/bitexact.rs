@@ -9,7 +9,7 @@
 //! replays them). Loading a second 14 GiB engine into the same process is what the fault below is
 //! about: the first run's engine has to be gone before the second one is mapped.
 
-use inkling::engine::{Engine, HD, NKV, N_SLOT};
+use inkling::engine::{Engine, HD, N_SLOT};
 use inkling::paged::KV_BLK;
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;

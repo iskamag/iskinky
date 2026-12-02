@@ -22,7 +22,7 @@ struct VerifyKvPrepArgs {
     uint ntok, tstride, pos0, n_pages, slot, pt_wrap;
     uint k_off, v_off, kconv_w, vconv_w, cs_off;
     int kdyn_off, vdyn_off;
-    uint is_kv4, save_hist, hist_slot, pad;
+    uint is_kv4, save_hist, hist_slot, slice0;
 };
 
 // Grid = (NKV, 2, 1), block = 128 (`blockIdx.y == 0` processes K, `blockIdx.y == 1` processes V).
@@ -58,10 +58,11 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
     const float rsign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
 
     for (uint b = 0; b < a.ntok; b++) {
-        const float * Ab = A + (ulong) b * a.tstride;
+        const uint sb = a.slice0 + b;
+        const float * Ab = A + (ulong) sb * a.tstride;
         const float x = Ab[x_off + c];
         if (a.save_hist) {
-            const ulong hbase = ((ulong) a.hist_slot * SPEC_MAX_T + b) * SPEC_NCH;
+            const ulong hbase = ((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH;
             HIST[hbase + ch_base + c] = x;
         }
         float ax = cw0 * h0 + cw1 * h1 + cw2 * h2 + cw3 * x;
@@ -127,7 +128,7 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
 struct VerifyPostConvArgs {
     uint ntok, tstride, in_off, out_off, convw_off, cs_off;
     int res_off;
-    uint save_hist, hist_slot, hist_ch_off, pad0, pad1;
+    uint save_hist, hist_slot, hist_ch_off, pad0, slice0;
 };
 
 // Grid = (E / 256, 1, 1), block = 256.
@@ -149,17 +150,18 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
 
     for (uint b = 0; b < a.ntok; b++) {
-        float * Ab = A + (ulong) b * a.tstride;
+        const uint sb = a.slice0 + b;
+        float * Ab = A + (ulong) sb * a.tstride;
         float y;
         if (a.pad0 != 0u) {
-            const float * dp = A + a.pad0 + (ulong) b * (TOPK * E) + row;
+            const float * dp = A + a.pad0 + (ulong) sb * (TOPK * E) + row;
             y = ((dp[0 * E] + dp[1 * E]) + (dp[2 * E] + dp[3 * E]))
               + ((dp[4 * E] + dp[5 * E]) + (dp[6 * E] + dp[7 * E]));
         } else {
             y = Ab[a.in_off + row];
         }
         if (a.save_hist) {
-            HIST[((ulong) a.hist_slot * SPEC_MAX_T + b) * SPEC_NCH + a.hist_ch_off + row] = y;
+            HIST[((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH + a.hist_ch_off + row] = y;
         }
         const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
         h0 = h1; h1 = h2; h2 = y;
@@ -172,7 +174,7 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
 }
 
 struct SpecCsRestoreArgs {
-    uint cs_base, acc, n_total, pad;
+    uint cs_base, acc, n_total, slice0;
 };
 
 struct CopyF32Args {
@@ -281,7 +283,7 @@ extern "C" __global__ void k_spec_cs_restore(void * __b0, void * __b1, void * __
     for (uint b = 0; b < a.acc; b++) {
         h0 = h1;
         h1 = h2;
-        h2 = HIST[((ulong) slot * SPEC_MAX_T + b) * SPEC_NCH + ch];
+        h2 = HIST[((ulong) slot * SPEC_MAX_T + (a.slice0 + b)) * SPEC_NCH + ch];
     }
     float * dst = CS + a.cs_base + idx * 3;
     dst[0] = h0;
@@ -313,6 +315,676 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     k_attn_paged_kv4_core(PB, A + tok * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
                           CS + seq * B.cs_stride, pa, 0u, 0u, 0u, false, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+}
+
+// ============================================================================
+// GQA-Packed Shared-KV Speculative Verify Attention (1x KV DRAM read + 1x KV4
+// dequant shared across all `ntok` verify waves in 8 KiB LDS; 100% lossless).
+// ============================================================================
+
+struct VerifyAttnArgs {
+    AttnArgs a;
+    uint n_pages, slot, pt_wrap, pos0;
+    uint ntok, tstride, slice0, first_pos_u;
+    uint nkeys_u, kps, nsplit, is_kv4;
+    uint first_pos[8];
+    float tau[8];
+};
+
+// Register-only normalized 128-point WHT across 1 wave32 (lane owns dims 4*lane .. 4*lane+3).
+// Exact Kronecker factorization H_128 = H_32 (cross-lane) x H_4 (in-lane), bit-identical to kv4_wht128_tg.
+__device__ __forceinline__ v4f kv4_wht128_wave(v4f x, ushort lane) {
+    const float a0 = x.x + x.y, a1 = x.x - x.y;
+    const float a2 = x.z + x.w, a3 = x.z - x.w;
+    v4f v = mk_v4f(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    #pragma unroll
+    for (int bit = 1; bit < 32; bit <<= 1) {
+        const v4f o = mk_v4f(
+            simd_shuffle_xor(v.x, bit),
+            simd_shuffle_xor(v.y, bit),
+            simd_shuffle_xor(v.z, bit),
+            simd_shuffle_xor(v.w, bit));
+        v = (lane & bit) ? (o - v) : (v + o);
+    }
+    return v * 0.08838834764831845f; // 1 / sqrt(128)
+}
+
+template <bool IS_KV4>
+__device__ __forceinline__ void k_attn_verify_gqa_impl(
+    const uchar * PB, float * A, const void * KV_raw, const uint * ptab, const VerifyAttnArgs & va)
+{
+    const AttnArgs & a = va.a;
+    __shared__ v4f ks[8][32];
+    __shared__ v4f vs[8][32];
+    __shared__ ulong pgs[PG_STAGE];
+
+    const uint sp = blockIdx.x, g = blockIdx.y;
+    const uint tid = threadIdx.x;
+    const uint nthreads = blockDim.x;
+    const uint qb = tid >> 5;
+    const ushort lane = (ushort) (tid & 31u);
+
+    const uint j0 = sp * va.kps;
+    const uint j1 = min(va.nkeys_u, j0 + va.kps);
+    if (j0 >= j1) return;
+
+    const uint pg0 = (va.first_pos_u + j0) / KV_PAGE;
+    const uint npages = (va.first_pos_u + j1 - 1u) / KV_PAGE - pg0 + 1u;
+    const uint npg = (npages <= PG_STAGE) ? npages : 0u;
+    const uint woff = NKV * (KV_PAGE * HD);
+    for (uint t = tid; t < npg; t += nthreads) {
+        const uint pid = ptab[pg_index(pg0 + t, va.pt_wrap)];
+        if (IS_KV4) {
+            pgs[t] = ((((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
+        } else {
+            pgs[t] = (((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD);
+        }
+    }
+
+    float * At = A + (ulong) (va.slice0 + qb) * va.tstride;
+    const uint qpos = va.pos0 + qb;
+    const uint q_first = va.first_pos[qb];
+    const float q_tau = va.tau[qb];
+    const float * qclip = (const float *) (PB + a.qclip_w);
+    const float * relclip = (const float *) (PB + a.relclip_w);
+    const float * relb = (const float *) (PB + a.relbias_w);
+
+    const v4f sg4 = IS_KV4 ? mk_v4f(
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 1u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 2u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 3u)) : mk_v4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    v4f q[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        const v4f qv = *(const v4f *) (At + a.q_off + H * HD + lane * 4u);
+        const v4f qc = *(const v4f *) (qclip + H * HD + lane * 4u);
+        const v4f prod = qv * qc;
+        const float s2 = simd_sum(dot(prod, prod));
+        const float f = clamp(QK_CLIP / (sqrt(s2) + 1e-6f), 0.0f, 1.0f) * q_tau * 0.08838834764831845f;
+        v4f qh = prod * f;
+        if (IS_KV4) qh = kv4_wht128_wave(qh * sg4, lane);
+        q[h] = qh;
+    }
+
+    float r[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        const float rv = (lane < 16u) ? (At[a.r_off + H * NREL + lane] * relclip[H * NREL + lane]) : 0.0f;
+        float rn = rv * rv;
+        rn += simd_shuffle_xor(rn, 1);
+        rn += simd_shuffle_xor(rn, 2);
+        rn += simd_shuffle_xor(rn, 4);
+        rn += simd_shuffle_xor(rn, 8);
+        r[h] = (lane < 16u) ? (rv * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * q_tau) : 0.0f;
+    }
+
+    float sink[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) sink[h] = At[a.sink_off + g * 3u + (uint) h];
+
+    threadgroup_barrier(0);
+
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float l[3] = {0.0f, 0.0f, 0.0f};
+    v4f o[3] = {mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f)};
+
+    const kv_t * KV = (const kv_t *) KV_raw;
+    const uchar * KV4 = (const uchar *) KV_raw;
+
+    for (uint jb = j0; jb < j1; jb += 8u) {
+        const uint nk = min(8u, j1 - jb);
+        for (uint idx = tid; idx < nk * 32u; idx += nthreads) {
+            const uint kr = idx >> 5;
+            const ushort kl = (ushort) (idx & 31u);
+            const uint p = va.first_pos_u + jb + kr;
+            const uint page = p / KV_PAGE, off = p % KV_PAGE;
+            const uint pi = page - pg0;
+            if (IS_KV4) {
+                const ulong kb_off = (pi < npg) ? pgs[pi]
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
+                const uchar * kb = KV4 + kb_off;
+                const uchar * vb = kb + (ulong) (NKV * KV4_BLK_BYTES);
+                const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
+                const float vsc = ((const float *) (vb + KV4_BLK_WORDS_B))[off];
+                ks[kr][kl] = kv4_load_v4((const uint *) (kb + off * 64u), ksc, kl);
+                vs[kr][kl] = kv4_load_v4((const uint *) (vb + off * 64u), vsc, kl);
+            } else {
+                const ulong pg_base = (pi < npg) ? pgs[pi]
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD));
+                const kv_t * krow = KV + pg_base + (ulong) off * HD;
+                const kv_t * vrow = KV + pg_base + (ulong) woff + (ulong) off * HD;
+#ifdef KV8
+                const float ksc = kv_vscale(krow);
+                const float vsc = kv_vscale(vrow);
+                ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * ksc;
+                vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * vsc;
+#else
+                ks[kr][kl] = mk_v4f(((const v4h *) krow)[kl]);
+                vs[kr][kl] = mk_v4f(((const v4h *) vrow)[kl]);
+#endif
+            }
+        }
+        threadgroup_barrier(0);
+
+        for (uint kr = 0u; kr < nk; kr++) {
+            const uint p = va.first_pos_u + jb + kr;
+            if (p < q_first || p > qpos) continue;
+            const v4f kv = ks[kr][lane];
+            const v4f vv = vs[kr][lane];
+            const uint dist = qpos - p;
+            const float rb = (dist < EXT && lane < 16u) ? relb[dist * NREL + lane] : 0.0f;
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float acc = dot(q[h], kv) + r[h] * rb;
+                const float score = simd_sum(acc) - sink[h];
+                const float mx = max(m[h], score);
+                const float sc = exp(m[h] - mx);
+                const float pr = exp(score - mx);
+                l[h] = l[h] * sc + pr;
+                m[h] = mx;
+                o[h] = o[h] * sc + vv * pr;
+            }
+        }
+        threadgroup_barrier(0);
+    }
+
+    if (va.nsplit == 1u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const float M = max(0.0f, m[h]);
+            const float w = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - M);
+            const float L = exp(-M) + w * l[h];
+            v4f out4 = o[h] * (w / L);
+            if (IS_KV4) out4 = kv4_wht128_wave(out4, lane) * sg4;
+            const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);
+            *(v4f *) (At + a.out_off + H * HD + lane * 4u) = out4 * mk_v4f(sigm(gt.x), sigm(gt.y), sigm(gt.z), sigm(gt.w));
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            float * P = At + a.part_off + (H * va.nsplit + sp) * (HD + 2u);
+            if (lane == 0u) { P[0] = m[h]; P[1] = l[h]; }
+            const uint d0 = 2u + lane * 4u;
+            P[d0 + 0u] = o[h].x;
+            P[d0 + 1u] = o[h].y;
+            P[d0 + 2u] = o[h].z;
+            P[d0 + 3u] = o[h].w;
+        }
+    }
+}
+
+// Grid = (nsplit, NKV, 1), block = ntok * 32. Slot 1 = PB, 2 = A, 3 = KV, 5 = VerifyAttnArgs, 8 = ptab.
+extern "C" __global__ void k_attn_verify_gqa(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8) {
+    k_attn_verify_gqa_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
+}
+
+// Grid = (nsplit, NKV, 1), block = ntok * 32. Slot 1 = PB, 2 = A, 3 = KV4, 5 = VerifyAttnArgs, 8 = ptab.
+extern "C" __global__ void k_attn_verify_kv4_gqa(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                 void * __b6, void * __b7, void * __b8) {
+    k_attn_verify_gqa_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
+}
+
+// Atomic-free split-K combine for `k_attn_verify[_kv4]_gqa` when `nsplit > 1`.
+// Grid = (NH, ntok, 1), block = 32 (1 wave32 per (head, token), 4 dims/lane).
+// Slot 2 = A, 5 = VerifyAttnArgs.
+extern "C" __global__ void k_attn_verify_combine(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const VerifyAttnArgs & va = *(const VerifyAttnArgs *) __b5;
+    const AttnArgs & a = va.a;
+    const uint H = blockIdx.x;
+    const uint qb = blockIdx.y;
+    const ushort lane = (ushort) threadIdx.x;
+
+    float * At = A + (ulong) (va.slice0 + qb) * va.tstride;
+    const float * P = At + a.part_off + H * va.nsplit * (HD + 2u);
+    float M = 0.0f;
+    for (uint s = 0u; s < va.nsplit; s++) M = max(M, P[s * (HD + 2u)]);
+    float L = exp(-M);
+    v4f O = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint d0 = 2u + lane * 4u;
+    for (uint s = 0u; s < va.nsplit; s++) {
+        const float ms = P[s * (HD + 2u)];
+        if (ms != -INFINITY) {
+            const float w = exp(ms - M);
+            L += w * P[s * (HD + 2u) + 1u];
+            const float * Ps = P + s * (HD + 2u) + d0;
+            O += mk_v4f(Ps[0], Ps[1], Ps[2], Ps[3]) * w;
+        }
+    }
+    v4f out4 = O * (1.0f / L);
+    if (va.is_kv4) {
+        const uint g = H / 3u;
+        const v4f sg4 = mk_v4f(
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 1u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 2u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 3u));
+        out4 = kv4_wht128_wave(out4, lane) * sg4;
+    }
+    const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);
+    *(v4f *) (At + a.out_off + H * HD + lane * 4u) = out4 * mk_v4f(sigm(gt.x), sigm(gt.y), sigm(gt.z), sigm(gt.w));
+}
+
+// ============================================================================
+// Multi-Span Packed Speculative Verify Kernels (`grid.z` / `grid.y` = n_spans)
+// Eliminates B x per-layer launch bubbles & runs all swarm streams in parallel!
+// ============================================================================
+
+struct VerifyKvPrepMultiArgs {
+    uint n_spans, tstride, n_pages, slot, pt_wrap, pt_base, pt_stride;
+    uint k_off, v_off, kconv_w, vconv_w;
+    int kdyn_off, vdyn_off;
+    uint is_kv4, save_hist, hist_slot;
+    uint seq[8], pos0[8], ntok[8], slice0[8], cs_off[8];
+};
+
+// Grid = (NKV, 2, n_spans), block = 128.
+// Slot 1 = PB, 2 = A, 3 = KV pool, 4 = CS, 5 = VerifyKvPrepMultiArgs, 8 = ptab_base, 9 = HIST.
+extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                 void * __b6, void * __b7, void * __b8, void * __b9) {
+    const uchar * PB = (const uchar *) __b1;
+    const float * A = (const float *) __b2;
+    float * CS = (float *) __b4;
+    const VerifyKvPrepMultiArgs & a = *(const VerifyKvPrepMultiArgs *) __b5;
+    const uint sp_i = blockIdx.z;
+    if (sp_i >= a.n_spans) return;
+    const uint * ptab = (const uint *) __b8 + a.pt_base + a.seq[sp_i] * a.pt_stride;
+    float * HIST = (float *) __b9;
+
+    __shared__ float red[4][2];
+    __shared__ float wsh[HD];
+
+    const uint g = blockIdx.x;
+    const uint is_v = blockIdx.y;
+    const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    const uint c = g * HD + tid;
+    const float scl = (a.kdyn_off >= 0) ? (1.0f / 3.0f) : 0.4472135954999579f;
+    const float * cw = (const float *) (PB + (is_v ? a.vconv_w : a.kconv_w)) + c * 4;
+    const uint x_off = is_v ? a.v_off : a.k_off;
+    const int dyn_off = is_v ? a.vdyn_off : a.kdyn_off;
+    const uint ch_base = is_v ? (NKV * HD) : 0u;
+
+    float * hp = CS + a.cs_off[sp_i] + (ch_base + c) * 3;
+    float h0 = hp[0], h1 = hp[1], h2 = hp[2];
+    const float cw0 = cw[0], cw1 = cw[1], cw2 = cw[2], cw3 = cw[3];
+    const float rsign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
+
+    const uint ntok_i = a.ntok[sp_i];
+    const uint slice0_i = a.slice0[sp_i];
+    const uint pos0_i = a.pos0[sp_i];
+
+    for (uint b = 0; b < ntok_i; b++) {
+        const uint sb = slice0_i + b;
+        const float * Ab = A + (ulong) sb * a.tstride;
+        const float x = Ab[x_off + c];
+        if (a.save_hist) {
+            const ulong hbase = ((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH;
+            HIST[hbase + ch_base + c] = x;
+        }
+        float ax = cw0 * h0 + cw1 * h1 + cw2 * h2 + cw3 * x;
+        if (dyn_off >= 0) {
+            const float * td = Ab + dyn_off + g * 4;
+            ax += td[0] * x + td[1] * h2 + td[2] * h1 + td[3] * h0;
+        }
+        h0 = h1; h1 = h2; h2 = x;
+
+        const float vx = (x + ax) * scl;
+        const float s2 = simd_sum(vx * vx);
+#ifdef KV8
+        const float sm = simd_max(fabsf(vx));
+#endif
+        if (lane == 0) {
+            red[sg][0] = s2;
+#ifdef KV8
+            red[sg][1] = sm;
+#endif
+        }
+        threadgroup_barrier(0);
+        const float tot = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+        const float f = is_v ? rsqrt(tot / HD + 1e-6f) : clamp(QK_CLIP / (sqrt(tot) + 1e-6f), 0.0f, 1.0f);
+        const float val = vx * f;
+
+        const uint pos = pos0_i + b;
+        const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+        const uint pid = ptab[pg_index(page, a.pt_wrap)];
+
+        if (a.is_kv4) {
+            const float vr = kv4_wht128_tg(val * rsign, tid, sg, lane, wsh);
+            const float am_s = simd_max(fabsf(vr));
+            if (lane == 0) red[sg][0] = am_s;
+            threadgroup_barrier(0);
+            const float amax = fmaxf(fmaxf(red[0][0], red[1][0]), fmaxf(red[2][0], red[3][0]));
+            const float sc = amax * (1.0f / 7.5f);
+            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+            const uint q = (uint) clamp((int) rintf(vr * inv + 7.5f), 0, 15);
+            uint w4 = q << ((tid & 7u) * 4u);
+            w4 |= (uint) simd_shuffle_xor((int) w4, 1);
+            w4 |= (uint) simd_shuffle_xor((int) w4, 2);
+            w4 |= (uint) simd_shuffle_xor((int) w4, 4);
+            uchar * blk = kv4_blk_ptr((uchar *) __b3, a.n_pages, pid, a.slot, is_v, g);
+            if ((tid & 7u) == 0u) ((uint *) (blk + off * 64u))[tid >> 3] = w4;
+            if (tid == 0) ((float *) (blk + KV4_BLK_WORDS_B))[off] = sc;
+        } else {
+            kv_t * KV = (kv_t *) __b3;
+            const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+#ifdef KV8
+            const uint ck = kv_code(max(max(red[0][1], red[1][1]), max(red[2][1], red[3][1])) * f);
+            const float sk = kv_scale(ck);
+            KV[base + tid] = (kv_t) (int) kv_quant(val, sk, ck, tid);
+#else
+            KV[base + tid] = (h16) ((double) vx * (double) f);
+#endif
+        }
+        threadgroup_barrier(0);
+    }
+
+    hp[0] = h0; hp[1] = h1; hp[2] = h2;
+}
+
+struct VerifyPostConvMultiArgs {
+    uint n_spans, tstride, in_off, out_off, convw_off;
+    int res_off;
+    uint save_hist, hist_slot, hist_ch_off, pad0;
+    uint ntok[8], slice0[8], cs_off[8];
+};
+
+// Grid = (E / 32, n_spans, 1), block = 32.
+// Slot 1 = PB, 2 = A, 4 = CS, 5 = VerifyPostConvMultiArgs, 8 = HIST.
+extern "C" __global__ void k_verify_postconv_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                   void * __b6, void * __b7, void * __b8) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    float * CS = (float *) __b4;
+    const VerifyPostConvMultiArgs & a = *(const VerifyPostConvMultiArgs *) __b5;
+    float * HIST = (float *) __b8;
+
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint sp_i = blockIdx.y;
+    if (row >= E || sp_i >= a.n_spans) return;
+
+    float * hp = CS + a.cs_off[sp_i] + row * 3;
+    const float * w = (const float *) (PB + a.convw_off) + row * 4;
+    float h0 = hp[0], h1 = hp[1], h2 = hp[2];
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    const uint ntok_i = a.ntok[sp_i];
+    const uint slice0_i = a.slice0[sp_i];
+
+    for (uint b = 0; b < ntok_i; b++) {
+        const uint sb = slice0_i + b;
+        float * Ab = A + (ulong) sb * a.tstride;
+        float y;
+        if (a.pad0 != 0u) {
+            const float * dp = A + a.pad0 + (ulong) sb * (TOPK * E) + row;
+            y = ((dp[0 * E] + dp[1 * E]) + (dp[2 * E] + dp[3 * E]))
+              + ((dp[4 * E] + dp[5 * E]) + (dp[6 * E] + dp[7 * E]));
+        } else {
+            y = Ab[a.in_off + row];
+        }
+        if (a.save_hist) {
+            HIST[((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH + a.hist_ch_off + row] = y;
+        }
+        const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
+        h0 = h1; h1 = h2; h2 = y;
+        float v = (y + conv) * 0.4472135954999579f;
+        if (a.res_off >= 0) v = Ab[a.res_off + row] + v;
+        Ab[a.out_off + row] = v;
+    }
+
+    hp[0] = h0; hp[1] = h1; hp[2] = h2;
+}
+
+struct VerifyAttnMultiArgs {
+    AttnArgs a;
+    uint n_pages, slot, pt_wrap, n_spans;
+    uint tstride, pt_base, pt_stride, is_kv4;
+    uint seq[8], pos0[8], ntok[8], slice0[8];
+    uint first_pos_u[8], nkeys_u[8], kps[8], nsplit[8];
+    uint first_pos[8];
+    float tau[8];
+};
+
+template <bool IS_KV4>
+__device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
+    const uchar * PB, float * A, const void * KV_raw, const uint * ptab_all, const VerifyAttnMultiArgs & va)
+{
+    const AttnArgs & a = va.a;
+    __shared__ v4f ks[8][32];
+    __shared__ v4f vs[8][32];
+    __shared__ ulong pgs[PG_STAGE];
+
+    const uint sp = blockIdx.x, g = blockIdx.y, sp_i = blockIdx.z;
+    if (sp_i >= va.n_spans || sp >= va.nsplit[sp_i]) return;
+
+    const uint tid = threadIdx.x;
+    const uint nthreads = blockDim.x;
+    const uint qb = tid >> 5;
+    const ushort lane = (ushort) (tid & 31u);
+
+    const uint kps_i = va.kps[sp_i];
+    const uint nkeys_i = va.nkeys_u[sp_i];
+    const uint fpu_i = va.first_pos_u[sp_i];
+    const uint j0 = sp * kps_i;
+    const uint j1 = min(nkeys_i, j0 + kps_i);
+    if (j0 >= j1) return;
+
+    const uint * ptab = ptab_all + va.pt_base + va.seq[sp_i] * va.pt_stride;
+    const uint pg0 = (fpu_i + j0) / KV_PAGE;
+    const uint npages = (fpu_i + j1 - 1u) / KV_PAGE - pg0 + 1u;
+    const uint npg = (npages <= PG_STAGE) ? npages : 0u;
+    const uint woff = NKV * (KV_PAGE * HD);
+    for (uint t = tid; t < npg; t += nthreads) {
+        const uint pid = ptab[pg_index(pg0 + t, va.pt_wrap)];
+        if (IS_KV4) {
+            pgs[t] = ((((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
+        } else {
+            pgs[t] = (((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD);
+        }
+    }
+
+    const uint ntok_i = va.ntok[sp_i];
+    const bool active = (qb < ntok_i);
+    const uint sb = va.slice0[sp_i] + (active ? qb : 0u);
+    float * At = A + (ulong) sb * va.tstride;
+    const uint qpos = va.pos0[sp_i] + (active ? qb : 0u);
+    const uint q_first = va.first_pos[sb];
+    const float q_tau = va.tau[sb];
+    const float * qclip = (const float *) (PB + a.qclip_w);
+    const float * relclip = (const float *) (PB + a.relclip_w);
+    const float * relb = (const float *) (PB + a.relbias_w);
+
+    const v4f sg4 = IS_KV4 ? mk_v4f(
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 1u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 2u),
+        kv4_rademacher_sign(va.slot, g, lane * 4u + 3u)) : mk_v4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    v4f q[3];
+    float r[3] = {0.0f, 0.0f, 0.0f};
+    float sink[3] = {0.0f, 0.0f, 0.0f};
+    if (active) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const v4f qv = *(const v4f *) (At + a.q_off + H * HD + lane * 4u);
+            const v4f qc = *(const v4f *) (qclip + H * HD + lane * 4u);
+            const v4f prod = qv * qc;
+            const float s2 = simd_sum(dot(prod, prod));
+            const float f = clamp(QK_CLIP / (sqrt(s2) + 1e-6f), 0.0f, 1.0f) * q_tau * 0.08838834764831845f;
+            v4f qh = prod * f;
+            if (IS_KV4) qh = kv4_wht128_wave(qh * sg4, lane);
+            q[h] = qh;
+        }
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const float rv = (lane < 16u) ? (At[a.r_off + H * NREL + lane] * relclip[H * NREL + lane]) : 0.0f;
+            float rn = rv * rv;
+            rn += simd_shuffle_xor(rn, 1);
+            rn += simd_shuffle_xor(rn, 2);
+            rn += simd_shuffle_xor(rn, 4);
+            rn += simd_shuffle_xor(rn, 8);
+            r[h] = (lane < 16u) ? (rv * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * q_tau) : 0.0f;
+        }
+        #pragma unroll
+        for (int h = 0; h < 3; h++) sink[h] = At[a.sink_off + g * 3u + (uint) h];
+    }
+
+    threadgroup_barrier(0);
+
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float l[3] = {0.0f, 0.0f, 0.0f};
+    v4f o[3] = {mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f)};
+
+    const kv_t * KV = (const kv_t *) KV_raw;
+    const uchar * KV4 = (const uchar *) KV_raw;
+
+    for (uint jb = j0; jb < j1; jb += 8u) {
+        const uint nk = min(8u, j1 - jb);
+        for (uint idx = tid; idx < nk * 32u; idx += nthreads) {
+            const uint kr = idx >> 5;
+            const ushort kl = (ushort) (idx & 31u);
+            const uint p = fpu_i + jb + kr;
+            const uint page = p / KV_PAGE, off = p % KV_PAGE;
+            const uint pi = page - pg0;
+            if (IS_KV4) {
+                const ulong kb_off = (pi < npg) ? pgs[pi]
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
+                const uchar * kb = KV4 + kb_off;
+                const uchar * vb = kb + (ulong) (NKV * KV4_BLK_BYTES);
+                const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
+                const float vsc = ((const float *) (vb + KV4_BLK_WORDS_B))[off];
+                ks[kr][kl] = kv4_load_v4((const uint *) (kb + off * 64u), ksc, kl);
+                vs[kr][kl] = kv4_load_v4((const uint *) (vb + off * 64u), vsc, kl);
+            } else {
+                const ulong pg_base = (pi < npg) ? pgs[pi]
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD));
+                const kv_t * krow = KV + pg_base + (ulong) off * HD;
+                const kv_t * vrow = KV + pg_base + (ulong) woff + (ulong) off * HD;
+#ifdef KV8
+                const float ksc = kv_vscale(krow);
+                const float vsc = kv_vscale(vrow);
+                ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * ksc;
+                vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * vsc;
+#else
+                ks[kr][kl] = mk_v4f(((const v4h *) krow)[kl]);
+                vs[kr][kl] = mk_v4f(((const v4h *) vrow)[kl]);
+#endif
+            }
+        }
+        threadgroup_barrier(0);
+
+        if (active) {
+            for (uint kr = 0u; kr < nk; kr++) {
+                const uint p = fpu_i + jb + kr;
+                if (p < q_first || p > qpos) continue;
+                const v4f kv = ks[kr][lane];
+                const v4f vv = vs[kr][lane];
+                const uint dist = qpos - p;
+                const float rb = (dist < EXT && lane < 16u) ? relb[dist * NREL + lane] : 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float acc = dot(q[h], kv) + r[h] * rb;
+                    const float score = simd_sum(acc) - sink[h];
+                    const float mx = max(m[h], score);
+                    const float sc = exp(m[h] - mx);
+                    const float pr = exp(score - mx);
+                    l[h] = l[h] * sc + pr;
+                    m[h] = mx;
+                    o[h] = o[h] * sc + vv * pr;
+                }
+            }
+        }
+        threadgroup_barrier(0);
+    }
+
+    if (!active) return;
+    const uint nsplit_i = va.nsplit[sp_i];
+    if (nsplit_i == 1u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const float M = max(0.0f, m[h]);
+            const float w = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - M);
+            const float L = exp(-M) + w * l[h];
+            v4f out4 = o[h] * (w / L);
+            if (IS_KV4) out4 = kv4_wht128_wave(out4, lane) * sg4;
+            const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);
+            *(v4f *) (At + a.out_off + H * HD + lane * 4u) = out4 * mk_v4f(sigm(gt.x), sigm(gt.y), sigm(gt.z), sigm(gt.w));
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            float * P = At + a.part_off + (H * nsplit_i + sp) * (HD + 2u);
+            if (lane == 0u) { P[0] = m[h]; P[1] = l[h]; }
+            const uint d0 = 2u + lane * 4u;
+            P[d0 + 0u] = o[h].x;
+            P[d0 + 1u] = o[h].y;
+            P[d0 + 2u] = o[h].z;
+            P[d0 + 3u] = o[h].w;
+        }
+    }
+}
+
+// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV, 5=VerifyAttnMultiArgs, 8=ptab_all.
+extern "C" __global__ void k_attn_verify_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                   void * __b6, void * __b7, void * __b8) {
+    k_attn_verify_gqa_multi_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnMultiArgs *) __b5);
+}
+
+// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV4, 5=VerifyAttnMultiArgs, 8=ptab_all.
+extern "C" __global__ void k_attn_verify_kv4_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                       void * __b6, void * __b7, void * __b8) {
+    k_attn_verify_gqa_multi_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnMultiArgs *) __b5);
+}
+
+// Grid = (NH, max_ntok, n_spans), block = 32. Slot 2=A, 5=VerifyAttnMultiArgs.
+extern "C" __global__ void k_attn_verify_combine_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const VerifyAttnMultiArgs & va = *(const VerifyAttnMultiArgs *) __b5;
+    const AttnArgs & a = va.a;
+    const uint H = blockIdx.x;
+    const uint qb = blockIdx.y;
+    const uint sp_i = blockIdx.z;
+    if (sp_i >= va.n_spans || va.nsplit[sp_i] <= 1u || qb >= va.ntok[sp_i]) return;
+    const ushort lane = (ushort) threadIdx.x;
+
+    const uint nsplit_i = va.nsplit[sp_i];
+    float * At = A + (ulong) (va.slice0[sp_i] + qb) * va.tstride;
+    const float * P = At + a.part_off + H * nsplit_i * (HD + 2u);
+    float M = 0.0f;
+    for (uint s = 0u; s < nsplit_i; s++) M = max(M, P[s * (HD + 2u)]);
+    float L = exp(-M);
+    v4f O = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint d0 = 2u + lane * 4u;
+    for (uint s = 0u; s < nsplit_i; s++) {
+        const float ms = P[s * (HD + 2u)];
+        if (ms != -INFINITY) {
+            const float w = exp(ms - M);
+            L += w * P[s * (HD + 2u) + 1u];
+            const float * Ps = P + s * (HD + 2u) + d0;
+            O += mk_v4f(Ps[0], Ps[1], Ps[2], Ps[3]) * w;
+        }
+    }
+    v4f out4 = O * (1.0f / L);
+    if (va.is_kv4) {
+        const uint g = H / 3u;
+        const v4f sg4 = mk_v4f(
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 1u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 2u),
+            kv4_rademacher_sign(va.slot, g, lane * 4u + 3u));
+        out4 = kv4_wht128_wave(out4, lane) * sg4;
+    }
+    const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);
+    *(v4f *) (At + a.out_off + H * HD + lane * 4u) = out4 * mk_v4f(sigm(gt.x), sigm(gt.y), sigm(gt.z), sigm(gt.w));
 }
 
 #include "hip_dspark.hip"

@@ -32,10 +32,8 @@ extern "C" {
     fn hipHostFree(p: *mut c_void) -> c_int;
     fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
-    fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
-    fn hipDeviceSynchronize() -> c_int;
     fn hipGetFuncBySymbol(f: *mut HipFunction, sym: *const c_void) -> c_int;
     fn hipModuleLaunchKernel(
         f: HipFunction, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
@@ -259,7 +257,9 @@ impl Dev {
         let (_, total) = mem_info();
         format!("AMD HIP device {} ({:.1} GiB)", std::env::var("HSA_OVERRIDE_GFX_VERSION").unwrap_or_else(|_| "gfx1030".into()), total as f64 / (1u64 << 30) as f64)
     }
+    #[allow(non_snake_case)]
     pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
+    #[allow(non_snake_case)]
     pub fn maxBufferLength(&self) -> u64 { mem_info().1 as u64 }
 }
 
@@ -281,7 +281,6 @@ impl Stage {
         unsafe { chk(hipHostMalloc(&mut p, slots * slot_bytes, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(stage)") };
         Stage { ptr: p, slots, used: Cell::new(0) }
     }
-    fn counters(&self, slot_bytes: usize) -> (usize, usize) { (self.slots, slot_bytes) }
 }
 
 #[derive(Clone)]
@@ -300,12 +299,15 @@ impl CmdBuf {
         unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") };
         if self.t1.get().is_none() { self.t1.set(Some(self.t0.elapsed().as_secs_f64())); }
     }
+    #[allow(non_snake_case)]
     pub fn waitUntilCompleted(&self) { self.wait_until_completed() }
     pub fn status(&self) -> i32 { 4 }
     /// GPU timestamps in seconds (Metal's CAMetalCommandBuffer.GPUStartTime/GPUEndTime). HIP exposes
     /// no per-launch timestamps through the runtime API, so this is wall time between the recording
     /// of the command buffer and its completion.
+    #[allow(non_snake_case)]
     pub fn GPUStartTime(&self) -> f64 { self.t0.elapsed().as_secs_f64() - self.t1.get().unwrap_or(0.0) }
+    #[allow(non_snake_case)]
     pub fn GPUEndTime(&self) -> f64 { self.t1.get().unwrap_or_else(|| self.t0.elapsed().as_secs_f64()) }
 }
 
@@ -404,6 +406,7 @@ impl Gpu {
         CmdBuf { stream: self.stream, t0: std::time::Instant::now(), t1: std::rc::Rc::new(Cell::new(None)),
                  stage: self.stage.clone(), stage_slot: 1024 }
     }
+    #[allow(non_snake_case)]
     pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
     pub fn stream(&self) -> Stream { self.stream }
     pub fn sync(&self) { unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") } }
@@ -446,7 +449,7 @@ impl Gpu {
 /// `paged`: both caches are page pools; a sliding-window pool holds the decode window plus a prefill
 /// chunk's own pages. `streams` sizes the pools; there is no dense ring.
 pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool, streams: usize) -> usize {
-    weight_budget_with(max_ctx, chunk, kvb, paged, streams, None)
+    weight_budget_with(max_ctx, chunk, kvb, paged, streams, None, 0)
 }
 
 /// Same as `weight_budget`, with an optional Phase 3c `PageBudget`. When `page_budget` is `Some`,
@@ -460,6 +463,7 @@ pub fn weight_budget_with(
     paged: bool,
     streams: usize,
     page_budget: Option<crate::paged::PageBudget>,
+    extra_reserve_bytes: usize,
 ) -> usize {
     use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
@@ -478,12 +482,13 @@ pub fn weight_budget_with(
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
-    // decode arena (~4.5 MiB) + prefill arena (~250 B/token) + one batched-decode slice per stream
-    // (~4.4 MiB, engine.rs `batch_arena`) + runtime overhead
-    let act = (8 + 5 * streams.max(1)) << 20;
-    let batch = chunk * 1024;
+    // pbuf (~76 MiB) + decode arena + conv state + batched-decode slices (max(streams, SPEC_MAX_VERIFY))
+    // + SpecScratch headroom + BArena/xq so auto-sized page pools never panic after weight load.
+    let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
+    let act = (112 + 8 * streams.max(1) + 5 * bdec_slots) << 20;
+    let batch = chunk * 424 * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
-    let budget = free.saturating_sub(kv + act + batch + reserve);
+    let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);
     let _ = (N_PHYS, LOOP_START, LOOP_END, E);
     eprintln!("[inkling] VRAM: {:.2} GiB free, {:.2} GiB K/V ({max_ctx} ctx), {:.2} GiB weights budget",
               free as f64 / (1u64 << 30) as f64, kv as f64 / (1u64 << 30) as f64, budget as f64 / (1u64 << 30) as f64);
@@ -493,7 +498,7 @@ pub fn weight_budget_with(
 // ------------------------------------------------------------------------------------- encoder
 
 #[derive(Clone, Copy)]
-struct Bind { ptr: *mut c_void, size: usize, buf: *const Buf }
+struct Bind { ptr: *mut c_void, buf: *const Buf }
 
 pub struct Enc {
     stream: Stream,
@@ -513,7 +518,7 @@ impl Enc {
     pub fn unbind(&self, idx: usize) { self.binds.borrow_mut()[idx] = None; }
     pub fn buf(&self, b: &Buf, off: usize, idx: usize) {
         let ptr = unsafe { (b.dev_ptr() as *mut u8).add(off) } as *mut c_void;
-        self.binds.borrow_mut()[idx] = Some(Bind { ptr, size: 8, buf: b as *const Buf });
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr, buf: b as *const Buf });
     }
     fn stage_blob(&self, src: *const u8, len: usize) -> *mut c_void {
         assert!(len <= self.slot, "inline kernel argument of {len} bytes exceeds the {}-byte staging slot", self.slot);
@@ -530,12 +535,12 @@ impl Enc {
     }
     pub fn bytes<T>(&self, v: &T, idx: usize) {
         let p = self.stage_blob(v as *const T as *const u8, std::mem::size_of::<T>());
-        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, size: 8, buf: null_mut() });
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, buf: null_mut() });
     }
     pub fn bytes_slice<T>(&self, v: &[T], idx: usize) {
         let len = std::mem::size_of_val(v);
         let p = self.stage_blob(v.as_ptr() as *const u8, len);
-        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, size: 8, buf: null_mut() });
+        self.binds.borrow_mut()[idx] = Some(Bind { ptr: p, buf: null_mut() });
     }
     /// stream-ordered launches need no explicit barrier
     pub fn barrier(&self) {}

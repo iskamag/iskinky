@@ -37,6 +37,7 @@ pub const FLAG_HAS_CS: u32 = 1 << 0;
 pub const FLAG_HAS_SWA: u32 = 1 << 1;
 pub const FLAG_KV8: u32 = 1 << 2;
 pub const FLAG_HAS_LOGITS: u32 = 1 << 3;
+pub const FLAG_KV4: u32 = 1 << 4;
 
 /// FNV-1a 64-bit hash for token sequence and model-geometry fingerprinting.
 pub fn fnv64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
@@ -116,6 +117,7 @@ impl DiskCacheHeader {
     pub fn has_cs(&self) -> bool { (self.flags & FLAG_HAS_CS) != 0 }
     pub fn has_swa(&self) -> bool { (self.flags & FLAG_HAS_SWA) != 0 }
     pub fn is_kv8(&self) -> bool { (self.flags & FLAG_KV8) != 0 }
+    pub fn is_kv4(&self) -> bool { (self.flags & FLAG_KV4) != 0 }
     pub fn has_logits(&self) -> bool { (self.flags & FLAG_HAS_LOGITS) != 0 }
 
     /// Compute 4096-byte aligned section offsets for a given cache geometry.
@@ -123,6 +125,7 @@ impl DiskCacheHeader {
     pub fn build(
         n_tokens: usize,
         kvb: usize,
+        kv4: bool,
         n_full_slots: usize,
         n_swa_slots: usize,
         n_swa_pages: usize,
@@ -133,12 +136,14 @@ impl DiskCacheHeader {
         model_fp: u64,
         toks_hash: u64,
     ) -> DiskCacheHeader {
-        let pb = page_bytes(kvb);
+        let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
+        let swa_pb = page_bytes(kvb);
         let n_full_pages = n_tokens.div_ceil(KV_BLK);
         let mut flags = 0u32;
         if save_cs { flags |= FLAG_HAS_CS; }
         if n_swa_pages > 0 { flags |= FLAG_HAS_SWA; }
         if kvb == 1 { flags |= FLAG_KV8; }
+        if kv4 { flags |= FLAG_KV4; }
 
         let a = DISK_ALIGN as u64;
         let mut cur = a; // 4096-byte header block
@@ -148,7 +153,7 @@ impl DiskCacheHeader {
         cur = align_up_u64(toks_off + toks_len, a);
 
         let full_off = cur;
-        let full_len = (n_full_slots * n_full_pages * pb) as u64;
+        let full_len = (n_full_slots * n_full_pages * full_pb) as u64;
         cur = align_up_u64(full_off + full_len, a);
 
         let (cs_off, cs_len) = if save_cs {
@@ -166,7 +171,7 @@ impl DiskCacheHeader {
             let mlen = (n_swa_pages * 8) as u64; // i64 logical page per saved SWA page
             cur = align_up_u64(moff + mlen, a);
             let soff = cur;
-            let slen = (n_swa_slots * n_swa_pages * pb) as u64;
+            let slen = (n_swa_slots * n_swa_pages * swa_pb) as u64;
             cur = align_up_u64(soff + slen, a);
             let loff = cur;
             let llen = (n_vocab * 4) as u64;
@@ -185,7 +190,7 @@ impl DiskCacheHeader {
             n_full_slots: n_full_slots as u32,
             n_swa_pages: n_swa_pages as u32,
             n_swa_slots: n_swa_slots as u32,
-            page_bytes: pb as u32,
+            page_bytes: full_pb as u32,
             n_vocab: n_vocab as u32,
             rope_dim,
             next_token,
@@ -478,7 +483,8 @@ pub fn save_stream(
     eng.gpu.sync();
     let n_tokens = toks.len();
     let n_full_pages = n_tokens.div_ceil(KV_BLK);
-    let pb = page_bytes(eng.kvb);
+    let full_pb = eng.kind_page_bytes(1);
+    let swa_pb = page_bytes(eng.kvb);
     let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
     assert_eq!(n_swa_slots, SWA_SLOTS);
 
@@ -506,6 +512,7 @@ pub fn save_stream(
     let hdr = DiskCacheHeader::build(
         n_tokens,
         eng.kvb,
+        eng.kv4,
         n_full_slots,
         n_swa_slots,
         swa_live.len(),
@@ -530,15 +537,25 @@ pub fn save_stream(
     }
     write_aligned_section(&file, hdr.toks_off, &tok_bytes)?;
 
-    // 3. Full-attention pages: [slot][page][page_bytes] — raw fp16 or kv8 bytes.
-    // One aligned buffer of one page (`pb` = 64K or 128K, already 4096-aligned!) reused per page.
-    let mut page_ab = AlignedBuf::zeroed(pb);
-    for s in 0..n_full_slots {
-        for page in 0..n_full_pages {
-            eng.read_full_page_raw(seq, s, page, &mut page_ab.as_mut_slice()[..pb]);
-            let off = hdr.full_off + ((s * n_full_pages + page) * pb) as u64;
-            file.write_all_at(&page_ab.as_slice()[..pb], off)?;
+    // 3. Full-attention pages: [slot][page][full_pb] — raw fp16, kv8, or WHT-KV4 bytes.
+    if full_pb % DISK_ALIGN == 0 {
+        let mut page_ab = AlignedBuf::zeroed(full_pb);
+        for s in 0..n_full_slots {
+            for page in 0..n_full_pages {
+                eng.read_full_page_raw(seq, s, page, &mut page_ab.as_mut_slice()[..full_pb]);
+                let off = hdr.full_off + ((s * n_full_pages + page) * full_pb) as u64;
+                file.write_all_at(&page_ab.as_slice()[..full_pb], off)?;
+            }
         }
+    } else {
+        let mut full_raw = vec![0u8; n_full_slots * n_full_pages * full_pb];
+        for s in 0..n_full_slots {
+            for page in 0..n_full_pages {
+                let dst = (s * n_full_pages + page) * full_pb;
+                eng.read_full_page_raw(seq, s, page, &mut full_raw[dst..dst + full_pb]);
+            }
+        }
+        write_aligned_section(&file, hdr.full_off, &full_raw)?;
     }
 
     // 4. Optional 3-tap conv seam (3.66 MiB)
@@ -555,15 +572,16 @@ pub fn save_stream(
             meta.extend_from_slice(&lpg.to_le_bytes());
         }
         write_aligned_section(&file, hdr.swa_meta_off, &meta)?;
+        let mut page_ab = AlignedBuf::zeroed(swa_pb);
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
         let n_swa_pool = p.swa.n_pages;
         for s in 0..n_swa_slots {
             for (idx, &(_, pid)) in swa_live.iter().enumerate() {
-                let raw = p.swa.buf.read_range::<u8>((s * n_swa_pool + pid as usize) * pb, pb);
-                page_ab.as_mut_slice()[..pb].copy_from_slice(&raw);
-                let off = hdr.swa_off + ((s * swa_live.len() + idx) * pb) as u64;
-                file.write_all_at(&page_ab.as_slice()[..pb], off)?;
+                let raw = p.swa.buf.read_range::<u8>((s * n_swa_pool + pid as usize) * swa_pb, swa_pb);
+                page_ab.as_mut_slice()[..swa_pb].copy_from_slice(&raw);
+                let off = hdr.swa_off + ((s * swa_live.len() + idx) * swa_pb) as u64;
+                file.write_all_at(&page_ab.as_slice()[..swa_pb], off)?;
             }
         }
         drop(pg);
@@ -620,15 +638,14 @@ pub fn load_stream(
     if hdr.rope_dim != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "cached model is not NoPE (rope_dim != 0)"));
     }
-    if hdr.kvb as usize != eng.kvb {
+    if hdr.kvb as usize != eng.kvb || hdr.is_kv4() != eng.kv4 || hdr.page_bytes as usize != eng.kind_page_bytes(1) {
+        let mode_str = |kv4: bool, kvb: usize| if kv4 { "kv4" } else if kvb == 1 { "kv8" } else { "fp16" };
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "KV cache width mismatch: file has kvb={} ({}), engine has kvb={} ({})",
-                hdr.kvb,
-                if hdr.kvb == 1 { "kv8" } else { "fp16" },
-                eng.kvb,
-                if eng.kvb == 1 { "kv8" } else { "fp16" }
+                "KV cache mode mismatch: file has {} ({} B/full page), engine has {} ({} B/full page)",
+                mode_str(hdr.is_kv4(), hdr.kvb as usize), hdr.page_bytes,
+                mode_str(eng.kv4, eng.kvb), eng.kind_page_bytes(1),
             ),
         ));
     }
@@ -665,7 +682,8 @@ pub fn load_stream(
     eng.reset_stream(seq);
     eng.set_tokens_on(seq, 0, &toks);
 
-    let pb = hdr.page_bytes as usize;
+    let full_pb = hdr.page_bytes as usize;
+    let swa_pb = page_bytes(eng.kvb);
     let n_full_pages = hdr.n_full_pages as usize;
 
     // Paste all full-attention pages raw into `paged.full`
@@ -683,16 +701,27 @@ pub fn load_stream(
         pids
     };
 
-    let mut page_ab = AlignedBuf::zeroed(pb);
-    {
+    if full_pb % DISK_ALIGN == 0 {
+        let mut page_ab = AlignedBuf::zeroed(full_pb);
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
         let stride = p.full.n_pages;
         for s in 0..n_full_slots {
             for (page, &pid) in full_pids.iter().enumerate() {
-                let off = hdr.full_off + ((s * n_full_pages + page) * pb) as u64;
-                file.read_exact_at(&mut page_ab.as_mut_slice()[..pb], off)?;
-                p.full.buf.write_range((s * stride + pid as usize) * pb, &page_ab.as_slice()[..pb]);
+                let off = hdr.full_off + ((s * n_full_pages + page) * full_pb) as u64;
+                file.read_exact_at(&mut page_ab.as_mut_slice()[..full_pb], off)?;
+                p.full.buf.write_range((s * stride + pid as usize) * full_pb, &page_ab.as_slice()[..full_pb]);
+            }
+        }
+    } else {
+        let full_raw = read_aligned_section(&file, hdr.full_off, hdr.full_len as usize)?;
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        let stride = p.full.n_pages;
+        for s in 0..n_full_slots {
+            for (page, &pid) in full_pids.iter().enumerate() {
+                let src = (s * n_full_pages + page) * full_pb;
+                p.full.buf.write_range((s * stride + pid as usize) * full_pb, &full_raw[src..src + full_pb]);
             }
         }
     }
@@ -732,14 +761,15 @@ pub fn load_stream(
             pids
         };
         {
+            let mut page_ab = AlignedBuf::zeroed(swa_pb);
             let pg = eng.paged.borrow();
             let p = pg.as_ref().unwrap();
             let stride = p.swa.n_pages;
             for s in 0..n_swa_slots {
                 for (idx, &pid) in swa_pids.iter().enumerate() {
-                    let off = hdr.swa_off + ((s * n_swa_saved + idx) * pb) as u64;
-                    file.read_exact_at(&mut page_ab.as_mut_slice()[..pb], off)?;
-                    p.swa.buf.write_range((s * stride + pid as usize) * pb, &page_ab.as_slice()[..pb]);
+                    let off = hdr.swa_off + ((s * n_swa_saved + idx) * swa_pb) as u64;
+                    file.read_exact_at(&mut page_ab.as_mut_slice()[..swa_pb], off)?;
+                    p.swa.buf.write_range((s * stride + pid as usize) * swa_pb, &page_ab.as_slice()[..swa_pb]);
                 }
             }
         }
@@ -873,11 +903,12 @@ impl DiskChunkStore {
         let n_tokens = toks.len();
         let n_full_pages = n_tokens / KV_BLK;
         let start_page = start_pos / KV_BLK;
-        let pb = page_bytes(eng.kvb);
+        let pb = eng.kind_page_bytes(1);
         let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
         let hdr = DiskCacheHeader::build(
             n_tokens,
             eng.kvb,
+            eng.kv4,
             n_full_slots,
             n_swa_slots,
             0,
@@ -895,13 +926,24 @@ impl DiskChunkStore {
         for &t in toks { tok_bytes.extend_from_slice(&t.to_le_bytes()); }
         write_aligned_section(&file, hdr.toks_off, &tok_bytes)?;
 
-        let mut page_ab = AlignedBuf::zeroed(pb);
-        for s in 0..n_full_slots {
-            for p in 0..n_full_pages {
-                eng.read_full_page_raw(seq, s, start_page + p, &mut page_ab.as_mut_slice()[..pb]);
-                let off = hdr.full_off + ((s * n_full_pages + p) * pb) as u64;
-                file.write_all_at(&page_ab.as_slice()[..pb], off)?;
+        if pb % DISK_ALIGN == 0 {
+            let mut page_ab = AlignedBuf::zeroed(pb);
+            for s in 0..n_full_slots {
+                for p in 0..n_full_pages {
+                    eng.read_full_page_raw(seq, s, start_page + p, &mut page_ab.as_mut_slice()[..pb]);
+                    let off = hdr.full_off + ((s * n_full_pages + p) * pb) as u64;
+                    file.write_all_at(&page_ab.as_slice()[..pb], off)?;
+                }
             }
+        } else {
+            let mut full_raw = vec![0u8; n_full_slots * n_full_pages * pb];
+            for s in 0..n_full_slots {
+                for p in 0..n_full_pages {
+                    let dst = (s * n_full_pages + p) * pb;
+                    eng.read_full_page_raw(seq, s, start_page + p, &mut full_raw[dst..dst + pb]);
+                }
+            }
+            write_aligned_section(&file, hdr.full_off, &full_raw)?;
         }
         file.set_len(hdr.total_bytes)?;
         file.sync_data()?;
@@ -928,11 +970,11 @@ impl DiskChunkStore {
         eng.reset_stream(seq);
 
         let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
-        let pb = page_bytes(eng.kvb);
+        let pb = eng.kind_page_bytes(1);
         let mut all_toks: Vec<u32> = Vec::new();
         let mut pasted_full_pages = 0usize;
         let mut new_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut page_ab = AlignedBuf::zeroed(pb);
+        let mut page_ab = (pb % DISK_ALIGN == 0).then(|| AlignedBuf::zeroed(pb));
 
         for spec in specs {
             match *spec {
@@ -941,7 +983,7 @@ impl DiskChunkStore {
                     let path = self.chunk_path(name);
                     let (file, _) = open_persistent_read(&path, self.use_direct)?;
                     let hdr = DiskCacheHeader::decode(&read_aligned_section(&file, 0, DISK_ALIGN)?)?;
-                    if hdr.rope_dim != 0 || hdr.kvb as usize != eng.kvb || hdr.model_fp != eng.model_fingerprint() {
+                    if hdr.rope_dim != 0 || hdr.kvb as usize != eng.kvb || hdr.is_kv4() != eng.kv4 || hdr.page_bytes as usize != pb || hdr.model_fp != eng.model_fingerprint() {
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk incompatible with engine"));
                     }
                     if hdr.n_full_slots as usize != n_full_slots || hdr.n_swa_slots as usize != n_swa_slots {
@@ -963,15 +1005,26 @@ impl DiskChunkStore {
                             pid
                         }).collect()
                     };
-                    {
+                    if let Some(ab) = page_ab.as_mut() {
                         let pg = eng.paged.borrow();
                         let p = pg.as_ref().unwrap();
                         let stride = p.full.n_pages;
                         for s in 0..n_full_slots {
                             for (k, &pid) in pids.iter().enumerate() {
                                 let off = hdr.full_off + ((s * n_pg + k) * pb) as u64;
-                                file.read_exact_at(&mut page_ab.as_mut_slice()[..pb], off)?;
-                                p.full.buf.write_range((s * stride + pid as usize) * pb, &page_ab.as_slice()[..pb]);
+                                file.read_exact_at(&mut ab.as_mut_slice()[..pb], off)?;
+                                p.full.buf.write_range((s * stride + pid as usize) * pb, &ab.as_slice()[..pb]);
+                            }
+                        }
+                    } else {
+                        let full_raw = read_aligned_section(&file, hdr.full_off, hdr.full_len as usize)?;
+                        let pg = eng.paged.borrow();
+                        let p = pg.as_ref().unwrap();
+                        let stride = p.full.n_pages;
+                        for s in 0..n_full_slots {
+                            for (k, &pid) in pids.iter().enumerate() {
+                                let src = (s * n_pg + k) * pb;
+                                p.full.buf.write_range((s * stride + pid as usize) * pb, &full_raw[src..src + pb]);
                             }
                         }
                     }
@@ -1081,10 +1134,11 @@ mod tests {
     fn header_round_trips_and_aligns_sections() {
         let toks: Vec<u32> = (0..1500).map(|i| (i * 13 + 7) as u32).collect();
         let fp = model_fingerprint(131072, 8, 40, 0, 0.1, 128.0, 131072, 3072);
-        for (kvb, save_cs, swa_pages) in [(2, true, 0), (1, true, 0), (2, false, 0), (1, true, 33)] {
+        for (kvb, kv4, save_cs, swa_pages) in [(2, false, true, 0), (1, false, true, 0), (1, true, true, 0), (2, false, false, 0), (1, false, true, 33), (1, true, true, 33)] {
             let h = DiskCacheHeader::build(
                 toks.len(),
                 kvb,
+                kv4,
                 8,
                 40,
                 swa_pages,
@@ -1110,13 +1164,14 @@ mod tests {
             assert_eq!(back.has_swa(), swa_pages > 0);
             assert_eq!(back.has_logits(), swa_pages > 0);
             assert_eq!(back.is_kv8(), kvb == 1);
+            assert_eq!(back.is_kv4(), kv4);
             assert_eq!(back.n_full_pages as usize, 1500usize.div_ceil(KV_BLK));
         }
     }
 
     #[test]
     fn header_rejects_corruption_and_bad_magic() {
-        let h = DiskCacheHeader::build(128, 2, 8, 40, 0, true, 131072, 0, 0, 99, 123);
+        let h = DiskCacheHeader::build(128, 2, false, 8, 40, 0, true, 131072, 0, 0, 99, 123);
         let mut raw = h.encode();
         raw[16] ^= 0xff;
         assert!(DiskCacheHeader::decode(&raw).is_err());
@@ -1146,8 +1201,8 @@ mod tests {
     #[test]
     fn disk_size_savings_without_swa_are_substantial() {
         // At 1024 tokens in kv8: full-only (32 * 8 * 64 KiB = 16 MiB) vs with SWA (+ 33 * 40 * 64 KiB = 82.5 MiB)
-        let h_replay = DiskCacheHeader::build(1024, 1, 8, 40, 0, true, 131072, 0, 0, 1, 2);
-        let h_exact = DiskCacheHeader::build(1024, 1, 8, 40, 33, true, 131072, 0, 0, 1, 2);
+        let h_replay = DiskCacheHeader::build(1024, 1, false, 8, 40, 0, true, 131072, 0, 0, 1, 2);
+        let h_exact = DiskCacheHeader::build(1024, 1, false, 8, 40, 33, true, 131072, 0, 0, 1, 2);
         assert!(h_replay.total_bytes * 4 < h_exact.total_bytes);
     }
 }

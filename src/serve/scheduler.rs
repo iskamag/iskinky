@@ -1,0 +1,2841 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
+use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_NT};
+use crate::ikv::{IkvCartridge, IkvHeader};
+use crate::metal::CmdBuf;
+use crate::paged::{INVALID, KV_BLK};
+use crate::sampler::Sampler;
+use crate::scr::RowReloc;
+use crate::specdec::{
+    verify_greedy, verify_rejection_deterministic_lazy, verify_rejection_stochastic_lazy,
+    DualSamDrafter, SpecCfg, TokenSam,
+};
+use super::cache::*;
+use super::*;
+
+// ============================================================================
+// PagedBatchEngine (Phases 3c + 3d)
+// ============================================================================
+
+/// Optional hard thinking-token budget enforced inside `PagedBatchEngine`:
+/// once a sequence emits `max_tokens` inside `<|content_thinking|>`, the engine injects
+/// `force_close_toks` (e.g. `<|end_message|><|message_model|><|content_text|>`) so the model
+/// transitions cleanly into its final answer / tool call instead of looping.
+#[derive(Clone, Debug)]
+pub struct ThinkingBudget {
+    pub max_tokens: usize,
+    pub think_start_tok: u32,
+    pub end_msg_tok: u32,
+    pub force_close_toks: Vec<u32>,
+}
+
+pub(super) struct ThinkingBudgetState {
+    pub(super) cfg: ThinkingBudget,
+    pub(super) in_thinking: bool,
+    pub(super) used: usize,
+}
+
+impl ThinkingBudgetState {
+    pub(super) fn from_opt(cfg: Option<ThinkingBudget>) -> Option<Self> {
+        cfg.map(|c| Self { cfg: c, in_thinking: false, used: 0 })
+    }
+
+    /// Observe one emitted token; returns `true` when the hard thinking budget is reached while
+    /// still inside `<|content_thinking|>` and needs forced close injection.
+    pub(super) fn observe(&mut self, tok: u32) -> bool {
+        if tok == self.cfg.think_start_tok {
+            self.in_thinking = true;
+            false
+        } else if tok == self.cfg.end_msg_tok {
+            self.in_thinking = false;
+            false
+        } else if self.in_thinking {
+            self.used += 1;
+            self.used >= self.cfg.max_tokens
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn near_limit(&self) -> bool {
+        self.in_thinking && self.used + 1 >= self.cfg.max_tokens
+    }
+}
+
+pub(super) struct QueuedReq {
+    pub(super) id: u64,
+    pub(super) req: ServeReq,
+    pub(super) skips: usize,
+    pub(super) thinking_budget: Option<ThinkingBudget>,
+    pub(super) embd_overrides: Vec<(usize, Vec<f32>)>,
+    /// Content-addressed cache-key tokens (present when `embd_overrides` is non-empty; bit 31 = 1 on vision positions).
+    pub(super) cache_keys: Option<Vec<u32>>,
+}
+
+impl QueuedReq {
+    pub(super) fn cache_keys(&self) -> &[u32] {
+        self.cache_keys.as_deref().unwrap_or(&self.req.prompt)
+    }
+}
+
+pub(super) struct ActiveSeq {
+    pub(super) id: u64,
+    pub(super) slot: usize,
+    pub(super) state: SeqState,
+    pub(super) prompt: Vec<u32>,
+    pub(super) max_new: usize,
+    pub(super) sample: BatchSample,
+    pub(super) seed: u64,
+    pub(super) eos: Option<u32>,
+    /// Tokens already committed in KV/CS for this sequence.
+    pub(super) n_past: usize,
+    /// Tokens reused from PrefixCache (never recomputed).
+    pub(super) cached_prefix_tokens: usize,
+    /// True if `n_past` sits mid-page on a shared page (will COW on next write).
+    pub(super) needs_cow_tail: bool,
+    /// Generated tokens so far.
+    pub(super) output: Vec<u32>,
+    /// Optional explicit prefix split point `P` (multiple of 32) to cache once reached.
+    pub(super) cache_split_at: Option<usize>,
+    /// Lower SWA key position bound when prefilling after NoPE full-slot chunk assembly (0 = disabled).
+    pub(super) swa_min_kpos: usize,
+    /// Optional hard thinking-token budget tracker.
+    pub(super) thinking_budget: Option<ThinkingBudgetState>,
+    /// Content-addressed cache-key tokens for multimodal prompts (`None` for text-only prompts).
+    pub(super) cache_keys: Option<Vec<u32>>,
+    /// O(1) Dual Suffix Automaton (prompt + generated tokens) for zero-cost verbatim speculation.
+    pub(super) sam: DualSamDrafter,
+    /// Read-only cursor `(state, match_len)` into `PagedBatchEngine::ikv_sam`.
+    pub(super) ikv_state: usize,
+    pub(super) ikv_ml: usize,
+}
+
+impl ActiveSeq {
+    pub(super) fn cache_keys(&self) -> &[u32] {
+        self.cache_keys.as_deref().unwrap_or(&self.prompt)
+    }
+
+    #[inline]
+    pub(super) fn observe_sam(&mut self, tok: u32, ikv_sam: &TokenSam) {
+        if !self.sam.static_sam.is_empty() || !self.sam.dynamic_sam.is_empty() {
+            self.sam.observe_committed(tok);
+        }
+        if !ikv_sam.is_empty() {
+            let (st, ml) = ikv_sam.step_cursor_ext(self.ikv_state, self.ikv_ml, tok);
+            self.ikv_state = st;
+            self.ikv_ml = ml;
+        }
+    }
+}
+
+/// Background CPU decode worker spawned when a GPU decode stream is demoted during a long prefill.
+/// Signals `stop` to finish its current token cleanly and hand back its updated `CpuStreamState`
+/// so the scheduler can immediately promote it back to the GPU!
+pub(super) struct CpuOffloadWorker {
+    pub(super) id: u64,
+    pub(super) prompt: Vec<u32>,
+    pub(super) max_new: usize,
+    pub(super) sample: BatchSample,
+    pub(super) seed: u64,
+    pub(super) eos: Option<u32>,
+    pub(super) cached_prefix_tokens: usize,
+    pub(super) prev_output: Vec<u32>,
+    pub(super) cache_keys: Option<Vec<u32>>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, bool, Option<ThinkingBudgetState>)>>,
+}
+
+/// CPU-decoded stream whose worker has finished/stopped cleanly and is waiting for GPU KV pages
+/// or a free stream slot before calling `promote_stream_to_gpu` (prevents page-pool OOM panics
+/// when concurrent swarm streams temporarily occupy the pages freed during demotion).
+pub(super) struct ParkedCpuStream {
+    pub(super) id: u64,
+    pub(super) prompt: Vec<u32>,
+    pub(super) max_new: usize,
+    pub(super) sample: BatchSample,
+    pub(super) seed: u64,
+    pub(super) eos: Option<u32>,
+    pub(super) cached_prefix_tokens: usize,
+    pub(super) output: Vec<u32>,
+    pub(super) thinking_budget: Option<ThinkingBudgetState>,
+    pub(super) cache_keys: Option<Vec<u32>>,
+    pub(super) state: CpuStreamState,
+}
+
+/// In-flight pipelined `B == 1` GPU decode step (matches `Session::generate`'s 2-step pipeline so
+/// the GPU stays 100% busy while the host streams tokens, parses SSE, and checks the request queue).
+pub(super) struct InflightB1 {
+    pub(super) req_id: u64,
+    pub(super) slot: usize,
+    pub(super) pos: usize,
+    pub(super) cb: CmdBuf,
+}
+
+/// Multi-stream paged serving engine with FCFS no-overcommit scheduler, packed prefill,
+/// GPU sampling, Phase 3d `ChunkCache` (exact-prefix sharing + COW + NoPE full-slot chunks),
+/// and optional dynamic CPU↔GPU decode demotion/promotion for prefill/decode asymmetry.
+pub struct PagedBatchEngine<'a> {
+    pub eng: &'a Engine,
+    pub(super) tracker: AdmissionTracker,
+    pub(super) prefix_sharing: bool,
+    pub(super) chunk_reuse: bool,
+    pub(super) chunk_swa_replay: usize,
+    pub(super) cpu_offload: bool,
+    pub(super) prefill_demote_thresh: usize,
+    pub(super) cpu_model: Option<Arc<CpuModel>>,
+    pub(super) cpu_worker: Option<CpuOffloadWorker>,
+    pub(super) pending_promote: Option<ParkedCpuStream>,
+    pub(super) inflight_b1: Option<InflightB1>,
+    pub(super) spec: SpecCfg,
+    /// Shared immutable Suffix Automaton across all mounted `.ikv` cartridges (0 per-stream clone).
+    pub(super) ikv_sam: TokenSam,
+    pub(super) chunk_cache: ChunkCache,
+    pub(super) next_id: u64,
+    pub(super) free_slots: VecDeque<usize>,
+    pub(super) queue: VecDeque<QueuedReq>,
+    pub(super) active: Vec<ActiveSeq>,
+    pub(super) done: BTreeMap<u64, SeqOutcome>,
+    pub(super) stats: ServeStats,
+}
+
+impl<'a> Drop for PagedBatchEngine<'a> {
+    fn drop(&mut self) {
+        if let Some(inf) = self.inflight_b1.take() {
+            inf.cb.waitUntilCompleted();
+        }
+        if let Some(mut cw) = self.cpu_worker.take() {
+            cw.stop.store(true, Ordering::Release);
+            if let Some(h) = cw.handle.take() {
+                let _ = h.join();
+            }
+        }
+        self.eng.gpu.sync();
+        for a in self.active.drain(..) {
+            self.eng.reset_stream(a.slot);
+        }
+        self.chunk_cache.clear(self.eng);
+    }
+}
+
+impl<'a> PagedBatchEngine<'a> {
+    /// Create a new multi-stream scheduler on a paged `Engine`.
+    /// `max_batch` is clamped to `1..=eng.streams.min(MVB_NT)`.
+    pub fn new(eng: &'a Engine, max_batch: usize) -> PagedBatchEngine<'a> {
+        assert!(eng.paged_decode(), "PagedBatchEngine requires a paged Engine (LoadOpts.page_budget or INK_PAGED_KV=1)");
+        assert!(!eng.tier_on(), "PagedBatchEngine cannot combine with the single-stream disk tier");
+        eng.assert_nope("PagedBatchEngine");
+        let mb = max_batch.clamp(1, eng.streams.min(MVB_NT));
+        let (swa_cap, full_cap) = {
+            let pg = eng.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            (p.swa.n_pages, p.full.n_pages)
+        };
+        let free_slots: VecDeque<usize> = (0..mb).collect();
+        PagedBatchEngine {
+            eng,
+            tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap),
+            prefix_sharing: true,
+            chunk_reuse: false,
+            chunk_swa_replay: EXT,
+            cpu_offload: false,
+            prefill_demote_thresh: 256,
+            cpu_model: None,
+            cpu_worker: None,
+            pending_promote: None,
+            inflight_b1: None,
+            spec: SpecCfg::default(),
+            ikv_sam: TokenSam::new(),
+            chunk_cache: ChunkCache::new(),
+            next_id: 1,
+            free_slots,
+            queue: VecDeque::new(),
+            active: Vec::new(),
+            done: BTreeMap::new(),
+            stats: ServeStats::default(),
+        }
+    }
+
+    /// Enable dynamic CPU↔GPU decode demotion during long prefills (`>= prefill_demote_thresh` tokens)
+    /// with automatic promotion back to the GPU as soon as the GPU finishes prefilling (or has a free slot).
+    pub fn with_cpu_offload(mut self, enabled: bool, prefill_demote_thresh: usize) -> Self {
+        self.set_cpu_offload(enabled, prefill_demote_thresh);
+        self
+    }
+
+    pub fn set_cpu_offload(&mut self, enabled: bool, prefill_demote_thresh: usize) {
+        self.prefill_demote_thresh = prefill_demote_thresh.max(1);
+        if enabled {
+            if self.cpu_model.is_none() {
+                self.cpu_model = CpuModel::from_engine(self.eng).map(Arc::new);
+            }
+            self.cpu_offload = self.cpu_model.is_some();
+        } else {
+            self.cpu_offload = false;
+        }
+    }
+
+    /// Enable lossless n-gram lookup speculative decoding (`--spec-lookup`) when a single sequence
+    /// is actively decoding (`B == 1`); seamlessly switches to batched decode when `B >= 2`.
+    pub fn with_spec(mut self, cfg: SpecCfg) -> Self {
+        self.spec = cfg;
+        self
+    }
+
+    pub fn set_spec(&mut self, cfg: SpecCfg) {
+        self.spec = cfg;
+    }
+
+    /// Enable or disable automatic Phase 3d exact-prefix sharing & caching (default: enabled).
+    pub fn with_prefix_sharing(mut self, enabled: bool) -> Self {
+        self.prefix_sharing = enabled;
+        self
+    }
+
+    pub fn set_prefix_sharing(&mut self, enabled: bool) {
+        self.prefix_sharing = enabled;
+    }
+
+    /// Enable or disable opt-in NoPE full-slot chunk reuse + bounded 1024-token SWA replay
+    /// (default: false; exact-prefix reuse stays bit-exact, while NoPE chunk reuse assembles
+    /// position-free full-attention pages for chunks > 1024 tokens behind the frontier).
+    pub fn with_chunk_reuse(mut self, enabled: bool) -> Self {
+        self.chunk_reuse = enabled;
+        self
+    }
+
+    pub fn set_chunk_reuse(&mut self, enabled: bool) {
+        self.chunk_reuse = enabled;
+    }
+
+    /// Configure the trailing SWA replay window (tokens) preserved after stitched NoPE chunks / `.ikv`
+    /// cartridges (default: `EXT = 1024` for strict SWA window parity; smaller values e.g. `128..256`
+    /// allow stitching even on shorter prompts at slight SWA approximation).
+    pub fn with_chunk_swa_replay(mut self, replay_tokens: usize) -> Self {
+        self.set_chunk_swa_replay(replay_tokens);
+        self
+    }
+
+    pub fn set_chunk_swa_replay(&mut self, replay_tokens: usize) {
+        self.chunk_swa_replay = replay_tokens.clamp(KV_BLK, EXT);
+    }
+
+    /// Configure the Host-RAM spill cache budget in MiB (default: `4096` MiB or `INK_HOST_CACHE_MIB`;
+    /// `0` disables Host-RAM spilling of evicted GPU cache entries).
+    pub fn with_host_cache_mib(mut self, mib: usize) -> Self {
+        self.set_host_cache_mib(mib);
+        self
+    }
+
+    pub fn set_host_cache_mib(&mut self, mib: usize) {
+        self.chunk_cache.set_host_budget_bytes(mib.saturating_mul(1 << 20));
+    }
+
+    /// Mount an `.ikv` cartridge from disk into the Host-RAM NoPE chunk cache (0 GPU VRAM until hit!).
+    /// Automatically enables `chunk_reuse` so prompts referencing this file reuse its full-attention pages.
+    pub fn mount_ikv(&mut self, path: &Path) -> Result<IkvHeader, String> {
+        self.eng.assert_nope("mount_ikv");
+        let cart = crate::ikv::load_ikv(path).map_err(|e| format!("load {}: {e}", path.display()))?;
+        let hdr = cart.header.clone();
+        self.mount_ikv_cartridge(cart)?;
+        Ok(hdr)
+    }
+
+    /// Mount an already-loaded `IkvCartridge` into the Host-RAM NoPE chunk cache (0 GPU VRAM until hit!).
+    pub fn mount_ikv_cartridge(&mut self, cart: IkvCartridge) -> Result<(), String> {
+        self.eng.assert_nope("mount_ikv_cartridge");
+        cart.validate_for_engine(self.eng)?;
+        self.ikv_sam.add_document(&cart.tokens);
+        if !self.chunk_cache.insert_host_chunk(cart.tokens, cart.pages, cart.header.label, true) {
+            return Err("invalid or unaligned .ikv cartridge".into());
+        }
+        self.chunk_reuse = true;
+        Ok(())
+    }
+
+    /// Mount a token-range slice `[start_tok .. end_tok)` (snapped inward to 32-token pages) of an
+    /// `.ikv` cartridge from disk for ranged file reads (`sed`/line-range) with zero recomputation!
+    pub fn mount_ikv_slice(&mut self, path: &Path, start_tok: usize, end_tok: usize) -> Result<usize, String> {
+        self.eng.assert_nope("mount_ikv_slice");
+        let cart = crate::ikv::load_ikv(path).map_err(|e| format!("load {}: {e}", path.display()))?;
+        cart.validate_for_engine(self.eng)?;
+        let (toks, pages) = cart.slice_tokens_aligned(start_tok, end_tok)
+            .ok_or_else(|| format!("empty aligned slice [{start_tok}..{end_tok}) in {}", path.display()))?;
+        let n = toks.len();
+        self.ikv_sam.add_document(&toks);
+        let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
+        if !self.chunk_cache.insert_host_chunk(toks, pages, label, true) {
+            return Err(format!("failed to insert .ikv slice [{start_tok}..{end_tok})"));
+        }
+        self.chunk_reuse = true;
+        Ok(n)
+    }
+
+    /// Build a per-sequence `DualSamDrafter` + primed `.ikv` cursor (`O(prompt)` when speculation
+    /// is enabled; empty zero-cost shell when neither `--dspark` nor `--spec-lookup` is active).
+    pub(super) fn init_seq_sam(&self, prompt: &[u32], output: &[u32]) -> (DualSamDrafter, usize, usize) {
+        let sam_on = self.spec.max_draft > 0 || self.eng.dspark_enabled();
+        let min_m = self.spec.min_ngram.max(3);
+        let max_k = crate::specdec::SPEC_MAX_VERIFY - 1;
+        let mut sam = if sam_on {
+            // Cap static prompt SAM to the last 32K tokens to bound build time (<3 ms) & host RAM.
+            let p_slice = &prompt[prompt.len().saturating_sub(32768)..];
+            DualSamDrafter::from_prompt(p_slice, min_m, max_k)
+        } else {
+            DualSamDrafter::new(min_m, max_k)
+        };
+        let (mut st, mut ml) = (0usize, 0usize);
+        if sam_on && !self.ikv_sam.is_empty() {
+            let tail = &prompt[prompt.len().saturating_sub(64)..];
+            for &t in tail {
+                (st, ml) = self.ikv_sam.step_cursor_ext(st, ml, t);
+            }
+        }
+        if sam_on {
+            for &t in output {
+                sam.observe_committed(t);
+                if !self.ikv_sam.is_empty() {
+                    (st, ml) = self.ikv_sam.step_cursor_ext(st, ml, t);
+                }
+            }
+        }
+        (sam, st, ml)
+    }
+
+    /// Query both the sequence's `DualSamDrafter` (prompt + output) and the shared `.ikv` corpus SAM.
+    /// Longest match wins; ties break in favor of the sequence's own SAM.
+    pub(super) fn propose_sam(&self, ai: usize, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
+        let a = &self.active[ai];
+        let local = a.sam.propose(min_match, max_k);
+        let ikv = if !self.ikv_sam.is_empty() {
+            self.ikv_sam.propose_ext(a.ikv_state, a.ikv_ml, min_match, max_k)
+        } else {
+            None
+        };
+        match (local, ikv) {
+            (Some((ll, lt)), Some((il, it))) => {
+                if il > ll { Some((il, it)) } else { Some((ll, lt)) }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    /// Enqueue a new generation request (FCFS). Rejects immediately with `Err` if the request's
+    /// total demand (`prompt + max_new`) exceeds `max_ctx` or the pool capacity (no overcommit).
+    pub fn admit(&mut self, req: ServeReq) -> Result<u64, String> {
+        self.admit_with_thinking_budget(req, None)
+    }
+
+    /// Like `admit`, with an optional hard thinking-token budget (`ThinkingBudget`).
+    pub fn admit_with_thinking_budget(&mut self, req: ServeReq, thinking_budget: Option<ThinkingBudget>) -> Result<u64, String> {
+        self.admit_multimodal(req, thinking_budget, Vec::new())
+    }
+
+    /// Like `admit_with_thinking_budget`, with optional per-position vision embedding overrides.
+    pub fn admit_multimodal(
+        &mut self,
+        req: ServeReq,
+        thinking_budget: Option<ThinkingBudget>,
+        embd_overrides: Vec<(usize, Vec<f32>)>,
+    ) -> Result<u64, String> {
+        if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
+            self.stats.rejected += 1;
+            return Err(e);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let cache_keys = if embd_overrides.is_empty() {
+            None
+        } else {
+            Some(crate::vision::build_vision_cache_keys(&req.prompt, &embd_overrides))
+        };
+        self.queue.push_back(QueuedReq { id, req, skips: 0, thinking_budget, embd_overrides, cache_keys });
+        self.stats.admitted += 1;
+        Ok(id)
+    }
+
+    /// Cancel a queued or active request and immediately release its pages and stream slot.
+    pub fn cancel(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.queue.iter().position(|q| q.id == id) {
+            let q = self.queue.remove(pos).unwrap();
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens: Vec::new(),
+                prompt_tokens: q.req.prompt.len(), cached_prefix_tokens: 0,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
+        if let Some(pos) = self.active.iter().position(|a| a.id == id) {
+            if self.inflight_b1.as_ref().is_some_and(|inf| inf.req_id == id) {
+                if let Some(inf) = self.inflight_b1.take() {
+                    inf.cb.waitUntilCompleted();
+                }
+            }
+            let a = self.active.remove(pos);
+            self.eng.gpu.sync();
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
+        if self.cpu_worker.as_ref().is_some_and(|cw| cw.id == id) {
+            let mut cw = self.cpu_worker.take().unwrap();
+            cw.stop.store(true, Ordering::Release);
+            let mut tokens = cw.prev_output;
+            if let Some(h) = cw.handle.take() {
+                if let Ok((_, extra, _, _)) = h.join() {
+                    tokens.extend_from_slice(&extra);
+                }
+            }
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens,
+                prompt_tokens: cw.prompt.len(), cached_prefix_tokens: cw.cached_prefix_tokens,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
+        if self.pending_promote.as_ref().is_some_and(|p| p.id == id) {
+            let p = self.pending_promote.take().unwrap();
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens: p.output,
+                prompt_tokens: p.prompt.len(), cached_prefix_tokens: p.cached_prefix_tokens,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Explicitly prefill and pin an exact prefix into the `ChunkCache` (asserts `rope_dim == 0`).
+    /// Requires at least one free stream slot.
+    pub fn pin_prefix(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.eng.assert_nope("pin_prefix");
+        if tokens.is_empty() { return Err("empty prefix".into()); }
+        if tokens.len() >= self.eng.max_ctx {
+            return Err(format!("prefix length {} >= max_ctx {}", tokens.len(), self.eng.max_ctx));
+        }
+        if self.chunk_cache.contains_exact_prefix(tokens) { return Ok(()); }
+        let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for pin_prefix".to_string())?;
+        self.eng.gpu.sync();
+        self.eng.reset_stream(slot);
+        self.eng.set_tokens_on(slot, 0, tokens);
+        self.eng.ensure_batch(tokens.len().min(self.eng.chunk));
+        let mut p0 = 0usize;
+        while p0 < tokens.len() {
+            let t = (tokens.len() - p0).min(self.eng.chunk);
+            let last = p0 + t == tokens.len();
+            let seg = PackedSeg { seq: slot, p0, len: t, want_logits: last, sample: BatchSample::greedy(), swa_min_kpos: 0 };
+            self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+            p0 += t;
+        }
+        self.eng.paged_finish_prefill_on(slot);
+        let first_logits = Some((
+            self.eng.logits().to_vec(),
+            self.eng.loop_cd.get().to_bits(),
+            self.eng.loop_cd_pass.get(),
+        ));
+        self.capture_prefix_from_slot(slot, tokens, first_logits, None);
+        self.eng.reset_stream(slot);
+        self.free_slots.push_back(slot);
+        Ok(())
+    }
+
+    /// Prefill a standalone page-aligned chunk (`tokens.len() % KV_BLK == 0`) and pin ONLY its
+    /// 8 NoPE full-attention pages into `ChunkCache` (zero SWA pages pinned; asserts `rope_dim == 0`).
+    /// The chunk can then be assembled at arbitrary page-aligned positions via page-table edits
+    /// when `with_chunk_reuse(true)` is enabled.
+    pub fn pin_chunk(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.eng.assert_nope("pin_chunk");
+        if tokens.is_empty() || tokens.len() % KV_BLK != 0 {
+            return Err(format!("NoPE chunk length {} must be a positive multiple of {KV_BLK}", tokens.len()));
+        }
+        if tokens.len() >= self.eng.max_ctx {
+            return Err(format!("chunk length {} >= max_ctx {}", tokens.len(), self.eng.max_ctx));
+        }
+        if self.chunk_cache.contains_exact_chunk(tokens) { return Ok(()); }
+        let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for pin_chunk".to_string())?;
+        self.eng.gpu.sync();
+        self.eng.reset_stream(slot);
+        self.eng.set_tokens_on(slot, 0, tokens);
+        self.eng.ensure_batch(tokens.len().min(self.eng.chunk));
+        let mut p0 = 0usize;
+        while p0 < tokens.len() {
+            let t = (tokens.len() - p0).min(self.eng.chunk);
+            let seg = PackedSeg { seq: slot, p0, len: t, want_logits: false, sample: BatchSample::greedy(), swa_min_kpos: 0 };
+            self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+            p0 += t;
+        }
+        self.eng.paged_finish_prefill_on(slot);
+        let n_full = tokens.len() / KV_BLK;
+        let full_pids = {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            let mut fp = Vec::with_capacity(n_full);
+            for logical in 0..n_full {
+                let idx = p.seqs[slot].full.index_of(logical);
+                assert_eq!(p.seqs[slot].full.page_of[idx], logical as i64, "missing full page {logical}");
+                let pid = p.seqs[slot].full.entries[idx];
+                p.pin_pid(1, pid);
+                fp.push(pid);
+            }
+            fp
+        };
+        // Immediately release all SWA pages and stream state — only the full-attention pages stay pinned!
+        self.eng.reset_stream(slot);
+        self.free_slots.push_back(slot);
+        self.chunk_cache.clock += 1;
+        let clk = self.chunk_cache.clock;
+        self.chunk_cache.chunks.push(NopeChunkEntry {
+            tokens: tokens.to_vec(),
+            full_pids,
+            last_used: clk,
+        });
+        Ok(())
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.queue.is_empty() || !self.active.is_empty() || self.cpu_worker.is_some() || self.pending_promote.is_some()
+    }
+
+    pub fn take_done(&mut self, id: u64) -> Option<SeqOutcome> {
+        self.done.remove(&id)
+    }
+
+    /// Pending prefill tokens across active prefilling sequences (capped at one chunk).
+    pub(super) fn pending_prefill_tokens(&self) -> usize {
+        self.active.iter()
+            .filter(|a| a.state == SeqState::Prefilling)
+            .map(|a| a.prompt.len().saturating_sub(a.n_past))
+            .sum::<usize>()
+            .min(self.eng.chunk)
+    }
+
+    /// Demote one active GPU decoding stream to a background `CpuDecoder` thread so it keeps
+    /// generating tokens concurrently while the GPU executes a long prefill chunk.
+    pub(super) fn maybe_demote_for_prefill(&mut self, prefill_tokens: usize) {
+        if !self.cpu_offload || prefill_tokens < self.prefill_demote_thresh
+            || self.cpu_worker.is_some() || self.pending_promote.is_some()
+        {
+            return;
+        }
+        let Some(model) = self.cpu_model.as_ref().cloned() else { return };
+        // Pick an active decoding stream with remaining tokens to generate.
+        let Some(idx) = self.active.iter().position(|a| {
+            a.state == SeqState::Decoding && !a.output.is_empty() && a.output.len() < a.max_new
+        }) else { return };
+
+        let a = self.active.remove(idx);
+        let next_tok = *a.output.last().unwrap();
+        let cpu_state = self.eng.demote_stream_to_cpu(a.slot, next_tok);
+        self.free_slots.push_back(a.slot);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let loop_cd = self.eng.loop_cd.get();
+        let loop_cd_pass = self.eng.loop_cd_pass.get();
+        let max_ctx = self.eng.max_ctx;
+        let max_new = a.max_new;
+        let already = a.output.len();
+        let eos = a.eos;
+        let sample = a.sample;
+        let seed = a.seed.wrapping_add(already as u64 * 0x9E37_79B9_7F4A_7C15);
+        let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(6).min(6);
+
+        let mut tb_bg = a.thinking_budget;
+
+        let handle = std::thread::spawn(move || {
+            let mut dec = CpuDecoder::new(Arc::clone(&model), nthreads);
+            let mut st = cpu_state;
+            let mut smp = if sample.is_greedy() {
+                None
+            } else {
+                Some(Sampler::new(sample.temp, sample.top_k, sample.top_p, model.softcap, seed))
+            };
+            let mut emitted = Vec::new();
+            let mut finished = false;
+            while !stop_bg.load(Ordering::Acquire) {
+                if already + emitted.len() >= max_new || st.n_pos + 1 >= max_ctx {
+                    finished = true;
+                    break;
+                }
+                let in_tok = st.next_tok;
+                let (am, lg) = dec.step(&mut st, in_tok, loop_cd, loop_cd_pass);
+                let out_tok = match smp.as_mut() {
+                    Some(s) => s.sample(lg),
+                    None => am,
+                };
+                st.next_tok = out_tok;
+                emitted.push(out_tok);
+                if eos == Some(out_tok) || already + emitted.len() >= max_new || st.n_pos + 1 >= max_ctx {
+                    finished = true;
+                    break;
+                }
+                let budget_hit = tb_bg.as_mut().is_some_and(|t| t.observe(out_tok));
+                if budget_hit {
+                    if let Some(tb) = tb_bg.take() {
+                        let close_toks = &tb.cfg.force_close_toks;
+                        let rem_ctx = max_ctx.saturating_sub(st.n_pos + close_toks.len() + 2);
+                        let rem_gen = max_new.saturating_sub(already + emitted.len());
+                        if !close_toks.is_empty() && rem_ctx > 0 && rem_gen > close_toks.len() {
+                            // Consume `out_tok` plus `close_toks` through the CPU decoder so KV/CS stay exact.
+                            let _ = dec.step(&mut st, out_tok, loop_cd, loop_cd_pass);
+                            let mut next_t = out_tok;
+                            for (ci, &ct) in close_toks.iter().enumerate() {
+                                emitted.push(ct);
+                                let (cam, clg) = dec.step(&mut st, ct, loop_cd, loop_cd_pass);
+                                if ci + 1 == close_toks.len() {
+                                    next_t = match smp.as_mut() {
+                                        Some(s) => s.sample(clg),
+                                        None => cam,
+                                    };
+                                }
+                            }
+                            st.next_tok = next_t;
+                            emitted.push(next_t);
+                            if eos == Some(next_t) || already + emitted.len() >= max_new || st.n_pos + 1 >= max_ctx {
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            (st, emitted, finished, tb_bg)
+        });
+
+        self.cpu_worker = Some(CpuOffloadWorker {
+            id: a.id,
+            prompt: a.prompt,
+            max_new: a.max_new,
+            sample: a.sample,
+            seed: a.seed,
+            eos: a.eos,
+            cached_prefix_tokens: a.cached_prefix_tokens,
+            prev_output: a.output,
+            cache_keys: a.cache_keys,
+            stop,
+            handle: Some(handle),
+        });
+        self.stats.cpu_demotions += 1;
+    }
+
+    /// Ensure GPU paged pool has at least `(need_swa, need_full)` free pages (evicting LRU cache
+    /// entries if needed). Returns `true` iff promotion can proceed without exhausting the pool.
+    pub(super) fn reserve_gpu_pages_for_promote(&mut self, need_swa: usize, need_full: usize) -> bool {
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_swa && ff >= need_full {
+                return true;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+                return false;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+    }
+
+    pub(super) fn finish_promote_parked(&mut self, p: ParkedCpuStream, ev: &mut StepEvent) {
+        let slot = self.free_slots.pop_front().expect("promote requires free GPU slot");
+        self.eng.promote_stream_to_gpu(slot, &p.state);
+        self.eng.set_tokens_on(slot, p.state.n_pos, &[p.state.next_tok]);
+        self.eng.set_stream_rng(slot, p.seed.wrapping_add(p.output.len() as u64 * 0x9E37_79B9_7F4A_7C15));
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&p.prompt, &p.output);
+        self.active.push(ActiveSeq {
+            id: p.id,
+            slot,
+            state: SeqState::Decoding,
+            prompt: p.prompt,
+            max_new: p.max_new,
+            sample: p.sample,
+            seed: p.seed,
+            eos: p.eos,
+            n_past: p.state.n_pos,
+            cached_prefix_tokens: p.cached_prefix_tokens,
+            needs_cow_tail: false,
+            output: p.output,
+            cache_split_at: None,
+            swa_min_kpos: p.state.swa_min_kpos,
+            thinking_budget: p.thinking_budget,
+            cache_keys: p.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
+        });
+        let promote_idx = self.active.len() - 1;
+        if self.maybe_force_close_thinking(promote_idx, ev) {
+            let a = self.active.remove(promote_idx);
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+        self.stats.cpu_promotions += 1;
+    }
+
+    /// Promote any parked or background CPU-decoding stream right back onto the GPU whenever no
+    /// long prefill is pending, a GPU stream slot is free, and enough GPU KV pages are available.
+    pub(super) fn try_promote_from_cpu(&mut self, ev: &mut StepEvent) {
+        if let Some(parked) = self.pending_promote.take() {
+            let need_swa = parked.state.swa_pages.len();
+            let need_full = parked.state.full_pages.len();
+            if !self.free_slots.is_empty() && self.reserve_gpu_pages_for_promote(need_swa, need_full) {
+                self.finish_promote_parked(parked, ev);
+            } else {
+                self.pending_promote = Some(parked);
+                return;
+            }
+        }
+        if self.cpu_worker.is_none() {
+            return;
+        }
+        // Keep decoding on CPU while another long GPU prefill chunk is immediately queued.
+        let long_pf_pending = self.pending_prefill_tokens() >= self.prefill_demote_thresh;
+        let finished_bg = self.cpu_worker.as_ref().and_then(|w| w.handle.as_ref()).is_some_and(|h| h.is_finished());
+        if long_pf_pending && !finished_bg {
+            return;
+        }
+        if !finished_bg && self.free_slots.is_empty() {
+            return;
+        }
+        // Before interrupting an active CPU worker, check if the GPU pool even has a reasonable
+        // chance of fitting its pages so it keeps making forward progress on CPU if active swarm
+        // streams currently hold the pool.
+        if !finished_bg {
+            let est_pos = self.cpu_worker.as_ref().map_or(0, |w| w.prompt.len() + w.prev_output.len() + 1);
+            let est_full = est_pos.div_ceil(crate::paged::KV_BLK);
+            let est_swa = est_full.min(crate::paged::SWA_PAGES);
+            if !self.reserve_gpu_pages_for_promote(est_swa, est_full) {
+                return;
+            }
+        }
+
+        let mut cw = self.cpu_worker.take().unwrap();
+        cw.stop.store(true, Ordering::Release);
+        let (st, extra, finished, tb) = cw.handle.take().unwrap().join().expect("cpu decode worker panicked");
+
+        let mut output = cw.prev_output;
+        for &tok in &extra {
+            output.push(tok);
+            ev.emitted.push((cw.id, tok));
+        }
+        self.stats.cpu_decode_tokens += extra.len();
+        self.stats.gen_tokens += extra.len();
+
+        if finished || output.len() >= cw.max_new || st.n_pos + 1 >= self.eng.max_ctx {
+            ev.finished.push(cw.id);
+            self.done.insert(cw.id, SeqOutcome {
+                id: cw.id,
+                state: SeqState::Done,
+                tokens: output,
+                prompt_tokens: cw.prompt.len(),
+                cached_prefix_tokens: cw.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+            return;
+        }
+
+        let parked = ParkedCpuStream {
+            id: cw.id,
+            prompt: cw.prompt,
+            max_new: cw.max_new,
+            sample: cw.sample,
+            seed: cw.seed,
+            eos: cw.eos,
+            cached_prefix_tokens: cw.cached_prefix_tokens,
+            output,
+            thinking_budget: tb,
+            cache_keys: cw.cache_keys,
+            state: st,
+        };
+        let need_swa = parked.state.swa_pages.len();
+        let need_full = parked.state.full_pages.len();
+        if !self.free_slots.is_empty() && self.reserve_gpu_pages_for_promote(need_swa, need_full) {
+            self.finish_promote_parked(parked, ev);
+        } else {
+            self.pending_promote = Some(parked);
+        }
+    }
+
+    /// Drain any in-flight pipelined `B == 1` GPU decode step cleanly, emitting its token and
+    /// updating `ActiveSeq` (or completing & capturing multi-turn prefix if EOS/max_new hit).
+    pub(super) fn drain_inflight_b1(&mut self, ev: &mut StepEvent) {
+        let Some(inf) = self.inflight_b1.take() else { return };
+        let t0 = Instant::now();
+        inf.cb.waitUntilCompleted();
+        let tok = self.eng.read_token_dev_on(inf.slot, inf.pos + 1);
+        let Some(ai) = self.active.iter().position(|a| a.id == inf.req_id) else { return };
+        let mut budget_hit = false;
+        let mut finished = {
+            let a = &mut self.active[ai];
+            a.n_past = inf.pos + 1;
+            a.needs_cow_tail = false;
+            a.output.push(tok);
+            a.observe_sam(tok, &self.ikv_sam);
+            if let Some(tb) = a.thinking_budget.as_mut() {
+                budget_hit = tb.observe(tok);
+            }
+            ev.emitted.push((a.id, tok));
+            let hit_eos = a.eos == Some(tok);
+            if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                a.state = SeqState::Done;
+                true
+            } else {
+                false
+            }
+        };
+        if !finished && budget_hit {
+            finished = self.maybe_force_close_thinking(ai, ev);
+        }
+        if finished {
+            let a = self.active.remove(ai);
+            if self.prefix_sharing
+                && a.swa_min_kpos == 0
+                && a.n_past > a.prompt.len()
+                && a.n_past >= KV_BLK
+                && a.prompt.len() + a.output.len() == a.n_past + 1
+            {
+                let mut full_toks = Vec::with_capacity(a.n_past);
+                full_toks.extend_from_slice(a.cache_keys());
+                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+            }
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+        ev.did_decode = true;
+        ev.decode_batch = 1;
+        self.stats.gen_tokens += 1;
+        self.stats.decode_steps += 1;
+        self.stats.peak_batch = self.stats.peak_batch.max(1);
+        self.stats.gen_time += t0.elapsed();
+    }
+
+    /// Execute one scheduler step:
+    /// 1. Admit FCFS requests while slots and page budget allow (evicting LRU cache entries if needed).
+    /// 2. Promote any CPU-offloaded decode stream back to the GPU when no long prefill blocks it.
+    /// 3. Run either ONE packed/chunked prefill step (demoting a GPU decode stream to CPU concurrently
+    ///    if the prefill is long and `--cpu-offload` is enabled) OR ONE decode step (2-step GPU-pipelined
+    ///    single-stream fast path at `B == 1`, batched `step_batch_seqs` at `B >= 2`).
+    pub fn step(&mut self) -> StepEvent {
+        let mut admit_ev = StepEvent::default();
+        if self.inflight_b1.is_some()
+            && (!self.queue.is_empty() || self.active.len() != 1 || self.cpu_worker.is_some() || self.pending_promote.is_some())
+        {
+            self.drain_inflight_b1(&mut admit_ev);
+        }
+        if self.inflight_b1.is_none() {
+            self.try_promote_from_cpu(&mut admit_ev);
+            self.try_admit_fcfs(&mut admit_ev);
+        }
+
+        let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
+        let has_decoding = self.active.iter().any(|a| a.state == SeqState::Decoding);
+        let Some(do_prefill) = self.tracker.pick_prefill(has_prefilling, has_decoding) else {
+            return admit_ev;
+        };
+
+        let mut step_ev = if do_prefill {
+            self.tracker.last_was_prefill = true;
+            let ev = self.step_prefill(&mut admit_ev);
+            // Right after a prefill chunk finishes, promote the CPU stream back to GPU if no more long prefill waits!
+            self.try_promote_from_cpu(&mut admit_ev);
+            ev
+        } else {
+            self.tracker.last_was_prefill = false;
+            self.step_decode()
+        };
+        if !admit_ev.emitted.is_empty() {
+            admit_ev.emitted.append(&mut step_ev.emitted);
+            step_ev.emitted = admit_ev.emitted;
+        }
+        if !admit_ev.finished.is_empty() {
+            admit_ev.finished.append(&mut step_ev.finished);
+            step_ev.finished = admit_ev.finished;
+        }
+        step_ev
+    }
+
+    /// Drain all queued and active requests to completion and return outcomes sorted by `req_id`.
+    pub fn run(&mut self) -> Vec<SeqOutcome> {
+        while self.has_work() {
+            self.step();
+        }
+        let ids: Vec<u64> = self.done.keys().copied().collect();
+        ids.into_iter().filter_map(|id| self.done.remove(&id)).collect()
+    }
+
+    pub fn stats(&self) -> ServeStats {
+        let (free_swa, free_full, tot_swa, tot_full) = {
+            let pg = self.eng.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            (p.free_pages(0), p.free_pages(1), p.swa.n_pages, p.full.n_pages)
+        };
+        let demands = self.active_demands();
+        let (res_swa, res_full) = self.tracker.reserved_remaining(&demands);
+        ServeStats {
+            queued: self.queue.len(),
+            prefilling: self.active.iter().filter(|a| a.state == SeqState::Prefilling).count(),
+            decoding: self.active.iter().filter(|a| a.state == SeqState::Decoding).count(),
+            done: self.done.len(),
+            prefix_entries: self.chunk_cache.prefixes.len(),
+            prefix_evictions: self.chunk_cache.evictions,
+            chunk_entries: self.chunk_cache.chunks.len(),
+            host_spills: self.chunk_cache.host_spills,
+            host_promotions: self.chunk_cache.host_promotions,
+            host_prefix_entries: self.chunk_cache.host_prefixes.len(),
+            host_chunk_entries: self.chunk_cache.host_chunks.len(),
+            host_cache_bytes: self.chunk_cache.host_used_bytes,
+            mounted_ikv: self.chunk_cache.mounted_ikv,
+            free_swa_pages: free_swa,
+            free_full_pages: free_full,
+            total_swa_pages: tot_swa,
+            total_full_pages: tot_full,
+            reserved_swa_pages: res_swa,
+            reserved_full_pages: res_full,
+            ..self.stats
+        }
+    }
+
+    // ------------------------------------------------------------------------ internals
+
+    pub(super) fn active_demands(&self) -> Vec<ActiveDemand> {
+        let pg = self.eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        self.active.iter().map(|a| {
+            let held_swa = p.seqs[a.slot].swa.entries.iter().filter(|&&x| x != INVALID).count();
+            let held_full = p.seqs[a.slot].full.entries.iter().filter(|&&x| x != INVALID).count();
+            ActiveDemand {
+                prompt_len: a.prompt.len(),
+                max_new: a.max_new,
+                is_prefilling: a.state == SeqState::Prefilling,
+                held_swa,
+                held_full,
+                needs_cow_tail: a.needs_cow_tail,
+            }
+        }).collect()
+    }
+
+    /// Bounded cache-affinity pick for multi-agent swarms: if the head-of-line request has NO
+    /// GPU-hot prefix hit and has been skipped `< 2` times, prefer a queued request (within the first
+    /// 8 queued) that ALREADY matches a GPU-resident prefix so we reuse its hot VRAM pages before
+    /// eviction spills them. Does NOT mutate `skips` until admission actually succeeds.
+    pub(super) fn pick_next_queue_index(&self, cd_bits: u32, cd_pass: usize) -> usize {
+        if !self.prefix_sharing || self.queue.len() <= 1 || self.chunk_cache.prefixes.is_empty() {
+            return 0;
+        }
+        if self.queue[0].skips >= 2 {
+            return 0;
+        }
+        if self.chunk_cache.find_prefix(self.queue[0].cache_keys(), cd_bits, cd_pass).is_some() {
+            return 0;
+        }
+        let scan = self.queue.len().min(8);
+        let mut best: Option<(usize, usize)> = None; // (q_idx, match_len)
+        for qi in 1..scan {
+            if let Some((pidx, _)) = self.chunk_cache.find_prefix(self.queue[qi].cache_keys(), cd_bits, cd_pass) {
+                let mlen = self.chunk_cache.prefixes[pidx].tokens.len();
+                if best.map_or(true, |(_, bl)| mlen > bl) {
+                    best = Some((qi, mlen));
+                }
+            }
+        }
+        best.map_or(0, |(qi, _)| qi)
+    }
+
+    /// Check if queued request `q_idx` fits in the paged pool (evicting unprotected LRU cache
+    /// entries to Host RAM if needed). Accounts accurately for prefix sharing, Host-RAM prefix
+    /// promotion, SWA re-allocation after NoPE stitching, and 2-page streaming reloc scratch.
+    pub(super) fn try_fit_queued(&mut self, q_idx: usize, cd_bits: u32, cd_pass: usize) -> bool {
+        loop {
+            // Recompute cache matches & credits on EVERY iteration so `swap_remove` during eviction
+            // never leaves protected indices or shared-page credits stale.
+            let head = &self.queue[q_idx];
+            let keys = head.cache_keys();
+            let pm_any = if self.prefix_sharing && !keys.is_empty() {
+                self.chunk_cache.find_prefix_any_tier(keys, cd_bits, cd_pass)
+            } else { None };
+            let pm_gpu = pm_any.and_then(|(on_host, idx, exact)| if !on_host { Some((idx, exact)) } else { None });
+            let cm = if pm_any.is_none() && self.chunk_reuse {
+                self.chunk_cache.match_nope_chunks(keys)
+            } else { None };
+            let is_exact = pm_any.is_some_and(|(_, _, exact)| exact);
+            let p0 = match pm_any {
+                Some((false, idx, _)) => self.chunk_cache.prefixes[idx].tokens.len(),
+                Some((true, idx, _)) => self.chunk_cache.host_prefixes[idx].tokens.len(),
+                None => 0,
+            };
+            let spans = if !is_exact && cm.is_none() && self.chunk_reuse {
+                self.chunk_cache.match_nope_spans(keys, p0, self.chunk_swa_replay)
+            } else {
+                Vec::new()
+            };
+
+            let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = pm_gpu {
+                let e = &self.chunk_cache.prefixes[idx];
+                // If stitching runs after a GPU prefix, `attach_stitched_prompt` clears SWA and
+                // allocates a fresh SWA window while `prefixes[idx]` still pins the old SWA pages.
+                let s_swa = if spans.is_empty() { e.swa_pids.len() } else { 0 };
+                (s_swa, e.full_pids.len(), e.tokens.len() % KV_BLK != 0)
+            } else if let Some(ref nm) = cm {
+                (0, nm.replay_start / KV_BLK, false)
+            } else {
+                let cow = pm_any.map_or(false, |(on_host, idx, _)| {
+                    on_host && self.chunk_cache.host_prefixes[idx].tokens.len() % KV_BLK != 0
+                });
+                (0, 0, cow)
+            };
+
+            // Extra transient headroom:
+            // - Host prefix + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
+            //   `ChunkCache` BEFORE `attach_stitched_prompt` allocates a fresh SWA window.
+            // - Unaligned Host span: streaming `gpu_reloc_paged_rows` needs 2 temporary full pages.
+            let extra_swa = match pm_any {
+                Some((true, hidx, _)) if !spans.is_empty() => self.chunk_cache.host_prefixes[hidx].swa_pages.len(),
+                _ => 0,
+            };
+            let need_host_reloc_tmp = spans.iter().any(|sp| {
+                !sp.src.is_gpu() && !(sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0)
+            });
+            let extra_full = if need_host_reloc_tmp { 2 } else { 0 };
+
+            let demands = self.active_demands();
+            let (free_swa, free_full) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            let capture_cow = self.prefix_sharing
+                && head.req.prompt.len() >= KV_BLK
+                && head.req.prompt.len() % KV_BLK != 0;
+            if free_swa >= extra_swa
+                && free_full >= extra_full
+                && self.tracker.can_admit(
+                    &demands,
+                    free_swa - extra_swa,
+                    free_full - extra_full,
+                    head.req.prompt.len(),
+                    head.req.max_new,
+                    shared_swa,
+                    shared_full,
+                    cow_tail || capture_cow,
+                )
+            {
+                return true;
+            }
+
+            // Protect every GPU cache entry referenced by this candidate before LRU eviction!
+            let mut skip_p: Vec<usize> = Vec::new();
+            let mut skip_c: Vec<usize> = Vec::new();
+            if let Some((idx, _)) = pm_gpu { skip_p.push(idx); }
+            if let Some(ref nm) = cm { skip_c.extend_from_slice(&nm.chunk_indices); }
+            for sp in &spans {
+                match sp.src {
+                    NopeSourceRef::GpuPrefix(i) if !skip_p.contains(&i) => skip_p.push(i),
+                    NopeSourceRef::GpuChunk(i) if !skip_c.contains(&i) => skip_c.push(i),
+                    _ => {}
+                }
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &skip_c) {
+                // Never deadlock protecting a cache entry whose own GPU pages block admission
+                // (spilling it to Host RAM frees its VRAM while keeping its KV reusable!).
+                if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    pub(super) fn try_admit_fcfs(&mut self, ev: &mut StepEvent) {
+        let cd_bits = self.eng.loop_cd.get().to_bits();
+        let cd_pass = self.eng.loop_cd_pass.get();
+        while !self.queue.is_empty() && !self.free_slots.is_empty() {
+            let mut q_idx = self.pick_next_queue_index(cd_bits, cd_pass);
+            let mut fits = self.try_fit_queued(q_idx, cd_bits, cd_pass);
+            if !fits && q_idx != 0 {
+                // Never let an oversized GPU-hot request stall a smaller head-of-line request.
+                q_idx = 0;
+                fits = self.try_fit_queued(0, cd_bits, cd_pass);
+            }
+            if !fits { break; }
+            for k in 0..q_idx {
+                self.queue[k].skips += 1;
+            }
+
+            let q = self.queue.remove(q_idx).unwrap();
+            let slot = self.free_slots.pop_front().unwrap();
+            self.eng.reset_stream(slot);
+            self.eng.set_stream_rng(slot, q.req.seed);
+            if !q.embd_overrides.is_empty() {
+                self.eng.set_embd_overrides(slot, &q.embd_overrides);
+            }
+
+            // Re-check cache match across GPU + Host RAM right before attaching (content-addressed for vision!).
+            let pm_any = if self.prefix_sharing && !q.cache_keys().is_empty() {
+                self.chunk_cache.find_prefix_any_tier(q.cache_keys(), cd_bits, cd_pass)
+            } else { None };
+            // If the best prefix hit sits in Host RAM, promote it straight back into GPU VRAM!
+            // `try_fit_queued` already guaranteed enough free GPU pages for promotion.
+            let pm2: Option<(usize, bool)> = match pm_any {
+                Some((false, idx, exact)) => Some((idx, exact)),
+                Some((true, hidx, exact)) => {
+                    let gidx = self.chunk_cache.promote_host_prefix(self.eng, hidx);
+                    Some((gidx, exact))
+                }
+                None => None,
+            };
+
+            // Fast path: exact full-prompt hit jumps straight to Decoding!
+            if let Some((idx, true)) = pm2 {
+                self.attach_cached_prefix(q, slot, idx, true, ev);
+                self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+                continue;
+            }
+
+            // Fast path: contiguous offset-0 GPU NoPE chunks (zero-copy `assemble_full_pages`).
+            let cm2 = if pm2.is_none() && self.chunk_reuse {
+                self.chunk_cache.match_nope_chunks(q.cache_keys())
+            } else { None };
+            if let Some(nm) = cm2 {
+                self.attach_nope_chunks(q, slot, nm);
+                self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+                continue;
+            }
+
+            // General cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching:
+            // works with OR without a preceding prefix hit `P0`, across GPU + Host RAM!
+            let p0 = pm2.map_or(0, |(idx, _)| self.chunk_cache.prefixes[idx].tokens.len());
+            let spans = if self.chunk_reuse {
+                self.chunk_cache.match_nope_spans(q.cache_keys(), p0, self.chunk_swa_replay)
+            } else {
+                Vec::new()
+            };
+            if !spans.is_empty() {
+                self.attach_stitched_prompt(q, slot, pm2.map(|(idx, _)| idx), spans);
+                self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+                continue;
+            }
+
+            if let Some((idx, false)) = pm2 {
+                self.attach_cached_prefix(q, slot, idx, false, ev);
+            } else {
+                self.eng.set_tokens_on(slot, 0, &q.req.prompt);
+                let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+                self.active.push(ActiveSeq {
+                    id: q.id,
+                    slot,
+                    state: SeqState::Prefilling,
+                    prompt: q.req.prompt,
+                    max_new: q.req.max_new,
+                    sample: q.req.sample,
+                    seed: q.req.seed,
+                    eos: q.req.eos,
+                    n_past: 0,
+                    cached_prefix_tokens: 0,
+                    needs_cow_tail: false,
+                    output: Vec::new(),
+                    cache_split_at: None,
+                    swa_min_kpos: 0,
+                    thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                    cache_keys: q.cache_keys,
+                    sam,
+                    ikv_state,
+                    ikv_ml,
+                });
+            }
+            self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+        }
+    }
+
+    /// Attach a prompt combining an optional cached exact prefix `0..P0` with one or more
+    /// cross-user NoPE full-attention spans / `.ikv` cartridges at ARBITRARY offsets (even
+    /// non-32-aligned private prefixes!). Pre-resolves all spans up front so no cache index can
+    /// ever be invalidated mid-loop; uses zero-copy page sharing when aligned and streaming
+    /// `gpu_reloc_paged_rows` (at most 2..5 temporary GPU pages, already budgeted by `try_fit_queued`)
+    /// otherwise.
+    pub(super) fn attach_stitched_prompt(
+        &mut self,
+        q: QueuedReq,
+        slot: usize,
+        prefix_idx: Option<usize>,
+        spans: Vec<StitchedSpan>,
+    ) {
+        self.eng.assert_nope("cross-user NoPE chunk stitching");
+        let t0 = Instant::now();
+
+        // Pre-resolve every span BEFORE mutating any GPU/cache state so indices cannot be invalidated.
+        enum ResolvedSrc {
+            GpuPids(Vec<u32>),
+            HostPages(Vec<Vec<u8>>),
+        }
+        struct ResolvedSpan {
+            src: ResolvedSrc,
+            src_off_in_slice: usize,
+            dst_off: usize,
+            len: usize,
+            aligned: bool,
+        }
+        let mut resolved: Vec<ResolvedSpan> = Vec::with_capacity(spans.len());
+        let mut pinned_gpu_pids: Vec<u32> = Vec::new();
+        for sp in &spans {
+            let src_p0 = sp.src_off / KV_BLK;
+            let src_p1 = (sp.src_off + sp.len).div_ceil(KV_BLK);
+            let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
+            let src = match sp.src {
+                NopeSourceRef::GpuChunk(i) => {
+                    self.chunk_cache.touch_chunk(i);
+                    let pids = self.chunk_cache.chunks[i].full_pids[src_p0..src_p1].to_vec();
+                    pinned_gpu_pids.extend_from_slice(&pids);
+                    ResolvedSrc::GpuPids(pids)
+                }
+                NopeSourceRef::GpuPrefix(i) => {
+                    self.chunk_cache.touch_prefix(i);
+                    let pids = self.chunk_cache.prefixes[i].full_pids[src_p0..src_p1].to_vec();
+                    pinned_gpu_pids.extend_from_slice(&pids);
+                    ResolvedSrc::GpuPids(pids)
+                }
+                NopeSourceRef::HostChunk(i) => {
+                    self.chunk_cache.touch_host_chunk(i);
+                    ResolvedSrc::HostPages(self.chunk_cache.host_chunks[i].full_pages[src_p0..src_p1].to_vec())
+                }
+                NopeSourceRef::HostPrefix(i) => {
+                    self.chunk_cache.touch_host_prefix(i);
+                    ResolvedSrc::HostPages(self.chunk_cache.host_prefixes[i].full_pages[src_p0..src_p1].to_vec())
+                }
+            };
+            resolved.push(ResolvedSpan {
+                src,
+                src_off_in_slice: sp.src_off % KV_BLK,
+                dst_off: sp.dst_off,
+                len: sp.len,
+                aligned,
+            });
+        }
+        if !pinned_gpu_pids.is_empty() {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            for &pid in &pinned_gpu_pids {
+                p.pin_pid(1, pid);
+            }
+        }
+
+        let mut p0 = 0usize;
+        if let Some(pidx) = prefix_idx {
+            self.chunk_cache.touch_prefix(pidx);
+            let (plen, full_pids, swa_pids, cs_seam) = {
+                let e = &self.chunk_cache.prefixes[pidx];
+                (e.tokens.len(), e.full_pids.clone(), e.swa_pids.clone(), e.cs_seam.clone())
+            };
+            {
+                let mut pg = self.eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                for (logical, &pid) in full_pids.iter().enumerate() {
+                    p.share_page(slot, 1, logical, pid);
+                }
+                for &(logical, pid) in &swa_pids {
+                    p.share_page(slot, 0, logical, pid);
+                }
+                p.seqs[slot].n_pos = plen;
+            }
+            self.eng.restore_stream_cs(slot, &cs_seam);
+            self.eng.sync_stream_tables(slot);
+            self.stats.prefix_hits += 1;
+            self.stats.cached_prefix_tokens += plen;
+            p0 = plen;
+        }
+
+        self.eng.set_tokens_on(slot, 0, &q.req.prompt);
+
+        let clear_swa = |eng: &Engine| {
+            eng.gpu.sync();
+            {
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                let pids: Vec<u32> = p.seqs[slot].swa.entries.iter().copied().filter(|&x| x != INVALID).collect();
+                for pid in pids {
+                    p.swa.release(pid);
+                }
+                p.seqs[slot].swa.clear();
+                p.seqs[slot].last_page[0] = -1;
+            }
+            eng.zero_cs_stream(slot);
+        };
+
+        let mut prefilled_gap_toks = 0usize;
+        let run_range = |eng: &Engine, start: usize, end: usize, opts: PrefillOpts, counter: &mut usize| {
+            if start >= end {
+                return;
+            }
+            eng.ensure_batch((end - start).min(eng.chunk));
+            let mut pos = start;
+            while pos < end {
+                let t = (end - pos).min(eng.chunk);
+                let cb = eng.gpu.cmd();
+                eng.encode_prefill_ex(slot, &cb, pos, t, false, false, opts);
+                cb.commit();
+                cb.waitUntilCompleted();
+                pos += t;
+                *counter += t;
+            }
+        };
+
+        let mut cur = p0;
+        let mut swa_valid_from: Option<usize> = if p0 > 0 { Some(0) } else { None };
+        let mut total_stitched = 0usize;
+
+        for sp in &resolved {
+            // 1. Fill any gap [cur .. sp.dst_off)
+            if sp.dst_off > cur {
+                if swa_valid_from.is_none() {
+                    clear_swa(self.eng);
+                    let warm0 = cur.saturating_sub(3);
+                    if warm0 < cur {
+                        run_range(
+                            self.eng,
+                            warm0,
+                            cur,
+                            PrefillOpts { skip_full_kv_write: true, skip_swa_kv_write: false, swa_min_kpos: warm0 },
+                            &mut prefilled_gap_toks,
+                        );
+                    }
+                    swa_valid_from = Some(warm0);
+                }
+                run_range(
+                    self.eng,
+                    cur,
+                    sp.dst_off,
+                    PrefillOpts {
+                        skip_full_kv_write: false,
+                        skip_swa_kv_write: false,
+                        swa_min_kpos: swa_valid_from.unwrap_or(0),
+                    },
+                    &mut prefilled_gap_toks,
+                );
+            }
+
+            // 2. Stitch [sp.dst_off .. sp.dst_off + sp.len) into `slot`'s full-attention pages!
+            let dst_p0 = sp.dst_off / KV_BLK;
+            let dst_p1 = (sp.dst_off + sp.len).div_ceil(KV_BLK);
+
+            if sp.aligned {
+                let n_pg = sp.len / KV_BLK;
+                match &sp.src {
+                    ResolvedSrc::GpuPids(pids) => {
+                        let mut pg = self.eng.paged.borrow_mut();
+                        let p = pg.as_mut().unwrap();
+                        for (k, &pid) in pids.iter().take(n_pg).enumerate() {
+                            p.share_page(slot, 1, dst_p0 + k, pid);
+                        }
+                    }
+                    ResolvedSrc::HostPages(host_pages) => {
+                        let new_pids: Vec<u32> = {
+                            let mut pg = self.eng.paged.borrow_mut();
+                            let p = pg.as_mut().unwrap();
+                            let mut v = Vec::with_capacity(n_pg);
+                            for k in 0..n_pg {
+                                let pid = p.full.alloc();
+                                p.seqs[slot].full.set(dst_p0 + k, pid);
+                                v.push(pid);
+                            }
+                            if (dst_p1 as i64 - 1) > p.seqs[slot].last_page[1] {
+                                p.seqs[slot].last_page[1] = dst_p1 as i64 - 1;
+                            }
+                            v
+                        };
+                        self.eng.gpu.sync();
+                        for (k, &pid) in new_pids.iter().enumerate() {
+                            self.eng.write_page_all_slots_raw(1, pid, &host_pages[k]);
+                        }
+                        self.chunk_cache.host_promotions += 1;
+                    }
+                }
+            } else {
+                // Arbitrary non-32-aligned offset relocation via `gpu_reloc_paged_rows`!
+                // Ensure destination pages [dst_p0 .. dst_p1) are allocated and uniquely owned (COW if shared).
+                let mut cows: Vec<(u32, u32)> = Vec::new();
+                let dst_pt: Vec<u32> = {
+                    let mut pg = self.eng.paged.borrow_mut();
+                    let p = pg.as_mut().unwrap();
+                    for lp in dst_p0..dst_p1 {
+                        let idx = p.seqs[slot].full.index_of(lp);
+                        if p.seqs[slot].full.page_of[idx] == lp as i64 {
+                            if let Some(pair) = p.cow(slot, 1, lp) {
+                                cows.push(pair);
+                            }
+                        } else {
+                            let pid = p.full.alloc();
+                            p.seqs[slot].full.set(lp, pid);
+                        }
+                    }
+                    if (dst_p1 as i64 - 1) > p.seqs[slot].last_page[1] {
+                        p.seqs[slot].last_page[1] = dst_p1 as i64 - 1;
+                    }
+                    let mut pt = vec![0u32; dst_p1];
+                    for lp in dst_p0..dst_p1 {
+                        pt[lp] = p.seqs[slot].full.entry(lp);
+                    }
+                    pt
+                };
+                for (src_pid, dst_pid) in cows {
+                    self.eng.gpu_page_copy(1, src_pid, dst_pid);
+                }
+
+                match &sp.src {
+                    ResolvedSrc::GpuPids(src_pt) => {
+                        let run = RowReloc { old_pos: sp.src_off_in_slice, new_pos: sp.dst_off, len: sp.len };
+                        self.eng.gpu_reloc_paged_rows(1, src_pt, &dst_pt, 0, 0, &[run]);
+                    }
+                    ResolvedSrc::HostPages(host_slice) => {
+                        // Stream-relocate Host pages in strips using at most `2` temporary GPU pages
+                        // (guaranteed available by `try_fit_queued`'s `extra_full = 2` headroom!).
+                        let mut done = 0usize;
+                        let mut promoted = false;
+                        while done < sp.len {
+                            let s_pos = sp.src_off_in_slice + done;
+                            let strip_len = (sp.len - done).min(KV_BLK);
+                            let sp0 = s_pos / KV_BLK;
+                            let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
+                            let n_tmp = sp1 - sp0; // guaranteed <= 2!
+                            let tmp_pids: Vec<u32> = {
+                                let mut pg = self.eng.paged.borrow_mut();
+                                let p = pg.as_mut().unwrap();
+                                (0..n_tmp).map(|_| p.full.alloc()).collect()
+                            };
+                            self.eng.gpu.sync();
+                            for (k, &pid) in tmp_pids.iter().enumerate() {
+                                self.eng.write_page_all_slots_raw(1, pid, &host_slice[sp0 + k]);
+                            }
+                            let run = RowReloc {
+                                old_pos: s_pos % KV_BLK,
+                                new_pos: sp.dst_off + done,
+                                len: strip_len,
+                            };
+                            self.eng.gpu_reloc_paged_rows(1, &tmp_pids, &dst_pt, 0, 0, &[run]);
+                            {
+                                let mut pg = self.eng.paged.borrow_mut();
+                                let p = pg.as_mut().unwrap();
+                                for pid in tmp_pids {
+                                    p.unpin_pid(1, pid);
+                                }
+                            }
+                            promoted = true;
+                            done += strip_len;
+                        }
+                        if promoted {
+                            self.chunk_cache.host_promotions += 1;
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut pg = self.eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                p.seqs[slot].n_pos = p.seqs[slot].n_pos.max(sp.dst_off + sp.len);
+            }
+            self.eng.sync_stream_tables(slot);
+            swa_valid_from = None;
+            cur = sp.dst_off + sp.len;
+            total_stitched += sp.len;
+        }
+
+        // Release temporary span source pins.
+        if !pinned_gpu_pids.is_empty() {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            for pid in pinned_gpu_pids {
+                p.unpin_pid(1, pid);
+            }
+        }
+
+        // 3. Prepare SWA/conv seam right before resuming normal chunked prefill on `[cur .. prompt.len())`.
+        clear_swa(self.eng);
+        let warm0 = cur.saturating_sub(3);
+        if warm0 < cur {
+            run_range(
+                self.eng,
+                warm0,
+                cur,
+                PrefillOpts { skip_full_kv_write: true, skip_swa_kv_write: false, swa_min_kpos: warm0 },
+                &mut prefilled_gap_toks,
+            );
+        }
+        self.eng.set_swa_min_kpos(slot, warm0);
+
+        self.stats.prompt_tokens += prefilled_gap_toks;
+        self.stats.prompt_time += t0.elapsed();
+        self.stats.chunk_hits += 1;
+        self.stats.chunk_reused_tokens += total_stitched;
+        self.stats.cached_prefix_tokens += total_stitched;
+
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+        self.active.push(ActiveSeq {
+            id: q.id,
+            slot,
+            state: SeqState::Prefilling,
+            prompt: q.req.prompt,
+            max_new: q.req.max_new,
+            sample: q.req.sample,
+            seed: q.req.seed,
+            eos: q.req.eos,
+            n_past: cur,
+            cached_prefix_tokens: p0 + total_stitched,
+            needs_cow_tail: false,
+            output: Vec::new(),
+            cache_split_at: None,
+            swa_min_kpos: warm0,
+            thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+            cache_keys: q.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
+        });
+    }
+
+    /// Assemble position-free NoPE full-attention pages for `0..nm.replay_start` (>1024 tokens behind
+    /// the frontier, zero SWA pages) and schedule bounded SWA tail replay for `nm.replay_start..prompt.len()`.
+    pub(super) fn attach_nope_chunks(&mut self, q: QueuedReq, slot: usize, nm: NopeChunkMatch) {
+        self.eng.assert_nope("NoPE chunk reuse");
+        let n_reuse_pages = nm.replay_start / KV_BLK;
+        let mut full_pids = Vec::with_capacity(n_reuse_pages);
+        for &ci in &nm.chunk_indices {
+            self.chunk_cache.touch_chunk(ci);
+            for &pid in &self.chunk_cache.chunks[ci].full_pids {
+                if full_pids.len() < n_reuse_pages {
+                    full_pids.push(pid);
+                }
+            }
+        }
+        assert_eq!(full_pids.len(), n_reuse_pages);
+        self.eng.assemble_full_pages(slot, &full_pids);
+        self.eng.set_tokens_on(slot, 0, &q.req.prompt);
+        self.stats.chunk_hits += 1;
+        self.stats.chunk_reused_tokens += nm.replay_start;
+        self.stats.cached_prefix_tokens += nm.replay_start;
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+        self.active.push(ActiveSeq {
+            id: q.id,
+            slot,
+            state: SeqState::Prefilling,
+            prompt: q.req.prompt,
+            max_new: q.req.max_new,
+            sample: q.req.sample,
+            seed: q.req.seed,
+            eos: q.req.eos,
+            n_past: nm.replay_start,
+            cached_prefix_tokens: nm.replay_start,
+            needs_cow_tail: false,
+            output: Vec::new(),
+            cache_split_at: None,
+            swa_min_kpos: nm.replay_start,
+            thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+            cache_keys: q.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
+        });
+    }
+
+    pub(super) fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_idx: usize, exact: bool, ev: &mut StepEvent) {
+        self.eng.assert_nope("prefix cache reuse");
+        self.chunk_cache.touch_prefix(cache_idx);
+        let (plen, full_pids, swa_pids, cs_seam, first_logits) = {
+            let e = &self.chunk_cache.prefixes[cache_idx];
+            (
+                e.tokens.len(),
+                e.full_pids.clone(),
+                e.swa_pids.clone(),
+                e.cs_seam.clone(),
+                if exact { e.first_logits.as_ref().map(|x| x.0.clone()) } else { None },
+            )
+        };
+        {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            for (logical, &pid) in full_pids.iter().enumerate() {
+                p.share_page(slot, 1, logical, pid);
+            }
+            for &(logical, pid) in &swa_pids {
+                p.share_page(slot, 0, logical, pid);
+            }
+            p.seqs[slot].n_pos = plen;
+        }
+        self.eng.restore_stream_cs(slot, &cs_seam);
+        self.eng.sync_stream_tables(slot);
+        // Populate the full prompt tokens `0..plen` into `self.eng.toks` so thinking-gated `.qualia`
+        // biases scan the true cached prefix instead of stale tokens from a previous stream on `slot`.
+        self.eng.set_tokens_on(slot, 0, &q.req.prompt[..plen]);
+        self.eng.sync_qualia_think_on(slot, plen);
+        let pkeys = q.cache_keys.as_deref().unwrap_or(&q.req.prompt);
+        self.eng.dspark_try_reattach(slot, &pkeys[..plen], exact);
+        self.stats.prefix_hits += 1;
+        self.stats.cached_prefix_tokens += plen;
+
+        let needs_cow = plen % KV_BLK != 0;
+        if exact {
+            // Exact full-prompt match: sample first token from cached logits and jump straight to Decoding!
+            let lg = first_logits.expect("exact prefix hit requires cached logits");
+            let first_tok = if q.req.sample.is_greedy() {
+                ChunkCache::argmax_low_tie(&lg)
+            } else {
+                // Advance CPU sampler identically to GPU SplitMix64, then sync GPU RNG state for step 2+.
+                let mut smp = Sampler::new(q.req.sample.temp, q.req.sample.top_k, q.req.sample.top_p, self.eng.softcap, q.req.seed);
+                let t = smp.sample(&lg);
+                // Advance GPU RNG once to stay in lockstep with CPU sampler's SplitMix64 state.
+                let next_st = (q.req.seed ^ 0x9E37_79B9_7F4A_7C15).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                self.eng.set_stream_rng(slot, next_st ^ 0x9E37_79B9_7F4A_7C15);
+                t
+            };
+            self.eng.set_tokens_on(slot, plen, &[first_tok]);
+            let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[first_tok]);
+            let mut seq = ActiveSeq {
+                id: q.id,
+                slot,
+                state: SeqState::Decoding,
+                prompt: q.req.prompt,
+                max_new: q.req.max_new,
+                sample: q.req.sample,
+                seed: q.req.seed,
+                eos: q.req.eos,
+                n_past: plen,
+                cached_prefix_tokens: plen,
+                needs_cow_tail: needs_cow,
+                output: Vec::new(),
+                cache_split_at: None,
+                swa_min_kpos: 0,
+                thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                cache_keys: q.cache_keys,
+                sam,
+                ikv_state,
+                ikv_ml,
+            };
+            self.stats.gen_tokens += 1;
+            let hit_eos = seq.eos == Some(first_tok);
+            seq.output.push(first_tok);
+            if let Some(tb) = seq.thinking_budget.as_mut() {
+                let _ = tb.observe(first_tok);
+            }
+            ev.emitted.push((seq.id, first_tok));
+            if hit_eos || seq.output.len() >= seq.max_new || seq.n_past + 1 >= self.eng.max_ctx {
+                self.eng.reset_stream(slot);
+                self.free_slots.push_back(slot);
+                ev.finished.push(seq.id);
+                self.done.insert(seq.id, SeqOutcome {
+                    id: seq.id, state: SeqState::Done, tokens: seq.output,
+                    prompt_tokens: seq.prompt.len(), cached_prefix_tokens: seq.cached_prefix_tokens,
+                });
+                self.stats.completed += 1;
+            } else {
+                self.active.push(seq);
+            }
+        } else {
+            // Strict prefix match: write only the suffix tokens starting at `plen`!
+            self.eng.set_tokens_on(slot, plen, &q.req.prompt[plen..]);
+            let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+            self.active.push(ActiveSeq {
+                id: q.id,
+                slot,
+                state: SeqState::Prefilling,
+                prompt: q.req.prompt,
+                max_new: q.req.max_new,
+                sample: q.req.sample,
+                seed: q.req.seed,
+                eos: q.req.eos,
+                n_past: plen,
+                cached_prefix_tokens: plen,
+                needs_cow_tail: needs_cow,
+                output: Vec::new(),
+                cache_split_at: None,
+                swa_min_kpos: 0,
+                thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+                cache_keys: q.cache_keys,
+                sam,
+                ikv_state,
+                ikv_ml,
+            });
+        }
+    }
+
+    /// Snapshot and pin `slot`'s full-attention pages, live SWA window pages, and 48-slot conv seam
+    /// at its current `n_pos == tokens.len()` into `ChunkCache` (exact-prefix entry).
+    pub(super) fn capture_prefix_from_slot(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        parent_prompt_len: Option<usize>,
+    ) {
+        if tokens.is_empty() || self.chunk_cache.contains_exact_prefix(tokens) { return; }
+        let plen = tokens.len();
+        let (full_pids, swa_pids) = {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            let n_full = plen.div_ceil(KV_BLK);
+            let mut fp = Vec::with_capacity(n_full);
+            for logical in 0..n_full {
+                let idx = p.seqs[slot].full.index_of(logical);
+                if p.seqs[slot].full.page_of[idx] != logical as i64 { return; }
+                fp.push(p.seqs[slot].full.entries[idx]);
+            }
+            // Match `paged_finish_prefill_on`'s retirement floor `(n_pos + 1).saturating_sub(EXT) / KV_BLK`.
+            let swa_lo = (plen + 1).saturating_sub(EXT) / KV_BLK;
+            let swa_hi = (plen - 1) / KV_BLK;
+            let mut sp = Vec::with_capacity(swa_hi + 1 - swa_lo);
+            for logical in swa_lo..=swa_hi {
+                let idx = p.seqs[slot].swa.index_of(logical);
+                if p.seqs[slot].swa.page_of[idx] != logical as i64 { return; }
+                sp.push((logical, p.seqs[slot].swa.entries[idx]));
+            }
+            for &pid in &fp { p.pin_pid(1, pid); }
+            for &(_, pid) in &sp { p.pin_pid(0, pid); }
+            (fp, sp)
+        };
+        let cs_seam = self.eng.snapshot_stream_cs(slot);
+        self.chunk_cache.clock += 1;
+        let clk = self.chunk_cache.clock;
+        self.chunk_cache.prefixes.push(PrefixEntry {
+            tokens: tokens.to_vec(),
+            full_pids,
+            swa_pids,
+            cs_seam,
+            first_logits,
+            parent_prompt_len,
+            last_used: clk,
+        });
+    }
+
+    /// Detect if a prefilling sequence at `n_past == 0` shares an uncached page-aligned prefix
+    /// (`>= KV_BLK`) with another active prefilling or queued sequence. If so, returns
+    /// `(active_idx, aligned_prefix_len)` so we prefill & cache the shared prefix first!
+    pub(super) fn find_uncached_shared_prefix(&self) -> Option<(usize, usize)> {
+        if !self.prefix_sharing { return None; }
+        let fresh: Vec<usize> = self.active.iter().enumerate()
+            .filter(|(_, a)| a.state == SeqState::Prefilling && a.n_past == 0)
+            .map(|(i, _)| i)
+            .collect();
+        if fresh.is_empty() { return None; }
+        let mut best: Option<(usize, usize)> = None;
+        for &ai in &fresh {
+            let p_a = self.active[ai].cache_keys();
+            // Compare against other fresh active sequences and queued requests (content-addressed for vision).
+            let others = self.active.iter().enumerate()
+                .filter(|&(j, b)| j != ai && b.state == SeqState::Prefilling && b.n_past == 0)
+                .map(|(_, b)| b.cache_keys())
+                .chain(self.queue.iter().map(|q| q.cache_keys()));
+            for p_b in others {
+                let lcp = p_a.iter().zip(p_b).take_while(|(x, y)| x == y).count();
+                let aligned = (lcp.min(p_a.len().saturating_sub(1)) / KV_BLK) * KV_BLK;
+                if aligned >= KV_BLK && !self.chunk_cache.contains_exact_prefix(&p_a[..aligned]) {
+                    if best.map_or(true, |(_, bl)| aligned > bl) {
+                        best = Some((ai, aligned));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Before running a prefill chunk, check if any fresh (`n_past == 0`) active sequence can now
+    /// attach a newly-cached prefix from `ChunkCache`.
+    pub(super) fn try_attach_fresh_active_prefixes(&mut self, ev: &mut StepEvent) {
+        if !self.prefix_sharing { return; }
+        let cd_bits = self.eng.loop_cd.get().to_bits();
+        let cd_pass = self.eng.loop_cd_pass.get();
+        let mut i = 0;
+        while i < self.active.len() {
+            if self.active[i].state == SeqState::Prefilling && self.active[i].n_past == 0 {
+                if let Some((cidx, exact)) = self.chunk_cache.find_prefix(self.active[i].cache_keys(), cd_bits, cd_pass) {
+                    let a = self.active.remove(i);
+                    // Invariant: `try_admit_fcfs` already installed `embd_overrides` on `eng.embd_overrides[a.slot]`,
+                    // and `attach_cached_prefix` does not reset `a.slot` unless `exact` finishes immediately.
+                    let q = QueuedReq {
+                        id: a.id,
+                        req: ServeReq {
+                            prompt: a.prompt, max_new: a.max_new, sample: a.sample, seed: a.seed, eos: a.eos,
+                        },
+                        skips: 0,
+                        thinking_budget: a.thinking_budget.map(|t| t.cfg),
+                        embd_overrides: Vec::new(),
+                        cache_keys: a.cache_keys,
+                    };
+                    self.attach_cached_prefix(q, a.slot, cidx, exact, ev);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub(super) fn step_prefill(&mut self, admit_ev: &mut StepEvent) -> StepEvent {
+        let t0 = Instant::now();
+        self.try_attach_fresh_active_prefixes(admit_ev);
+
+        // Re-check: attaching prefixes may have promoted all prefilling seqs straight to Decoding!
+        if !self.active.iter().any(|a| a.state == SeqState::Prefilling) {
+            self.tracker.last_was_prefill = false;
+            if self.active.iter().any(|a| a.state == SeqState::Decoding) {
+                return self.step_decode();
+            }
+            return StepEvent::default();
+        }
+
+        // Dynamic CPU demotion: if this prefill chunk is long and a GPU decode stream is active,
+        // demote it to the background AVX2 CPU decoder BEFORE building `active_indices` so CPU
+        // generates tokens concurrently while the GPU executes `prefill_packed`!
+        let est_pf = self.pending_prefill_tokens();
+        self.maybe_demote_for_prefill(est_pf);
+
+        // Build packed prefill segments up to `self.eng.chunk` total tokens.
+        let mut segs: Vec<PackedSeg> = Vec::new();
+        let mut active_indices: Vec<usize> = Vec::new();
+        let mut split_target: Option<(usize, usize)> = None;
+
+        if let Some((ai, aligned)) = self.find_uncached_shared_prefix() {
+            // Prefill this sequence up to the shared prefix boundary first so peers get a cache hit!
+            let a = &mut self.active[ai];
+            a.cache_split_at = Some(aligned);
+            let take = aligned.min(self.eng.chunk);
+            segs.push(PackedSeg {
+                seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
+                swa_min_kpos: a.swa_min_kpos,
+            });
+            active_indices.push(ai);
+            if a.n_past + take == aligned {
+                split_target = Some((ai, aligned));
+            }
+        } else {
+            let mut budget = self.eng.chunk;
+            for (i, a) in self.active.iter().enumerate() {
+                if a.state != SeqState::Prefilling || budget == 0 { continue; }
+                let rem = a.prompt.len() - a.n_past;
+                if rem == 0 { continue; }
+                // Respect an in-progress shared-prefix split target if set.
+                let limit = a.cache_split_at.map_or(rem, |sp| sp.saturating_sub(a.n_past).max(1).min(rem));
+                let take = limit.min(budget);
+                let finishes_prompt = a.n_past + take == a.prompt.len();
+                segs.push(PackedSeg {
+                    seq: a.slot, p0: a.n_past, len: take,
+                    want_logits: finishes_prompt, sample: a.sample,
+                    swa_min_kpos: a.swa_min_kpos,
+                });
+                active_indices.push(i);
+                if a.cache_split_at == Some(a.n_past + take) {
+                    split_target = Some((i, a.n_past + take));
+                }
+                budget -= take;
+                if a.cache_split_at.is_some() { break; }
+            }
+        }
+
+        let total_t: usize = segs.iter().map(|s| s.len).sum();
+        if total_t == 0 { return StepEvent::default(); }
+
+        // Ensure free GPU SWA & full pages cover this packed prefill chunk (evicting LRU cache
+        // entries before `prefill_packed` so cached prefix SWA pages never starve active prefill).
+        loop {
+            let (swa_need, swa_free, full_need, full_free) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                let sn: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                let fn_: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 1, s.p0, s.len, 0)).sum();
+                (sn, p.free_pages(0), fn_, p.free_pages(1))
+            };
+            if swa_need <= swa_free && full_need <= full_free {
+                break;
+            }
+            // First try retiring stale SWA pages on these segments before evicting cached prefixes.
+            if swa_need > swa_free {
+                self.eng.gpu.sync();
+                let mut pg = self.eng.paged.borrow_mut();
+                let p = pg.as_mut().expect("paged pool");
+                for s in &segs {
+                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
+                    p.retire_before(s.seq, 0, lo);
+                }
+                let sn2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                if sn2 <= p.free_pages(0) && full_need <= p.free_pages(1) {
+                    break;
+                }
+            }
+            if !self.chunk_cache.evict_one_lru(&self.eng, &[], &[]) {
+                break;
+            }
+        }
+
+        self.eng.ensure_batch(total_t);
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        let captured_logits = if self.prefix_sharing && want_count > 0 {
+            Some(self.eng.prefill_packed_with_logits(&segs))
+        } else {
+            self.eng.prefill_packed(&segs).waitUntilCompleted();
+            None
+        };
+        if self.eng.dspark_enabled() {
+            let mut tap_row0 = 0usize;
+            for (&ai, &s) in active_indices.iter().zip(&segs) {
+                let a = &self.active[ai];
+                let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
+                self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
+                tap_row0 += s.len;
+            }
+        }
+
+        let mut ev = StepEvent {
+            did_prefill: true, did_decode: false, prefill_tokens: total_t, decode_batch: 0,
+            emitted: Vec::new(), finished: Vec::new(),
+        };
+        let mut to_finish: Vec<usize> = Vec::new();
+        let cd_bits = self.eng.loop_cd.get().to_bits();
+        let cd_pass = self.eng.loop_cd_pass.get();
+
+        // Advance each segment's state and capture prefix cache entries where appropriate.
+        let mut cache_captures: Vec<(usize, Vec<u32>, Option<(Vec<f32>, u32, usize)>)> = Vec::new();
+        for (si, (&ai, &seg)) in active_indices.iter().zip(&segs).enumerate() {
+            let a = &mut self.active[ai];
+            a.n_past += seg.len;
+            a.needs_cow_tail = false;
+
+            if split_target == Some((ai, a.n_past)) {
+                a.cache_split_at = None;
+                cache_captures.push((a.slot, a.cache_keys()[..a.n_past].to_vec(), None));
+            }
+            if seg.want_logits {
+                self.eng.paged_finish_prefill_on(a.slot);
+                let first_tok = self.eng.token_at_on(a.slot, a.n_past);
+                if self.prefix_sharing && a.swa_min_kpos == 0 && a.prompt.len() >= KV_BLK {
+                    let fl = captured_logits.as_ref().and_then(|v| v[si].clone()).map(|lg| (lg, cd_bits, cd_pass));
+                    cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
+                }
+                a.output.push(first_tok);
+                a.observe_sam(first_tok, &self.ikv_sam);
+                if let Some(tb) = a.thinking_budget.as_mut() {
+                    let _ = tb.observe(first_tok);
+                }
+                ev.emitted.push((a.id, first_tok));
+                self.stats.gen_tokens += 1;
+                let hit_eos = a.eos == Some(first_tok);
+                if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                    a.state = SeqState::Done;
+                    to_finish.push(ai);
+                } else {
+                    a.state = SeqState::Decoding;
+                }
+            }
+        }
+        for (slot, toks, fl) in cache_captures {
+            self.capture_prefix_from_slot(slot, &toks, fl, None);
+            if toks.len() % KV_BLK != 0 {
+                if let Some(a) = self.active.iter_mut().find(|a| a.slot == slot && a.state == SeqState::Decoding) {
+                    a.needs_cow_tail = true;
+                }
+            }
+        }
+
+        // Clean up any sequences that completed on their very first token (`max_new == 1` or immediate EOS).
+        to_finish.sort_unstable_by(|a, b| b.cmp(a));
+        for ai in to_finish {
+            let a = self.active.remove(ai);
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+
+        self.stats.prompt_tokens += total_t;
+        self.stats.prefill_chunks += 1;
+        self.stats.prompt_time += t0.elapsed();
+        ev
+    }
+
+    /// If `self.active[ai]` just reached its hard thinking-token budget inside `<|content_thinking|>`,
+    /// cleanly inject `<|end_message|><|message_model|><|content_text|>` (4-token packed prefill)
+    /// so the model transitions straight into its final answer / tool call. Returns `true` if the
+    /// sequence finished (EOS / max_new) during the forced transition.
+    pub(super) fn maybe_force_close_thinking(&mut self, ai: usize, ev: &mut StepEvent) -> bool {
+        let Some(tb) = self.active[ai].thinking_budget.as_ref() else { return false };
+        if !tb.in_thinking || tb.used < tb.cfg.max_tokens || tb.cfg.force_close_toks.is_empty() {
+            return false;
+        }
+        let close_toks = tb.cfg.force_close_toks.clone();
+        let slot = self.active[ai].slot;
+        let p0 = self.active[ai].n_past;
+        let sample = self.active[ai].sample;
+        let swa_min_kpos = self.active[ai].swa_min_kpos;
+        let last_tok = *self.active[ai].output.last().unwrap();
+        let mut inject = Vec::with_capacity(1 + close_toks.len());
+        inject.push(last_tok);
+        inject.extend_from_slice(&close_toks);
+
+        let rem_ctx = self.eng.max_ctx.saturating_sub(p0 + inject.len() + 1);
+        let rem_gen = self.active[ai].max_new.saturating_sub(self.active[ai].output.len());
+        let (free_swa, free_full) = {
+            let pg = self.eng.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            (p.free_pages(0), p.free_pages(1))
+        };
+        if rem_ctx == 0 || rem_gen <= close_toks.len() || free_swa < 1 || free_full < 1 {
+            self.active[ai].thinking_budget = None;
+            return false;
+        }
+
+        self.eng.set_tokens_on(slot, p0, &inject);
+        self.eng.ensure_batch(inject.len());
+        let seg = PackedSeg {
+            seq: slot,
+            p0,
+            len: inject.len(),
+            want_logits: true,
+            sample,
+            swa_min_kpos,
+        };
+        self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+        self.eng.paged_finish_prefill_on(slot);
+        if self.eng.dspark_enabled() {
+            self.eng.dspark_inject_taps(slot, p0, inject.len());
+        }
+        let next_tok = self.eng.read_token_dev_on(slot, p0 + inject.len());
+
+        let a = &mut self.active[ai];
+        a.n_past = p0 + inject.len();
+        a.needs_cow_tail = false;
+        a.thinking_budget = None;
+        for &ct in &close_toks {
+            a.output.push(ct);
+            a.observe_sam(ct, &self.ikv_sam);
+            ev.emitted.push((a.id, ct));
+        }
+        a.output.push(next_tok);
+        a.observe_sam(next_tok, &self.ikv_sam);
+        ev.emitted.push((a.id, next_tok));
+        self.stats.gen_tokens += close_toks.len() + 1;
+        let hit_eos = a.eos == Some(next_tok);
+        if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+            a.state = SeqState::Done;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evict LRU GPU cache entries (spilling to Host RAM) until every decoding sequence in
+    /// `dec_idx` has enough free SWA and Full pages for its next decode step (new page allocation
+    /// or mid-page COW after prefix capture). Recomputes exact needs each iteration because
+    /// evicting an entry that shares a stream's tail page can drop its refcount back to 1.
+    pub(super) fn ensure_decode_headroom(&mut self, dec_idx: &[usize]) {
+        loop {
+            let (free_swa, free_full, need_swa, need_full) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                let mut ns = 0usize;
+                let mut nf = 0usize;
+                for &ai in dec_idx {
+                    let a = &self.active[ai];
+                    let page = a.n_past / KV_BLK;
+                    let sq = &p.seqs[a.slot];
+                    if sq.last_page[0] < page as i64 {
+                        ns += 1;
+                    } else {
+                        let pid = sq.swa.entry(page);
+                        if pid != INVALID && p.swa.pages.refs(pid) > 1 { ns += 1; }
+                    }
+                    if sq.last_page[1] < page as i64 {
+                        nf += 1;
+                    } else {
+                        let pid = sq.full.entry(page);
+                        if pid != INVALID && p.full.pages.refs(pid) > 1 { nf += 1; }
+                    }
+                }
+                (p.free_pages(0), p.free_pages(1), ns, nf)
+            };
+            if free_swa >= need_swa && free_full >= need_full {
+                break;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+                break;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+    }
+
+    pub(super) fn step_decode(&mut self) -> StepEvent {
+        let t0 = Instant::now();
+        // Collect all decoding sequences in deterministic req_id order.
+        let mut dec_idx: Vec<usize> = self.active.iter().enumerate()
+            .filter(|(_, a)| a.state == SeqState::Decoding)
+            .map(|(i, _)| i)
+            .collect();
+        dec_idx.sort_by_key(|&i| self.active[i].id);
+        if dec_idx.is_empty() { return StepEvent::default(); }
+
+        // Ensure free GPU pages cover any mid-page COW (e.g. post-prefill prefix capture) or
+        // page-boundary allocation before dispatching single-stream, speculative, or batched decode.
+        self.ensure_decode_headroom(&dec_idx);
+
+        // Single-stream lossless speculative decoding (`--dspark`, `--spec-loop`, or `--spec-lookup`) when B == 1!
+        // Automatically falls back to the 2-step pipelined single-stream fast path (`step_single_sampled`)
+        // on misses / unsynced streams, and to batched decode (`step_batch_seqs`) whenever B >= 2.
+        if dec_idx.len() == 1 {
+            let ai = dec_idx[0];
+            if (self.spec.enabled() || self.eng.dspark_enabled()) && self.inflight_b1.is_none() {
+                let rem_gen = self.active[ai].max_new.saturating_sub(self.active[ai].output.len());
+                let rem_ctx = self.eng.max_ctx.saturating_sub(self.active[ai].n_past + 2);
+                let max_d = rem_gen.saturating_sub(1).min(rem_ctx).min(crate::specdec::SPEC_MAX_VERIFY - 1);
+                if max_d >= 1 && !self.active[ai].output.is_empty() {
+                    // Spill older LRU GPU cache entries (keeping this sequence's own prefix hot)
+                    // if needed so speculative verify gets its 2-page COW+boundary headroom.
+                    loop {
+                        let (fs, ff) = {
+                            let pg = self.eng.paged.borrow();
+                            let p = pg.as_ref().unwrap();
+                            (p.free_pages(0), p.free_pages(1))
+                        };
+                        if fs >= 2 && ff >= 2 { break; }
+                        let skip_p: Vec<usize> = self.chunk_cache.prefixes.iter().enumerate()
+                            .filter(|(_, e)| e.tokens.as_slice() == self.active[ai].cache_keys())
+                            .map(|(i, _)| i)
+                            .collect();
+                        if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &[]) {
+                            break;
+                        }
+                        self.stats.prefix_evictions += 1;
+                    }
+                    let slot = self.active[ai].slot;
+                    let pos = self.active[ai].n_past;
+                    let last_tok = *self.active[ai].output.last().unwrap();
+                    let (free_swa, free_full) = {
+                        let pg = self.eng.paged.borrow();
+                        let p = pg.as_ref().unwrap();
+                        (p.free_pages(0), p.free_pages(1))
+                    };
+                    let mut spec_res: Option<(Vec<u32>, usize, usize, usize, bool)> = None;
+                    if free_swa >= 2 && free_full >= 2 {
+                        let s = self.active[ai].sample;
+                        let seed = self.active[ai].seed.wrapping_add(
+                            (self.active[ai].output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                        );
+                        if !self.eng.dspark_is_synced(slot, pos) && self.spec.loop_enabled() {
+                            let k_draft = self.spec.loop_draft.min(max_d);
+                            let mut draft_smp = if s.temp <= 0.0 {
+                                None
+                            } else {
+                                Some(Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed ^ 0x517C_C1B7))
+                            };
+                            let (drafts, draft_dists, am) = self.eng.spec_loop_round_on(
+                                slot, pos, last_tok, k_draft, self.spec.loop_mode, draft_smp.as_mut(),
+                            );
+                            let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
+                                verify_greedy(&drafts, &am)
+                            } else {
+                                let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
+                                verify_rejection_stochastic_lazy(&drafts, draft_dists.as_ref().unwrap(), |b| self.eng.batch_logits(b), &mut smp)
+                            };
+                            spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
+                        } else {
+                            let sam_verbatim = if s.temp <= 0.0 {
+                                self.propose_sam(ai, 8, max_d).map(|(_, toks)| toks)
+                            } else {
+                                None
+                            };
+                            let (drafts, draft_dists) = if let Some(toks) = sam_verbatim {
+                                (toks, None)
+                            } else if self.eng.dspark_is_synced(slot, pos) {
+                                self.eng.dspark_draft_block(slot, pos, last_tok, max_d, s.temp, seed)
+                            } else if self.spec.max_draft > 0 {
+                                let k = self.spec.max_draft.min(max_d);
+                                (self.propose_sam(ai, self.spec.min_ngram, k).map_or_else(Vec::new, |(_, t)| t), None)
+                            } else {
+                                (Vec::new(), None)
+                            };
+                            if !drafts.is_empty() {
+                                let mut vtoks = Vec::with_capacity(1 + drafts.len());
+                                vtoks.push(last_tok);
+                                vtoks.extend_from_slice(&drafts);
+                                let am = self.eng.verify_batch_on(slot, pos, &vtoks);
+                                let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
+                                    verify_greedy(&drafts, &am)
+                                } else {
+                                    let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
+                                    if let Some(ref dists) = draft_dists {
+                                        verify_rejection_stochastic_lazy(&drafts, dists, |b| self.eng.batch_logits(b), &mut smp)
+                                    } else {
+                                        verify_rejection_deterministic_lazy(&drafts, |b| self.eng.batch_logits(b), &mut smp)
+                                    }
+                                };
+                                spec_res = Some((emitted, drafts.len(), n_acc, n_commit, false));
+                            }
+                        }
+                    }
+                    if let Some((emitted, n_prop, n_acc, n_commit, is_loop)) = spec_res {
+                        let ntok = n_prop + 1;
+                        let mut ev = StepEvent {
+                            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
+                            emitted: Vec::with_capacity(emitted.len()), finished: Vec::new(),
+                        };
+                        let mut finished = false;
+                        let mut pushed = 0usize;
+                        let mut budget_hit = false;
+                        // Truncate emitted tokens at the first EOS / max_new / max_ctx / thinking-budget
+                        // boundary BEFORE committing KV/CS so multi-turn prefix capture stays exact and
+                        // thinking budgets never overshoot by speculative draft tokens.
+                        {
+                            let a = &mut self.active[ai];
+                            for &tok in &emitted {
+                                a.output.push(tok);
+                                a.observe_sam(tok, &self.ikv_sam);
+                                if let Some(tb) = a.thinking_budget.as_mut() {
+                                    if tb.observe(tok) { budget_hit = true; }
+                                }
+                                ev.emitted.push((a.id, tok));
+                                pushed += 1;
+                                let hit_eos = a.eos == Some(tok);
+                                if hit_eos || a.output.len() >= a.max_new || pos + pushed + 1 >= self.eng.max_ctx {
+                                    a.state = SeqState::Done;
+                                    finished = true;
+                                    break;
+                                }
+                                if budget_hit {
+                                    break;
+                                }
+                            }
+                            let actual_commit = pushed.min(n_commit).max(1);
+                            a.n_past = pos + actual_commit;
+                            a.needs_cow_tail = false;
+                        }
+                        let actual_commit = pushed.min(n_commit).max(1);
+                        if is_loop {
+                            self.eng.commit_spec_loop_on(slot, pos, actual_commit, ntok, self.spec.loop_mode);
+                        } else {
+                            self.eng.commit_verify_on(slot, pos, actual_commit, ntok);
+                        }
+                        if !finished {
+                            let a = &self.active[ai];
+                            let pending = *a.output.last().unwrap();
+                            self.eng.set_tokens_on(slot, a.n_past, &[pending]);
+                        }
+
+                        self.stats.spec.verify_rounds += 1;
+                        self.stats.spec.draft_proposed += n_prop;
+                        self.stats.spec.draft_accepted += n_acc.min(actual_commit.saturating_sub(1));
+                        if !finished && budget_hit {
+                            finished = self.maybe_force_close_thinking(ai, &mut ev);
+                        }
+                        self.stats.spec.verify_emitted += pushed;
+                        if finished {
+                            let a = self.active.remove(ai);
+                            if self.prefix_sharing
+                                && a.swa_min_kpos == 0
+                                && a.n_past > a.prompt.len()
+                                && a.n_past >= KV_BLK
+                                && a.prompt.len() + a.output.len() == a.n_past + 1
+                            {
+                                let mut full_toks = Vec::with_capacity(a.n_past);
+                                full_toks.extend_from_slice(a.cache_keys());
+                                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                            }
+                            self.eng.reset_stream(a.slot);
+                            self.free_slots.push_back(a.slot);
+                            ev.finished.push(a.id);
+                            self.done.insert(a.id, SeqOutcome {
+                                id: a.id, state: SeqState::Done, tokens: a.output,
+                                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                            });
+                            self.stats.completed += 1;
+                        }
+                        self.stats.gen_tokens += pushed;
+                        self.stats.decode_steps += 1;
+                        self.stats.peak_batch = self.stats.peak_batch.max(1);
+                        self.stats.gen_time += t0.elapsed();
+                        return ev;
+                    }
+                    self.stats.spec.fallback_steps += 1;
+                }
+            }
+
+            // Fast B == 1 single-stream GPU-pipelined decode path (`step_single_sampled` ->
+            // `k_mv`/`k_moe_gu`/`k_moe_down`/`k_attn_paged*_d`, zero `k_moe_tiles_dec_b` overhead!).
+            let req_id = self.active[ai].id;
+            let slot = self.active[ai].slot;
+            let sample = self.active[ai].sample;
+            let (cur_pos, cur_cb) = match self.inflight_b1.take() {
+                Some(inf) if inf.req_id == req_id => (inf.pos, inf.cb),
+                Some(other) => {
+                    other.cb.waitUntilCompleted();
+                    let p = self.active[ai].n_past;
+                    (p, self.eng.step_single_sampled(slot, p, sample))
+                }
+                None => {
+                    let p = self.active[ai].n_past;
+                    (p, self.eng.step_single_sampled(slot, p, sample))
+                }
+            };
+
+            // Keep 2 GPU decode steps in flight whenever no other work or imminent stop blocks it!
+            // Skip lookahead when `--spec-loop` is active, DSpark is synced for `cur_pos + 1`, or
+            // `--spec-lookup` already has an n-gram match, so speculation runs immediately on the next step
+            // instead of staying locked out by `self.inflight_b1.is_some()`.
+            let spec_wants_next = self.spec.loop_enabled()
+                || self.eng.dspark_is_synced(slot, cur_pos + 1)
+                || (self.spec.max_draft > 0 && self.propose_sam(ai, self.spec.min_ngram, 1).is_some())
+                || (self.eng.dspark_enabled() && sample.temp <= 0.0 && self.propose_sam(ai, 8, 1).is_some());
+            let budget_near = self.active[ai].thinking_budget.as_ref().is_some_and(|tb| tb.near_limit());
+            let pipe_has_pages = {
+                let next_page = (cur_pos + 1) / KV_BLK;
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                let sq = &p.seqs[slot];
+                let need_s = usize::from(sq.last_page[0] < next_page as i64);
+                let need_f = usize::from(sq.last_page[1] < next_page as i64);
+                p.free_pages(0) >= need_s && p.free_pages(1) >= need_f
+            };
+            let can_pipe = self.queue.is_empty()
+                && self.active.len() == 1
+                && self.cpu_worker.is_none()
+                && self.pending_promote.is_none()
+                && !spec_wants_next
+                && !budget_near
+                && pipe_has_pages
+                && self.active[ai].output.len() + 2 <= self.active[ai].max_new
+                && cur_pos + 3 < self.eng.max_ctx;
+            let next_cb = if can_pipe {
+                Some(self.eng.step_single_sampled(slot, cur_pos + 1, sample))
+            } else {
+                None
+            };
+
+            cur_cb.waitUntilCompleted();
+            let tok = self.eng.read_token_dev_on(slot, cur_pos + 1);
+
+            let mut ev = StepEvent {
+                did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
+                emitted: vec![(req_id, tok)], finished: Vec::new(),
+            };
+            let hit_eos;
+            let mut budget_hit = false;
+            let mut finished = {
+                let a = &mut self.active[ai];
+                a.n_past = cur_pos + 1;
+                a.needs_cow_tail = false;
+                a.output.push(tok);
+                a.observe_sam(tok, &self.ikv_sam);
+                if let Some(tb) = a.thinking_budget.as_mut() {
+                    budget_hit = tb.observe(tok);
+                }
+                hit_eos = a.eos == Some(tok);
+                if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                    a.state = SeqState::Done;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !finished && budget_hit && next_cb.is_none() {
+                finished = self.maybe_force_close_thinking(ai, &mut ev);
+            }
+            if finished {
+                // Wait for any lookahead step before touching/resetting `slot`.
+                let consumed_final = if let Some(ncb) = next_cb {
+                    ncb.waitUntilCompleted();
+                    true
+                } else {
+                    false
+                };
+                let a = self.active.remove(ai);
+                if self.prefix_sharing && a.swa_min_kpos == 0 {
+                    if !consumed_final
+                        && a.n_past > a.prompt.len()
+                        && a.n_past >= KV_BLK
+                        && a.prompt.len() + a.output.len() == a.n_past + 1
+                    {
+                        let mut full_toks = Vec::with_capacity(a.n_past);
+                        full_toks.extend_from_slice(a.cache_keys());
+                        full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                        self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                    } else if consumed_final && !hit_eos && a.prompt.len() + a.output.len() >= KV_BLK {
+                        // Lookahead step consumed the real non-EOS final token at `cur_pos + 1`!
+                        let mut full_toks = Vec::with_capacity(a.prompt.len() + a.output.len());
+                        full_toks.extend_from_slice(a.cache_keys());
+                        full_toks.extend_from_slice(&a.output);
+                        self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                    }
+                }
+                self.eng.reset_stream(a.slot);
+                self.free_slots.push_back(a.slot);
+                ev.finished.push(a.id);
+                self.done.insert(a.id, SeqOutcome {
+                    id: a.id, state: SeqState::Done, tokens: a.output,
+                    prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                });
+                self.stats.completed += 1;
+            } else if let Some(ncb) = next_cb {
+                self.inflight_b1 = Some(InflightB1 { req_id, slot, pos: cur_pos + 1, cb: ncb });
+            }
+            self.stats.gen_tokens += 1;
+            self.stats.decode_steps += 1;
+            self.stats.peak_batch = self.stats.peak_batch.max(1);
+            self.stats.gen_time += t0.elapsed();
+            return ev;
+        }
+
+        if dec_idx.len() <= crate::specdec::SPEC_MAX_VERIFY
+            && (self.spec.max_draft > 0 || self.eng.dspark_enabled())
+        {
+            if let Some(ev) = self.step_decode_spec_multi(&dec_idx, t0) {
+                return ev;
+            }
+        }
+
+        let items: Vec<(usize, usize)> = dec_idx.iter().map(|&i| (self.active[i].slot, self.active[i].n_past)).collect();
+        let samps: Vec<BatchSample> = dec_idx.iter().map(|&i| self.active[i].sample).collect();
+        self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
+        let toks = self.eng.read_compact_tokens(items.len());
+
+        let mut ev = StepEvent {
+            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: items.len(),
+            emitted: Vec::with_capacity(items.len()), finished: Vec::new(),
+        };
+        let mut to_finish: Vec<usize> = Vec::new();
+        let mut to_close_think: Vec<usize> = Vec::new();
+        for (&ai, tok) in dec_idx.iter().zip(toks) {
+            let a = &mut self.active[ai];
+            a.n_past += 1;
+            a.needs_cow_tail = false;
+            a.output.push(tok);
+            a.observe_sam(tok, &self.ikv_sam);
+            let budget_hit = a.thinking_budget.as_mut().is_some_and(|tb| tb.observe(tok));
+            ev.emitted.push((a.id, tok));
+            let hit_eos = a.eos == Some(tok);
+            if hit_eos || a.output.len() >= a.max_new || a.n_past + 1 >= self.eng.max_ctx {
+                a.state = SeqState::Done;
+                to_finish.push(ai);
+            } else if budget_hit {
+                to_close_think.push(ai);
+            }
+        }
+        for ai in to_close_think {
+            if self.maybe_force_close_thinking(ai, &mut ev) {
+                to_finish.push(ai);
+            }
+        }
+
+        // Release pages and slots for finished sequences immediately (capturing full multi-turn
+        // `prompt + committed_output` into `ChunkCache` so returning agents skip re-prefilling!).
+        to_finish.sort_unstable_by(|a, b| b.cmp(a));
+        for ai in to_finish {
+            let a = self.active.remove(ai);
+            if self.prefix_sharing
+                && a.swa_min_kpos == 0
+                && a.n_past > a.prompt.len()
+                && a.n_past >= KV_BLK
+                && a.prompt.len() + a.output.len() == a.n_past + 1
+            {
+                let mut full_toks = Vec::with_capacity(a.n_past);
+                full_toks.extend_from_slice(a.cache_keys());
+                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+            }
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+
+        self.stats.gen_tokens += items.len();
+        self.stats.decode_steps += 1;
+        self.stats.peak_batch = self.stats.peak_batch.max(items.len());
+        self.stats.gen_time += t0.elapsed();
+        ev
+    }
+
+    /// True multi-stream packed speculative decode for `B = 2..=4` swarms:
+    /// drafts for every synced/SAM-ready stream under the shared `sum(1 + k_i) <= 8` budget,
+    /// verifies ALL `B` streams simultaneously in ONE `verify_batch_multi` target pass (unsynced
+    /// peers ride along as len-1 blocks), and commits/rolls back via ONE `commit_verify_multi`.
+    pub(super) fn step_decode_spec_multi(&mut self, dec_idx: &[usize], t0: Instant) -> Option<StepEvent> {
+        let b = dec_idx.len();
+        let extra_budget = crate::specdec::SPEC_MAX_VERIFY.saturating_sub(b);
+        if b < 2 || extra_budget == 0 {
+            return None;
+        }
+        // Ensure 2-page COW+boundary headroom per active stream before launching speculative verify.
+        let need_pg = 2 * b;
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_pg && ff >= need_pg { break; }
+            let skip_p: Vec<usize> = self.chunk_cache.prefixes.iter().enumerate()
+                .filter(|(_, e)| dec_idx.iter().any(|&ai| e.tokens.as_slice() == self.active[ai].cache_keys()))
+                .map(|(i, _)| i)
+                .collect();
+            if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &[]) {
+                return None;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+
+        // Identify which streams can draft this round so unused draft budget rolls over to synced peers.
+        let mut eligible = vec![false; b];
+        let mut max_ds = vec![0usize; b];
+        let mut elig_cnt = 0usize;
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            let a = &self.active[ai];
+            let rem_gen = a.max_new.saturating_sub(a.output.len());
+            let rem_ctx = self.eng.max_ctx.saturating_sub(a.n_past + 2);
+            let md = rem_gen.saturating_sub(1).min(rem_ctx);
+            if md >= 1 && !a.output.is_empty() {
+                let can_sam = (a.sample.temp <= 0.0 && self.propose_sam(ai, 8, 1).is_some())
+                    || (self.spec.max_draft > 0 && self.propose_sam(ai, self.spec.min_ngram, 1).is_some());
+                let can_ds = self.eng.dspark_is_synced(a.slot, a.n_past);
+                if can_sam || can_ds {
+                    eligible[i] = true;
+                    max_ds[i] = md;
+                    elig_cnt += 1;
+                }
+            }
+        }
+        if elig_cnt == 0 {
+            return None;
+        }
+
+        struct StreamDraft {
+            ai: usize,
+            slot: usize,
+            pos: usize,
+            slice0: usize,
+            seed: u64,
+            drafts: Vec<u32>,
+            draft_dists: Option<Vec<crate::specdec::DraftDist>>,
+            vtoks: Vec<u32>,
+        }
+
+        let mut raw_drafts: Vec<(Vec<u32>, Option<Vec<crate::specdec::DraftDist>>)> = (0..b).map(|_| (Vec::new(), None)).collect();
+        let mut ds_indices: Vec<usize> = Vec::with_capacity(b);
+        let mut ds_reqs: Vec<(usize, usize, u32, usize, f32, u64)> = Vec::with_capacity(b);
+        let mut rem_budget = extra_budget;
+        let mut rem_elig = elig_cnt;
+
+        // Pass 1 (CPU, ~2 us): resolve zero-cost DualSAM hits & queue all DSpark-synced streams for ONE batched draft pass!
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            if !eligible[i] || rem_budget == 0 { continue; }
+            let a = &self.active[ai];
+            let slot = a.slot;
+            let pos = a.n_past;
+            let s = a.sample;
+            let last_tok = *a.output.last().expect("decoding stream must have pending token");
+            let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let share = rem_budget.div_ceil(rem_elig).min(max_ds[i]);
+            rem_elig -= 1;
+
+            if s.temp <= 0.0 {
+                if let Some((_, toks)) = self.propose_sam(ai, 8, share) {
+                    rem_budget = rem_budget.saturating_sub(toks.len());
+                    raw_drafts[i] = (toks, None);
+                    continue;
+                }
+            }
+            if self.eng.dspark_is_synced(slot, pos) {
+                let k_cap = share.min(self.eng.dspark_max_draft());
+                if k_cap >= 1 {
+                    rem_budget = rem_budget.saturating_sub(k_cap);
+                    ds_indices.push(i);
+                    ds_reqs.push((slot, pos, last_tok, k_cap, s.temp, seed));
+                }
+            } else if self.spec.max_draft > 0 {
+                let k = self.spec.max_draft.min(share);
+                if let Some((_, toks)) = self.propose_sam(ai, self.spec.min_ngram, k) {
+                    rem_budget = rem_budget.saturating_sub(toks.len());
+                    raw_drafts[i] = (toks, None);
+                }
+            }
+        }
+
+        // Pass 2 (GPU, 1x weight read across all DSpark streams!): batched multi-stream DSpark drafting!
+        if !ds_reqs.is_empty() {
+            let ds_out = self.eng.dspark_draft_block_multi(&ds_reqs);
+            for (idx, res) in ds_indices.into_iter().zip(ds_out) {
+                raw_drafts[idx] = res;
+            }
+        }
+
+        let mut plans: Vec<StreamDraft> = Vec::with_capacity(b);
+        let mut slice0 = 0usize;
+        let mut total_prop = 0usize;
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            let a = &self.active[ai];
+            let slot = a.slot;
+            let pos = a.n_past;
+            let last_tok = *a.output.last().expect("decoding stream must have pending token");
+            let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (drafts, draft_dists) = std::mem::take(&mut raw_drafts[i]);
+            let mut vtoks = Vec::with_capacity(1 + drafts.len());
+            vtoks.push(last_tok);
+            vtoks.extend_from_slice(&drafts);
+            total_prop += drafts.len();
+            let len = vtoks.len();
+            plans.push(StreamDraft { ai, slot, pos, slice0, seed, drafts, draft_dists, vtoks });
+            slice0 += len;
+        }
+
+        if total_prop == 0 {
+            return None;
+        }
+
+        let blocks: Vec<(usize, usize, &[u32])> = plans.iter()
+            .map(|p| (p.slot, p.pos, p.vtoks.as_slice()))
+            .collect();
+        let ams = self.eng.verify_batch_multi(&blocks);
+
+        let mut ev = StepEvent {
+            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: b,
+            emitted: Vec::with_capacity(slice0), finished: Vec::new(),
+        };
+        let mut commits: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(b);
+        let mut to_finish: Vec<usize> = Vec::new();
+        let mut to_close_think: Vec<usize> = Vec::new();
+        let mut total_emitted = 0usize;
+        let mut total_acc = 0usize;
+
+        for (p, am) in plans.iter().zip(ams.iter()) {
+            let s = self.active[p.ai].sample;
+            let (emitted, n_acc, n_commit) = if p.drafts.is_empty() {
+                let tok = if s.temp <= 0.0 {
+                    am[0]
+                } else {
+                    let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                    smp.sample(&self.eng.batch_logits(p.slice0))
+                };
+                (vec![tok], 0usize, 1usize)
+            } else if s.temp <= 0.0 {
+                verify_greedy(&p.drafts, am)
+            } else {
+                let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                let s0 = p.slice0;
+                if let Some(ref dists) = p.draft_dists {
+                    verify_rejection_stochastic_lazy(&p.drafts, dists, |k| self.eng.batch_logits(s0 + k), &mut smp)
+                } else {
+                    verify_rejection_deterministic_lazy(&p.drafts, |k| self.eng.batch_logits(s0 + k), &mut smp)
+                }
+            };
+
+            let mut pushed = 0usize;
+            let mut finished = false;
+            let mut budget_hit = false;
+            {
+                let a = &mut self.active[p.ai];
+                for &tok in &emitted {
+                    a.output.push(tok);
+                    a.observe_sam(tok, &self.ikv_sam);
+                    if let Some(tb) = a.thinking_budget.as_mut() {
+                        if tb.observe(tok) { budget_hit = true; }
+                    }
+                    ev.emitted.push((a.id, tok));
+                    pushed += 1;
+                    let hit_eos = a.eos == Some(tok);
+                    if hit_eos || a.output.len() >= a.max_new || p.pos + pushed + 1 >= self.eng.max_ctx {
+                        a.state = SeqState::Done;
+                        finished = true;
+                        break;
+                    }
+                    if budget_hit {
+                        break;
+                    }
+                }
+                let actual_commit = pushed.min(n_commit).max(1);
+                a.n_past = p.pos + actual_commit;
+                a.needs_cow_tail = false;
+                commits.push((p.slot, p.pos, p.slice0, actual_commit, p.vtoks.len()));
+                total_emitted += pushed;
+                total_acc += n_acc.min(actual_commit.saturating_sub(1));
+            }
+            if finished {
+                to_finish.push(p.ai);
+            } else if budget_hit {
+                to_close_think.push(p.ai);
+            }
+        }
+
+        self.eng.commit_verify_multi(&commits);
+
+        for p in &plans {
+            let a = &self.active[p.ai];
+            if a.state != SeqState::Done {
+                let pending = *a.output.last().unwrap();
+                self.eng.set_tokens_on(a.slot, a.n_past, &[pending]);
+            }
+        }
+        for ai in to_close_think {
+            if self.maybe_force_close_thinking(ai, &mut ev) {
+                to_finish.push(ai);
+            }
+        }
+
+        to_finish.sort_unstable_by(|a, b| b.cmp(a));
+        for ai in to_finish {
+            let a = self.active.remove(ai);
+            if self.prefix_sharing
+                && a.swa_min_kpos == 0
+                && a.n_past > a.prompt.len()
+                && a.n_past >= KV_BLK
+                && a.prompt.len() + a.output.len() == a.n_past + 1
+            {
+                let mut full_toks = Vec::with_capacity(a.n_past);
+                full_toks.extend_from_slice(a.cache_keys());
+                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+            }
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+
+        self.stats.spec.verify_rounds += 1;
+        self.stats.spec.draft_proposed += total_prop;
+        self.stats.spec.draft_accepted += total_acc;
+        self.stats.spec.verify_emitted += total_emitted;
+        self.stats.gen_tokens += total_emitted;
+        self.stats.decode_steps += 1;
+        self.stats.peak_batch = self.stats.peak_batch.max(b);
+        self.stats.gen_time += t0.elapsed();
+        Some(ev)
+    }
+}
+

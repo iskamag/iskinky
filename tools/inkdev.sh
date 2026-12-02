@@ -311,7 +311,7 @@ cmd_vram() {
 }
 
 cmd_clean_gpu() {
-  run_in_ink -- bash -c "pkill -9 -f 'target/release/(inkling|deps/)' 2>/dev/null || true; pkill -9 -f 'gemmtest/(iq4|paged|loopcd|attn)' 2>/dev/null || true; sleep 0.5; rocm-smi --showmeminfo vram 2>/dev/null || true"
+  run_in_ink -- bash -c "pkill -9 -f 'target/(debug|release)/(inkling|deps/)' 2>/dev/null || true; pkill -9 -f 'gemmtest/(iq4|paged|loopcd|attn)' 2>/dev/null || true; sleep 0.5; rocm-smi --showmeminfo vram 2>/dev/null || true"
 }
 
 cmd_nobs_e2e() {

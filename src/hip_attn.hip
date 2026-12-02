@@ -32,14 +32,16 @@
 #define AT_NU   16          // 16-byte units per key row (HD = 128 halves)
 #define AT_NG   16          // lanes per row group = key pairs per staged block
 
-struct AttnStage {
-    h16   qs[AQT * 3][HD];        //  6.0 KiB: the 24 query rows, fp16, already scaled+clipped by k_kvprep_b
+template <int QT>
+struct AttnStageT {
+    h16   qs[QT * 3][HD];         // query rows, fp16, already scaled+clipped by k_kvprep_b
     int4  ks[AT_NU * AT_NK];      //  8.0 KiB: [dim unit][key ^ (unit & 7)]
     int4  vs[AT_NK * AT_NU];      //  8.0 KiB: [key][dim unit]
-    float ss[AQT * 3][AT_NK];     //  3.0 KiB: exp(s - m) of this key block, the value pass's p
-    float rs[AQT * 3][NREL];      //  1.5 KiB: relative-position weights of the 24 rows
-    float sk[AQT * 3];            //  the per-head sink the scores are offset by
+    float ss[QT * 3][AT_NK];      // exp(s - m) of this key block, the value pass's p
+    float rs[QT * 3][NREL];       // relative-position weights of the 3*QT rows
+    float sk[QT * 3];             // per-head sink the scores are offset by
 };
+using AttnStage = AttnStageT<AQT>;
 
 __device__ __forceinline__ float at_fdot2(v2h a, v2h b, float c) { return __builtin_amdgcn_fdot2(a, b, c, false); }
 
@@ -52,10 +54,11 @@ struct PagedBRow { const uint * pt; uint n_pages, slot, wrap; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which);
 
 // one 16-byte unit of K and V: 8 halves of key row `p`
-__device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
+template <int QT, int TH>
+__device__ __forceinline__ void at_stage_t(AttnStageT<QT> & S, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
     #pragma unroll
-    for (uint q = 0; q < AT_NK * AT_NU / 128; q++) {
-        const uint i = tid + q * 128, j = i >> 4, du = i & 15;
+    for (uint q = 0; q < AT_NK * AT_NU / TH; q++) {
+        const uint i = tid + q * TH, j = i >> 4, du = i & 15;
         const uint p = kc + min(j, nk - 1);
         const uint idx = (uint) ((int) p - a.kpos0);
         int4 k, v;
@@ -87,28 +90,30 @@ __device__ __forceinline__ void at_stage(AttnStage & S, kv_t * KV, const AttnBAr
 }
 
 // query rows, relative-position weights and sinks of the block: identical to the Metal kernel's prologue
-__device__ __forceinline__ void at_load(AttnStage & S, const float * A, const AttnBArgs & a, uint g, uint t0, uint nq, uint tid) {
+template <int QT, int TH>
+__device__ __forceinline__ void at_load_t(AttnStageT<QT> & S, const float * A, const AttnBArgs & a, uint g, uint t0, uint nq, uint tid) {
     #pragma unroll
-    for (uint q = 0; q < AQT * 3 * AT_NU / 128; q++) {
-        const uint i = tid + q * 128, row = i >> 4, du = i & 15, tt = row / 3, h = row % 3;
+    for (uint q = 0; q < QT * 3 * AT_NU / TH; q++) {
+        const uint i = tid + q * TH, row = i >> 4, du = i & 15, tt = row / 3, h = row % 3;
         const ulong base = (ulong) a.qp_off + (ulong) (t0 + tt) * (NH * HD) + (ulong) (g * 3 + h) * HD + du * 8;
         v4h lo = mk_v4h(0.0f), hi = mk_v4h(0.0f);
         if (tt < nq) { lo = mk_v4h(*(const v4f *) (A + base)); hi = mk_v4h(*(const v4f *) (A + base + 4)); }
         ((v4h *) &S.qs[row][du * 8])[0] = lo;
         ((v4h *) &S.qs[row][du * 8])[1] = hi;
     }
-    for (uint i = tid; i < AQT * 3 * NREL; i += 128) {
+    for (uint i = tid; i < QT * 3 * NREL; i += TH) {
         const uint row = i / NREL, r = i % NREL, tt = row / 3, h = row % 3;
         S.rs[row][r] = tt < nq ? A[a.rp_off + (t0 + tt) * (NH * NREL) + (g * 3 + h) * NREL + r] : 0.0f;
     }
-    if (tid < AQT * 3) { const uint tt = tid / 3, h = tid % 3; S.sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
+    if (tid < QT * 3) { const uint tt = tid / 3, h = tid % 3; S.sk[tid] = tt < nq ? A[a.sink_off + (t0 + tt) * NH + g * 3 + h] : 0.0f; }
 }
 
 // `pb` non-null: read K/V through the page table (k_attn_b_paged / k_attn_b_packed); null: dense rings (k_attn_b)
-__device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_t * KV, const AttnBArgs & a, uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
-    __shared__ AttnStage S;
+template <int QT, int TH>
+__device__ __forceinline__ void k_attn_b_h_tile_t(const uchar * PB, float * A, kv_t * KV, const AttnBArgs & a, uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
+    __shared__ AttnStageT<QT> S;
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1), r0 = rg * 3;
-    at_load(S, A, a, g, t0, nq, tid);
+    at_load_t<QT, TH>(S, A, a, g, t0, nq, tid);
     const uint plast = pfirst + nq - 1, qp = pfirst + rg;
     const uint kstart_w = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
     const uint kstart = kstart_w > min_kpos ? kstart_w : min_kpos;
@@ -119,7 +124,7 @@ __device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_
     threadgroup_barrier(0);
     for (uint kc = kstart; kc <= plast; kc += AT_NK) {
         const uint nk = min((uint) AT_NK, plast + 1 - kc);
-        at_stage(S, KV, a, pb, g, kc, nk, tid);
+        at_stage_t<QT, TH>(S, KV, a, pb, g, kc, nk, tid);
         threadgroup_barrier(0);
         // ---- 6 scores: 3 rows (one query position, 3 heads) x 2 keys
         float s[3][2];
@@ -220,10 +225,25 @@ __device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_
     }
 }
 
+__device__ __forceinline__ void k_attn_b_h_tile(const uchar * PB, float * A, kv_t * KV, const AttnBArgs & a, uint g, uint t0, uint nq, uint pfirst, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
+    k_attn_b_h_tile_t<AQT, 128>(PB, A, KV, a, g, t0, nq, pfirst, tid, pb, min_kpos);
+}
+
 __device__ __forceinline__ void k_attn_b_h_body(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid, const PagedBRow * pb, uint min_kpos = 0) {
     const uint g = tgp.y, t0 = tgp.x * AQT;
     const uint nq = min((uint) AQT, a.T - t0);
     k_attn_b_h_tile(PB, A, KV, a, g, t0, nq, a.p0 + t0, tid, pb, min_kpos);
+}
+
+// 16-query-token dense prefill attention (256 threads = 8 waves, bit-identical to k_attn_b_paged16!)
+extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_16(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    const AttnBArgs & a = *(const AttnBArgs *) __b5;
+    const uint g = blockIdx.y, t0 = blockIdx.x * 16u;
+    const uint nq = min(16u, a.T - t0);
+    k_attn_b_h_tile_t<16, 256>(PB, A, KV, a, g, t0, nq, a.p0 + t0, (ushort) threadIdx.x, nullptr, 0);
 }
 
 __device__ __forceinline__ void k_attn_b_h(const uchar * PB, float * A, kv_t * KV, AttnBArgs & a, v2u tgp, ushort tid) {

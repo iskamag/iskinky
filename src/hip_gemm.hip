@@ -296,17 +296,33 @@ __device__ __forceinline__ void pstage_w(int4 * sw, uint tid, const uchar * wb, 
 __device__ __forceinline__ void pstage_x(int4 * sa, uint tid, const float * base, uint stride, uint koff,
                                          uint kx, uint live, const uint * perm, uint as0) {
     constexpr int C = PKC / 16;
+    const int4 zero = make_int4(0, 0, 0, 0);
     for (int t = tid; t < PNCOL * C; t += PT) {
         const uint col = (uint) t / C, kk = (uint) (t % C) * 16;
-        __attribute__((aligned(16))) h16 tmp[16];
-        if (col < live) {
+        const uint ks = kk / 8;
+        if (col < live && koff + kk + 16 <= kx) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const float4 * r4 = (const float4 *) (base + (ulong) src * stride + koff + kk);
+            const float4 v0 = r4[0], v1 = r4[1], v2 = r4[2], v3 = r4[3];
+            __attribute__((aligned(16))) h16 tmp[16] = {
+                (h16)v0.x, (h16)v0.y, (h16)v0.z, (h16)v0.w,
+                (h16)v1.x, (h16)v1.y, (h16)v1.z, (h16)v1.w,
+                (h16)v2.x, (h16)v2.y, (h16)v2.z, (h16)v2.w,
+                (h16)v3.x, (h16)v3.y, (h16)v3.z, (h16)v3.w
+            };
+            *(int4 *) &sa[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
+            *(int4 *) &sa[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
+        } else if (col < live) {
             const uint src = perm ? perm[as0 + col] : as0 + col;
             const float * row = base + (ulong) src * stride + koff;
+            __attribute__((aligned(16))) h16 tmp[16];
             for (int i = 0; i < 16; i++) tmp[i] = (h16) (koff + kk + i < kx ? row[kk + i] : 0.0f);
-        } else for (int i = 0; i < 16; i++) tmp[i] = (h16) 0;
-        const uint ks = kk / 8;
-        *(int4 *) &sa[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
-        *(int4 *) &sa[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
+            *(int4 *) &sa[(ks + 0) * PNCOL + col] = *(const int4 *) tmp;
+            *(int4 *) &sa[(ks + 1) * PNCOL + col] = *(const int4 *) (tmp + 8);
+        } else {
+            *(int4 *) &sa[(ks + 0) * PNCOL + col] = zero;
+            *(int4 *) &sa[(ks + 1) * PNCOL + col] = zero;
+        }
     }
 }
 
@@ -1176,37 +1192,129 @@ __device__ __forceinline__ void pqmm_tile(PfStage8 & S, uint nloc0, uint mloc0, 
     }
 }
 
-// the gate+up stage without the SiTU scratch tile: the lane pairing above makes it dead
+__device__ __forceinline__ int dq_pack4_i8(float4 v, float inv) {
+    const uchar c0 = (uchar)(signed char) min(max(__float2int_rn(v.x * inv), -127), 127);
+    const uchar c1 = (uchar)(signed char) min(max(__float2int_rn(v.y * inv), -127), 127);
+    const uchar c2 = (uchar)(signed char) min(max(__float2int_rn(v.z * inv), -127), 127);
+    const uchar c3 = (uchar)(signed char) min(max(__float2int_rn(v.w * inv), -127), 127);
+    return (int)((uint)c0 | ((uint)c1 << 8) | ((uint)c2 << 16) | ((uint)c3 << 24));
+}
+
+// the gate+up stage without the SiTU scratch tile: int2 LDS layout (ds_read_b64 / ds_write_b64,
+// halving LDS traffic vs scalar int while staying <=122 VGPRs for full 8-wave/SIMD occupancy)
+// with optional pre-quantized Q/QS input (a.pad != 0).
 struct PfStage9 {
-    int w[PBLK * 8 * PNROW];                      /* [blk][dword][row] */
-    int a[PBLK * 8 * PNCOL];                      /* [blk][dword][column] */
+    int2 w[PBLK * 4 * PNROW];                     /* [blk*4 + st][row], 8 int8 each */
+    int2 a[PBLK * 4 * PNCOL];                     /* [blk*4 + st][column], 8 int8 each */
     float wd[PBLK * PNROW];                       /* per-32-block weight scales */
     float xd[PBLK * PNCOL];                       /* per-32-block activation scales */
 };
 
-// the gate+up sdot4 loop for NCOL live column groups of this lane (see dngemm_tile for why NCOL).
-// NC is the stage's column count (32 for q9, 64 for q10). The four waves' lanes each own PNP2 gate rows
-// and the PNP2 up rows that pair with them.
+template <uint TH, class St>
+__device__ __forceinline__ void pstage_w2(St & S, uint tid, const uchar * wb, uint row0, uint nrows,
+                                          uint row_bytes, uint wtype, uint split, uint gap, uint k0, uint K) {
+    const int2 zero = make_int2(0, 0);
+    for (int t = tid; t < PNROW * PBLK; t += TH) {
+        const uint R = (uint) t / PBLK, blk = (uint) t % PBLK;
+        const uint r = prow(R, row0, split, gap);
+        const uint k = k0 + blk * 32;
+        const bool ok = r < nrows && k + 32 <= K;
+        if (ok) {
+            const uchar * wrow = wb + (ulong) r * row_bytes;
+            __attribute__((aligned(16))) signed char q[32];
+            S.wd[blk * PNROW + R] = dq8_block(wrow, wtype, k, q);
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.w[(blk * 4 + st) * PNROW + R] = *(const int2 *) (q + 8 * st);
+        } else {
+            S.wd[blk * PNROW + R] = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.w[(blk * 4 + st) * PNROW + R] = zero;
+        }
+    }
+}
+
+// Fast int2 staging from pre-quantized (Q, QS) slab (two 16-byte global loads -> four ds_write_b64)
+template <uint NC, uint TH, class St>
+__device__ __forceinline__ void pstage_xq2(St & S, uint tid, const signed char * Q, const float * QS,
+                                           uint K, uint k0, uint live, const uint * perm, uint as0) {
+    const int2 zero = make_int2(0, 0);
+    const uint nb = K / 32;
+    for (int t = tid; t < NC * PBLK; t += TH) {
+        const uint col = (uint) t / PBLK, blk = (uint) t % PBLK;
+        const uint k = k0 + blk * 32;
+        if (col < live && k + 32 <= K) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const int4 * qp = (const int4 *) (Q + (ulong) src * K + k);
+            const int4 v0 = qp[0], v1 = qp[1];
+            S.a[(blk * 4 + 0) * NC + col] = make_int2(v0.x, v0.y);
+            S.a[(blk * 4 + 1) * NC + col] = make_int2(v0.z, v0.w);
+            S.a[(blk * 4 + 2) * NC + col] = make_int2(v1.x, v1.y);
+            S.a[(blk * 4 + 3) * NC + col] = make_int2(v1.z, v1.w);
+            S.xd[blk * NC + col] = QS[(ulong) src * nb + k / 32];
+        } else {
+            S.xd[blk * NC + col] = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; st++) S.a[(blk * 4 + st) * NC + col] = zero;
+        }
+    }
+}
+
+// Fallback inline fp32 -> int8 staging (float4 loads + int2 LDS stores) when a.pad == 0
+template <uint NC, uint TH, class St>
+__device__ __forceinline__ void pstage_xf2(St & S, uint tid, const float * base, uint stride, uint koff,
+                                           uint kx, uint live, const uint * perm, uint as0) {
+    const int2 zero = make_int2(0, 0);
+    for (int t = tid; t < NC * PBLK; t += TH) {
+        const uint col = (uint) t / PBLK, blk = (uint) t % PBLK;
+        const uint kk = blk * 32;
+        if (col < live && koff + kk + 32 <= kx) {
+            const uint src = perm ? perm[as0 + col] : as0 + col;
+            const float4 * x4 = (const float4 *) (base + (ulong) src * stride + koff + kk);
+            float4 v[8];
+            float mx = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                v[i] = x4[i];
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[i].x), fabsf(v[i].y)), fmaxf(fabsf(v[i].z), fabsf(v[i].w))));
+            }
+            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
+            S.xd[blk * NC + col] = mx > 0.0f ? mx / 127.0f : 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; st++)
+                S.a[(blk * 4 + st) * NC + col] = make_int2(dq_pack4_i8(v[2 * st], inv), dq_pack4_i8(v[2 * st + 1], inv));
+        } else {
+            S.xd[blk * NC + col] = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < 4; st++) S.a[(blk * 4 + st) * NC + col] = zero;
+        }
+    }
+}
+
+// Single-pass gate+up sdot4 loop using int2 LDS loads (ds_read_b64) with unroll(1) on blk/st
+// to keep VGPRs <=122 (full 8-wave/SIMD occupancy on gfx1030).
 template <int NCOL, uint NC, class St>
-__device__ __forceinline__ void gu_tile(St & S, uint nloc0, uint mloc0, uint half, float accg[PNP2][4], float accu[PNP2][4]) {
-    #pragma unroll
+__device__ __forceinline__ void gu_tile(const St & S, uint nloc0, uint mloc0, uint half, float accg[PNP2][4], float accu[PNP2][4]) {
+    #pragma unroll 1
     for (int blk = 0; blk < PBLK; blk++) {
         int ig[PNP2][NCOL], iu[PNP2][NCOL];
         #pragma unroll
         for (int i = 0; i < PNP2; i++) for (int j = 0; j < NCOL; j++) { ig[i][j] = 0; iu[i][j] = 0; }
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int av[NCOL];
+        #pragma unroll 1
+        for (int st = 0; st < 4; st++) {
+            const uint ks = blk * 4 + st;
+            int2 av[NCOL];
             #pragma unroll
-            for (int j = 0; j < NCOL; j++) av[j] = S.a[(blk * 8 + d) * NC + mloc0 + PMQ * j];
+            for (int j = 0; j < NCOL; j++) av[j] = S.a[ks * NC + mloc0 + PMQ * j];
             #pragma unroll
             for (int i = 0; i < PNP2; i++) {
-                const int wg = S.w[(blk * 8 + d) * PNROW + nloc0 + PNQ * i];
-                const int wu = S.w[(blk * 8 + d) * PNROW + half + nloc0 + PNQ * i];
+                const int2 wg = S.w[ks * PNROW + nloc0 + PNQ * i];
+                const int2 wu = S.w[ks * PNROW + half + nloc0 + PNQ * i];
                 #pragma unroll
                 for (int j = 0; j < NCOL; j++) {
-                    ig[i][j] = sdot4i(wg, av[j], ig[i][j]);
-                    iu[i][j] = sdot4i(wu, av[j], iu[i][j]);
+                    ig[i][j] = sdot4i(wg.x, av[j].x, sdot4i(wg.y, av[j].y, ig[i][j]));
+                    iu[i][j] = sdot4i(wu.x, av[j].x, sdot4i(wu.y, av[j].y, iu[i][j]));
                 }
             }
         }
@@ -1229,7 +1337,7 @@ __device__ __forceinline__ uint cgroups(uint live) { return live >= 4 * PMQ ? 4 
 
 // dispatch the tile on the live column count: the branch is uniform across the block
 template <uint NC, class St>
-__device__ __forceinline__ void gu_tile_live(St & S, uint nloc0, uint mloc0, uint half, uint live,
+__device__ __forceinline__ void gu_tile_live(const St & S, uint nloc0, uint mloc0, uint half, uint live,
                                              float accg[PNP2][4], float accu[PNP2][4]) {
     const uint g = cgroups(live);
     if (g >= 4) gu_tile<4, NC>(S, nloc0, mloc0, half, accg, accu);
@@ -1239,20 +1347,10 @@ __device__ __forceinline__ void gu_tile_live(St & S, uint nloc0, uint mloc0, uin
 }
 
 // ----------------------------------------------------------------------------- k_moe_gemm_q9 (gate+up)
-// The same tile, tile list, grid and arithmetic as k_moe_gemm_q8 (each output is the same int32 block
-// sums scaled in the same order, so the results are bit-identical), with two changes to where the work
-// sits:
-//
-//  * a lane owns four gate rows and the four *matched* up rows (tile rows R and 64+R), not eight rows of
-//    one kind. The block's gate tile therefore never has to travel through shared memory to meet its up
-//    rows: the SiTU pairing happens in registers, which deletes the 8 KB `sc` tile, its barrier, and the
-//    half-idle epilogue that came with it (a lane either held gate rows or up rows, never both).
-//  * the stage is 11.25 KB instead of 19.25 KB, so five blocks fit a CU's 64 KB of LDS where three did.
-//
-// Gate/up rows per block: grid.x is FF/64 (64 gate rows + the 64 up rows that pair with them); the four
-// waves split the 64 pairs 16 apiece.
-extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q9(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+extern "C" __global__ void __launch_bounds__(PT, 2) k_moe_gemm_q9(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *) __b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
     const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
     __shared__ PfStage9 S;
 
@@ -1277,26 +1375,22 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q9(void * __b0, void
     for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { accg[i][j] = 0.0f; accu[i][j] = 0.0f; }
 
     for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
-        pstage_w8(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        pstage_x8(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        pstage_w2<PT>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+        if (a.pad != 0) pstage_xq2<PNCOL, PT>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+        else pstage_xf2<PNCOL, PT>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
         if (mloc0 < live) gu_tile_live<PNCOL>(S, rloc, mloc0, half, live, accg, accu);
         __syncthreads();
     }
 
-    // The SiTU tile in two flat passes: every output's activation first (16 independent chains, no
-    // branch between them -- branching each one past `m >= cnt` serialises the tanh chains and cost 2x
-    // the whole epilogue), then the predicated stores.
-    float act[PNP2][4];
+    // Compute SiTU in-place inside accg (avoiding a 16-VGPR `act[4][4]` array), then store.
     #pragma unroll
     for (int i = 0; i < PNP2; i++) {
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (a.situ) {
                 const float gt = accg[i][j], up = accu[i][j];
-                act[i][j] = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
-            } else {
-                act[i][j] = accg[i][j];
+                accg[i][j] = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
             }
         }
     }
@@ -1306,89 +1400,27 @@ extern "C" __global__ void __launch_bounds__(PT) k_moe_gemm_q9(void * __b0, void
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             const uint m = mloc0 + PMQ * j;
-            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + R] = act[i][j];
+            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + R] = accg[i][j];
         }
     }
 }
 
 
 // ----------------------------------------------------------------------------------- k_moe_gemm_q10
-// The gate+up GEMM with **64 assignments of one expert per block**: 128 rows (64 gate + the 64 up rows
-// that pair with them) x 64 token columns, 256 threads (8 waves). The engine runs the routing with
-// `tile = 64` for this consumer, so an expert's assignments arrive in one tile (two 32-wide tiles' worth)
-// and its 128 weight rows are expanded and streamed through LDS once instead of twice. This halves the
-// weight traffic of the largest kernel in prefill for the same arithmetic once an expert has more than 32
-// assignments; below that the 64 columns are not all live and k_moe_gemm_q9 is the better tile.
-//
-// Rows pair inside the lane (tile rows R and 64 + R: a gate row and the up row it multiplies), so the
-// SiTU pairing needs no shared scratch tile and no barrier -- see k_moe_gemm_q9.
-//
-// Arithmetic per output is identical to k_moe_gemm_q8/q9: the same int32 block sums over the same k order,
-// scaled in the same order, so the results are bit-identical.
 #define PC10   64                                  /* assignments per block (one 64-wide routing tile) */
 #define PT10  256
-#define W10    (PBLK * 8 * PNROW)                  /* weight dwords per stage */
-#define A10    (PBLK * 8 * PC10)
 
 struct PfStage10 {
-    int w[W10];                                   /* [blk][dword][row] */
-    int a[A10];                                   /* [blk][dword][column] */
+    int2 w[PBLK * 4 * PNROW];                     /* [blk*4 + st][row], 8 int8 each */
+    int2 a[PBLK * 4 * PC10];                      /* [blk*4 + st][column], 8 int8 each */
     float wd[PBLK * PNROW];
     float xd[PBLK * PC10];
 };
 
-// PKC8 values of every block row as int8 + one scale per 32-value block (same body as pstage_w8)
-__device__ __forceinline__ void pstage_w10(PfStage10 & S, uint tid, const uchar * wb, uint row0, uint nrows,
-                                           uint row_bytes, uint wtype, uint split, uint gap, uint k0, uint K) {
-    for (int t = tid; t < PNROW * PBLK; t += PT10) {
-        const uint R = (uint) t / PBLK, blk = (uint) t % PBLK;
-        const uint r = prow(R, row0, split, gap);
-        const uint k = k0 + blk * 32;
-        const bool ok = r < nrows && k + 32 <= K;
-        const uchar * wrow = wb + (ulong) (ok ? r : nrows - 1) * row_bytes;
-        signed char q[32];
-        S.wd[blk * PNROW + R] = ok ? dq8_block(wrow, wtype, k, q) : 0.0f;
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int v = 0;
-            if (ok) __builtin_memcpy(&v, q + 4 * d, 4);
-            S.w[(blk * 8 + d) * PNROW + R] = v;
-        }
-    }
-}
-
-// PC10 token columns: column c is assignment as0 + c of the permuted FFN input
-__device__ __forceinline__ void pstage_x10(PfStage10 & S, uint tid, const float * base, uint stride, uint koff,
-                                           uint kx, uint live, const uint * perm, uint as0) {
-    for (int t = tid; t < PC10 * PBLK; t += PT10) {
-        const uint col = (uint) t / PBLK, blk = (uint) t % PBLK;
-        const uint kk = blk * 32;
-        signed char q[32];
-        if (col < live && koff + kk + 32 <= kx) {
-            const uint src = perm ? perm[as0 + col] : as0 + col;
-            const float * row = base + (ulong) src * stride + koff + kk;
-            float mx = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) mx = fmaxf(mx, fabsf(row[i]));
-            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-            S.xd[blk * PC10 + col] = mx > 0.0f ? mx / 127.0f : 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) q[i] = (signed char) min(max(__float2int_rn(row[i] * inv), -127), 127);
-        } else {
-            S.xd[blk * PC10 + col] = 0.0f;
-            for (int i = 0; i < 32; i++) q[i] = 0;
-        }
-        #pragma unroll
-        for (int d = 0; d < 8; d++) {
-            int v;
-            __builtin_memcpy(&v, q + 4 * d, 4);
-            S.a[(blk * 8 + d) * PC10 + col] = v;
-        }
-    }
-}
-
-extern "C" __global__ void __launch_bounds__(PT10) k_moe_gemm_q10(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+extern "C" __global__ void __launch_bounds__(PT10, 2) k_moe_gemm_q10(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *) __b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
     const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
     __shared__ PfStage10 S;
 
@@ -1413,11 +1445,11 @@ extern "C" __global__ void __launch_bounds__(PT10) k_moe_gemm_q10(void * __b0, v
     for (int i = 0; i < PNP2; i++) for (int j = 0; j < 4; j++) { accg[i][j] = 0.0f; accu[i][j] = 0.0f; }
 
     for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
-        pstage_w10(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
-        pstage_x10(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        pstage_w2<PT10>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, split, gap, k0, a.K);
+        if (a.pad != 0) pstage_xq2<PC10, PT10>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+        else pstage_xf2<PC10, PT10>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
         __syncthreads();
         if (mloc0 < live) {
-            // this wave's half of the 64 columns: live only while the half has assignments
             const uint h0 = (wave >> 2) * 32;
             const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
             gu_tile_live<PC10>(S, rloc, mloc0, half, livh, accg, accu);
@@ -1425,17 +1457,14 @@ extern "C" __global__ void __launch_bounds__(PT10) k_moe_gemm_q10(void * __b0, v
         __syncthreads();
     }
 
-    // flat SiTU pass, then the predicated stores (see k_moe_gemm_q9 for why this is not one loop)
-    float act[PNP2][4];
+    // Compute SiTU in-place inside accg (avoiding a 16-VGPR `act[4][4]` array), then store.
     #pragma unroll
     for (int i = 0; i < PNP2; i++) {
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             if (a.situ) {
                 const float gt = accg[i][j], up = accu[i][j];
-                act[i][j] = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
-            } else {
-                act[i][j] = accg[i][j];
+                accg[i][j] = a.beta * tanh(gt / a.beta) * sigm(gt) * (a.lbeta > 0 ? a.lbeta * tanh(up / a.lbeta) : up);
             }
         }
     }
@@ -1445,7 +1474,7 @@ extern "C" __global__ void __launch_bounds__(PT10) k_moe_gemm_q10(void * __b0, v
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             const uint m = mloc0 + PMQ * j;
-            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + R] = act[i][j];
+            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + i0 * half + R] = accg[i][j];
         }
     }
 }
@@ -1549,14 +1578,6 @@ struct DqStage {
     float xd[DQBLK * DQNC];                       /* per-32-block activation scales */
 };
 
-__device__ __forceinline__ int dq_pack4_i8(float4 v, float inv) {
-    const uchar c0 = (uchar)(signed char) min(max(__float2int_rn(v.x * inv), -127), 127);
-    const uchar c1 = (uchar)(signed char) min(max(__float2int_rn(v.y * inv), -127), 127);
-    const uchar c2 = (uchar)(signed char) min(max(__float2int_rn(v.z * inv), -127), 127);
-    const uchar c3 = (uchar)(signed char) min(max(__float2int_rn(v.w * inv), -127), 127);
-    return (int)((uint)c0 | ((uint)c1 << 8) | ((uint)c2 << 16) | ((uint)c3 << 24));
-}
-
 // DQKC values of every one of the block's DQROW rows as int8, staged as four int2 units per 32-value block
 __device__ __forceinline__ void dqstage_w(DqStage & S, uint tid, const uchar * wb, uint row0, uint nrows,
                                           uint row_bytes, uint wtype, uint k0, uint K) {
@@ -1612,7 +1633,7 @@ __device__ __forceinline__ void dqstage_x(DqStage & S, uint tid, const float * b
     }
 }
 
-// NCOL = the lane's live 8-column groups; the int32 block sums are folded into fp32 once per 32 values
+// NCOL = the lane's live 8-column groups; int2 LDS loads (ds_read_b64), <=121 VGPRs
 template <int NCOL>
 __device__ __forceinline__ void dq_tile(const DqStage & S, uint nloc0, uint mloc0, float acc[DQNP][4]) {
     #pragma unroll 1
@@ -1645,6 +1666,8 @@ __device__ __forceinline__ void dq_tile(const DqStage & S, uint nloc0, uint mloc
 
 extern "C" __global__ void __launch_bounds__(DQPT, 2) k_moe_down_q(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * A = (float *)__b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
     const MoeGemmArgs & a = *(const MoeGemmArgs *)__b5;
     __shared__ DqStage S;
 
@@ -1666,7 +1689,8 @@ extern "C" __global__ void __launch_bounds__(DQPT, 2) k_moe_down_q(void * __b0, 
 
     for (uint k0 = 0; k0 < a.K; k0 += DQKC) {
         dqstage_w(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, k0, a.K);
-        dqstage_x(S, tid, A + a.x_off, a.K, k0, live, perm, as0);
+        if (a.pad != 0) pstage_xq2<DQNC, DQPT>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+        else dqstage_x(S, tid, A + a.x_off, a.K, k0, live, perm, as0);
         __syncthreads();
         if (mloc0 < live) {
             const uint g = cgroups(live);
@@ -1674,6 +1698,92 @@ extern "C" __global__ void __launch_bounds__(DQPT, 2) k_moe_down_q(void * __b0, 
             else if (g == 3) dq_tile<3>(S, nloc0, mloc0, acc);
             else if (g == 2) dq_tile<2>(S, nloc0, mloc0, acc);
             else dq_tile<1>(S, nloc0, mloc0, acc);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < DQNP; i++) {
+        const uint col = row0 + nloc0 + DQNQ * i;
+        if (col >= a.nrows) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const uint m = mloc0 + DQMQ * j;
+            if (m < cnt) A[a.out_off + (ulong) (as0 + m) * a.ldo + col] = acc[i][j];
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------- k_moe_down_q10
+// 64-assignment MoE down GEMM (128 output rows x 64 assignments, 256 threads = 8 waves, 13.5 KiB LDS
+// sharing b.tiles_gu with k_moe_gemm_q10 when T >= 384). Single-pass int2 LDS loads (ds_read_b64).
+template <int NCOL>
+__device__ __forceinline__ void dq10_tile(const PfStage10 & S, uint nloc0, uint mloc0, float acc[DQNP][4]) {
+    #pragma unroll 1
+    for (int blk = 0; blk < PBLK; blk++) {
+        int is[DQNP][NCOL];
+        #pragma unroll
+        for (int i = 0; i < DQNP; i++) for (int j = 0; j < NCOL; j++) is[i][j] = 0;
+        #pragma unroll 1
+        for (int st = 0; st < 4; st++) {
+            const uint ks = blk * 4 + st;
+            int2 av[NCOL];
+            #pragma unroll
+            for (int j = 0; j < NCOL; j++) av[j] = S.a[ks * PC10 + mloc0 + DQMQ * j];
+            #pragma unroll
+            for (int i = 0; i < DQNP; i++) {
+                const int2 wv = S.w[ks * PNROW + nloc0 + DQNQ * i];
+                #pragma unroll
+                for (int j = 0; j < NCOL; j++)
+                    is[i][j] = sdot4i(wv.x, av[j].x, sdot4i(wv.y, av[j].y, is[i][j]));
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < DQNP; i++) {
+            const float wd = S.wd[blk * PNROW + nloc0 + DQNQ * i];
+            #pragma unroll
+            for (int j = 0; j < NCOL; j++) acc[i][j] += (float) is[i][j] * wd * S.xd[blk * PC10 + mloc0 + DQMQ * j];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(PT10, 2) k_moe_down_q10(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const signed char * Q = (const signed char *) __b3;
+    const float * QS = (const float *) __b4;
+    const MoeGemmArgs & a = *(const MoeGemmArgs *) __b5;
+    __shared__ PfStage10 S;
+
+    const uint ntiles = as_type<uint>(A[a.ntiles_off]);
+    if (blockIdx.y >= ntiles) return;
+    const uint * tl = (const uint *) (A + a.tiles_off) + blockIdx.y * 4;
+    const uint e = tl[0], as0 = tl[1], cnt = tl[2];
+    const uint * perm = a.gather ? (const uint *) (A + a.perm_off) : nullptr;
+    const uint tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const uint nq = lane % DQNQ, mq = lane / DQNQ;
+    const uint nloc0 = (wave & 3) * (DQNQ * DQNP) + nq;    // 32 rows/wave x 4 waves = 128 rows per half
+    const uint mloc0 = (wave >> 2) * 32 + mq;              // 32 of the 64 columns
+    const uint row0 = blockIdx.x * PNROW;
+    const uchar * ebase = (const uchar *) (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const uint live = cnt < PC10 ? cnt : PC10;
+
+    float acc[DQNP][4];
+    #pragma unroll
+    for (int i = 0; i < DQNP; i++) for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+
+    for (uint k0 = 0; k0 < a.K; k0 += PKC8) {
+        pstage_w2<PT10>(S, tid, ebase, row0, a.nrows, a.row_bytes, a.wtype, PNROW, 0, k0, a.K);
+        if (a.pad != 0) pstage_xq2<PC10, PT10>(S, tid, Q, QS, a.K, k0, live, perm, as0);
+        else pstage_xf2<PC10, PT10>(S, tid, A + a.x_off, a.K, k0, a.K, live, perm, as0);
+        __syncthreads();
+        if (mloc0 < live) {
+            const uint h0 = (wave >> 2) * 32;
+            const uint livh = live > h0 ? (live - h0 < 32 ? live - h0 : 32) : 0;
+            const uint g = cgroups(livh);
+            if (g >= 4) dq10_tile<4>(S, nloc0, mloc0, acc);
+            else if (g == 3) dq10_tile<3>(S, nloc0, mloc0, acc);
+            else if (g == 2) dq10_tile<2>(S, nloc0, mloc0, acc);
+            else dq10_tile<1>(S, nloc0, mloc0, acc);
         }
         __syncthreads();
     }
