@@ -109,13 +109,27 @@ impl Engine {
     /// decode loop controllers: g = D.cat[j] (fp16 matvec on the mix kernel's normalized copies), then gain/forget apply
     /// with the RMSNorm fused into the last threadgroup of each controller
     /// `mix`: fuse this layer's FFN mix into the controller matvec (see `mv_post_mix`)
-    pub(super) fn ctrl_dec(&self, e: &Enc, jobs: &[CtrlJob], mix: Option<&MixJob>) {
+    pub(super) fn ctrl_dec(&self, e: &Enc, ip: usize, slot: usize, jobs: &[CtrlJob], mix: Option<&MixJob>) {
         let ar = self.ar;
-        let segs: Vec<Seg> = jobs.iter().map(|j| {
-            let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
+        let ctrls: Vec<usize> = jobs.iter().map(|j| ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap()).collect();
+        for (j, &c) in jobs.iter().zip(&ctrls) {
+            self.apply_qualia_ctrl_scale(e, ip, slot, c, j.m_off, ar.cat[c] + E as u32, 0, 1);
+        }
+        let segs: Vec<Seg> = jobs.iter().zip(&ctrls).map(|(j, &c)| {
             Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
         }).collect();
         self.mv_post_mix(e, C_CTRLD, &segs, MvArgs::default(), mix);
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        let in_cd = self.in_cd_tail.get();
+        for (j, &c) in jobs.iter().zip(&ctrls) {
+            self.apply_qualia_ctrl_bias(e, ip, slot, c, j.out_off, 0, 1, 0);
+            self.eval_qualia_ctrl_probe(e, ip, slot, c, j.out_off, 0, 1);
+            if !in_cd {
+                if c == 3 { self.record_probe_tap(e, "ctrl_g", exec, j.out_off, 64); }
+                let cname = ["ctrl_g0", "ctrl_g1", "ctrl_g2", "ctrl_g3"][c];
+                self.record_probe_tap(e, cname, exec, j.out_off, 64);
+            }
+        }
         let mut a = CtrlArgs { n_c: jobs.len() as u32, ..Default::default() };
         for (i, j) in jobs.iter().enumerate() { a.job[i] = *j; }
         self.go(e, C_CTRLA, "k_ctrl_apply_f16", &a, (E / 32, jobs.len(), 1), 256);
@@ -275,6 +289,7 @@ impl Engine {
             } else {
                 self.output_logits(e, cur, &blocks, ar.logits);
             }
+            self.apply_qualia_logits(e, ar.logits, 0, 1);
         }
         if logits && argmax {
             let nparts = 128u32;
@@ -335,7 +350,9 @@ impl Engine {
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
+        self.in_cd_tail.set(true);
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        self.in_cd_tail.set(false);
         self.output_mix(&cx.e, early, &st, self.ar.fout2);
         self.cs_bak(&cx.e, seq, 1);
     }
@@ -359,7 +376,9 @@ impl Engine {
         // (sets mode to 0 or 1 without touching `qualia_think_bits`, safe inside an active prefill CB).
         self.prepare_qualia_think_span(seq, pos, 1);
         let saved = self.done.replace(0);
+        self.in_cd_tail.set(true);
         for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, dv); }
+        self.in_cd_tail.set(false);
         self.done.set(saved);
         self.qualia_think_mode.set(saved_tmode);
         self.qualia_think_mask.set(saved_tmask);
@@ -478,18 +497,36 @@ impl Engine {
                 cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
                                   forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
             }
-            self.ctrl_dec(e, &cj, None);
+            self.ctrl_dec(e, ip, slot, &cj, None);
             xin = ar.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
             self.mix(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)]);
             xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
         }
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
+        let in_cd = self.in_cd_tail.get();
+        if !in_cd { self.record_probe_tap(e, "mix_in", exec, xin[0], E); }
+        if l.swa {
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], 0, 1, 0);
+        } else {
+            for j in 0..3 {
+                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], 0, 1, 0);
+            }
+        }
         // ---- fused projections (one dispatch)
         let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
                             Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
         self.mv(e, C_QKV, &segs);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, 0, 1, 0);
+        if !in_cd {
+            self.record_probe_tap(e, "q", exec, ar.q, NH * HD);
+            self.record_probe_tap(e, "k", exec, ar.k, NKV * HD);
+            self.record_probe_tap(e, "v", exec, ar.v, NKV * HD);
+            self.record_probe_tap(e, "gate", exec, ar.gate, NH * HD);
+            self.record_probe_tap(e, "sink", exec, ar.sink, NH);
+        }
         // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
         let (kb, vb, kcap) = self.kv_slot(slot);
         let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
@@ -717,7 +754,10 @@ impl Engine {
         so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
         self.mv(e, C_WO, &[so]);
+        self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), 0, 1);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), 0, 1, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], Arena::vec(mid), 0, 1);
+        if !in_cd { self.record_probe_tap(e, "res_post_attn", exec, Arena::vec(mid), E); }
         if block_start { blocks.push(cur); }
         // ---- FFN input: depth mix (+ control) -> normalized
         let mut st = blocks.clone(); st.push(mid);
@@ -730,20 +770,31 @@ impl Engine {
             let job = CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
                                 forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 };
             if fuse {
-                self.ctrl_dec(e, &[job], Some(&jf));
+                self.ctrl_dec(e, ip, slot, &[job], Some(&jf));
             } else {
                 self.mix(e, C_MIXF, &[jf]);
-                self.ctrl_dec(e, &[job], None);
+                self.ctrl_dec(e, ip, slot, &[job], None);
             }
             (ar.finc, None)
         } else {
             let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
             if fuse { (ar.fin, Some(jf)) } else { self.mix(e, C_MIXF, &[jf]); (ar.fin, None) }
         };
-        // ---- router with fused top-k (last threadgroup)
+        // ---- router with fused top-k (split only when RouterLogit/RouteSoft/probe/scores active)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
-        let rpost = MvArgs { post: 1, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
+        let split_router = self.qualia_needs_split_router(ip, slot);
+        let rpost = MvArgs { post: (!split_router) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post_mix(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, mixf.as_ref());
+        if split_router {
+            self.eval_qualia_route_soft(e, ip, slot, ar.rlog, 0, 1);
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, ar.rlog, 0, 1, 0);
+            if !in_cd {
+                self.record_route_logits(e, exec, ar.rlog);
+                self.record_probe_tap(e, "rlog", exec, ar.rlog, NEXP);
+            }
+            self.run_topk_strided(e, ar.rlog, l.exp_bias, sel, 0, 1);
+        }
+        if !in_cd { self.record_probe_tap(e, "sel", exec, sel, 2 * TOPK); }
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let ma = MoeArgs {
@@ -775,7 +826,10 @@ impl Engine {
             let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
+        self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), 0, 1);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x_off, Arena::vec(out), 0, 1);
+        if !in_cd { self.record_probe_tap(e, "res_post_ffn", exec, Arena::vec(out), E); }
         self.last_out.set(out); self.last_mid.set(mid);
         out
     }

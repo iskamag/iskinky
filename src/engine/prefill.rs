@@ -166,12 +166,19 @@ impl Engine {
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token
     /// jobs: (controller index c, u_off, m_off, out_off, norm weight)
-    pub(super) fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
+    pub(super) fn ctrl_b(&self, e: &Enc, ip: usize, slot: usize, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
         let b = self.ba.get();
+        for &(c, _, m, _, _) in jobs {
+            self.apply_qualia_ctrl_scale(e, ip, slot, c, m, b.cat_m[c], E as u32, t);
+        }
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
             w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
         let down: Vec<GSeg> = jobs.iter().map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, b.cat_u[c], b.cat_m[c], b.ctrlg[c])).collect();
         self.gemm(e, C_CTRLD, &down, t);
+        for &(c, _, _, _, _) in jobs {
+            self.apply_qualia_ctrl_bias(e, ip, slot, c, b.ctrlg[c], 64, t, 0);
+            self.eval_qualia_ctrl_probe(e, ip, slot, c, b.ctrlg[c], 64, t);
+        }
         let mut gf = Vec::new();
         for &(c, _, _, _, _) in jobs {
             gf.push(pb(lw.gain[c], E as u32, 64, b.ctrlg[c], 0, b.gain_o[c]));
@@ -329,6 +336,7 @@ impl Engine {
             } else {
                 self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
+            self.apply_qualia_logits(&e, ar.logits, 0, 1);
             if argmax {
                 let nparts = 128u32;
                 let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
@@ -364,7 +372,7 @@ impl Engine {
             for j in 0..4 { jm.ncopy[j][0] = b.cat_m[j] as i32; }
             self.mix_t(e, C_MIXA, &[ja, jm], t);
             let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
-            self.ctrl_b(e, lw, &jobs, t, &[]);
+            self.ctrl_b(e, ip, slot, lw, &jobs, t, &[]);
             xin = b.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
@@ -372,11 +380,19 @@ impl Engine {
             self.mix_t(e, C_MIXA, &[ja], t);
             xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
         }
+        if l.swa {
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], es, t, 0);
+        } else {
+            for j in 0..3 {
+                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], es, t, 0);
+            }
+        }
         // ---- projections (one batched GEMM over all segments)
         let mut segs = vec![Self::gseg(&l.wq, xin[0], b.q), Self::gseg(&l.wgate, xin[0], b.gate), Self::gseg(&l.wrel, xin[0], b.rel),
                             Self::gseg(&l.wsink, xin[0], b.sink), Self::gseg(&l.wk, xin[1], b.k), Self::gseg(&l.wv, xin[2], b.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::gseg(kp, xin[1], b.kdyn)); segs.push(Self::gseg(vp, xin[2], b.vdyn)); }
         self.gemm(e, C_QKV, &segs, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, b.gate, (NH * HD) as u32, t, 0);
         // ---- K/V conv + cache write, Q/R prep
         // Paged mode writes every layer's K/V rows through its page table (both kinds). The dense path
         // keeps the sliding-window scratch: window history in the arena, the chunk's own keys after it,
@@ -464,7 +480,9 @@ impl Engine {
         self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, t, 1), 256);
         let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.eval_qualia_res_probe(e, ip, slot, false, vo(mid), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], vo(mid), es, t);
         if block_start { blocks.push(cur); }
         // ---- FFN input
         let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(mid));
@@ -472,7 +490,7 @@ impl Engine {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             jf.ncopy[0][0] = b.cat_u[3] as i32;
             self.mix_t(e, C_MIXF, &[jf], t);
-            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
+            self.ctrl_b(e, ip, slot, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
             b.finc
         } else {
             let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
@@ -483,6 +501,8 @@ impl Engine {
         let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es, in_off: x, out_off: b.rlog,
                         ldo: NEXP as u32, wsrc: 1, ..Default::default() };
         self.gemm(e, C_ROUTER, &[rs], t);
+        self.eval_qualia_route_soft(e, ip, slot, b.rlog, NEXP as u32, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, b.rlog, NEXP as u32, t, 0);
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let tile = 32usize;
@@ -552,7 +572,9 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, t, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.eval_qualia_res_probe(e, ip, slot, true, vo(out), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x, vo(out), es, t);
         out
     }
 
@@ -829,6 +851,7 @@ impl Engine {
             } else {
                 self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
             }
+            self.apply_qualia_logits(&e, ar.logits, 0, 1);
             if capture_multi_logits {
                 let bd = self.batched.borrow();
                 let d = bd.as_ref().unwrap();
@@ -883,13 +906,20 @@ impl Engine {
             for j in 0..4 { jm.ncopy[j][0] = b.cat_m[j] as i32; }
             self.mix_t(e, C_MIXA, &[ja, jm], t);
             let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
-            self.ctrl_b(e, lw, &jobs, t, &[]);
+            self.ctrl_b(e, ip, slot, lw, &jobs, t, &[]);
             xin = b.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
             let ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
             self.mix_t(e, C_MIXA, &[ja], t);
             xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
+        }
+        if l.swa {
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], es, t, 0);
+        } else {
+            for j in 0..3 {
+                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], es, t, 0);
+            }
         }
 
         // ---- QKV projections (one batched GEMM across all T packed tokens)
@@ -903,6 +933,7 @@ impl Engine {
             segs.push(Self::gseg(vp, xin[2], b.vdyn));
         }
         self.gemm(e, C_QKV, &segs, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, b.gate, (NH * HD) as u32, t, 0);
 
         // ---- Packed K/V prep + K/V state update + packed paged attention
         let kind = if l.swa { 0 } else { 1 };
@@ -1001,7 +1032,9 @@ impl Engine {
         };
         self.go(e, C_WOPOST, "k_packed_state_upd", &su_wo, (E / 256, n_segs, 1), 256);
         e.unbind(8);
+        self.eval_qualia_res_probe(e, ip, slot, false, vo(mid), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], vo(mid), es, t);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input + router + MoE experts (100% token-local across all T packed tokens)
@@ -1011,7 +1044,7 @@ impl Engine {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             jf.ncopy[0][0] = b.cat_u[3] as i32;
             self.mix_t(e, C_MIXF, &[jf], t);
-            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
+            self.ctrl_b(e, ip, slot, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
             b.finc
         } else {
             let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
@@ -1023,6 +1056,8 @@ impl Engine {
             in_off: x, out_off: b.rlog, ldo: NEXP as u32, wsrc: 1, ..Default::default()
         };
         self.gemm(e, C_ROUTER, &[rs], t);
+        self.eval_qualia_route_soft(e, ip, slot, b.rlog, NEXP as u32, t);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, b.rlog, NEXP as u32, t, 0);
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let tile = 32usize;
@@ -1104,7 +1139,9 @@ impl Engine {
         };
         self.go(e, C_FFNPOST, "k_packed_state_upd", &su_ffn, (E / 256, n_segs, 1), 256);
         e.unbind(8);
+        self.eval_qualia_res_probe(e, ip, slot, true, vo(out), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x, vo(out), es, t);
         out
     }
 }

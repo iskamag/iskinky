@@ -239,7 +239,9 @@ pub const KERNELS: &[&str] = &[
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
-    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32", "k_attn_paged_kv4_b",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32",
+    "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
+    "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b",
     "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
     "k_verify_kvprep_multi", "k_verify_postconv_multi",
     "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_combine_multi",
@@ -352,6 +354,20 @@ struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
 struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 16], seq_id: [u32; 16], close_toks: [u32; 12] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct TopkStridedArgs { logits_off: u32, bias_off: u32, sel_off: u32, tstride: u32, ntok: u32, wscale: f32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct RouteSoftArgs { rlog_off: u32, param_off: u32, gate_off: u32, tstride: u32, ntok: u32, n_exp: u32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProbeGateArgs { in_off: u32, param_off: u32, gate_off: u32, tstride: u32, ntok: u32, dim: u32, theta: f32, gamma: f32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GatedBiasArgs { out_off: u32, bias_off: u32, gate_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ScaleF32Args { out_off: u32, tstride: u32, ntok: u32, dim: u32, scale: f32, pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LowRankArgs { x_off: u32, a_off: u32, b_off: u32, out_off: u32, tstride: u32, ntok: u32, dim: u32, r: u32, gate_off: u32, has_gate: u32, pad: [u32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LogitBiasArgs { logits_off: u32, tstride: u32, ntok: u32, n_pairs: u32 }
 
 /// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
 struct SpecScratch {
@@ -856,6 +872,79 @@ impl KvSnapshot {
     pub fn payload_len(&self) -> usize { self.kv.len() }
 }
 
+/// Dev-only in-stream activation probe collector (`inkling probe`). `None` in production = 0 overhead.
+pub struct ProbeCollector {
+    pub taps: Vec<String>,
+    pub execs: Vec<usize>,
+    pub stage: Buf,
+    pub step_records: Vec<(String, usize, usize, usize)>, // (tap, exec, stage_float_off, dim)
+    pub cursor: usize,
+    pub captured: std::collections::HashMap<String, Vec<f32>>,
+    pub n_tokens: usize,
+}
+
+impl ProbeCollector {
+    pub fn new(gpu: &Gpu, taps: Vec<String>, execs: Vec<usize>) -> Self {
+        // Max single-step staging: 48 execs * ~12 taps * 3072 floats ~= 7 MiB (dev-only).
+        let cap_floats = (execs.len().max(1) * taps.len().max(1) * (NH * HD + 256)).max(65536);
+        let mut captured = std::collections::HashMap::new();
+        for t in &taps {
+            captured.insert(t.clone(), Vec::new());
+        }
+        Self {
+            taps,
+            execs,
+            stage: gpu.buffer(cap_floats * 4),
+            step_records: Vec::new(),
+            cursor: 0,
+            captured,
+            n_tokens: 0,
+        }
+    }
+
+    #[inline]
+    pub fn wants(&self, tap: &str, exec: usize) -> bool {
+        self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
+    }
+
+    pub fn begin_step(&mut self) {
+        self.step_records.clear();
+        self.cursor = 0;
+    }
+
+    /// Flush all tapped vectors from the completed GPU step into per-tap host arrays in `execs` order.
+    pub fn finish_step(&mut self) {
+        if self.cursor == 0 { return; }
+        let raw = self.stage.read_range::<f32>(0, self.cursor);
+        for tap in &self.taps {
+            let dst = self.captured.get_mut(tap).unwrap();
+            for &ex in &self.execs {
+                if let Some(&(_, _, off, dim)) = self.step_records.iter().find(|r| r.0 == *tap && r.1 == ex) {
+                    dst.extend_from_slice(&raw[off..off + dim]);
+                } else {
+                    // Pad missing tap (e.g. ctrl_g on non-loop exec) with zeros so shape is [n_tok, n_exec, dim].
+                    let dim = probe_tap_dim(tap);
+                    dst.resize(dst.len() + dim, 0.0);
+                }
+            }
+        }
+        self.n_tokens += 1;
+    }
+}
+
+pub fn probe_tap_dim(tap: &str) -> usize {
+    match tap {
+        "res_post_attn" | "res_post_ffn" | "mix_in" => E,
+        "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2" | "ctrl_g3" => 64,
+        "rlog" => NEXP,
+        "sel" => 2 * TOPK,
+        "gate" | "q" => NH * HD,
+        "k" | "v" => NKV * HD,
+        "sink" => NH,
+        _ => E,
+    }
+}
+
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
@@ -889,13 +978,27 @@ pub struct Engine {
     pub dspark: RefCell<Option<crate::dspark::DsparkEngine>>,
     /// device scratch `[4, cap, E]` f32 for capturing DSpark target visits `[5, 23, 41, 48]`
     dspark_taps: RefCell<Option<crate::dspark::DsparkTapBuf>>,
-    /// optional `.qualia` static per-layer residual biases (`--qualia <path>`)
+    /// optional `.qualia` (`QUALIA02`) steering tables (`--qualia <path>`)
     qualia_biases: RefCell<Option<crate::qualia::QualiaBiases>>,
+    qualia_gates: RefCell<Option<crate::qualia::QualiaGates>>,
+    qualia_lowranks: RefCell<Option<crate::qualia::QualiaLowRanks>>,
+    qualia_logits: RefCell<Option<crate::qualia::QualiaLogits>>,
     /// FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; mixed into `model_fingerprint`)
     qualia_fp: std::cell::Cell<u64>,
-    /// Applied `.qualia` ternary weight edits & bias edits (retained for `CpuModel` parity under `--cpu-offload`)
+    /// Applied `.qualia` records retained for `CpuModel` parity under `--cpu-offload`
     qualia_ternary: RefCell<Vec<crate::qualia::TernaryEdit>>,
+    qualia_gains: RefCell<Vec<crate::qualia::GainEdit>>,
     qualia_bias_edits: RefCell<Vec<crate::qualia::BiasEdit>>,
+    qualia_gates_src: RefCell<Vec<crate::qualia::Gate>>,
+    qualia_ctrlscales: RefCell<Vec<crate::qualia::CtrlScale>>,
+    qualia_lowranks_src: RefCell<Vec<crate::qualia::LowRank>>,
+    qualia_logits_src: RefCell<Vec<crate::qualia::LogitBias>>,
+    /// True while encoding `--loop-cd` contrast tail passes (skips `BIAS_FLAG_NO_CD_TAIL` biases)
+    in_cd_tail: std::cell::Cell<bool>,
+    /// Dev-only mechinterp probe collector (`inkling probe`, `None` in production = 0 overhead)
+    pub probe: RefCell<Option<ProbeCollector>>,
+    /// Dev-only router logit capture for `routes --scores` (`None` in production = 0 overhead)
+    pub route_logits_buf: RefCell<Option<Buf>>,
     /// special token IDs for `<|content_thinking|>` gating of `BIAS_FLAG_THINK_ONLY` biases
     pub(crate) tok_think_open: Option<u32>,
     pub(crate) tok_think_close: Vec<u32>,
@@ -1321,7 +1424,14 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qualia_biases: RefCell::new(None), qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_bias_edits: RefCell::new(Vec::new()), tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier,
+            qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
+            qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
+            qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
+            qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
+            qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
+            probe: RefCell::new(None), route_logits_buf: RefCell::new(None),
+            tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
