@@ -30,6 +30,13 @@ PROMPTS_4 = [
     "Derive the closed-form solution for a damped harmonic oscillator in the underdamped regime.",
 ]
 
+PROMPTS_8 = PROMPTS_4 + [
+    "Summarize the differences between B-trees and LSM-trees for write-heavy storage engines.",
+    "Write a Python function that computes the longest increasing subsequence in O(n log n) time.",
+    "Explain how braided river channels form and migrate across alluvial plains.",
+    "Compare TCP Cubic and BBR congestion control under high bandwidth-delay product links.",
+]
+
 ECHO_PROMPT = (
     "Refactor this Rust struct by renaming `RingBuffer` to `LockFreeRing` while keeping every method body identical:\n"
     "pub struct RingBuffer<T> { buf: Vec<T>, head: usize, tail: usize, mask: usize }\n"
@@ -115,6 +122,7 @@ def main():
         ("b1_echo_sam_t07",     args.dspark, ["-b", "1", "--temp", "0.7", "--seed", "42", "--dspark-n", "5"], [ECHO_PROMPT]),
         ("b4_batch_greedy",     None,        ["-b", "4", "--greedy"],                          PROMPTS_4),
         ("b4_swarm_dspark_t07", args.dspark, ["-b", "4", "--temp", "0.7", "--seed", "42", "--dspark-n", "5"], PROMPTS_4),
+        ("b8_batch_greedy",     None,        ["-b", "8", "--greedy"],                          PROMPTS_8),
     ]
 
     print(f"[bench-std] bin={args.bin} model={os.path.basename(args.model)} qualia={os.path.basename(qualia) if qualia else 'none'} ctx={args.ctx} n={args.n} runs={args.runs}")

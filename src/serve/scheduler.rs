@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
-use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_NT};
+use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_MAX_NT};
 use crate::ikv::{IkvCartridge, IkvHeader};
 use crate::metal::CmdBuf;
 use crate::paged::{INVALID, KV_BLK};
@@ -224,12 +224,12 @@ impl<'a> Drop for PagedBatchEngine<'a> {
 
 impl<'a> PagedBatchEngine<'a> {
     /// Create a new multi-stream scheduler on a paged `Engine`.
-    /// `max_batch` is clamped to `1..=eng.streams.min(MVB_NT)`.
+    /// `max_batch` is clamped to `1..=eng.streams.min(MVB_MAX_NT)`.
     pub fn new(eng: &'a Engine, max_batch: usize) -> PagedBatchEngine<'a> {
         assert!(eng.paged_decode(), "PagedBatchEngine requires a paged Engine (LoadOpts.page_budget or INK_PAGED_KV=1)");
         assert!(!eng.tier_on(), "PagedBatchEngine cannot combine with the single-stream disk tier");
         eng.assert_nope("PagedBatchEngine");
-        let mb = max_batch.clamp(1, eng.streams.min(MVB_NT));
+        let mb = max_batch.clamp(1, eng.streams.min(MVB_MAX_NT));
         let (swa_cap, full_cap) = {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().unwrap();
@@ -2514,6 +2514,14 @@ impl<'a> PagedBatchEngine<'a> {
         let samps: Vec<BatchSample> = dec_idx.iter().map(|&i| self.active[i].sample).collect();
         self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
         let toks = self.eng.read_compact_tokens(items.len());
+        if self.eng.dspark_enabled() {
+            for (b, &(slot, prev_pos)) in items.iter().enumerate() {
+                if self.eng.dspark_is_synced(slot, prev_pos) {
+                    self.eng.dspark_inject_taps_slice(slot, prev_pos, b, 1);
+                    self.eng.dspark_note_plain_step(slot);
+                }
+            }
+        }
 
         let mut ev = StepEvent {
             did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: items.len(),
@@ -2644,42 +2652,107 @@ impl<'a> PagedBatchEngine<'a> {
         let mut ds_indices: Vec<usize> = Vec::with_capacity(b);
         let mut ds_reqs: Vec<(usize, usize, u32, usize, f32, u64)> = Vec::with_capacity(b);
         let mut rem_budget = extra_budget;
-        let mut rem_elig = elig_cnt;
+        let mut sam_total = 0usize;
 
-        // Pass 1 (CPU, ~2 us): resolve zero-cost DualSAM hits & queue all DSpark-synced streams for ONE batched draft pass!
+        // Pass 1 (CPU, ~2 us): prioritize zero-cost DualSAM hits across all streams first!
+        // Verbatim SAM hits (n >= 8) have 0 ms draft overhead and ~90% acceptance, so they
+        // always win ROI even at B = 4..=7.
         for (i, &ai) in dec_idx.iter().enumerate() {
             if !eligible[i] || rem_budget == 0 { continue; }
-            let a = &self.active[ai];
-            let slot = a.slot;
-            let pos = a.n_past;
-            let s = a.sample;
-            let last_tok = *a.output.last().expect("decoding stream must have pending token");
-            let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let share = rem_budget.div_ceil(rem_elig).min(max_ds[i]);
-            rem_elig -= 1;
-
-            if let Some((_, toks)) = self.propose_sam(ai, 8, share) {
+            let cap = rem_budget.min(max_ds[i]);
+            if let Some((_, toks)) = self.propose_sam(ai, 8, cap) {
                 rem_budget = rem_budget.saturating_sub(toks.len());
+                sam_total += toks.len();
                 raw_drafts[i] = (toks, None);
-                continue;
-            }
-            if self.eng.dspark_is_synced(slot, pos) {
-                let k_cap = share.min(self.eng.dspark_max_draft());
-                if k_cap >= 1 {
-                    rem_budget = rem_budget.saturating_sub(k_cap);
-                    ds_indices.push(i);
-                    ds_reqs.push((slot, pos, last_tok, k_cap, s.temp, seed));
-                }
-            } else if self.spec.max_draft > 0 {
-                let k = self.spec.max_draft.min(share);
+            } else if self.spec.max_draft > 0 && !self.eng.dspark_is_synced(self.active[ai].slot, self.active[ai].n_past) {
+                let k = self.spec.max_draft.min(cap);
                 if let Some((_, toks)) = self.propose_sam(ai, self.spec.min_ngram, k) {
                     rem_budget = rem_budget.saturating_sub(toks.len());
+                    sam_total += toks.len();
                     raw_drafts[i] = (toks, None);
                 }
             }
         }
 
-        // Pass 2 (GPU, 1x weight read across all DSpark streams!): batched multi-stream DSpark drafting!
+        // Pass 2: ROI-gated asymmetric convex water-filling for DSpark streams!
+        // Allocate remaining draft slots greedily to whichever stream yields the highest marginal
+        // expected token `p_i^(k_i + 1)`, and gate entry against plain B-stream decode throughput
+        // `B / T_plain(B)` when no DualSAM hits already amortize the verify pass.
+        if rem_budget > 0 && self.eng.dspark_enabled() {
+            // Measured RX 6800 latencies (ms) for plain B-stream decode and T-token Dual-Row verify.
+            const PLAIN_MS: [f32; 9] = [0.0, 15.8, 20.1, 24.0, 27.5, 31.5, 34.4, 37.2, 40.0];
+            const VER_MS: [f32; 9] = [0.0, 16.1, 22.3, 24.5, 26.5, 30.5, 33.0, 36.0, 38.0];
+            let ds_max = self.eng.dspark_max_draft();
+            let mut ds_k = vec![0usize; b];
+            let mut ds_p = vec![0.0f32; b];
+            let mut ds_cap = vec![0usize; b];
+            let mut any_stoch = false;
+            for (i, &ai) in dec_idx.iter().enumerate() {
+                if !eligible[i] || !raw_drafts[i].0.is_empty() { continue; }
+                let a = &self.active[ai];
+                if self.eng.dspark_is_synced(a.slot, a.n_past) {
+                    let cap = max_ds[i].min(ds_max);
+                    if cap >= 1 {
+                        ds_cap[i] = cap;
+                        ds_p[i] = self.eng.dspark_acc_ema(a.slot).clamp(0.15, 0.96);
+                        if a.sample.temp > 0.0 { any_stoch = true; }
+                    }
+                }
+            }
+            let plain_tps = (b as f32) / PLAIN_MS[b.min(8)];
+            // Measured verify-round overhead above pure `T`-token target verify:
+            // DSpark batched draft (~3.5 ms) + tap inject + stochastic logits D2H/rejection (~4.3 ms).
+            let draft_overhead = if sam_total > 0 {
+                3.5 + if any_stoch { 2.5 } else { 0.5 }
+            } else {
+                4.0 + if any_stoch { 3.8 } else { 0.8 }
+            };
+            // Start from baseline tokens (`B + expected SAM accepted`).
+            let mut exp_tok = (b as f32) + (sam_total as f32) * 0.85;
+            let mut total_t = b + sam_total;
+            let mut best_k = vec![0usize; b];
+            let mut best_tps = if sam_total > 0 {
+                exp_tok / (VER_MS[total_t.min(8)] + if any_stoch { 1.5 } else { 0.3 })
+            } else {
+                plain_tps
+            };
+            let mut cur_k = vec![0usize; b];
+            let mut cur_pow: Vec<f32> = ds_p.clone();
+            for _ in 0..rem_budget {
+                // Pick stream with largest marginal expected token gain `p_i^(k_i + 1)`.
+                let mut pick = None;
+                let mut pick_gain = 0.0f32;
+                for i in 0..b {
+                    if cur_k[i] < ds_cap[i] && cur_pow[i] > pick_gain {
+                        pick_gain = cur_pow[i];
+                        pick = Some(i);
+                    }
+                }
+                let Some(i) = pick else { break };
+                cur_k[i] += 1;
+                exp_tok += pick_gain;
+                cur_pow[i] *= ds_p[i];
+                total_t += 1;
+                let cand_tps = exp_tok / (VER_MS[total_t.min(8)] + draft_overhead);
+                if cand_tps > best_tps {
+                    best_tps = cand_tps;
+                    best_k.copy_from_slice(&cur_k);
+                }
+            }
+            for (i, &ai) in dec_idx.iter().enumerate() {
+                if best_k[i] >= 1 {
+                    let a = &self.active[ai];
+                    let last_tok = *a.output.last().expect("decoding stream must have pending token");
+                    let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    ds_indices.push(i);
+                    ds_reqs.push((a.slot, a.n_past, last_tok, best_k[i], a.sample.temp, seed));
+                    ds_k[i] = best_k[i];
+                }
+            }
+            let _ = ds_k;
+        }
+
+        // Pass 3 (GPU, 1x weight read across all DSpark streams!): batched multi-stream DSpark drafting!
         if !ds_reqs.is_empty() {
             let ds_out = self.eng.dspark_draft_block_multi(&ds_reqs);
             for (idx, res) in ds_indices.into_iter().zip(ds_out) {

@@ -1037,6 +1037,13 @@ __device__ __forceinline__ uint mvb_seq(uint map, uint t) {
     return v ? (v - 1u) : t;
 }
 
+__device__ __forceinline__ uint mvb_seq8(uint map_lo, uint map_hi, uint t) {
+    const uint v = (t < 4u)
+        ? ((map_lo >> (t * 8u)) & 0xFFu)
+        : ((map_hi >> ((t - 4u) * 8u)) & 0xFFu);
+    return v ? (v - 1u) : t;
+}
+
 // ------------------------------------------------------------------------------------------------
 // segmented matvec over T tokens: body of k_mv with the token loop inside the block loop
 extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
@@ -1306,7 +1313,7 @@ __device__ __forceinline__ void k_mv_q8_b_impl(void * __b0, void * __b1, void * 
             const float y = simd_sum(acc[t]);
             if (lane == 0) {
                 float * At = A + (ulong)t * B.tstride;
-                float * CSt = CS + (ulong)mvb_seq(B.pad, t) * B.cs_stride;
+                float * CSt = CS + (ulong)mvb_seq8(B.pad, Q.pad0, t) * B.cs_stride;
                 mv_epilogue(S, row, y, At, CSt, PB);
             }
         }
@@ -1739,104 +1746,107 @@ __device__ __forceinline__ void k_moe_gu_verify_b_impl(void * __b2, void * __b5)
     const signed char * xq_s = (const signed char *)(A + (uint)a.norm_off);
     const float * xd_s = A + (uint)a.ss_off;
 
-    uint tok_id[NT];
-    #pragma unroll
-    for (uint t = 0; t < NT; t++) tok_id[t] = (t < cnt) ? (as[t] / TOPK) : 0u;
-
     const uint ib = lane >> 2, j = (lane & 3u) << 2;
-    float acc0[NT] = {}, acc1[NT] = {};
-    // Gate rows (col0, col0 + 1): load xq/xd ONCE per token across both rows!
-    for (uint b = 0; b < E / 256; b++) {
-        const uint sb = (b << 3) + ib;
-        const uchar * b0 = wg0 + b * 136;
-        const uchar * b1 = wg1 + b * 136;
-        const uint2 h0 = *(const uint2 *)b0;
-        const uint2 h1 = *(const uint2 *)b1;
-        const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
-        const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
-        const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
-        const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
-        const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
-        const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
-        uint u0, u1;
-        __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
-        __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
-        const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
-        const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
-        const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
-        const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
+    for (uint t0 = 0; t0 < cnt; t0 += NT) {
+        const uint c_rem = min((uint)NT, cnt - t0);
+        uint tok_id[NT];
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) tok_id[t] = (t < c_rem) ? (as[t0 + t] / TOPK) : 0u;
+
+        float acc0[NT] = {}, acc1[NT] = {};
+        // Gate rows (col0, col0 + 1): load xq/xd ONCE per token across both rows!
+        for (uint b = 0; b < E / 256; b++) {
+            const uint sb = (b << 3) + ib;
+            const uchar * b0 = wg0 + b * 136;
+            const uchar * b1 = wg1 + b * 136;
+            const uint2 h0 = *(const uint2 *)b0;
+            const uint2 h1 = *(const uint2 *)b1;
+            const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
+            const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
+            const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
+            const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
+            const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
+            uint u0, u1;
+            __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
+            __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
+            const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
+            const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
+            const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
+            const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
+            #pragma unroll
+            for (uint t = 0; t < NT; t++) {
+                if (t >= c_rem) break;
+                const uint tok = tok_id[t];
+                const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
+                const int xlo = *(const int *)xb;
+                const int xhi = *(const int *)(xb + 16);
+                const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
+                int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
+                i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
+                int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
+                i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
+                acc0[t] += d0 * xdv * (float)i0;
+                acc1[t] += d1 * xdv * (float)i1;
+            }
+        }
+        float gt0[NT], gt1[NT];
         #pragma unroll
         for (uint t = 0; t < NT; t++) {
-            if (t >= cnt) break;
-            const uint tok = tok_id[t];
-            const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
-            const int xlo = *(const int *)xb;
-            const int xhi = *(const int *)(xb + 16);
-            const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
-            int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
-            i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
-            int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
-            i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
-            acc0[t] += d0 * xdv * (float)i0;
-            acc1[t] += d1 * xdv * (float)i1;
+            if (t < c_rem) {
+                gt0[t] = simd_sum(acc0[t]);
+                gt1[t] = simd_sum(acc1[t]);
+            }
+            acc0[t] = 0.0f;
+            acc1[t] = 0.0f;
         }
-    }
-    float gt0[NT], gt1[NT];
-    #pragma unroll
-    for (uint t = 0; t < NT; t++) {
-        if (t < cnt) {
-            gt0[t] = simd_sum(acc0[t]);
-            gt1[t] = simd_sum(acc1[t]);
+        // Up rows (FF + col0, FF + col0 + 1)
+        for (uint b = 0; b < E / 256; b++) {
+            const uint sb = (b << 3) + ib;
+            const uchar * b0 = wu0 + b * 136;
+            const uchar * b1 = wu1 + b * 136;
+            const uint2 h0 = *(const uint2 *)b0;
+            const uint2 h1 = *(const uint2 *)b1;
+            const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
+            const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
+            const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
+            const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
+            const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
+            const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
+            uint u0, u1;
+            __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
+            __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
+            const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
+            const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
+            const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
+            const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
+            #pragma unroll
+            for (uint t = 0; t < NT; t++) {
+                if (t >= c_rem) break;
+                const uint tok = tok_id[t];
+                const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
+                const int xlo = *(const int *)xb;
+                const int xhi = *(const int *)(xb + 16);
+                const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
+                int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
+                i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
+                int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
+                i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
+                acc0[t] += d0 * xdv * (float)i0;
+                acc1[t] += d1 * xdv * (float)i1;
+            }
         }
-        acc0[t] = 0.0f;
-        acc1[t] = 0.0f;
-    }
-    // Up rows (FF + col0, FF + col0 + 1)
-    for (uint b = 0; b < E / 256; b++) {
-        const uint sb = (b << 3) + ib;
-        const uchar * b0 = wu0 + b * 136;
-        const uchar * b1 = wu1 + b * 136;
-        const uint2 h0 = *(const uint2 *)b0;
-        const uint2 h1 = *(const uint2 *)b1;
-        const uint sl0 = (h0.y >> (8 * (ib >> 1))) & 0xFFu;
-        const uint sl1 = (h1.y >> (8 * (ib >> 1))) & 0xFFu;
-        const int ls0 = (int)(((sl0 >> (4 * (ib & 1))) & 0xFu) | (((h0.x >> (16 + 2 * ib)) & 3u) << 4));
-        const int ls1 = (int)(((sl1 >> (4 * (ib & 1))) & 0xFu) | (((h1.x >> (16 + 2 * ib)) & 3u) << 4));
-        const float d0 = (float)as_type<h16>((ushort)(h0.x & 0xFFFFu)) * (float)(ls0 - 32);
-        const float d1 = (float)as_type<h16>((ushort)(h1.x & 0xFFFFu)) * (float)(ls1 - 32);
-        uint u0, u1;
-        __builtin_memcpy(&u0, b0 + 8 + 4 * lane, 4);
-        __builtin_memcpy(&u1, b1 + 8 + 4 * lane, 4);
-        const int w0lo = iq4_lut16((int)(u0 & 0x0F0F0F0Fu));
-        const int w0hi = iq4_lut16((int)((u0 >> 4) & 0x0F0F0F0Fu));
-        const int w1lo = iq4_lut16((int)(u1 & 0x0F0F0F0Fu));
-        const int w1hi = iq4_lut16((int)((u1 >> 4) & 0x0F0F0F0Fu));
         #pragma unroll
         for (uint t = 0; t < NT; t++) {
-            if (t >= cnt) break;
-            const uint tok = tok_id[t];
-            const signed char * xb = xq_s + (ulong)tok * XQ_MAX + (sb << 5) + j;
-            const int xlo = *(const int *)xb;
-            const int xhi = *(const int *)(xb + 16);
-            const float xdv = xd_s[tok * (XQ_MAX / 32) + sb];
-            int i0 = __builtin_amdgcn_sdot4(w0lo, xlo, 0, false);
-            i0 = __builtin_amdgcn_sdot4(w0hi, xhi, i0, false);
-            int i1 = __builtin_amdgcn_sdot4(w1lo, xlo, 0, false);
-            i1 = __builtin_amdgcn_sdot4(w1hi, xhi, i1, false);
-            acc0[t] += d0 * xdv * (float)i0;
-            acc1[t] += d1 * xdv * (float)i1;
-        }
-    }
-    #pragma unroll
-    for (uint t = 0; t < NT; t++) {
-        if (t >= cnt) break;
-        const float up0 = simd_sum(acc0[t]);
-        const float up1 = simd_sum(acc1[t]);
-        if (lane == 0) {
-            const uint id = as[t];
-            float * dst = A + a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + col0;
-            dst[0] = situ(gt0[t], up0, a);
-            dst[1] = situ(gt1[t], up1, a);
+            if (t >= c_rem) break;
+            const float up0 = simd_sum(acc0[t]);
+            const float up1 = simd_sum(acc1[t]);
+            if (lane == 0) {
+                const uint id = as[t0 + t];
+                float * dst = A + a.act_off + (id / TOPK) * B.tstride + (id % TOPK) * FF + col0;
+                dst[0] = situ(gt0[t], up0, a);
+                dst[1] = situ(gt1[t], up1, a);
+            }
         }
     }
 }
@@ -1893,54 +1903,56 @@ __device__ __forceinline__ void k_moe_down_verify_b_impl(void * __b2, void * __b
 
     const signed char * xq_all = (const signed char *)(A + (uint)a.norm_off);
     const float * xd_all = A + (uint)a.ss_off;
-    uint ids[NT];
-    float wks[NT];
-    #pragma unroll
-    for (uint t = 0; t < NT; t++) {
-        if (t < cnt) {
-            const uint id = as[t];
-            ids[t] = id;
-            wks[t] = A[(ulong)(id / TOPK) * B.tstride + a.sel_off + TOPK + (id % TOPK)];
-        } else {
-            ids[t] = 0u;
-            wks[t] = 0.0f;
-        }
-    }
-
     const ulong base = (ulong(a.dn_hi) << 32 | a.dn_lo) + (ulong)e * a.dn_expert_bytes;
-    #pragma unroll
-    for (uint r = 0; r < 4; r++) {
-        const uint row = row0 + r;
-        const uchar * rp = (const uchar *)base + (ulong)row * a.dn_row_bytes;
-        float acc[NT] = {};
-        for (uint b = lane; b < (FF / 32); b += 32) {
-            const uchar * bq = rp + b * 18;
-            const float wd = (float)*(const h16 *)bq;
-            int wlo[4], whi[4];
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
-                wlo[i] = iq4_lut16((int)(u & 0x0F0F0F0Fu));
-                whi[i] = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
+    for (uint t0 = 0; t0 < cnt; t0 += NT) {
+        const uint c_rem = min((uint)NT, cnt - t0);
+        uint ids[NT];
+        float wks[NT];
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) {
+            if (t < c_rem) {
+                const uint id = as[t0 + t];
+                ids[t] = id;
+                wks[t] = A[(ulong)(id / TOPK) * B.tstride + a.sel_off + TOPK + (id % TOPK)];
+            } else {
+                ids[t] = 0u;
+                wks[t] = 0.0f;
             }
-            #pragma unroll
-            for (uint t = 0; t < NT; t++) {
-                if (t >= cnt) break;
-                const uint id = ids[t];
-                const signed char * xb = xq_all + (ulong)id * FF + (b << 5);
-                int isum = 0;
+        }
+        #pragma unroll
+        for (uint r = 0; r < 4; r++) {
+            const uint row = row0 + r;
+            const uchar * rp = (const uchar *)base + (ulong)row * a.dn_row_bytes;
+            float acc[NT] = {};
+            for (uint b = lane; b < (FF / 32); b += 32) {
+                const uchar * bq = rp + b * 18;
+                const float wd = (float)*(const h16 *)bq;
+                int wlo[4], whi[4];
                 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    isum = __builtin_amdgcn_sdot4(wlo[i], *(const int *)(xb + 4 * i), isum, false);
-                    isum = __builtin_amdgcn_sdot4(whi[i], *(const int *)(xb + 16 + 4 * i), isum, false);
+                    uint u; __builtin_memcpy(&u, bq + 2 + 4 * i, 4);
+                    wlo[i] = iq4_lut16((int)(u & 0x0F0F0F0Fu));
+                    whi[i] = iq4_lut16((int)((u >> 4) & 0x0F0F0F0Fu));
                 }
-                acc[t] += wd * xd_all[(ulong)id * (FF / 32) + b] * (float)isum;
+                #pragma unroll
+                for (uint t = 0; t < NT; t++) {
+                    if (t >= c_rem) break;
+                    const uint id = ids[t];
+                    const signed char * xb = xq_all + (ulong)id * FF + (b << 5);
+                    int isum = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        isum = __builtin_amdgcn_sdot4(wlo[i], *(const int *)(xb + 4 * i), isum, false);
+                        isum = __builtin_amdgcn_sdot4(whi[i], *(const int *)(xb + 16 + 4 * i), isum, false);
+                    }
+                    acc[t] += wd * xd_all[(ulong)id * (FF / 32) + b] * (float)isum;
+                }
             }
-        }
-        for (uint t = 0; t < cnt; t++) {
-            const float y = simd_sum(acc[t]);
-            if (lane == 0) {
-                A[a.out_off + (ulong)ids[t] * E + row] = wks[t] * y;
+            for (uint t = 0; t < c_rem; t++) {
+                const float y = simd_sum(acc[t]);
+                if (lane == 0) {
+                    A[a.out_off + (ulong)ids[t] * E + row] = wks[t] * y;
+                }
             }
         }
     }

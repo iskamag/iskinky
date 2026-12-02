@@ -1472,9 +1472,9 @@ impl Engine {
                 let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
                 let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
                 let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, kvb0).end as usize * 4;
-                let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
+                let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2;
                 let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
-                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * 4 + 4) * 4;
+                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * (4 + E) + 65536) * 4;
                 // Reserve lazy SpecScratch headroom (per-stream cs_pre + hist + cs_l0) so first
                 // --spec-loop / multi-stream verify round never OOMs an auto-sized page pool.
                 let spec_scratch_bytes = (streams * N_SLOT * NCH * 3
