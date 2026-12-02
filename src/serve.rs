@@ -4201,7 +4201,7 @@ fn handle_http_conn(
             "max" => "xhigh",
             _ => "high",
         };
-        let max_out = max_ctx.min(16384);
+        let max_out = max_ctx;
         let in_mods = if cfg.vision.is_some() { "[\"text\",\"image\"]" } else { "[\"text\"]" };
         let body = format!(
             "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_model_len\":{max_ctx},\"max_output_tokens\":{max_out},\"capabilities\":{{\"reasoning_efforts\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_effort\":{}}},\"supported_reasoning_levels\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_level\":{},\"interleaved\":{{\"field\":\"reasoning_content\"}},\"modalities\":{{\"input\":{in_mods},\"output\":[\"text\"]}}}}]}}\n",

@@ -190,20 +190,72 @@ extern "C" __global__ void k_copy_f32(void * __b0, void * __b1, void * __b2, voi
     if (i < a.n) dst[a.dst_off + i] = src[a.src_off + i];
 }
 
+struct ThinkUpdArgs {
+    uint ntok, tok_open, n_close, pad;
+    uint tok_idx[16];
+    uint seq_id[16];
+    uint close_toks[12];
+};
+
+// GPU-stream-ordered `<|content_thinking|>` state update (pipeline-safe under 2-step greedy/sampled decode).
+// Reads TOKS[tok_idx[b]] on the GPU stream after any preceding argmax/sample write, updates state[seq_id[b]],
+// and writes the resulting bitmask into bits[0] for `k_add_bias_f32` (mode=2).
+// Grid = (1, 1, 1), block = 32. Slot 5 = ThinkUpdArgs, 6 = TOKS (i32*), 8 = state (uint*), 9 = bits (uint*).
+extern "C" __global__ void k_think_upd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                       void * __b6, void * __b7, void * __b8, void * __b9) {
+    const ThinkUpdArgs & a = *(const ThinkUpdArgs *) __b5;
+    const uint * TOKS = (const uint *) __b6;
+    uint * state = (uint *) __b8;
+    uint * bits = (uint *) __b9;
+    if (threadIdx.x == 0) {
+        uint mask = 0u;
+        for (uint b = 0u; b < a.ntok; ++b) {
+            uint tok = TOKS[a.tok_idx[b]];
+            uint seq = a.seq_id[b];
+            uint st = state[seq];
+            if (tok == a.tok_open) {
+                st = 1u;
+            } else {
+                for (uint c = 0u; c < a.n_close; ++c) {
+                    if (tok == a.close_toks[c]) { st = 0u; break; }
+                }
+            }
+            state[seq] = st;
+            if (st) mask |= (1u << b);
+        }
+        bits[0] = mask;
+    }
+}
+
 struct AddBiasArgs {
-    uint out_off, bias_off, tstride, ntok, dim, pad0, pad1, pad2;
+    uint out_off, bias_off, tstride, ntok, dim, mask_lo, mask_hi, mode_off;
 };
 
 // Static `.qualia` residual bias injection: A[t * tstride + out_off + i] += B[bias_off + i].
-// Grid = ((dim + 255) / 256, ntok, 1), block = 256. Slot 2 = A (f32), 5 = AddBiasArgs, 8 = B (f32).
+// mode = mode_off & 3:
+//   0 = unconditional (all t < ntok)
+//   1 = 64-bit inline mask in (mask_lo, mask_hi) indexed by gt = t + (mode_off >> 2)
+//   2 = uint32_t bitset in __b9 indexed by gt = t + (mode_off >> 2)
+// Grid = ((dim + 255) / 256, ntok, 1), block = 256. Slot 2 = A (f32), 5 = AddBiasArgs, 8 = B (f32), 9 = optional bitset.
 extern "C" __global__ void k_add_bias_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
-                                          void * __b6, void * __b7, void * __b8) {
+                                          void * __b6, void * __b7, void * __b8, void * __b9) {
     float * A = (float *) __b2;
     const AddBiasArgs & a = *(const AddBiasArgs *) __b5;
     const float * B = (const float *) __b8;
     const uint i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint t = blockIdx.y;
     if (i < a.dim && t < a.ntok) {
+        const uint mode = a.mode_off & 3u;
+        if (mode != 0u) {
+            const uint gt = t + (a.mode_off >> 2);
+            if (mode == 1u) {
+                uint word = (gt < 32u) ? a.mask_lo : a.mask_hi;
+                if (((word >> (gt & 31u)) & 1u) == 0u) return;
+            } else {
+                const uint * bits = (const uint *) __b9;
+                if (((bits[gt >> 5] >> (gt & 31u)) & 1u) == 0u) return;
+            }
+        }
         A[(ulong) t * a.tstride + a.out_off + i] += B[a.bias_off + i];
     }
 }
