@@ -2279,11 +2279,7 @@ impl<'a> PagedBatchEngine<'a> {
                             };
                             spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
                         } else {
-                            let sam_verbatim = if s.temp <= 0.0 {
-                                self.propose_sam(ai, 8, max_d).map(|(_, toks)| toks)
-                            } else {
-                                None
-                            };
+                            let sam_verbatim = self.propose_sam(ai, 8, max_d).map(|(_, toks)| toks);
                             let (drafts, draft_dists) = if let Some(toks) = sam_verbatim {
                                 (toks, None)
                             } else if self.eng.dspark_is_synced(slot, pos) {
@@ -2681,12 +2677,10 @@ impl<'a> PagedBatchEngine<'a> {
             let share = rem_budget.div_ceil(rem_elig).min(max_ds[i]);
             rem_elig -= 1;
 
-            if s.temp <= 0.0 {
-                if let Some((_, toks)) = self.propose_sam(ai, 8, share) {
-                    rem_budget = rem_budget.saturating_sub(toks.len());
-                    raw_drafts[i] = (toks, None);
-                    continue;
-                }
+            if let Some((_, toks)) = self.propose_sam(ai, 8, share) {
+                rem_budget = rem_budget.saturating_sub(toks.len());
+                raw_drafts[i] = (toks, None);
+                continue;
             }
             if self.eng.dspark_is_synced(slot, pos) {
                 let k_cap = share.min(self.eng.dspark_max_draft());
