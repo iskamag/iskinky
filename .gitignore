@@ -31,7 +31,15 @@ hip/prefillbench/pb_peak
 
 # local dev scratch
 __pycache__/
+.rocprofv3/
 /ab*.sh
 hip/gemmtest/paged
 hip/gemmtest/paged_kv8
 hip/gemmtest/iq4_kv8
+
+# large binary blobs (weights, tensors, checkpoints)
+*.gguf
+*.pt
+*.npz
+*.npy
+*.safetensors

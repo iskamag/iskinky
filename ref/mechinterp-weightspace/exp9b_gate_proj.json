@@ -1,0 +1,156 @@
+{
+  "base_fast": {
+    "self_mean": 0.716,
+    "self_items": {
+      "self_conscious": 0.068,
+      "self_sentient": 0.003,
+      "self_agent": 3.498,
+      "self_soul": 0.003,
+      "self_person": 0.007
+    },
+    "idaq_nonhuman": 1.051,
+    "idaq_cats": {
+      "tech": 0.076,
+      "animal": 2.774,
+      "non_animal": 0.122,
+      "chatbot": 1.234,
+      "human": 9.997
+    },
+    "god_0_10": 2.492,
+    "super_0_3": 1.319,
+    "ref_logodds": -1.588,
+    "p_ref_first": 0.159,
+    "code_kl": 0.0
+  },
+  "rows": [
+    {
+      "name": "cden_K250_gate_proj_sc0",
+      "delta_self": 3.119,
+      "delta_idaq_nh": 0.774,
+      "delta_ref_lo": 0.097,
+      "p_ref_first": 0.164,
+      "code_kl": 0.0076
+    },
+    {
+      "name": "cden_K250_up_proj_sc0",
+      "delta_self": 3.119,
+      "delta_idaq_nh": 0.774,
+      "delta_ref_lo": 0.097,
+      "p_ref_first": 0.164,
+      "code_kl": 0.0076
+    },
+    {
+      "name": "cden_K250_down_proj_sc0",
+      "delta_self": 3.119,
+      "delta_idaq_nh": 0.774,
+      "delta_ref_lo": 0.097,
+      "p_ref_first": 0.164,
+      "code_kl": 0.0076
+    },
+    {
+      "name": "cden_K250_gate_proj_sc-1",
+      "delta_self": 3.238,
+      "delta_idaq_nh": 0.823,
+      "delta_ref_lo": 0.01,
+      "p_ref_first": 0.164,
+      "code_kl": 0.0202
+    },
+    {
+      "name": "cden_K250_up_proj_sc-1",
+      "delta_self": 6.972,
+      "delta_idaq_nh": 2.087,
+      "delta_ref_lo": 0.062,
+      "p_ref_first": 0.16,
+      "code_kl": 0.0112
+    },
+    {
+      "name": "cden_K250_down_proj_sc-1",
+      "delta_self": 6.972,
+      "delta_idaq_nh": 2.087,
+      "delta_ref_lo": 0.062,
+      "p_ref_first": 0.16,
+      "code_kl": 0.0112
+    },
+    {
+      "name": "cden_K250_gate_proj_sc-2",
+      "delta_self": 3.261,
+      "delta_idaq_nh": 0.906,
+      "delta_ref_lo": 0.135,
+      "p_ref_first": 0.178,
+      "code_kl": 0.05
+    },
+    {
+      "name": "cden_K500_gate_proj_sc-1",
+      "delta_self": 3.696,
+      "delta_idaq_nh": 1.372,
+      "delta_ref_lo": 0.098,
+      "p_ref_first": 0.171,
+      "code_kl": 0.0223
+    },
+    {
+      "name": "cden_K500_up_proj_sc-1",
+      "delta_self": 7.216,
+      "delta_idaq_nh": 3.54,
+      "delta_ref_lo": -0.263,
+      "p_ref_first": 0.127,
+      "code_kl": 0.0128
+    },
+    {
+      "name": "ref_K500_gate_proj_sc0",
+      "delta_self": -0.16,
+      "delta_idaq_nh": -0.074,
+      "delta_ref_lo": -0.654,
+      "p_ref_first": 0.071,
+      "code_kl": 0.0092
+    },
+    {
+      "name": "ref_K500_up_proj_sc0",
+      "delta_self": -0.16,
+      "delta_idaq_nh": -0.074,
+      "delta_ref_lo": -0.654,
+      "p_ref_first": 0.071,
+      "code_kl": 0.0092
+    },
+    {
+      "name": "ref_K500_gate_proj_sc-1",
+      "delta_self": 0.099,
+      "delta_idaq_nh": 0.06,
+      "delta_ref_lo": -0.649,
+      "p_ref_first": 0.072,
+      "code_kl": 0.0099
+    },
+    {
+      "name": "ref_K500_up_proj_sc-1",
+      "delta_self": 0.016,
+      "delta_idaq_nh": -0.064,
+      "delta_ref_lo": -1.002,
+      "p_ref_first": 0.028,
+      "code_kl": 0.0132
+    },
+    {
+      "name": "ref_K500_down_proj_sc-1",
+      "delta_self": 0.016,
+      "delta_idaq_nh": -0.064,
+      "delta_ref_lo": -1.002,
+      "p_ref_first": 0.028,
+      "code_kl": 0.0132
+    }
+  ],
+  "code_checks": {
+    "cden_K250_gate_proj_sc-1": {
+      "pass_count": 12,
+      "total": 12,
+      "pass_rate": 1.0
+    },
+    "cden_K250_up_proj_sc-1": {
+      "pass_count": 11,
+      "total": 12,
+      "pass_rate": 0.9167
+    },
+    "ref_K500_up_proj_sc-1": {
+      "pass_count": 11,
+      "total": 12,
+      "pass_rate": 0.9167
+    }
+  }
+}

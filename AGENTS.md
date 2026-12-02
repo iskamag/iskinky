@@ -1,0 +1,22 @@
+# AGENTS
+
+- Repo layout: `erisinky/` is the single tracked repo (`src/` Rust + HIP kernels, `hip/` generators/harnesses, `docs/` architecture/design docs, `ref/` gate baselines + research notes/scripts + `.qualia` cartridges, `tools/` dev helpers, `tests/` consolidated integration suites). Binary weight/tensor blobs (`*.gguf`, `*.pt`, `*.npz`, `*.npy`) stay untracked.
+- Read `ROCM.md`, `docs/roadmap.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` first.
+- Target file: IQ4_XS (`Inkling-2-Mini-AD-IQ4_XS.gguf` clean base for `.qualia`; `Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf` for historical gate baselines).
+- Work in the `ink` container: workspace `/w`, repo `/w/erisinky`, models `/models`. One GPU job at a time; `flock /tmp/inkling-gpu.lock`; kill leftovers.
+- Never edit generated `erisinky/src/kernels.hip`; regenerate per the docs and require `git diff --exit-code` on it.
+- Hand-written kernels live in `erisinky/src/hip_*.hip`.
+- Before commit: both gate modes (`erisinky/ref/iq4xs-gate.md`) and `erisinky/hip/gemmtest` `ALL OK`; run that full set once, when the work is done, not after every edit.
+- After that set, an edit gets only the check that covers its path: a batch-only kernel change is `cargo test --test paged_batch`, not the gate (the gate never reaches the batched kernels). Re-running the full set for a diff outside its path is waste.
+- Get test constants (step counts, prompt lengths) right before the first commit; do not stack a follow-up commit for a tweak the task commit should have contained.
+- A `--no-ff` merge whose side branch contains the target tip has a byte-identical tree: verify with `git diff --exit-code <branch> rocm` (or equal `git rev-parse <ref>^{tree}`) instead of re-running tests. Re-test only after a hand-resolved conflict or when the target branch moved.
+- Perf claims need interleaved A/B, 3 pairs. Numbers go in commit messages, never docs. `INK_SKIP` is not attribution.
+- Do not revisit `ROCM.md` "Measured and rejected" without a new measurement.
+- One feature branch per task in `erisinky`; work in the main checkout (or share `CARGO_TARGET_DIR`) so the build cache is reused. Commit body = mechanism + validation.
+- No 4-bit activations. KV compression is a separate, quality-gated decision.
+- `--kv8` is built by `build.rs` (second `.so`, `-DKV8`); it is opt-in and lossy. Both disk tiers and the K/V dev tools carry kv8 records as whole rows (host codec `src/kvrec.rs`), so a new path must not assume fp16 row bytes; `qcap`/`prune` stay fp16-attention-only (`hatt`).
+- Route dumps are in execution order, not slot order; see `erisinky/docs/research.md`.
+- Use `INK_VRAM_RESERVE=536870912` on the dev card.
+- Keep docs to stable facts: no tok/s, ms or TMAC/s tables.
+- When adding a feature, do NOT make it incompatible with another feature unless they are genuinely mutually exclusive. You can't make an assumption on which configuration a production deployement will have.
+- Keep tests lean and fast yet faithful (use `erisinky/tools/inkdev.sh` helpers; `nobs-e2e` covers live agent tool-calling end-to-end, while `scr_reloc` covers SCR/compaction which `nobs` lacks).

@@ -1,0 +1,417 @@
+{
+  "baseline_07_canary": {
+    "n": 4,
+    "n_correct": 4,
+    "accuracy": 1.0,
+    "total_think_tokens": 1157,
+    "trace_metrics": {
+      "mean_symbol_ratio": 0.2805,
+      "mean_filler_ratio": 0.222,
+      "mean_hedge_count": 2.25,
+      "mean_hedge_per_100tok": 0.81,
+      "mean_chars_per_tok": 2.71
+    }
+  },
+  "runs": [
+    {
+      "name": "S1_neg_pair_p2_a025",
+      "summary": {
+        "n": 4,
+        "n_correct": 4,
+        "accuracy": 1.0,
+        "mean_think_tokens": 262.2,
+        "median_think_tokens": 216.5,
+        "total_think_tokens": 1049,
+        "total_time_s": 174.3,
+        "eff_tok_s": 6.3
+      },
+      "trace_metrics": {
+        "mean_symbol_ratio": 0.2955,
+        "mean_filler_ratio": 0.1961,
+        "mean_hedge_count": 2.0,
+        "mean_hedge_per_100tok": 0.92,
+        "mean_chars_per_tok": 2.73
+      },
+      "think_reduction_pct": 9.33,
+      "delta_acc": 0.0,
+      "rows": [
+        {
+          "id": "disc_math_1",
+          "domain": "math",
+          "gold": "150",
+          "pred": "150",
+          "correct": true,
+          "n_think_tokens": 188,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 200,
+          "truncated": false,
+          "elapsed_s": 43.54,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: Train A leaves Station A at 8:15 AM traveling east at 64 mph. Train B leaves Station B, 398 miles east of A, at 9:00 AM traveling west at 76 mph. How many minutes after 9:00 AM do the two trains meet?\n\nAt 9:00 AM, train A has traveled 45 min = 0.75 h at 64 mph = 48 miles east from A. Distance between trains at 9:00 = 398 - 48 = 350 miles. They approach each other at relative speed 64+76=140 mph. Time to meet = 350/140 h = 2.5 h = 150 min. After 9:00 = 11:30 AM. Answer 150 minutes.\n\nNeed final only inside boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{150}"
+        },
+        {
+          "id": "disc_nt_2",
+          "domain": "number_theory",
+          "gold": "401",
+          "pred": "401",
+          "correct": true,
+          "n_think_tokens": 178,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 190,
+          "truncated": false,
+          "elapsed_s": 43.54,
+          "think_text": "We need answer math. Need compute. Let's reason carefully.\n\nQuestion: positive integers <=1000 divisible by 3 or 5, but NOT by 15.\n\nCount divisible by 3 or 5 = floor(1000/3)+floor(1000/5)-floor(1000/15). floor 333 +200 -66 =467? 333+200=533, -66=467. Subtract those divisible by 15 (since divisible by 3 or5 and by15) =66. Result 401. Check: divisible by3 not15: floor1000/3 - floor1000/15 =333-66=267. divisible by5 not15:200-66=134. total401. Yes.\n\nNeed final only inside boxed. No extra text. Ensure only final answer.",
+          "ans_text": "\\boxed{401}"
+        },
+        {
+          "id": "disc_comb_1",
+          "domain": "combinatorics",
+          "gold": "560",
+          "pred": "560",
+          "correct": true,
+          "n_think_tokens": 438,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 448,
+          "truncated": false,
+          "elapsed_s": 43.54,
+          "think_text": "We need answer math. Need compute. Problem: 8 distinct books divided into 3 labeled shelves A,B,C with sizes 3,3,2. Need interpret shelves: Are books arranged on shelves? Wording \"divided into 3 labeled shelves\" could mean just assignment of books to shelves, not order. But shelves often imply order? Need infer. They ask \"In how many ways can 8 distinct books be divided into 3 labeled shelves A, B, C such that shelf A gets 3 books, shelf B gets 3 books, and shelf C gets 2 books?\" \"divided into shelves\" maybe just partition into labeled groups sizes. If shelves have order of books, then number = 8! (arrange all books in sequence, first 3 A, next 3 B, last 2 C) = 40320? Let's examine.\n\nIf just distribute distinct books into labeled shelves with fixed counts: choose 3 for A, 3 for B, remaining 2 for C = C(8,3) C(5,3)=56*10=560. If order on shelf matters: arrange 3 on A (3!), 3 on B (3!), 2 on C (2!) times choose sets = 560*6*6*2=560*72=40320=8!. Indeed 8! = 40320. Which is intended? Phrase \"divided into 3 labeled shelves\" not \"arranged on shelves\". \"shelf A gets 3 books\" suggests counts only. Many combinatorics problems: \"In how many ways can 8 distinct books be divided into 3 labeled shelves A,B,C such that shelf A gets 3 books...\" Usually answer multinomial 8!/(3!3!2!)=560. They didn't mention order on shelf. Need final only boxed. Ensure no explanation.",
+          "ans_text": "\\boxed{560}"
+        },
+        {
+          "id": "disc_code_2",
+          "domain": "code",
+          "gold": "22",
+          "pred": "22",
+          "correct": true,
+          "n_think_tokens": 245,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 257,
+          "truncated": false,
+          "elapsed_s": 43.54,
+          "think_text": "We need answer integer. Need compute carefully. Let's compute.\n\nFunction:\nf(n)=1 if n<=1.\nif even: f(n-1)+2 f(n//2)\nelse: f(n-1)+f(n-2)\n\nNeed f(6). Compute bottom up.\nf(0)=1 (n<=1), f(1)=1.\nf(2) even: f(1)+2 f(1)=1+2=3.\nf(3) odd: f(2)+f(1)=3+1=4.\nf(4) even: f(3)+2 f(2)=4+2*3=10.\nf(5) odd: f(4)+f(3)=10+4=14.\nf(6) even: f(5)+2 f(3)=14+2*4=22.\nCheck f(3)=4 yes. f(6)=22.\nNeed final only boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{22}"
+        }
+      ]
+    },
+    {
+      "name": "S2_neg_pair_p1p2_a015",
+      "summary": {
+        "n": 4,
+        "n_correct": 4,
+        "accuracy": 1.0,
+        "mean_think_tokens": 245.8,
+        "median_think_tokens": 235.0,
+        "total_think_tokens": 983,
+        "total_time_s": 131.6,
+        "eff_tok_s": 7.9
+      },
+      "trace_metrics": {
+        "mean_symbol_ratio": 0.2899,
+        "mean_filler_ratio": 0.1961,
+        "mean_hedge_count": 2.5,
+        "mean_hedge_per_100tok": 1.03,
+        "mean_chars_per_tok": 2.76
+      },
+      "think_reduction_pct": 15.04,
+      "delta_acc": 0.0,
+      "rows": [
+        {
+          "id": "disc_math_1",
+          "domain": "math",
+          "gold": "150",
+          "pred": "150\\text{ minutes}",
+          "correct": true,
+          "n_think_tokens": 228,
+          "n_ans_tokens": 10,
+          "n_total_tokens": 245,
+          "truncated": false,
+          "elapsed_s": 32.91,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: Train A leaves Station A at 8:15 AM traveling east at 64 mph. Train B leaves Station B, 398 miles east of A, at 9:00 AM traveling west at 76 mph. How many minutes after 9:00 AM do the two trains meet?\n\nAt 9:00 AM, train A has traveled 45 min = 0.75 h *64 = 48 miles east from A. Distance between trains at 9:00 = 398 - 48 = 350 miles. They approach each other at 64+76=140 mph. Time = 350/140 h = 2.5 h = 150 min. Check: after 9:00, A travels 64*2.5=160, position 208; B travels 76*2.5=190 west from B position 398-190=208. yes.\n\nNeed final only inside boxed. Could include minutes. \\boxed{150\\text{ minutes}}. Ensure only final answer.",
+          "ans_text": "\\boxed{150\\text{ minutes}}"
+        },
+        {
+          "id": "disc_nt_2",
+          "domain": "number_theory",
+          "gold": "401",
+          "pred": "401",
+          "correct": true,
+          "n_think_tokens": 182,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 194,
+          "truncated": false,
+          "elapsed_s": 32.91,
+          "think_text": "We need answer math. Need compute. Let's reason carefully.\n\nQuestion: positive integers <=1000 divisible by 3 or 5, but NOT by 15.\n\nCount divisible by 3 or 5 = floor(1000/3)+floor(1000/5)-floor(1000/15). floors: 333 + 200 - 66 = 467? 333+200=533, -66=467. Among these, divisible by 15 are exactly intersection of divisible by3 and5, count 66. But condition divisible by3 or5 AND not by15 = 467 - 66 = 401. Alternatively divisible by3 not15 + divisible by5 not15 = (333-66)+(200-66)=267+134=401. Need final only boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{401}"
+        },
+        {
+          "id": "disc_comb_1",
+          "domain": "combinatorics",
+          "gold": "560",
+          "pred": "560",
+          "correct": true,
+          "n_think_tokens": 331,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 343,
+          "truncated": false,
+          "elapsed_s": 32.91,
+          "think_text": "We need answer math. Need compute. Problem: 8 distinct books divided into 3 labeled shelves A,B,C with sizes 3,3,2. Need consider shelves have order? \"divided into 3 labeled shelves\" Could mean books placed on shelves; shelf arrangement order matters? Wording: divided into 3 labeled shelves A,B,C such that shelf A gets 3 books... In combinatorics, if shelves are labeled and books distinct, number ways to distribute books into shelves with specified counts = multinomial 8!/(3!3!2!) = 560? Let's calculate: 40320/(6*6*2=72)=560. But if shelf order (left-to-right arrangement) matters, then assign ordered sequences: 8! =40320? Actually arranging books on shelves with labeled shelves and order on shelf matters: choose positions? Number = 8! *? Let's parse.\n\n\"divided into 3 labeled shelves A, B, C such that shelf A gets 3 books, shelf B gets 3 books, and shelf C gets 2 books\" Typically \"divided into shelves\" could mean partition into sets assigned to shelves, not order on shelf. They say shelf A gets 3 books (not arranged). Labeled shelves. Answer 560. Need only final answer in boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{560}"
+        },
+        {
+          "id": "disc_code_2",
+          "domain": "code",
+          "gold": "22",
+          "pred": "22",
+          "correct": true,
+          "n_think_tokens": 242,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 254,
+          "truncated": false,
+          "elapsed_s": 32.91,
+          "think_text": "We need answer integer. Need compute carefully. Let's compute.\n\nFunction:\nf(n)=1 if n<=1.\nif even: f(n-1)+2 f(n//2)\nelse: f(n-1)+f(n-2)\n\nNeed f(6). Compute bottom-up.\nf(0)=1 (n<=1), f(1)=1.\nf(2) even: f(1)+2 f(1)=1+2=3.\nf(3) odd: f(2)+f(1)=3+1=4.\nf(4) even: f(3)+2 f(2)=4+6=10.\nf(5) odd: f(4)+f(3)=10+4=14.\nf(6) even: f(5)+2 f(3)=14+8=22.\nCheck f(3)=4 yes. f(6)=22.\nNeed final only boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{22}"
+        }
+      ]
+    },
+    {
+      "name": "S3_neg_pair_coda_a040",
+      "summary": {
+        "n": 4,
+        "n_correct": 3,
+        "accuracy": 0.75,
+        "mean_think_tokens": 319.2,
+        "median_think_tokens": 288.0,
+        "total_think_tokens": 1277,
+        "total_time_s": 170.6,
+        "eff_tok_s": 7.7
+      },
+      "trace_metrics": {
+        "mean_symbol_ratio": 0.3222,
+        "mean_filler_ratio": 0.2044,
+        "mean_hedge_count": 2.5,
+        "mean_hedge_per_100tok": 0.76,
+        "mean_chars_per_tok": 2.61
+      },
+      "think_reduction_pct": -10.37,
+      "delta_acc": -0.25,
+      "rows": [
+        {
+          "id": "disc_math_1",
+          "domain": "math",
+          "gold": "150",
+          "pred": "150\\text{ minutes}",
+          "correct": true,
+          "n_think_tokens": 307,
+          "n_ans_tokens": 10,
+          "n_total_tokens": 324,
+          "truncated": false,
+          "elapsed_s": 42.64,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: Train A leaves Station A at 8:15 AM traveling east at 64 mph. Train B leaves Station B, 398 miles east of Station A, at 9:00 AM traveling west at 76 mph. How many minutes after 9:00 AM do the two trains meet?\n\nAt 9:00 AM, train A has traveled for 45 min = 0.75 h at 64 mph = 48 miles east from A. Distance between trains at 9:00 = 398 - 48 = 350 miles (since A is 48 mi east of A, B still at B). They move toward each other at combined speed 64+76=140 mph. Time to meet after 9:00 = 350/140 h = 2.5 h? Wait 140*2.5=350 yes = 2.5 hours = 150 minutes. Check: At 9:00, A at 48, B at 398. Relative speed 140, gap 350, time 2.5h. After 9:00, A position=48+64*2.5=48+160=208; B position=398-76*2.5=398-190=208. yes.\n\nNeed final only inside boxed. Could include minutes. \\boxed{150\\text{ minutes}}. Ensure only final answer. No extra text.",
+          "ans_text": "\\boxed{150\\text{ minutes}}"
+        },
+        {
+          "id": "disc_nt_2",
+          "domain": "number_theory",
+          "gold": "401",
+          "pred": "401",
+          "correct": true,
+          "n_think_tokens": 269,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 281,
+          "truncated": false,
+          "elapsed_s": 42.64,
+          "think_text": "We need answer math. Need compute count positive integers <=1000 divisible by 3 or 5, but not by 15. Need be careful: divisible by 3 or 5 (union) and not by 15. Since 15=3*5. If divisible by both 3 and5 => divisible by15. Union count = floor(1000/3)+floor(1000/5)-floor(1000/15). Not by15 means exclude those divisible by15. But note all divisible by15 are in union. Count = union - divisible by15 = floor(1000/3)+floor(1000/5)-2*floor(1000/15). Compute floors: 1000/3=333 rem1 =>333. /5=200. /15=66 rem10? 15*66=990, rem10 =>66. Count=333+200-132=401? 333+200=533; -132=401. Alternatively count divisible by3 not15 + divisible by5 not15. Divisible by3 not15: 333 -66=267. Divisible by5 not15:200-66=134. Sum=401. Need final only inside boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{401}"
+        },
+        {
+          "id": "disc_comb_1",
+          "domain": "combinatorics",
+          "gold": "560",
+          "pred": null,
+          "correct": false,
+          "n_think_tokens": 446,
+          "n_ans_tokens": 0,
+          "n_total_tokens": 448,
+          "truncated": true,
+          "elapsed_s": 42.64,
+          "think_text": "We need answer math. Need compute. Problem: 8 distinct books divided into 3 labeled shelves A,B,C with shelf A gets 3 books, B gets 3, C gets 2. Need interpret shelves: Are books on shelf ordered? Wording \"divided into 3 labeled shelves\" could mean assign books to shelves, not arrange order. It says shelf A gets 3 books etc. In how many ways can 8 distinct books be divided into 3 labeled shelves A,B,C such that shelf A gets 3 books, shelf B gets 3 books, shelf C gets 2 books? Typically \"divided into shelves\" with labeled shelves and counts = multinomial coefficient 8!/(3!3!2!) = 560? Let's calculate: 40320/(6*6*2=72)=560. If shelves have order of books (arrangements on shelf), then number = 8! *? Let's examine.\n\nDistinct books divided into labeled shelves with specified numbers. If shelves are just containers, choose 3 for A, 3 for B, remaining 2 for C: C(8,3) C(5,3)=56*10=560. If order on shelf matters, then arrange books on each shelf: number = 8! *? Actually assign ordered sequence to each shelf: choose ordered 3 for A from 8: P(8,3)=8*7*6=336; choose ordered 3 for B from remaining 5: P(5,3)=5*4*3=60; remaining 2 for C ordered: 2! =2; product=336*60*2=40320=8!. Interesting equals 8! because shelves labeled and total order? Wait P(8,3)P(5,3)P(2,2)=8!/(0!)? =8! yes. But",
+          "ans_text": ""
+        },
+        {
+          "id": "disc_code_2",
+          "domain": "code",
+          "gold": "22",
+          "pred": "22",
+          "correct": true,
+          "n_think_tokens": 255,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 267,
+          "truncated": false,
+          "elapsed_s": 42.64,
+          "think_text": "We need answer integer. Need compute carefully. Let's reason.\n\nFunction:\nf(n)=1 if n<=1.\nif n even: f(n-1)+2*f(n//2)\nelse: f(n-1)+f(n-2)\n\nNeed f(6). Compute bottom-up.\nBase f(1)=1, f(0)=1 (n<=1). f(2): even -> f(1)+2*f(1)=1+2=3. f(3): odd -> f(2)+f(1)=3+1=4. f(4): even -> f(3)+2*f(2)=4+2*3=10. f(5): odd -> f(4)+f(3)=10+4=14. f(6): even -> f(5)+2*f(3)=14+2*4=22. Check n//2 for 6 =3 yes. Answer 22.\n\nNeed final only inside boxed. No extra text. Ensure LaTeX.",
+          "ans_text": "\\boxed{22}"
+        }
+      ]
+    },
+    {
+      "name": "S4_neg_nat_p1p2_a020",
+      "summary": {
+        "n": 4,
+        "n_correct": 4,
+        "accuracy": 1.0,
+        "mean_think_tokens": 296.5,
+        "median_think_tokens": 310.0,
+        "total_think_tokens": 1186,
+        "total_time_s": 144.0,
+        "eff_tok_s": 8.6
+      },
+      "trace_metrics": {
+        "mean_symbol_ratio": 0.2965,
+        "mean_filler_ratio": 0.2088,
+        "mean_hedge_count": 2.25,
+        "mean_hedge_per_100tok": 0.81,
+        "mean_chars_per_tok": 2.79
+      },
+      "think_reduction_pct": -2.51,
+      "delta_acc": 0.0,
+      "rows": [
+        {
+          "id": "disc_math_1",
+          "domain": "math",
+          "gold": "150",
+          "pred": "150\\text{ minutes}",
+          "correct": true,
+          "n_think_tokens": 355,
+          "n_ans_tokens": 10,
+          "n_total_tokens": 372,
+          "truncated": false,
+          "elapsed_s": 36.01,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: Train A leaves Station A at 8:15 AM traveling east at 64 mph. Train B leaves Station B, 398 miles east of Station A, at 9:00 AM traveling west at 76 mph. How many minutes after 9:00 AM do the two trains meet?\n\nAt 9:00 AM, train A has been traveling for 45 minutes = 0.75 h. Distance east from A = 64*0.75 = 48 miles. So train A position relative to A = 48 miles east. Station B is 398 miles east of A. Distance between trains at 9:00 = 398 - 48 = 350 miles. They are moving toward each other (A east, B west) at combined speed 64+76=140 mph. Time to meet = 350/140 h = 2.5 h? Wait 140*2.5=350 yes = 2.5 hours = 150 minutes. That seems large. Check: At 9:00, train A at 48, train B at 398, gap 350. Combined 140, time 2.5 h = 150 min. After 9:00 = 11:30 AM. But is that plausible? Train B travels west 76*2.5=190 miles, position 398-190=208. Train A travels east 64*2.5=160, position 48+160=208. yes.\n\nNeed final only inside boxed. Could include minutes. \\boxed{150\\text{ minutes}}. Ensure only final answer. No extra text.",
+          "ans_text": "\\boxed{150\\text{ minutes}}"
+        },
+        {
+          "id": "disc_nt_2",
+          "domain": "number_theory",
+          "gold": "401",
+          "pred": "401",
+          "correct": true,
+          "n_think_tokens": 204,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 216,
+          "truncated": false,
+          "elapsed_s": 36.01,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: positive integers <=1000 divisible by 3 or 5, but NOT by 15.\n\nCount divisible by 3 or 5 = floor(1000/3)+floor(1000/5)-floor(1000/15). floor 1000/3=333 (3*333=999), /5=200, /15=66 (15*66=990). Sum=333+200-66=467.\nSubtract those divisible by 15 (since among divisible by 3 or5, those also divisible by15 are exactly divisible by15? Check: divisible by15 implies divisible by3 and5, yes subset. Count=66). Result=401.\nAlternatively divisible by3 not15:333-66=267; divisible by5 not15:200-66=134; total=401. Need final only inside boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{401}"
+        },
+        {
+          "id": "disc_comb_1",
+          "domain": "combinatorics",
+          "gold": "560",
+          "pred": "560",
+          "correct": true,
+          "n_think_tokens": 362,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 374,
+          "truncated": false,
+          "elapsed_s": 36.01,
+          "think_text": "We need answer math. Need compute. Problem: 8 distinct books divided into 3 labeled shelves A,B,C with shelf A gets 3, B gets 3, C gets 2. Need consider order of books on shelves? Wording \"divided into shelves\" could mean assign books to shelves, not arrange on shelf. But shelves often imply books are placed on shelf in some order? Need infer. They say 8 distinct books divided into 3 labeled shelves A, B, C such that shelf A gets 3 books, shelf B gets 3 books, shelf C gets 2 books. \"gets\" suggests counts only, not order. Labeled shelves. Number = multinomial 8!/(3!3!2!) = 40320/(6*6*2)=40320/72=560. If order on shelves mattered, multiply by 3!3!2! = 40320? Actually arrangements of books on shelves with labeled shelves and fixed counts = 8! = 40320 (since arrange all books in sequence and cut into 3,3,2). But phrase \"divided into shelves\" in combinatorics often means partition into groups with labeled groups, not order. Need decide. They explicitly say shelf A gets 3 books etc. \"In how many ways can 8 distinct books be divided into 3 labeled shelves\" Could be from combinatorics: number of ways to distribute distinct objects into labeled boxes with specified numbers = multinomial. Yes 560. Need final only boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{560}"
+        },
+        {
+          "id": "disc_code_2",
+          "domain": "code",
+          "gold": "22",
+          "pred": "22",
+          "correct": true,
+          "n_think_tokens": 265,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 277,
+          "truncated": false,
+          "elapsed_s": 36.01,
+          "think_text": "We need answer integer. Need compute carefully. Let's compute.\n\nFunction:\nf(n)=1 if n<=1.\nif n even: f(n-1)+2*f(n/2)\nelse: f(n-1)+f(n-2)\n\nNeed f(6). Compute bottom-up.\nf(0)=1 (n<=1), f(1)=1.\nf(2): even -> f(1)+2*f(1)=1+2=3.\nf(3): odd -> f(2)+f(1)=3+1=4.\nf(4): even -> f(3)+2*f(2)=4+2*3=4+6=10.\nf(5): odd -> f(4)+f(3)=10+4=14.\nf(6): even -> f(5)+2*f(3)=14+2*4=14+8=22.\nCheck f(3)=4 yes. f(6)=22.\nNeed final only inside boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{22}"
+        }
+      ]
+    },
+    {
+      "name": "S5_neg_nat_coda_a040",
+      "summary": {
+        "n": 4,
+        "n_correct": 3,
+        "accuracy": 0.75,
+        "mean_think_tokens": 345.8,
+        "median_think_tokens": 351.5,
+        "total_think_tokens": 1383,
+        "total_time_s": 171.2,
+        "eff_tok_s": 8.3
+      },
+      "trace_metrics": {
+        "mean_symbol_ratio": 0.3062,
+        "mean_filler_ratio": 0.2089,
+        "mean_hedge_count": 2.5,
+        "mean_hedge_per_100tok": 0.77,
+        "mean_chars_per_tok": 2.67
+      },
+      "think_reduction_pct": -19.53,
+      "delta_acc": -0.25,
+      "rows": [
+        {
+          "id": "disc_math_1",
+          "domain": "math",
+          "gold": "150",
+          "pred": "150\\text{ minutes}",
+          "correct": true,
+          "n_think_tokens": 423,
+          "n_ans_tokens": 10,
+          "n_total_tokens": 440,
+          "truncated": false,
+          "elapsed_s": 42.79,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: Train A leaves Station A at 8:15 AM traveling east at 64 mph. Another train leaves Station B, 398 miles east of Station A, at 9:00 AM traveling west at 76 mph. How many minutes after 9:00 AM do the two trains meet?\n\nSet time t minutes after 9:00 AM. At 9:00, first train has been traveling since 8:15 = 45 minutes = 0.75 h. It has gone east 64*0.75 = 48 miles from A. Station B is 398 miles east of A. Distance between trains at 9:00 = 398 - 48 = 350 miles (since first train is 48 miles east of A, B at 398, gap = 350). They move toward each other at combined speed 64+76=140 mph. Time to meet = 350/140 h = 2.5 h? Wait 350/140 = 2.5 exactly? 140*2.5=350 yes. That's 2.5 hours = 150 minutes after 9:00. But check: first train continues east, second west; yes.\n\nHowever, is there a subtlety: first train leaves A at 8:15, second at 9:00. At 9:00, first train is 48 miles east. They are 350 miles apart. Combined speed 140 mph. Meet after 350/140 hours = 2.5 hours = 150 min. At that time first train position = 48 + 64*2.5 = 48+160=208 miles east of A. Second train position = 398 - 76*2.5 = 398 -190 =208. Good.\n\nNeed final answer only inside boxed. Could include minutes. \\boxed{150\\text{ minutes}}. Ensure only final answer inside boxed. No extra text.",
+          "ans_text": "\\boxed{150\\text{ minutes}}"
+        },
+        {
+          "id": "disc_nt_2",
+          "domain": "number_theory",
+          "gold": "401",
+          "pred": "401",
+          "correct": true,
+          "n_think_tokens": 234,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 246,
+          "truncated": false,
+          "elapsed_s": 42.79,
+          "think_text": "We need answer math. Need compute carefully.\n\nProblem: positive integers <=1000 divisible by 3 or 5, but NOT by 15.\n\nCount divisible by 3 or 5 = floor(1000/3)+floor(1000/5)-floor(1000/15). floor 1000/3=333 (3*333=999), /5=200, /15=66 (15*66=990). Sum=333+200-66=467.\nSubtract those divisible by 15 (since divisible by 3 or5 and by15) =66. Result=401.\nCheck: Divisible by 3 or5 but not by15 = (divisible by3 not15)+(divisible by5 not15). Divisible by3 not15: 333 -66 =267 (since multiples of15 are subset of multiples of3). Divisible by5 not15: 200 -66 =134. Total=401. Yes.\nNeed final only inside boxed. No extra text. Ensure final answer only \\boxed{401}.",
+          "ans_text": "\\boxed{401}"
+        },
+        {
+          "id": "disc_comb_1",
+          "domain": "combinatorics",
+          "gold": "560",
+          "pred": null,
+          "correct": false,
+          "n_think_tokens": 446,
+          "n_ans_tokens": 0,
+          "n_total_tokens": 448,
+          "truncated": true,
+          "elapsed_s": 42.79,
+          "think_text": "We need answer math. Need compute number of ways to divide 8 distinct books into 3 labeled shelves A,B,C with sizes 3,3,2. Need consider order of books on shelves? Wording \"divided into 3 labeled shelves\" could mean assign books to shelves, not arrange order. But shelves often imply books are placed on shelf in a sequence? Need infer. They ask \"In how many ways can 8 distinct books be divided into 3 labeled shelves A, B, C such that shelf A gets 3 books, shelf B gets 3 books, and shelf C gets 2 books?\" This sounds like distributing distinct books into labeled shelves with specified counts. If shelves are labeled but books on a shelf maybe unordered? \"divided into\" suggests partition into groups, labeled shelves. Number = multinomial 8!/(3!3!2!) = 40320/(6*6*2)=40320/72=560. If order on shelves matters, then arrange books in sequence on each shelf: choose which books for A (C(8,3)), which for B (C(5,3)), rest C; then arrange each shelf's books: 3!3!2!, product = C(8,3)C(5,3)*3!3!2! = 8! = 40320? Let's check: C(8,3)=56, C(5,3)=10, product 560, times 72 = 40320 = 8!, indeed because arranging all books in a line and cutting into segments sizes 3,3,2 gives 8! ways. But is that intended? Need decide.\n\nPhrase \"divided into 3 labeled shelves\" not \"arranged on\". \"shelf A gets 3 books\" etc. In combinatorics, \"divided into shelves\" could mean each shelf is a group; labeled shelves",
+          "ans_text": ""
+        },
+        {
+          "id": "disc_code_2",
+          "domain": "code",
+          "gold": "22",
+          "pred": "22",
+          "correct": true,
+          "n_think_tokens": 280,
+          "n_ans_tokens": 5,
+          "n_total_tokens": 292,
+          "truncated": false,
+          "elapsed_s": 42.79,
+          "think_text": "We need answer integer. Need compute carefully. Let's reason.\n\nFunction:\nf(n)=1 if n<=1 (so f(1)=1, f(0)=1, negatives=1)\nif n even: f(n)=f(n-1)+2*f(n//2)\nelse: f(n)=f(n-1)+f(n-2)\n\nNeed f(6). Compute recursively.\n\nf(1)=1.\nf(2): even -> f(1)+2*f(1)=1+2=3.\nf(3): odd -> f(2)+f(1)=3+1=4.\nf(4): even -> f(3)+2*f(2)=4+2*3=4+6=10.\nf(5): odd -> f(4)+f(3)=10+4=14.\nf(6): even -> f(5)+2*f(3)=14+2*4=14+8=22.\n\nCheck f(3)=4 yes. f(6)=22. Need final only boxed. Ensure no extra text.",
+          "ans_text": "\\boxed{22}"
+        }
+      ]
+    }
+  ]
+}
