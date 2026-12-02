@@ -611,6 +611,41 @@ class TestWeightspaceMath(unittest.TestCase):
         with self.assertRaises(ValueError):
             W.expert_neuron_scores(act_pos, act_neg, w_down, [1.0, 0.0, 0.0])
 
+    def test_weighted_write_and_input_scores(self):
+        w_down = np.array([[[1.0, 0.0], [0.0, -2.0]]], dtype="float32")
+        pos = np.array([[[2.0, 1.0]]], dtype="float32")
+        neg = np.array([[[0.0, 1.0]]], dtype="float32")
+        one = W.weighted_write_scores([(pos, neg, [1.0, 0.0], 1.0)], w_down, rms_code=0.1,
+                                      rms_safe=0.2)
+        np.testing.assert_allclose(one, [[8.0, 0.0]], rtol=1e-6)
+        # the archived refusal combination: three terms on one guard
+        three = W.weighted_write_scores(
+            [(pos, neg, [1.0, 0.0], 1.0), (pos, neg, [1.0, 0.0], 0.5),
+             (pos, neg, [-1.0, 0.0], 0.35)], w_down, rms_code=0.1, rms_safe=0.2)
+        # (1 + 0.5 - 0.35) * 2 * 1 / 0.25
+        np.testing.assert_allclose(three, [[9.2, 0.0]], rtol=1e-6)
+        with self.assertRaises(ValueError):
+            W.weighted_write_scores([(pos, neg[:, :, :1], [1.0, 0.0], 1.0)], w_down)
+        with self.assertRaises(ValueError):
+            W.weighted_write_scores([(pos, neg, [1.0, 0.0], 1.0)], w_down[:, :, :1])
+
+    def test_input_scores_read_side(self):
+        w_in = np.zeros((1, 4, 3), dtype="float32")
+        w_in[0, 0] = [1.0, 0.0, 0.0]
+        w_in[0, 2] = [3.0, 0.0, 0.0]
+        up = W.input_scores(w_in, [1.0, 0.0, 0.0], half="up")
+        self.assertEqual(up.shape, (1, 2))
+        np.testing.assert_allclose(up[0], [3.0, 0.0])       # rows 2..4 of gate_up
+        gate = W.input_scores(w_in, [1.0, 0.0, 0.0], half="gate")
+        np.testing.assert_allclose(gate[0], [1.0, 0.0])     # rows 0..2 of gate_up
+        self.assertEqual(W.input_scores(w_in[:, 0:2], [1.0, 0.0, 0.0]).shape, (1, 2))
+        with self.assertRaises(ValueError):
+            W.input_scores(w_in, [1.0, 0.0, 0.0], half="side")
+        with self.assertRaises(ValueError):
+            W.input_scores(w_in, [1.0, 0.0])
+        with self.assertRaises(ValueError):
+            W.input_scores(np.zeros((1, 3, 3), dtype="float32"), [1.0, 0, 0], half="up")
+
     def test_select_neurons_and_surgical_dedupe(self):
         scores = np.array([[1.0, -5.0], [3.0, 2.0]], dtype="float32")
         top = W.select_neurons(scores, layer=7, k=2)          # default: highest score

@@ -91,6 +91,13 @@ scores = W.expert_neuron_scores(act_pos, act_neg, w_down, u,   # [N,E,d_ff], [E,
                                 rms_code=0.4, rms_safe=0.2)
 neurons = W.select_neurons(scores, layer=14, k=250)            # signed, coding-guarded
 cartridge = W.full_sauce(W.Artifacts())                        # champion recipe -> QUALIA02
+
+# the archived refusal list is three weighted terms on one guard
+scores = W.weighted_write_scores([(harm, safe, u_safety, 1.0),
+                                  (refp, cmp, u_safety_resp, 0.5),
+                                  (harm, safe, u_ref_logit, 0.35)], w_down,
+                                 rms_code=0.4, rms_safe=0.2)
+reads = W.input_scores(w_gate_up, u, half="up")                # read-side, not a ranking
 ```
 
 Rules that are not negotiable (measured, see the ledger):

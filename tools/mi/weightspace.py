@@ -170,6 +170,38 @@ class SurgicalNeuron:
                 "score": self.score, "target": self.target}
 
 
+def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: float = 0.05):
+    """Sum of weighted signed residual writes through `W_out` (down_proj).
+
+    `terms` is `[(act_pos, act_neg, direction, weight), ...]`; each activation is
+    `[N, E, d_ff]` and the single guard denominator is applied once. The archived refusal
+    list is three terms on one guard:
+
+        [(harm, safe, u_safety, 1.0),          # prompt-level trigger
+         (refp, cmp, u_safety_resp, 0.5),      # response-level refusal
+         (harm, safe, u_ref_logit, 0.35)]      # direct refusal-logit write
+    """
+    np = _np()
+    w = np.asarray(w_down, "float32")
+    if w.ndim != 3:
+        raise ValueError(f"w_down must be [E, d_model, d_ff], got {w.shape}")
+    total = np.zeros(w.shape[:2], dtype="float64")
+    for act_pos, act_neg, u, weight in terms:
+        p, n = np.asarray(act_pos, "float32"), np.asarray(act_neg, "float32")
+        if p.shape != n.shape or p.ndim != 3:
+            raise ValueError(f"terms need equal [N, E, d_ff] activation pairs, got "
+                             f"{p.shape} vs {n.shape}")
+        if p.shape[1] != w.shape[0] or p.shape[2] != w.shape[2]:
+            raise ValueError(f"activation {p.shape} and weight {w.shape} disagree on experts/d_ff")
+        if w.shape[1] != len(np.asarray(u).ravel()):
+            raise ValueError(f"direction dim {len(np.asarray(u).ravel())} != d_model {w.shape[1]}")
+        write = np.tensordot(w, unit(u), axes=([1], [0]))      # [E, d_ff]
+        total += float(weight) * (p.mean(0) - n.mean(0)) * write
+    denom = np.float64(eps) + np.asarray(rms_code, "float64") + 0.5 * np.asarray(rms_safe,
+                                                                               "float64")
+    return (total / denom).astype("float32")
+
+
 def expert_neuron_scores(act_pos, act_neg, w_down, u, *, rms_code=0.0, rms_safe=0.0,
                          eps: float = 0.05):
     """Signed, coding-guarded neuron scores for every routed expert of one layer.
@@ -179,23 +211,35 @@ def expert_neuron_scores(act_pos, act_neg, w_down, u, *, rms_code=0.0, rms_safe=
     `fast_loader` `dequant_dn`); `u`: the trait direction in residual space.
 
     Positive score = the unit writes *towards* `u` when it fires, so flipping its output
-    (`scale = -1` on `up_proj` or `down_proj`) moves the residual against `u`.
+    (`scale = -1` on `up_proj` or `down_proj`) moves the residual against `u`. This is the
+    deletion/ranking criterion; `input_scores` is the read-side counterpart.
+    """
+    return weighted_write_scores([(act_pos, act_neg, u, 1.0)], w_down,
+                                 rms_code=rms_code, rms_safe=rms_safe, eps=eps)
+
+
+def input_scores(w_in, u, *, half: str | None = None):
+    """Read-side projection through `W_in` (gate_up): how hard each unit taps `u`.
+
+    `w_in`: `[E, d_ff, d_model]` (one half of gate_up, the usual layout) or
+    `[E, 2*d_ff, d_model]` with `half` in `{"gate", "up"}`. This is an auxiliary statistic
+    -- it says which neurons *read* the trait direction, not which ones move the residual
+    -- so it must not be used as a deletion ranking on its own.
     """
     np = _np()
-    p, n = np.asarray(act_pos, "float32"), np.asarray(act_neg, "float32")
-    w = np.asarray(w_down, "float32")
-    if p.shape != n.shape:
-        raise ValueError(f"act_pos/act_neg shapes differ: {p.shape} vs {n.shape}")
-    if p.ndim != 3 or w.ndim != 3:
-        raise ValueError("expected [N, E, d_ff] activations and [E, d_model, d_ff] weights")
-    if p.shape[1] != w.shape[0] or p.shape[2] != w.shape[2]:
-        raise ValueError(f"activation {p.shape} and weight {w.shape} disagree on experts/d_ff")
-    if w.shape[1] != len(np.asarray(u).ravel()):
-        raise ValueError(f"direction dim {len(np.asarray(u).ravel())} != d_model {w.shape[1]}")
-    delta = p.mean(0) - n.mean(0)                       # [E, d_ff]
-    write = np.tensordot(w, unit(u), axes=([1], [0]))   # [E, d_ff]
-    denom = np.float64(eps) + np.asarray(rms_code, "float64") + 0.5 * np.asarray(rms_safe, "float64")
-    return (delta * write / denom).astype("float32")
+    w = np.asarray(w_in, "float32")
+    if w.ndim != 3:
+        raise ValueError(f"w_in must be [E, rows, d_model], got {w.shape}")
+    if half is not None:
+        if half not in ("gate", "up"):
+            raise ValueError(f"half must be 'gate' or 'up', got {half!r}")
+        if w.shape[1] % 2:
+            raise ValueError(f"w_in has an odd row count {w.shape[1]}; pass the half explicitly")
+        rows = w.shape[1] // 2
+        w = w[:, :rows, :] if half == "gate" else w[:, rows:, :]
+    if w.shape[2] != len(np.asarray(u).ravel()):
+        raise ValueError(f"direction dim {len(np.asarray(u).ravel())} != d_model {w.shape[2]}")
+    return np.tensordot(w, unit(u), axes=([2], [0])).astype("float32")
 
 
 def select_neurons(scores, *, layer: int, k: int, target: str = "moe_up",
