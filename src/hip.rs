@@ -446,7 +446,7 @@ impl Gpu {
 /// `paged`: both caches are page pools; a sliding-window pool holds the decode window plus a prefill
 /// chunk's own pages. `streams` sizes the pools; there is no dense ring.
 pub fn weight_budget(max_ctx: usize, chunk: usize, kvb: usize, paged: bool, streams: usize) -> usize {
-    weight_budget_with(max_ctx, chunk, kvb, paged, streams, None)
+    weight_budget_with(max_ctx, chunk, kvb, paged, streams, None, 0)
 }
 
 /// Same as `weight_budget`, with an optional Phase 3c `PageBudget`. When `page_budget` is `Some`,
@@ -460,6 +460,7 @@ pub fn weight_budget_with(
     paged: bool,
     streams: usize,
     page_budget: Option<crate::paged::PageBudget>,
+    extra_reserve_bytes: usize,
 ) -> usize {
     use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
@@ -478,12 +479,11 @@ pub fn weight_budget_with(
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
-    // decode arena (~4.5 MiB) + prefill arena (~250 B/token) + one batched-decode slice per stream
-    // (~4.4 MiB, engine.rs `batch_arena`) + runtime overhead
+    // decode arena (~4.5 MiB) + batched-decode slices (~4.4 MiB/stream) + BArena (~384 KiB/chunk tok) + xq (~10 KiB/chunk tok)
     let act = (8 + 5 * streams.max(1)) << 20;
-    let batch = chunk * 1024;
+    let batch = chunk * 400 * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
-    let budget = free.saturating_sub(kv + act + batch + reserve);
+    let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);
     let _ = (N_PHYS, LOOP_START, LOOP_END, E);
     eprintln!("[inkling] VRAM: {:.2} GiB free, {:.2} GiB K/V ({max_ctx} ctx), {:.2} GiB weights budget",
               free as f64 / (1u64 << 30) as f64, kv as f64 / (1u64 << 30) as f64, budget as f64 / (1u64 << 30) as f64);

@@ -429,6 +429,20 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     k_attn_b_h_body(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
+// 16-query-token tile (256 threads = 8 waves, halves K/V global loads & KV8 dequant vs AQT=8; bit-identical!)
+extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
+    const uint * pt = (const uint *) __b8;
+    PagedBRow pb;
+    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    const uint g = blockIdx.y, t0 = blockIdx.x * 16u;
+    const uint nq = min(16u, pa.a.T - t0);
+    k_attn_b_h_tile_t<16, 256>(PB, A, KV, pa.a, g, t0, nq, pa.a.p0 + t0, (ushort) threadIdx.x, &pb, pa.min_kpos);
+}
+
 // ------------------------------------------------------------------------------------------------
 // dense <-> paged ingest. One dispatch per K/V kind: blockIdx.z walks the kind's slots, blockIdx.y the
 // KV group, blockIdx.x the positions. `dir` 0 copies dense -> paged, 1 paged -> dense (round trip /

@@ -212,7 +212,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
     "k_topk", "k_norm",
     "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_gemm_t", "k_moe_gemm_t", "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_attn_bt", "k_ctrl_apply_b", "k_tohalf", "k_gemm_sg8", "k_gemm_sg4", "k_moe_sg8", "k_moe_sg4", "k_ctrl_gf", "k_ctrl_gf4", "k_moe_route3", "k_moe_comb_h", "k_attn_h", "k_kvcopy", "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1", "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3", "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
-    "k_touch", "k_moe_gemm_q9", "k_moe_gemm_q10",
+    "k_touch", "k_moe_gemm_q9", "k_moe_gemm_q10", "k_moe_down_q10",
     "k_moe_route4", "k_moe_dir_gu1", "k_moe_dir_gu2", "k_moe_dir_dn1", "k_moe_dir_dn2",
     "k_wo_post_sg8", "k_wo_post_sg4", "k_moe_comb_post_b",
     "k_attn_paged_b", "k_attn_combine_b", "k_kvprep_dec_b", "k_attn_prefix_h", "k_attn_suffix_paged_b",
@@ -234,14 +234,14 @@ pub const KERNELS: &[&str] = &[
     "k_swa_compress_outer", "k_swa_load_from_engine", "k_attn_swa_tiered_b",
     "k_swa_prep_chunk", "k_attn_swa_tiered_chunk", "k_swa_commit_chunk",
     "k_attn_master_diff_b", "k_kv_diff_extract", "k_kvcomm_apply_offset",
-    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
+    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_f16_b", "k_mv_f16_b8",
     "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
     "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
     "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
     "k_moe_tiles_dec_b", "k_attn_paged_b",
-    "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
-    "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed",
+    "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
+    "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32", "k_attn_paged_kv4_b",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -1133,7 +1133,7 @@ impl Engine {
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
-        let budget = crate::hip::weight_budget_with(max_ctx, chunk, kvb0, paged_mode, streams, page_budget);
+        let budget = crate::hip::weight_budget_with(max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes);
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);
         crate::tier::set_plan(pl);
@@ -1405,7 +1405,9 @@ impl Engine {
                 let spec_scratch_bytes = (N_SLOT * NCH * 3
                     + N_SLOT * NCH * crate::specdec::SPEC_MAX_VERIFY
                     + LOOP_END * NCH * 3 * crate::specdec::SPEC_MAX_VERIFY) * 4;
-                let xq_bytes = (chunk * NH * HD + chunk * (NH * HD / 32) * 4).max(1 << 20);
+                let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
+                let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
+                let xq_bytes = xq_moe.max(xq_dense).max(1 << 20);
                 let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes;
                 let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
@@ -1820,10 +1822,10 @@ impl Engine {
         let off = self.cs_off(seq, 0) as usize * 4;
         unsafe { std::ptr::write_bytes((self.cs.contents().as_ptr() as *mut u8).add(off), 0, CS_SEQ * 4); }
     }
-    /// Read one raw full-attention page (`page_bytes(kvb)`) of `(seq, slot_i, logical_page)` from
+    /// Read one raw full-attention page (`kind_page_bytes(1)`) of `(seq, slot_i, logical_page)` from
     /// either the paged disk tier file (if spilled) or the resident GPU page pool.
     pub fn read_full_page_raw(&self, seq: usize, slot_i: usize, page: usize, out: &mut [u8]) {
-        let pb = crate::paged::page_bytes(self.kvb);
+        let pb = self.kind_page_bytes(1);
         assert_eq!(out.len(), pb);
         let dref = self.pgd();
         let spilled = seq == 0 && dref.as_ref().is_some_and(|d| d.on.get() && page < d.res_page.get());
@@ -5775,13 +5777,23 @@ impl Engine {
         self.dspark.borrow().as_ref().map_or(0, |ds| ds.max_draft)
     }
 
+    pub fn dspark_try_reattach(&self, seq: usize, prefix_keys: &[u32], exact: bool) -> bool {
+        self.dspark.borrow().as_ref().is_some_and(|ds| ds.try_reattach(seq, prefix_keys, exact))
+    }
+
     /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from the most recent target
     /// prefill/verify/step pass into DSpark's 3-layer draft KV cache and update `f_rnn`.
     pub fn dspark_inject_taps(&self, seq: usize, p0: usize, n_tok: usize) {
+        let base = (self.tok_base(seq) + p0) * 4;
+        let keys: Vec<u32> = self.toks.read_range::<u32>(base, n_tok);
+        self.dspark_inject_taps_keys(seq, p0, n_tok, &keys);
+    }
+
+    pub fn dspark_inject_taps_keys(&self, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
         let ds_b = self.dspark.borrow();
         let taps_b = self.dspark_taps.borrow();
         if let (Some(ds), Some(taps)) = (ds_b.as_ref(), taps_b.as_ref()) {
-            ds.inject_taps(&self.gpu, taps, seq, p0, n_tok);
+            ds.inject_taps(&self.gpu, taps, seq, p0, n_tok, keys);
         }
     }
 
@@ -6595,7 +6607,7 @@ impl Engine {
             };
             let sp = self.spec.borrow();
             e.buf(&sp.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_WO, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
+            self.go(e, C_WO, "k_verify_postconv", &pc, (E / 32, 1, 1), 32);
             e.unbind(8);
         }
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
@@ -6687,7 +6699,7 @@ impl Engine {
             };
             let sp = self.spec.borrow();
             e.buf(&sp.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
+            self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 32, 1, 1), 32);
             e.unbind(8);
         }
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
@@ -6787,8 +6799,7 @@ impl Engine {
     fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
         let mut tiles = 0u32;
-        // rows per block: the legacy FMA kernel covers 64, the fdot2 kernels 128. The tile_start step has to
-        // match whichever kernel this dispatch goes to, or the two disagree about which rows a block owns.
+        // rows per block: 64 for legacy FMA / tensor, 128 for the fdot2 consumer (k_gemm_p).
         let rowmul = if self.pf_legacy || self.tensor { 64 } else { 128 };
         for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(rowmul); }
         let k = if self.tensor { "k_gemm_t" } else if self.pf_legacy { "k_gemm" } else { "k_gemm_p" };
@@ -6800,6 +6811,31 @@ impl Engine {
         a.pad[0] = xh.unwrap_or(0);
         self.go(e, cls, k, &a, (tiles as usize, t.div_ceil(32), 1), 128);
         if xh.is_some() { self.rebind_base(e); }
+    }
+
+    /// Pre-quantize `rows x k` f32 activations once into `self.xq` (int8 at slot 3, per-32 scales at slot 4)
+    /// for int8 MoE GEMMs (`k_moe_gemm_q9`/`q10`, `k_moe_down_q`/`q10`), eliminating redundant per-block quantization.
+    fn stage_xq(&self, e: &Enc, cls: u32, src_off: u32, rows: usize, k: usize) -> bool {
+        if self.skip.get() & (1 << cls) != 0 || rows == 0 || k % 32 != 0 { return false; }
+        let qbytes = (rows * k).div_ceil(64) * 64;
+        let sbytes = rows * (k / 32) * 4;
+        self.ensure_xq(qbytes + sbytes);
+        let xq = self.xq.borrow();
+        let Some(xq) = xq.as_ref() else { return false };
+        let qa = QuantArgs {
+            src_off, src_stride: k as u32, rows: rows as u32, k: k as u32,
+            dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32,
+        };
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&qa, 5);
+        e.dispatch(((rows * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.barrier();
+        true
     }
 
     /// Hand the buffer slots the fp16 activation staging borrows back to their layer bindings: buffer
@@ -6815,11 +6851,22 @@ impl Engine {
 
     fn ensure_gemm_scratch(&self, xbytes: usize) {
         let mut xg = self.xg.borrow_mut();
-        if xg.as_ref().map_or(true, |b| b.length() < xbytes) { *xg = Some(self.gpu.buffer(xbytes.max(1 << 20))); }
+        if xg.as_ref().map_or(true, |b| b.length() < xbytes) {
+            if xg.is_some() { self.gpu.sync(); }
+            *xg = Some(self.gpu.buffer(xbytes.max(1 << 20)));
+        }
     }
     fn ensure_xq(&self, bytes: usize) {
         let mut xq = self.xq.borrow_mut();
-        if xq.as_ref().map_or(true, |b| b.length() < bytes) { *xq = Some(self.gpu.buffer(bytes.max(1 << 20))); }
+        // Pre-allocate to max chunk MoE staging capacity on first use so an async prefill command
+        // buffer never reallocates (and defensively sync before dropping any previous buffer).
+        let max_need = ((self.chunk * TOPK * FF).div_ceil(64) * 64 + self.chunk * TOPK * (FF / 32) * 4)
+            .max(bytes)
+            .max(1 << 20);
+        if xq.as_ref().map_or(true, |b| b.length() < bytes) {
+            if xq.is_some() { self.gpu.sync(); }
+            *xq = Some(self.gpu.buffer(max_need));
+        }
     }
     /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
     /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token
@@ -7228,8 +7275,14 @@ impl Engine {
             };
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
             let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
-            let kname = if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" };
-            self.go(e, C_ATTN, kname, &pa, (t.div_ceil(8), NKV, 1), 128);
+            // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=EXT).
+            let use_qt16 = t > 16 && (!l.swa || p0 + t <= EXT);
+            let (kname, aqt, atg) = if use_qt16 {
+                (if !l.swa && self.kv4 { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
+            } else {
+                (if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
+            };
+            self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
             e.unbind(8);
         }
         else if hatt {
@@ -7238,6 +7291,7 @@ impl Engine {
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
         }
         else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
+        else if t > 16 && (!l.swa || p0 + t <= EXT) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
@@ -7287,19 +7341,25 @@ impl Engine {
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
-        // gate+up: int8 consumer by default, fp16 or FMA behind the reference flags
+        // gate+up / down: int8 consumer only for dq8_block-supported weight types (IQ4_XS/IQ4_NL/Q8_0);
+        // Q4_K/Q5_0 models cleanly use the fp16 fdot2 consumers (k_moe_gemm_p / k_moe_down_p).
+        let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
         let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                 else if self.pf_f16 { "k_moe_gemm_p" } else { gu_kernel(t) };
+                 else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
+        let use_dn_q10 = !(self.tensor || self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
         if self.hgemm {
             let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
                                   dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
             self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
+        } else if use_dn_q10 {
+            // Both gate+up (k_moe_gemm_q10) and down (k_moe_down_q10) consume 64-wide tiles: one route pass!
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             if mg == "k_moe_gemm_q10" {
-                // a second pass at 64 assignments per expert; the per-expert slot windows, and therefore the
-                // tile boundaries, are the same as the 32-wide pass
                 let ra = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
                 self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             }
@@ -7311,15 +7371,13 @@ impl Engine {
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
-        // down: the int8 consumer at the 256-row x 32-assignment geometry of k_moe_down_p. The old
-        // int8 rejection was a 128-row block: at 256 rows the same sdot4 staging measures clearly
-        // ahead of the fp16 fdot2 tile (see k_moe_down_q in hip_gemm.hip), and it also drops the
-        // fp16 input slab, so prefill no longer pays a k_f32_to_f16 dispatch for down.
         let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                    else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_down_q" };
+                    else if self.pf_f16 { "k_moe_gemm_p" } else if !q8_dn { "k_moe_down_p" }
+                    else if use_dn_q10 { "k_moe_down_q10" } else { "k_moe_down_q" };
         // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 / 128 / 256 for down
         let (gux, dnx, dtg) = if self.pf_legacy || self.tensor { (FF / 32, E / 64, 128) }
                               else if self.pf_f16 { (FF / 64, E / 128, 128) }
+                              else if use_dn_q10 { (FF / 64, E / 128, 256) }
                               else { (FF / 64, E / 256, 256) };
         if self.hgemm {
             // gather the FFN input rows of every (token, expert) assignment into contiguous half rows
@@ -7372,21 +7430,28 @@ impl Engine {
         } else {
         let stage_moe = !(self.pf_legacy || self.tensor);
         let mut gu = gu;
-        // the int8 consumer quantises in its own staging, so no fp16 slab is staged for it
-        gu.pad = if stage_moe && self.pf_f16 { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) } else { 0 };
+        let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
+            && self.stage_xq(e, C_GU, gu.x_off, t, E);
+        let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, nn_, es, 0).unwrap_or(0) }
+                 else if gu_xq { 1 } else { 0 };
         let (gx, gy, gtg) = if self.pf_legacy || self.tensor { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
         self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+                                     else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
-        // the SiTU tile only exists after gate+up has run, so its staging goes here -- and only the fp16
-        // consumer reads it; k_moe_down_q quantises the f32 activations in its own staging pass
-        let stage_dn = !(self.pf_legacy || self.tensor) && mg_dn != "k_moe_down_q";
+        let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
+            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+        let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, nn_ * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
-        self.go(e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
-        if stage_dn && dn.pad != 0 { self.rebind_base(e); }
+        else if dn_xq { dn.pad = 1; }
+        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: sh(b.ffn_y, E) };
         if self.hgemm {
@@ -7522,29 +7587,38 @@ impl Engine {
         for s in segs { meta.push(s.len as u32); }
         let seg_p0_off = meta.len() as u32;
         for s in segs { meta.push(s.p0 as u32); }
-        let qtiles_off = meta.len() as u32;
-        const AQT: usize = 8;
-        let mut n_qtiles = 0usize;
-        let mut qtile_klo: Vec<u32> = Vec::new();
         let any_klo = segs.iter().any(|s| s.swa_min_kpos > 0);
-        for (si, s) in segs.iter().enumerate() {
-            let mut q = 0usize;
-            while q < s.len {
-                let nq = AQT.min(s.len - q);
-                meta.push(s.seq as u32);
-                meta.push((seg_t0[si] + q) as u32);
-                meta.push((s.p0 + q) as u32);
-                meta.push(nq as u32);
-                if any_klo { qtile_klo.push(s.swa_min_kpos as u32); }
-                n_qtiles += 1;
-                q += AQT;
-            }
-        }
-        let qtile_klo_off = if any_klo {
+        let any_swa_wrap = segs.iter().any(|s| s.p0 + s.len > EXT);
+        let build_qtiles = |meta: &mut Vec<u32>, aqt: usize| -> (u32, u32, usize) {
             let off = meta.len() as u32;
-            meta.extend_from_slice(&qtile_klo);
-            off
-        } else { 0u32 };
+            let mut n = 0usize;
+            let mut klo: Vec<u32> = Vec::new();
+            for (si, s) in segs.iter().enumerate() {
+                let mut q = 0usize;
+                while q < s.len {
+                    let nq = aqt.min(s.len - q);
+                    meta.push(s.seq as u32);
+                    meta.push((seg_t0[si] + q) as u32);
+                    meta.push((s.p0 + q) as u32);
+                    meta.push(nq as u32);
+                    if any_klo { klo.push(s.swa_min_kpos as u32); }
+                    n += 1;
+                    q += aqt;
+                }
+            }
+            let klo_off = if any_klo {
+                let ko = meta.len() as u32;
+                meta.extend_from_slice(&klo);
+                ko
+            } else { 0u32 };
+            (off, klo_off, n)
+        };
+        let (qtiles_off, qtile_klo_off, n_qtiles) = build_qtiles(&mut meta, if total_t > 16 { 16 } else { 8 });
+        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if total_t > 16 && any_swa_wrap {
+            build_qtiles(&mut meta, 8)
+        } else {
+            (qtiles_off, qtile_klo_off, n_qtiles)
+        };
         self.ensure_packed_meta(meta.len());
         {
             let m = self.packed_meta.borrow();
@@ -7593,7 +7667,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, segs.len());
+        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len());
 
         let tap_on = self.dspark_enabled() && segs.len() == 1;
         for ip in 0..LOOP_START {
@@ -7695,7 +7769,7 @@ impl Engine {
         &self,
         e: &Enc,
         t: usize,
-        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, usize),
+        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize),
         slot: usize,
         ip: usize,
         cur: usize,
@@ -7704,7 +7778,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
-        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, n_segs) = meta_offs;
+        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -7787,10 +7861,21 @@ impl Engine {
             qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
         };
-        let pba = PackedBAttnArgs {
-            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { qtile_klo_off } else { 0 }, pt_base, pt_stride, qtiles_off, pad1: 0,
+        let use_qt16 = t > 16 && (!l.swa || !any_swa_wrap);
+        let (q_off, klo_off, nq_grid) = if use_qt16 {
+            (qtiles_off, qtile_klo_off, n_qtiles)
+        } else {
+            (qtiles8_off, qtile8_klo_off, n_qtiles8)
         };
-        self.go(e, C_ATTN, if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }, &pba, (n_qtiles, NKV, 1), 128);
+        let pba = PackedBAttnArgs {
+            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off, pad1: 0,
+        };
+        let (akname, atg) = if use_qt16 {
+            (if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }, 256usize)
+        } else {
+            (if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }, 128usize)
+        };
+        self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
         e.unbind(9);
 
         // Update K/V conv state per segment (META at slot 8).
@@ -7860,13 +7945,21 @@ impl Engine {
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let tile = 32usize;
+        let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
         let mg = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                 else if self.pf_f16 { "k_moe_gemm_p" } else { gu_kernel(t) };
-        let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
-        self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
-        if mg == "k_moe_gemm_q10" {
-            let ra64 = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
+                 else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
+        let use_dn_q10 = !(self.tensor || self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
+        if use_dn_q10 {
+            let ra64 = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
             self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
+        } else {
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            if mg == "k_moe_gemm_q10" {
+                let ra64 = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
+                self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
+            }
         }
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
         let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
@@ -7876,23 +7969,35 @@ impl Engine {
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
         let mg_dn = if self.tensor { "k_moe_gemm_t" } else if self.pf_legacy { "k_moe_gemm" }
-                    else if self.pf_f16 { "k_moe_gemm_p" } else { "k_moe_down_q" };
+                    else if self.pf_f16 { "k_moe_gemm_p" } else if !q8_dn { "k_moe_down_p" }
+                    else if use_dn_q10 { "k_moe_down_q10" } else { "k_moe_down_q" };
         let (gux, dnx, dtg) = if self.pf_legacy || self.tensor { (FF / 32, E / 64, 128) }
                               else if self.pf_f16 { (FF / 64, E / 128, 128) }
+                              else if use_dn_q10 { (FF / 64, E / 128, 256) }
                               else { (FF / 64, E / 256, 256) };
         let stage_moe = !(self.pf_legacy || self.tensor);
-        gu.pad = if stage_moe && self.pf_f16 { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) } else { 0 };
+        let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
+            && self.stage_xq(e, C_GU, gu.x_off, t, E);
+        let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
+                 else if gu_xq { 1 } else { 0 };
         let (gx, gy, gtg) = if self.pf_legacy || self.tensor { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
         self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+                                     else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
-        let stage_dn = !(self.pf_legacy || self.tensor) && mg_dn != "k_moe_down_q";
+        let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
+            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+        let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, tt * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
-        self.go(e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
-        if stage_dn && dn.pad != 0 { self.rebind_base(e); }
+        else if dn_xq { dn.pad = 1; }
+        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
 

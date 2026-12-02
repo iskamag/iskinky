@@ -72,8 +72,9 @@ options:
   --kv-cache-exact  also persist SWA pages when saving (--kv-cache-save) for zero-replay exact paste
   --scr-repair W    SCR repair window W tokens at seams when --kv-cache-load prompt differs (default 3)
   --scr-max-spans K max relocated spans for SCR (default 6)
-  --kv8             8-bit K/V cache: half the memory, lossy (kernels built with -DKV8; the default is fp16)
-  --kv4             hybrid WHT-KV4 for the 8 full-attention slots + 8-bit SWA (implies paged KV + --kv8)
+  --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
+  --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
+  --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
@@ -133,6 +134,7 @@ fn parse() -> (String, Opts) {
                        dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
+    let mut kv_explicit = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
@@ -163,8 +165,20 @@ fn parse() -> (String, Opts) {
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
-            "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
-            "--kv4" => engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv8" => {
+                engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
+            "--kv4" => {
+                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
+            "--fp16-kv" => {
+                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
             "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
@@ -217,6 +231,9 @@ fn parse() -> (String, Opts) {
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
     }
+    if !kv_explicit && matches!(cmd.as_str(), "run" | "chat" | "batch-paged" | "serve-paged" | "pack-ikv") {
+        engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
     (cmd, o)
 }
@@ -255,8 +272,28 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
     }
 }
 
+fn dspark_reserve_bytes(o: &Opts) -> usize {
+    if !o.dspark_path.is_empty() {
+        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
+    } else {
+        0
+    }
+}
+
 fn run(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
+    let extra_reserve_bytes = dspark_reserve_bytes(o);
+    let eng = if extra_reserve_bytes > 0 {
+        Engine::load_with_opts(&o.model, LoadOpts {
+            max_ctx: o.ctx,
+            kv8: engine::KV8.load(std::sync::atomic::Ordering::Relaxed),
+            kv4: engine::KV4.load(std::sync::atomic::Ordering::Relaxed),
+            streams: 1,
+            extra_reserve_bytes,
+            ..Default::default()
+        })
+    } else {
+        Engine::load(&o.model, o.ctx)
+    };
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
@@ -1842,7 +1879,7 @@ fn run_batch_paged(o: &Opts) {
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = if !o.dspark_path.is_empty() {
-        (460 << 20) + o.ctx * 1536
+        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
     } else {
         0
     };
@@ -1941,7 +1978,7 @@ fn run_serve_paged_cli(o: &Opts) {
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = if !o.dspark_path.is_empty() {
-        (460 << 20) + o.ctx * 1536
+        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
     } else {
         0
     };

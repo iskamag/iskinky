@@ -99,8 +99,13 @@ struct DsJointRnnArgs {
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
+struct DsGateUpArgs {
+    ntok: u32, n: u32, k: u32, row_bytes: u32,
+}
+
+#[repr(C)] #[derive(Clone, Copy)]
 struct DsMarkovLogitsArgs {
-    n_vocab: u32, base_off: u32, softcap: f32, pad: u32,
+    n_vocab: u32, base_off: u32, softcap: f32, write_logits: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
@@ -154,6 +159,9 @@ struct DsSyncState {
     seq: Option<usize>,
     synced_pos: usize,
     f_rnn_pos: Option<usize>,
+    /// Content-addressed keys / token IDs currently resident in DSpark's 3-layer draft KV (`0..synced_pos`).
+    /// Preserved across single-stream `reset(Some(seq))` so multi-turn prefix-cache hits re-attach cleanly!
+    synced_keys: Vec<u32>,
     /// Online self-calibration multiplier (`actual_accept / predicted_prob`) for adaptive K.
     cal_ema: f32,
     /// Per-slot draft probabilities of the most recent `draft_block` call (for `observe_accept`).
@@ -166,13 +174,13 @@ struct DsPsos {
     rmsnorm: Pso,
     quant_i8: Pso,
     mm: Pso,
+    gate_up_swiglu: Pso,
     qk_rope_kv: Pso,
     attn_p1: Pso,
     attn_p2: Pso,
     swiglu: Pso,
     joint_rnn: Pso,
     markov_logits: Pso,
-    argmax1: Pso,
     argmax2: Pso,
     top_cand: Pso,
 }
@@ -420,13 +428,13 @@ impl DsparkEngine {
             rmsnorm: gpu.pso("k_dspark_rmsnorm"),
             quant_i8: gpu.pso("k_dspark_quant_i8"),
             mm: gpu.pso("k_dspark_mm"),
+            gate_up_swiglu: gpu.pso("k_dspark_gate_up_swiglu"),
             qk_rope_kv: gpu.pso("k_dspark_qk_rope_kv"),
             attn_p1: gpu.pso("k_dspark_attn_p1"),
             attn_p2: gpu.pso("k_dspark_attn_p2"),
             swiglu: gpu.pso("k_dspark_swiglu"),
             joint_rnn: gpu.pso("k_dspark_joint_rnn"),
             markov_logits: gpu.pso("k_dspark_markov_logits"),
-            argmax1: gpu.pso("k_dspark_argmax1"),
             argmax2: gpu.pso("k_dspark_argmax2"),
             top_cand: gpu.pso("k_dspark_top_cand"),
         };
@@ -450,20 +458,72 @@ impl DsparkEngine {
             cand_idx, cand_val, cand_cnt, adaptive,
             psos,
             sync: RefCell::new(DsSyncState {
-                seq: None, synced_pos: 0, f_rnn_pos: None, cal_ema: 0.90, last_probs: Vec::new(),
+                seq: None, synced_pos: 0, f_rnn_pos: None, synced_keys: Vec::new(), cal_ema: 0.90, last_probs: Vec::new(),
             }),
         }
     }
 
-    /// Invalidate draft KV synchronization (e.g. when a sequence resets or switches).
+    /// Invalidate draft KV synchronization (full wipe on `None`, or detach `seq` while keeping the
+    /// resident draft KV history for multi-turn prefix-cache re-attachment on `Some(seq)`).
     pub fn reset(&self, seq: Option<usize>) {
         let mut s = self.sync.borrow_mut();
-        if seq.is_none() || s.seq == seq {
+        if seq.is_none() {
             s.seq = None;
             s.synced_pos = 0;
             s.f_rnn_pos = None;
+            s.synced_keys.clear();
+            s.last_probs.clear();
+        } else if s.seq == seq {
+            s.seq = None;
             s.last_probs.clear();
         }
+    }
+
+    /// Re-attach DSpark's resident draft KV cache to `seq` after a prefix-cache hit of `prefix_keys`
+    /// if the resident KV still holds an exact match for `0..prefix_keys.len()` and the SWA ring
+    /// (`DS_SWA_RING = 1056`, window `1025`) has not overwritten any needed window entries.
+    ///
+    /// When `exact == true` (no suffix prefill will run to refresh `f_rnn`), require an exact length
+    /// match with `f_rnn_pos == Some(p0 - 1)` so we never lock DSpark to a sequence that cannot draft.
+    pub fn try_reattach(&self, seq: usize, prefix_keys: &[u32], exact: bool) -> bool {
+        let p0 = prefix_keys.len();
+        if p0 == 0 || p0 >= self.kv_cap {
+            return false;
+        }
+        let mut s = self.sync.borrow_mut();
+        if s.seq.is_some() && s.seq != Some(seq) {
+            return false;
+        }
+        if exact {
+            if s.synced_keys.len() != p0 || s.f_rnn_pos != Some(p0 - 1) || s.synced_keys != prefix_keys {
+                return false;
+            }
+            s.seq = Some(seq);
+            s.synced_pos = p0;
+            s.last_probs.clear();
+            return true;
+        }
+        if s.synced_keys.len() < p0 {
+            return false;
+        }
+        // SWA ring buffer holds 1056 slots for a 1025-token window (31 slots of slack). Before the
+        // ring wraps (len <= 1056) any prefix truncation is intact; once wrapped, backing up by at
+        // most 31 tokens guarantees every SWA entry in `[p0 - 1025 .. p0)` is still intact.
+        let slack = DS_SWA_RING - DS_SWA_WINDOW;
+        if s.synced_keys.len() > DS_SWA_RING && s.synced_keys.len() - p0 > slack {
+            return false;
+        }
+        if s.synced_keys[..p0] != *prefix_keys {
+            return false;
+        }
+        if p0 < s.synced_keys.len() {
+            s.f_rnn_pos = None;
+        }
+        s.seq = Some(seq);
+        s.synced_pos = p0;
+        s.synced_keys.truncate(p0);
+        s.last_probs.clear();
+        true
     }
 
     /// Feed observed acceptance `(n_proposed, n_accepted)` back into the online probability
@@ -539,16 +599,21 @@ impl DsparkEngine {
 
     /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from `taps` into DSpark's
     /// 3-layer draft KV cache and update `f_rnn` to position `p0 + n_tok - 1`.
-    pub fn inject_taps(&self, gpu: &Gpu, taps: &DsparkTapBuf, seq: usize, p0: usize, n_tok: usize) {
+    pub fn inject_taps(&self, gpu: &Gpu, taps: &DsparkTapBuf, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
         if n_tok == 0 || p0 + n_tok > self.kv_cap {
             return;
         }
         {
             let mut s = self.sync.borrow_mut();
             if p0 == 0 {
+                // Do not hijack DSpark mid-generation from another active sequence.
+                if s.seq.is_some() && s.seq != Some(seq) {
+                    return;
+                }
                 s.seq = Some(seq);
                 s.synced_pos = 0;
                 s.f_rnn_pos = None;
+                s.synced_keys.clear();
             } else if s.seq != Some(seq) || s.synced_pos != p0 {
                 // Discontiguous or different sequence: cannot extend this KV cache cleanly.
                 return;
@@ -635,6 +700,11 @@ impl DsparkEngine {
         let mut s = self.sync.borrow_mut();
         s.synced_pos = p0 + n_tok;
         s.f_rnn_pos = Some(p0 + n_tok - 1);
+        if keys.len() == n_tok {
+            s.synced_keys.extend_from_slice(keys);
+        } else {
+            s.synced_keys.clear();
+        }
     }
 
     /// Propose `n_draft` (`1..=self.max_draft`) speculative tokens starting at `pos0` given the
@@ -805,29 +875,41 @@ impl DsparkEngine {
                 e.bytes(&DsQuantI8Args { ntok: n_blk as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
                 e.dispatch((n_blk, DS_E / 32, 1), 32);
 
-                for (w, dst) in [(&l.ffn_gate, &self.gate_buf), (&l.ffn_up, &self.up_buf)] {
-                    e.pso(&self.psos.mm);
-                    e.buf(&w.buf, 0, 0);
-                    e.buf(&self.x_norm, 0, 1);
+                if l.ffn_gate.ty == T_Q8_0 && l.ffn_up.ty == T_Q8_0 {
+                    e.pso(&self.psos.gate_up_swiglu);
+                    e.buf(&l.ffn_gate.buf, 0, 0);
+                    e.buf(&l.ffn_up.buf, 0, 1);
                     e.buf(&self.xq_buf, 0, 2);
                     e.buf(&self.xd_buf, 0, 3);
-                    e.buf(dst, 0, 4);
-                    e.buf(dst, 0, 5);
-                    e.bytes(&DsMmArgs {
-                        ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32,
-                        out_off: 0, out_stride: DS_FF as u32, add_res: 0, res_off: 0,
-                        wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
-                    }, 6);
+                    e.buf(&self.gate_buf, 0, 4);
+                    e.bytes(&DsGateUpArgs {
+                        ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32, row_bytes: l.ffn_gate.row_bytes,
+                    }, 5);
                     e.dispatch((DS_FF.div_ceil(4), n_blk.div_ceil(8), 1), 128);
+                } else {
+                    for (w, dst) in [(&l.ffn_gate, &self.gate_buf), (&l.ffn_up, &self.up_buf)] {
+                        e.pso(&self.psos.mm);
+                        e.buf(&w.buf, 0, 0);
+                        e.buf(&self.x_norm, 0, 1);
+                        e.buf(&self.xq_buf, 0, 2);
+                        e.buf(&self.xd_buf, 0, 3);
+                        e.buf(dst, 0, 4);
+                        e.buf(dst, 0, 5);
+                        e.bytes(&DsMmArgs {
+                            ntok: n_blk as u32, n: DS_FF as u32, k: DS_E as u32,
+                            out_off: 0, out_stride: DS_FF as u32, add_res: 0, res_off: 0,
+                            wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
+                        }, 6);
+                        e.dispatch((DS_FF.div_ceil(4), n_blk.div_ceil(8), 1), 128);
+                    }
+                    // SwiGLU in-place on gate_buf
+                    let n_elem = n_blk * DS_FF;
+                    e.pso(&self.psos.swiglu);
+                    e.buf(&self.gate_buf, 0, 0);
+                    e.buf(&self.up_buf, 0, 1);
+                    e.bytes(&DsElemArgs { n: n_elem as u32, pad0: 0, pad1: 0, pad2: 0 }, 2);
+                    e.dispatch((n_elem.div_ceil(256), 1, 1), 256);
                 }
-
-                // SwiGLU in-place on gate_buf
-                let n_elem = n_blk * DS_FF;
-                e.pso(&self.psos.swiglu);
-                e.buf(&self.gate_buf, 0, 0);
-                e.buf(&self.up_buf, 0, 1);
-                e.bytes(&DsElemArgs { n: n_elem as u32, pad0: 0, pad1: 0, pad2: 0 }, 2);
-                e.dispatch((n_elem.div_ceil(256), 1, 1), 256);
 
                 // FFN down + residual -> x_buf
                 self.quant_and_mm(
@@ -877,9 +959,10 @@ impl DsparkEngine {
             }, 6);
             e.dispatch((self.n_vocab.div_ceil(4), k_draft.div_ceil(8), 1), 128);
 
+            let nparts = 128u32;
             if greedy {
-                // Chain all K greedy Markov steps on GPU with ZERO host-GPU round-trips!
-                let nparts = 128u32;
+                // Chain all K greedy Markov steps on GPU with ZERO host-GPU round-trips
+                // (persistent markov_logits fuses argmax1 and skips writing step_logits!).
                 for i in 0..k_draft {
                     let st_in = &self.state_buf[i & 1];
                     let st_out = &self.state_buf[(i + 1) & 1];
@@ -913,16 +996,11 @@ impl DsparkEngine {
                         n_vocab: self.n_vocab as u32,
                         base_off: (i * self.n_vocab) as u32,
                         softcap: self.softcap,
-                        pad: 0,
+                        write_logits: 0,
                     }, 5);
-                    e.dispatch((self.n_vocab.div_ceil(4), 1, 1), 128);
-
-                    e.pso(&self.psos.argmax1);
-                    e.buf(&self.step_logits, 0, 0);
-                    e.buf(&self.amax_val, 0, 1);
-                    e.buf(&self.amax_idx, 0, 2);
-                    e.buf(&self.amax_z, 0, 3);
-                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
+                    e.buf(&self.amax_val, 0, 6);
+                    e.buf(&self.amax_idx, 0, 7);
+                    e.buf(&self.amax_z, 0, 8);
                     e.dispatch((nparts as usize, 1, 1), 256);
 
                     e.pso(&self.psos.argmax2);
@@ -1002,16 +1080,11 @@ impl DsparkEngine {
                 n_vocab: self.n_vocab as u32,
                 base_off: (i * self.n_vocab) as u32,
                 softcap: self.softcap,
-                pad: 0,
+                write_logits: 1,
             }, 5);
-            e.dispatch((self.n_vocab.div_ceil(4), 1, 1), 128);
-
-            e.pso(&self.psos.argmax1);
-            e.buf(&self.step_logits, 0, 0);
-            e.buf(&self.amax_val, 0, 1);
-            e.buf(&self.amax_idx, 0, 2);
-            e.buf(&self.amax_z, 0, 3);
-            e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
+            e.buf(&self.amax_val, 0, 6);
+            e.buf(&self.amax_idx, 0, 7);
+            e.buf(&self.amax_z, 0, 8);
             e.dispatch((nparts as usize, 1, 1), 256);
 
             e.pso(&self.psos.argmax2);
@@ -1049,15 +1122,11 @@ impl DsparkEngine {
                 let lg = self.step_logits.read_range::<f32>(0, self.n_vocab);
                 sample_top64_dist(&lg, temp, &mut rng)
             };
-            // Under stochastic rejection sampling, E[min(1, p/q)] = 1 - TV(p, q) stays high even
-            // on moderate-entropy slots (e.g. 50/50 synonyms still accept ~100% if p ≈ q);
-            // p_top1^0.25 avoids prematurely truncating high-overlap stochastic blocks while cal_ema tracks drift.
             let p_slot = dist.probs.first().map_or(0.0, |&(_, p)| p.clamp(0.05, 1.0).powf(0.25));
             drafts.push(tok);
             dists.push(dist);
             slot_probs.push(p_slot);
             if self.adaptive && i + 1 < k_draft {
-                // Early-stop Markov rollout if even a 0.95-confident next token cannot raise tok/ms.
                 let mut probe = slot_probs.clone();
                 probe.push(0.95);
                 if choose_adaptive_k(&probe, cal) <= slot_probs.len() {
@@ -1077,7 +1146,6 @@ impl DsparkEngine {
         if self.adaptive {
             self.sync.borrow_mut().last_probs = slot_probs;
         }
-
         (drafts, Some(dists))
     }
 }

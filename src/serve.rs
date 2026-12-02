@@ -1074,6 +1074,23 @@ struct CpuOffloadWorker {
     handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, bool)>>,
 }
 
+/// CPU-decoded stream whose worker has finished/stopped cleanly and is waiting for GPU KV pages
+/// or a free stream slot before calling `promote_stream_to_gpu` (prevents page-pool OOM panics
+/// when concurrent swarm streams temporarily occupy the pages freed during demotion).
+struct ParkedCpuStream {
+    id: u64,
+    prompt: Vec<u32>,
+    max_new: usize,
+    sample: BatchSample,
+    seed: u64,
+    eos: Option<u32>,
+    cached_prefix_tokens: usize,
+    output: Vec<u32>,
+    thinking_budget: Option<ThinkingBudgetState>,
+    cache_keys: Option<Vec<u32>>,
+    state: CpuStreamState,
+}
+
 /// In-flight pipelined `B == 1` GPU decode step (matches `Session::generate`'s 2-step pipeline so
 /// the GPU stays 100% busy while the host streams tokens, parses SSE, and checks the request queue).
 struct InflightB1 {
@@ -1096,6 +1113,7 @@ pub struct PagedBatchEngine<'a> {
     prefill_demote_thresh: usize,
     cpu_model: Option<Arc<CpuModel>>,
     cpu_worker: Option<CpuOffloadWorker>,
+    pending_promote: Option<ParkedCpuStream>,
     inflight_b1: Option<InflightB1>,
     spec: SpecCfg,
     chunk_cache: ChunkCache,
@@ -1150,6 +1168,7 @@ impl<'a> PagedBatchEngine<'a> {
             prefill_demote_thresh: 256,
             cpu_model: None,
             cpu_worker: None,
+            pending_promote: None,
             inflight_b1: None,
             spec: SpecCfg::default(),
             chunk_cache: ChunkCache::new(),
@@ -1353,6 +1372,15 @@ impl<'a> PagedBatchEngine<'a> {
             self.stats.cancelled += 1;
             return true;
         }
+        if self.pending_promote.as_ref().is_some_and(|p| p.id == id) {
+            let p = self.pending_promote.take().unwrap();
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Cancelled, tokens: p.output,
+                prompt_tokens: p.prompt.len(), cached_prefix_tokens: p.cached_prefix_tokens,
+            });
+            self.stats.cancelled += 1;
+            return true;
+        }
         false
     }
 
@@ -1444,7 +1472,7 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     pub fn has_work(&self) -> bool {
-        !self.queue.is_empty() || !self.active.is_empty() || self.cpu_worker.is_some()
+        !self.queue.is_empty() || !self.active.is_empty() || self.cpu_worker.is_some() || self.pending_promote.is_some()
     }
 
     pub fn take_done(&mut self, id: u64) -> Option<SeqOutcome> {
@@ -1463,7 +1491,9 @@ impl<'a> PagedBatchEngine<'a> {
     /// Demote one active GPU decoding stream to a background `CpuDecoder` thread so it keeps
     /// generating tokens concurrently while the GPU executes a long prefill chunk.
     fn maybe_demote_for_prefill(&mut self, prefill_tokens: usize) {
-        if !self.cpu_offload || prefill_tokens < self.prefill_demote_thresh || self.cpu_worker.is_some() {
+        if !self.cpu_offload || prefill_tokens < self.prefill_demote_thresh
+            || self.cpu_worker.is_some() || self.pending_promote.is_some()
+        {
             return;
         }
         let Some(model) = self.cpu_model.as_ref().cloned() else { return };
@@ -1537,9 +1567,76 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.cpu_demotions += 1;
     }
 
-    /// Promote the background CPU-decoding stream right back onto the GPU whenever no long prefill
-    /// is pending and a GPU stream slot is free (keeps the GPU saturated at peak tok/s!).
+    /// Ensure GPU paged pool has at least `(need_swa, need_full)` free pages (evicting LRU cache
+    /// entries if needed). Returns `true` iff promotion can proceed without exhausting the pool.
+    fn reserve_gpu_pages_for_promote(&mut self, need_swa: usize, need_full: usize) -> bool {
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_swa && ff >= need_full {
+                return true;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+                return false;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+    }
+
+    fn finish_promote_parked(&mut self, p: ParkedCpuStream, ev: &mut StepEvent) {
+        let slot = self.free_slots.pop_front().expect("promote requires free GPU slot");
+        self.eng.promote_stream_to_gpu(slot, &p.state);
+        self.eng.set_tokens_on(slot, p.state.n_pos, &[p.state.next_tok]);
+        self.eng.set_stream_rng(slot, p.seed.wrapping_add(p.output.len() as u64 * 0x9E37_79B9_7F4A_7C15));
+        self.active.push(ActiveSeq {
+            id: p.id,
+            slot,
+            state: SeqState::Decoding,
+            prompt: p.prompt,
+            max_new: p.max_new,
+            sample: p.sample,
+            seed: p.seed,
+            eos: p.eos,
+            n_past: p.state.n_pos,
+            cached_prefix_tokens: p.cached_prefix_tokens,
+            needs_cow_tail: false,
+            output: p.output,
+            cache_split_at: None,
+            swa_min_kpos: p.state.swa_min_kpos,
+            thinking_budget: p.thinking_budget,
+            cache_keys: p.cache_keys,
+        });
+        let promote_idx = self.active.len() - 1;
+        if self.maybe_force_close_thinking(promote_idx, ev) {
+            let a = self.active.remove(promote_idx);
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+        self.stats.cpu_promotions += 1;
+    }
+
+    /// Promote any parked or background CPU-decoding stream right back onto the GPU whenever no
+    /// long prefill is pending, a GPU stream slot is free, and enough GPU KV pages are available.
     fn try_promote_from_cpu(&mut self, ev: &mut StepEvent) {
+        if let Some(parked) = self.pending_promote.take() {
+            let need_swa = parked.state.swa_pages.len();
+            let need_full = parked.state.full_pages.len();
+            if !self.free_slots.is_empty() && self.reserve_gpu_pages_for_promote(need_swa, need_full) {
+                self.finish_promote_parked(parked, ev);
+            } else {
+                self.pending_promote = Some(parked);
+                return;
+            }
+        }
         if self.cpu_worker.is_none() {
             return;
         }
@@ -1551,6 +1648,17 @@ impl<'a> PagedBatchEngine<'a> {
         }
         if !finished_bg && self.free_slots.is_empty() {
             return;
+        }
+        // Before interrupting an active CPU worker, check if the GPU pool even has a reasonable
+        // chance of fitting its pages so it keeps making forward progress on CPU if active swarm
+        // streams currently hold the pool.
+        if !finished_bg {
+            let est_pos = self.cpu_worker.as_ref().map_or(0, |w| w.prompt.len() + w.prev_output.len() + 1);
+            let est_full = est_pos.div_ceil(crate::paged::KV_BLK);
+            let est_swa = est_full.min(crate::paged::SWA_PAGES);
+            if !self.reserve_gpu_pages_for_promote(est_swa, est_full) {
+                return;
+            }
         }
 
         let mut cw = self.cpu_worker.take().unwrap();
@@ -1582,59 +1690,26 @@ impl<'a> PagedBatchEngine<'a> {
             return;
         }
 
-        // Ensure GPU paged pool has room for the promoted stream's pages (evict LRU cache if needed).
-        let need_swa = st.swa_pages.len();
-        let need_full = st.full_pages.len();
-        loop {
-            let (fs, ff) = {
-                let pg = self.eng.paged.borrow();
-                let p = pg.as_ref().unwrap();
-                (p.free_pages(0), p.free_pages(1))
-            };
-            if fs >= need_swa && ff >= need_full {
-                break;
-            }
-            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
-                break;
-            }
-            self.stats.prefix_evictions += 1;
-        }
-
-        let slot = self.free_slots.pop_front().expect("promote requires free GPU slot");
-        self.eng.promote_stream_to_gpu(slot, &st);
-        self.eng.set_tokens_on(slot, st.n_pos, &[st.next_tok]);
-        self.eng.set_stream_rng(slot, cw.seed.wrapping_add(output.len() as u64 * 0x9E37_79B9_7F4A_7C15));
-        self.active.push(ActiveSeq {
+        let parked = ParkedCpuStream {
             id: cw.id,
-            slot,
-            state: SeqState::Decoding,
             prompt: cw.prompt,
             max_new: cw.max_new,
             sample: cw.sample,
             seed: cw.seed,
             eos: cw.eos,
-            n_past: st.n_pos,
             cached_prefix_tokens: cw.cached_prefix_tokens,
-            needs_cow_tail: false,
             output,
-            cache_split_at: None,
-            swa_min_kpos: st.swa_min_kpos,
             thinking_budget: tb,
             cache_keys: cw.cache_keys,
-        });
-        let promote_idx = self.active.len() - 1;
-        if self.maybe_force_close_thinking(promote_idx, ev) {
-            let a = self.active.remove(promote_idx);
-            self.eng.reset_stream(a.slot);
-            self.free_slots.push_back(a.slot);
-            ev.finished.push(a.id);
-            self.done.insert(a.id, SeqOutcome {
-                id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
-            });
-            self.stats.completed += 1;
+            state: st,
+        };
+        let need_swa = parked.state.swa_pages.len();
+        let need_full = parked.state.full_pages.len();
+        if !self.free_slots.is_empty() && self.reserve_gpu_pages_for_promote(need_swa, need_full) {
+            self.finish_promote_parked(parked, ev);
+        } else {
+            self.pending_promote = Some(parked);
         }
-        self.stats.cpu_promotions += 1;
     }
 
     /// Drain any in-flight pipelined `B == 1` GPU decode step cleanly, emitting its token and
@@ -1698,13 +1773,13 @@ impl<'a> PagedBatchEngine<'a> {
     pub fn step(&mut self) -> StepEvent {
         let mut admit_ev = StepEvent::default();
         if self.inflight_b1.is_some()
-            && (!self.queue.is_empty() || self.active.len() != 1 || self.cpu_worker.is_some())
+            && (!self.queue.is_empty() || self.active.len() != 1 || self.cpu_worker.is_some() || self.pending_promote.is_some())
         {
             self.drain_inflight_b1(&mut admit_ev);
         }
         if self.inflight_b1.is_none() {
-            self.try_admit_fcfs(&mut admit_ev);
             self.try_promote_from_cpu(&mut admit_ev);
+            self.try_admit_fcfs(&mut admit_ev);
         }
 
         let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
@@ -2428,6 +2503,8 @@ impl<'a> PagedBatchEngine<'a> {
         }
         self.eng.restore_stream_cs(slot, &cs_seam);
         self.eng.sync_stream_tables(slot);
+        let pkeys = q.cache_keys.as_deref().unwrap_or(&q.req.prompt);
+        self.eng.dspark_try_reattach(slot, &pkeys[..plen], exact);
         self.stats.prefix_hits += 1;
         self.stats.cached_prefix_tokens += plen;
 
@@ -2724,7 +2801,10 @@ impl<'a> PagedBatchEngine<'a> {
             None
         };
         if self.eng.dspark_enabled() && segs.len() == 1 {
-            self.eng.dspark_inject_taps(segs[0].seq, segs[0].p0, segs[0].len);
+            let a = &self.active[active_indices[0]];
+            let s = segs[0];
+            let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
+            self.eng.dspark_inject_taps_keys(s.seq, s.p0, s.len, keys);
         }
 
         let mut ev = StepEvent {
@@ -3138,6 +3218,7 @@ impl<'a> PagedBatchEngine<'a> {
             let can_pipe = self.queue.is_empty()
                 && self.active.len() == 1
                 && self.cpu_worker.is_none()
+                && self.pending_promote.is_none()
                 && !spec_wants_next
                 && !budget_near
                 && pipe_has_pages
