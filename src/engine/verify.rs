@@ -927,7 +927,7 @@ impl Engine {
 
     /// Packed multi-span sequential 4-tap post-conv (+ residual + optional MoE tiled down sum).
     #[allow(clippy::too_many_arguments)]
-    fn run_verify_postconv(
+    pub(super) fn run_verify_postconv(
         &self, e: &Enc, cls: u32, spans: &[VerifySpan], d: &BatchDec, slot: usize,
         in_off: u32, out_off: u32, convw_off: u32, res_off: i32,
         hist_ch_off: u32, cs_ch_off: u32, pad0: u32, save_hist: bool,

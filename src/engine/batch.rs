@@ -665,15 +665,53 @@ impl Engine {
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 0],
         };
-        // ---- experts: one tile list of the step's (token, slot) assignments, one gate+up per selected
-        // expert (its rows fetched once for every token routed to it), then the down projection per token
+        // ---- experts: one tile list of the step's (token, slot) assignments. For non-strict B>=2
+        // decode, use the tiled int8-activation + expert-grouped verify kernels (k_moe_gu_verify_b,
+        // k_moe_down_verify_b + k_verify_postconv_multi), which union expert weights across streams
+        // on BOTH gate+up and down projections and use sdot4.
+        static ALLOW_TILED_MOE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tiled_moe = !strict_parity()
+            && ntok >= 2
+            && *ALLOW_TILED_MOE.get_or_init(|| std::env::var_os("INK_BATCH_TILED_MOE").map_or(true, |v| v != "0"));
         let bma = MoeBArgs { a: ma, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                              as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map };
         let ta = TileArgs { ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off, tiles_off: d.tiles_off,
                             ntiles_off: d.ntiles_off, pad: [0; 2] };
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
-        self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
-        self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        if tiled_moe && l.gu.ty == T_IQ4_XS {
+            let qa = MvQuantBArgs {
+                nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                in_off: [x_off, 0, 0, 0],
+                k: [E as u32, 0, 0, 0],
+            };
+            self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok, 1), 32);
+            let mut bma_gu = bma;
+            bma_gu.a.norm_off = d.xq_off as i32;
+            bma_gu.a.ss_off = d.xd_off as i32;
+            self.go(e, C_GU, "k_moe_gu_verify_b", &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
+        } else {
+            self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
+        }
+        if tiled_moe && l.dn.ty == T_IQ4_NL {
+            let mqa = MoeQuantActArgs {
+                ntok: ntok as u32, tstride: d.stride as u32, act_off: ar.act,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad: [0; 3],
+            };
+            self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok), 32);
+            let mut bma_dn = bma;
+            bma_dn.a.out_off = d.dn_part_off;
+            bma_dn.a.norm_off = d.xq_off as i32;
+            bma_dn.a.ss_off = d.xd_off as i32;
+            self.go(e, C_DOWN, "k_moe_down_verify_b", &bma_dn, (E / 16, ntok * TOPK, 1), 128);
+            let spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
+                .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
+                .collect();
+            let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
+            self.run_verify_postconv(e, C_DOWN, &spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, d.dn_part_off, false);
+        } else {
+            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
         self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x_off, Arena::vec(out), d.stride as u32, ntok);
