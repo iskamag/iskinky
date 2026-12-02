@@ -19,12 +19,21 @@ impl Engine {
     pub(crate) fn seg_pb(off: u32, rows: u32, k: u32, in_off: u32, out_off: u32) -> Seg {
         Seg { w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, in_off, in2_off: -1, norm_off: -1, ss_off: -1, ss_n: 0, out_off, ..Default::default() }
     }
+    /// Buffer holding `token_embd.weight` (`whost` when host-tiered, `w` when on device).
+    #[inline]
+    pub(crate) fn tok_embd_buf(&self) -> &Buf {
+        if self.tok_embd_host { &self.whost } else { &self.w }
+    }
+
     #[inline]
     pub(super) fn go<T>(&self, e: &Enc, cls: u32, pso: &str, args: &T, grid: (usize, usize, usize), tg: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
+        let host_emb = cls == C_EMBED && self.tok_embd_host;
+        if host_emb { e.buf(&self.whost, 0, 0); }
         e.pso(&self.gpu.pso(pso));
         e.bytes(args, 5);
         e.dispatch(grid, tg);
+        if host_emb { e.buf(&self.w, 0, 0); }
         e.barrier();
     }
     pub(super) fn mv(&self, e: &Enc, cls: u32, segs: &[Seg]) { self.mv_post(e, cls, segs, MvArgs::default()); }

@@ -388,7 +388,9 @@ impl Engine {
                 return;
             }
         }
-        // Zero-LDS F16 fast path (router + loop controller down): 1 wave/WG (1 row/WG) for full CU fill.
+        // Zero-LDS F16 fast path (router + loop controller down): 4 rows/WG x 4 waves split-K
+        // (4x less FP32 activation L2 traffic & f32->f16 conversion, 64..192 waves across 60 CUs,
+        // and 4-way parallel topk_sg in the last workgroup).
         if !strict && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_F16 && s.epi == 0 && s.k % 8 == 0)
         {
@@ -397,11 +399,11 @@ impl Engine {
             for (i, s) in segs.iter().enumerate() {
                 a.seg[i] = *s;
                 a.seg[i].tg_start = tg;
-                tg += s.nrows;
+                tg += s.nrows.div_ceil(4);
             }
             let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
             let kname = if ntok > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
-            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 32);
+            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
             return;
         }
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };

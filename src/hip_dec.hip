@@ -1397,8 +1397,10 @@ extern "C" __global__ void k_mv_loopcd_q8_b8(void * __b0, void * __b1, void * __
     k_mv_loopcd_q8_b_impl<8>(__b0, __b2, __b5);
 }
 
-// Zero-LDS batched F16 segmented matvec (router + loop controller down): 1 wave/WG (1 row/WG)
-// so N=64 FFN ctrl (64 WGs) and N=128 router (128 WGs) saturate all 60 CUs on gfx1030.
+// Batched F16 segmented matvec (router + loop controller down): 4 rows/WG x 4 waves split-K
+// (128 threads, stride 1024 -> 3..5 iterations/wave). Loads and converts each token's FP32 slice
+// ONCE across 4 rows (cutting L2 activation traffic & f32->f16 conversion 4x), fills 60 CUs with
+// 64..192 active waves, and runs topk_sg across 4 waves in parallel in the last workgroup.
 template <int NT>
 __device__ __forceinline__ void k_mv_f16_b_impl(void * __b1, void * __b2, void * __b5, void * __b7) {
     const uchar * PB = (const uchar *)__b1;
@@ -1407,48 +1409,90 @@ __device__ __forceinline__ void k_mv_f16_b_impl(void * __b1, void * __b2, void *
     const MvArgs & args = B.a;
     atomic_uint * CTR = (atomic_uint *)__b7;
     __shared__ uint flag;
+    __shared__ float wsum[4][4][NT];
     const uint tg = blockIdx.x, ntg = gridDim.x;
-    const uint lane = threadIdx.x & 31;
+    const uint tid = threadIdx.x;
+    const uint wave = tid >> 5, lane = tid & 31;
     const uint nt = B.ntok;
 
     uint si = 0;
     while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
     const Seg & S = args.seg[si];
-    const uint row = tg - S.tg_start;
-    if (row < S.nrows) {
-        const uchar * wp = PB + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong)row * S.row_bytes;
-        float lo[NT] = {}, hi[NT] = {};
+    const uint row0 = (tg - S.tg_start) * 4u;
+    if (row0 < S.nrows) {
+        const uchar * base = PB + (ulong(S.w_hi) << 32 | S.w_lo);
+        const uchar * wp[4];
+        #pragma unroll
+        for (uint r = 0; r < 4; r++) {
+            const uint rr = (row0 + r < S.nrows) ? (row0 + r) : (S.nrows - 1);
+            wp[r] = base + (ulong)rr * S.row_bytes;
+        }
+        float acc[4][NT];
+        #pragma unroll
+        for (uint r = 0; r < 4; r++)
+            #pragma unroll
+            for (uint t = 0; t < NT; t++) acc[r][t] = 0.0f;
+
         #pragma unroll 2
-        for (uint i = lane * 8; i < S.K; i += 256) {
-            const v4u w = *(const v4u *)(wp + 2 * i);
+        for (uint i = tid * 8; i < S.K; i += 1024) {
+            const v4u w0 = *(const v4u *)(wp[0] + 2 * i);
+            const v4u w1 = *(const v4u *)(wp[1] + 2 * i);
+            const v4u w2 = *(const v4u *)(wp[2] + 2 * i);
+            const v4u w3 = *(const v4u *)(wp[3] + 2 * i);
             #pragma unroll
             for (uint t = 0; t < NT; t++) {
                 if (t >= nt) break;
                 const float * x = A + (ulong)t * B.tstride + S.in_off + i;
                 const v4f xa = *(const v4f *)(x + 0);
                 const v4f xb = *(const v4f *)(x + 4);
-                lo[t] = d_fdot2(as_type<v2h>(w.x), mk_v2h(mk_v2f(xa.x, xa.y)), lo[t]);
-                lo[t] = d_fdot2(as_type<v2h>(w.y), mk_v2h(mk_v2f(xa.z, xa.w)), lo[t]);
-                hi[t] = d_fdot2(as_type<v2h>(w.z), mk_v2h(mk_v2f(xb.x, xb.y)), hi[t]);
-                hi[t] = d_fdot2(as_type<v2h>(w.w), mk_v2h(mk_v2f(xb.z, xb.w)), hi[t]);
+                const v2h x0 = mk_v2h(mk_v2f(xa.x, xa.y));
+                const v2h x1 = mk_v2h(mk_v2f(xa.z, xa.w));
+                const v2h x2 = mk_v2h(mk_v2f(xb.x, xb.y));
+                const v2h x3 = mk_v2h(mk_v2f(xb.z, xb.w));
+                acc[0][t] = d_fdot2(as_type<v2h>(w0.x), x0, acc[0][t]);
+                acc[0][t] = d_fdot2(as_type<v2h>(w0.y), x1, acc[0][t]);
+                acc[0][t] = d_fdot2(as_type<v2h>(w0.z), x2, acc[0][t]);
+                acc[0][t] = d_fdot2(as_type<v2h>(w0.w), x3, acc[0][t]);
+                acc[1][t] = d_fdot2(as_type<v2h>(w1.x), x0, acc[1][t]);
+                acc[1][t] = d_fdot2(as_type<v2h>(w1.y), x1, acc[1][t]);
+                acc[1][t] = d_fdot2(as_type<v2h>(w1.z), x2, acc[1][t]);
+                acc[1][t] = d_fdot2(as_type<v2h>(w1.w), x3, acc[1][t]);
+                acc[2][t] = d_fdot2(as_type<v2h>(w2.x), x0, acc[2][t]);
+                acc[2][t] = d_fdot2(as_type<v2h>(w2.y), x1, acc[2][t]);
+                acc[2][t] = d_fdot2(as_type<v2h>(w2.z), x2, acc[2][t]);
+                acc[2][t] = d_fdot2(as_type<v2h>(w2.w), x3, acc[2][t]);
+                acc[3][t] = d_fdot2(as_type<v2h>(w3.x), x0, acc[3][t]);
+                acc[3][t] = d_fdot2(as_type<v2h>(w3.y), x1, acc[3][t]);
+                acc[3][t] = d_fdot2(as_type<v2h>(w3.z), x2, acc[3][t]);
+                acc[3][t] = d_fdot2(as_type<v2h>(w3.w), x3, acc[3][t]);
             }
         }
-        for (uint t = 0; t < nt; t++) {
-            const float y = simd_sum(lo[t] + hi[t]);
-            if (lane == 0) A[(ulong)t * B.tstride + S.out_off + row] = y;
+        #pragma unroll
+        for (uint r = 0; r < 4; r++) {
+            #pragma unroll
+            for (uint t = 0; t < NT; t++) {
+                if (t >= nt) break;
+                const float s = simd_sum(acc[r][t]);
+                if (lane == 0) wsum[wave][r][t] = s;
+            }
+        }
+        __syncthreads();
+        if (lane < nt && row0 + wave < S.nrows) {
+            A[(ulong)lane * B.tstride + S.out_off + row0 + wave] =
+                wsum[0][wave][lane] + wsum[1][wave][lane] + wsum[2][wave][lane] + wsum[3][wave][lane];
         }
     }
-    if (args.post == 1 && last_tg(CTR + args.ctr, ntg, lane, &flag)) {
-        for (uint t = 0; t < nt; t++)
+    if (args.post == 1 && last_tg(CTR + args.ctr, ntg, (ushort)tid, &flag)) {
+        for (uint t = wave; t < nt; t += 4)
             topk_sg(A + (ulong)t * B.tstride, PB, args.seg[0].out_off, args.bias_off, args.sel_off, args.wscale, lane);
     }
 }
 
-extern "C" __global__ void k_mv_f16_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+extern "C" __global__ void __launch_bounds__(128) k_mv_f16_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
     k_mv_f16_b_impl<4>(__b1, __b2, __b5, __b7);
 }
 
-extern "C" __global__ void k_mv_f16_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
+extern "C" __global__ void __launch_bounds__(128) k_mv_f16_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
     k_mv_f16_b_impl<8>(__b1, __b2, __b5, __b7);
 }
 

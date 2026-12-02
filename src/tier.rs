@@ -42,6 +42,13 @@ static PLACED: RwLock<Option<Weights>> = RwLock::new(None);
 
 fn is_expert(name: &str) -> bool { name.contains("_exps") }
 
+/// `token_embd.weight` (469 MiB) is only read as 1..8 sparse rows/step (`+2.3 us/step` over PCIe),
+/// so placing it in pinned mapped host RAM frees 469 MiB VRAM (+24K KV4 tokens) at ~0% tok/s cost.
+/// Set `INK_DEVICE_EMBD=1` to force it back onto device VRAM.
+fn is_host_always(name: &str) -> bool {
+    name == "token_embd.weight" && std::env::var("INK_DEVICE_EMBD").map_or(true, |v| v == "0")
+}
+
 fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
@@ -75,7 +82,11 @@ pub fn plan(g: &Gguf, budget: usize) -> Weights {
     let (mut dev, mut host) = (0usize, 0usize);
     for t in ts.iter_mut() {
         let n = ((t.bytes as usize) + 255) / 256 * 256;
-        if dev + n <= budget || !t.expert {
+        if is_host_always(&t.name) {
+            t.tier = Tier::Host;
+            t.off = host as u64;
+            host += n;
+        } else if dev + n <= budget || !t.expert {
             t.tier = Tier::Device;
             t.off = dev as u64;
             dev += n;
@@ -121,6 +132,22 @@ pub fn offset_of(name: &str) -> Option<u64> {
     })
 }
 
+/// whether a tensor was placed in the pinned mapped host arena (`Engine::whost`)
+pub fn is_host(name: &str) -> bool {
+    let guard = PLACED.read().unwrap();
+    let Some(w) = guard.as_ref() else { return false };
+    w.by_name.get(name).is_some_and(|&i| w.tensors[i].tier == Tier::Host)
+}
+
+/// relative byte offset of a host-tiered tensor inside `Engine::whost`
+pub fn host_offset_of(name: &str) -> Option<u64> {
+    let guard = PLACED.read().unwrap();
+    let w = guard.as_ref()?;
+    let i = *w.by_name.get(name)?;
+    let t = &w.tensors[i];
+    (t.tier == Tier::Host).then_some(t.off)
+}
+
 pub fn stats() -> Option<(usize, usize, usize, usize)> {
     PLACED.read().unwrap().as_ref().map(|w| w.summary())
 }
@@ -148,5 +175,7 @@ mod tests {
         assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
         assert_eq!(ordered[3], "blk.23.ffn_down_exps.weight");
         assert_eq!(ordered[6], "blk.0.ffn_gate_up_exps.weight");
+        assert!(is_host_always("token_embd.weight"));
+        assert!(!is_host_always("output.weight"));
     }
 }
