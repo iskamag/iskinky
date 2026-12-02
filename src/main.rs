@@ -1107,7 +1107,12 @@ fn specprobe(o: &Opts) {
     let base_step = step_ms[step_ms.len() / 2];
     println!("=== 1. verify_batch latency (loop_cd={:.2}) ===", eng.loop_cd.get());
     println!("  single step       : {base_step:6.2} ms (1.00x)");
-    for &t in &[2usize, 3, 4, 5, 6, 7, 8] {
+    // INK_SPECPROBE_T="4,5" restricts the widths (isolated per-width kernel profiles under rocprofv3)
+    let widths: Vec<usize> = match std::env::var("INK_SPECPROBE_T") {
+        Ok(s) => s.split(',').map(|w| w.trim().parse().expect("INK_SPECPROBE_T width")).filter(|&w| (2..=8).contains(&w)).collect(),
+        Err(_) => (2..=8).collect(),
+    };
+    for &t in &widths {
         let mut ts = Vec::new();
         for _ in 0..11 {
             let t0 = std::time::Instant::now();

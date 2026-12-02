@@ -154,6 +154,7 @@ build_if_stale() {
   add_paged() {
     script+="; echo '=== pagedtest (fp16) ==='; build_if_stale '$build_dir/paged' pagedtest.hip '' $deps_paged && '$build_dir/paged'"
     script+="; echo '=== pagedtest (-DKV8) ==='; build_if_stale '$build_dir/paged_kv8' pagedtest.hip '-DKV8' $deps_paged && '$build_dir/paged_kv8'"
+    script+="; echo '=== vmultitest (multi-span verify attention) ==='; build_if_stale '$build_dir/vmulti' vmultitest.hip '' $deps_paged && '$build_dir/vmulti'"
   }
   add_loopcd() {
     script+="; echo '=== loopcd ==='; build_if_stale '$build_dir/loopcd' loopcd.hip '' $deps_core && '$build_dir/loopcd'"
