@@ -224,6 +224,11 @@ Two things learned the hard way and worth keeping:
 * **Top-k expert pruning on single-token `--spec-loop` draft layers** (running top-4/3/2 experts on discarded Pass 2 +
   Tail draft layers): minimal latency savings (single-token decode is dominated by dense projections and LM head) while
   lowering prose acceptance. Rejected; full `TOPK=8` is kept.
+* **Widening speculative verification from `T=8` to `T=16`** (`SPEC_MAX_VERIFY=16`, zero-spill `*_b16` verify kernels
+  giving `B=4` streams `k=3` DSpark drafts/stream instead of `k=1`): lost across `B=4` shared, `B=4` distinct, and
+  `B=2` shared in 3-pair interleaved A/B. Pushing verify width from 8 to 16 tokens fans out unique active MoE experts
+  and multiplies sequential DSpark draft steps faster than geometric acceptance grows accepted tokens per round, while
+  also consuming extra verify-arena VRAM. Rejected; `SPEC_MAX_VERIFY=8` stays optimal for this 128-expert top-8 MoE.
 
 ## Metal assumptions that HIP does not share (all were real bugs)
 

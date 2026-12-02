@@ -283,6 +283,38 @@ pub fn budget_pages(
     budget_pages_hybrid(budget_bytes, n_swa_slots, n_full_slots, swa_min, full_min, swa_max, full_max, pb, pb, swa_split)
 }
 
+/// Compute dynamic `(swa_max, swa_split)` when `INK_PAGE_SPLIT` is not explicitly set.
+///
+/// Under `--kv4` (40 KV8 SWA slots = 2.5 MiB/page vs 8 KV4 Full slots = 0.266 MiB/page), sizes SWA
+/// to the real concurrent active working set (`SWA_PAGES * streams + chunk_pages`) so dense KV4
+/// Full pages absorb all surplus VRAM for long contexts and prefix caches without manual tuning.
+#[allow(clippy::too_many_arguments)]
+pub fn dynamic_swa_plan(
+    budget_bytes: usize,
+    n_swa_slots: usize,
+    swa_pb: usize,
+    swa_min: usize,
+    streams: usize,
+    chunk: usize,
+    kv4: bool,
+    explicit_split: Option<f32>,
+) -> (usize, Option<f32>) {
+    let active_swa = SWA_PAGES * streams + chunk.div_ceil(KV_BLK);
+    let swa_max = (active_swa + streams * 16).max(swa_min);
+    let swa_split = explicit_split.or_else(|| {
+        if kv4 {
+            // Add 1 page of rounding margin so floor division in `budget_pages_hybrid`
+            // never lands 1 page shy of `active_swa` when unconstrained by the 0.45 cap.
+            let want_swa_bytes = (active_swa + 1) * n_swa_slots * swa_pb;
+            let frac = (want_swa_bytes as f64 / budget_bytes.max(1) as f64) as f32;
+            Some(frac.clamp(0.10, 0.45))
+        } else {
+            None
+        }
+    });
+    (swa_max, swa_split)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn budget_pages_hybrid(
     budget_bytes: usize,
@@ -845,6 +877,35 @@ mod tests {
         // Too small for minimums -> Err
         let err = budget_pages(100 << 20, SWA_SLOTS, FULL_SLOTS, 41, 8, 200, 1000, 2, None).unwrap_err();
         assert!(err.contains("smaller than the minimum"), "{err}");
+    }
+
+    #[test]
+    fn dynamic_kv4_plan_sizes_swa_to_active_streams_and_gives_surplus_to_full() {
+        let swa_pb = page_bytes(1); // KV8 SWA
+        let full_pb = crate::kv4::KV4_PAGE_BYTES;
+        let chunk = 256;
+        let swa_min = swa_pages(chunk);
+
+        // 4 streams @ 984 MiB & 32K ctx: SWA covers all 4 active windows + chunk, Full gets >2000 pages (>64K tok)
+        let (swa_max, split) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, None);
+        let (s4, f4) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max, 8192, swa_pb, full_pb, split).unwrap();
+        assert!(s4 >= SWA_PAGES * 4 + 8 && s4 <= swa_max, "s4={s4} swa_max={swa_max}");
+        assert!(f4 > 2000, "expected >2000 KV4 full pages, got {f4}");
+
+        // 1 stream @ 984 MiB: SWA stays lean (~42 pages), Full absorbs almost entire budget (>3000 pages)
+        let (swa_max1, split1) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 1, chunk, true, None);
+        let (s1, f1) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max1, 8192, swa_pb, full_pb, split1).unwrap();
+        assert!(s1 >= swa_min && s1 < s4, "s1={s1} should be leaner than s4={s4}");
+        assert!(f1 > 3000, "expected >3000 KV4 full pages for 1 stream, got {f1}");
+
+        // Tight budget (256 MiB, 4 streams): clamps split to 0.45 without failing or starving Full
+        let (swa_max_t, split_t) = dynamic_swa_plan(256 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, None);
+        let (st, ft) = budget_pages_hybrid(256 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max_t, 8192, swa_pb, full_pb, split_t).unwrap();
+        assert!(st >= swa_min && ft > 400, "st={st} ft={ft}");
+
+        // Explicit INK_PAGE_SPLIT override is always respected verbatim
+        let (_, ov) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, Some(0.6));
+        assert_eq!(ov, Some(0.6));
     }
 
     #[test]
