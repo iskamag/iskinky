@@ -2,12 +2,14 @@
 
 - Repo layout: `erisinky/` is the single tracked repo (`src/` Rust + HIP kernels, `hip/` generators/harnesses, `docs/` architecture/design docs, `ref/` gate baselines + research notes/scripts + `.qualia` cartridges, `tools/` dev helpers, `tests/` consolidated integration suites). Binary weight/tensor blobs (`*.gguf`, `*.pt`, `*.npz`, `*.npy`) stay untracked.
 - Read `ROCM.md`, `docs/roadmap.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` first.
-- Target file: IQ4_XS (`Inkling-2-Mini-AD-IQ4_XS.gguf` clean base for `.qualia`; `Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf` for historical gate baselines).
-- Work in the `ink` container: workspace `/w`, repo `/w/erisinky`, models `/models`. One GPU job at a time; `flock /tmp/inkling-gpu.lock`; kill leftovers.
-- Never edit generated `erisinky/src/kernels.hip`; regenerate per the docs and require `git diff --exit-code` on it.
-- Hand-written kernels live in `erisinky/src/hip_*.hip`.
-- Before commit: both gate modes (`erisinky/ref/iq4xs-gate.md`) and `erisinky/hip/gemmtest` `ALL OK`; run that full set once, when the work is done, not after every edit.
-- After that set, an edit gets only the check that covers its path: a batch-only kernel change is `cargo test --test paged_batch`, not the gate (the gate never reaches the batched kernels). Re-running the full set for a diff outside its path is waste.
+- Target file: `Inkling-2-Mini-AD-IQ4_XS.gguf` (clean unmodified base, 13.97 GiB — single active checkpoint for gate, tests, and live serving with `.qualia` so it stays hot in RAM without 28 GiB page-cache thrashing).
+- Work in the `ink` container: workspace `/w`, repo `/w/erisinky`, models `/models`. One GPU job at a time; `flock /w/.inkling-gpu.lock` (via `tools/inkdev.sh`); kill leftovers.
+- Never edit generated `src/kernels.hip`; regenerate via `tools/inkdev.sh gen` and require `git diff --exit-code` on it.
+- Hand-written kernels live in `src/hip_*.hip`.
+- Scope validation to what changed (run once when done, not after every edit; never re-run unrelated harnesses/gates):
+  - Docs / tools / `.qualia` / pure-Rust API/serving edits: `tools/inkdev.sh unit` + only the targeted integration suite (`serve_e2e`, `specdec_exact`, or `paged_core`) — skip `harness` and `gate`.
+  - Hand-written kernel edits (`src/hip_*.hip`) or core decode/prefill math: `tools/inkdev.sh unit` + only the matching mtime-cached `tools/inkdev.sh harness <iq4|paged|loopcd>` + 1-load `tools/inkdev.sh gate` (+ targeted suite for batch/spec/paged paths, e.g. `tools/inkdev.sh test paged_core --paged -- streams_snap_batch`).
+  - `hip/gen.py` or `*.metal` changes: `tools/inkdev.sh check-all` (`gen` + `build` + `unit` + mtime-cached `harness all` + 1-load `gate`).
 - Get test constants (step counts, prompt lengths) right before the first commit; do not stack a follow-up commit for a tweak the task commit should have contained.
 - A `--no-ff` merge whose side branch contains the target tip has a byte-identical tree: verify with `git diff --exit-code <branch> rocm` (or equal `git rev-parse <ref>^{tree}`) instead of re-running tests. Re-test only after a hand-resolved conflict or when the target branch moved.
 - Perf claims need interleaved A/B, 3 pairs. Numbers go in commit messages, never docs. `INK_SKIP` is not attribution.

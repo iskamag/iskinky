@@ -5,7 +5,7 @@
 //! dense rings and, with `INK_PAGED_KV=1`, on pages. Needs the IQ4_XS model and a GPU; ignored by
 //! default:
 //!
-//!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test kvrec_kernel -- --ignored --nocapture
 //!
 //! `INK_KV8=1` runs the 8-bit records.
@@ -16,7 +16,7 @@ use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn prompt(n: usize) -> Vec<u32> { (0..n).map(|i| ((i.wrapping_mul(7919).wrapping_add(41)) % 50_000) as u32).collect() }

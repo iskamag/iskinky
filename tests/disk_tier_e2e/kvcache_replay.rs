@@ -15,7 +15,7 @@
 //!    the streaming tier file -> restore on fresh Engine -> spilled pages match bit-identically.
 //!
 //! Run inside `ink` under `flock /tmp/inkling-gpu.lock`:
-//!   INK_VRAM_RESERVE=536870912 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_VRAM_RESERVE=536870912 INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test kvcache_disk_replay -- --ignored --nocapture
 
 use inkling::engine::{Engine, LoadOpts, EXT, KV_DISK, N_SLOT};
@@ -24,7 +24,7 @@ use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn kv8_env() -> bool { std::env::var("INK_KV8").is_ok() }

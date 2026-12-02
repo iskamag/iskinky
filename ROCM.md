@@ -142,10 +142,11 @@ After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as roo
 
 ## Correctness
 
-There is one gate, defined by text, in `ref/iq4xs-gate.md`: two prompts, greedy, chat template, reasoning effort
-none, `--loop-cd 0` (since `--loop-cd` is enabled by default), 24 and 16 tokens, checked in both
-`INK_STRICT_PARITY=1` and default mode, and character-identical to llama.cpp's output for the same file. A change
-that moves those characters is a bug report, not a re-baseline.
+There is one 1-load gate (`./tools/inkdev.sh gate`), defined by text in `ref/iq4xs-gate.md`: two prompts, greedy,
+chat template, reasoning effort none, `--loop-cd 0` (since `--loop-cd` is enabled by default), 24 and 16 tokens,
+checked in both `default` and `strict` parity modes in a single model load (`inkling gate`). A change that moves
+those characters is a bug report, not a re-baseline. Scope pre-commit validation to what actually changed (see
+`AGENTS.md`): `tools/inkdev.sh harness` caches compiled harness binaries by mtime so unchanged `.hip` suites cost ~1s.
 
 Two things learned the hard way and worth keeping:
 * **Check both output paths.** Greedy goes through `token_at`, sampling through `logits`. A bug in one leaves

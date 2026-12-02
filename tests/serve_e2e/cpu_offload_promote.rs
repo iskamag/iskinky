@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 static GPU: Mutex<()> = Mutex::new(());
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn kld(p: &[f32], q: &[f32], softcap: f32) -> (f64, usize, usize) {

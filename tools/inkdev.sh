@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_NAME="$(basename "$REPO_DIR")"
 CONTAINER="${INK_CONTAINER:-ink}"
-MODEL="${INK_MODEL:-/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf}"
+MODEL="${INK_MODEL:-/models/Inkling-2-Mini-AD-IQ4_XS.gguf}"
 VRAM_RESERVE="${INK_VRAM_RESERVE:-536870912}"
 GPU_ARCH="${INK_GPU_ARCH:-gfx1030}"
 LOCK_FILE="/w/.inkling-gpu.lock"
@@ -34,10 +34,10 @@ Build & invariants:
   unit [filter]               Run cargo test --release --lib (CPU-only, no GPU lock)
 
 GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
-  harness [iq4|paged|loopcd|attn|all]
-                              Build & run hip/gemmtest harnesses (default: all -> iq4, paged fp16+kv8, loopcd)
+  harness [iq4|paged|loopcd|attn|all] [--force]
+                              Build (mtime-cached) & run hip/gemmtest harnesses (default: all)
   gate [--kv8] [--paged] [--strict-only] [--default-only]
-                              Run both ref/iq4xs-gate.md prompts with --loop-cd 0 and check char-exact parity
+                              1-load parity gate: both ref/iq4xs-gate.md prompts across default+strict
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
                               Run one of the 5 consolidated GPU suites (paged_core, serve_e2e,
                               specdec_exact, disk_tier_e2e, misc_kernels); pass a subtest filter after --
@@ -116,23 +116,49 @@ cmd_unit() {
 }
 
 cmd_harness() {
-  local which="${1:-all}"
+  local which="all" force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      all|iq4|paged|loopcd|attn) which="$1"; shift ;;
+      *) echo "unknown harness arg: $1 (expected iq4|paged|loopcd|attn|all [--force])" >&2; exit 2 ;;
+    esac
+  done
   local build_dir="$TARGET_DIR/gemmtest"
-  local script="set -euo pipefail; mkdir -p '$build_dir'; cd hip/gemmtest"
   local common="-O3 --offload-arch=$GPU_ARCH -I ../../src -I ../../hip"
+  local script="set -euo pipefail; mkdir -p '$build_dir'; cd hip/gemmtest
+build_if_stale() {
+  local out=\"\$1\" src=\"\$2\" extra=\"\$3\"; shift 3
+  local rebuild=$force
+  if [[ ! -x \"\$out\" ]]; then rebuild=1; else
+    for dep in \"\$src\" \"\$@\"; do
+      if [[ \"\$dep\" -nt \"\$out\" ]]; then rebuild=1; break; fi
+    done
+  fi
+  if [[ \$rebuild -eq 1 ]]; then
+    echo \"[harness] compiling \$(basename \"\$out\")...\"
+    hipcc $common \$extra -o \"\$out\" \"\$src\"
+  else
+    echo \"[harness] cached \$(basename \"\$out\")\"
+  fi
+}"
+
+  local deps_core="../../src/kernels.hip ../../src/hip_dec.hip ../../src/hip_iq4.hip ../../src/hip_attn.hip ../../hip/msl_compat.h"
+  local deps_paged="$deps_core ../../src/hip_paged.hip ../../src/hip_serve.hip ../../src/hip_kv4.hip ../../src/hip_spec.hip ../../src/hip_dspark.hip"
+  local deps_iq4="$deps_paged ../../src/hip_gemm.hip"
 
   add_iq4() {
-    script+="; echo '=== iq4test ==='; hipcc $common -o '$build_dir/iq4' iq4test.hip && '$build_dir/iq4'"
+    script+="; echo '=== iq4test ==='; build_if_stale '$build_dir/iq4' iq4test.hip '' $deps_iq4 && '$build_dir/iq4'"
   }
   add_paged() {
-    script+="; echo '=== pagedtest (fp16) ==='; hipcc $common -o '$build_dir/paged' pagedtest.hip && '$build_dir/paged'"
-    script+="; echo '=== pagedtest (-DKV8) ==='; hipcc $common -DKV8 -o '$build_dir/paged_kv8' pagedtest.hip && '$build_dir/paged_kv8'"
+    script+="; echo '=== pagedtest (fp16) ==='; build_if_stale '$build_dir/paged' pagedtest.hip '' $deps_paged && '$build_dir/paged'"
+    script+="; echo '=== pagedtest (-DKV8) ==='; build_if_stale '$build_dir/paged_kv8' pagedtest.hip '-DKV8' $deps_paged && '$build_dir/paged_kv8'"
   }
   add_loopcd() {
-    script+="; echo '=== loopcd ==='; hipcc $common -o '$build_dir/loopcd' loopcd.hip && '$build_dir/loopcd'"
+    script+="; echo '=== loopcd ==='; build_if_stale '$build_dir/loopcd' loopcd.hip '' $deps_core && '$build_dir/loopcd'"
   }
   add_attn() {
-    script+="; echo '=== attntest ==='; hipcc $common -o '$build_dir/attn' attntest.hip && '$build_dir/attn'"
+    script+="; echo '=== attntest ==='; build_if_stale '$build_dir/attn' attntest.hip '' $deps_core && '$build_dir/attn'"
   }
 
   case "$which" in
@@ -141,56 +167,46 @@ cmd_harness() {
     paged) add_paged ;;
     loopcd) add_loopcd ;;
     attn) add_attn ;;
-    *) echo "unknown harness: $which (expected iq4|paged|loopcd|attn|all)" >&2; exit 2 ;;
   esac
 
   run_in_ink --gpu -- bash -c "$script"
 }
 
 cmd_gate() {
-  local kv8=0 paged=0 modes=("default" "strict")
+  local kv8=0 paged=0 mode_cfg="both"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --kv8) kv8=1; shift ;;
       --paged) paged=1; shift ;;
-      --strict-only) modes=("strict"); shift ;;
-      --default-only) modes=("default"); shift ;;
+      --strict-only) mode_cfg="strict"; shift ;;
+      --default-only) mode_cfg="default"; shift ;;
       *) echo "unknown gate flag: $1" >&2; exit 2 ;;
     esac
   done
 
-  local exp1='The user asks to say hello in French. Need answer concise. French greeting: "Bonjour" ('
-  local exp2='The user asks a simple factual question: "The capital of France'
+  local exp1 exp2
+  case "$(basename "$MODEL")" in
+    Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf)
+      exp1='The user asks to say hello in French. Need answer concise. French greeting: "Bonjour" ('
+      exp2='The user asks a simple factual question: "The capital of France'
+      ;;
+    *)
+      exp1='The user asks to say hello in French. This is a simple translation/language request. Need answer likely "'
+      exp2='The user asks a simple factual question: "The capital of France'
+      ;;
+  esac
+
   local bin="$TARGET_DIR/release/inkling"
-  local fail=0
+  local envs=(
+    -e "INK_GATE_MODE=$mode_cfg"
+    -e "INK_GATE_EXP1=$exp1"
+    -e "INK_GATE_EXP2=$exp2"
+  )
+  local args=(gate -m "$MODEL" -c 1024)
+  [[ $paged -eq 1 ]] && envs+=(-e "INK_PAGED_KV=1")
+  [[ $kv8 -eq 1 ]] && args+=(--kv8)
 
-  for mode in "${modes[@]}"; do
-    for idx in 1 2; do
-      local prompt n exp
-      if [[ $idx -eq 1 ]]; then
-        prompt="Say hello in French."; n=24; exp="$exp1"
-      else
-        prompt="The capital of France is"; n=16; exp="$exp2"
-      fi
-      local envs=()
-      local args=(run -m "$MODEL" -p "$prompt" -n "$n" -c 1024 --greedy --effort none --loop-cd 0)
-      [[ "$mode" == "strict" ]] && envs+=(-e "INK_STRICT_PARITY=1")
-      [[ $paged -eq 1 ]] && envs+=(-e "INK_PAGED_KV=1")
-      [[ $kv8 -eq 1 ]] && args+=(--kv8)
-
-      local tag="${mode}$([[ $kv8 -eq 1 ]] && echo '-kv8')$([[ $paged -eq 1 ]] && echo '-paged')-p${idx}"
-      local raw got
-      raw="$(run_in_ink --gpu "${envs[@]}" -- "$bin" "${args[@]}" 2>/dev/null)"
-      got="$(printf '%s' "$raw" | sed -e 's/\x1b\[[0-9;]*m//g')"
-      if [[ "$got" == "$exp" ]]; then
-        printf '[gate] %-28s MATCH\n' "$tag"
-      else
-        printf '[gate] %-28s FAIL\n  want: %q\n  got : %q\n' "$tag" "$exp" "$got" >&2
-        fail=1
-      fi
-    done
-  done
-  return $fail
+  run_in_ink --gpu "${envs[@]}" -- "$bin" "${args[@]}"
 }
 
 cmd_test() {
@@ -316,7 +332,7 @@ cmd_nobs_e2e() {
     sleep 0.5
   done
   curl -sf "http://127.0.0.1:$port/health" >/dev/null || { echo "[nobs-e2e] server failed to start" >&2; exit 1; }
-  (cd "$tmpd" && nobs --run -u --model local:Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf -p "Write fib.py with fib(n) returning the nth Fibonacci number, run python3 -c 'import fib; assert fib.fib(10)==55; print(\"OK\")', and reply with OK.")
+  (cd "$tmpd" && nobs --run -u --model "local:$(basename "$MODEL")" -p "Write fib.py with fib(n) returning the nth Fibonacci number, run python3 -c 'import fib; assert fib.fib(10)==55; print(\"OK\")', and reply with OK.")
   local stats; stats="$(curl -sf "http://127.0.0.1:$port/stats")"
   echo "[nobs-e2e] stats: $stats"
   test -f "$tmpd/fib.py" || { echo "[nobs-e2e] FAIL: fib.py was not created" >&2; exit 1; }

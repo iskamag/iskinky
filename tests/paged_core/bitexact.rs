@@ -2,7 +2,7 @@
 //! logit of every step compared as raw f32 bits (and the K/V row of every slot at the first decoded
 //! position). Needs the IQ4_XS model and a GPU; ignored by default.
 //!
-//!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_bitexact -- --ignored --nocapture
 //!
 //! The test runs itself twice, one engine per process (dense writes the tokens and logits, paged
@@ -15,7 +15,7 @@ use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 thread_local! { static ROWS: std::cell::RefCell<Option<Vec<(Vec<u16>, Vec<u16>)>>> = const { std::cell::RefCell::new(None) }; }

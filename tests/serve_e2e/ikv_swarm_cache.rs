@@ -11,7 +11,7 @@ use inkling::tokenizer::Tokenizer;
 
 fn model_path() -> String {
     std::env::var("INK_MODEL")
-        .unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+        .unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn chat_wrap(system: &str, user: &str) -> String {
