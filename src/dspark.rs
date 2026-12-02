@@ -28,6 +28,9 @@ pub const DS_MAX_BLOCK: usize = 8;
 pub const DS_SWA_RING: usize = 1056;
 pub const DS_SWA_WINDOW: usize = 1025;
 pub const DS_KV_TOK_STRIDE: usize = 2 * DS_NKV * (DS_HD + 4); // 2112 B
+const DS_ATTN_MAX_SPLITS: usize = 32;
+const DS_ATTN_PART_STRIDE: usize = DS_HD + 2;
+const DS_TOP_CAND_MAX: usize = 2048;
 
 /// Target execution-order layer visits tapped for DSpark (`dflash.target_layers`).
 pub const DS_TARGET_VISITS: [usize; 4] = [5, 23, 41, 48];
@@ -76,7 +79,12 @@ struct DsQkRopeKvArgs {
 #[repr(C)] #[derive(Clone, Copy)]
 struct DsAttnArgs {
     n_blk: u32, ctx_lo: u32, ctx_len: u32, is_swa: u32,
-    kv_layer_off_bytes: u32, scale: f32, pad0: u32, pad1: u32,
+    kv_layer_off_bytes: u32, scale: f32, n_splits: u32, pad1: u32,
+}
+
+#[repr(C)] #[derive(Clone, Copy)]
+struct DsTopCandArgs {
+    n_vocab: u32, max_out: u32, margin: f32, pad: u32,
 }
 
 #[repr(C)] #[derive(Clone, Copy)]
@@ -146,6 +154,10 @@ struct DsSyncState {
     seq: Option<usize>,
     synced_pos: usize,
     f_rnn_pos: Option<usize>,
+    /// Online self-calibration multiplier (`actual_accept / predicted_prob`) for adaptive K.
+    cal_ema: f32,
+    /// Per-slot draft probabilities of the most recent `draft_block` call (for `observe_accept`).
+    last_probs: Vec<f32>,
 }
 
 struct DsPsos {
@@ -155,12 +167,14 @@ struct DsPsos {
     quant_i8: Pso,
     mm: Pso,
     qk_rope_kv: Pso,
-    attn: Pso,
+    attn_p1: Pso,
+    attn_p2: Pso,
     swiglu: Pso,
     joint_rnn: Pso,
     markov_logits: Pso,
     argmax1: Pso,
     argmax2: Pso,
+    top_cand: Pso,
 }
 
 /// GPU-resident DSpark 3-layer block drafter with Host-RAM `markov_w1` and symmetric int8 draft KV.
@@ -201,6 +215,7 @@ pub struct DsparkEngine {
     k_buf: Buf,        // [inj_cap.max(DS_MAX_BLOCK), DS_NKV * DS_HD] f32
     v_buf: Buf,        // [inj_cap.max(DS_MAX_BLOCK), DS_NKV * DS_HD] f32
     attn_out: Buf,     // [DS_MAX_BLOCK, DS_NH * DS_HD] f32
+    attn_part: Buf,    // [DS_ATTN_MAX_SPLITS, DS_MAX_BLOCK, DS_NH, DS_HD + 2] f32
     gate_buf: Buf,     // [DS_MAX_BLOCK, DS_FF] f32
     up_buf: Buf,       // [DS_MAX_BLOCK, DS_FF] f32
     xq_buf: Buf,       // [inj_cap.max(DS_MAX_BLOCK) * DS_FF] i8
@@ -211,7 +226,13 @@ pub struct DsparkEngine {
     markov_buf: Buf,   // [DS_RANK] f32
     amax_val: Buf,     // [128] f32
     amax_idx: Buf,     // [128] u32
+    amax_z: Buf,       // [128] f32 (online-softmax partition sum per block)
     amax_out: Buf,     // [DS_MAX_BLOCK] u32 (slot 0 = anchor_tok, slots 1..=k_draft = drafts)
+    amax_prob: Buf,    // [DS_MAX_BLOCK] f32 (slots 1..=k_draft = exact top-1 softmax prob)
+    cand_idx: Buf,     // [DS_TOP_CAND_MAX] u32 (GPU top-candidate filter for stochastic draw)
+    cand_val: Buf,     // [DS_TOP_CAND_MAX] f32
+    cand_cnt: Buf,     // [1] u32
+    adaptive: bool,    // confidence-gated adaptive K (default true; disable via INK_DSPARK_FIXED=1)
 
     psos: DsPsos,
     sync: RefCell<DsSyncState>,
@@ -315,7 +336,37 @@ impl DsparkEngine {
         let markov_ctx_norm = load_buf(gpu, &g, "markov_ctx_norm.weight", T_F32, &mut vram);
         let joint_proj = load_buf(gpu, &g, "joint_proj.weight", T_BF16, &mut vram);
         let joint_proj_b = load_buf(gpu, &g, "joint_proj.bias", T_F32, &mut vram);
-        let markov_w2 = load_buf(gpu, &g, "markov_w2.weight", T_BF16, &mut vram);
+        let markov_w2 = {
+            // Quantize markov_w2 (BF16 [n_vocab, 256], ~102 MB) -> symmetric per-row int8
+            // (256 i8 + 1 f32 scale = 260 B/row, ~52 MB): halves VRAM & HBM bandwidth with sdot4!
+            let t = g.tensor("markov_w2.weight");
+            assert_eq!(t.ty, T_BF16, "markov_w2 must be BF16");
+            assert_eq!(t.ne[0] as usize, DS_RANK, "markov_w2 rank must be {DS_RANK}");
+            let raw = g.bytes(t);
+            let rows = (t.ne[1] as usize).min(n_vocab);
+            let row_bytes = DS_RANK + 4;
+            let mut q = vec![0u8; rows * row_bytes];
+            for r in 0..rows {
+                let src = &raw[r * DS_RANK * 2..(r + 1) * DS_RANK * 2];
+                let mut fbuf = [0.0f32; DS_RANK];
+                let mut mx = 0.0f32;
+                for c in 0..DS_RANK {
+                    let bits = u16::from_le_bytes([src[2 * c], src[2 * c + 1]]);
+                    let v = f32::from_bits((bits as u32) << 16);
+                    fbuf[c] = v;
+                    mx = mx.max(v.abs());
+                }
+                let sc = if mx > 0.0 { mx / 127.0 } else { 0.0 };
+                let inv = if mx > 0.0 { 127.0 / mx } else { 0.0 };
+                let dst = &mut q[r * row_bytes..(r + 1) * row_bytes];
+                for c in 0..DS_RANK {
+                    dst[c] = (fbuf[c] * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+                dst[DS_RANK..DS_RANK + 4].copy_from_slice(&sc.to_le_bytes());
+            }
+            vram += q.len();
+            gpu.buffer_with(&q)
+        };
         let markov_w2_b = load_buf(gpu, &g, "markov_w2.bias", T_F32, &mut vram);
 
         // Allocate compact symmetric int8 draft KV cache (SWA ring 1056 on layers 0 & 2, full on layer 1).
@@ -342,6 +393,7 @@ impl DsparkEngine {
         let k_buf = alloc_s(max_t * DS_NKV * DS_HD * 4);
         let v_buf = alloc_s(max_t * DS_NKV * DS_HD * 4);
         let attn_out = alloc_s(DS_MAX_BLOCK * DS_NH * DS_HD * 4);
+        let attn_part = alloc_s(DS_ATTN_MAX_SPLITS * DS_MAX_BLOCK * DS_NH * DS_ATTN_PART_STRIDE * 4);
         let gate_buf = alloc_s(DS_MAX_BLOCK * DS_FF * 4);
         let up_buf = alloc_s(DS_MAX_BLOCK * DS_FF * 4);
         let xq_buf = alloc_s(max_t * DS_FF);
@@ -352,7 +404,15 @@ impl DsparkEngine {
         let markov_buf = alloc_s(DS_RANK * 4);
         let amax_val = alloc_s(128 * 4);
         let amax_idx = alloc_s(128 * 4);
-        let amax_out = alloc_s(DS_MAX_BLOCK * 4);
+        let amax_z = alloc_s(128 * 4);
+        // Tiny host-read/written buffers stay in zero-copy pinned host memory so reading draft
+        // tokens/probs/candidates after waitUntilCompleted avoids blocking hipMemcpy blit stalls!
+        let amax_out = gpu.buffer_host(DS_MAX_BLOCK * 4);
+        let amax_prob = gpu.buffer_host(DS_MAX_BLOCK * 4);
+        let cand_idx = gpu.buffer_host(DS_TOP_CAND_MAX * 4);
+        let cand_val = gpu.buffer_host(DS_TOP_CAND_MAX * 4);
+        let cand_cnt = gpu.buffer_host(4);
+        let adaptive = std::env::var("INK_DSPARK_FIXED").map_or(true, |v| v == "0");
 
         let psos = DsPsos {
             ctx_mix: gpu.pso("k_dspark_ctx_mix"),
@@ -361,12 +421,14 @@ impl DsparkEngine {
             quant_i8: gpu.pso("k_dspark_quant_i8"),
             mm: gpu.pso("k_dspark_mm"),
             qk_rope_kv: gpu.pso("k_dspark_qk_rope_kv"),
-            attn: gpu.pso("k_dspark_attn"),
+            attn_p1: gpu.pso("k_dspark_attn_p1"),
+            attn_p2: gpu.pso("k_dspark_attn_p2"),
             swiglu: gpu.pso("k_dspark_swiglu"),
             joint_rnn: gpu.pso("k_dspark_joint_rnn"),
             markov_logits: gpu.pso("k_dspark_markov_logits"),
             argmax1: gpu.pso("k_dspark_argmax1"),
             argmax2: gpu.pso("k_dspark_argmax2"),
+            top_cand: gpu.pso("k_dspark_top_cand"),
         };
 
         let clamped_draft = max_draft.clamp(1, block_size - 1);
@@ -383,10 +445,13 @@ impl DsparkEngine {
             layers, tok_norm, mask_embd, output_norm, markov_ctx_mix, markov_ctx_norm,
             joint_proj, joint_proj_b, markov_w2, markov_w2_b, markov_w1_host,
             kv, kv_layer_off, inj_cap, ctx_buf, f_rnn_buf, x_buf, x_norm, q_buf, k_buf, v_buf,
-            attn_out, gate_buf, up_buf, xq_buf, xd_buf, base_logits, step_logits,
-            state_buf, markov_buf, amax_val, amax_idx, amax_out,
+            attn_out, attn_part, gate_buf, up_buf, xq_buf, xd_buf, base_logits, step_logits,
+            state_buf, markov_buf, amax_val, amax_idx, amax_z, amax_out, amax_prob,
+            cand_idx, cand_val, cand_cnt, adaptive,
             psos,
-            sync: RefCell::new(DsSyncState { seq: None, synced_pos: 0, f_rnn_pos: None }),
+            sync: RefCell::new(DsSyncState {
+                seq: None, synced_pos: 0, f_rnn_pos: None, cal_ema: 0.90, last_probs: Vec::new(),
+            }),
         }
     }
 
@@ -397,7 +462,28 @@ impl DsparkEngine {
             s.seq = None;
             s.synced_pos = 0;
             s.f_rnn_pos = None;
+            s.last_probs.clear();
         }
+    }
+
+    /// Feed observed acceptance `(n_proposed, n_accepted)` back into the online probability
+    /// calibration EMA so adaptive K self-tunes across prompts, quants, and `--loop-cd`.
+    pub fn observe_accept(&self, n_proposed: usize, n_accepted: usize) {
+        if !self.adaptive || n_proposed == 0 {
+            return;
+        }
+        let mut s = self.sync.borrow_mut();
+        if s.last_probs.is_empty() {
+            return;
+        }
+        let tested = n_proposed.min(s.last_probs.len()).min(n_accepted + 1);
+        for i in 0..tested {
+            let obs = if i < n_accepted { 1.0f32 } else { 0.0f32 };
+            let pred = s.last_probs[i].clamp(0.20, 0.99);
+            let ratio = (obs / pred).clamp(0.0, 1.60);
+            s.cal_ema = (0.94 * s.cal_ema + 0.06 * ratio).clamp(0.50, 1.35);
+        }
+        s.last_probs.clear();
     }
 
     pub fn is_synced(&self, seq: usize, pos: usize) -> bool {
@@ -537,7 +623,7 @@ impl DsparkEngine {
 
         e.end();
         cb.commit();
-        cb.waitUntilCompleted();
+        // Same FIFO HIP stream: no host sync needed before `draft_block` reads `self.kv` / `self.f_rnn_buf`!
 
         let mut s = self.sync.borrow_mut();
         s.synced_pos = p0 + n_tok;
@@ -663,19 +749,31 @@ impl DsparkEngine {
                 e.dispatch((n_blk, DS_NKV, 1), 128);
 
                 // Non-causal block attention over [ctx_lo .. pos0) + [0 .. n_blk)
+                // GQA-grouped + block-shared + Split-K across context length
                 let ctx_lo = if l.is_swa { (pos0 + 1).saturating_sub(DS_SWA_WINDOW) } else { 0 };
-                e.pso(&self.psos.attn);
+                let ctx_n = pos0.saturating_sub(ctx_lo);
+                let n_splits = if ctx_n < 128 { 1 } else { (ctx_n / 128).clamp(2, DS_ATTN_MAX_SPLITS) };
+                let attn_args = DsAttnArgs {
+                    n_blk: n_blk as u32, ctx_lo: ctx_lo as u32, ctx_len: pos0 as u32,
+                    is_swa: if l.is_swa { 1 } else { 0 }, kv_layer_off_bytes: self.kv_layer_off[il],
+                    scale: attn_scale, n_splits: n_splits as u32, pad1: 0,
+                };
+                e.pso(&self.psos.attn_p1);
                 e.buf(&self.q_buf, 0, 0);
                 e.buf(&self.k_buf, 0, 1);
                 e.buf(&self.v_buf, 0, 2);
                 e.buf(&self.kv, 0, 3);
                 e.buf(&self.attn_out, 0, 4);
-                e.bytes(&DsAttnArgs {
-                    n_blk: n_blk as u32, ctx_lo: ctx_lo as u32, ctx_len: pos0 as u32,
-                    is_swa: if l.is_swa { 1 } else { 0 }, kv_layer_off_bytes: self.kv_layer_off[il],
-                    scale: attn_scale, pad0: 0, pad1: 0,
-                }, 5);
-                e.dispatch((n_blk, DS_NH, 1), 128);
+                e.buf(&self.attn_part, 0, 5);
+                e.bytes(&attn_args, 6);
+                e.dispatch((n_splits, DS_NKV, 1), n_blk * 32);
+                if n_splits > 1 {
+                    e.pso(&self.psos.attn_p2);
+                    e.buf(&self.attn_part, 0, 0);
+                    e.buf(&self.attn_out, 0, 1);
+                    e.bytes(&attn_args, 2);
+                    e.dispatch((n_blk, DS_NH, 1), 128);
+                }
 
                 // Output projection + residual -> x_buf
                 self.quant_and_mm(
@@ -816,20 +914,30 @@ impl DsparkEngine {
                     e.buf(&self.step_logits, 0, 0);
                     e.buf(&self.amax_val, 0, 1);
                     e.buf(&self.amax_idx, 0, 2);
-                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 3);
+                    e.buf(&self.amax_z, 0, 3);
+                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
                     e.dispatch((nparts as usize, 1, 1), 256);
 
                     e.pso(&self.psos.argmax2);
                     e.buf(&self.amax_val, 0, 0);
                     e.buf(&self.amax_idx, 0, 1);
-                    e.buf(&self.amax_out, 0, 2);
-                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: (i + 1) as u32, pad1: 0 }, 3);
+                    e.buf(&self.amax_z, 0, 2);
+                    e.buf(&self.amax_out, 0, 3);
+                    e.buf(&self.amax_prob, 0, 4);
+                    e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: (i + 1) as u32, pad1: 0 }, 5);
                     e.dispatch((1, 1, 1), 128);
                 }
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
-                let drafts = self.amax_out.read_range::<u32>(4, k_draft);
+                let mut drafts = self.amax_out.read_range::<u32>(4, k_draft);
+                if self.adaptive && k_draft > 1 {
+                    let probs = self.amax_prob.read_range::<f32>(4, k_draft);
+                    let cal = self.sync.borrow().cal_ema;
+                    let keep = choose_adaptive_k(&probs, cal);
+                    drafts.truncate(keep);
+                    self.sync.borrow_mut().last_probs = probs[..keep].to_vec();
+                }
                 return (drafts, None);
             }
 
@@ -839,12 +947,19 @@ impl DsparkEngine {
 
         // ------------------------------------------------------------------
         // Phase B (stochastic): Sequential rank-256 Markov RNN + top-64 draw
+        // with online adaptive-K early exit (saves remaining Markov + verify!)
         // ------------------------------------------------------------------
         let mut drafts = Vec::with_capacity(k_draft);
         let mut dists = Vec::with_capacity(k_draft);
+        let mut slot_probs = Vec::with_capacity(k_draft);
         let mut rng = rng_seed ^ 0x85EB_CA6B_C2B2_AE35;
+        let cal = self.sync.borrow().cal_ema;
+
+        let nparts = 128u32;
+        let cand_margin = (14.0f32 * temp.max(0.05)).clamp(4.0, 24.0);
 
         for i in 0..k_draft {
+            self.cand_cnt.write_range(0, &[0u32]);
             let cb = gpu.cmd();
             let e = Enc::new(&cb);
 
@@ -884,20 +999,107 @@ impl DsparkEngine {
             }, 5);
             e.dispatch((self.n_vocab.div_ceil(4), 1, 1), 128);
 
+            e.pso(&self.psos.argmax1);
+            e.buf(&self.step_logits, 0, 0);
+            e.buf(&self.amax_val, 0, 1);
+            e.buf(&self.amax_idx, 0, 2);
+            e.buf(&self.amax_z, 0, 3);
+            e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: 0, pad1: 0 }, 4);
+            e.dispatch((nparts as usize, 1, 1), 256);
+
+            e.pso(&self.psos.argmax2);
+            e.buf(&self.amax_val, 0, 0);
+            e.buf(&self.amax_idx, 0, 1);
+            e.buf(&self.amax_z, 0, 2);
+            e.buf(&self.amax_out, 0, 3);
+            e.buf(&self.amax_prob, 0, 4);
+            e.bytes(&DsArgmaxArgs { n_vocab: self.n_vocab as u32, nparts, out_idx: (i + 1) as u32, pad1: 0 }, 5);
+            e.dispatch((1, 1, 1), 128);
+
+            e.pso(&self.psos.top_cand);
+            e.buf(&self.step_logits, 0, 0);
+            e.buf(&self.amax_val, 0, 1);
+            e.buf(&self.cand_idx, 0, 2);
+            e.buf(&self.cand_val, 0, 3);
+            e.buf(&self.cand_cnt, 0, 4);
+            e.bytes(&DsTopCandArgs {
+                n_vocab: self.n_vocab as u32,
+                max_out: DS_TOP_CAND_MAX as u32,
+                margin: cand_margin,
+                pad: 0,
+            }, 5);
+            e.dispatch((nparts as usize, 1, 1), 256);
+
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
-            let lg = self.step_logits.read_range::<f32>(0, self.n_vocab);
-            let (tok, dist) = sample_top64_dist(&lg, temp, &mut rng);
+            let cnt = self.cand_cnt.read_range::<u32>(0, 1)[0] as usize;
+            let (tok, dist) = if cnt >= 1 && cnt <= DS_TOP_CAND_MAX {
+                let cidx = self.cand_idx.read_range::<u32>(0, cnt);
+                let cval = self.cand_val.read_range::<f32>(0, cnt);
+                sample_top64_from_cands(&cidx, &cval, temp, &mut rng)
+            } else {
+                let lg = self.step_logits.read_range::<f32>(0, self.n_vocab);
+                sample_top64_dist(&lg, temp, &mut rng)
+            };
+            // Under stochastic rejection sampling, E[min(1, p/q)] = 1 - TV(p, q) stays high even
+            // on moderate-entropy slots (e.g. 50/50 synonyms still accept ~100% if p ≈ q);
+            // p_top1^0.25 avoids prematurely truncating high-overlap stochastic blocks while cal_ema tracks drift.
+            let p_slot = dist.probs.first().map_or(0.0, |&(_, p)| p.clamp(0.05, 1.0).powf(0.25));
             drafts.push(tok);
             dists.push(dist);
+            slot_probs.push(p_slot);
+            if self.adaptive && i + 1 < k_draft {
+                // Early-stop Markov rollout if even a 0.95-confident next token cannot raise tok/ms.
+                let mut probe = slot_probs.clone();
+                probe.push(0.95);
+                if choose_adaptive_k(&probe, cal) <= slot_probs.len() {
+                    break;
+                }
+            }
             if i + 1 < k_draft {
                 self.amax_out.write_range((i + 1) * 4, &[tok]);
             }
         }
+        if self.adaptive && drafts.len() > 1 {
+            let keep = choose_adaptive_k(&slot_probs, cal);
+            drafts.truncate(keep);
+            dists.truncate(keep);
+            slot_probs.truncate(keep);
+        }
+        if self.adaptive {
+            self.sync.borrow_mut().last_probs = slot_probs;
+        }
 
         (drafts, Some(dists))
     }
+}
+
+/// Choose optimal draft count `k* in 1..=probs.len()` maximizing expected `tok / ms` against
+/// Inkling-2-Mini's sparse 8-of-128 MoE verify cost curve (`T(k) = draft + base_ver + k * per_tok`).
+pub fn choose_adaptive_k(probs: &[f32], cal: f32) -> usize {
+    if probs.is_empty() {
+        return 0;
+    }
+    // Empirically calibrated to RX 6800 verify scaling (`K=1..6 -> 24..44 ms` incl. 3.2 ms draft).
+    const T_FIXED: f32 = 20.5;
+    const T_PER_K: f32 = 3.6;
+    let mut cum = 1.0f32;
+    let mut exp_tok = 1.0f32;
+    let mut best_k = 1usize;
+    let mut best_tps = 0.0f32;
+    for (idx, &p) in probs.iter().enumerate() {
+        let k = idx + 1;
+        let pk = (p * cal).clamp(0.05, 0.98);
+        cum *= pk;
+        exp_tok += cum;
+        let tps = exp_tok / (T_FIXED + T_PER_K * (k as f32));
+        if tps > best_tps {
+            best_tps = tps;
+            best_k = k;
+        }
+    }
+    best_k
 }
 
 fn next_u01(rng: &mut u64) -> f64 {
@@ -906,6 +1108,38 @@ fn next_u01(rng: &mut u64) -> f64 {
     let z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// Top-64 temperature softmax draw from pre-filtered GPU `(id, val)` candidates.
+fn sample_top64_from_cands(cidx: &[u32], cval: &[f32], temp: f32, rng: &mut u64) -> (u32, DraftDist) {
+    const K: usize = 64;
+    let mut top: Vec<(u32, f32)> = cidx.iter().copied().zip(cval.iter().copied()).collect();
+    top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(K);
+    let inv_t = 1.0f32 / temp.max(1e-5);
+    let max_l = top[0].1;
+    let mut probs = Vec::with_capacity(top.len());
+    let mut sum = 0.0f64;
+    for &(id, v) in &top {
+        let p = (((v - max_l) * inv_t) as f64).exp();
+        probs.push((id, p as f32));
+        sum += p;
+    }
+    let inv_s = (1.0 / sum) as f32;
+    for (_, p) in &mut probs {
+        *p *= inv_s;
+    }
+    let u = next_u01(rng) as f32;
+    let mut cdf = 0.0f32;
+    let mut chosen = probs[0].0;
+    for &(id, p) in &probs {
+        cdf += p;
+        if u < cdf {
+            chosen = id;
+            break;
+        }
+    }
+    (chosen, DraftDist { probs })
 }
 
 /// Top-64 temperature softmax draw matching DSpark's `draw()` (exact `q` for lossless rejection sampling).
@@ -958,4 +1192,20 @@ fn sample_top64_dist(logits: &[f32], temp: f32, rng: &mut u64) -> (u32, DraftDis
         }
     }
     (chosen, DraftDist { probs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_k_shrinks_on_high_entropy_and_expands_on_code() {
+        // High-entropy thinking prose: low confidence -> shrink to K=1..2
+        assert_eq!(choose_adaptive_k(&[0.35, 0.25, 0.20, 0.15, 0.10], 0.90), 1);
+        assert_eq!(choose_adaptive_k(&[0.65, 0.45, 0.20, 0.15, 0.10], 0.90), 2);
+        // High-confidence code / JSON: expand to full K=5
+        assert_eq!(choose_adaptive_k(&[0.95, 0.92, 0.90, 0.88, 0.85], 0.95), 5);
+        // Drops immediately after a cliff
+        assert_eq!(choose_adaptive_k(&[0.95, 0.92, 0.15, 0.90, 0.90], 0.95), 2);
+    }
 }

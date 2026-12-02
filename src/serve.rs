@@ -20,7 +20,7 @@ use crate::multistream::{json_escape, parse_json, JVal};
 use crate::paged::{seq_page_demand, swa_pages, INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;
-use crate::specdec::{propose_ngram, verify_greedy, verify_rejection_deterministic, verify_rejection_stochastic, SpecCfg, SpecStats};
+use crate::specdec::{propose_ngram, verify_greedy, verify_rejection_deterministic_lazy, verify_rejection_stochastic_lazy, SpecCfg, SpecStats};
 use crate::tokenizer::Tokenizer;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -2935,14 +2935,11 @@ impl<'a> PagedBatchEngine<'a> {
                             let (drafts, draft_dists, am) = self.eng.spec_loop_round_on(
                                 slot, pos, last_tok, k_draft, self.spec.loop_mode, draft_smp.as_mut(),
                             );
-                            let ntok = drafts.len() + 1;
                             let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
                                 verify_greedy(&drafts, &am)
                             } else {
                                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
-                                let lgs: Vec<Vec<f32>> = (0..ntok).map(|b| self.eng.batch_logits(b)).collect();
-                                let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
-                                verify_rejection_stochastic(&drafts, draft_dists.as_ref().unwrap(), &refs, &mut smp)
+                                verify_rejection_stochastic_lazy(&drafts, draft_dists.as_ref().unwrap(), |b| self.eng.batch_logits(b), &mut smp)
                             };
                             spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
                         } else {
@@ -2965,12 +2962,10 @@ impl<'a> PagedBatchEngine<'a> {
                                     verify_greedy(&drafts, &am)
                                 } else {
                                     let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
-                                    let lgs: Vec<Vec<f32>> = (0..vtoks.len()).map(|b| self.eng.batch_logits(b)).collect();
-                                    let refs: Vec<&[f32]> = lgs.iter().map(|v| v.as_slice()).collect();
                                     if let Some(ref dists) = draft_dists {
-                                        verify_rejection_stochastic(&drafts, dists, &refs, &mut smp)
+                                        verify_rejection_stochastic_lazy(&drafts, dists, |b| self.eng.batch_logits(b), &mut smp)
                                     } else {
-                                        verify_rejection_deterministic(&drafts, &refs, &mut smp)
+                                        verify_rejection_deterministic_lazy(&drafts, |b| self.eng.batch_logits(b), &mut smp)
                                     }
                                 };
                                 spec_res = Some((emitted, drafts.len(), n_acc, n_commit, false));

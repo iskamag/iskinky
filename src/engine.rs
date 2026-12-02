@@ -1145,8 +1145,8 @@ impl Engine {
         // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
-        let toks = gpu.buffer((streams * (max_ctx + 8) + 16) * 4);
-        let rng = gpu.buffer(streams.max(1) * 8);
+        let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
+        let rng = gpu.buffer_host(streams.max(1) * 8);
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
@@ -2069,8 +2069,18 @@ impl Engine {
         self.ba.set(BArena::default());
     }
     fn realloc_act(&self, bytes: usize) {
+        // Save the small (~4 MiB) decode prefix to host RAM and free the old arena BEFORE
+        // allocating the new one so growing BArena never transiently double-allocates VRAM.
+        let keep = self.ar.total as usize * 4;
+        let mut saved = vec![0u8; keep];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, saved.as_mut_ptr(), keep);
+        }
+        *self.act.borrow_mut() = self.gpu.buffer(64);
         let nb = self.gpu.buffer(bytes);
-        unsafe { std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8, self.ar.total as usize * 4); }
+        unsafe {
+            std::ptr::copy_nonoverlapping(saved.as_ptr(), nb.contents().as_ptr() as *mut u8, keep);
+        }
         *self.act.borrow_mut() = nb;
     }
     /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the prefill and
@@ -4123,10 +4133,17 @@ impl Engine {
     fn mv_loopcd(&self, e: &Enc, in_last: u32, in_early: u32, dst: u32, alpha: f32) {
         let mut seg = Self::seg(&self.output, in_last, dst);
         let strict = strict_parity();
+        let blend_q8 = !strict && seg.wtype == T_Q8_0 && (seg.k as usize) <= 4096 && seg.k % 32 == 0;
+        if blend_q8 {
+            seg.nrows = self.n_vocab as u32;
+        }
         let nr: u32 = if strict { 8 } else if seg.wtype == T_Q8_0 { 4 } else { 8 };
         seg.pad[0] = if strict { 0 } else { nr };
         let tg = seg.nrows.div_ceil(4 * nr);
-        let a = LoopCdMvArgs { seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: 1, tstride: 0, alpha, pad: [0; 3] };
+        let a = LoopCdMvArgs {
+            seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: 1, tstride: 0, alpha,
+            pad: [blend_q8 as u32, 0, 0],
+        };
         self.go(e, C_LMHEAD, "k_mv_loopcd", &a, (tg as usize, 1, 1), 128);
     }
 
@@ -4966,20 +4983,27 @@ impl Engine {
         let mut seg = Self::seg(&self.output, in_last, dst);
         let strict = strict_parity();
         if !strict && self.output.ty == T_Q8_0 && (self.output.k as usize) <= 4096 && self.output.k % 32 == 0 {
+            // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
+            // Blend in fp32 inside k_mv_quant_b (pad0=1, pad1=alpha.to_bits()) and run single-pass k_mv_q8_b!
             let qa = MvQuantBArgs {
-                nslot: 2, ntok: ntok as u32, tstride: d.stride as u32,
-                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 1, pad1: alpha.to_bits(), pad2: 0,
                 in_off: [in_last, in_early, 0, 0],
                 k: [self.output.k, self.output.k, 0, 0],
             };
-            self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, ntok, 2), 32);
-            let tg = seg.nrows.div_ceil(4);
-            let a = LoopCdMvArgs {
-                seg, early_off: in_early, n_vocab: self.n_vocab as u32, ntok: ntok as u32,
-                tstride: d.stride as u32, alpha, pad: [d.xq_off, d.xd_off, 0],
+            self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, ntok, 1), 32);
+            seg.nrows = self.n_vocab as u32;
+            seg.tg_start = 0;
+            seg.pad[0] = 0;
+            let tg = seg.nrows.div_ceil(8);
+            let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
+            a.seg[0] = seg;
+            let q = MvQ8BArgs {
+                b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: 0 },
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0,
             };
-            let kname = if ntok > MVB_NT { "k_mv_loopcd_q8_b8" } else { "k_mv_loopcd_q8_b" };
-            self.go(e, C_LMHEAD, kname, &a, (tg as usize, 1, 1), 128);
+            let kname = if ntok > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
+            self.go(e, C_LMHEAD, kname, &q, (tg as usize, 1, 1), 128);
             return;
         }
         let nr: u32 = if strict { 8 } else { 4 };
@@ -5067,7 +5091,7 @@ impl Engine {
                     a.seg[i] = *s;
                     a.seg[i].tg_start = tg;
                     a.seg[i].pad[0] = qidx[i];
-                    tg += s.nrows.div_ceil(4);
+                    tg += s.nrows.div_ceil(8);
                 }
                 let q = MvQ8BArgs {
                     b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map },
@@ -5078,7 +5102,7 @@ impl Engine {
                 return;
             }
         }
-        // Zero-LDS F16 fast path (router + loop controller down): NR=1 row/wave, 4 rows/WG.
+        // Zero-LDS F16 fast path (router + loop controller down): 1 wave/WG (1 row/WG) for full CU fill.
         if !strict && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_F16 && s.epi == 0 && s.k % 8 == 0)
         {
@@ -5087,11 +5111,11 @@ impl Engine {
             for (i, s) in segs.iter().enumerate() {
                 a.seg[i] = *s;
                 a.seg[i].tg_start = tg;
-                tg += s.nrows.div_ceil(4);
+                tg += s.nrows;
             }
             let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
             let kname = if ntok > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
-            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
+            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 32);
             return;
         }
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
@@ -5575,9 +5599,12 @@ impl Engine {
             e.unbind(9);
             e.end();
             cb.commit();
-            cb.waitUntilCompleted();
+            // Same FIFO HIP stream: no host sync needed before `dspark_inject_taps` / next GPU step!
         }
         if self.dspark_enabled() {
+            if let Some(ds) = self.dspark.borrow().as_ref() {
+                ds.observe_accept(ntok.saturating_sub(1), acc.saturating_sub(1));
+            }
             self.dspark_inject_taps(seq, pos, acc);
         }
         if self.sparse_on() && seq == 0 {
@@ -6071,7 +6098,7 @@ impl Engine {
             let sp = self.spec.borrow();
             e.buf(&sp.as_ref().unwrap().hist, 0, 9);
         }
-        self.go(e, C_ATTN, "k_verify_kvprep", &vkp, (NKV, 1, 1), 128);
+        self.go(e, C_ATTN, "k_verify_kvprep", &vkp, (NKV, 2, 1), 128);
         e.unbind(8);
         e.unbind(9);
 

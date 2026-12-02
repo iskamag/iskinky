@@ -138,9 +138,14 @@ impl Buf {
         }
         s.unwrap()
     }
-    /// CPU view of the buffer. Pulls the device copy down first when the GPU wrote it, and marks the
+    /// CPU view of the buffer. For pinned host buffers, returns the direct zero-copy pointer.
+    /// For device buffers, pulls the device copy down first when the GPU wrote it, and marks the
     /// shadow for upload before the next launch (Metal's shared storage, emulated with a staging copy).
     pub fn contents(&self) -> NonNull<c_void> {
+        if let Storage::Pinned(p) = self.st {
+            self.dirty_down.set(false);
+            return NonNull::new(p).unwrap();
+        }
         let s = self.shadow_ptr();
         if self.dirty_down.get() {
             unsafe { chk(hipMemcpy(s, self.dev_ptr(), self.len, HIP_MEMCPY_D2H), "contents D2H") };
@@ -150,6 +155,10 @@ impl Buf {
         NonNull::new(s).unwrap()
     }
     fn upload_if_dirty(&self) {
+        if matches!(self.st, Storage::Pinned(_)) {
+            self.dirty_up.set(false);
+            return;
+        }
         if self.dirty_up.get() {
             unsafe { chk(hipMemcpy(self.dev_ptr(), self.shadow_ptr(), self.len, HIP_MEMCPY_H2D), "upload shadow") };
             self.dirty_up.set(false);
@@ -157,6 +166,10 @@ impl Buf {
     }
     /// device-written since the last `contents()` call
     pub fn sync_down(&self) {
+        if matches!(self.st, Storage::Pinned(_)) {
+            self.dirty_down.set(false);
+            return;
+        }
         if self.dirty_down.get() {
             let s = self.shadow_ptr();
             unsafe { chk(hipMemcpy(s, self.dev_ptr(), self.len, HIP_MEMCPY_D2H), "sync D2H") };
@@ -167,6 +180,10 @@ impl Buf {
     /// Bring just one range down from the device (the sampling path reads ~800 KiB of logits, not the
     /// whole 4.5 MiB arena) and leave nothing marked for upload: the host only reads it.
     pub fn contents_ro_range(&self, byte_off: usize, len: usize) -> NonNull<c_void> {
+        if let Storage::Pinned(p) = self.st {
+            self.dirty_down.set(false);
+            return NonNull::new(p).unwrap();
+        }
         let s = self.shadow_ptr();
         if self.dirty_down.get() {
             unsafe { chk(hipMemcpy((s as *mut u8).add(byte_off) as *mut c_void, (self.dev_ptr() as *const u8).add(byte_off) as *const c_void, len, HIP_MEMCPY_D2H), "contents_ro_range D2H") };
@@ -183,25 +200,37 @@ impl Buf {
         let p = self.contents().as_ptr() as *const u8;
         unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }
     }
-    /// Blocking device -> host copy of one range, without disturbing the shadow. Dev tools and tests
-    /// only: a decode path reads the pinned token table instead.
+    /// Device -> host copy of one range (direct zero-copy memcpy for pinned buffers).
     pub fn read_range<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
         let mut v: Vec<T> = Vec::with_capacity(n);
         let bytes = n * std::mem::size_of::<T>();
         unsafe {
-            chk(hipMemcpy(v.as_mut_ptr() as *mut c_void, (self.dev_ptr() as *const u8).add(byte_off) as *const c_void, bytes, HIP_MEMCPY_D2H), "read_range");
+            match self.st {
+                Storage::Pinned(p) => {
+                    std::ptr::copy_nonoverlapping((p as *const u8).add(byte_off), v.as_mut_ptr() as *mut u8, bytes);
+                }
+                Storage::Device(p) => {
+                    chk(hipMemcpy(v.as_mut_ptr() as *mut c_void, (p as *const u8).add(byte_off) as *const c_void, bytes, HIP_MEMCPY_D2H), "read_range");
+                }
+            }
             v.set_len(n);
         }
         v
     }
-    /// Blocking host -> device copy of one range, kept in step with the shadow when one exists. Cache
-    /// moves (disk tier spill/restore, pool resizing) only: it bypasses the upload-on-launch path.
+    /// Host -> device copy of one range (direct zero-copy memcpy for pinned buffers).
     pub fn write_range<T: Copy>(&self, byte_off: usize, v: &[T]) {
         let bytes = std::mem::size_of_val(v);
         unsafe {
-            chk(hipMemcpy((self.dev_ptr() as *mut u8).add(byte_off) as *mut c_void, v.as_ptr() as *const c_void, bytes, HIP_MEMCPY_H2D), "write_range");
-            if let Some(s) = *self.shadow.borrow() {
-                std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (s as *mut u8).add(byte_off), bytes);
+            match self.st {
+                Storage::Pinned(p) => {
+                    std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (p as *mut u8).add(byte_off), bytes);
+                }
+                Storage::Device(p) => {
+                    chk(hipMemcpy((p as *mut u8).add(byte_off) as *mut c_void, v.as_ptr() as *const c_void, bytes, HIP_MEMCPY_H2D), "write_range");
+                    if let Some(s) = *self.shadow.borrow() {
+                        std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (s as *mut u8).add(byte_off), bytes);
+                    }
+                }
             }
         }
     }
@@ -331,7 +360,7 @@ impl Gpu {
                 let why = if kv8 { " (the -DKV8 kernel shared object)" } else { "" };
                 panic!("cannot load ROCm kernels{why} from {path}: {msg}");
             }
-            let g = Gpu { dev: Dev, stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(4096, 1024)) };
+            let g = Gpu { dev: Dev, stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(16384, 1024)) };
             for k in kernels { g.pso(k); }
             g
         }
@@ -515,19 +544,22 @@ impl Enc {
         let Some(p) = self.pso.get() else { panic!("dispatch without a pipeline state") };
         let binds = self.binds.borrow();
         let n = binds.iter().rposition(|b| b.is_some()).map(|i| i + 1).unwrap_or(0);
-        let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(n);
+        let mut ptrs: [*mut c_void; 12] = [null_mut(); 12];
+        let mut args: [*mut c_void; 12] = [null_mut(); 12];
         for i in 0..n {
             match &binds[i] {
                 Some(b) => {
                     if !b.buf.is_null() {
                         unsafe { (*b.buf).upload_if_dirty(); }
                     }
-                    ptrs.push(b.ptr);
+                    ptrs[i] = b.ptr;
                 }
                 None => panic!("kernel argument slot {i} is not bound"),
             }
         }
-        let mut args: Vec<*mut c_void> = ptrs.iter_mut().map(|p| p as *mut *mut c_void as *mut c_void).collect();
+        for i in 0..n {
+            args[i] = (&mut ptrs[i]) as *mut *mut c_void as *mut c_void;
+        }
         if CHECK.with(|c| c.get()) { eprintln!("[launch] {} grid {:?}", name_of(p.f), grid); }
         let e = unsafe {
             hipModuleLaunchKernel(p.f, grid.0 as u32, grid.1 as u32, grid.2 as u32, tg as u32, 1, 1, 0, self.stream,
@@ -542,8 +574,6 @@ impl Enc {
                 panic!("kernel {} failed: {msg} (grid {:?}, block {tg})", name_of(p.f), grid);
             }
         }
-        drop(binds);
-        let binds = self.binds.borrow();
         for b in binds.iter().flatten() {
             if !b.buf.is_null() { unsafe { (*b.buf).dirty_down.set(true); } }
         }
