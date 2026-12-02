@@ -635,38 +635,85 @@ impl BArena {
     /// fallback kernels and keeps q / gate / the per-assignment outputs as half.
     fn new(start: u32, t: usize, lean: bool, kvb: usize) -> BArena {
         let mut o = start;
-        let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
-        let fb = |n: usize| if lean { 0 } else { n };      // only the fallback paths use it
+        let align = |n: usize| ((n + 63) / 64 * 64) as u32;
+        let fb = |n: usize| if lean { 0 } else { n };      // only the non-hgemm (ROCm) paths use it
+        let hg = |n: usize| if lean { n } else { 0 };      // only the Metal hgemm paths use it
         let hf = |n: usize| if lean { n / 2 } else { n };  // half in the fp16 path
         let mut b = BArena { cap: t, ..Default::default() };
-        b.vec0 = take(B_NVEC * t * E);
-        b.q = take(hf(t * NH * HD)); b.gate = take(hf(t * NH * HD)); b.k = take(t * NKV * HD); b.v = take(t * NKV * HD);
-        b.rel = take(t * NH * NREL); b.sink = take(t * NH); b.kdyn = take(t * 32); b.vdyn = take(t * 32);
-        b.qp = take(hf(t * NH * HD)); b.rp = take(t * NH * NREL); b.attn_g = take(fb(t * NH * HD));
-        for i in 0..3 { b.inp[i] = take(t * E); }
-        for i in 0..4 { b.msg[i] = take(t * E); }
-        for i in 0..3 { b.cin[i] = take(fb(t * E)); }
-        b.fin = take(t * E); b.finc = take(fb(t * E));
-        for i in 0..4 { b.cat_u[i] = take(fb(t * E)); b.cat_m[i] = take(fb(t * E)); b.gain_o[i] = take(t * E); b.forget_o[i] = take(fb(t * E)); }
-        for i in 0..3 { b.xh[i] = take(t * E / 2); }
-        b.agh = take(t * NH * HD / 2);
-        b.xgh = take(t * TOPK * E / 2);
-        b.acth = take(t * TOPK * FF / 2);
-        for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
-        for i in 0..4 { b.ctrlg[i] = take(t * 64); }
-        b.wo_y = take(t * E); b.ffn_y = take(t * E);
-        b.rlog = take(t * NEXP); b.sel = take(t * 16);
-        b.tl = [take((t * TOPK / 128 + NEXP + 1) * 4), take((NEXP + 1) * 4)];
-        b.ind = take(64); b.aw = take(t * TOPK); b.fh = take(t * E / 2);
-        // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
-        b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
-        b.perm = take(t * TOPK); b.inv = take(t * TOPK);
-        b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
+
+        // Persistent across Phase 1 (Attention) and Phase 2 (FFN/MoE) within a layer:
+        let take_p = |o: &mut u32, n: usize| { let r = *o; *o += align(n); r };
+        b.vec0 = take_p(&mut o, B_NVEC * t * E);
+        for i in 0..4 { b.msg[i] = take_p(&mut o, t * E); }
+        // `cat_m[3]` (and `cath[3]` in hgemm) is written alongside `msg[0..4]` before Phase 1 and read in Phase 2.
+        b.cat_m[3] = take_p(&mut o, fb(t * E));
+        b.cath[3] = take_p(&mut o, hg(t * 2 * E / 2));
+        // sliding-window K/V scratch of the batch (also reused by packed --loop-cd snapshot)
+        b.sk = take_p(&mut o, NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
+        b.sv = take_p(&mut o, NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
+        b.plora_tmp = take_p(&mut o, t * 256);
+
+        let phase_base = o;
+
+        // Phase 1 (Attention): dead as soon as `k_postconv_b` writes `mid` into `b.vec0`.
+        let mut o1 = phase_base;
+        b.q = take_p(&mut o1, hf(t * NH * HD));
+        b.gate = take_p(&mut o1, hf(t * NH * HD));
+        b.k = take_p(&mut o1, t * NKV * HD);
+        b.v = take_p(&mut o1, t * NKV * HD);
+        b.rel = take_p(&mut o1, t * NH * NREL);
+        b.sink = take_p(&mut o1, t * NH);
+        b.kdyn = take_p(&mut o1, t * 32);
+        b.vdyn = take_p(&mut o1, t * 32);
+        b.qp = take_p(&mut o1, hf(t * NH * HD));
+        b.rp = take_p(&mut o1, t * NH * NREL);
+        b.attn_g = take_p(&mut o1, fb(t * NH * HD));
+        for i in 0..3 { b.inp[i] = take_p(&mut o1, t * E); }
+        for i in 0..3 { b.cin[i] = take_p(&mut o1, fb(t * E)); }
+        for i in 0..3 {
+            b.cat_u[i] = take_p(&mut o1, fb(t * E));
+            b.cat_m[i] = take_p(&mut o1, fb(t * E));
+            b.gain_o[i] = take_p(&mut o1, t * E);
+            b.forget_o[i] = take_p(&mut o1, fb(t * E));
+            b.ctrlg[i] = take_p(&mut o1, t * 64);
+        }
+        b.wo_y = take_p(&mut o1, t * E);
+        for i in 0..3 { b.xh[i] = if lean { take_p(&mut o1, t * E / 2) } else { b.q }; }
+        b.agh = take_p(&mut o1, hg(t * NH * HD / 2));
+        for i in 0..3 {
+            b.cath[i] = take_p(&mut o1, hg(t * 2 * E / 2));
+            b.gh[i] = take_p(&mut o1, hg(t * 64 / 2));
+        }
+
+        // Phase 2 (FFN / MoE): aliased cleanly over Phase 1 scratch (`mid` lives in `b.vec0`, `msg[3]` & `cat_m[3]` in persistent).
+        let mut o2 = phase_base;
+        b.fin = take_p(&mut o2, t * E);
+        b.finc = take_p(&mut o2, fb(t * E));
+        b.cat_u[3] = take_p(&mut o2, fb(t * E));
+        b.gain_o[3] = take_p(&mut o2, t * E);
+        b.forget_o[3] = take_p(&mut o2, fb(t * E));
+        b.ctrlg[3] = take_p(&mut o2, t * 64);
+        b.ffn_y = take_p(&mut o2, t * E);
+        b.rlog = take_p(&mut o2, t * NEXP);
+        b.sel = take_p(&mut o2, t * 16);
+        b.tl = [take_p(&mut o2, (t * TOPK / 128 + NEXP + 1) * 4), take_p(&mut o2, (NEXP + 1) * 4)];
+        b.ind = take_p(&mut o2, 64);
+        b.aw = take_p(&mut o2, t * TOPK);
+        b.perm = take_p(&mut o2, t * TOPK);
+        b.inv = take_p(&mut o2, t * TOPK);
+        b.tiles = take_p(&mut o2, fb((t * TOPK / 32 + NEXP + 1) * 4));
+        b.ntiles = take_p(&mut o2, 64);
         // the gate+up consumer reads 64-assignment tiles when it runs k_moe_gemm_q10; down keeps the 32-wide list
-        b.tiles_gu = take(fb((t * TOPK / 64 + NEXP + 1) * 4)); b.ntiles_gu = take(64);
-        b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
-        b.plora_tmp = take(t * 256);
-        b.end = o;
+        b.tiles_gu = take_p(&mut o2, fb((t * TOPK / 64 + NEXP + 1) * 4));
+        b.ntiles_gu = take_p(&mut o2, 64);
+        b.act = take_p(&mut o2, fb(t * TOPK * FF));
+        b.yd = take_p(&mut o2, hf(t * TOPK * E));
+        b.fh = take_p(&mut o2, hg(t * E / 2));
+        b.xgh = take_p(&mut o2, hg(t * TOPK * E / 2));
+        b.acth = take_p(&mut o2, hg(t * TOPK * FF / 2));
+        b.gh[3] = take_p(&mut o2, hg(t * 64 / 2));
+
+        b.end = o1.max(o2);
         b
     }
     fn vec(&self, i: usize) -> u32 { self.vec0 + (i * self.cap * E) as u32 }
@@ -1083,7 +1130,7 @@ impl Engine {
         // fit goes to pinned host memory (the MoE experts, read over PCIe only for the 8 routed
         // experts per token). Must happen before any `qw()` reads an offset.
         let kvb0 = if kv8 { 1 } else { 2 };
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).min(max_ctx);
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).min(max_ctx);
         assert!(chunk % 32 == 0 && chunk <= 4096);
         let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
         let budget = crate::hip::weight_budget_with(max_ctx, chunk, kvb0, paged_mode, streams, page_budget);
