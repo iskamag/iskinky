@@ -121,7 +121,7 @@ static bool run_case(const Case & c) {
         void * va_d = dev_alloc(sizeof va);
         hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
         void * izero = nullptr;
-        void * ra[10] = {&izero, &PBd, &A_new, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd};
+        void * ra[10] = {&izero, &PBd, &A_new, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd, &izero};
         hipError_t e = hipModuleLaunchKernel(fn((const void *) (c.is_kv4 ? k_attn_verify_kv4_gqa_multi : k_attn_verify_gqa_multi)), nsplit, NKV, c.n_spans, max_ntok * 32, 1, 1, 0, nullptr, ra, nullptr);
         if (e != hipSuccess) { printf("candidate launch failed: %s\n", hipGetErrorString(e)); return false; }
         if (nsplit > 1) {   // the host's follow-up split merge (`k_attn_verify_combine_multi`)
@@ -194,7 +194,7 @@ static void time_case(const Case & c, uint iters) {
     }
     void * va_d = dev_alloc(sizeof va); hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
     void * izero = nullptr;
-    void * ra[10] = {&izero, &PBd, &Ad, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd};
+    void * ra[10] = {&izero, &PBd, &Ad, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd, &izero};
     hipFunction_t f = fn((const void *) (c.is_kv4 ? k_attn_verify_kv4_gqa_multi : k_attn_verify_gqa_multi));
     hipStream_t st; hipStreamCreate(&st);
     for (uint i = 0; i < 5; i++) hipModuleLaunchKernel(f, nsplit, NKV, c.n_spans, c.ntok * 32, 1, 1, 0, st, ra, nullptr);
