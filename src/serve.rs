@@ -886,7 +886,10 @@ impl ChunkCache {
                 let superseded_by_own_decode = self.host_prefixes.iter().any(|hp| {
                     hp.parent_prompt_len == Some(e.tokens.len()) && hp.tokens.starts_with(&e.tokens)
                 });
-                if self.host_budget_bytes > 0 && !superseded_by_own_decode {
+                let superseded_by_gpu = self.prefixes.iter().any(|gp| {
+                    gp.tokens.len() > e.tokens.len() && gp.tokens.starts_with(&e.tokens)
+                });
+                if self.host_budget_bytes > 0 && !superseded_by_own_decode && !superseded_by_gpu {
                     let bytes = e.full_pids.len() * full_stride
                         + e.swa_pids.len() * swa_stride
                         + e.cs_seam.len()
@@ -2678,6 +2681,39 @@ impl<'a> PagedBatchEngine<'a> {
 
         let total_t: usize = segs.iter().map(|s| s.len).sum();
         if total_t == 0 { return StepEvent::default(); }
+
+        // Ensure free GPU SWA & full pages cover this packed prefill chunk (evicting LRU cache
+        // entries before `prefill_packed` so cached prefix SWA pages never starve active prefill).
+        loop {
+            let (swa_need, swa_free, full_need, full_free) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                let sn: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                let fn_: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 1, s.p0, s.len, 0)).sum();
+                (sn, p.free_pages(0), fn_, p.free_pages(1))
+            };
+            if swa_need <= swa_free && full_need <= full_free {
+                break;
+            }
+            // First try retiring stale SWA pages on these segments before evicting cached prefixes.
+            if swa_need > swa_free {
+                self.eng.gpu.sync();
+                let mut pg = self.eng.paged.borrow_mut();
+                let p = pg.as_mut().expect("paged pool");
+                for s in &segs {
+                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
+                    p.retire_before(s.seq, 0, lo);
+                }
+                let sn2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                if sn2 <= p.free_pages(0) && full_need <= p.free_pages(1) {
+                    break;
+                }
+            }
+            if !self.chunk_cache.evict_one_lru(&self.eng, &[], &[]) {
+                break;
+            }
+        }
 
         self.eng.ensure_batch(total_t);
         let want_count = segs.iter().filter(|s| s.want_logits).count();

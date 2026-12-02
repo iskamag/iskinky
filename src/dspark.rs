@@ -554,8 +554,8 @@ impl DsparkEngine {
                 return;
             }
         }
-        assert!(n_tok <= self.inj_cap && n_tok <= taps.cap,
-            "inject_taps n_tok={n_tok} exceeds inj_cap={} / tap_cap={}", self.inj_cap, taps.cap);
+        assert!(n_tok <= taps.cap,
+            "inject_taps n_tok={n_tok} exceeds tap_cap={}", taps.cap);
 
         let cb = gpu.cmd();
         let e = Enc::new(&cb);
@@ -572,53 +572,60 @@ impl DsparkEngine {
             e.dispatch((1, 1, 1), 256);
         }
 
-        // 2. For each of the 3 draft layers: mix 4 taps -> norm -> wk_ctx / wv_ctx -> k_norm + RoPE + KV write.
-        for il in 0..DS_LAYERS {
-            let l = &self.layers[il];
-            e.pso(&self.psos.ctx_mix);
-            e.buf(&taps.buf, 0, 0);
-            e.buf(&l.ctx_mix, 0, 1);
-            e.buf(&l.ctx_norm, 0, 2);
-            e.buf(&self.ctx_buf, 0, 3);
-            e.bytes(&DsCtxMixArgs { ntok: n_tok as u32, out_off: 0, tap_cap: taps.cap as u32, eps: self.eps }, 4);
-            e.dispatch((n_tok, 1, 1), 256);
+        // 2. For each slice up to `self.inj_cap` and each of the 3 draft layers:
+        //    mix 4 taps -> norm -> wk_ctx / wv_ctx -> k_norm + RoPE + KV write.
+        let mut sub0 = 0usize;
+        while sub0 < n_tok {
+            let sub_n = (n_tok - sub0).min(self.inj_cap);
+            let tap_byte_off = sub0 * DS_E * 4;
+            for il in 0..DS_LAYERS {
+                let l = &self.layers[il];
+                e.pso(&self.psos.ctx_mix);
+                e.buf(&taps.buf, tap_byte_off, 0);
+                e.buf(&l.ctx_mix, 0, 1);
+                e.buf(&l.ctx_norm, 0, 2);
+                e.buf(&self.ctx_buf, 0, 3);
+                e.bytes(&DsCtxMixArgs { ntok: sub_n as u32, out_off: 0, tap_cap: taps.cap as u32, eps: self.eps }, 4);
+                e.dispatch((sub_n, 1, 1), 256);
 
-            // Quantize `ctx_buf` once, multiply both `wk_ctx` and `wv_ctx`!
-            e.pso(&self.psos.quant_i8);
-            e.buf(&self.ctx_buf, 0, 0);
-            e.buf(&self.xq_buf, 0, 1);
-            e.buf(&self.xd_buf, 0, 2);
-            e.bytes(&DsQuantI8Args { ntok: n_tok as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
-            e.dispatch((n_tok, DS_E / 32, 1), 32);
+                // Quantize `ctx_buf` once, multiply both `wk_ctx` and `wv_ctx`!
+                e.pso(&self.psos.quant_i8);
+                e.buf(&self.ctx_buf, 0, 0);
+                e.buf(&self.xq_buf, 0, 1);
+                e.buf(&self.xd_buf, 0, 2);
+                e.bytes(&DsQuantI8Args { ntok: sub_n as u32, k: DS_E as u32, in_off: 0, pad: 0 }, 3);
+                e.dispatch((sub_n, DS_E / 32, 1), 32);
 
-            for (w, dst) in [(&l.wk_ctx, &self.k_buf), (&l.wv_ctx, &self.v_buf)] {
-                e.pso(&self.psos.mm);
-                e.buf(&w.buf, 0, 0);
-                e.buf(&self.ctx_buf, 0, 1);
-                e.buf(&self.xq_buf, 0, 2);
-                e.buf(&self.xd_buf, 0, 3);
-                e.buf(dst, 0, 4);
-                e.buf(dst, 0, 5);
-                e.bytes(&DsMmArgs {
-                    ntok: n_tok as u32, n: (DS_NKV * DS_HD) as u32, k: DS_E as u32,
-                    out_off: 0, out_stride: (DS_NKV * DS_HD) as u32, add_res: 0, res_off: 0,
-                    wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
-                }, 6);
-                e.dispatch(((DS_NKV * DS_HD).div_ceil(4), n_tok.div_ceil(8), 1), 128);
+                for (w, dst) in [(&l.wk_ctx, &self.k_buf), (&l.wv_ctx, &self.v_buf)] {
+                    e.pso(&self.psos.mm);
+                    e.buf(&w.buf, 0, 0);
+                    e.buf(&self.ctx_buf, 0, 1);
+                    e.buf(&self.xq_buf, 0, 2);
+                    e.buf(&self.xd_buf, 0, 3);
+                    e.buf(dst, 0, 4);
+                    e.buf(dst, 0, 5);
+                    e.bytes(&DsMmArgs {
+                        ntok: sub_n as u32, n: (DS_NKV * DS_HD) as u32, k: DS_E as u32,
+                        out_off: 0, out_stride: (DS_NKV * DS_HD) as u32, add_res: 0, res_off: 0,
+                        wtype: w.ty, w_lo: 0, w_hi: 0, row_bytes: w.row_bytes, in_off: 0,
+                    }, 6);
+                    e.dispatch(((DS_NKV * DS_HD).div_ceil(4), sub_n.div_ceil(8), 1), 128);
+                }
+
+                e.pso(&self.psos.qk_rope_kv);
+                e.buf(&self.k_buf, 0, 0);
+                e.buf(&l.attn_k_ctx_norm, 0, 1);
+                e.buf(&self.v_buf, 0, 2);
+                e.buf(&self.kv, 0, 3);
+                e.bytes(&DsQkRopeKvArgs {
+                    ntok: sub_n as u32, n_heads: DS_NKV as u32, pos0: (p0 + sub0) as u32, is_kv_write: 1,
+                    kv_cap: self.kv_cap as u32, is_swa: if l.is_swa { 1 } else { 0 },
+                    kv_layer_off_bytes: self.kv_layer_off[il], eps: self.eps, rope_theta: self.rope_theta,
+                    pad0: 0, pad1: 0, pad2: 0,
+                }, 4);
+                e.dispatch((sub_n, DS_NKV, 1), 128);
             }
-
-            e.pso(&self.psos.qk_rope_kv);
-            e.buf(&self.k_buf, 0, 0);
-            e.buf(&l.attn_k_ctx_norm, 0, 1);
-            e.buf(&self.v_buf, 0, 2);
-            e.buf(&self.kv, 0, 3);
-            e.bytes(&DsQkRopeKvArgs {
-                ntok: n_tok as u32, n_heads: DS_NKV as u32, pos0: p0 as u32, is_kv_write: 1,
-                kv_cap: self.kv_cap as u32, is_swa: if l.is_swa { 1 } else { 0 },
-                kv_layer_off_bytes: self.kv_layer_off[il], eps: self.eps, rope_theta: self.rope_theta,
-                pad0: 0, pad1: 0, pad2: 0,
-            }, 4);
-            e.dispatch((n_tok, DS_NKV, 1), 128);
+            sub0 += sub_n;
         }
 
         e.end();

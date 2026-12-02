@@ -428,7 +428,7 @@ impl VisionEncoder {
 
     /// Encode an in-memory `RgbImage` with a 16-entry thread-safe LRU cache keyed by 128-bit content hash + dims.
     pub fn encode_cached(&self, img: &RgbImage) -> Arc<EncodedImage> {
-        const MAX_LRU: usize = 16;
+        const MAX_LRU: usize = 32;
         let (h1, h2) = hash128_rgb(img.width, img.height, &img.rgb);
         let key = (h1, h2, img.width, img.height);
         {
@@ -1203,147 +1203,155 @@ unsafe fn gemm_f16_stripe_avx2(
 ) {
     use std::arch::x86_64::*;
     let k8 = k & !7;
-    let mut row = n0;
-    // 3 output rows × 4 tokens register-blocked inner loop (12 accumulators + 3 weights + 1 input = 16 YMM)
-    while row + 3 <= n1 {
-        let w0 = w.as_ptr().add(row * k);
-        let w1 = w.as_ptr().add((row + 1) * k);
-        let w2 = w.as_ptr().add((row + 2) * k);
-        let b0 = bias.map_or(0.0, |bv| *bv.get_unchecked(row));
-        let b1 = bias.map_or(0.0, |bv| *bv.get_unchecked(row + 1));
-        let b2 = bias.map_or(0.0, |bv| *bv.get_unchecked(row + 2));
-        let mut t = 0usize;
-        while t + 4 <= m {
-            let x0 = x.as_ptr().add(t * k);
-            let x1 = x.as_ptr().add((t + 1) * k);
-            let x2 = x.as_ptr().add((t + 2) * k);
-            let x3 = x.as_ptr().add((t + 3) * k);
-            let mut a00 = _mm256_setzero_ps();
-            let mut a01 = _mm256_setzero_ps();
-            let mut a02 = _mm256_setzero_ps();
-            let mut a10 = _mm256_setzero_ps();
-            let mut a11 = _mm256_setzero_ps();
-            let mut a12 = _mm256_setzero_ps();
-            let mut a20 = _mm256_setzero_ps();
-            let mut a21 = _mm256_setzero_ps();
-            let mut a22 = _mm256_setzero_ps();
-            let mut a30 = _mm256_setzero_ps();
-            let mut a31 = _mm256_setzero_ps();
-            let mut a32 = _mm256_setzero_ps();
-            let mut i = 0usize;
-            while i < k8 {
-                let vw0 = _mm256_cvtph_ps(_mm_loadu_si128(w0.add(i) as *const __m128i));
-                let vw1 = _mm256_cvtph_ps(_mm_loadu_si128(w1.add(i) as *const __m128i));
-                let vw2 = _mm256_cvtph_ps(_mm_loadu_si128(w2.add(i) as *const __m128i));
-                let vx0 = _mm256_loadu_ps(x0.add(i));
-                a00 = _mm256_fmadd_ps(vx0, vw0, a00);
-                a01 = _mm256_fmadd_ps(vx0, vw1, a01);
-                a02 = _mm256_fmadd_ps(vx0, vw2, a02);
-                let vx1 = _mm256_loadu_ps(x1.add(i));
-                a10 = _mm256_fmadd_ps(vx1, vw0, a10);
-                a11 = _mm256_fmadd_ps(vx1, vw1, a11);
-                a12 = _mm256_fmadd_ps(vx1, vw2, a12);
-                let vx2 = _mm256_loadu_ps(x2.add(i));
-                a20 = _mm256_fmadd_ps(vx2, vw0, a20);
-                a21 = _mm256_fmadd_ps(vx2, vw1, a21);
-                a22 = _mm256_fmadd_ps(vx2, vw2, a22);
-                let vx3 = _mm256_loadu_ps(x3.add(i));
-                a30 = _mm256_fmadd_ps(vx3, vw0, a30);
-                a31 = _mm256_fmadd_ps(vx3, vw1, a31);
-                a32 = _mm256_fmadd_ps(vx3, vw2, a32);
-                i += 8;
+    // L2-block along M so the active X panel (`mt * k * 4 B <= 256 KiB`) stays resident in L2/L3
+    // across all output rows instead of streaming all `m` tokens (~30 MiB) from DRAM per 3-row panel.
+    let mt = if k > 2048 { 16usize } else if k > 1024 { 32 } else { 64 };
+    let mut t_blk = 0usize;
+    while t_blk < m {
+        let t_end = (t_blk + mt).min(m);
+        let mut row = n0;
+        // 3 output rows × 4 tokens register-blocked inner loop (12 accumulators + 3 weights + 1 input = 16 YMM)
+        while row + 3 <= n1 {
+            let w0 = w.as_ptr().add(row * k);
+            let w1 = w.as_ptr().add((row + 1) * k);
+            let w2 = w.as_ptr().add((row + 2) * k);
+            let b0 = bias.map_or(0.0, |bv| *bv.get_unchecked(row));
+            let b1 = bias.map_or(0.0, |bv| *bv.get_unchecked(row + 1));
+            let b2 = bias.map_or(0.0, |bv| *bv.get_unchecked(row + 2));
+            let mut t = t_blk;
+            while t + 4 <= t_end {
+                let x0 = x.as_ptr().add(t * k);
+                let x1 = x.as_ptr().add((t + 1) * k);
+                let x2 = x.as_ptr().add((t + 2) * k);
+                let x3 = x.as_ptr().add((t + 3) * k);
+                let mut a00 = _mm256_setzero_ps();
+                let mut a01 = _mm256_setzero_ps();
+                let mut a02 = _mm256_setzero_ps();
+                let mut a10 = _mm256_setzero_ps();
+                let mut a11 = _mm256_setzero_ps();
+                let mut a12 = _mm256_setzero_ps();
+                let mut a20 = _mm256_setzero_ps();
+                let mut a21 = _mm256_setzero_ps();
+                let mut a22 = _mm256_setzero_ps();
+                let mut a30 = _mm256_setzero_ps();
+                let mut a31 = _mm256_setzero_ps();
+                let mut a32 = _mm256_setzero_ps();
+                let mut i = 0usize;
+                while i < k8 {
+                    let vw0 = _mm256_cvtph_ps(_mm_loadu_si128(w0.add(i) as *const __m128i));
+                    let vw1 = _mm256_cvtph_ps(_mm_loadu_si128(w1.add(i) as *const __m128i));
+                    let vw2 = _mm256_cvtph_ps(_mm_loadu_si128(w2.add(i) as *const __m128i));
+                    let vx0 = _mm256_loadu_ps(x0.add(i));
+                    a00 = _mm256_fmadd_ps(vx0, vw0, a00);
+                    a01 = _mm256_fmadd_ps(vx0, vw1, a01);
+                    a02 = _mm256_fmadd_ps(vx0, vw2, a02);
+                    let vx1 = _mm256_loadu_ps(x1.add(i));
+                    a10 = _mm256_fmadd_ps(vx1, vw0, a10);
+                    a11 = _mm256_fmadd_ps(vx1, vw1, a11);
+                    a12 = _mm256_fmadd_ps(vx1, vw2, a12);
+                    let vx2 = _mm256_loadu_ps(x2.add(i));
+                    a20 = _mm256_fmadd_ps(vx2, vw0, a20);
+                    a21 = _mm256_fmadd_ps(vx2, vw1, a21);
+                    a22 = _mm256_fmadd_ps(vx2, vw2, a22);
+                    let vx3 = _mm256_loadu_ps(x3.add(i));
+                    a30 = _mm256_fmadd_ps(vx3, vw0, a30);
+                    a31 = _mm256_fmadd_ps(vx3, vw1, a31);
+                    a32 = _mm256_fmadd_ps(vx3, vw2, a32);
+                    i += 8;
+                }
+                let mut s00 = hsum256_ps(a00) + b0;
+                let mut s01 = hsum256_ps(a01) + b1;
+                let mut s02 = hsum256_ps(a02) + b2;
+                let mut s10 = hsum256_ps(a10) + b0;
+                let mut s11 = hsum256_ps(a11) + b1;
+                let mut s12 = hsum256_ps(a12) + b2;
+                let mut s20 = hsum256_ps(a20) + b0;
+                let mut s21 = hsum256_ps(a21) + b1;
+                let mut s22 = hsum256_ps(a22) + b2;
+                let mut s30 = hsum256_ps(a30) + b0;
+                let mut s31 = hsum256_ps(a31) + b1;
+                let mut s32 = hsum256_ps(a32) + b2;
+                while i < k {
+                    let fw0 = f16_to_f32(*w0.add(i));
+                    let fw1 = f16_to_f32(*w1.add(i));
+                    let fw2 = f16_to_f32(*w2.add(i));
+                    let fx0 = *x0.add(i);
+                    s00 += fx0 * fw0; s01 += fx0 * fw1; s02 += fx0 * fw2;
+                    let fx1 = *x1.add(i);
+                    s10 += fx1 * fw0; s11 += fx1 * fw1; s12 += fx1 * fw2;
+                    let fx2 = *x2.add(i);
+                    s20 += fx2 * fw0; s21 += fx2 * fw1; s22 += fx2 * fw2;
+                    let fx3 = *x3.add(i);
+                    s30 += fx3 * fw0; s31 += fx3 * fw1; s32 += fx3 * fw2;
+                    i += 1;
+                }
+                *out.add(t * n + row) = s00;
+                *out.add(t * n + row + 1) = s01;
+                *out.add(t * n + row + 2) = s02;
+                *out.add((t + 1) * n + row) = s10;
+                *out.add((t + 1) * n + row + 1) = s11;
+                *out.add((t + 1) * n + row + 2) = s12;
+                *out.add((t + 2) * n + row) = s20;
+                *out.add((t + 2) * n + row + 1) = s21;
+                *out.add((t + 2) * n + row + 2) = s22;
+                *out.add((t + 3) * n + row) = s30;
+                *out.add((t + 3) * n + row + 1) = s31;
+                *out.add((t + 3) * n + row + 2) = s32;
+                t += 4;
             }
-            let mut s00 = hsum256_ps(a00) + b0;
-            let mut s01 = hsum256_ps(a01) + b1;
-            let mut s02 = hsum256_ps(a02) + b2;
-            let mut s10 = hsum256_ps(a10) + b0;
-            let mut s11 = hsum256_ps(a11) + b1;
-            let mut s12 = hsum256_ps(a12) + b2;
-            let mut s20 = hsum256_ps(a20) + b0;
-            let mut s21 = hsum256_ps(a21) + b1;
-            let mut s22 = hsum256_ps(a22) + b2;
-            let mut s30 = hsum256_ps(a30) + b0;
-            let mut s31 = hsum256_ps(a31) + b1;
-            let mut s32 = hsum256_ps(a32) + b2;
-            while i < k {
-                let fw0 = f16_to_f32(*w0.add(i));
-                let fw1 = f16_to_f32(*w1.add(i));
-                let fw2 = f16_to_f32(*w2.add(i));
-                let fx0 = *x0.add(i);
-                s00 += fx0 * fw0; s01 += fx0 * fw1; s02 += fx0 * fw2;
-                let fx1 = *x1.add(i);
-                s10 += fx1 * fw0; s11 += fx1 * fw1; s12 += fx1 * fw2;
-                let fx2 = *x2.add(i);
-                s20 += fx2 * fw0; s21 += fx2 * fw1; s22 += fx2 * fw2;
-                let fx3 = *x3.add(i);
-                s30 += fx3 * fw0; s31 += fx3 * fw1; s32 += fx3 * fw2;
-                i += 1;
+            while t < t_end {
+                let xt = x.as_ptr().add(t * k);
+                let mut a0 = _mm256_setzero_ps();
+                let mut a1 = _mm256_setzero_ps();
+                let mut a2 = _mm256_setzero_ps();
+                let mut i = 0usize;
+                while i < k8 {
+                    let vx = _mm256_loadu_ps(xt.add(i));
+                    a0 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w0.add(i) as *const __m128i)), a0);
+                    a1 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w1.add(i) as *const __m128i)), a1);
+                    a2 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w2.add(i) as *const __m128i)), a2);
+                    i += 8;
+                }
+                let mut s0 = hsum256_ps(a0) + b0;
+                let mut s1 = hsum256_ps(a1) + b1;
+                let mut s2 = hsum256_ps(a2) + b2;
+                while i < k {
+                    let fx = *xt.add(i);
+                    s0 += fx * f16_to_f32(*w0.add(i));
+                    s1 += fx * f16_to_f32(*w1.add(i));
+                    s2 += fx * f16_to_f32(*w2.add(i));
+                    i += 1;
+                }
+                *out.add(t * n + row) = s0;
+                *out.add(t * n + row + 1) = s1;
+                *out.add(t * n + row + 2) = s2;
+                t += 1;
             }
-            *out.add(t * n + row) = s00;
-            *out.add(t * n + row + 1) = s01;
-            *out.add(t * n + row + 2) = s02;
-            *out.add((t + 1) * n + row) = s10;
-            *out.add((t + 1) * n + row + 1) = s11;
-            *out.add((t + 1) * n + row + 2) = s12;
-            *out.add((t + 2) * n + row) = s20;
-            *out.add((t + 2) * n + row + 1) = s21;
-            *out.add((t + 2) * n + row + 2) = s22;
-            *out.add((t + 3) * n + row) = s30;
-            *out.add((t + 3) * n + row + 1) = s31;
-            *out.add((t + 3) * n + row + 2) = s32;
-            t += 4;
+            row += 3;
         }
-        while t < m {
-            let xt = x.as_ptr().add(t * k);
-            let mut a0 = _mm256_setzero_ps();
-            let mut a1 = _mm256_setzero_ps();
-            let mut a2 = _mm256_setzero_ps();
-            let mut i = 0usize;
-            while i < k8 {
-                let vx = _mm256_loadu_ps(xt.add(i));
-                a0 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w0.add(i) as *const __m128i)), a0);
-                a1 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w1.add(i) as *const __m128i)), a1);
-                a2 = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128(w2.add(i) as *const __m128i)), a2);
-                i += 8;
+        while row < n1 {
+            let wr = w.as_ptr().add(row * k);
+            let br = bias.map_or(0.0, |bv| *bv.get_unchecked(row));
+            for t in t_blk..t_end {
+                let xt = x.as_ptr().add(t * k);
+                let mut acc = _mm256_setzero_ps();
+                let mut i = 0usize;
+                while i < k8 {
+                    let vx = _mm256_loadu_ps(xt.add(i));
+                    let vw = _mm256_cvtph_ps(_mm_loadu_si128(wr.add(i) as *const __m128i));
+                    acc = _mm256_fmadd_ps(vx, vw, acc);
+                    i += 8;
+                }
+                let mut s = hsum256_ps(acc) + br;
+                while i < k {
+                    s += *xt.add(i) * f16_to_f32(*wr.add(i));
+                    i += 1;
+                }
+                *out.add(t * n + row) = s;
             }
-            let mut s0 = hsum256_ps(a0) + b0;
-            let mut s1 = hsum256_ps(a1) + b1;
-            let mut s2 = hsum256_ps(a2) + b2;
-            while i < k {
-                let fx = *xt.add(i);
-                s0 += fx * f16_to_f32(*w0.add(i));
-                s1 += fx * f16_to_f32(*w1.add(i));
-                s2 += fx * f16_to_f32(*w2.add(i));
-                i += 1;
-            }
-            *out.add(t * n + row) = s0;
-            *out.add(t * n + row + 1) = s1;
-            *out.add(t * n + row + 2) = s2;
-            t += 1;
+            row += 1;
         }
-        row += 3;
-    }
-    while row < n1 {
-        let wr = w.as_ptr().add(row * k);
-        let br = bias.map_or(0.0, |bv| *bv.get_unchecked(row));
-        for t in 0..m {
-            let xt = x.as_ptr().add(t * k);
-            let mut acc = _mm256_setzero_ps();
-            let mut i = 0usize;
-            while i < k8 {
-                let vx = _mm256_loadu_ps(xt.add(i));
-                let vw = _mm256_cvtph_ps(_mm_loadu_si128(wr.add(i) as *const __m128i));
-                acc = _mm256_fmadd_ps(vx, vw, acc);
-                i += 8;
-            }
-            let mut s = hsum256_ps(acc) + br;
-            while i < k {
-                s += *xt.add(i) * f16_to_f32(*wr.add(i));
-                i += 1;
-            }
-            *out.add(t * n + row) = s;
-        }
-        row += 1;
+        t_blk = t_end;
     }
 }
 
