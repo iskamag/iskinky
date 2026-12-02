@@ -127,7 +127,11 @@ impl Engine {
                 assert_ne!(seq, other, "duplicate stream {seq} in batched decode step");
             }
         }
-        self.batch_arena(items.len());
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = logits && alpha != 0.0;
+        let dual_tail = cd && self.dual_tail_enabled(items.len());
+        self.batch_arena(if dual_tail { items.len() * 2 } else { items.len() });
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
         let ntok = items.len();
@@ -149,14 +153,11 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        // --loop-cd: contrast the logits of pass `cd_pass` against the final pass's (0 = off)
-        let alpha = self.loop_cd.get();
-        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
-        let cd = logits && alpha != 0.0;
         for ip in 0..LOOP_START { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
+        let mut saved_early_nvec = 0usize;
         for pass in 0..N_PASS {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -165,15 +166,59 @@ impl Engine {
                 cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-            // the snapshot's arena vectors are handed back to the allocator by the next pass, so the
-            // contrast tail has to run here, exactly as in the single-stream step
-            if cd && pass == cd_pass { self.contrast_logits_batch(&e, items, seq_map, d, cur, &blocks, prelude); }
+            if cd && pass == cd_pass {
+                if dual_tail {
+                    let nvec = blocks.len() + 1;
+                    assert!(nvec <= 4, "dual_tail expected <= 4 state vectors, got {nvec}");
+                    saved_early_nvec = nvec;
+                    for b in 0..ntok {
+                        let s_src = (b * d.stride) as u32;
+                        let s_dst = ((ntok + b) * d.stride) as u32;
+                        for (vi, &v) in blocks.iter().enumerate() {
+                            self.copy_f32(&e, &d.buf, s_src + Arena::vec(v), &d.buf, s_dst + self.ar.msg[vi], E as u32);
+                        }
+                        self.copy_f32(&e, &d.buf, s_src + Arena::vec(cur), &d.buf, s_dst + self.ar.msg[blocks.len()], E as u32);
+                    }
+                } else {
+                    self.contrast_logits_batch(&e, items, seq_map, d, cur, &blocks, prelude);
+                }
+            }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        if dual_tail {
+            assert_eq!(saved_early_nvec, blocks.len() + 1);
+            for b in 0..ntok {
+                let s_dst = ((ntok + b) * d.stride) as u32;
+                for (vi, &v) in blocks.iter().enumerate() {
+                    self.copy_f32(&e, &d.buf, s_dst + self.ar.msg[vi], &d.buf, s_dst + Arena::vec(v), E as u32);
+                }
+                self.copy_f32(&e, &d.buf, s_dst + self.ar.msg[blocks.len()], &d.buf, s_dst + Arena::vec(cur), E as u32);
+            }
+            for &(seq, _) in items { self.cs_bak(&e, seq, 0); }
+            let real_spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
+                .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
+                .collect();
+            let early_spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
+                .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: ntok + b, ntok: 1 })
+                .collect();
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_verify_multi(&e, &real_spans, Some(&early_spans), ntok, 0, d, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+            }
+        } else {
+            for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        }
 
         if logits {
             if cd {
-                self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+                if dual_tail {
+                    self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok * 2);
+                    for b in 0..ntok {
+                        let src = ((ntok + b) * d.stride) as u32 + self.ar.fout;
+                        let dst = (b * d.stride) as u32 + self.ar.fout2;
+                        self.copy_f32(&e, &d.buf, src, &d.buf, dst, E as u32);
+                    }
+                } else {
+                    self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+                }
                 self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
             } else {
                 self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
