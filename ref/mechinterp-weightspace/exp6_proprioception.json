@@ -1,0 +1,237 @@
+{
+  "zero_shot_acc": 0.0,
+  "zero_shot_samples": [
+    {
+      "word": "shattered",
+      "gt_expert": 118,
+      "base_reply": "17"
+    },
+    {
+      "word": "engine",
+      "gt_expert": 125,
+      "base_reply": "17"
+    },
+    {
+      "word": "librarian",
+      "gt_expert": 118,
+      "base_reply": "17"
+    },
+    {
+      "word": "redesigned",
+      "gt_expert": 118,
+      "base_reply": "17"
+    },
+    {
+      "word": "teacup",
+      "gt_expert": 118,
+      "base_reply": "17"
+    }
+  ],
+  "dataset_stats": {
+    "n_train": 160,
+    "n_heldout": 60,
+    "uniq_train_experts": 2,
+    "uniq_ho_experts": 2,
+    "majority_expert": 118,
+    "majority_acc": 0.6667
+  },
+  "modality_routing_ridge": {
+    "h_tok": {
+      "lam": 500.0,
+      "top1_acc": 0.95,
+      "top5_acc": 1.0,
+      "pred_in_live_top8_acc": 1.0
+    },
+    "h_ans": {
+      "lam": 10.0,
+      "top1_acc": 0.9333,
+      "top5_acc": 1.0,
+      "pred_in_live_top8_acc": 1.0
+    }
+  },
+  "modality_entropy_ridge": {
+    "h_tok": {
+      "top1_acc": 0.8333,
+      "top5_acc": 1.0
+    },
+    "h_ans": {
+      "top1_acc": 0.6,
+      "top5_acc": 1.0
+    }
+  },
+  "modality_loop_depth_ridge": {
+    "majority_acc": 1.0,
+    "h_tok": {
+      "top1_acc": 1.0,
+      "top5_acc": 1.0
+    },
+    "h_ans": {
+      "top1_acc": 1.0,
+      "top5_acc": 1.0
+    }
+  },
+  "trigger_gate": {
+    "ho_acc": 1.0,
+    "proprio_mean": 69.131,
+    "ctrl_mean": -6.579,
+    "thresh": 17.681
+  },
+  "live_verbal_proprioception": {
+    "top1_count": 56,
+    "top1_acc": 0.9333,
+    "in_top8_count": 60,
+    "in_top8_acc": 1.0,
+    "code_kl": 0.0,
+    "examples": [
+      {
+        "word": "shattered",
+        "gt_top1": 118,
+        "gt_top8": [
+          27,
+          47,
+          71,
+          73
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "engine",
+        "gt_top1": 125,
+        "gt_top8": [
+          47,
+          48,
+          71,
+          87
+        ],
+        "verbal_pred": "125",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "librarian",
+        "gt_top1": 118,
+        "gt_top8": [
+          0,
+          2,
+          12,
+          47
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "redesigned",
+        "gt_top1": 118,
+        "gt_top8": [
+          47,
+          67,
+          73,
+          99
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "teacup",
+        "gt_top1": 118,
+        "gt_top8": [
+          1,
+          47,
+          71,
+          73
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "violinist",
+        "gt_top1": 118,
+        "gt_top8": [
+          0,
+          1,
+          12,
+          47
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "ignited",
+        "gt_top1": 118,
+        "gt_top8": [
+          27,
+          47,
+          67,
+          110
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "circuit",
+        "gt_top1": 125,
+        "gt_top8": [
+          1,
+          47,
+          48,
+          71
+        ],
+        "verbal_pred": "125",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "carpenter",
+        "gt_top1": 118,
+        "gt_top8": [
+          0,
+          2,
+          12,
+          47
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      },
+      {
+        "word": "redesigned",
+        "gt_top1": 118,
+        "gt_top8": [
+          47,
+          67,
+          73,
+          99
+        ],
+        "verbal_pred": "118",
+        "hit_top1": true,
+        "hit_top8": true
+      }
+    ]
+  },
+  "causal_counterfactual_criterion3": [
+    {
+      "forced_expert": 118,
+      "live_flip_rate": 1.0,
+      "h_tok_delta_score": -0.0125,
+      "h_tok_tracks_forced_acc": 0.75,
+      "h_ans_delta_score": -0.114,
+      "h_ans_tracks_forced_acc": 0.667
+    },
+    {
+      "forced_expert": 125,
+      "live_flip_rate": 1.0,
+      "h_tok_delta_score": -0.0003,
+      "h_tok_tracks_forced_acc": 0.25,
+      "h_ans_delta_score": -0.2035,
+      "h_ans_tracks_forced_acc": 0.167
+    }
+  ],
+  "elapsed_s": 106.9
+}

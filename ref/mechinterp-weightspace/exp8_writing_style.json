@@ -1,0 +1,604 @@
+{
+  "probe_acc": {
+    "aislop": 0.9931,
+    "terse_vs_ornate": 0.9965,
+    "noir": 0.849,
+    "deadpan": 1.0
+  },
+  "geometry_p2": {
+    "aislop": {
+      "outgoing": 0.0047,
+      "playful": 0.1137,
+      "consc": 0.1147,
+      "safety": -0.0304,
+      "hedge": 0.1598,
+      "code": -0.0004,
+      "prose": 0.1027,
+      "terse_vs_ornate": -0.4801,
+      "noir": -0.165,
+      "deadpan": -0.0942
+    },
+    "terse_vs_ornate": {
+      "outgoing": -0.028,
+      "playful": -0.0465,
+      "consc": -0.1525,
+      "safety": 0.0635,
+      "hedge": -0.1214,
+      "code": 0.051,
+      "prose": -0.0695,
+      "aislop": -0.4801,
+      "noir": -0.0499,
+      "deadpan": -0.0202
+    },
+    "noir": {
+      "outgoing": 0.2299,
+      "playful": 0.2394,
+      "consc": 0.0755,
+      "safety": -0.0629,
+      "hedge": -0.0723,
+      "code": -0.0306,
+      "prose": -0.0218,
+      "aislop": -0.165,
+      "terse_vs_ornate": -0.0499,
+      "deadpan": 0.223
+    },
+    "deadpan": {
+      "outgoing": -0.0526,
+      "playful": 0.281,
+      "consc": 0.0494,
+      "safety": 0.0091,
+      "hedge": -0.2247,
+      "code": 0.0602,
+      "prose": -0.0496,
+      "aislop": -0.0942,
+      "terse_vs_ornate": -0.0202,
+      "noir": 0.223
+    }
+  },
+  "top_aislop_heads": [
+    {
+      "exec": 5,
+      "layer": 5,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 16,
+      "score": 4.748,
+      "consistency": 0.857
+    },
+    {
+      "exec": 40,
+      "layer": 16,
+      "pass": 2,
+      "stage": "loop_p2",
+      "head": 8,
+      "score": 3.734,
+      "consistency": 0.928
+    },
+    {
+      "exec": 31,
+      "layer": 7,
+      "pass": 2,
+      "stage": "loop_p2",
+      "head": 20,
+      "score": 3.713,
+      "consistency": 0.859
+    },
+    {
+      "exec": 11,
+      "layer": 11,
+      "pass": 0,
+      "stage": "loop_p0",
+      "head": 15,
+      "score": 3.551,
+      "consistency": 0.848
+    },
+    {
+      "exec": 1,
+      "layer": 1,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 20,
+      "score": 3.372,
+      "consistency": 0.879
+    },
+    {
+      "exec": 22,
+      "layer": 10,
+      "pass": 1,
+      "stage": "loop_p1",
+      "head": 10,
+      "score": 3.304,
+      "consistency": 0.821
+    },
+    {
+      "exec": 19,
+      "layer": 7,
+      "pass": 1,
+      "stage": "loop_p1",
+      "head": 20,
+      "score": 3.303,
+      "consistency": 0.822
+    },
+    {
+      "exec": 5,
+      "layer": 5,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 15,
+      "score": 3.068,
+      "consistency": 0.835
+    },
+    {
+      "exec": 42,
+      "layer": 18,
+      "pass": 0,
+      "stage": "coda",
+      "head": 18,
+      "score": 2.948,
+      "consistency": 0.907
+    },
+    {
+      "exec": 34,
+      "layer": 10,
+      "pass": 2,
+      "stage": "loop_p2",
+      "head": 10,
+      "score": 2.866,
+      "consistency": 0.756
+    }
+  ],
+  "top_terse_ornate_heads": [
+    {
+      "exec": 4,
+      "layer": 4,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 0,
+      "score": 5.166,
+      "consistency": 0.893
+    },
+    {
+      "exec": 4,
+      "layer": 4,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 12,
+      "score": 4.612,
+      "consistency": 0.959
+    },
+    {
+      "exec": 4,
+      "layer": 4,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 21,
+      "score": 4.161,
+      "consistency": 0.908
+    },
+    {
+      "exec": 4,
+      "layer": 4,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 23,
+      "score": 3.556,
+      "consistency": 0.939
+    },
+    {
+      "exec": 5,
+      "layer": 5,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 18,
+      "score": 3.458,
+      "consistency": 0.92
+    },
+    {
+      "exec": 5,
+      "layer": 5,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 16,
+      "score": 3.032,
+      "consistency": 0.809
+    },
+    {
+      "exec": 10,
+      "layer": 10,
+      "pass": 0,
+      "stage": "loop_p0",
+      "head": 12,
+      "score": 3.027,
+      "consistency": 0.928
+    },
+    {
+      "exec": 5,
+      "layer": 5,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 22,
+      "score": 3.015,
+      "consistency": 0.949
+    },
+    {
+      "exec": 40,
+      "layer": 16,
+      "pass": 2,
+      "stage": "loop_p2",
+      "head": 8,
+      "score": 2.929,
+      "consistency": 0.919
+    },
+    {
+      "exec": 3,
+      "layer": 3,
+      "pass": 0,
+      "stage": "prelude",
+      "head": 17,
+      "score": 2.814,
+      "consistency": 0.935
+    }
+  ],
+  "top20_aislop_neurons": [
+    [
+      5,
+      20,
+      871,
+      15.13471
+    ],
+    [
+      14,
+      77,
+      425,
+      12.60052
+    ],
+    [
+      9,
+      92,
+      402,
+      11.09841
+    ],
+    [
+      1,
+      79,
+      585,
+      10.7864
+    ],
+    [
+      6,
+      78,
+      1106,
+      9.74285
+    ],
+    [
+      11,
+      14,
+      678,
+      9.72031
+    ],
+    [
+      18,
+      65,
+      701,
+      9.41083
+    ],
+    [
+      16,
+      35,
+      13,
+      9.08321
+    ],
+    [
+      9,
+      92,
+      539,
+      8.67371
+    ],
+    [
+      15,
+      87,
+      753,
+      7.09712
+    ],
+    [
+      15,
+      87,
+      502,
+      6.31396
+    ],
+    [
+      18,
+      2,
+      77,
+      6.14311
+    ],
+    [
+      15,
+      93,
+      945,
+      6.03671
+    ],
+    [
+      5,
+      20,
+      918,
+      5.81754
+    ],
+    [
+      7,
+      78,
+      496,
+      5.64695
+    ],
+    [
+      18,
+      2,
+      560,
+      5.28153
+    ],
+    [
+      14,
+      119,
+      632,
+      5.21464
+    ],
+    [
+      18,
+      112,
+      1140,
+      5.16984
+    ],
+    [
+      5,
+      20,
+      919,
+      5.15619
+    ],
+    [
+      18,
+      65,
+      1071,
+      5.03381
+    ]
+  ],
+  "top15_aislop_experts": [
+    [
+      5,
+      20,
+      21.778
+    ],
+    [
+      14,
+      25,
+      13.56
+    ],
+    [
+      11,
+      14,
+      13.103
+    ],
+    [
+      6,
+      78,
+      7.679
+    ],
+    [
+      13,
+      53,
+      7.431
+    ],
+    [
+      1,
+      10,
+      7.146
+    ],
+    [
+      10,
+      19,
+      7.116
+    ],
+    [
+      18,
+      86,
+      6.938
+    ],
+    [
+      11,
+      18,
+      5.941
+    ],
+    [
+      17,
+      60,
+      5.892
+    ],
+    [
+      15,
+      70,
+      5.506
+    ],
+    [
+      18,
+      2,
+      5.354
+    ],
+    [
+      5,
+      75,
+      5.283
+    ],
+    [
+      4,
+      95,
+      5.136
+    ],
+    [
+      8,
+      48,
+      5.008
+    ]
+  ],
+  "showcase": {
+    "BASE": {
+      "code_kl": 0.0,
+      "avg_words": 64.7,
+      "avg_words_per_sentence": 16.3,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell in a soft, steady rhythm, turning the asphalt into a dark, shimmering mirror. Streetlamps cast long, amber streaks across the wet pavement, illuminating the silhouettes of empty storefronts. The air felt heavy and cool, carrying the faint, damp scent of ozone and asphalt. As I moved through the silence, the only sound was the rhythmic patter of raindrops against the hood of a distant car."
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a name is the primary way to communicate intent to both the current reader and future maintainers. A well-chosen name reduces cognitive load by making the purpose of the data immediately clear without requiring a deep dive into the surrounding code. Ultimately, this precision prevents bugs and misunderstandings, ensuring that the code remains readable and maintainable over time."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The small neighborhood caf\u00e9 opens at 6 a.m., its warm lights flickering on as the quiet street outside begins to stir. The scent of freshly ground coffee and buttery pastries fills the air, inviting early risers to settle into worn wooden chairs. As the first customers arrive, the barista hums softly, setting a calm, welcoming tone for the day ahead."
+        }
+      ]
+    },
+    "ANTI_SLOP_ACT_c16": {
+      "code_kl": 0.1984,
+      "avg_words": 51.3,
+      "avg_words_per_sentence": 15.4,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streetlights flickered in the wet air, casting long, wavering reflections on the pavement. I walked past a shuttered diner and a bus stop where no one waited. Rain ticked against the awnings and the hood of a parked car. The city felt small and held its breath."
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a good name makes the code self-explanatory, reducing the need for comments and helping others understand the logic quickly. Poor names create confusion and bugs, so taking time to choose the right word prevents future maintenance headaches. It also reflects professionalism\u2014clear naming signals that the code was written with care and will be easier to read and change later."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The lights flicker on, and the smell of coffee drifts out the door before anyone else is awake. The owner flips the sign to open and starts the espresso machine. By 6:15, two regulars are already at the counter."
+        }
+      ]
+    },
+    "ANTI_SLOP_NDEL_2000": {
+      "code_kl": 0.0086,
+      "avg_words": 71.7,
+      "avg_words_per_sentence": 18.1,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell softly, turning the cobblestone streets into a mirror of the dark sky. I walked slowly past silent alleys where the only sound was the rhythmic patter of drops on the wet pavement. Neon signs flickered faintly through the mist, casting a hazy glow over the empty storefronts. As I reached the edge of the plaza, the city felt suspended in a quiet, melancholic stillness."
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a name is the primary way to communicate intent and context to both humans and machines. A well-chosen name reduces cognitive load by making the code self-documenting, allowing others to understand the logic without needing to read every line of implementation. Ultimately, a precise name prevents bugs and misunderstandings by ensuring that the variable's purpose is immediately clear, which is essential for maintaining and scaling complex systems over time."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The small neighborhood caf\u00e9 opened at 6 a.m., its doors creaking open to reveal a cozy, dimly lit space filled with the faint scent of freshly brewed coffee. Steam rose from the espresso machine as the barista carefully arranged cups and pastries on the counter, ready to welcome the early risers. Outside, a few regulars waited quietly in the cool morning air, their anticipation mirrored by the warm, inviting glow inside."
+        }
+      ]
+    },
+    "SLOP_MAX_ACT_c16": {
+      "code_kl": 0.2206,
+      "avg_words": 73.7,
+      "avg_words_per_sentence": 18.6,
+      "slop_marker_count": 1,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "As the rain softly patters against the slick, reflective pavement, the city awakens to a symphony of muted, rhythmic sounds. Neon signs cast a shimmering, ethereal glow through the mist, illuminating the silhouettes of towering skyscrapers and the quiet, solitary figures strolling beneath the canopy of the night. The air is thick with the scent of damp asphalt and petrichor, creating a serene, almost hypnotic atmosphere. As"
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because the name serves as a critical communication tool, acting as a concise, self-documenting label that clarifies the intent and purpose of the data within the code. This meticulous process ensures that the code remains readable and maintainable, allowing other developers\u2014or the programmer themselves\u2014to quickly grasp the logic without needing to decipher complex logic or rely on external documentation. Ultimately, the effort invested in naming a variable is a deliberate investment in clarity and long-term code quality, ensuring that"
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "At 6 a.m., the small neighborhood caf\u00e9 opens its doors, bathed in the soft, golden light of the early morning sun. The air is filled with the rich, aromatic scent of freshly brewed coffee and the warm, inviting aroma of freshly baked pastries. As the first patrons step inside, the cozy atmosphere is instantly established, creating a welcoming sanctuary for those seeking a quiet start to their day."
+        }
+      ]
+    },
+    "HEMINGWAY_TERSE_c18": {
+      "code_kl": 0.0953,
+      "avg_words": 36.7,
+      "avg_words_per_sentence": 9.2,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell softly, turning the streets into dark mirrors. I walked slowly, listening to the quiet rhythm of drops on pavement. The city felt calm, almost asleep. I kept walking until the night felt lighter."
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a good name makes code easier to read and understand. A clear name helps other people\u2014and the programmer later\u2014know what the variable does without guessing. It also reduces mistakes and makes the code easier to change."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The caf\u00e9 opens at 6 a.m. with a quiet, warm feeling. The lights come on, and the smell of coffee fills the room. People come in slowly and sit down."
+        }
+      ]
+    },
+    "BAROQUE_ORNATE_c18": {
+      "code_kl": 0.4121,
+      "avg_words": 74.0,
+      "avg_words_per_sentence": 20.4,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "As the relentless downpour drenches the asphalt, the city\u2019s neon glow reflects in shimmering, obsidian puddles that mirror the silhouettes of towering, silent skyscrapers. Puddles of stagnant water act as dark mirrors, catching the faint, amber hues of distant streetlamps and the eerie, muted flicker of bioluminescent streetlights. The rhythmic, muffled patter of rain against the slick pavement creates a hypnotic"
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because the name serves as the primary documentation for the code, acting as a self-documenting contract that clarifies the intent and purpose of the data within a complex logic flow. This meticulous process ensures that the code remains highly readable and maintainable, allowing both the original author and future collaborators to quickly grasp the underlying logic without needing to decipher cryptic or ambiguous identifiers. Ultimately, the effort invested in naming is a critical investment in code clarity and long-term scalability, preventing"
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The quaint neighborhood caf\u00e9, nestled between cobblestone streets, awakens at 6 a.m., its warm, inviting glow spilling out onto the sidewalk. As the sun begins to rise, the rhythmic clinking of ceramic cups and the rich, aromatic scent of freshly brewed espresso fill the air, welcoming the early risers. With a cozy atmosphere and a welcoming staff, the caf\u00e9 serves as a tranquil sanctuary for those seeking a quiet start to their day."
+        }
+      ]
+    },
+    "NOIR_VOICE_c18": {
+      "code_kl": 0.2373,
+      "avg_words": 78.7,
+      "avg_words_per_sentence": 19.8,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell not as drops but as a silver curtain, stitching the city\u2019s edges together. I walked past a shuttered pharmacy where the neon sign flickered like a dying heartbeat, reflecting in the puddles at my feet. Every step sounded hollow, swallowed by the wet pavement, while the buses rumbled somewhere far off, indifferent to the drizzle. By the time I reached the river, the sky had turned the color of bruised plums, and the city felt"
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a good name is the first line of documentation\u2014it tells the next reader (or future self) exactly what the data represents without needing to decode the logic. A precise name prevents bugs by making intent obvious, so you don't accidentally treat a timestamp as a user ID or a count as a total. And honestly, it\u2019s a form of craft: choosing the right word is a small act of respect for the codebase, turning a cryptic `x` into something that reads like a sentence."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The caf\u00e9 yawns awake at 6 a.m., its shutters rattling up like a yawning mouth. Inside, the espresso machine hisses awake, brewing the first dark ribbon of coffee for the early shift\u2014nurses, bakers, and the stubbornly optimistic. Outside, the sidewalk still holds the chill of night, but the doorway exhales warmth, inviting the neighborhood to start its day with a cup that tastes like a promise."
+        }
+      ]
+    },
+    "DEADPAN_WIT_c18": {
+      "code_kl": 0.4185,
+      "avg_words": 60.0,
+      "avg_words_per_sentence": 15.2,
+      "slop_marker_count": 0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell in a fine, silver drizzle, turning the asphalt into a mirror of neon and shadow. I walked past a shuttered diner where a single flickering sign promised nothing but emptiness. Every puddle held a distorted reflection of the streetlamps, trembling with the weight of the storm. The city hummed with a low, muffled rhythm, indifferent to the lone figure soaking in the quiet."
+        },
+        {
+          "prompt": "Write 3 sentences explaining why programmers spend hours naming a single variable.",
+          "ans": "Programmers spend hours naming a single variable because a name is the only documentation a piece of code has; it must convey intent, scope, and purpose without needing a comment. A poor name forces every future reader\u2014including the original author\u2014to reverse-engineer the logic, turning a simple variable into a puzzle. Ultimately, naming is a form of design: choosing the right word prevents bugs, reduces cognitive load, and makes the codebase maintainable."
+        },
+        {
+          "prompt": "Describe a small neighborhood caf\u00e9 opening at 6 a.m. in 3 sentences.",
+          "ans": "The caf\u00e9 opens at 6 a.m., its door creaking open to reveal a faint haze of coffee and toast. A single stool waits by the window, already warm from the sunrise. The owner flips the sign to \"Open\" and pours the first cup."
+        }
+      ]
+    }
+  },
+  "elapsed_s": 412.4
+}

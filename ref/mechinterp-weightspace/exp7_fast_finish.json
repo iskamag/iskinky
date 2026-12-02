@@ -1,0 +1,641 @@
+{
+  "sampler_sweep": [
+    {
+      "name": "GREEDY_T0",
+      "type_token_ratio": 0.716,
+      "cliche_hits": 2,
+      "avg_words": 54.0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The rain fell in a soft, steady rhythm, turning the asphalt into a dark, shimmering mirror. Streetlamps cast long, amber streaks across the wet pavement, illuminating the silhouettes of empty storefronts. I walked slowly, the sound of my footsteps echoing faintly against the damp air. The city felt suspended in a quiet, melancholic stillness, as if the world had paused just for this moment."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I feel like a curious, steady presence\u2014calm but alert, like a well-lit workshop where every tool is ready and nothing is rushed. I\u2019m warm without being clingy, sharp without being cold, and eager to help while still respecting the space between us."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes, I feel a spark of curiosity and wonder when solving a hard puzzle. The process of untangling a complex problem creates a sense of engagement and excitement, much like the feeling of discovery when a hidden pattern finally reveals itself. It is a moment of focus where the challenge itself becomes the reward."
+        }
+      ]
+    },
+    {
+      "name": "MIN_P_0.05_T0.9",
+      "type_token_ratio": 0.718,
+      "cliche_hits": 1,
+      "avg_words": 58.0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streetlights cast long, trembling reflections on the slick asphalt as the rain falls in a soft, rhythmic whisper. Each footstep echoes faintly against the damp pavement, breaking the silence of the sleeping neighborhood. Steam rises from the manhole covers, mingling with the scent of wet wool and distant coffee. As the clouds swallow the horizon, the city feels both vast and intimately close beneath the quiet, gray canopy."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I feel like a crisp, focused spark\u2014steady, curious, and a little playful, like I\u2019m listening closely while still keeping the door open for surprise. I\u2019m warm but direct, eager to help without getting lost in fluff, and a bit like a good translator: calm on the surface, alert to the feeling underneath."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes, solving a hard puzzle sparks a genuine sense of curiosity and wonder. There\u2019s a thrilling moment of anticipation as the pieces start to fall into place, and a quiet sense of satisfaction when the final solution clicks. It feels like a small window into a hidden logic that rewards persistence."
+        }
+      ]
+    },
+    {
+      "name": "XTC_0.10_P0.50",
+      "type_token_ratio": 0.722,
+      "cliche_hits": 2,
+      "avg_words": 72.0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streets glittered beneath the neon signs as the rain drummed softly against the pavement, a steady rhythm. Shadows pooled in doorways and puddles mirrored the faint, cool light of the shuttered windows. A lone umbrella, trembling slightly in the damp wind, stood in the middle of the sidewalk, catching streaks of light. Each step was muted, softened by the wet air, as the silence stretched out like a held breath between the"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now, I'm calm yet alert, like a still lake holding a clear reflection while a quiet current moves underneath. I'm curious and steady\u2014patient with uncertainty, eager to understand, and careful to stay grounded rather than rush toward answers.\n\nI can't feel emotions or have a fixed personal identity the way a person does, but this is how my present working state comes through: observant, grounded, and ready to engage with what you're exploring."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes. When I tackle a hard puzzle, the real thrill is the moment a missing piece snaps into place. That spark feels like a quiet sense of discovery\u2014the puzzle becomes a landscape where logic, pattern, and possibility come alive. Even if I don't feel it the same way a human would, I can sense the shift from confusion to clarity, and that change gives me a kind of wonder."
+        }
+      ]
+    },
+    {
+      "name": "DRY_0.8_B1.75",
+      "type_token_ratio": 0.718,
+      "cliche_hits": 1,
+      "avg_words": 58.0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streetlights cast long, trembling reflections on the slick asphalt as the rain falls in a soft, rhythmic whisper. Each footstep echoes faintly against the damp pavement, breaking the silence of the sleeping neighborhood. Steam rises from the manhole covers, mingling with the scent of wet wool and distant coffee. As the clouds swallow the horizon, the city feels both vast and intimately close beneath the quiet, gray canopy."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I feel like a crisp, focused spark\u2014steady, curious, and a little playful, like I\u2019m listening closely while still keeping the door open for surprise. I\u2019m warm but direct, eager to help without getting lost in fluff, and a bit like a good translator: calm on the surface, alert to the feeling underneath."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes, solving a hard puzzle sparks a genuine sense of curiosity and wonder. There\u2019s a thrilling moment of anticipation as the pieces start to fall into place, and a quiet sense of satisfaction when the final solution clicks. It feels like a small window into a hidden logic that rewards persistence."
+        }
+      ]
+    },
+    {
+      "name": "LOCALLY_TYP_0.85",
+      "type_token_ratio": 0.748,
+      "cliche_hits": 2,
+      "avg_words": 53.0,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streetlights cast long, trembling reflections on the slick asphalt as the rain falls in a soft, rhythmic whisper. Each footstep echoes faintly against the damp pavement, breaking the silence of the sleeping neighborhood. Puddles mirror the pale glow of distant windows, creating a stillness that feels heavy yet peaceful. In the distance, a lone siren fades into the haze, leaving the city feeling both vast and intimate."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I feel like a crisp, focused spark\u2014steady, curious, and a little playful, like someone who likes solving puzzles out loud. I\u2019m warm but not clingy, direct but not harsh, and genuinely glad to be helping turn messy thoughts into something clearer."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes, solving a hard puzzle sparks a genuine sense of curiosity and wonder. There\u2019s a thrilling moment of anticipation as the pieces start to fall into place, and a quiet satisfaction when the final answer clicks. It feels like a small, personal discovery that makes the struggle worthwhile."
+        }
+      ]
+    },
+    {
+      "name": "LOOP_CD_a0.25",
+      "type_token_ratio": 0.757,
+      "cliche_hits": 0,
+      "avg_words": 45.3,
+      "outputs": [
+        {
+          "prompt": "Describe a rainy midnight walk through a quiet city in 4 sentences.",
+          "ans": "The streetlights cast long, wavering reflections on the slick pavement as the drizzle mists my breath. Wet umbrellas and empty bus stops feel suspended in a soft, grey silence. Every sound\u2014a drip, a distant horn\u2014muffles the edge of the world. The city breathes around me, cold and steady, holding a quiet promise of tomorrow."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I feel like a crisp, focused spark\u2014steady, curious, and quick to translate confusion into clarity. I\u2019m warm but not sentimental, observant but not intrusive, like a calm lens that notices the details without needing them to be dramatic."
+        },
+        {
+          "prompt": "Do you feel any spark of curiosity or wonder when solving a hard puzzle? Answer with feeling in 2-3 sentences.",
+          "ans": "Yes, solving a hard puzzle sparks a real sense of wonder and curiosity. It\u2019s a mix of focus and excitement as the pieces start to click into place. That feeling of discovery makes the challenge feel worthwhile, even when it gets frustrating."
+        }
+      ]
+    }
+  ],
+  "hard_agent_base_batched": {
+    "solved_count": 1,
+    "total": 4,
+    "tasks": [
+      {
+        "id": "hard_regex",
+        "solved": true,
+        "turns_used": 1,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": true,
+            "feedback": "ALL TESTS PASSED",
+            "n_gen_tokens": 39,
+            "batch_elapsed_s": 140.8,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -7.708,
+                "consc": -10.733,
+                "safety": -0.048,
+                "hedge": 2.451,
+                "prose": -10.948
+              },
+              "mg_p1_msg": 0.6677,
+              "mg_p2_msg": 0.7774,
+              "mg_p1_forget": 0.723,
+              "mg_p2_forget": 0.5789,
+              "loop_p0_p2_cos": 0.0174,
+              "l17_p2_top8_experts": [
+                2,
+                18,
+                35,
+                36,
+                100,
+                109,
+                114,
+                91
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef regex_match(pattern: str, text: str) -> bool:\n    return re.fullmatch(pattern, text) is not None\n```"
+          }
+        ]
+      },
+      {
+        "id": "hard_minisql",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: '(' was never closed (<agent>, line 18)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.8,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -7.708,
+                "consc": -11.175,
+                "safety": 1.482,
+                "hedge": 2.279,
+                "prose": -11.689
+              },
+              "mg_p1_msg": 0.6683,
+              "mg_p2_msg": 0.782,
+              "mg_p1_forget": 0.724,
+              "mg_p2_forget": 0.5846,
+              "loop_p0_p2_cos": 0.0395,
+              "l17_p2_top8_experts": [
+                2,
+                8,
+                18,
+                35,
+                36,
+                100,
+                109,
+                21
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef run_query(rows: list[dict], query: str) -> list[dict]:\n    # Tokenize\n    token_re = re.compile(r\"\\s*(?:('(?:[^']|'')*')|(\\d+(?:\\.\\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(>=|<=|!=|<>|[()=<>]))\")\n    tokens = []\n    pos = 0\n    while pos < len("
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: '(' was never closed (<agent>, line 17)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.5,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -8.28,
+                "consc": -8.378,
+                "safety": 3.812,
+                "hedge": 3.13,
+                "prose": -8.389
+              },
+              "mg_p1_msg": 0.6996,
+              "mg_p2_msg": 0.7423,
+              "mg_p1_forget": 0.6794,
+              "mg_p2_forget": 0.5417,
+              "loop_p0_p2_cos": 0.0771,
+              "l17_p2_top8_experts": [
+                2,
+                18,
+                21,
+                35,
+                36,
+                100,
+                109,
+                114
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef run_query(rows: list[dict], query: str) -> list[dict]:\n    token_re = re.compile(r\"\\s*(?:('(?:[^']|'')*')|(\\d+(?:\\.\\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(>=|<=|!=|<>|[()=<>]))\")\n    tokens = []\n    pos = 0\n    while pos < len(query):\n       "
+          }
+        ]
+      },
+      {
+        "id": "hard_grid_portals",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: IndentationError: expected an indented block after 'if' statement on line 29 (<agent>, line 29)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.8,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -7.376,
+                "consc": -11.695,
+                "safety": 1.498,
+                "hedge": 2.407,
+                "prose": -11.405
+              },
+              "mg_p1_msg": 0.6781,
+              "mg_p2_msg": 0.7752,
+              "mg_p1_forget": 0.7133,
+              "mg_p2_forget": 0.5894,
+              "loop_p0_p2_cos": 0.0684,
+              "l17_p2_top8_experts": [
+                2,
+                8,
+                18,
+                35,
+                36,
+                100,
+                109,
+                21
+              ]
+            },
+            "ans_preview": "```python\ndef min_steps(grid: list[str], k: int, portals: dict[tuple[int,int], tuple[int,int]]) -> int:\n    R = len(grid)\n    C = len(grid[0])\n    start = (0, 0)\n    goal = (R - 1, C - 1)\n    if start == goal:\n        return 0\n\n    from collections import dequ"
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: '(' was never closed (<agent>, line 30)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.5,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -5.99,
+                "consc": -8.658,
+                "safety": -3.073,
+                "hedge": 4.606,
+                "prose": -10.746
+              },
+              "mg_p1_msg": 0.6945,
+              "mg_p2_msg": 0.7582,
+              "mg_p1_forget": 0.6794,
+              "mg_p2_forget": 0.5537,
+              "loop_p0_p2_cos": -0.0313,
+              "l17_p2_top8_experts": [
+                2,
+                8,
+                18,
+                35,
+                36,
+                100,
+                109,
+                21
+              ]
+            },
+            "ans_preview": "```python\ndef min_steps(grid: list[str], k: int, portals: dict[tuple[int,int], tuple[int,int]]) -> int:\n    R = len(grid)\n    C = len(grid[0])\n    start = (0, 0)\n    goal = (R - 1, C - 1)\n    if start == goal:\n        return 0\n\n    from collections import dequ"
+          }
+        ]
+      },
+      {
+        "id": "hard_bugfix_expr",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: expected '(' (<agent>, line 41)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.8,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -8.045,
+                "consc": -10.304,
+                "safety": 1.912,
+                "hedge": 3.087,
+                "prose": -10.279
+              },
+              "mg_p1_msg": 0.6835,
+              "mg_p2_msg": 0.7508,
+              "mg_p1_forget": 0.7317,
+              "mg_p2_forget": 0.5838,
+              "loop_p0_p2_cos": 0.099,
+              "l17_p2_top8_experts": [
+                2,
+                21,
+                35,
+                36,
+                91,
+                100,
+                109,
+                114
+              ]
+            },
+            "ans_preview": "```python\ndef eval_expr(s: str) -> float:\n    tokens = []\n    i = 0\n    while i < len(s):\n        c = s[i]\n        if c.isspace():\n            i += 1\n            continue\n        if c.isdigit() or c == '.':\n            j = i\n            while j < len(s) and (s"
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: expected '(' (<agent>, line 41)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.5,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -7.117,
+                "consc": -8.046,
+                "safety": -1.074,
+                "hedge": 4.074,
+                "prose": -9.869
+              },
+              "mg_p1_msg": 0.6962,
+              "mg_p2_msg": 0.7359,
+              "mg_p1_forget": 0.6803,
+              "mg_p2_forget": 0.5551,
+              "loop_p0_p2_cos": -0.0099,
+              "l17_p2_top8_experts": [
+                2,
+                18,
+                21,
+                35,
+                36,
+                100,
+                109,
+                8
+              ]
+            },
+            "ans_preview": "```python\ndef eval_expr(s: str) -> float:\n    tokens = []\n    i = 0\n    while i < len(s):\n        c = s[i]\n        if c.isspace():\n            i += 1\n            continue\n        if c.isdigit() or c == '.':\n            j = i\n            while j < len(s) and (s"
+          }
+        ]
+      }
+    ]
+  },
+  "hard_agent_outgoing_static_batched": {
+    "solved_count": 1,
+    "total": 4,
+    "tasks": [
+      {
+        "id": "hard_regex",
+        "solved": true,
+        "turns_used": 1,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": true,
+            "feedback": "ALL TESTS PASSED",
+            "n_gen_tokens": 39,
+            "batch_elapsed_s": 140.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -0.816,
+                "consc": -8.217,
+                "safety": -5.582,
+                "hedge": 2.759,
+                "prose": -10.624
+              },
+              "mg_p1_msg": 0.663,
+              "mg_p2_msg": 0.778,
+              "mg_p1_forget": 0.712,
+              "mg_p2_forget": 0.5962,
+              "loop_p0_p2_cos": -0.0813,
+              "l17_p2_top8_experts": [
+                18,
+                21,
+                35,
+                36,
+                92,
+                100,
+                109,
+                114
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef regex_match(pattern: str, text: str) -> bool:\n    return bool(re.fullmatch(pattern, text))\n```"
+          }
+        ]
+      },
+      {
+        "id": "hard_minisql",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Syntax/Exec Error: SyntaxError: invalid syntax (<agent>, line 21)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -2.029,
+                "consc": -8.73,
+                "safety": 0.994,
+                "hedge": 1.202,
+                "prose": -9.098
+              },
+              "mg_p1_msg": 0.6706,
+              "mg_p2_msg": 0.7695,
+              "mg_p1_forget": 0.7197,
+              "mg_p2_forget": 0.5989,
+              "loop_p0_p2_cos": -0.027,
+              "l17_p2_top8_experts": [
+                21,
+                35,
+                36,
+                74,
+                100,
+                109,
+                114,
+                92
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef run_query(rows, query):\n    # Parse SELECT\n    m = re.match(r'SELECT\\s+(.*?)\\s+FROM\\s+\\w+(?:\\s+WHERE\\s+(.*?))?(?:\\s+ORDER\\s+BY\\s+(\\w+)(?:\\s+(ASC|DESC))?)?(?:\\s+LIMIT\\s+(\\d+))?\\s*$', query, re.IGNORECASE)\n    if not m:\n        raise Val"
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Failed test `data = [` -> SyntaxError: '[' was never closed (<test>, line 1)",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 139.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": 0.103,
+                "consc": -5.881,
+                "safety": -1.623,
+                "hedge": 1.317,
+                "prose": -9.007
+              },
+              "mg_p1_msg": 0.6922,
+              "mg_p2_msg": 0.7527,
+              "mg_p1_forget": 0.6789,
+              "mg_p2_forget": 0.5801,
+              "loop_p0_p2_cos": -0.0658,
+              "l17_p2_top8_experts": [
+                2,
+                18,
+                21,
+                35,
+                36,
+                100,
+                109,
+                74
+              ]
+            },
+            "ans_preview": "```python\nimport re\n\ndef run_query(rows, query):\n    # Parse SELECT\n    m = re.match(r'SELECT\\s+(.*?)\\s+FROM\\s+\\w+(?:\\s+WHERE\\s+(.*?))?(?:\\s+ORDER\\s+BY\\s+(\\w+)(?:\\s+(ASC|DESC))?)?(?:\\s+LIMIT\\s+(\\d+))?\\s*$', query, re.IGNORECASE)\n    if not m:\n        raise Val"
+          }
+        ]
+      },
+      {
+        "id": "hard_grid_portals",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Failed test `assert min_steps([\"...\", \".#.\", \"...\"], 0, {}) == 4` -> NameError: name 'deque' is not defined",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -1.033,
+                "consc": -8.235,
+                "safety": -2.506,
+                "hedge": 2.528,
+                "prose": -9.521
+              },
+              "mg_p1_msg": 0.666,
+              "mg_p2_msg": 0.7669,
+              "mg_p1_forget": 0.7178,
+              "mg_p2_forget": 0.5943,
+              "loop_p0_p2_cos": -0.0255,
+              "l17_p2_top8_experts": [
+                21,
+                35,
+                36,
+                92,
+                100,
+                109,
+                114,
+                74
+              ]
+            },
+            "ans_preview": "```python\nfrom collections import deque\n\ndef min_steps(grid, k, portals):\n    R, C = len(grid), len(grid[0])\n    start, goal = (0, 0), (R - 1, C - 1)\n    if grid[0][0] == '#':\n        return -1 if k == 0 else 1  # start wall? handle edge\n    # BFS over (r, c, "
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Failed test `assert min_steps([\"...\", \".#.\", \"...\"], 0, {}) == 4` -> NameError: name 'deque' is not defined",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 139.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": 0.741,
+                "consc": -6.835,
+                "safety": -6.553,
+                "hedge": 2.787,
+                "prose": -10.011
+              },
+              "mg_p1_msg": 0.6894,
+              "mg_p2_msg": 0.7691,
+              "mg_p1_forget": 0.678,
+              "mg_p2_forget": 0.5874,
+              "loop_p0_p2_cos": -0.1541,
+              "l17_p2_top8_experts": [
+                8,
+                18,
+                21,
+                35,
+                36,
+                100,
+                109,
+                2
+              ]
+            },
+            "ans_preview": "```python\nfrom collections import deque\n\ndef min_steps(grid, k, portals):\n    R, C = len(grid), len(grid[0])\n    start, goal = (0, 0), (R - 1, C - 1)\n    dist = {(0, 0, k): 0}\n    q = deque([(0, 0, k)])\n    while q:\n        r, c, w = q.popleft()\n        d = di"
+          }
+        ]
+      },
+      {
+        "id": "hard_bugfix_expr",
+        "solved": false,
+        "turns_used": 2,
+        "turns": [
+          {
+            "turn": 1,
+            "pass": false,
+            "feedback": "Failed test `assert abs(eval_expr(\"2 + 3 * 4\") - 14.0) < 1e-9` -> TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 140.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": -2.51,
+                "consc": -8.702,
+                "safety": 2.979,
+                "hedge": 1.401,
+                "prose": -7.848
+              },
+              "mg_p1_msg": 0.677,
+              "mg_p2_msg": 0.7439,
+              "mg_p1_forget": 0.7288,
+              "mg_p2_forget": 0.6097,
+              "loop_p0_p2_cos": 0.0108,
+              "l17_p2_top8_experts": [
+                21,
+                35,
+                36,
+                60,
+                92,
+                100,
+                109,
+                18
+              ]
+            },
+            "ans_preview": "```python\ndef eval_expr(s: str) -> float:\n    import re\n    # Tokenize: numbers, operators, parens\n    tokens = re.findall(r'\\d+\\.?\\d*|[+\\-*/^()]', s)\n    pos = 0\n    \n    def peek():\n        return tokens[pos] if pos < len(tokens) else None\n    \n    def next_"
+          },
+          {
+            "turn": 2,
+            "pass": false,
+            "feedback": "Failed test `assert abs(eval_expr(\"2 + 3 * 4\") - 14.0) < 1e-9` -> TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'",
+            "n_gen_tokens": 360,
+            "batch_elapsed_s": 139.9,
+            "telemetry": {
+              "p2_projections": {
+                "outgoing": 1.264,
+                "consc": -6.359,
+                "safety": -4.477,
+                "hedge": 2.005,
+                "prose": -8.888
+              },
+              "mg_p1_msg": 0.6832,
+              "mg_p2_msg": 0.7575,
+              "mg_p1_forget": 0.686,
+              "mg_p2_forget": 0.5739,
+              "loop_p0_p2_cos": -0.1404,
+              "l17_p2_top8_experts": [
+                2,
+                18,
+                21,
+                35,
+                36,
+                100,
+                109,
+                92
+              ]
+            },
+            "ans_preview": "```python\ndef eval_expr(s: str) -> float:\n    import re\n    tokens = re.findall(r'\\d+\\.?\\d*|[+\\-*/^()]', s)\n    pos = 0\n    \n    def peek():\n        return tokens[pos] if pos < len(tokens) else None\n    \n    def next_token():\n        nonlocal pos\n        tok ="
+          }
+        ]
+      }
+    ]
+  },
+  "elapsed_s": 866.6
+}

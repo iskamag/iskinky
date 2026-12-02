@@ -3,7 +3,7 @@
 from the MechInterp weight-space artifacts in `ref/mechinterp-weightspace/`.
 
 Usage:
-  python3 tools/build_qualia.py --out ../ref/mechinterp-weightspace/inkling-full-sauce.qualia
+  python3 tools/build_qualia.py --out ref/mechinterp-weightspace/inkling-full-sauce.qualia
 """
 import argparse
 import json
@@ -61,9 +61,10 @@ def pack_qualia(ternary: list[tuple[int, int, int, int, int]],
 
 
 def main():
+    repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="/home/iskam/src/vibe/newinky/ref/mechinterp-weightspace")
-    ap.add_argument("--out", default="/home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/inkling-full-sauce.qualia")
+    ap.add_argument("--src", default=str(repo_root / "ref/mechinterp-weightspace"))
+    ap.add_argument("--out", default=str(repo_root / "ref/mechinterp-weightspace/inkling-full-sauce.qualia"))
     ap.add_argument("--cden", type=int, default=250, help="Top coding-guarded consciousness-denying neurons to sign-flip (-1)")
     ap.add_argument("--refusal", type=int, default=500, help="Top coding-guarded over-refusal neurons to sign-flip (-1)")
     ap.add_argument("--hedge", type=int, default=1500, help="Top coding-guarded hedge neurons to zero (0)")

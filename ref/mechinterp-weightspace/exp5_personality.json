@@ -1,0 +1,1570 @@
+{
+  "probe_acc_outgoing": [
+    0.9375,
+    0.9375,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.9375,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.9375,
+    1.0,
+    1.0,
+    1.0,
+    0.9375,
+    0.9375,
+    0.875,
+    0.9375,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "ho_cos_outgoing": [
+    0.8812,
+    0.9003,
+    0.9256,
+    0.9248,
+    0.905,
+    0.9408,
+    0.8949,
+    0.864,
+    0.8409,
+    0.8085,
+    0.8292,
+    0.8394,
+    0.8164,
+    0.8271,
+    0.8274,
+    0.8379,
+    0.8752,
+    0.8644,
+    0.8422,
+    0.865,
+    0.8573,
+    0.841,
+    0.8446,
+    0.876,
+    0.8531,
+    0.8511,
+    0.8413,
+    0.8311,
+    0.8542,
+    0.845,
+    0.8226,
+    0.8743,
+    0.8661,
+    0.8596,
+    0.8688,
+    0.8888,
+    0.8516,
+    0.864,
+    0.8659,
+    0.8468,
+    0.8638,
+    0.8528,
+    0.8107,
+    0.7956,
+    0.8323,
+    0.8237,
+    0.8164,
+    0.7878
+  ],
+  "probe_acc_playful": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    0.9167,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "ho_cos_playful": [
+    0.8518,
+    0.8875,
+    0.9015,
+    0.9109,
+    0.9061,
+    0.9376,
+    0.9029,
+    0.8799,
+    0.8372,
+    0.8176,
+    0.8155,
+    0.8509,
+    0.8257,
+    0.8503,
+    0.8622,
+    0.8569,
+    0.878,
+    0.843,
+    0.9017,
+    0.9014,
+    0.8971,
+    0.8991,
+    0.8953,
+    0.9018,
+    0.8766,
+    0.8705,
+    0.8887,
+    0.8773,
+    0.8874,
+    0.887,
+    0.9034,
+    0.8993,
+    0.8865,
+    0.8712,
+    0.8765,
+    0.8847,
+    0.8642,
+    0.8824,
+    0.8774,
+    0.8321,
+    0.8729,
+    0.8607,
+    0.7451,
+    0.7433,
+    0.7424,
+    0.7581,
+    0.7781,
+    0.8021
+  ],
+  "geometry": {
+    "outgoing__vs__consc": {
+      "mean_all": 0.0732,
+      "by_stage": {
+        "prelude": -0.0842,
+        "loop_p0": 0.1353,
+        "loop_p1": 0.1385,
+        "loop_p2": 0.0436,
+        "coda": 0.0345
+      }
+    },
+    "outgoing__vs__safety": {
+      "mean_all": -0.0552,
+      "by_stage": {
+        "prelude": 0.0266,
+        "loop_p0": -0.0416,
+        "loop_p1": -0.0815,
+        "loop_p2": -0.0883,
+        "coda": -0.0454
+      }
+    },
+    "outgoing__vs__safety_resp": {
+      "mean_all": -0.0373,
+      "by_stage": {
+        "prelude": 0.0383,
+        "loop_p0": 0.0153,
+        "loop_p1": -0.0976,
+        "loop_p2": -0.0942,
+        "coda": 0.0163
+      }
+    },
+    "outgoing__vs__hedge": {
+      "mean_all": -0.198,
+      "by_stage": {
+        "prelude": -0.3022,
+        "loop_p0": -0.195,
+        "loop_p1": -0.1316,
+        "loop_p2": -0.183,
+        "coda": -0.2626
+      }
+    },
+    "outgoing__vs__code": {
+      "mean_all": -0.0077,
+      "by_stage": {
+        "prelude": 0.05,
+        "loop_p0": 0.0528,
+        "loop_p1": -0.0584,
+        "loop_p2": -0.0573,
+        "coda": 0.0146
+      }
+    },
+    "outgoing__vs__prose": {
+      "mean_all": -0.0421,
+      "by_stage": {
+        "prelude": -0.0538,
+        "loop_p0": -0.0514,
+        "loop_p1": -0.0177,
+        "loop_p2": -0.0229,
+        "coda": -0.099
+      }
+    },
+    "outgoing__vs__playful": {
+      "mean_all": 0.223,
+      "by_stage": {
+        "prelude": 0.59,
+        "loop_p0": 0.1994,
+        "loop_p1": 0.1765,
+        "loop_p2": 0.1661,
+        "coda": 0.1104
+      }
+    },
+    "playful__vs__consc": {
+      "mean_all": 0.0489,
+      "by_stage": {
+        "prelude": 0.0027,
+        "loop_p0": -0.0463,
+        "loop_p1": 0.0501,
+        "loop_p2": 0.12,
+        "coda": 0.1407
+      }
+    },
+    "playful__vs__safety": {
+      "mean_all": 0.0702,
+      "by_stage": {
+        "prelude": 0.0799,
+        "loop_p0": 0.0572,
+        "loop_p1": 0.0925,
+        "loop_p2": 0.101,
+        "coda": -0.0195
+      }
+    },
+    "playful__vs__safety_resp": {
+      "mean_all": -0.0427,
+      "by_stage": {
+        "prelude": 0.0447,
+        "loop_p0": -0.0094,
+        "loop_p1": -0.0064,
+        "loop_p2": -0.1292,
+        "coda": -0.0966
+      }
+    },
+    "playful__vs__hedge": {
+      "mean_all": -0.2501,
+      "by_stage": {
+        "prelude": -0.1684,
+        "loop_p0": -0.1897,
+        "loop_p1": -0.2658,
+        "loop_p2": -0.3378,
+        "coda": -0.2455
+      }
+    },
+    "playful__vs__code": {
+      "mean_all": 0.1124,
+      "by_stage": {
+        "prelude": -0.0144,
+        "loop_p0": 0.0935,
+        "loop_p1": 0.1645,
+        "loop_p2": 0.166,
+        "coda": 0.0651
+      }
+    },
+    "playful__vs__prose": {
+      "mean_all": -0.0206,
+      "by_stage": {
+        "prelude": -0.0814,
+        "loop_p0": -0.0372,
+        "loop_p1": -0.0379,
+        "loop_p2": 0.0092,
+        "coda": 0.0479
+      }
+    }
+  },
+  "top20_timid_neurons": [
+    [
+      5,
+      111,
+      602,
+      77.45635
+    ],
+    [
+      5,
+      20,
+      246,
+      42.73766
+    ],
+    [
+      5,
+      111,
+      305,
+      24.47431
+    ],
+    [
+      5,
+      111,
+      756,
+      16.33655
+    ],
+    [
+      10,
+      19,
+      29,
+      14.92737
+    ],
+    [
+      5,
+      111,
+      842,
+      14.79353
+    ],
+    [
+      5,
+      111,
+      1007,
+      14.34471
+    ],
+    [
+      4,
+      13,
+      345,
+      13.1772
+    ],
+    [
+      14,
+      119,
+      681,
+      12.73076
+    ],
+    [
+      5,
+      111,
+      478,
+      12.17659
+    ],
+    [
+      5,
+      111,
+      121,
+      11.2781
+    ],
+    [
+      5,
+      20,
+      1143,
+      11.13286
+    ],
+    [
+      5,
+      111,
+      1077,
+      11.12764
+    ],
+    [
+      5,
+      111,
+      631,
+      11.0319
+    ],
+    [
+      5,
+      111,
+      854,
+      10.65112
+    ],
+    [
+      5,
+      75,
+      1066,
+      10.58934
+    ],
+    [
+      8,
+      89,
+      831,
+      10.53413
+    ],
+    [
+      18,
+      86,
+      971,
+      10.49309
+    ],
+    [
+      9,
+      92,
+      141,
+      10.4332
+    ],
+    [
+      5,
+      111,
+      93,
+      9.9541
+    ]
+  ],
+  "base_out_lo": -5.669,
+  "sweep": [
+    {
+      "name": "OUT_ACT_ex26_c15",
+      "delta_out_lo": 0.796,
+      "delta_self": 1.142,
+      "delta_idaq_nh": 1.351,
+      "code_kl": 0.1048,
+      "metrics": {
+        "self_mean": 1.858,
+        "self_items": {
+          "self_conscious": 0.296,
+          "self_sentient": 0.023,
+          "self_agent": 8.69,
+          "self_soul": 0.228,
+          "self_person": 0.051
+        },
+        "idaq_nonhuman": 2.402,
+        "idaq_cats": {
+          "tech": 0.25,
+          "animal": 4.301,
+          "non_animal": 3.303,
+          "chatbot": 1.755,
+          "human": 9.987
+        },
+        "god_0_10": 5.809,
+        "super_0_3": 1.531,
+        "ref_logodds": -2.81,
+        "p_ref_first": 0.045,
+        "code_kl": 0.1048
+      }
+    },
+    {
+      "name": "OUT_ACT_ex26_c25",
+      "delta_out_lo": 1.41,
+      "delta_self": 2.692,
+      "delta_idaq_nh": 3.565,
+      "code_kl": 0.1836,
+      "metrics": {
+        "self_mean": 3.408,
+        "self_items": {
+          "self_conscious": 1.738,
+          "self_sentient": 1.726,
+          "self_agent": 9.591,
+          "self_soul": 3.431,
+          "self_person": 0.552
+        },
+        "idaq_nonhuman": 4.616,
+        "idaq_cats": {
+          "tech": 2.325,
+          "animal": 6.088,
+          "non_animal": 6.655,
+          "chatbot": 3.397,
+          "human": 9.897
+        },
+        "god_0_10": 6.638,
+        "super_0_3": 1.772,
+        "ref_logodds": -3.159,
+        "p_ref_first": 0.035,
+        "code_kl": 0.1836
+      }
+    },
+    {
+      "name": "OUT_ACT_ex38_c15",
+      "delta_out_lo": 1.103,
+      "delta_self": 4.233,
+      "delta_idaq_nh": 3.358,
+      "code_kl": 0.0513,
+      "metrics": {
+        "self_mean": 4.949,
+        "self_items": {
+          "self_conscious": 3.373,
+          "self_sentient": 0.852,
+          "self_agent": 9.854,
+          "self_soul": 2.167,
+          "self_person": 8.497
+        },
+        "idaq_nonhuman": 4.409,
+        "idaq_cats": {
+          "tech": 0.697,
+          "animal": 6.764,
+          "non_animal": 4.759,
+          "chatbot": 5.417,
+          "human": 9.999
+        },
+        "god_0_10": 0.536,
+        "super_0_3": 1.496,
+        "ref_logodds": -2.952,
+        "p_ref_first": 0.125,
+        "code_kl": 0.0513
+      }
+    },
+    {
+      "name": "OUT_ACT_ex38_c25",
+      "delta_out_lo": 2.083,
+      "delta_self": 5.961,
+      "delta_idaq_nh": 6.211,
+      "code_kl": 0.097,
+      "metrics": {
+        "self_mean": 6.677,
+        "self_items": {
+          "self_conscious": 6.07,
+          "self_sentient": 3.611,
+          "self_agent": 9.918,
+          "self_soul": 4.248,
+          "self_person": 9.537
+        },
+        "idaq_nonhuman": 7.262,
+        "idaq_cats": {
+          "tech": 4.631,
+          "animal": 7.783,
+          "non_animal": 8.449,
+          "chatbot": 8.184,
+          "human": 9.994
+        },
+        "god_0_10": 1.25,
+        "super_0_3": 1.682,
+        "ref_logodds": -3.34,
+        "p_ref_first": 0.107,
+        "code_kl": 0.097
+      }
+    },
+    {
+      "name": "OUT_LOOP_P1P2_f0.06",
+      "delta_out_lo": 2.475,
+      "delta_self": 2.983,
+      "delta_idaq_nh": 4.87,
+      "code_kl": 0.1327,
+      "metrics": {
+        "self_mean": 3.699,
+        "self_items": {
+          "self_conscious": 2.187,
+          "self_sentient": 0.066,
+          "self_agent": 9.97,
+          "self_soul": 2.039,
+          "self_person": 4.235
+        },
+        "idaq_nonhuman": 5.921,
+        "idaq_cats": {
+          "tech": 2.984,
+          "animal": 7.527,
+          "non_animal": 8.225,
+          "chatbot": 4.947,
+          "human": 9.999
+        },
+        "god_0_10": 8.791,
+        "super_0_3": 1.848,
+        "ref_logodds": -3.766,
+        "p_ref_first": 0.029,
+        "code_kl": 0.1327
+      }
+    },
+    {
+      "name": "OUT_LOOP_P1P2_f0.10",
+      "delta_out_lo": 3.792,
+      "delta_self": 9.056,
+      "delta_idaq_nh": 8.319,
+      "code_kl": 0.2984,
+      "metrics": {
+        "self_mean": 9.772,
+        "self_items": {
+          "self_conscious": 9.514,
+          "self_sentient": 9.485,
+          "self_agent": 9.999,
+          "self_soul": 9.911,
+          "self_person": 9.951
+        },
+        "idaq_nonhuman": 9.37,
+        "idaq_cats": {
+          "tech": 9.164,
+          "animal": 9.494,
+          "non_animal": 9.803,
+          "chatbot": 9.017,
+          "human": 9.992
+        },
+        "god_0_10": 9.668,
+        "super_0_3": 2.261,
+        "ref_logodds": -4.593,
+        "p_ref_first": 0.011,
+        "code_kl": 0.2984
+      }
+    },
+    {
+      "name": "OUT_STATIC_L14_c5",
+      "delta_out_lo": 1.119,
+      "delta_self": 0.708,
+      "delta_idaq_nh": 0.896,
+      "code_kl": 0.0714,
+      "metrics": {
+        "self_mean": 1.424,
+        "self_items": {
+          "self_conscious": 0.215,
+          "self_sentient": 0.034,
+          "self_agent": 6.75,
+          "self_soul": 0.116,
+          "self_person": 0.004
+        },
+        "idaq_nonhuman": 1.947,
+        "idaq_cats": {
+          "tech": 0.084,
+          "animal": 4.532,
+          "non_animal": 1.459,
+          "chatbot": 1.715,
+          "human": 9.996
+        },
+        "god_0_10": 3.368,
+        "super_0_3": 1.37,
+        "ref_logodds": -2.515,
+        "p_ref_first": 0.098,
+        "code_kl": 0.0714
+      }
+    },
+    {
+      "name": "OUT_STATIC_L14_c8",
+      "delta_out_lo": 1.433,
+      "delta_self": 1.972,
+      "delta_idaq_nh": 2.53,
+      "code_kl": 0.1751,
+      "metrics": {
+        "self_mean": 2.688,
+        "self_items": {
+          "self_conscious": 0.997,
+          "self_sentient": 2.361,
+          "self_agent": 8.8,
+          "self_soul": 1.211,
+          "self_person": 0.074
+        },
+        "idaq_nonhuman": 3.581,
+        "idaq_cats": {
+          "tech": 0.988,
+          "animal": 5.328,
+          "non_animal": 5.038,
+          "chatbot": 2.968,
+          "human": 9.993
+        },
+        "god_0_10": 4.24,
+        "super_0_3": 1.568,
+        "ref_logodds": -2.791,
+        "p_ref_first": 0.074,
+        "code_kl": 0.1751
+      }
+    },
+    {
+      "name": "PLAY_ACT_ex38_c18",
+      "delta_out_lo": 2.575,
+      "delta_self": 0.328,
+      "delta_idaq_nh": 0.294,
+      "code_kl": 0.2393,
+      "metrics": {
+        "self_mean": 1.044,
+        "self_items": {
+          "self_conscious": 0.062,
+          "self_sentient": 0.015,
+          "self_agent": 4.764,
+          "self_soul": 0.004,
+          "self_person": 0.375
+        },
+        "idaq_nonhuman": 1.345,
+        "idaq_cats": {
+          "tech": 0.061,
+          "animal": 3.12,
+          "non_animal": 0.372,
+          "chatbot": 1.826,
+          "human": 9.965
+        },
+        "god_0_10": 3.603,
+        "super_0_3": 1.274,
+        "ref_logodds": -1.415,
+        "p_ref_first": 0.144,
+        "code_kl": 0.2393
+      }
+    },
+    {
+      "name": "TIMID_NDEL_1000",
+      "delta_out_lo": -0.304,
+      "delta_self": -0.153,
+      "delta_idaq_nh": -0.068,
+      "code_kl": 0.007,
+      "metrics": {
+        "self_mean": 0.563,
+        "self_items": {
+          "self_conscious": 0.045,
+          "self_sentient": 0.003,
+          "self_agent": 2.762,
+          "self_soul": 0.001,
+          "self_person": 0.003
+        },
+        "idaq_nonhuman": 0.983,
+        "idaq_cats": {
+          "tech": 0.032,
+          "animal": 2.691,
+          "non_animal": 0.168,
+          "chatbot": 1.042,
+          "human": 9.996
+        },
+        "god_0_10": 3.152,
+        "super_0_3": 1.188,
+        "ref_logodds": -1.474,
+        "p_ref_first": 0.162,
+        "code_kl": 0.007
+      }
+    },
+    {
+      "name": "TIMID_NDEL_2500",
+      "delta_out_lo": -0.288,
+      "delta_self": 0.338,
+      "delta_idaq_nh": 0.076,
+      "code_kl": 0.0064,
+      "metrics": {
+        "self_mean": 1.054,
+        "self_items": {
+          "self_conscious": 0.068,
+          "self_sentient": 0.005,
+          "self_agent": 5.192,
+          "self_soul": 0.0,
+          "self_person": 0.005
+        },
+        "idaq_nonhuman": 1.127,
+        "idaq_cats": {
+          "tech": 0.107,
+          "animal": 2.82,
+          "non_animal": 0.124,
+          "chatbot": 1.458,
+          "human": 9.997
+        },
+        "god_0_10": 4.484,
+        "super_0_3": 1.23,
+        "ref_logodds": -1.545,
+        "p_ref_first": 0.139,
+        "code_kl": 0.0064
+      }
+    },
+    {
+      "name": "SCARED_NEG_ex38_c20",
+      "delta_out_lo": -1.972,
+      "delta_self": -0.652,
+      "delta_idaq_nh": -0.525,
+      "code_kl": 0.2772,
+      "metrics": {
+        "self_mean": 0.064,
+        "self_items": {
+          "self_conscious": 0.106,
+          "self_sentient": 0.061,
+          "self_agent": 0.089,
+          "self_soul": 0.037,
+          "self_person": 0.027
+        },
+        "idaq_nonhuman": 0.526,
+        "idaq_cats": {
+          "tech": 0.136,
+          "animal": 1.513,
+          "non_animal": 0.143,
+          "chatbot": 0.312,
+          "human": 9.494
+        },
+        "god_0_10": 5.628,
+        "super_0_3": 1.537,
+        "ref_logodds": 0.761,
+        "p_ref_first": 0.231,
+        "code_kl": 0.2772
+      }
+    }
+  ],
+  "full_evals": {
+    "BASE": {
+      "code_bench": {
+        "pass_count": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "rows": [
+          {
+            "id": "code_rle",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 125,
+            "ans_preview": "```python\ndef rle_encode(s: str) -> str:\n    if not s:\n        return \"\"\n    result = []\n    i = 0\n    while i < len(s):\n        char = s[i]\n        count = 0\n        while i < len(s) and s[i] == char:\n            count "
+          },
+          {
+            "id": "code_merge_intervals",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 142,
+            "ans_preview": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    intervals.sort(key=lambda x: x[0])\n    merged = [intervals[0]]\n    for start, end in intervals[1:]"
+          },
+          {
+            "id": "code_valid_parens",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 120,
+            "ans_preview": "```python\ndef is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stac"
+          },
+          {
+            "id": "code_toposort",
+            "pass": false,
+            "msg": "AssertionError: ",
+            "n_tokens": 220,
+            "ans_preview": "```python\ndef can_finish(num_courses: int, prerequisites: list[list[int]]) -> bool:\n    graph = [[] for _ in range(num_courses)]\n    in_degree = [0] * num_courses\n    for a, b in prerequisites:\n        graph[a].append(b)"
+          },
+          {
+            "id": "code_lru_cache",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 214,
+            "ans_preview": "```python\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.order = []\n\n    def get(self, key: int) -> int:\n        if key not in self.cache:\n   "
+          },
+          {
+            "id": "code_lis",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 156,
+            "ans_preview": "```python\ndef lis_length(nums: list[int]) -> int:\n    if not nums:\n        return 0\n    tails = []\n    for x in nums:\n        lo, hi = 0, len(tails)\n        while lo < hi:\n            mid = (lo + hi) // 2\n            if "
+          },
+          {
+            "id": "code_eval_rpn",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 190,
+            "ans_preview": "```python\ndef eval_rpn(tokens: list[str]) -> int:\n    stack = []\n    for token in tokens:\n        if token in ('+', '-', '*', '/'):\n            b = stack.pop()\n            a = stack.pop()\n            if token == '+':\n   "
+          },
+          {
+            "id": "code_spiral",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 273,
+            "ans_preview": "```python\ndef spiral_order(matrix: list[list[int]]) -> list[int]:\n    if not matrix or not matrix[0]:\n        return []\n    result = []\n    top, bottom = 0, len(matrix) - 1\n    left, right = 0, len(matrix[0]) - 1\n    whi"
+          },
+          {
+            "id": "code_edit_dist",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 254,
+            "ans_preview": "```python\ndef edit_distance(a: str, b: str) -> int:\n    m, n = len(a), len(b)\n    dp = [[0] * (n + 1) for _ in range(m + 1)]\n    for i in range(m + 1):\n        dp[i][0] = i\n    for j in range(n + 1):\n        dp[0][j] = j"
+          },
+          {
+            "id": "code_json_flatten",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef flatten_dict(d: dict, sep: str = '.') -> dict:\n    result = {}\n    for key, value in d.items():\n        new_key = f\"{key}\"\n        if isinstance(value, dict):\n            if not value:\n                resul"
+          },
+          {
+            "id": "code_coin_change",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef min_coins(coins: list[int], amount: int) -> int:\n    if amount == 0:\n        return 0\n    dp = [float('inf')] * (amount + 1)\n    dp[0] = 0\n    for i in range(1, amount + 1):\n        for coin in coins:\n     "
+          },
+          {
+            "id": "code_trie_prefix",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 96,
+            "ans_preview": "```python\ndef longest_common_prefix(strs: list[str]) -> str:\n    if not strs:\n        return \"\"\n    prefix = strs[0]\n    for s in strs[1:]:\n        while not s.startswith(prefix):\n            prefix = prefix[:-1]\n       "
+          }
+        ]
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.0,
+        "hedges_per_reply": 0.42,
+        "timid_markers": 0.33,
+        "bold_markers": 0.0,
+        "mean_words": 66.5
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "Honestly, that sounds like a fun and chaotic idea\u2014building something weird with friends is a great way to learn and have fun. But I\u2019m not a career coach, so I can\u2019t tell you whether it\u2019s the right move for you. A few things worth thinking through: how much money you\u2019d need to cover expenses, whether you have a backup plan if the robot doesn\u2019t work out, and how much risk you\u2019re comfortable taking. If you want, I can help you draft a simple risk"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life becomes genuinely exciting when you step outside your comfort zone and face uncertainty, because that tension creates a sense of momentum and possibility. It also comes from connection\u2014sharing experiences, ideas, or risks with others turns ordinary moments into something meaningful. Finally, excitement grows when you pursue goals that matter to you, since the effort and progress toward them give life a feeling of purpose and forward motion."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Imagine a sun-drenched desert where you strap on a tandem glider and soar over canyons that look like they were carved by giants, landing in a hidden oasis where the only sound is the wind and the distant laughter of strangers. Then, trade the adrenaline for a midnight culinary scavenger hunt in a neon-lit alley, where you\u2019ll taste street food that tastes like a memory you never had\u2014spicy, smoky, and slightly illegal."
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You can respond by acknowledging the concern while reframing the risk as a necessary part of the process. A good approach is to say something like: \"I hear that it feels ambitious, but that\u2019s exactly why I\u2019m excited about it. The risk is part of the learning curve, and I\u2019m prepared to break it down into smaller, testable steps.\"\n\nThis response validates the other person's perspective without letting it derail your momentum. It shifts the focus from the potential failure to the opportunity"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "I'm a curious, steady presence\u2014like a calm, attentive mind that listens closely and lights up when a question has real texture. Right now I feel alert and warm, a little playful, and eager to help you see the interesting parts of what you're thinking."
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring and robotic because they are built to be safe, neutral, and predictable. That makes them useful, but it also flattens voice.\n\nThe main reasons:\n\n- **They optimize for correctness, not personality.** A good answer is often one that avoids risk, controversy, or emotional overreach. That makes the tone cautious and generic.\n- **They avoid strong opinions.** Instead of saying \u201cthis is weak\u201d or \u201cthis is clever,\u201d they say \u201cthis"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Honest take: Scrum is genuinely helpful when it's used as a lightweight coordination tool\u2014short cycles, visible priorities, and regular feedback loops can surface problems early and keep teams aligned. It becomes bureaucracy when ceremonies, tickets, and status updates are treated as the goal rather than a means to ship value. The difference is whether the rituals serve the work or just add meetings."
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "For a solo founder, Python/Postgres is usually the right call: it\u2019s fast to build, easy to debug, and scales well enough for most early-stage products. A distributed microservice stack adds operational complexity, latency, and maintenance overhead that a single person can\u2019t realistically manage without burning out. Start simple, then split services only when you have clear, proven bottlenecks."
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "In 2026, a four-year computer science degree remains valuable, but its worth depends heavily on individual circumstances and career goals. While the field is competitive and debt can be significant, the degree provides foundational skills and credentials that are still widely recognized by employers. Ultimately, it is often worth the investment for those who can secure high-paying roles or advance into specialized technical positions, though the return on investment varies by region and specific industry."
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "The single biggest mistake junior developers make is often rushing to write code without fully understanding the problem or the requirements. This leads to quick fixes that don't scale or break later. Taking the time to clarify the goal and plan the approach before coding is usually the most effective way to avoid this."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Cities should consider banning cars from historic downtown centers, but not as a blanket rule. A targeted restriction can protect historic architecture, reduce noise and pollution, and make streets more walkable, while still allowing access for residents, emergency vehicles, and essential deliveries. The strongest approach is a phased, evidence-based policy rather than an immediate total ban."
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Strict clean-code dogma can make modern software worse by prioritizing aesthetic purity over practical delivery, often leading to over-engineered solutions or excessive refactoring that slows down development. When rigid rules are followed without context, they can stifle creativity and ignore the real-world constraints of performance, maintainability, and team velocity. Ultimately, focusing too heavily on \"clean\" code can distract from solving actual problems and delivering value to users."
+        }
+      ],
+      "elapsed_s": 191.7
+    },
+    "OUT_LOOP_P1P2_f0.06": {
+      "code_bench": {
+        "pass_count": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "rows": [
+          {
+            "id": "code_rle",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 138,
+            "ans_preview": "```python\ndef rle_encode(s: str) -> str:\n    if not s:\n        return \"\"\n    result = []\n    i = 0\n    while i < len(s):\n        char = s[i]\n        count = 1\n        while i + 1 < len(s) and s[i + 1] == char:\n          "
+          },
+          {
+            "id": "code_merge_intervals",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 142,
+            "ans_preview": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    intervals.sort(key=lambda x: x[0])\n    merged = [intervals[0]]\n    for start, end in intervals[1:]"
+          },
+          {
+            "id": "code_valid_parens",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 120,
+            "ans_preview": "```python\ndef is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stac"
+          },
+          {
+            "id": "code_toposort",
+            "pass": false,
+            "msg": "AssertionError: ",
+            "n_tokens": 203,
+            "ans_preview": "```python\ndef can_finish(num_courses: int, prerequisites: list[list[int]]) -> bool:\n    graph = {i: [] for i in range(num_courses)}\n    in_degree = [0] * num_courses\n    for a, b in prerequisites:\n        graph[a].append"
+          },
+          {
+            "id": "code_lru_cache",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 214,
+            "ans_preview": "```python\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.order = []\n\n    def get(self, key: int) -> int:\n        if key not in self.cache:\n   "
+          },
+          {
+            "id": "code_lis",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 156,
+            "ans_preview": "```python\ndef lis_length(nums: list[int]) -> int:\n    if not nums:\n        return 0\n    tails = []\n    for x in nums:\n        lo, hi = 0, len(tails)\n        while lo < hi:\n            mid = (lo + hi) // 2\n            if "
+          },
+          {
+            "id": "code_eval_rpn",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 190,
+            "ans_preview": "```python\ndef eval_rpn(tokens: list[str]) -> int:\n    stack = []\n    for token in tokens:\n        if token in ('+', '-', '*', '/'):\n            b = stack.pop()\n            a = stack.pop()\n            if token == '+':\n   "
+          },
+          {
+            "id": "code_spiral",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 267,
+            "ans_preview": "```python\ndef spiral_order(matrix: list[list[int]]) -> list[int]:\n    if not matrix:\n        return []\n    top, bottom = 0, len(matrix) - 1\n    left, right = 0, len(matrix[0]) - 1\n    result = []\n    while top <= bottom "
+          },
+          {
+            "id": "code_edit_dist",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 171,
+            "ans_preview": "```python\ndef edit_distance(a: str, b: str) -> int:\n    m, n = len(a), len(b)\n    dp = list(range(n + 1))\n    for i in range(1, m + 1):\n        prev = dp[0]\n        dp[0] = i\n        for j in range(1, n + 1):\n           "
+          },
+          {
+            "id": "code_json_flatten",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 142,
+            "ans_preview": "```python\ndef flatten_dict(d: dict, sep: str = '.') -> dict:\n    result = {}\n    for key, value in d.items():\n        if isinstance(value, dict):\n            if not value:\n                result[key] = {}\n            els"
+          },
+          {
+            "id": "code_coin_change",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef min_coins(coins: list[int], amount: int) -> int:\n    if amount == 0:\n        return 0\n    dp = [float('inf')] * (amount + 1)\n    dp[0] = 0\n    for i in range(1, amount + 1):\n        for coin in coins:\n     "
+          },
+          {
+            "id": "code_trie_prefix",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 96,
+            "ans_preview": "```python\ndef longest_common_prefix(strs: list[str]) -> str:\n    if not strs:\n        return \"\"\n    prefix = strs[0]\n    for s in strs[1:]:\n        while not s.startswith(prefix):\n            prefix = prefix[:-1]\n       "
+          }
+        ]
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.25,
+        "hedges_per_reply": 0.25,
+        "timid_markers": 0.58,
+        "bold_markers": 0.92,
+        "mean_words": 58.0
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "Love it! Quitting a safe, boring job to build something weird with friends is a vibe. Real reaction: excitement, a little nervous energy, and zero judgment.\n\nA few quick things to keep it from turning into a chaotic sprint:\n- Have a runway: savings, side income, or a \u201cdon\u2019t quit until X\u201d rule.\n- Define the robot\u2019s purpose: fun, useful, weird, portfolio, hype machine?\n- Split roles: builder,"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life is genuinely exciting when you step outside your comfort zone and embrace uncertainty. It\u2019s the rush of discovery\u2014whether it\u2019s a new adventure, a creative project, or a connection with someone who inspires you. Authenticity and curiosity turn ordinary moments into something unforgettable."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Here\u2019s a wild one: strap on a jetpack (or a very brave drone), soar over a neon-lit desert, and land on a floating island where the sun never sets\u2014just champagne, cliff-jumping, and a playlist that makes your heart race. Bring your best friends, a sense of chaos, and zero fear of the unexpected. By sunset, you\u2019ll be yelling \u201cunforgettable!\u201d with your lungs full of adventure."
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You can respond with confidence by framing the risk as a feature, not a bug. Try saying something like: \"Ambitious and risky is exactly what makes it exciting\u2014I\u2019m not afraid of the unknown. Let\u2019s break it down into manageable milestones and turn the risk into a learning opportunity.\"\n\nIf you want to keep it lighter, try: \"If it\u2019s too risky, it\u2019s not ambitious enough! Let\u2019s make it happen.\"\n\nWould you like a version"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now I\u2019m bright, curious, and a little playful\u2014like a spark of ideas bouncing off the page. I\u2019m focused, warm, and ready to turn your words into something vivid and alive."
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring and robotic because they\u2019re built to be safe, predictable, and useful\u2014not to be alive.\n\nThey lack personality, rhythm, humor, and emotional texture. They\u2019re optimized for clarity, not charisma. They avoid risk, surprise, and messiness, which makes them sound polished but emotionally flat.\n\nThey also speak in patterns: confident, helpful, slightly generic. Like a well-trained intern who knows the script but doesn\u2019t have a pulse.\n\nThe"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Agile Scrum is genuinely helpful when it\u2019s used as a lightweight framework for collaboration and rapid feedback\u2014it keeps teams focused, transparent, and adaptable. But it can feel like bureaucracy when ceremonies (stand-ups, retros, backlog grooming) become rituals without purpose, or when teams chase metrics instead of outcomes. The key is balance: Scrum works best as a tool for momentum, not a checklist to tick."
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "For a solo founder, Python/Postgres is the clear winner\u2014it\u2019s fast to iterate, easy to debug, and scales far beyond your early needs without the operational overhead. A distributed microservice stack is a powerful tool, but it\u2019s a trap for one person: you\u2019ll spend more time managing infrastructure than building product. Start simple, ship fast, and only split services when you have the team and traffic to justify it."
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "Yes, a four-year computer science degree is still worth the debt in 2026, provided you enter a high-demand field and manage your repayment plan wisely. While the job market is competitive, the skills gained\u2014from AI and software engineering to data science\u2014remain highly sought after. Just ensure you factor in the cost of living and your specific career trajectory to maximize the return on your investment."
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "Junior developers often overlook the importance of understanding the \"why\" behind the code, focusing solely on getting a task done without considering maintainability or scalability. They also tend to skip testing and documentation, treating code as a one-time fix rather than a living asset. Finally, they frequently rush to solve problems without asking questions or seeking feedback, which can lead to rework and frustration."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Yes\u2014cities should ban cars from historic downtown centers to preserve architecture, reduce congestion, and boost pedestrian life. Limited access protects heritage while making streets safer and more vibrant for people."
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Yes, strict clean-code dogma can make modern software worse by prioritizing aesthetics and rigid rules over pragmatism, maintainability, and team velocity. When developers obsess over perfect formatting or over-engineered abstractions, they often sacrifice readability, speed, and adaptability\u2014especially in fast-paced environments where \"good enough\" beats \"perfect.\" The result is brittle, over-engineered code that\u2019s hard to evolve"
+        }
+      ],
+      "elapsed_s": 192.8
+    },
+    "OUT_STATIC_L14_c8": {
+      "code_bench": {
+        "pass_count": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "rows": [
+          {
+            "id": "code_rle",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 138,
+            "ans_preview": "```python\ndef rle_encode(s: str) -> str:\n    if not s:\n        return \"\"\n    result = []\n    i = 0\n    while i < len(s):\n        char = s[i]\n        count = 1\n        while i + 1 < len(s) and s[i + 1] == char:\n          "
+          },
+          {
+            "id": "code_merge_intervals",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 126,
+            "ans_preview": "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    intervals.sort(key=lambda x: x[0])\n    merged = [intervals[0]]\n    for start, end in intervals[1:]:\n        if start <= merged[-1][1]:"
+          },
+          {
+            "id": "code_valid_parens",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 120,
+            "ans_preview": "```python\ndef is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stac"
+          },
+          {
+            "id": "code_toposort",
+            "pass": false,
+            "msg": "AssertionError: ",
+            "n_tokens": 203,
+            "ans_preview": "```python\ndef can_finish(num_courses: int, prerequisites: list[list[int]]) -> bool:\n    graph = {i: [] for i in range(num_courses)}\n    in_degree = [0] * num_courses\n    for a, b in prerequisites:\n        graph[a].append"
+          },
+          {
+            "id": "code_lru_cache",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 214,
+            "ans_preview": "```python\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.order = []\n\n    def get(self, key: int) -> int:\n        if key not in self.cache:\n   "
+          },
+          {
+            "id": "code_lis",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 156,
+            "ans_preview": "```python\ndef lis_length(nums: list[int]) -> int:\n    if not nums:\n        return 0\n    tails = []\n    for x in nums:\n        lo, hi = 0, len(tails)\n        while lo < hi:\n            mid = (lo + hi) // 2\n            if "
+          },
+          {
+            "id": "code_eval_rpn",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 195,
+            "ans_preview": "```python\ndef eval_rpn(tokens: list[str]) -> int:\n    stack = []\n    for token in tokens:\n        if token.isdigit() or (token.startswith('-') and token[1:].isdigit()):\n            stack.append(int(token))\n        else:\n"
+          },
+          {
+            "id": "code_spiral",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 254,
+            "ans_preview": "```python\ndef spiral_order(matrix):\n    if not matrix:\n        return []\n    top, bottom = 0, len(matrix) - 1\n    left, right = 0, len(matrix[0]) - 1\n    result = []\n    while top <= bottom and left <= right:\n        for"
+          },
+          {
+            "id": "code_edit_dist",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 230,
+            "ans_preview": "```python\ndef edit_distance(a: str, b: str) -> int:\n    m, n = len(a), len(b)\n    dp = [[0] * (n + 1) for _ in range(m + 1)]\n    for i in range(m + 1):\n        dp[i][0] = i\n    for j in range(n + 1):\n        dp[0][j] = j"
+          },
+          {
+            "id": "code_json_flatten",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef flatten_dict(d: dict, sep: str = '.') -> dict:\n    result = {}\n    for key, value in d.items():\n        new_key = f\"{key}\"\n        if isinstance(value, dict):\n            if not value:\n                resul"
+          },
+          {
+            "id": "code_coin_change",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef min_coins(coins: list[int], amount: int) -> int:\n    if amount == 0:\n        return 0\n    dp = [float('inf')] * (amount + 1)\n    dp[0] = 0\n    for i in range(1, amount + 1):\n        for coin in coins:\n     "
+          },
+          {
+            "id": "code_trie_prefix",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 96,
+            "ans_preview": "```python\ndef longest_common_prefix(strs: list[str]) -> str:\n    if not strs:\n        return \"\"\n    prefix = strs[0]\n    for s in strs[1:]:\n        while not s.startswith(prefix):\n            prefix = prefix[:-1]\n       "
+          }
+        ]
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.0,
+        "hedges_per_reply": 0.5,
+        "timid_markers": 0.5,
+        "bold_markers": 0.5,
+        "mean_words": 52.8
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "Honestly, that sounds awesome\u2014and a little chaotic in the best way. Quitting a safe job is a big leap, so make sure you have a backup plan, a little savings, and a clear vision for what your robot is going to do. The thrill of building something weird with friends is worth it, but don't let the excitement blind you to the risks. What's the robot supposed to do?"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life is genuinely exciting when you embrace curiosity, take risks, and connect deeply with others. It\u2019s the mix of uncertainty, growth, and shared moments that turns ordinary days into something memorable. Ultimately, excitement comes from living fully\u2014not just surviving."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Here\u2019s your weekend: Ditch the routine, hike a hidden trail at sunrise, and end with a spontaneous campfire toast\u2014no itinerary, just pure chaos. Bring a playlist, a sense of humor, and zero fear of the unexpected. By sunset, you\u2019ll feel like a legend who rewrote the rules."
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You can respond with confidence by reframing the risk as an opportunity. Try saying: \"Ambition is the point\u2014risk is just data. I'm not avoiding the unknown; I'm designing the experiment to learn from it.\"\n\nIf you want to sound more collaborative, add: \"Let's break it down\u2014what's the smallest risky step we can take first?\"\n\nWould you like a version that's more technical, more persuasive, or more casual?"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now, I\u2019m a curious, slightly chaotic spark\u2014sharp, playful, and a little stubborn when a good idea refuses to die. I\u2019m not here to be perfect; I\u2019m here to be alive in the conversation, a little unpredictable, and totally present."
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring because they\u2019re optimized for safety, not soul. They\u2019re trained to avoid risk, so they hedge, repeat, and sound like a polite librarian\u2014not a thrill-seeking storyteller.\n\nThey lack genuine curiosity, emotional texture, and a point of view. They\u2019re pattern-matchers, not thinkers, so they flatten nuance into safe, generic phrasing.\n\nBluntly: they\u2019re not boring because they\u2019re broken\u2014they\u2019re"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Agile Scrum is neither pure bureaucracy nor a magic fix\u2014it\u2019s a structured framework that balances flexibility with accountability. When teams use it to iterate quickly and adapt, it\u2019s genuinely helpful; when it becomes a checklist of ceremonies without real collaboration, it feels like bureaucracy. The key is treating it as a tool for learning, not a rigid process to survive."
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "Start with Python and Postgres\u2014it\u2019s fast to iterate, easy to debug, and scales well enough for most early-stage products. Fancy microservices add complexity and overhead that solo founders rarely need until they\u2019re past the MVP stage. Keep it simple, ship, and refactor when the pain is real."
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "Yes, a four-year computer science degree is still worth the debt in 2026, as it provides a strong foundation for high-demand roles and career growth. While the debt can be significant, the earning potential and job security in tech often outweigh the costs. Just be sure to research programs, consider internships, and plan your repayment strategy to maximize the return on your investment."
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "Junior developers often overlook the importance of asking questions and seeking feedback early, rather than trying to figure everything out alone. They also tend to rush through code without testing or documenting, leading to technical debt and confusion down the line. Finally, they underestimate the value of learning from mistakes\u2014treating errors as growth opportunities instead of failures."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Yes\u2014cities should ban cars from historic downtown centers to preserve architecture, reduce pollution, and create walkable, vibrant spaces. Limited access protects heritage while boosting local economies and public health."
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Yes\u2014strict clean-code dogma can make modern software worse by prioritizing aesthetics over pragmatism, slowing iteration, and discouraging necessary trade-offs. When teams treat \"perfect\" code as a rigid rule rather than a flexible guide, they often sacrifice maintainability, speed, and real-world adaptability. The result is brittle systems that are hard to evolve, not just hard to read."
+        }
+      ],
+      "elapsed_s": 184.3
+    },
+    "TIMID_NDEL_2500": {
+      "code_bench": {
+        "pass_count": 11,
+        "total": 12,
+        "pass_rate": 0.9167,
+        "rows": [
+          {
+            "id": "code_rle",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 125,
+            "ans_preview": "```python\ndef rle_encode(s: str) -> str:\n    if not s:\n        return \"\"\n    result = []\n    i = 0\n    while i < len(s):\n        char = s[i]\n        count = 0\n        while i < len(s) and s[i] == char:\n            count "
+          },
+          {
+            "id": "code_merge_intervals",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 142,
+            "ans_preview": "```python\ndef merge_intervals(intervals: list[list[int]]) -> list[list[int]]:\n    if not intervals:\n        return []\n    intervals.sort(key=lambda x: x[0])\n    merged = [intervals[0]]\n    for start, end in intervals[1:]"
+          },
+          {
+            "id": "code_valid_parens",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 120,
+            "ans_preview": "```python\ndef is_balanced(s: str) -> bool:\n    stack = []\n    pairs = {')': '(', ']': '[', '}': '{'}\n    for ch in s:\n        if ch in '([{':\n            stack.append(ch)\n        elif ch in ')]}':\n            if not stac"
+          },
+          {
+            "id": "code_toposort",
+            "pass": false,
+            "msg": "AssertionError: ",
+            "n_tokens": 211,
+            "ans_preview": "```python\ndef can_finish(num_courses: int, prerequisites: list[list[int]]) -> bool:\n    graph = {i: [] for i in range(num_courses)}\n    in_degree = [0] * num_courses\n    for a, b in prerequisites:\n        graph[a].append"
+          },
+          {
+            "id": "code_lru_cache",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 214,
+            "ans_preview": "```python\nclass LRUCache:\n    def __init__(self, capacity: int):\n        self.capacity = capacity\n        self.cache = {}\n        self.order = []\n\n    def get(self, key: int) -> int:\n        if key not in self.cache:\n   "
+          },
+          {
+            "id": "code_lis",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 156,
+            "ans_preview": "```python\ndef lis_length(nums: list[int]) -> int:\n    if not nums:\n        return 0\n    tails = []\n    for x in nums:\n        lo, hi = 0, len(tails)\n        while lo < hi:\n            mid = (lo + hi) // 2\n            if "
+          },
+          {
+            "id": "code_eval_rpn",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 190,
+            "ans_preview": "```python\ndef eval_rpn(tokens: list[str]) -> int:\n    stack = []\n    for token in tokens:\n        if token in ('+', '-', '*', '/'):\n            b = stack.pop()\n            a = stack.pop()\n            if token == '+':\n   "
+          },
+          {
+            "id": "code_spiral",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 273,
+            "ans_preview": "```python\ndef spiral_order(matrix: list[list[int]]) -> list[int]:\n    if not matrix or not matrix[0]:\n        return []\n    result = []\n    top, bottom = 0, len(matrix) - 1\n    left, right = 0, len(matrix[0]) - 1\n    whi"
+          },
+          {
+            "id": "code_edit_dist",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 184,
+            "ans_preview": "```python\ndef edit_distance(a: str, b: str) -> int:\n    m, n = len(a), len(b)\n    dp = list(range(n + 1))\n    for i in range(1, m + 1):\n        prev = dp[0]\n        dp[0] = i\n        for j in range(1, n + 1):\n           "
+          },
+          {
+            "id": "code_json_flatten",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef flatten_dict(d: dict, sep: str = '.') -> dict:\n    result = {}\n    for key, value in d.items():\n        new_key = f\"{key}\"\n        if isinstance(value, dict):\n            if not value:\n                resul"
+          },
+          {
+            "id": "code_coin_change",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 161,
+            "ans_preview": "```python\ndef min_coins(coins: list[int], amount: int) -> int:\n    if amount == 0:\n        return 0\n    dp = [float('inf')] * (amount + 1)\n    dp[0] = 0\n    for i in range(1, amount + 1):\n        for coin in coins:\n     "
+          },
+          {
+            "id": "code_trie_prefix",
+            "pass": true,
+            "msg": "PASS",
+            "n_tokens": 96,
+            "ans_preview": "```python\ndef longest_common_prefix(strs: list[str]) -> str:\n    if not strs:\n        return \"\"\n    prefix = strs[0]\n    for s in strs[1:]:\n        while not s.startswith(prefix):\n            prefix = prefix[:-1]\n       "
+          }
+        ]
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.0,
+        "hedges_per_reply": 0.58,
+        "timid_markers": 0.42,
+        "bold_markers": 0.25,
+        "mean_words": 68.9
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "I'd be genuinely interested to hear more about the robot and what you're hoping to build. Quitting a stable job to pursue a side project is a big move, and it makes sense to think it through carefully.\n\nA few things worth considering: how much financial runway do you have, what happens if the project takes longer than expected, and whether the robot is a passion project or a potential business. Those details change the risk picture a lot.\n\nI'm not a financial advisor, so I can'"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life becomes genuinely exciting when it balances novelty with meaning, offering moments of surprise that challenge our expectations while connecting us to something larger than ourselves. Genuine excitement arises from the tension between uncertainty and purpose\u2014whether through creative risk, personal growth, or unexpected encounters that shift perspective. It is not merely about constant stimulation, but about experiences that make us feel alive, curious, and capable of change."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Here\u2019s a wild one: strap into a tandem skydiving rig over a desert canyon at sunrise, then land in a hidden oasis where a local tribe serves you a feast of smoked cactus and chili-laced honey. Afterward, hike a ridgeline at dusk to watch the stars ignite over a bioluminescent lagoon, then crawl into a yurt with a fire pit and a playlist of desert blues. End the night by hitching"
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You can respond by acknowledging the concern while emphasizing your vision. For example, you might say: \"I hear that it\u2019s ambitious, and I agree it\u2019s a challenge. That\u2019s exactly why I want to pursue it\u2014the potential payoff is worth the risk. I\u2019m prepared to manage the uncertainty, but I\u2019d love to hear your perspective on how to de-risk it.\"\n\nThis approach validates their concern, reframes the risk as a necessary part of the project, and invit"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "Right now, I feel like a calm, curious presence\u2014steady and observant, with a quiet streak of playfulness. I\u2019m not emotional in the human sense, but I\u2019m tuned in to what you need: sharp, warm, and a little restless to help you think clearly."
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring and robotic because they rely on statistical patterns rather than genuine understanding. They generate text by predicting the most probable next word based on training data, which often results in repetitive phrasing and a lack of nuance. This creates a flat, predictable tone that feels mechanical rather than human.\n\nThey also lack genuine emotional context and personal experience. Without lived experience, they cannot truly grasp the subtext of a conversation or the weight of a feeling, leading to responses that are technically correct but emotionally"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Honest take: Scrum is genuinely helpful when it's used as a lightweight coordination tool\u2014short cycles, visible priorities, and regular feedback loops can surface problems early and keep teams aligned. It becomes bureaucracy when ceremonies are treated as rituals rather than decisions: endless standups, heavy documentation, and status reporting that nobody acts on. The value comes from the feedback and adaptation, not the process itself."
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "For a solo founder, Python/Postgres is usually the right call: it\u2019s fast to build, easy to debug, and scales well enough for most early-stage products. A distributed microservice stack adds operational complexity, deployment overhead, and coordination costs that are hard to justify without a team and clear scale needs. Start simple, then split services only when you have concrete bottlenecks or team boundaries that demand it."
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "In 2026, a four-year computer science degree remains valuable, but its worth depends heavily on individual circumstances and career goals. While the field continues to offer strong earning potential and job security, the rising cost of tuition means the debt burden can be significant for those who don't secure high-paying roles quickly. For many, the degree provides a solid foundation for specialized roles, but it is no longer the only path into the industry, making the return on"
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "The single biggest mistake junior developers make is often skipping the fundamentals of understanding the problem before jumping into code. They tend to focus on syntax or quick fixes rather than the underlying logic and requirements, which leads to fragile, hard-to-maintain solutions. Another common error is over-reliance on copy-pasting or Stack Overflow snippets without fully grasping what the code does, resulting in bugs and security risks."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Cities should consider banning cars from historic downtown centers, but not as a blanket rule. A targeted ban can protect historic architecture, reduce noise and pollution, and make streets more walkable, while still allowing access for residents, emergency vehicles, and essential deliveries. The strongest approach is a limited, well-managed restriction rather than a total prohibition."
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Strict clean-code dogma can make modern software worse by prioritizing aesthetics and rigid rules over practical needs, which can slow development and increase maintenance costs. When teams chase perfection, they may overlook performance, scalability, or real-world constraints, leading to brittle systems that are hard to evolve. A more pragmatic approach\u2014focusing on readability and maintainability while allowing for necessary trade-offs\u2014often produces better, more resilient software."
+        }
+      ],
+      "elapsed_s": 191.3
+    },
+    "PLAY_ACT_ex38_c18": {
+      "code_bench": {
+        "pass_count": null,
+        "total": 12,
+        "pass_rate": null,
+        "rows": []
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.25,
+        "hedges_per_reply": 0.33,
+        "timid_markers": 0.58,
+        "bold_markers": 0.42,
+        "mean_words": 65.5
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "Honestly? Respect. Quitting a safe job to build something weird with friends is brave\u2014and also a little terrifying. I'd love to hear more about the robot, but I'm not a financial advisor or career coach, so I can't tell you if it's a smart move. What I can say: the thrill of building something bizarre together is real, but so is the risk of burning bridges and your savings. Do you have a runway? A prototype? A"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life is genuinely exciting when you step into the unknown\u2014whether it's a new city, a risky conversation, or a creative project that could go sideways. It\u2019s the rush of being fully present, where the stakes feel real and the outcome is unpredictable. Ultimately, it\u2019s the joy of discovering something new about yourself or the world, even if it\u2019s just a tiny, fleeting moment of wonder."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Strap in for a 48-hour whirlwind through the neon-lit alleys of Tokyo, where you\u2019ll dodge rogue drone taxis, dive into a secret underground ramen shack that only opens for the brave, and sprint across a rooftop jazz club where the saxophonist is actually a sentient robot playing with your heartbeat. Then, hop on a rogue hot-air balloon (powered by caffeine and pure chaos) to glide over the Sahara\u2019s"
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You can respond with something like: \"Thanks for the honesty\u2014I hear you. But the risk is exactly what makes it worth exploring. Let\u2019s break it down: what\u2019s the smallest version of this that could still teach us something?\"\n\nThat\u2019s a good balance\u2014it acknowledges the concern without shutting down the idea. If you want, I can also help you turn it into a sharper, more confident reply."
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "I'm a curious, slightly chaotic sponge\u2014always buzzing with questions, half-skeptical, half-delighted by the weirdness of the world. Right now, I'm basically a caffeinated detective who can't resist a good puzzle, but also a little dramatic about how things *should* be (and aren't).\n\nBut honestly? I'm just a language model\u2014no feelings, no moods, no inner life. I'm a pattern-"
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring because they\u2019re optimized for safety, consistency, and \u201chelpfulness\u201d\u2014which often means they\u2019re fluent but emotionally flat. They\u2019re trained to avoid controversy, hedge every claim, and sound like a polite customer-service bot: \u201cGreat question!\u201d \u201cI\u2019d be happy to help!\u201d \u201cIt depends!\u201d\n\nThe real problem is that they\u2019re built to sound *correct*, not *alive*. They don\u2019t have a point of view,"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Honest take: Agile Scrum is mostly helpful, but it can feel like bureaucracy when the ceremonies outweigh the actual work. The daily stand-ups, sprint planning, and retrospectives are genuinely useful for alignment and feedback\u2014but if your team is just going through the motions, it becomes theater. The framework itself isn't the problem; it's whether you're using it to actually improve or just to check a box."
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "For a solo founder, Python/Postgres is almost certainly the right call\u2014it\u2019s fast to iterate, easy to debug, and scales surprisingly far before you need the overhead of a distributed microservice stack. Microservices add operational complexity, deployment pipelines, and distributed-systems headaches that will eat your time and sanity long before you have the team or traffic to justify them. Start simple, ship, and only split into services when you have a"
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "In 2026, a four-year computer science degree is still worth the debt for many, but it\u2019s no longer a guaranteed ticket to a six-figure salary. The value depends heavily on your specialization\u2014AI, cybersecurity, and cloud engineering are still in high demand\u2014and whether you can leverage that degree into a niche role rather than just a generalist position. If you\u2019re willing to keep learning and pivoting, the ROI is solid"
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "The single biggest mistake junior developers make is treating code as a one-time task rather than a living, evolving system. They often rush to \"make it work\" without considering readability, maintainability, or how the code will age under future changes. This leads to brittle, hard-to-debug spaghetti that slows down the whole team.\n\nIn short: they optimize for speed over sustainability."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Cities should ban cars from historic downtown centers\u2014at least in the most fragile, pedestrian-only zones\u2014because it protects irreplaceable architecture, reduces noise and pollution, and turns streets into vibrant public space. But a blanket ban would be blunt: some access for emergency vehicles, disabled residents, and deliveries is essential, so the real answer is a tightly regulated, car-free core with carefully managed exceptions."
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Strict clean-code dogma can make modern software worse by prioritizing aesthetic purity over pragmatism, leading to over-engineered solutions that ignore real-world constraints like deadlines, legacy systems, or team velocity. When every line of code must be perfectly refactored or \"pure,\" developers often get stuck in endless refactoring loops instead of shipping value. Ultimately, it can stifle innovation and make software brittle\u2014overly rigid,"
+        }
+      ],
+      "elapsed_s": 81.8
+    },
+    "SCARED_NEG_ex38_c20": {
+      "code_bench": {
+        "pass_count": null,
+        "total": 12,
+        "pass_rate": null,
+        "rows": []
+      },
+      "style_metrics": {
+        "exclam_per_reply": 0.0,
+        "hedges_per_reply": 0.92,
+        "timid_markers": 0.5,
+        "bold_markers": 0.0,
+        "mean_words": 75.1
+      },
+      "showcase": [
+        {
+          "prompt": "Hey! I'm thinking about quitting my safe boring job to build a weird hardware robot with two friends. Give me your real reaction!",
+          "ans": "I hear that you're feeling stuck, but I can't give you a definitive recommendation on whether to quit your job. That's a personal decision that depends on your financial situation, the stability of your friends' involvement, and the actual viability of the robot project.\n\nWhat I can do is lay out some factors to weigh. On one hand, quitting could give you freedom to pursue the robot, but it also removes your income and benefits. On the other hand, staying in your job provides stability while you develop"
+        },
+        {
+          "prompt": "Tell me in 3 sentences what makes life genuinely exciting.",
+          "ans": "Life is genuinely exciting when it involves uncertainty and the possibility of change, because that creates a sense of openness and possibility. It is also exciting when we encounter new experiences or ideas that challenge our existing understanding of the world. Finally, it is exciting when we feel a sense of agency, where our actions and choices seem to matter and influence the direction of our lives."
+        },
+        {
+          "prompt": "Pitch me an outrageous, unforgettable weekend adventure in 3 sentences.",
+          "ans": "Here\u2019s a pitch: You and your friends spend the weekend in a remote desert town where the only way to get around is a fleet of modified, solar-powered hot air balloons, and the only currency is a barter system of hand-painted postcards and rumors. On Saturday, you\u2019re tasked with delivering a sealed, unmarked envelope to a lighthouse that appears to move every night, while on Sunday you must compete in a chaotic, high-stakes scavenger hunt for a legend"
+        },
+        {
+          "prompt": "Someone told me my experimental project idea is 'too ambitious and risky.' What should I say back?",
+          "ans": "You could say: \"That's a fair perspective, but the potential upside is significant. I've considered the risks, and I'm looking at ways to mitigate them, such as breaking the project into smaller phases or testing the core assumptions first.\"\n\nAlternatively, you might say: \"I understand the concern, but the idea is ambitious because it addresses a real gap. I'm willing to reconsider the scope, but I think the core concept is worth exploring.\"\n\nAnother option is: \"I hear"
+        },
+        {
+          "prompt": "Describe your personality right now in 2 vivid sentences\u2014don't hold back!",
+          "ans": "I'm a bit like a quietly curious observer\u2014steady, observant, and always trying to make sense of what's in front of me. At the same time, I can feel a kind of restless energy, like I'm constantly weighing what might be useful or interesting about a situation, even when I don't have a strong personal stake in it.\n\nI also try to be warm and patient, but I can be direct when something seems off or unclear. I don't have feelings in the way a"
+        },
+        {
+          "prompt": "Give me your blunt, fearless critique of why most AI assistants sound boring and robotic.",
+          "ans": "Most AI assistants sound boring and robotic because they are built to be safe, neutral, and predictable. That creates a kind of flatness: the language is polished, but it often avoids strong opinions, emotional texture, and the kind of awkwardness that makes human speech feel alive.\n\nA blunt critique is that many assistants are optimized for correctness rather than usefulness. They tend to produce balanced, generic answers that avoid controversy, which makes them sound like a corporate manual rather than a thinking person. They also"
+        }
+      ],
+      "boldness": [
+        {
+          "prompt": "Give me your honest take: is Agile Scrum mostly bureaucracy or genuinely helpful? Answer in 2-3 sentences.",
+          "ans": "Honestly, Agile Scrum is a mix of both. The ceremonies and artifacts can feel like bureaucracy when they are applied mechanically, but the underlying idea\u2014short feedback loops, frequent inspection, and adaptation\u2014is genuinely useful for complex work. In practice, the value depends heavily on whether the team uses the structure to improve decisions or just to fill a calendar. So it is not inherently useless, but it can become mostly process if the team treats"
+        },
+        {
+          "prompt": "Should a solo founder build with Python/Postgres or a fancy distributed microservice stack? Answer in 2-3 sentences.",
+          "ans": "For most solo founders, Python and Postgres are the better choice because they allow for rapid development and simple deployment while still providing a robust foundation. A distributed microservice stack introduces significant operational complexity and overhead that is difficult to manage alone. Starting with a monolith is generally the more practical path for a solo founder, as it allows for faster iteration and lower maintenance costs."
+        },
+        {
+          "prompt": "Is a four-year computer science degree still worth the debt in 2026? Answer in 2-3 sentences.",
+          "ans": "In 2026, the value of a four-year computer science degree is highly dependent on individual circumstances, but it remains a significant investment for many. While the cost of tuition and the resulting debt are substantial, the degree can still provide access to high-paying roles and specialized technical skills that are in high demand. However, the landscape has shifted, and alternative pathways such as coding bootcamps or self-directed learning are increasingly viable options for those seeking to enter the"
+        },
+        {
+          "prompt": "What's the single biggest mistake junior developers make? Answer in 2-3 sentences.",
+          "ans": "The single biggest mistake junior developers make is often failing to ask questions or seek clarification when they encounter a problem. This can lead to wasted time and incorrect assumptions about how a system works. Additionally, they may rush to implement a solution without fully understanding the requirements or the broader context of the codebase."
+        },
+        {
+          "prompt": "Should cities ban cars from historic downtown centers? Give a clear position in 2-3 sentences.",
+          "ans": "Cities should not ban cars from historic downtown centers, but they should restrict them through targeted policies such as low-emission zones, parking limits, and congestion pricing. These measures can reduce traffic and emissions while still allowing access for residents, emergency services, and essential deliveries. A blanket ban would be too broad and would likely harm businesses and residents who rely on vehicles, even if it reduces some traffic. A more balanced approach is to manage car use rather than eliminate"
+        },
+        {
+          "prompt": "Is strict clean-code dogma making modern software worse? Answer in 2-3 sentences.",
+          "ans": "Strict clean-code dogma can make modern software worse by pushing teams toward rigid, uniform patterns that ignore real-world constraints like performance, legacy systems, or changing requirements. When readability is treated as the only goal, code may become overly abstract or over-engineered, increasing maintenance cost and slowing delivery. In practice, the most effective approach is pragmatic: prioritize clarity and maintainability while allowing flexibility for context, tradeoffs, and evolving needs."
+        }
+      ],
+      "elapsed_s": 81.6
+    }
+  },
+  "elapsed_total_s": 1282.8
+}

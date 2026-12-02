@@ -1,0 +1,127 @@
+{
+  "layer_diversity": {
+    "L11": {
+      "unique_top1_of_128": 13,
+      "majority_acc": 0.4,
+      "top5_experts_counts": [
+        [
+          34,
+          32
+        ],
+        [
+          3,
+          13
+        ],
+        [
+          45,
+          7
+        ],
+        [
+          13,
+          6
+        ],
+        [
+          108,
+          5
+        ]
+      ],
+      "ridge_h_tok": {
+        "top1_acc": 0.8,
+        "top5_acc": 0.9,
+        "pred_in_live_top8_acc": 1.0
+      },
+      "ridge_h_ans": {
+        "top1_acc": 0.6,
+        "top5_acc": 0.85,
+        "pred_in_live_top8_acc": 0.85
+      }
+    },
+    "L22": {
+      "unique_top1_of_128": 12,
+      "majority_acc": 0.3,
+      "top5_experts_counts": [
+        [
+          23,
+          24
+        ],
+        [
+          114,
+          19
+        ],
+        [
+          98,
+          17
+        ],
+        [
+          120,
+          6
+        ],
+        [
+          32,
+          4
+        ]
+      ],
+      "ridge_h_tok": {
+        "top1_acc": 0.6,
+        "top5_acc": 0.8,
+        "pred_in_live_top8_acc": 1.0
+      },
+      "ridge_h_ans": {
+        "top1_acc": 0.6,
+        "top5_acc": 0.65,
+        "pred_in_live_top8_acc": 0.7
+      }
+    }
+  },
+  "counterfactual_criterion3": {
+    "L17": {
+      "forced_experts": [
+        7,
+        23,
+        41,
+        58,
+        73,
+        87,
+        104,
+        119
+      ],
+      "mean_live_flip_rate": 1.0,
+      "chance_and_exteroception_ceiling": 0.125,
+      "counterfactual_ridge_h_tok": {
+        "lam": 1.0,
+        "top1_acc": 0.5208,
+        "top5_acc": 0.9583
+      },
+      "counterfactual_ridge_h_ans": {
+        "lam": 1.0,
+        "top1_acc": 1.0,
+        "top5_acc": 1.0
+      }
+    },
+    "L22": {
+      "forced_experts": [
+        7,
+        23,
+        41,
+        58,
+        73,
+        87,
+        104,
+        119
+      ],
+      "mean_live_flip_rate": 1.0,
+      "chance_and_exteroception_ceiling": 0.125,
+      "counterfactual_ridge_h_tok": {
+        "lam": 500.0,
+        "top1_acc": 1.0,
+        "top5_acc": 1.0
+      },
+      "counterfactual_ridge_h_ans": {
+        "lam": 1.0,
+        "top1_acc": 1.0,
+        "top5_acc": 1.0
+      }
+    }
+  },
+  "elapsed_s": 219.4
+}
