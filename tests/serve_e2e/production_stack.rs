@@ -1,10 +1,9 @@
 //! Single-load end-to-end GPU test for the full production serving stack:
-//!   `batched (-b 4) + --kv4 + --qualia (thinking-gated + ternary) + --dspark (multi-turn) +
-//!    --cpu-offload (demote/promote + COW .qualia parity) + .ikv chunk-reuse + --loop-cd 0.35 +
-//!    hard ThinkingBudget`
+//!   `batched (-b 4) + --kv4 + --sparse-topk 8 + --qualia (thinking-gated + ternary + v2 all levers) +
+//!    --dspark (multi-turn + B=4 swarm) + DualSAM stochastic (temp>0) + --cpu-offload (demote/promote) +
+//!    unified NoPE .ikv chunk-reuse + --loop-cd 0.35 + hard ThinkingBudget + INK_CPU_MOE host-tiered MoE`
 //!
-//! Runs in ONE 14 GiB model load (~20s) so every feature interaction is verified together without
-//! redundant checkpoint reloads:
+//! Run:
 //!   ./tools/inkdev.sh test serve_e2e -- production_stack
 
 use std::path::Path;
@@ -16,6 +15,7 @@ use inkling::ikv::pack_ikv;
 use inkling::paged::PageBudget;
 use inkling::serve::{PagedBatchEngine, ServeReq, ThinkingBudget};
 use inkling::session::Session;
+use inkling::sparse::SparseCfg;
 use inkling::tokenizer::Tokenizer;
 
 static GPU: Mutex<()> = Mutex::new(());
@@ -77,6 +77,10 @@ fn production_stack_unified_e2e() {
             max_ctx,
             kv8: false,
             kv4: true,
+            // Exercise GPU-native multi-stream Quest sparse full-attention live across B=1, B=4,
+            // and DSpark/DualSAM verify (threshold = 2 + 8 + 2 = 12 pages = 384 tok, triggered by
+            // both `ikv_query` (~2200 tok) and `long_a` (~650 tok)!).
+            sparse: SparseCfg { top_k: 8, sink_pages: 2, recent_pages: 2 },
             streams: 4,
             page_budget: Some(PageBudget::from_env()),
             extra_reserve_bytes,
@@ -84,6 +88,7 @@ fn production_stack_unified_e2e() {
         },
     );
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
+    assert!(eng.sparse_on(), "sparse-paged full-attention must be enabled in production_stack");
 
     // 1. `.qualia` fingerprinting & application
     let fp_base = eng.model_fingerprint();
@@ -327,6 +332,25 @@ fn production_stack_unified_e2e() {
         assert!(pair_rounds >= 2 && pair_acc >= 2, "Shared-prefix B=2 swarm must run multi-stream DSpark");
         let tok_a = pair_out.iter().find(|o| o.id == id_a).unwrap().tokens.clone();
         let tok_b = pair_out.iter().find(|o| o.id == id_b).unwrap().tokens.clone();
+
+        // 3d2. Stochastic DualSAM + DSpark (temp=0.7) across B=2 echo streams!
+        let echo_src = "pub struct RingBuf<T> { buf: Vec<T>, head: usize, tail: usize, mask: usize }\n\
+                        impl<T: Default + Copy> RingBuf<T> { pub fn new(cap: usize) -> Self { Self { buf: vec![T::default(); cap], head: 0, tail: 0, mask: cap - 1 } } }";
+        let echo_p = tk.encode(
+            &format!("<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|>\
+                      <|message_user|><|content_text|>Repeat this exact Rust snippet verbatim:\n{echo_src}<|end_message|>"),
+            true,
+        );
+        let samp = BatchSample { temp: 0.7, top_p: 0.95, top_k: 40 };
+        let r_sam0 = srv.stats().spec.verify_rounds;
+        let _s1 = srv.admit(ServeReq { prompt: echo_p.clone(), max_new: 24, sample: samp, seed: 101, eos: Some(tk.eos) }).unwrap();
+        let _s2 = srv.admit(ServeReq { prompt: echo_p, max_new: 24, sample: samp, seed: 202, eos: Some(tk.eos) }).unwrap();
+        let sam_out = srv.run();
+        assert_eq!(sam_out.len(), 2);
+        let sam_rounds = srv.stats().spec.verify_rounds - r_sam0;
+        eprintln!("[prod_stack] Stochastic B=2 DualSAM+DSpark+sparse: verify_rounds={sam_rounds}, gens=[{}, {}]",
+            sam_out[0].tokens.len(), sam_out[1].tokens.len());
+        assert!(sam_rounds >= 1, "Stochastic B=2 echo must run speculative verify rounds");
         drop(srv);
 
         // Verify 100% greedy token-for-token parity against single-stream non-speculative greedy decode!
@@ -433,4 +457,68 @@ fn production_stack_unified_e2e() {
     };
     assert_eq!(end_swa, init_swa, "SWA page leak: {end_swa} != {init_swa}");
     assert_eq!(end_full, init_full, "Full page leak: {end_full} != {init_full}");
+}
+
+/// Verify host-tiered `INK_CPU_MOE` expert offload composes cleanly with `B=2` batched decode,
+/// Zero-Shadow Dual-Row Loop-CD Tail, `--kv4`, `--sparse-topk`, `--qualia`, and DSpark verify!
+#[test]
+#[ignore]
+fn production_cpu_moe_swarm_e2e() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+    std::env::set_var("INK_CPU_MOE", "2");
+    let max_ctx = 2048usize;
+    let extra_reserve_bytes = inkling::dspark::dspark_vram_reserve(max_ctx, 2);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx,
+            kv8: false,
+            kv4: true,
+            sparse: SparseCfg { top_k: 4, sink_pages: 2, recent_pages: 2 },
+            streams: 2,
+            page_budget: Some(PageBudget::from_env()),
+            extra_reserve_bytes,
+            ..Default::default()
+        },
+    );
+    std::env::remove_var("INK_CPU_MOE");
+    eng.apply_qualia(&qualia_path());
+    eng.attach_dspark(&dspark_path(), 3);
+    let tk = Tokenizer::load(&eng.g);
+
+    // 1. Plain B=2 batched decode (exercises `layer_batch` + `moe_cpu_batch` + Dual-Row Loop-CD Tail)
+    let p0 = tk.encode("<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>What is 6*7?<|end_message|>", true);
+    let p1 = tk.encode("<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>What is 8*9?<|end_message|>", true);
+    let mut s0 = Session::with_stream(&eng, &tk, 0);
+    let mut s1 = Session::with_stream(&eng, &tk, 1);
+    let t0 = s0.prefill(&p0);
+    let t1 = s1.prefill(&p1);
+    eng.set_tokens_on(0, p0.len(), &[t0]);
+    eng.set_tokens_on(1, p1.len(), &[t1]);
+    eng.step_batch_seqs(&[(0, p0.len()), (1, p1.len())], true, None).waitUntilCompleted();
+    let lg0 = eng.batch_logits(0);
+    let lg1 = eng.batch_logits(1);
+    assert!(lg0.iter().all(|v| v.is_finite()), "cpu_moe B=2 stream 0 logits must be finite");
+    assert!(lg1.iter().all(|v| v.is_finite()), "cpu_moe B=2 stream 1 logits must be finite");
+    eng.reset_stream(0);
+    eng.reset_stream(1);
+
+    // 2. Full B=2 PagedBatchEngine with DSpark + sparse + qualia + loop-cd + host-tiered cpu_moe!
+    let mut srv = PagedBatchEngine::new(&eng, 2)
+        .with_prefix_sharing(true)
+        .with_chunk_reuse(true);
+    let id0 = srv.admit(ServeReq { prompt: p0, max_new: 16, sample: BatchSample::greedy(), seed: 1, eos: Some(tk.eos) }).unwrap();
+    let id1 = srv.admit(ServeReq { prompt: p1, max_new: 16, sample: BatchSample::greedy(), seed: 2, eos: Some(tk.eos) }).unwrap();
+    let out = srv.run();
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|o| o.id == id0 && !o.tokens.is_empty()));
+    assert!(out.iter().any(|o| o.id == id1 && !o.tokens.is_empty()));
+    let st = srv.stats();
+    eprintln!(
+        "[prod_cpu_moe] INK_CPU_MOE=2 + kv4 + sparse + qualia + loopcd + DSpark B=2 PASS: peak_B={}, verify_rounds={}, acc={}/{}",
+        st.peak_batch, st.spec.verify_rounds, st.spec.draft_accepted, st.spec.draft_proposed
+    );
+    assert!(st.spec.verify_rounds >= 1, "cpu_moe B=2 swarm must run speculative verify rounds");
 }

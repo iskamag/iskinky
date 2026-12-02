@@ -584,10 +584,8 @@ impl Engine {
                 let use_kv4 = !l.swa && self.kv4;
                 let slot_i = self.slot_kind[slot].1;
                 let total_pages = pos / crate::paged::KV_BLK + 1;
-                let sparse_active = !l.swa && seq == 0 && cx.cb.is_some()
-                    && self.sparse.borrow().as_ref().is_some_and(|st| {
-                        st.cfg.candidate_range(total_pages).is_some_and(|(_, c1)| st.summarized_to.get() >= c1)
-                    });
+                let sparse_ready = !l.swa && self.sparse_can_select(seq, total_pages);
+                let sparse_active = sparse_ready && (!tiered || (seq == 0 && cx.cb.is_some()));
                 let (stage_pages, res_page) = if tiered {
                     let d = self.pgd();
                     let d = d.as_ref().unwrap();
@@ -596,13 +594,12 @@ impl Engine {
 
                 if sparse_active {
                     // Paged sparse full-attention: score candidate pages on GPU via Quest summaries,
-                    // pick top-K + sink + recent, and (when --kv-disk is on) stream ONLY selected cold pages!
-                    // Using MAX_SPLIT (pps = 1 for <=256 selected pages) puts 1 logical page per split in
-                    // both resident and --kv-disk paths so the split-K reduction is bit-for-bit identical (0e0)
-                    // and better saturates GPU CUs.
-                    let sel = self.sparse_score_and_select(cx, slot_i, total_pages, ar.q, l.q_clip, tau);
+                    // pick top-K + sink + recent. Resident mode runs 100% on GPU via `sparse_select_gpu`
+                    // (ZERO CPU sync, works on any stream and inside pipelined `step_single_sampled`!).
+                    // `--kv-disk` mode falls back to `sparse_score_and_select` to stage only selected cold pages.
                     let kname = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
                     if tiered {
+                        let sel = self.sparse_score_and_select(cx, seq, slot_i, total_pages, ar.q, l.q_clip, tau);
                         let (cold_sel, hot_sel) = crate::sparse::partition_disk_pages(&sel, res_page);
                         assert!(!hot_sel.is_empty(), "current position page must be resident");
                         if let Some(st) = self.sparse.borrow().as_ref() {
@@ -664,9 +661,9 @@ impl Engine {
                         e.unbind(8);
                         e.unbind(9);
                     } else {
-                        // Resident sparse full-attention: 1 page per split (pps=1 for <=256 selected pages),
-                        // matching the tiered split-K reduction order bit-for-bit.
-                        let (pps, nsp) = crate::sparse::sparse_split_pages(sel.len(), MAX_SPLIT);
+                        // Resident sparse full-attention: zero-sync GPU Quest scoring + top-K selection!
+                        let n_sel = self.sparse_select_gpu(&cx.e, seq, 0, slot_i, total_pages, ar.q, l.q_clip, tau);
+                        let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
                         nsplit_local = nsp;
                         let e = &cx.e;
                         self.bind_paged(e, seq, false, parity);
@@ -678,11 +675,11 @@ impl Engine {
                         };
                         let sa = SparseAttnArgs {
                             pa: PagedAttnArgs {
-                                a: AttnArgs { nkeys: (sel.len() * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
+                                a: AttnArgs { nkeys: (n_sel * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
                                               kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsp as u32, pad: 0, ..base },
                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
                             },
-                            n_sel: sel.len() as u32, pps: pps as u32, sel_off: 0, pad0: 0,
+                            n_sel: n_sel as u32, pps: pps as u32, sel_off: 0, pad0: 0,
                         };
                         self.go(e, C_ATTN, kname, &sa, (nsp, NKV, 1), 128);
                         e.unbind(8);
@@ -871,6 +868,32 @@ impl Engine {
         self.go(e, C_DOWN, "k_postconv_b", &cv, (E / 256, 1, 1), 256);
         let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off: ma.cs_off, nch: E as u32, t: 1, pad: [0; 3] };
         self.go(e, C_DOWN, "k_state_upd", &su, (E / 256, 1, 1), 256);
+    }
+
+    /// Host-tiered CPU expert FFN for batched decode (`B=1..4`) and packed multi-stream speculative
+    /// verify (`T=1..8`, including Dual-Row Loop-CD Tail): computes each slice `t` on the CPU where
+    /// the host-tiered weights already live and uploads raw expert output `y` into
+    /// `d.buf[t * d.stride + out_off]`. Caller runs `run_verify_postconv(..., pad0=0)` on GPU for
+    /// the 4-tap short-conv + residual epilogue.
+    pub(super) fn moe_cpu_batch(&self, d: &BatchDec, ntok: usize, x_off: u32, sel_off: u32, out_off: u32, l: &Layer) {
+        let gu_row = l.gu.row_bytes as usize;
+        let dn_row = l.dn.row_bytes as usize;
+        let gu_ty = crate::cpu_moe::GuTy::from_gguf(l.gu.ty).expect("cpu_moe: unsupported gate_up quant type");
+        let dn_ty = crate::cpu_moe::DnTy::from_gguf(l.dn.ty).expect("cpu_moe: unsupported down quant type");
+        let stream = self.gpu.stream();
+        let arena = d.buf.dev_ptr();
+        let mut cm_ref = self.cpu_moe.borrow_mut();
+        let cm = cm_ref.as_mut().unwrap();
+        let (gp, dp) = cm.expert_ptrs(l.gu.off, l.dn.off).unwrap();
+        for t in 0..ntok {
+            let base = (t * d.stride) as u32;
+            let y = cm.layer(
+                stream, arena, base + x_off, base + sel_off,
+                gp, gu_row, gu_ty, dp, dn_row, dn_ty, self.situ_beta, self.situ_lbeta,
+            );
+            let yd = unsafe { (arena as *mut u8).add((base + out_off) as usize * 4) };
+            unsafe { crate::cpu_moe::upload(stream, yd, y.as_ptr(), y.len() * 4) };
+        }
     }
 
 }

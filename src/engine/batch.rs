@@ -80,6 +80,9 @@ impl Engine {
     /// overhead) with GPU argmax or GPU top-k/top-p sampling writing directly into
     /// `TOKS[tok_base(seq) + pos + 1]`. Safe for 2-step GPU pipelining.
     pub fn step_single_sampled(&self, seq: usize, pos: usize, sample: BatchSample) -> CmdBuf {
+        if self.sparse_on() && pos > 0 && pos % crate::paged::KV_BLK == 0 {
+            self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
+        }
         let cb = self.gpu.cmd();
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
         self.encode_step_cx(&mut cx, seq, pos, true, sample.is_greedy());
@@ -140,6 +143,13 @@ impl Engine {
         self.bind_batch(&e, d);
         self.encode_qualia_think_gpu(&e, items);
         // page mappings (+ COW if needed) first: both decode parities end up holding what this step reads
+        if self.sparse_on() {
+            for &(seq, pos) in items {
+                if pos > 0 && pos % crate::paged::KV_BLK == 0 {
+                    self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
+                }
+            }
+        }
         for &(seq, pos) in items { self.paged_step_prepare(&e, seq, pos); }
         for (b, &(seq, pos)) in items.iter().enumerate() {
             let base = (b * d.stride) as u32;
@@ -524,10 +534,6 @@ impl Engine {
         let ntok = items.len();
         self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
-        if let Some(c) = self.cpu_moe.borrow().as_ref() {
-            assert!(c.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::None,
-                "layer {ip} has its expert FFN on the host; the batched decode path has no host tier");
-        }
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
         let cs_slot = (slot * NCH * 3) as u32;
@@ -587,32 +593,90 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, ..Default::default()
         };
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: self.slot_kind[slot].1 as u32, pt_wrap, pad: 0 },
-                                       ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
-                                       tok: [AttnTok::default(); 8] };
-        let mut maxsplit = 1usize;
-        for (b, &(seq, pos)) in items.iter().enumerate() {
-            let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
-            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
-            let nkeys = pos + 1 - first_pos;
-            let kps = Self::split_kps(nkeys);
-            let nsplit = nkeys.div_ceil(kps);
-            let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-            ba.tok[b] = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
-                                  nsplit: nsplit as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32) };
-            maxsplit = maxsplit.max(nsplit);
+        let any_sparse = !l.swa && self.sparse_on() && items.iter().any(|&(seq, pos)| {
+            self.sparse_can_select(seq, pos / crate::paged::KV_BLK + 1)
+        });
+        if any_sparse {
+            let slot_i = self.slot_kind[slot].1;
+            let use_kv4 = self.kv4;
+            let sparse_k = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
+            let dense_k = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
+            let max_pages = self.sparse.borrow().as_ref().unwrap().max_pages;
+            for (b, &(seq, pos)) in items.iter().enumerate() {
+                let total_pages = pos / crate::paged::KV_BLK + 1;
+                let tau = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+                let parity = pos & 1;
+                e.buf(&d.buf, b * d.stride * 4, 2);
+                e.buf(&self.cs, seq * CS_SEQ * 4, 4);
+                let wrap = {
+                    let pg = self.paged.borrow();
+                    pg.as_ref().unwrap().seqs[seq].full.wrap
+                };
+                if self.sparse_can_select(seq, total_pages) {
+                    let n_sel = self.sparse_select_gpu(e, seq, b, slot_i, total_pages, ar.q, l.q_clip, tau);
+                    let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
+                    self.bind_paged(e, seq, false, parity);
+                    { let st = self.sparse.borrow(); e.buf(&st.as_ref().unwrap().sel_buf, 0, 9); }
+                    let sa = SparseAttnArgs {
+                        pa: PagedAttnArgs {
+                            a: AttnArgs {
+                                pos: pos as u32, nkeys: (n_sel * crate::paged::KV_BLK) as u32,
+                                first_pos: 0, ring: 0, kps: (pps * crate::paged::KV_BLK) as u32,
+                                nsplit: nsp as u32, tau, pad: 0, ..base
+                            },
+                            n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                        },
+                        n_sel: n_sel as u32, pps: pps as u32, sel_off: (b * max_pages) as u32, pad0: 0,
+                    };
+                    self.go(e, C_ATTN, sparse_k, &sa, (nsp, NKV, 1), 128);
+                    e.unbind(8);
+                    e.unbind(9);
+                } else {
+                    let nkeys = pos + 1;
+                    let kps = Self::split_kps(nkeys);
+                    let nsp = nkeys.div_ceil(kps);
+                    self.bind_paged(e, seq, false, parity);
+                    let pa = PagedAttnArgs {
+                        a: AttnArgs {
+                            pos: pos as u32, nkeys: nkeys as u32, first_pos: 0, ring: 0,
+                            kps: kps as u32, nsplit: nsp as u32, tau, pad: 0, ..base
+                        },
+                        n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                    };
+                    self.go(e, C_ATTN, dense_k, &pa, (nsp, NKV, 1), 128);
+                    e.unbind(8);
+                }
+            }
+            e.buf(&d.buf, 0, 2);
+            e.buf(&self.cs, 0, 4);
+        } else {
+            let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: self.slot_kind[slot].1 as u32, pt_wrap, pad: 0 },
+                                           ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
+                                           tok: [AttnTok::default(); 8] };
+            let mut maxsplit = 1usize;
+            for (b, &(seq, pos)) in items.iter().enumerate() {
+                let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
+                let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+                let nkeys = pos + 1 - first_pos;
+                let kps = Self::split_kps(nkeys);
+                let nsplit = nkeys.div_ceil(kps);
+                let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
+                ba.tok[b] = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
+                                      nsplit: nsplit as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32) };
+                maxsplit = maxsplit.max(nsplit);
+            }
+            {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("paged decode without a pool");
+                e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+                e.buf(&p.tables[0], 0, 8);
+                e.buf(&p.tables[1], 0, 9);
+            }
+            let attn_k = if !l.swa && self.kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
+            self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
+            e.unbind(8);
+            e.unbind(9);
         }
-        {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged decode without a pool");
-            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-            e.buf(&p.tables[0], 0, 8);
-            e.buf(&p.tables[1], 0, 9);
-        }
-        let attn_k = if !l.swa && self.kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
-        self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
-        e.unbind(8);
-        e.unbind(9);
 
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;
@@ -665,6 +729,16 @@ impl Engine {
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 0],
         };
+        let cpu_side = self.cpu_moe.borrow().as_ref()
+            .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off));
+        if cpu_side == crate::cpu_moe::MoeSide::Both {
+            self.moe_cpu_batch(d, ntok, x_off, sel, Arena::vec(out), l);
+            let spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
+                .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
+                .collect();
+            let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
+            self.run_verify_postconv(e, C_DOWN, &spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, 0, false);
+        } else {
         // ---- experts: one tile list of the step's (token, slot) assignments. For non-strict B>=2
         // decode, use the tiled int8-activation + expert-grouped verify kernels (k_moe_gu_verify_b,
         // k_moe_down_verify_b + k_verify_postconv_multi), which union expert weights across streams
@@ -711,6 +785,7 @@ impl Engine {
             self.run_verify_postconv(e, C_DOWN, &spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, d.dn_part_off, false);
         } else {
             self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        }
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);

@@ -932,11 +932,13 @@ struct VerifyAttnMultiArgs {
     uint first_pos_u[8], nkeys_u[8], kps[8], nsplit[8];
     uint first_pos[8];
     float tau[8];
+    uint sel_stride;
+    uint n_sel[8];
 };
 
 template <bool IS_KV4>
 __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
-    const uchar * PB, float * A, const void * KV_raw, const uint * ptab_all, const VerifyAttnMultiArgs & va)
+    const uchar * PB, float * A, const void * KV_raw, const uint * ptab_all, const uint * sel_all, const VerifyAttnMultiArgs & va)
 {
     const AttnArgs & a = va.a;
     __shared__ v4f ks[8][32];
@@ -954,17 +956,21 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     const uint kps_i = va.kps[sp_i];
     const uint nkeys_i = va.nkeys_u[sp_i];
     const uint fpu_i = va.first_pos_u[sp_i];
+    const uint n_sel_i = va.n_sel[sp_i];
+    const bool is_sparse = (n_sel_i != 0u);
+    const uint * sel_sp = is_sparse ? (sel_all + (ulong) sp_i * va.sel_stride) : nullptr;
     const uint j0 = sp * kps_i;
     const uint j1 = min(nkeys_i, j0 + kps_i);
     if (j0 >= j1) return;
 
     const uint * ptab = ptab_all + va.pt_base + va.seq[sp_i] * va.pt_stride;
-    const uint pg0 = (fpu_i + j0) / KV_PAGE;
-    const uint npages = (fpu_i + j1 - 1u) / KV_PAGE - pg0 + 1u;
+    const uint pg0 = is_sparse ? (j0 / KV_PAGE) : ((fpu_i + j0) / KV_PAGE);
+    const uint npages = is_sparse ? ((j1 - 1u) / KV_PAGE - pg0 + 1u) : ((fpu_i + j1 - 1u) / KV_PAGE - pg0 + 1u);
     const uint npg = (npages <= PG_STAGE) ? npages : 0u;
     const uint woff = NKV * (KV_PAGE * HD);
     for (uint t = tid; t < npg; t += nthreads) {
-        const uint pid = ptab[pg_index(pg0 + t, va.pt_wrap)];
+        const uint lp = is_sparse ? sel_sp[pg0 + t] : (pg0 + t);
+        const uint pid = ptab[pg_index(lp, va.pt_wrap)];
         if (IS_KV4) {
             pgs[t] = ((((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
         } else {
@@ -1034,12 +1040,14 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
         for (uint idx = tid; idx < nk * 32u; idx += nthreads) {
             const uint kr = idx >> 5;
             const ushort kl = (ushort) (idx & 31u);
-            const uint p = fpu_i + jb + kr;
-            const uint page = p / KV_PAGE, off = p % KV_PAGE;
-            const uint pi = page - pg0;
+            const uint vk = jb + kr;
+            const uint vpage = is_sparse ? (vk / KV_PAGE) : ((fpu_i + vk) / KV_PAGE);
+            const uint off = is_sparse ? (vk % KV_PAGE) : ((fpu_i + vk) % KV_PAGE);
+            const uint pi = vpage - pg0;
+            const uint lp = (pi < npg) ? 0u : (is_sparse ? sel_sp[vpage] : vpage);
             if (IS_KV4) {
                 const ulong kb_off = (pi < npg) ? pgs[pi]
-                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(lp, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
                 const uchar * kb = KV4 + kb_off;
                 const uchar * vb = kb + (ulong) (NKV * KV4_BLK_BYTES);
                 const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
@@ -1048,7 +1056,7 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
                 vs[kr][kl] = kv4_load_v4((const uint *) (vb + off * 64u), vsc, kl);
             } else {
                 const ulong pg_base = (pi < npg) ? pgs[pi]
-                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD));
+                    : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(lp, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD));
                 const kv_t * krow = KV + pg_base + (ulong) off * HD;
                 const kv_t * vrow = KV + pg_base + (ulong) woff + (ulong) off * HD;
 #ifdef KV8
@@ -1066,7 +1074,10 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
 
         if (active) {
             for (uint kr = 0u; kr < nk; kr++) {
-                const uint p = fpu_i + jb + kr;
+                const uint vk = jb + kr;
+                const uint p = is_sparse
+                    ? (sel_sp[vk / KV_PAGE] * KV_PAGE + (vk % KV_PAGE))
+                    : (fpu_i + vk);
                 if (p < q_first || p > qpos) continue;
                 const v4f kv = ks[kr][lane];
                 const v4f vv = vs[kr][lane];
@@ -1117,16 +1128,16 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     }
 }
 
-// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV, 5=VerifyAttnMultiArgs, 8=ptab_all.
+// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV, 5=VerifyAttnMultiArgs, 8=ptab_all, 9=SEL.
 extern "C" __global__ void k_attn_verify_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
-                                                   void * __b6, void * __b7, void * __b8) {
-    k_attn_verify_gqa_multi_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnMultiArgs *) __b5);
+                                                   void * __b6, void * __b7, void * __b8, void * __b9) {
+    k_attn_verify_gqa_multi_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
 }
 
-// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV4, 5=VerifyAttnMultiArgs, 8=ptab_all.
+// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV4, 5=VerifyAttnMultiArgs, 8=ptab_all, 9=SEL.
 extern "C" __global__ void k_attn_verify_kv4_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
-                                                       void * __b6, void * __b7, void * __b8) {
-    k_attn_verify_gqa_multi_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnMultiArgs *) __b5);
+                                                       void * __b6, void * __b7, void * __b8, void * __b9) {
+    k_attn_verify_gqa_multi_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
 }
 
 // Grid = (NH, max_ntok, n_spans), block = 32. Slot 2=A, 5=VerifyAttnMultiArgs.

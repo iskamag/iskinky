@@ -61,6 +61,12 @@ impl Engine {
         self.batch_arena(if dual_tail { total_ntok * 2 } else { total_ntok });
         for &(seq, pos0, tokens) in blocks {
             self.set_tokens_on(seq, pos0, tokens);
+            if self.sparse_on() {
+                let done_pages = pos0 / crate::paged::KV_BLK;
+                if done_pages > 0 {
+                    self.summarize_full_pages(seq, done_pages, pos0);
+                }
+            }
         }
         self.prepare_qualia_think_packed(&qsegs);
 
@@ -281,10 +287,8 @@ impl Engine {
         }
         if self.sparse_on() {
             for &(seq, pos, _slice0, acc, _ntok) in commits {
-                if seq == 0 {
-                    let done_pages = (pos + acc) / crate::paged::KV_BLK;
-                    self.summarize_full_pages(0, done_pages, pos + acc);
-                }
+                let done_pages = (pos + acc) / crate::paged::KV_BLK;
+                self.summarize_full_pages(seq, done_pages, pos + acc);
             }
         }
     }
@@ -717,9 +721,9 @@ impl Engine {
             cb.commit();
             cb.waitUntilCompleted();
         }
-        if self.sparse_on() && seq == 0 {
+        if self.sparse_on() {
             let done_pages = (pos + acc) / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, pos + acc);
+            self.summarize_full_pages(seq, done_pages, pos + acc);
         }
     }
 
@@ -837,11 +841,15 @@ impl Engine {
         e.unbind(8);
         e.unbind(9);
 
-        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2) {
+        let any_sparse = !l.swa && self.sparse_on() && spans.iter().any(|sp| {
+            self.sparse_can_select(sp.seq, (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK + 1)
+        });
+        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2 || any_sparse) {
+            let sel_stride = if any_sparse { self.sparse.borrow().as_ref().unwrap().max_pages as u32 } else { 0 };
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
                 tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
-                ..Default::default()
+                sel_stride, ..Default::default()
             };
             let mut max_nsplit = 1usize;
             let mut max_ntok = 1usize;
@@ -859,8 +867,19 @@ impl Engine {
                     vam.first_pos[sb] = fp as u32;
                     vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
                 }
-                let fpu = vam.first_pos[sp.slice0] as usize;
-                let nkeys_u = (sp.pos0 + sp.ntok) - fpu;
+                let total_pages = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK + 1;
+                let (fpu, nkeys_u) = if any_sparse && self.sparse_can_select(sp.seq, total_pages) {
+                    let sb_last = sp.slice0 + sp.ntok - 1;
+                    let tau_last = vam.tau[sb_last];
+                    e.buf(&d.buf, sb_last * d.stride * 4, 2);
+                    let n_sel = self.sparse_select_gpu(e, sp.seq, i, slot_i as usize, total_pages, ar.q, l.q_clip, tau_last);
+                    e.buf(&d.buf, 0, 2);
+                    vam.n_sel[i] = n_sel as u32;
+                    (0usize, n_sel * crate::paged::KV_BLK)
+                } else {
+                    let fpu = vam.first_pos[sp.slice0] as usize;
+                    (fpu, (sp.pos0 + sp.ntok) - fpu)
+                };
                 let (kps, nsplit) = if nkeys_u <= 128 {
                     (nkeys_u.max(1), 1usize)
                 } else {
@@ -879,10 +898,17 @@ impl Engine {
                 let p = pg.as_ref().unwrap();
                 e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
                 e.buf(&p.tables[0], 0, 8);
+                if any_sparse {
+                    let st = self.sparse.borrow();
+                    e.buf(&st.as_ref().unwrap().sel_buf, 0, 9);
+                } else {
+                    e.buf(&d.buf, 0, 9);
+                }
             }
             let gqa_k = if use_kv4 { "k_attn_verify_kv4_gqa_multi" } else { "k_attn_verify_gqa_multi" };
             self.go(e, C_ATTN, gqa_k, &vam, (max_nsplit, NKV, spans.len()), max_ntok * 32);
             e.unbind(8);
+            e.unbind(9);
             if max_nsplit > 1 {
                 self.go(e, C_ATTN, "k_attn_verify_combine_multi", &vam, (NH, max_ntok, spans.len()), 32);
             }
@@ -1073,49 +1099,56 @@ impl Engine {
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 1], // pad[2]=1: skip fused post-conv, output raw y into Arena::vec(out)
         };
-        let bma = MoeBArgs {
-            a: ma, ntok: ntok_exec as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-            as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map,
-        };
-        let ta = TileArgs {
-            ntok: ntok_exec as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
-            tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: [0; 2],
-        };
-        self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
-        if !strict_parity() && l.gu.ty == T_IQ4_XS {
-            let qa = MvQuantBArgs {
-                nslot: 1, ntok: ntok_exec as u32, tstride: d.stride as u32,
-                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
-                in_off: [x_off, 0, 0, 0],
-                k: [E as u32, 0, 0, 0],
-            };
-            self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok_exec, 1), 32);
-            let mut bma_gu = bma;
-            bma_gu.a.norm_off = d.xq_off as i32;
-            bma_gu.a.ss_off = d.xd_off as i32;
-            let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
-            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok_exec * TOPK, 1), 128);
-        } else {
-            let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
-            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok_exec * TOPK, 1), 128);
-        }
-        let use_tiled_dn = !strict_parity() && l.dn.ty == T_IQ4_NL;
-        let dn_part_off = if use_tiled_dn {
-            let mqa = MoeQuantActArgs {
-                ntok: ntok_exec as u32, tstride: d.stride as u32, act_off: ar.act,
-                xq_off: d.xq_off, xd_off: d.xd_off, pad: [0; 3],
-            };
-            self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok_exec), 32);
-            let mut bma_dn = bma;
-            bma_dn.a.out_off = d.dn_part_off;
-            bma_dn.a.norm_off = d.xq_off as i32;
-            bma_dn.a.ss_off = d.xd_off as i32;
-            let dn_k = if ntok_exec > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
-            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok_exec * TOPK, 1), 128);
-            d.dn_part_off
-        } else {
-            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok_exec, 1), 128);
+        let cpu_side = self.cpu_moe.borrow().as_ref()
+            .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off));
+        let dn_part_off = if cpu_side == crate::cpu_moe::MoeSide::Both {
+            self.moe_cpu_batch(d, ntok_exec, x_off, sel, Arena::vec(out), l);
             0
+        } else {
+            let bma = MoeBArgs {
+                a: ma, ntok: ntok_exec as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
+                as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map,
+            };
+            let ta = TileArgs {
+                ntok: ntok_exec as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
+                tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: [0; 2],
+            };
+            self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
+            if !strict_parity() && l.gu.ty == T_IQ4_XS {
+                let qa = MvQuantBArgs {
+                    nslot: 1, ntok: ntok_exec as u32, tstride: d.stride as u32,
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                    in_off: [x_off, 0, 0, 0],
+                    k: [E as u32, 0, 0, 0],
+                };
+                self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok_exec, 1), 32);
+                let mut bma_gu = bma;
+                bma_gu.a.norm_off = d.xq_off as i32;
+                bma_gu.a.ss_off = d.xd_off as i32;
+                let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
+                self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok_exec * TOPK, 1), 128);
+            } else {
+                let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
+                self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok_exec * TOPK, 1), 128);
+            }
+            let use_tiled_dn = !strict_parity() && l.dn.ty == T_IQ4_NL;
+            if use_tiled_dn {
+                let mqa = MoeQuantActArgs {
+                    ntok: ntok_exec as u32, tstride: d.stride as u32, act_off: ar.act,
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad: [0; 3],
+                };
+                self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok_exec), 32);
+                let mut bma_dn = bma;
+                bma_dn.a.out_off = d.dn_part_off;
+                bma_dn.a.norm_off = d.xq_off as i32;
+                bma_dn.a.ss_off = d.xd_off as i32;
+                let dn_k = if ntok_exec > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
+                self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok_exec * TOPK, 1), 128);
+                d.dn_part_off
+            } else {
+                self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok_exec, 1), 128);
+                0
+            }
         };
         let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
         if let Some(early_spans) = dual_early {

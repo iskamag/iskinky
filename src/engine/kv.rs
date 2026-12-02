@@ -165,9 +165,12 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
 
-        if self.sparse_on() && seq == 0 {
+        if self.sparse_on() {
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.summarized_to[seq].set(0);
+            }
             let done_pages = state.n_pos / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, state.n_pos);
+            self.summarize_full_pages(seq, done_pages, state.n_pos);
         }
     }
     /// the paged pool exists and decode must go through `k_attn_paged_d`
@@ -217,10 +220,10 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
-        if seq == 0 && self.sparse_on() {
-            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+        if self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].n_pos);
             let done_pages = n_pos / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, n_pos);
+            self.summarize_full_pages(seq, done_pages, n_pos);
         }
     }
 
@@ -364,10 +367,10 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
-        if seq == 0 && self.sparse_on() {
-            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+        if self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].n_pos);
             let done_pages = n_pos / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, n_pos);
+            self.summarize_full_pages(seq, done_pages, n_pos);
         }
     }
     /// Copy one physical page (`src_pid -> dst_pid`) across all slots of `kind` (0=swa, 1=full) on GPU.
@@ -541,10 +544,15 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
-        if seq == 0 && self.sparse_on() {
-            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+        if self.sparse_on() {
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                if seq < st.summarized_to.len() {
+                    st.summarized_to[seq].set(0);
+                }
+            }
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].n_pos);
             let done_pages = n_pos / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, n_pos);
+            self.summarize_full_pages(seq, done_pages, n_pos);
         }
     }
 
@@ -921,7 +929,9 @@ impl Engine {
     pub fn step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         assert!(!self.tier_on() || seq == 0, "--kv-disk is a single-stream K/V cache");
         if self.pg_tier_on() { return self.pg_step_on(seq, pos, logits, argmax); }
-        if self.sparse_on() && seq == 0 { return self.sparse_step_on(seq, pos, logits, argmax); }
+        if self.sparse_on() {
+            return self.sparse_step_on(seq, pos, logits, argmax);
+        }
         let cb = self.gpu.cmd();
         if !self.tier_on() { self.encode_step_on(seq, &cb, pos, logits, argmax); cb.commit(); return cb; }
         let t = self.tier.as_ref().unwrap();
@@ -1345,16 +1355,17 @@ impl Engine {
         self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
     }
 
-    /// Build always-resident Quest min/max summaries for complete full-attention pages `[summarized_to .. upto_pages)`.
-    /// Called after prefill, at decode page boundaries, and before `pg_spill` moves cold pages to disk.
+    /// Build always-resident per-stream Quest min/max summaries for complete full-attention pages `[summarized_to[seq] .. upto_pages)`.
+    /// Called after prefill, at decode page boundaries, on prefix/chunk attach, and before `pg_spill` moves cold pages to disk.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (page0, n_todo, max_pages, n_slots) = {
+        let (page0, n_todo, max_pages, n_slots, sum_byte_off) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
-            let prev = st.summarized_to.get();
+            if seq >= st.summarized_to.len() { return; }
+            let prev = st.summarized_to[seq].get();
             let end = upto_pages.min(st.max_pages);
             if end <= prev { return; }
-            (prev, end - prev, st.max_pages, st.n_slots)
+            (prev, end - prev, st.max_pages, st.n_slots, seq * st.sum_seq_bytes)
         };
         self.gpu.sync();
         let cb = self.gpu.cmd();
@@ -1367,7 +1378,7 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             e.buf(&p.full.buf, 0, 3);
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
-            e.buf(&st.sum_buf, 0, 9);
+            e.buf(&st.sum_buf, sum_byte_off, 9);
             e.pso(&self.gpu.pso("k_summarize_full_pages"));
             for slot_i in 0..n_slots {
                 let a = QuestSumArgs {
@@ -1391,11 +1402,66 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
         if let Some(st) = self.sparse.borrow().as_ref() {
-            st.summarized_to.set(page0 + n_todo);
+            st.summarized_to[seq].set(page0 + n_todo);
         }
     }
 
-    /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` so `layer()` can flush & read scores).
+    /// True if stream `seq` has summarized Quest pages ready for sparse selection at `total_pages`.
+    pub(super) fn sparse_can_select(&self, seq: usize, total_pages: usize) -> bool {
+        self.sparse.borrow().as_ref().is_some_and(|st| {
+            seq < st.summarized_to.len()
+                && st.cfg.candidate_range(total_pages).is_some_and(|(_, c1)| {
+                    st.summarized_to[seq].get() >= c1
+                })
+        })
+    }
+
+    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into `sparse.sel_buf[sel_slot * max_pages]`.
+    /// Assumes slot 2 (`A`) is already bound to the query token's arena slice. Returns `n_sel` (statically known).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sparse_select_gpu(
+        &self, e: &Enc, seq: usize, sel_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32,
+    ) -> usize {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("sparse_select_gpu without SparseState");
+        let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
+        let n_cand = c1 - c0;
+        assert!(n_cand <= 4096, "k_select_sparse_pages_gpu supports <= 4096 candidate pages (128K ctx)");
+        let qa = QuestScoreArgs {
+            slot: slot_i as u32,
+            max_pages: st.max_pages as u32,
+            cand_start: c0 as u32,
+            n_cand: n_cand as u32,
+            q_off,
+            qclip_w,
+            is_kv4: self.kv4 as u32,
+            pad: 0,
+            tau,
+            pad1: [0; 3],
+        };
+        e.buf(&st.sum_buf, seq * st.sum_seq_bytes, 8);
+        e.buf(&st.scores_buf, 0, 9);
+        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+        let sel_off = (sel_slot * st.max_pages) as u32;
+        let sa = QuestSelectArgs {
+            total_pages: total_pages as u32,
+            sink_pages: c0 as u32,
+            cand_start: c0 as u32,
+            n_cand: n_cand as u32,
+            top_k: st.cfg.top_k.min(n_cand) as u32,
+            sel_off,
+            pad0: 0,
+            pad1: 0,
+        };
+        e.buf(&st.scores_buf, 0, 8);
+        e.buf(&st.sel_buf, 0, 9);
+        self.go(e, C_ATTN, "k_select_sparse_pages_gpu", &sa, (1, 1, 1), 256);
+        e.unbind(8);
+        e.unbind(9);
+        c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1)
+    }
+
+    /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` for `--kv-disk` fallback).
     pub(super) fn sparse_step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         if pos > 0 && pos % crate::paged::KV_BLK == 0 {
             self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
@@ -1410,14 +1476,14 @@ impl Engine {
         cb
     }
 
-    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K,
-    /// and write the sorted selected logical pages into `sparse.sel_buf`.
-    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
-        let (cfg, max_pages, c0, c1) = {
+    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K on CPU
+    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write sorted logical pages into `sel_buf`.
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
+        let (cfg, max_pages, c0, c1, sum_byte_off) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
-            (st.cfg, st.max_pages, c0, c1)
+            (st.cfg, st.max_pages, c0, c1, seq * st.sum_seq_bytes)
         };
         let n_cand = c1 - c0;
         {
@@ -1436,7 +1502,7 @@ impl Engine {
                 tau,
                 pad1: [0; 3],
             };
-            e.buf(&st.sum_buf, 0, 8);
+            e.buf(&st.sum_buf, sum_byte_off, 8);
             e.buf(&st.scores_buf, 0, 9);
             self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
             e.unbind(8);
@@ -1641,7 +1707,7 @@ impl Engine {
             p.clear();
         }
         if let Some(st) = self.sparse.borrow().as_ref() {
-            st.summarized_to.set(0);
+            for s in &st.summarized_to { s.set(0); }
             st.disk_pages_read.set(0);
             st.disk_pages_skipped.set(0);
         }
@@ -1738,13 +1804,17 @@ impl Engine {
         self.stream_think.borrow_mut()[seq] = (0, false);
         unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = 0; }
         self.dspark_reset(Some(seq));
-        if seq == 0 {
-            self.tier_reset();
-            if let Some(st) = self.sparse.borrow().as_ref() {
-                st.summarized_to.set(0);
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            if seq < st.summarized_to.len() {
+                st.summarized_to[seq].set(0);
+            }
+            if seq == 0 {
                 st.disk_pages_read.set(0);
                 st.disk_pages_skipped.set(0);
             }
+        }
+        if seq == 0 {
+            self.tier_reset();
         }
         if self.paged_decode() {
             self.gpu.sync();
