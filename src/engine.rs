@@ -228,7 +228,7 @@ pub const KERNELS: &[&str] = &[
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
-    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_attn_paged_kv4_b",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32", "k_attn_paged_kv4_b",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv", "k_dspark_attn",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
@@ -328,6 +328,8 @@ struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
 /// Generic D2D float slice copy (`k_copy_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, pad: [u32; 3] }
 
 /// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
 struct SpecScratch {
@@ -840,6 +842,8 @@ pub struct Engine {
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
+    /// optional `.qualia` static per-layer residual biases (`--qualia <path>`)
+    qualia_biases: RefCell<Option<crate::qualia::QualiaBiases>>,
     pub layers: Vec<Layer>,
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
@@ -1226,7 +1230,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), qualia_biases: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
@@ -4597,6 +4601,7 @@ impl Engine {
             so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
             self.mv(e, C_WO, &[so]);
         }
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), 0, 1);
         if block_start { blocks.push(cur); }
         // ---- FFN input: depth mix (+ control) -> normalized
         let mut st = blocks.clone(); st.push(mid);
@@ -4684,6 +4689,7 @@ impl Engine {
             let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1);
         self.last_out.set(out); self.last_mid.set(mid);
         out
     }
@@ -5271,6 +5277,7 @@ impl Engine {
         so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
         self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input: depth mix (+ control) -> normalized
@@ -5314,6 +5321,7 @@ impl Engine {
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
         self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
         self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
@@ -5322,6 +5330,95 @@ impl Engine {
     // ======================================================================== lossless speculative verification (batched-decode GEMVs)
 
     /// Lazily allocate GPU scratch buffers for speculative verification & 48-slot CS rollback.
+    /// Apply a `.qualia` ternary weight-edit + static residual-bias cartridge in-place on resident weights.
+    /// Non-destructive (never mutates the GGUF on disk); ternary edits run at 0.00 ms runtime overhead.
+    pub fn apply_qualia(&self, path: &str) {
+        use crate::qualia::{patch_quant_row, QualiaBiases, QualiaFile, TernaryOp, TernaryTarget};
+        let t0 = std::time::Instant::now();
+        let qf = QualiaFile::load(path).unwrap_or_else(|e| panic!("load .qualia {path}: {e}"));
+        let dev_base = self.w.dev_ptr() as u64;
+        let dev_end = dev_base + self.w.length() as u64;
+        let host_base = self.whost.dev_ptr() as u64;
+
+        let mut n_flip = 0usize;
+        let mut n_zero = 0usize;
+        for ed in &qf.ternary {
+            if ed.op == TernaryOp::Keep { continue; }
+            assert!((ed.layer as usize) < N_PHYS, ".qualia layer {} >= {N_PHYS}", ed.layer);
+            let l = &self.layers[ed.layer as usize];
+            let (qw, is_expert, row_idx): (&QW, bool, usize) = match ed.target {
+                TernaryTarget::MoeUp => (&l.gu, true, FF + ed.index as usize),
+                TernaryTarget::MoeGate => (&l.gu, true, ed.index as usize),
+                TernaryTarget::MoeDown => (&l.dn, true, ed.index as usize),
+                TernaryTarget::AttnQ => (&l.wq, false, ed.index as usize),
+                TernaryTarget::AttnO => (&l.wo, false, ed.index as usize),
+                TernaryTarget::AttnGate => (&l.wgate, false, ed.index as usize),
+            };
+            assert!(row_idx < qw.rows as usize, ".qualia row {row_idx} >= {} for {:?}", qw.rows, ed.target);
+            let (buf, base_off) = if is_expert {
+                assert!((ed.expert as usize) < NEXP, ".qualia expert {} >= {NEXP}", ed.expert);
+                let exp_off = (ed.expert as usize) * (qw.expert_bytes as usize);
+                if qw.off >= dev_base && qw.off < dev_end {
+                    (&self.w, (qw.off - dev_base) as usize + exp_off)
+                } else {
+                    (&self.whost, (qw.off - host_base) as usize + exp_off)
+                }
+            } else {
+                (&self.w, qw.off as usize)
+            };
+            let rb = qw.row_bytes as usize;
+            let byte_off = base_off + row_idx * rb;
+            let mut row = buf.read_range::<u8>(byte_off, rb);
+            patch_quant_row(&mut row, qw.ty, ed.op)
+                .unwrap_or_else(|e| panic!(".qualia patch L{} {:?}: {e}", ed.layer, ed.target));
+            buf.write_range(byte_off, &row);
+            match ed.op {
+                TernaryOp::Flip => n_flip += 1,
+                TernaryOp::Zero => n_zero += 1,
+                TernaryOp::Keep => {}
+            }
+        }
+        let biases = QualiaBiases::build(&self.gpu, &qf.biases, E);
+        let n_biases = qf.biases.len();
+        *self.qualia_biases.borrow_mut() = biases;
+        self.gpu.sync();
+        let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+        eprintln!(
+            "[qualia] loaded {name}: {} ternary ({n_flip} flip, {n_zero} zero), {n_biases} bias(es) in {:.1}ms{}",
+            n_flip + n_zero,
+            t0.elapsed().as_secs_f64() * 1e3,
+            if qf.meta.is_empty() { String::new() } else { format!(" | {}", qf.meta) },
+        );
+    }
+
+    #[inline]
+    fn apply_qualia_bias(
+        &self,
+        e: &Enc,
+        ip: usize,
+        slot: usize,
+        target: crate::qualia::BiasTarget,
+        out_off: u32,
+        tstride: u32,
+        ntok: usize,
+    ) {
+        let qb = self.qualia_biases.borrow();
+        let Some(ref b) = *qb else { return; };
+        let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
+        let mut bound = false;
+        for bias_off in b.matching(ip, pass, target) {
+            if !bound {
+                e.buf(&b.buf, 0, 8);
+                bound = true;
+            }
+            let a = AddBiasArgs { out_off, bias_off, tstride, ntok: ntok as u32, dim: E as u32, pad: [0; 3] };
+            self.go(e, C_LOOPCD, "k_add_bias_f32", &a, (E.div_ceil(256), ntok, 1), 256);
+        }
+        if bound {
+            e.unbind(8);
+        }
+    }
+
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
     pub fn attach_dspark(&self, path: &str, max_draft: usize) {
         let cap = self.chunk.max(crate::specdec::SPEC_MAX_VERIFY);
@@ -6164,6 +6261,7 @@ impl Engine {
             self.go(e, C_WO, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
             e.unbind(8);
         }
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input + router + MoE experts (parallel across `ntok`, skip fused post-conv via pad[2]=1)
@@ -6255,6 +6353,7 @@ impl Engine {
             self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 256, 1, 1), 256);
             e.unbind(8);
         }
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
@@ -6825,6 +6924,7 @@ impl Engine {
         self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, sh(vo(mid), E), es, n);
         if block_start { blocks.push(cur); }
         // ---- FFN input
         let mut st: Vec<u32> = blocks.iter().map(|&v| sh(vo(v), E)).collect(); st.push(sh(vo(mid), E));
@@ -6967,6 +7067,7 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, sh(vo(out), E), es, n);
         out
     }
 
@@ -7395,6 +7496,7 @@ impl Engine {
         };
         self.go(e, C_WOPOST, "k_packed_state_upd", &su_wo, (E / 256, n_segs, 1), 256);
         e.unbind(8);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t);
         if block_start { blocks.push(cur); }
 
         // ---- FFN input + router + MoE experts (100% token-local across all T packed tokens)
@@ -7477,6 +7579,7 @@ impl Engine {
         };
         self.go(e, C_FFNPOST, "k_packed_state_upd", &su_ffn, (E / 256, n_segs, 1), 256);
         e.unbind(8);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t);
         out
     }
 }

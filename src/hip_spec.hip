@@ -190,6 +190,24 @@ extern "C" __global__ void k_copy_f32(void * __b0, void * __b1, void * __b2, voi
     if (i < a.n) dst[a.dst_off + i] = src[a.src_off + i];
 }
 
+struct AddBiasArgs {
+    uint out_off, bias_off, tstride, ntok, dim, pad0, pad1, pad2;
+};
+
+// Static `.qualia` residual bias injection: A[t * tstride + out_off + i] += B[bias_off + i].
+// Grid = ((dim + 255) / 256, ntok, 1), block = 256. Slot 2 = A (f32), 5 = AddBiasArgs, 8 = B (f32).
+extern "C" __global__ void k_add_bias_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                          void * __b6, void * __b7, void * __b8) {
+    float * A = (float *) __b2;
+    const AddBiasArgs & a = *(const AddBiasArgs *) __b5;
+    const float * B = (const float *) __b8;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (i < a.dim && t < a.ntok) {
+        A[(ulong) t * a.tstride + a.out_off + i] += B[a.bias_off + i];
+    }
+}
+
 // Restore all 48 slots' 3-tap conv state to exact position (pos0 + acc) from cs_pre + HIST[0..acc).
 // Grid = ((N_SLOT * NCH + 255) / 256, 1, 1), block = 256.
 // Slot 4 = CS, 5 = SpecCsRestoreArgs, 8 = cs_pre ([48 * NCH * 3] floats), 9 = HIST ([48 * 8 * NCH] floats).
