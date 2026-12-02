@@ -1106,6 +1106,9 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
         q[h] *= f;
         if (a.is_kv4) q[h] = kv4_wht128_tg(q[h] * sign, tid, sg, lane, wsh);
     }
+    // Wait for all waves to finish reading red[][] before reusing it for page-score reduction
+    // (kv4_wht128_tg has internal barriers, but the fp16/--kv8 path has none).
+    threadgroup_barrier(0);
 
     const uint page = a.cand_start + ci;
     const PageQuestSum * s = SUM + ((ulong) a.slot * (ulong) a.max_pages + (ulong) page) * NKV + g;

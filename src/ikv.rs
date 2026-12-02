@@ -416,11 +416,42 @@ pub fn inspect_ikv(path: &Path) -> io::Result<IkvHeader> {
 
 pub fn load_ikv(path: &Path) -> io::Result<IkvCartridge> {
     let mut f = File::open(path)?;
+    let file_len = f.metadata()?.len();
+    if file_len < IKV_ALIGN as u64 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "ikv file shorter than header"));
+    }
     let mut hbuf = [0u8; IKV_ALIGN];
     f.read_exact(&mut hbuf)?;
     let hdr = IkvHeader::decode(&hbuf)?;
 
-    let mut tbuf = vec![0u8; hdr.n_tokens as usize * 4];
+    // Validate header sizes against actual file length BEFORE allocating.
+    let tok_bytes = (hdr.n_tokens as u64)
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv token byte length overflow"))?;
+    let tok_end = (IKV_ALIGN as u64)
+        .checked_add(tok_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv token range overflow"))?;
+    if tok_end > hdr.payload_off || hdr.payload_off > file_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "ikv payload_off out of file bounds"));
+    }
+    let stride_u64 = (hdr.n_full as u64)
+        .checked_mul(hdr.page_bytes as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv page stride overflow"))?;
+    let payload_bytes = (hdr.n_pages as u64)
+        .checked_mul(stride_u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv payload byte length overflow"))?;
+    let payload_end = hdr
+        .payload_off
+        .checked_add(payload_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv payload end overflow"))?;
+    if payload_end > file_len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("ikv payload exceeds file size ({payload_end} > {file_len})"),
+        ));
+    }
+
+    let mut tbuf = vec![0u8; tok_bytes as usize];
     f.read_exact(&mut tbuf)?;
     let tokens: Vec<u32> = tbuf
         .chunks_exact(4)
@@ -432,7 +463,7 @@ pub fn load_ikv(path: &Path) -> io::Result<IkvCartridge> {
 
     f.seek(SeekFrom::Start(hdr.payload_off))?;
 
-    let stride = hdr.page_stride_bytes();
+    let stride = stride_u64 as usize;
     let mut pages = Vec::with_capacity(hdr.n_pages as usize);
     for _ in 0..hdr.n_pages {
         let mut p = vec![0u8; stride];
@@ -483,5 +514,20 @@ mod tests {
         assert_eq!(atoks, tokens[32..96]);
         assert_eq!(apages.len(), 2);
         let _ = std::fs::remove_file(&tmp);
+
+        // Reject crafted header claiming huge payload on a 4 KiB file before allocating
+        let bad_hdr = IkvHeader {
+            n_tokens: 32,
+            n_pages: 1,
+            n_full: u32::MAX,
+            page_bytes: u32::MAX,
+            payload_off: (IKV_ALIGN * 2) as u64,
+            label: "bad".into(),
+            ..hdr
+        };
+        let bad_tmp = std::env::temp_dir().join("inkling_test_crafted.ikv");
+        std::fs::write(&bad_tmp, bad_hdr.encode()).unwrap();
+        assert!(load_ikv(&bad_tmp).is_err());
+        let _ = std::fs::remove_file(&bad_tmp);
     }
 }

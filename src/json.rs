@@ -98,7 +98,7 @@ impl JVal {
 pub fn parse_json(s: &str) -> Result<JVal, String> {
     let b = s.as_bytes();
     let mut i = 0usize;
-    let v = parse_jval(b, &mut i)?;
+    let v = parse_jval(b, &mut i, 0)?;
     Ok(v)
 }
 
@@ -189,7 +189,12 @@ fn parse_jstr(b: &[u8], i: &mut usize) -> Result<String, String> {
     Err("unterminated string".into())
 }
 
-fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
+const MAX_JSON_DEPTH: usize = 128;
+
+fn parse_jval(b: &[u8], i: &mut usize, depth: usize) -> Result<JVal, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("JSON nesting too deep".into());
+    }
     skip_ws(b, i);
     if *i >= b.len() {
         return Err("unexpected EOF".into());
@@ -212,7 +217,7 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                     return Err(format!("expected ':' at {}", *i));
                 }
                 *i += 1;
-                let v = parse_jval(b, i)?;
+                let v = parse_jval(b, i, depth + 1)?;
                 pairs.push((k, v));
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
@@ -235,7 +240,7 @@ fn parse_jval(b: &[u8], i: &mut usize) -> Result<JVal, String> {
                 return Ok(JVal::Arr(arr));
             }
             loop {
-                arr.push(parse_jval(b, i)?);
+                arr.push(parse_jval(b, i, depth + 1)?);
                 skip_ws(b, i);
                 if *i < b.len() && b[*i] == b',' {
                     *i += 1;
@@ -302,4 +307,16 @@ pub fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_json_rejects_deep_nesting_without_stack_overflow() {
+        let deep = "[".repeat(512) + &"]".repeat(512);
+        let err = parse_json(&deep).expect_err("must reject deep nesting");
+        assert!(err.contains("nesting too deep"), "unexpected err: {err}");
+    }
 }

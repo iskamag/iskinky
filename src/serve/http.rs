@@ -246,6 +246,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             .collect();
         for id in cancelled_ids {
             engine.cancel(id);
+            let _ = engine.take_done(id);
             clients.remove(&id);
         }
 
@@ -296,9 +297,10 @@ pub(super) fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Res
             let _ = reader.read_line(&mut trailer);
             break;
         }
-        if out.len() + sz > limit { return Err(()); }
+        let Some(need) = out.len().checked_add(sz) else { return Err(()); };
+        if need > limit { return Err(()); }
         let start = out.len();
-        out.resize(start + sz, 0);
+        out.resize(need, 0);
         reader.read_exact(&mut out[start..]).map_err(|_| ())?;
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf);
@@ -536,7 +538,7 @@ pub(super) fn handle_http_conn(
         let g = shared.0.lock().unwrap();
         (g.max_ctx, g.max_full_toks)
     };
-    let cap_toks = max_ctx.min(max_full_toks.saturating_sub(2 * KV_BLK));
+    let cap_toks = max_ctx.min(max_full_toks.saturating_sub(4 * KV_BLK));
     if prompt_toks.len() + 2 >= cap_toks {
         let msg = format!(
             "{{\"error\":{{\"message\":\"prompt length {} exceeds context limit {}\",\"type\":\"invalid_request_error\"}}}}\n",
@@ -756,6 +758,7 @@ pub(super) fn handle_http_conn(
             let _ = stream.flush();
             return;
         } else {
+            let mut raw_utf8: Vec<u8> = Vec::new();
             let mut text_acc = String::new();
             let mut sent_up_to = 0usize;
             let max_stop_len = stop_seqs.iter().map(|s| s.len()).max().unwrap_or(0);
@@ -767,8 +770,8 @@ pub(super) fn handle_http_conn(
                     ClientMsg::Token(t) => {
                         emitted_toks += 1;
                         if t == tk.eos { continue; }
-                        let piece = String::from_utf8_lossy(&tk.decode_bytes(t)).to_string();
-                        text_acc.push_str(&piece);
+                        raw_utf8.extend_from_slice(&tk.decode_bytes(t));
+                        drain_valid_utf8(&mut raw_utf8, &mut text_acc, false);
                         let emit_end = if !stop_seqs.is_empty() {
                             if let Some(sp) = find_stop_pos(&text_acc, &stop_seqs) {
                                 hit_stop = true;
@@ -804,6 +807,9 @@ pub(super) fn handle_http_conn(
                         return;
                     }
                 }
+            }
+            if !hit_stop {
+                drain_valid_utf8(&mut raw_utf8, &mut text_acc, true);
             }
             if !hit_stop && text_acc.len() > sent_up_to {
                 let emit_end = find_stop_pos(&text_acc, &stop_seqs).unwrap_or(text_acc.len());
@@ -935,6 +941,66 @@ pub(super) fn handle_http_conn(
             )
         };
         write_http_response(&mut stream, "200 OK", "application/json", &body);
+    }
+}
+
+/// Incrementally drain complete valid UTF-8 code points from `buf` into `out`, holding back
+/// incomplete trailing multi-byte sequences until subsequent tokens arrive (or flushing lossily
+/// when `flush_all` is true at end-of-stream).
+pub(super) fn drain_valid_utf8(buf: &mut Vec<u8>, out: &mut String, flush_all: bool) {
+    loop {
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                return;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    out.push_str(std::str::from_utf8(&buf[..valid_up_to]).unwrap());
+                    buf.drain(..valid_up_to);
+                    continue;
+                }
+                if let Some(bad_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    buf.drain(..bad_len);
+                    continue;
+                }
+                if flush_all && !buf.is_empty() {
+                    out.push_str(&String::from_utf8_lossy(buf));
+                    buf.clear();
+                }
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn chunked_body_rejects_usize_overflow_without_panicking() {
+        let payload = b"1\r\nA\r\nffffffffffffffff\r\n";
+        let mut cur = Cursor::new(&payload[..]);
+        assert!(read_chunked_body(&mut cur, 1024).is_err());
+    }
+
+    #[test]
+    fn drain_valid_utf8_preserves_split_multibyte_codepoints() {
+        let emoji = "🦊こんにちは";
+        let raw = emoji.as_bytes();
+        let mut buf = Vec::new();
+        let mut out = String::new();
+        for &b in raw {
+            buf.push(b);
+            drain_valid_utf8(&mut buf, &mut out, false);
+        }
+        assert_eq!(out, emoji);
+        assert!(buf.is_empty());
     }
 }
 

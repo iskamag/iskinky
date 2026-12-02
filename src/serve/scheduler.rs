@@ -1179,7 +1179,27 @@ impl<'a> PagedBatchEngine<'a> {
                 q_idx = 0;
                 fits = self.try_fit_queued(0, cd_bits, cd_pass);
             }
-            if !fits { break; }
+            if !fits {
+                // Deadlock breaker: if no active streams remain and `try_fit_queued(0)` already
+                // evicted all evictable cache pages, the head-of-line request is permanently
+                // inadmissible on this pool — retire it cleanly instead of spinning at 100% CPU.
+                if self.active.is_empty() && !self.queue.is_empty() {
+                    let q = self.queue.pop_front().unwrap();
+                    let id = q.id;
+                    let prompt_tokens = q.req.prompt.len();
+                    self.done.insert(id, SeqOutcome {
+                        id,
+                        state: SeqState::Cancelled,
+                        tokens: Vec::new(),
+                        prompt_tokens,
+                        cached_prefix_tokens: 0,
+                    });
+                    self.stats.cancelled += 1;
+                    ev.finished.push(id);
+                    continue;
+                }
+                break;
+            }
             for k in 0..q_idx {
                 self.queue[k].skips += 1;
             }
@@ -2100,7 +2120,8 @@ impl<'a> PagedBatchEngine<'a> {
             let p = pg.as_ref().unwrap();
             (p.free_pages(0), p.free_pages(1))
         };
-        if rem_ctx == 0 || rem_gen <= close_toks.len() || free_swa < 1 || free_full < 1 {
+        let need_pages = inject.len().div_ceil(KV_BLK) + 1;
+        if rem_ctx == 0 || rem_gen <= close_toks.len() || free_swa < need_pages || free_full < need_pages {
             self.active[ai].thinking_budget = None;
             return false;
         }
