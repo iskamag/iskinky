@@ -900,7 +900,7 @@ impl Engine {
                 let (kps, nsplit) = if nkeys_u <= 128 {
                     (nkeys_u.max(1), 1usize)
                 } else {
-                    let target_splits = if spans.len() >= 2 { 4 } else if nkeys_u > 4096 { 16 } else { SPLITS };
+                    let target_splits = if spans.len() >= 2 { 4 } else if nkeys_u > 4096 { 16 } else { verify_splits() };
                     let k = KPS_CHUNK * nkeys_u.div_ceil(KPS_CHUNK * target_splits).max(nkeys_u.div_ceil(KPS_CHUNK * MAX_SPLIT));
                     (k, nkeys_u.div_ceil(k))
                 };
@@ -1183,4 +1183,13 @@ impl Engine {
         out
     }
 
+}
+
+/// Target split count of the single-span verify attention: 16 (`kps` 32 at ~300 keys) halves the serial
+/// 8-key LDS stage chain per block while keeping all 60 SIMD32 slots busy; 32 splits measured identical
+/// (saturated) and 8 (the decode path's `SPLITS`) is 0.3..0.9 ms/round slower at T=2..8. `INK_VSPLITS`
+/// is the dev knob for the sweep.
+fn verify_splits() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("INK_VSPLITS").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(16))
 }

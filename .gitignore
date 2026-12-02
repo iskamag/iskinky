@@ -18,6 +18,7 @@ hip/gemmtest/dec_base.gen
 hip/gemmtest/hip_gemm_old
 hip/gemmtest/moe
 hip/gemmtest/moe2
+hip/gemmtest/vmulti
 hip/gemmtest/probe
 hip/gemmtest/probe2
 hip/gemmtest/rb2
