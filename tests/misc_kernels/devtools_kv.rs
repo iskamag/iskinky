@@ -82,7 +82,7 @@ fn load(path: &str) -> (Vec<u8>, Vec<u8>, Vec<(f32, f64, f64)>) {
         o += 20;
     }
     let swa = b[o..o + ns].to_vec(); o += ns;
-    let full = b[o..o + nf].to_vec(); o += nf;
+    let full = b[o..o + nf].to_vec();
     (swa, full, screen)
 }
 

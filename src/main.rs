@@ -1,56 +1,38 @@
-use inkling::batch::{self, BatchEngine, SampleCfg};
 use inkling::engine::{self, BatchSample, Engine, LoadOpts};
+use inkling::metal;
 use inkling::paged::PageBudget;
 use inkling::serve::{self, PagedBatchEngine, ServeHttpCfg, ServeReq};
-use inkling::{kv256k, kv_probe, kv_share, metal, offload, persona, webui};
-use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
 
-use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
-const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
-const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
+const DEFAULT_MODEL: &str = "/models/Inkling-2-Mini-AD-IQ4_XS.gguf";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "inkling - a hand-fused ROCm/HIP inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 
 commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
   run -p TEXT       one prompt, streamed
-  multistream       run 7-channel Multi-Stream inference with an .imsa adapter (-a PATH -p TEXT)
-  serve             launch interactive 7-channel Multi-Stream WebUI (--adapter PATH --port 8765)
-  persona-serve     launch single-stream Dual-Persona (Eris <-> Ziz) Option B LoRA Chat WebUI
-  persona-check     verify Option B Dual-Persona prefill/decode parity and sample speed
-  batch             high-throughput parallel batch generation (-b N, -p TEXT or --prompts FILE)
   batch-paged       ROCm paged multi-stream batch generation (-b N, -p TEXT or --prompts FILE)
   serve-paged       ROCm paged multi-stream HTTP/SSE server (--port N, -b N)
   pack-ikv          compile a text/file into a BOS-stripped .ikv KV cartridge (-f FILE --out PATH)
   inspect-ikv       inspect header metadata of an .ikv KV cartridge (--ikv PATH)
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
-  bench-batch       parallel batched decode throughput sweep (-b N or -b 1,8,32,64,128,256)
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
-  check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
+  gate              run the 4-prompt quality gate against ref/ baselines
 
 options:
-  -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
-  -a, --adapter PATH  .imsa Multi-Stream adapter file (multistream/serve)
-  --port N          HTTP port for WebUI (serve, default 8765)
-  --ticks N         max ticks for multistream CLI (default 96)
-  --max-kv N        max non-silent KV keys for multistream/serve (default 4096)
-  --silence-penalty F  logit penalty subtracted from <|silence|> (default 0.0)
-  --interrupt TEXT  schedule a mid-stream user_input interrupt (multistream CLI)
-  --interrupt-at T  tick to inject --interrupt (default 14)
-  --peer-kv STR     auto-peer key=val list (e.g. 'code_18=831', multistream CLI)
-  -p, --prompt TEXT prompt text (run/bench/batch/multistream)  -f FILE  read the prompt from a file
-  --prompts FILE    file with one prompt per line (batch / bench-batch independent mode)
-  -b, --batch N     batch size or comma-separated sweep (e.g. -b 256 or -b 1,16,64,128,256)
-  --shared          share prompt prefix KV cache across streams (batch/bench-batch/prof-batch)
-  --independent     give each stream its own independent KV cache (bench-batch/prof-batch)
+  -m, --model PATH  GGUF file (default: /models/Inkling-2-Mini-AD-IQ4_XS.gguf)
+  --port N          HTTP port for serve-paged (default 8090)
+  -p, --prompt TEXT prompt text (run/bench/batch-paged)  -f FILE  read the prompt from a file
+  --prompts FILE    file with one prompt per line (batch-paged independent mode)
+  -b, --batch N     max concurrent streams for batch-paged/serve-paged (1..=4, default 4)
+  --independent     disable prefix sharing across streams (batch-paged/serve-paged)
   -n N              max new tokens (default 2048, bench 128)
   -c, --ctx N       context length (default 16384)
   --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
@@ -63,9 +45,7 @@ options:
                     where z_early is the same position's logits at the end of an early loop pass
                     (default 0.35; 0 = off, 0.25-0.5 recommended)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
-  --kv-disk         keep only half of the K/V cache in memory while generating (fp16 or --kv8); the older half lives
-                    in a temporary file and is read back for every token (slower generation). With INK_PAGED_KV=1 it
-                    tiers the full-attention pages instead of the dense rings
+  --kv-disk         keep only half of the K/V cache in memory while generating (single-stream run/chat)
   --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
   --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
   --swa-replay N    SWA bounded replay window in tokens on --kv-cache-load (default 1024; 0 = exact paste if SWA saved)
@@ -87,24 +67,21 @@ options:
   --qualia PATH     apply a .qualia ternary weight-edit + static residual-bias cartridge at load time (non-destructive)
   --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
   --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
-  --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
+  --cpu-offload     dynamic CPU<->GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
   --out PATH        output path for pack-ikv
   --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
-  --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
-    batch: String, prompts_file: String, shared: bool, independent: bool, max_mem: Option<f64>,
-    adapter: String, adapter_set: bool, port: u16, ticks: usize, max_kv: usize, silence_penalty: f32,
-    interrupt: String, interrupt_at: u32, peer_kv: String, temp_set: bool,
-    eris: String, ziz: String, webui: String, contexts: String, policy: String, subtest: String,
-    kv_bits: u32, topk_pages: usize, loop_cd: f32, loop_cd_pass: usize,
+    batch: String, prompts_file: String, independent: bool,
+    port: u16, temp_set: bool,
+    loop_cd: f32, loop_cd_pass: usize,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
@@ -116,18 +93,12 @@ struct Opts {
 fn parse() -> (String, Opts) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut o = Opts { model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
+    let mut o = Opts { model: DEFAULT_MODEL.into(), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
-                       batch: "64".into(), prompts_file: String::new(), shared: false, independent: false, max_mem: None,
-                       adapter: DEFAULT_ADAPTER.into(), adapter_set: false, port: 8765, ticks: 96, max_kv: 4096, silence_penalty: 0.0,
-                       interrupt: String::new(), interrupt_at: 14, peer_kv: String::new(), temp_set: false,
-                       eris: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/eris/pass3_think/adapter_final.ilora".into(),
-                       ziz: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/runs/zizzyinky/run1/adapter_best.ilora".into(),
-                       webui: "/Users/eris/Documents/Programming/Projects/ErisLLM/inkling2/webui/index.html".into(),
-                       contexts: "/Users/eris/Documents/Programming/Projects/ErisLLM/data/dataset/contexts.json".into(),
-                       policy: "sweep".into(), subtest: "all".into(), kv_bits: 4, topk_pages: 64, loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
+                       batch: "4".into(), prompts_file: String::new(), independent: false,
+                       port: 8090, temp_set: false,
+                       loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
@@ -139,29 +110,12 @@ fn parse() -> (String, Opts) {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
         match a.as_str() {
             "-m" | "--model" => o.model = v(),
-            "-a" | "--adapter" => { o.adapter = v(); o.adapter_set = true; }
-            "--eris" => o.eris = v(),
-            "--ziz" => o.ziz = v(),
-            "--webui" => o.webui = v(),
-            "--contexts" => o.contexts = v(),
-            "--policy" => o.policy = v(),
-            "--subtest" => o.subtest = v(),
-            "--kv-bits" => o.kv_bits = v().parse().expect("kv-bits"),
-            "--topk-pages" => o.topk_pages = v().parse().expect("topk-pages"),
             "--port" => o.port = v().parse().expect("port"),
-            "--ticks" => o.ticks = v().parse().expect("ticks"),
-            "--max-kv" => o.max_kv = v().parse().expect("max-kv"),
-            "--silence-penalty" => o.silence_penalty = v().parse().expect("silence-penalty"),
-            "--interrupt" => o.interrupt = v(),
-            "--interrupt-at" => o.interrupt_at = v().parse().expect("interrupt-at"),
-            "--peer-kv" => o.peer_kv = v(),
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "--prompts" => o.prompts_file = v(),
             "-b" | "--batch" => o.batch = v(),
-            "--shared" => o.shared = true,
             "--independent" => o.independent = true,
-            "--max-mem" => o.max_mem = Some(v().parse().expect("max-mem GiB")),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
@@ -445,7 +399,7 @@ fn run_gate(o: &Opts) {
     let exp1 = std::env::var("INK_GATE_EXP1").unwrap_or_default();
     let exp2 = std::env::var("INK_GATE_EXP2").unwrap_or_default();
     let kv8 = eng.kv8;
-    let paged = std::env::var("INK_PAGED_KV").is_ok();
+    let paged = engine::env_flag("INK_PAGED_KV");
     let prompts: [(&str, usize, &str); 2] = [
         ("Say hello in French.", 24, &exp1),
         ("The capital of France is", 16, &exp2),
@@ -616,7 +570,6 @@ fn kld(o: &Opts) {
     let nv = eng.n_vocab;
     let chunk = eng.chunk;
     let writing = !o.reference.is_empty() && !std::path::Path::new(&format!("{}.kld", o.reference)).exists();
-    let comparing = !writing;
     let mut refrd: Option<std::io::BufReader<std::fs::File>> = None;
     let mut refw: Option<std::io::BufWriter<std::fs::File>> = None;
     if writing {
@@ -790,7 +743,6 @@ fn prof_pf(o: &Opts) {
         println!("using prompt ({} tokens)", pt.len());
         eng.set_tokens(0, &pt);
     }
-    eng.tail.set(false);      // profile full layers (the MoE classes re-use the routing of the last layer)
     let t = eng.chunk;
     let p0 = o.n.min(o.ctx - t);
     // fill the cache up to p0 so attention sees a realistic context
@@ -807,9 +759,6 @@ fn prof_pf(o: &Opts) {
     let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
     let base = med((0..5).map(|_| once(0)).collect());
     println!("prefill chunk of {t} tokens at p0={p0}: {base:.1} ms ({:.0} tok/s)", t as f64 / base * 1e3);
-    { let tl = eng.moe_tiles(); let s: u32 = tl.iter().flatten().sum();
-      println!("  last-layer MoE tiles: {} of 8 simdgroups, {} of 4; assignments {s}, 16-token slots used {}", tl[0].len(), tl[1].len(),
-               tl.iter().flatten().map(|&c| c.div_ceil(16)).sum::<u32>() * 16); }
     // isolation: run only one class (buffers keep realistic contents, incl. MoE routing, from the full pass)
     let mut tot = 0.0;
     for (c, name) in engine::CLS_NAMES.iter().enumerate() {
@@ -1252,18 +1201,10 @@ fn main() {
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
             println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 32, 1), 128));
         }
-        "kgemm" => {
-            let eng = Engine::load(&o.model, 4096);
-            const T: usize = 512;             // tokens per measurement
-            for (n, bm, bn) in [("kgs_64_128_8", 64, 128), ("kgs_64_64_4", 64, 64), ("kgs_64_32_4", 64, 32), ("kgs_64_96_6", 64, 96), ("kgs_64_112_7", 64, 112), ("kgs_64_192_12", 64, 192), ("kgs_64_256_16", 64, 256), ("kgb_64_128_8", 64, 128), ("kgb_64_64_4", 64, 64), ("kg_iso0_3", 64, 64), ("kg_iso2_3", 64, 64)] {
-                println!("{n:>16}: {:5.1} TFLOPs", eng.kbench_gemm(n, bm, bn, T));
-            }
-        }
         "kmoepfq" => {
             // the quantized expert GEMMs alone, on the real routing of the prompt's last layer
             let eng = Engine::load(&o.model, o.ctx);
             eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);
-            eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
             let pt = tk.encode(&first_turn(&o, &o.prompt), true);
             let t = pt.len().min(eng.chunk);
@@ -1278,30 +1219,6 @@ fn main() {
             println!("T={t}: gate/up ({kg}) {gu:6.1} ms ({:.2} TMAC/s), down ({kn}) {dn:6.1} ms ({:.2} TMAC/s)",
                      mac * 2.0 / gu / 1e9, mac / dn / 1e9);
         }
-        "kmoepf" => {
-            // MoE GEMM kernels alone, on the real routing of the prompt's last layer
-            let eng = Engine::load(&o.model, o.ctx);
-            eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
-            eng.tail.set(false);
-            let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
-            let t = pt.len().min(eng.chunk);
-            eng.reset();
-            eng.set_tokens(0, &pt);
-            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
-            let tl = eng.moe_tiles();
-            let (gu, dn) = eng.kbench_moe_pf(t);
-            println!("T={t}: tiles {} x8sg {} x4sg | gate/up {gu:.1} TFLOPs, down {dn:.1} TFLOPs (real flops)", tl[0].len(), tl[1].len());
-        }
-        "ksg" => {
-            // per-simdgroup tile ops: cost of a tile vs threadgroup size and number of simdgroups that have tokens
-            let eng = Engine::load(&o.model, 4096);
-            for (name, nsg, nact) in [("kgsg_8", 8, 8), ("kgsgf0_8", 8, 8), ("kgsgf0_8", 8, 6), ("kgsgf0_8", 8, 4), ("kgsgf0_8", 8, 2), ("kgsg_4", 4, 4),
-                                      ("kgsgf0_4", 4, 4), ("kgsgf0_4", 4, 2), ("kgsgf0_4", 4, 1), ("kgsg_16", 16, 16), ("kgsgf0_16", 16, 16)] {
-                let tf = eng.kbench_sgn(name, nsg, nact, 3840);
-                println!("{name:>10} {nsg:2} simdgroups, {nact:2} with tokens: {tf:5.1} TFLOPs -> tile cost {:.2}", (16 * nact) as f64 / tf);
-            }
-        }
         "qclip" => {
             // dev: are any key dimensions unused by all three query heads of their group?
             let eng = Engine::load(&o.model, 64);
@@ -1315,67 +1232,8 @@ fn main() {
                     l.swa as u8, eff[0], eff[51], eff[256], eff[512], eff[1023]);
             }
         }
-        "lazytest" => println!("lazytest is a Metal-only experiment (no-copy buffer page commit); not part of the ROCm port"),
-        "kvprune" => {
-            // dev: what does evicting far keys of the full-attention layers cost? Prefill the prompt, decode -n tokens with the
-            // whole cache (the reference), then decode the same tokens again with only a share of the far keys kept.
-            let eng = Engine::load(&o.model, o.ctx);
-            set_loop_cd(&eng, &o);
-            eng.tail.set(false);
-            let tk = Tokenizer::load(&eng.g);
-            let pt = tk.encode(&first_turn(&o, &o.prompt), true);
-            let (n, d) = (pt.len(), if o.n_set { o.n } else { 48 });
-            eng.reset(); eng.reserve(n + d + 1, false); eng.ensure_batch(n.min(eng.chunk)); eng.qcap_alloc(n);
-            eng.set_tokens(0, &pt);
-            let mut p0 = 0;
-            while p0 < n { let t = (n - p0).min(eng.chunk); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, p0, t, p0 + t == n, false); cb.commit(); cb.waitUntilCompleted(); p0 += t; }
-            let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
-            let first = am(eng.logits()) as u32;
-            let snap = eng.snapshot();
-            let run = |toks: Option<&[u32]>| -> (Vec<u32>, Vec<Vec<f32>>, f64) {
-                eng.restore(&snap);
-                let (mut tok, mut ts, mut lgs) = (first, Vec::new(), Vec::new());
-                let t0 = std::time::Instant::now();
-                for i in 0..d {
-                    if let Some(tt) = toks { tok = tt[i]; }
-                    eng.set_tokens(n + i, &[tok]);
-                    let cb = eng.gpu.cmd(); eng.encode_step(&cb, n + i, true, false); cb.commit(); cb.waitUntilCompleted();
-                    let lg: Vec<f32> = eng.logits().iter().map(|&x| softcap(x, eng.softcap)).collect();
-                    ts.push(tok); tok = am(&lg) as u32; lgs.push(lg);
-                }
-                (ts, lgs, t0.elapsed().as_secs_f64() * 1e3 / d as f64)
-            };
-            let (toks, refl, ms0) = run(None);
-            let (_, again, _) = run(Some(&toks));
-            let same = refl.iter().zip(&again).all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
-            println!("{n} prompt tokens, {d} decode steps, {ms0:.2} ms per step with the whole cache (rerun bit-identical: {same})");
-            let full_mib = |keys: usize| (8 * keys * 4096) as f64 / 1048576.0;
-            let lse = |v: &[f32]| { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() };
-            // eviction sweep over score modes and keep fractions of the far keys
-            const NQ: usize = 192;
-            const KEEP: &str = "1.0,0.5,0.25,0.125,0.0";
-            const MODE: &str = "sum";
-            let keeps = KEEP;
-            for mode in MODE.split(',') { for sum in [false, true] { for keep in keeps.split(',').map(|k| k.parse::<f64>().unwrap()) {
-                let t0 = std::time::Instant::now();
-                let (far, kept) = eng.prune_build(n, keep, sum, NQ, mode);
-                let tb = t0.elapsed().as_secs_f64();
-                let (_, lg, ms) = run(Some(&toks));
-                let (mut agree, mut worst, mut mean) = (0, 0f32, 0f32);
-                for (a, r) in lg.iter().zip(&refl) {
-                    let (l1, l2) = (lse(a), lse(r));
-                    let kl: f32 = r.iter().zip(a).map(|(b, a)| { let pb = (b - l2).exp(); pb * ((b - l2) - (a - l1)) }).sum();
-                    if am(a) == am(r) { agree += 1; }
-                    worst = worst.max(kl); mean += kl / d as f32;
-                }
-                println!("score {mode:3} keep {:5.1}% of {far} far keys{}: full-attention cache {:.0} -> {:.0} MiB | argmax {agree}/{d}  KL mean {mean:.5} worst {worst:.5} | {ms:.2} ms/step (selection {tb:.1} s)",
-                         keep * 100.0, if sum { " + summary key" } else { "              " }, full_mib(n + d), full_mib(kept + sum as usize + 1024 + d));
-            } } }
-            *eng.prune.borrow_mut() = None;
-        }
         "kvscreen" => {
             let eng = Engine::load(&o.model, o.ctx);
-            eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
             let pt = tk.encode(&first_turn(&o, &o.prompt), true);
             let n = pt.len().min(eng.chunk);
@@ -1401,470 +1259,21 @@ fn main() {
             println!("{} tokens: sliding-window payload {:.1} MiB, full-attention payload {:.1} MiB ({} bytes per K or V row)",
                      pt.len(), swa.len() as f64 / 1048576.0, full.len() as f64 / 1048576.0, engine::HD * if eng.kv8 { 1 } else { 2 });
         }
-        "kpeak" => {
-            let eng = Engine::load(&o.model, 4096);
-            for (n, nsg) in [("kgpeak_8_0", 8), ("kgpeak_8_576", 8), ("kgpeak_8_128", 8), ("kgpeak_8_32", 8), ("kgpeak_4_0", 4), ("kgpeak_1_0", 1)] {
-                println!("{n:>13}: {:5.1} TFLOPs", eng.kbench_peak(n, nsg, 1024));
-            }
-        }
-        "kmode" => {
-            let eng = Engine::load(&o.model, 4096);
-            for n in ["kgmode_0_0", "kgmode_1_0", "kgmode_0_1", "kgmode_1_1"] {
-                let (tf, rel, mx) = eng.kbench_mode(n, 1024);
-                println!("{n}: {tf:5.1} TFLOPs   relative RMS error {rel:.2e}   max error / output RMS {mx:.2e}");
-            }
-        }
-        "kbatch" => { let eng = Engine::load(&o.model, 4096); eng.kbench_batch_probe(); }
-        "bw" => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
-        "kbench" => {
-            let eng = Engine::load(&o.model, 4096);
-            for (n, nr, nsg) in [("k_moe_down", 2, 2), ("kd_dev_1_2", 1, 2), ("kd_dev_1_4", 1, 4), ("kd_dev_1_8", 1, 8), ("kd_dev_2_2", 2, 2),
-                                 ("kd_dev_2_4", 2, 4), ("kd_dev_2_8", 2, 8), ("kd_dev_4_4", 4, 4), ("kd_tg_2_8", 2, 8)] {
-                println!("{n:>14}: all {:6.1} GB/s | Q8_0 {:6.1} | Q5_0 {:6.1}", eng.kbench_down(n, nr * nsg, 32 * nsg, 0),
-                         eng.kbench_down(n, nr * nsg, 32 * nsg, 8), eng.kbench_down(n, nr * nsg, 32 * nsg, 6));
-            }
-        }
         "info" => { let eng = Engine::load(&o.model, o.ctx); eng.info(); }
         "gate" => run_gate(&o),
         "run" => run(&o),
         "chat" => chat(&o),
-        "multistream" => run_multistream(&o),
-        "serve" => run_serve(&o),
-        "persona-serve" => persona::run_persona_serve(&o.model, &o.eris, &o.ziz, &o.webui, &o.contexts, o.port, o.ctx),
-        "persona-check" => persona::run_persona_check(&o.model, &o.eris, &o.ziz, o.ctx),
         "bench" => bench(&o),
-        "batch" => run_batch(&o),
         "batch-paged" => run_batch_paged(&o),
         "serve-paged" => run_serve_paged_cli(&o),
         "pack-ikv" => run_pack_ikv(&o),
         "inspect-ikv" => run_inspect_ikv(&o),
-        "bench-batch" => bench_batch(&o),
-        "check-batch" => check_batch(&o),
-        "prof-batch" => prof_batch(&o),
-        "bench-offload" => {
-            let eng = Engine::load(&o.model, o.ctx);
-            offload::run_bench_offload(&eng, &o.policy, o.max_mem);
-        }
-        "kv-probe" => {
-            let eng = Engine::load(&o.model, o.ctx);
-            let tk = Tokenizer::load(&eng.g);
-            let d = if o.n_set { o.n } else { 24 };
-            kv_probe::run_kv_probe(&eng, &tk, &o.prompt, d, &o.subtest);
-        }
-        "bench-moe-opt" => {
-            let eng = Engine::load(&o.model, o.ctx);
-            let batches: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch")).collect();
-            kv256k::run_bench_moe_opt(&eng, &batches, o.max_mem);
-        }
-        "bench-256k" => {
-            let ctx = o.ctx.max(262144);
-            let eng = Engine::load(&o.model, ctx);
-            let tk = Tokenizer::load(&eng.g);
-            let n_inst: usize = o.batch.split(',').next().unwrap().parse().unwrap_or(64);
-            kv256k::run_bench_256k(&eng, &tk, n_inst, ctx, o.topk_pages, o.kv_bits, o.max_mem);
-        }
-        "needle-10m" => {
-            let eng = Engine::load(&o.model, 8192);
-            let tk = Tokenizer::load(&eng.g);
-            let eff: f32 = effort_str(&o.effort).parse().unwrap_or(0.0);
-            kv256k::run_needle_1m_10m(&eng, &tk, o.topk_pages, eff, &o.subtest);
-        }
-        "kv-share-probe" => {
-            let eng = Engine::load(&o.model, o.ctx);
-            let tk = Tokenizer::load(&eng.g);
-            let steps = if o.n_set { o.n } else { 32 };
-            kv_share::run_kv_share_probe(&eng, &tk, steps);
-        }
         _ => println!("{USAGE}"),
     }
 }
 
-fn run_batch(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.loop_cd.set(0.0);
-    let tk = Tokenizer::load(&eng.g);
-    let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
-    let n = if o.n_set { o.n } else { 256 };
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let sample = if o.temp <= 0.0 { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
-    let need_slice = sample.is_some();
-    let (results, stats) = if !o.prompts_file.is_empty() {
-        let lines: Vec<String> = std::fs::read_to_string(&o.prompts_file).expect("read prompts file")
-            .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        let prompts: Vec<Vec<u32>> = lines.iter().map(|p| {
-            let text = if o.raw { p.clone() } else { first_turn(o, p) };
-            tk.encode(&text, true)
-        }).collect();
-        let max_p = prompts.iter().map(|p| p.len()).max().unwrap_or(64);
-        let init_full = b.min(prompts.len()) * (max_p + n).div_ceil(batch::KV_BLK);
-        let init_swa = b.min(prompts.len()) * (max_p + n).div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS);
-        let mut be = BatchEngine::try_new(&eng, b.min(prompts.len()), o.ctx, init_swa, init_full, need_slice, max_mem)
-            .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
-        be.generate_independent(&prompts, n, sample, tk.eos, true)
-    } else {
-        let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-        let toks = tk.encode(&text, true);
-        let init_full = b * n.div_ceil(batch::KV_BLK);
-        let init_swa = b * n.div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS);
-        let mut be = BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem)
-            .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
-        be.generate_shared(&toks, b, n, sample, tk.eos, true)
-    };
-    if !o.quiet {
-        let mut out = std::io::stdout();
-        for (i, seq) in results.iter().enumerate() {
-            println!("=== [{i}] ({} tokens) ===", seq.len());
-            let mut r = Renderer::new(!o.hide_thinking, o.raw);
-            for &t in seq { if t == tk.eos { break; } r.push(&tk, t, &mut out); }
-            r.end(&mut out);
-            println!();
-        }
-    }
-    eprintln!(
-        "[inkling batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
-        results.len(), stats.peak_batch,
-        stats.prompt_tokens, stats.prompt_tokens as f64 / stats.prompt_time.as_secs_f64().max(1e-9), stats.prompt_time.as_secs_f64() * 1e3,
-        stats.gen_tokens, stats.decode_steps,
-        stats.gen_tokens as f64 / stats.gen_time.as_secs_f64().max(1e-9),
-        (stats.gen_tokens as f64 / stats.gen_time.as_secs_f64().max(1e-9)) / stats.peak_batch.max(1) as f64,
-        stats.gen_time.as_secs_f64() * 1e3 / stats.decode_steps.max(1) as f64,
-        stats.kv_bytes as f64 / 1048576.0, stats.cs_bytes as f64 / 1048576.0, stats.act_bytes as f64 / 1048576.0,
-        max_mem as f64 / (1u64 << 30) as f64,
-    );
-}
-
-fn bench_batch(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.loop_cd.set(0.0);
-    let tk = Tokenizer::load(&eng.g);
-    let n = if o.n_set { o.n } else { 64 };
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let base_toks = tk.encode(&text, true);
-    let sizes: Vec<usize> = o.batch.split(',').map(|s| s.trim().parse().expect("batch size")).collect();
-    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") { None } else { Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed }) };
-    let need_slice = sample.is_some();
-    let shared_mode = !o.independent;
-    println!("bench-batch: prompt {} tok, gen {} tok/stream, mode={}, kv={}, sampling={}, mem_cap={:.2} GiB",
-             base_toks.len(), n,
-             if shared_mode { "shared-prefix" } else { "independent" },
-             if eng.kv8 { "kv8" } else { "fp16" },
-             if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
-             max_mem as f64 / (1u64 << 30) as f64);
-    for &b in &sizes {
-        let p_len = base_toks.len();
-        let (init_swa, init_full) = if shared_mode {
-            let pf = n.div_ceil(batch::KV_BLK);
-            (b * pf.min(batch::SWA_RING_BLKS), b * pf)
-        } else {
-            let pf = (p_len + n).div_ceil(batch::KV_BLK);
-            (b * pf.min(batch::SWA_RING_BLKS), b * pf)
-        };
-        let mut be = match BatchEngine::try_new(&eng, b, o.ctx, init_swa, init_full, need_slice, max_mem) {
-            Ok(be) => be,
-            Err(err) => { println!("  B={b:4} | SKIPPED ({err})"); continue; }
-        };
-        let (_, stats) = if shared_mode {
-            be.generate_shared(&base_toks, b, n, sample, tk.eos, false)
-        } else {
-            // Create B slightly distinct prompts of the same length so routing diverges realistically
-            let prompts: Vec<Vec<u32>> = (0..b).map(|i| {
-                let mut v = base_toks.clone();
-                let vl = v.len();
-                if vl > 4 { v[vl - 2] = 1000 + ((i * 7919) % 50000) as u32; }
-                v
-            }).collect();
-            be.generate_independent(&prompts, n, sample, tk.eos, false)
-        };
-        let agg = stats.gen_tokens as f64 / stats.gen_time.as_secs_f64();
-        let per = agg / b as f64;
-        let ms_step = stats.gen_time.as_secs_f64() * 1e3 / stats.decode_steps.max(1) as f64;
-        let pf_tps = stats.prompt_tokens as f64 / stats.prompt_time.as_secs_f64().max(1e-9);
-        println!("  B={b:4} | prefill {:6} tok @ {:7.1} tok/s ({:6.1} ms) | decode {:6} tok: {:7.1} ms ({:6.2} ms/step) -> {:7.1} tok/s ({:5.2}/seq) | KV {:5.0} + CS {:4.0} + Act {:3.0} MiB",
-                 stats.prompt_tokens, pf_tps, stats.prompt_time.as_secs_f64() * 1e3,
-                 stats.gen_tokens, stats.gen_time.as_secs_f64() * 1e3, ms_step, agg, per,
-                 stats.kv_bytes as f64 / 1048576.0, stats.cs_bytes as f64 / 1048576.0, stats.act_bytes as f64 / 1048576.0);
-        drop(be);
-    }
-}
-
-fn check_batch(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.loop_cd.set(0.0);
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
-    let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
-    let nv = eng.n_vocab;
-    let reflog: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let first_ref = toks.len() - reflog.len() / nv;
-    let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
-    let lse = |v: &[f32]| { let m = v.iter().cloned().fold(f32::MIN, f32::max); m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln() };
-
-    let b_test: usize = o.batch.split(',').next().unwrap().parse().unwrap_or(8).max(4);
-    if toks.len() <= 200 {
-        println!("=== check-batch Test 1: Independent paged decode (B={b_test}, checking stream 0 & stream {}) ===", b_test - 1);
-        let init_p = b_test * toks.len().div_ceil(batch::KV_BLK) + 16;
-        let mut be = BatchEngine::try_new(&eng, b_test, o.ctx, init_p.min(b_test * batch::SWA_RING_BLKS + 16), init_p, true, max_mem).unwrap();
-        let mut seqs = be.make_seq_slots(b_test, false);
-        let (mut agree0, mut agree_last, mut worst_kl, mut worst_pos) = (0usize, 0usize, 0f32, 0usize);
-        for pos in 0..toks.len() {
-            for (b, s) in seqs.iter_mut().enumerate() {
-                s.next_tok = if b == 0 || b == b_test - 1 { toks[pos] } else { 1000 + ((b * 997 + pos * 31) % 30000) as u32 };
-            }
-            let lgs = be.step_logits(&mut seqs);
-            if pos < first_ref { continue; }
-            let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
-            let l2 = lse(r);
-            for &(si, tag) in &[(0usize, 0usize), (b_test - 1, 1usize)] {
-                let lg: Vec<f32> = lgs[si].iter().map(|&x| softcap(x, eng.softcap)).collect();
-                let (a1, a2) = (am(&lg), am(r));
-                let l1 = lse(&lg);
-                let kl: f32 = r.iter().zip(&lg).map(|(b, a)| { let pb = (b - l2).exp(); pb * ((b - l2) - (a - l1)) }).sum();
-                if tag == 0 && a1 == a2 { agree0 += 1; }
-                if tag == 1 && a1 == a2 { agree_last += 1; }
-                if kl > worst_kl { worst_kl = kl; worst_pos = pos; }
-            }
-        }
-        let nchk = toks.len() - first_ref;
-        println!("  stream 0 argmax {agree0}/{nchk}, stream {} argmax {agree_last}/{nchk}, worst KL {worst_kl:.6} (at pos {worst_pos})", b_test - 1);
-    } else {
-        println!("=== check-batch Test 1: skipped step-by-step ({} toks > 200); covered by Tests 2 & 3 ===", toks.len());
-    }
-
-    let p_len_t2 = if first_ref > 0 { first_ref } else { toks.len() / 2 };
-    println!("=== check-batch Test 2: Shared-prefix cascade attention (prefix={p_len_t2}, B={b_test}) ===");
-    {
-        let rem = toks.len() - p_len_t2;
-        let init_p = b_test * rem.div_ceil(batch::KV_BLK) + 16;
-        let mut be = BatchEngine::try_new(&eng, b_test, o.ctx, init_p.min(b_test * batch::SWA_RING_BLKS + 16), init_p, true, max_mem).unwrap();
-        be.set_prefix(&toks[..p_len_t2]);
-        let mut seqs = be.make_seq_slots(b_test, true);
-        let (mut agree, mut worst_kl, mut worst_pos, mut nchk) = (0usize, 0f32, 0usize, 0usize);
-        for pos in p_len_t2..toks.len() {
-            for (b, s) in seqs.iter_mut().enumerate() {
-                s.next_tok = if b == 0 { toks[pos] } else { 2000 + ((b * 733 + pos * 17) % 30000) as u32 };
-            }
-            let lgs = be.step_logits(&mut seqs);
-            if pos < first_ref { continue; }
-            let r = &reflog[(pos - first_ref) * nv..(pos - first_ref + 1) * nv];
-            let lg: Vec<f32> = lgs[0].iter().map(|&x| softcap(x, eng.softcap)).collect();
-            let (a1, a2) = (am(&lg), am(r));
-            let (l1, l2) = (lse(&lg), lse(r));
-            let kl: f32 = r.iter().zip(&lg).map(|(b, a)| { let pb = (b - l2).exp(); pb * ((b - l2) - (a - l1)) }).sum();
-            if a1 == a2 { agree += 1; }
-            if kl > worst_kl { worst_kl = kl; worst_pos = pos; }
-            nchk += 1;
-        }
-        println!("  shared-prefix cascade argmax {agree}/{nchk}, worst KL {worst_kl:.6} (at pos {worst_pos})");
-    }
-
-    println!("=== check-batch Test 3: Packed multi-prompt prefill + decode (B={b_test}) ===");
-    {
-        let p_len = (toks.len() - 1).max(1);
-        let pf = toks.len().div_ceil(batch::KV_BLK);
-        let mut be = BatchEngine::try_new(&eng, b_test, o.ctx, b_test * pf.min(batch::SWA_RING_BLKS) + 32, b_test * pf + 32, true, max_mem).unwrap();
-        let mut alt_prompts: Vec<Vec<u32>> = Vec::with_capacity(b_test);
-        for b in 0..b_test {
-            if b == 0 || b == b_test - 1 { alt_prompts.push(toks[..p_len].to_vec()); }
-            else { alt_prompts.push((0..((p_len / 2).min(256) + b * 3).max(5)).map(|i| 1500 + ((b * 101 + i * 29) % 20000) as u32).collect()); }
-        }
-        let items: Vec<(usize, &[u32], usize)> = alt_prompts.iter().enumerate().map(|(i, v)| (i, v.as_slice(), 4)).collect();
-        let (mut seqs, _, _) = be.prefill_packed(&items, None);
-        let r_pre = &reflog[(p_len - 1 - first_ref) * nv..(p_len - first_ref) * nv];
-        let ref_tok_pre = am(r_pre) as u32;
-        println!("  packed prefill next_tok: stream 0 = {} (ref {}), stream {} = {} (ref {})",
-                 seqs[0].next_tok, ref_tok_pre, b_test - 1, seqs[b_test - 1].next_tok, ref_tok_pre);
-        seqs[0].next_tok = toks[p_len];
-        seqs[b_test - 1].next_tok = toks[p_len];
-        let lgs = be.step_logits(&mut seqs);
-        let r = &reflog[(p_len - first_ref) * nv..(p_len + 1 - first_ref) * nv];
-        let l2 = lse(r);
-        for &si in &[0usize, b_test - 1] {
-            let lg: Vec<f32> = lgs[si].iter().map(|&x| softcap(x, eng.softcap)).collect();
-            let (a1, a2) = (am(&lg), am(r));
-            let l1 = lse(&lg);
-            let kl: f32 = r.iter().zip(&lg).map(|(b, a)| { let pb = (b - l2).exp(); pb * ((b - l2) - (a - l1)) }).sum();
-            println!("  after packed prefill, decode step stream {si}: argmax {a1} ref {a2} {} KL {kl:.6}", if a1 == a2 { "OK" } else { "XX" });
-        }
-    }
-
-    println!("=== check-batch Test 4: Fused register-argmax & GPU top-k/top-p sampler (B={b_test}) ===");
-    {
-        let p_len = p_len_t2.min(toks.len() - 1);
-        let mut be = BatchEngine::try_new(&eng, b_test, o.ctx, b_test * 2 + 16, b_test * 2 + 16, true, max_mem).unwrap();
-        be.set_prefix(&toks[..p_len]);
-        // Compare step_tokens(None) vs step_logits argmax on the exact same state
-        let mut s_ref = be.make_seq_slots(b_test, true);
-        for (b, s) in s_ref.iter_mut().enumerate() { s.next_tok = if b == 0 { toks[p_len] } else { 3000 + (b * 137) as u32 }; }
-        let lgs = be.step_logits(&mut s_ref);
-        let ref_am: Vec<u32> = lgs.iter().map(|v| am(v) as u32).collect();
-        drop(be);
-
-        let mut be2 = BatchEngine::try_new(&eng, b_test, o.ctx, b_test * 2 + 16, b_test * 2 + 16, true, max_mem).unwrap();
-        be2.set_prefix(&toks[..p_len]);
-        let mut s_am = be2.make_seq_slots(b_test, true);
-        for (b, s) in s_am.iter_mut().enumerate() { s.next_tok = if b == 0 { toks[p_len] } else { 3000 + (b * 137) as u32 }; }
-        let fused_am = be2.step_tokens(&mut s_am, None);
-        let match_am = fused_am.iter().zip(&ref_am).filter(|(a, b)| a == b).count();
-        println!("  fused k_lmhead_argmax exact match: {match_am}/{b_test} (stream 0: {} vs {})", fused_am[0], ref_am[0]);
-
-        let sc = SampleCfg { temp: 1.0, top_k: 64, top_p: 0.95, seed: 42 };
-        let sampled = be2.step_tokens(&mut s_am, Some(sc));
-        let in_range = sampled.iter().all(|&t| (t as usize) < nv);
-        let mut uniq = sampled.clone(); uniq.sort(); uniq.dedup();
-        println!("  GPU top-k/top-p sampler: all in [0..{nv}) = {in_range}, unique tokens = {}/{b_test} {:?}", uniq.len(), &sampled[..b_test.min(8)]);
-    }
-}
-
-fn prof_batch(o: &Opts) {
-    let eng = Engine::load(&o.model, o.ctx);
-    eng.loop_cd.set(0.0);
-    let b: usize = o.batch.split(',').next().unwrap().parse().expect("batch size");
-    let ctx_pos = if o.n_set { o.n } else { 256 };
-    let shared = o.shared || !o.independent;
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.max_mem);
-    let sample = if std::env::args().any(|a| a == "--temp") && o.temp > 0.0 {
-        Some(SampleCfg { temp: o.temp, top_k: o.top_k, top_p: o.top_p, seed: o.seed })
-    } else { None };
-    let suf_pos = if shared { 16usize } else { ctx_pos.max(16) };
-    let pages_full = b * (suf_pos + 1).div_ceil(batch::KV_BLK) + 16;
-    let pages_swa = b * (suf_pos + 1).div_ceil(batch::KV_BLK).min(batch::SWA_RING_BLKS) + 16;
-    let mut be = BatchEngine::try_new(&eng, b, o.ctx, pages_swa, pages_full, sample.is_some(), max_mem)
-        .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1) });
-    be.profile_decode(b, ctx_pos, shared, sample);
-}
-
-fn run_multistream(o: &Opts) {
-    let eng = Engine::load(&o.model, 64);
-    let tk = Tokenizer::load(&eng.g);
-    let adapter = MsAdapter::load(&eng, &o.adapter).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    });
-    let sil = adapter.silence_id;
-    let eom = adapter.eom_id;
-    let nf = adapter.native_framing;
-    let pre = adapter.preamble.clone();
-    let mut ms = MsEngine::new(&eng, adapter, o.max_kv);
-    if nf && !pre.is_empty() {
-        ms.warm_preamble(&tk.encode(&pre, true));
-    }
-    let temp = if o.temp_set { o.temp } else { 0.0 };
-    let mut sampler = MsSamplerCfg::new(temp, o.top_k, o.top_p, o.silence_penalty, o.seed);
-
-    let enc_u = |s: &str| -> Vec<u32> {
-        let mut v = if nf {
-            tk.encode(&format!("<|message_user|><|content_text|>{s}"), true)
-        } else {
-            tk.encode(s, true)
-        };
-        v.push(eom);
-        v
-    };
-
-    let mut q: [VecDeque<u32>; 3] = [VecDeque::new(), VecDeque::new(), VecDeque::new()];
-    for t in enc_u(&o.prompt) { q[CH_USER_IN].push_back(t); }
-
-    let mut int_toks: Option<Vec<u32>> = if !o.interrupt.is_empty() {
-        Some(enc_u(&o.interrupt))
-    } else {
-        None
-    };
-
-    let mut peer_scheduled: Option<(u32, Vec<u32>)> = None;
-    let mut peer_buf: Vec<u32> = Vec::new();
-    let mut out_toks: [Vec<u32>; 4] = Default::default();
-    let mut idle_ticks = 0usize;
-    let mut total_ms = 0.0f64;
-    let mut ran_ticks = 0usize;
-
-    for tick in 0..o.ticks as u32 {
-        if tick == o.interrupt_at {
-            if let Some(vt) = int_toks.take() {
-                for t in vt { q[CH_USER_IN].push_back(t); }
-            }
-        }
-        if let Some((at, _)) = &peer_scheduled {
-            if tick >= *at {
-                let (_, vt) = peer_scheduled.take().unwrap();
-                for t in vt { q[CH_AGENT_IN].push_back(t); }
-            }
-        }
-        let inputs = [q[0].pop_front(), q[1].pop_front(), q[2].pop_front()];
-        let res = ms.step_tick(inputs, &mut sampler);
-        total_ms += res.elapsed_ms;
-        ran_ticks += 1;
-
-        for i in 0..4 {
-            if res.emitted[i] != sil {
-                out_toks[i].push(res.emitted[i]);
-            }
-        }
-        // Optional auto-peer response for CLI testing
-        if !o.peer_kv.is_empty() && res.emitted[2] != sil {
-            if res.emitted[2] == eom {
-                let req_bytes: Vec<u8> = peer_buf.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
-                let req = String::from_utf8_lossy(&req_bytes).to_ascii_lowercase();
-                let mut reply = String::new();
-                for pair in o.peer_kv.split(',') {
-                    if let Some((k, v)) = pair.trim().split_once('=') {
-                        if req.contains(&k.trim().to_ascii_lowercase()) {
-                            reply = format!("{}={}", k.trim(), v.trim());
-                            break;
-                        }
-                    }
-                }
-                if reply.is_empty() { reply = o.peer_kv.split(',').next().unwrap_or("ok").trim().to_string(); }
-                let mut rt = tk.encode(&reply, true);
-                rt.push(eom);
-                peer_scheduled = Some((tick + 6, rt));
-                peer_buf.clear();
-            } else {
-                peer_buf.push(res.emitted[2]);
-            }
-        }
-
-        let any_act = inputs.iter().any(|x| x.is_some()) || res.emitted.iter().any(|&t| t != sil);
-        if any_act || q.iter().any(|x| !x.is_empty()) || int_toks.is_some() || peer_scheduled.is_some() {
-            idle_ticks = 0;
-        } else {
-            idle_ticks += 1;
-            if idle_ticks >= 8 { break; }
-        }
-    }
-
-    let names = ["thinking", "user_output", "agent_msg_output", "tool_calls"];
-    for i in 0..4 {
-        let bytes: Vec<u8> = out_toks[i].iter().flat_map(|&t| tk.decode_bytes(t)).collect();
-        let text = String::from_utf8_lossy(&bytes);
-        println!("[{:16}] ({:3} tok): {}", names[i], out_toks[i].len(), text);
-    }
-    let avg_ms = total_ms / ran_ticks.max(1) as f64;
-    eprintln!(
-        "[multistream] {} ticks @ {:.1} ticks/s ({:.1} ms/tick) | non-silent KV {} | GPU working {:.1} MiB",
-        ran_ticks,
-        1000.0 / avg_ms.max(0.01),
-        avg_ms,
-        ms.kv_ticks.len(),
-        ms.mem_bytes() as f64 / (1 << 20) as f64
-    );
-}
-
-fn run_serve(o: &Opts) {
-    let eng = Engine::load(&o.model, 64);
-    let tk = Tokenizer::load(&eng.g);
-    let temp = if o.temp_set { o.temp } else { 0.4 };
-    let path = if std::path::Path::new(&o.adapter).exists() {
-        o.adapter.as_str()
-    } else {
-        "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/sft_adapter_v3_best.imsa"
-    };
-    webui::run_server(&eng, tk, path, o.port, o.max_kv, temp, o.seed);
-}
-
 fn paged_batch_size(o: &Opts) -> usize {
     let raw = o.batch.split(',').next().unwrap_or("4").parse::<usize>().unwrap_or(4);
-    // Default Opts.batch is "64" (for Metal batch); clamp cleanly to ROCm MVB_NT (4).
     let clamped = raw.clamp(1, engine::MVB_NT);
     if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_NT {
         eprintln!("[inkling] batch-paged/serve-paged: clamping -b {raw} to max_batch={clamped}");
@@ -1872,7 +1281,15 @@ fn paged_batch_size(o: &Opts) -> usize {
     clamped
 }
 
+fn reject_kv_disk_in_paged(cmd: &str) {
+    if engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("error: --kv-disk is not supported with {cmd} (use --host-cache-mib for Host-RAM KV spill)");
+        std::process::exit(2);
+    }
+}
+
 fn run_batch_paged(o: &Opts) {
+    reject_kv_disk_in_paged("batch-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
@@ -1972,6 +1389,7 @@ fn run_batch_paged(o: &Opts) {
 }
 
 fn run_serve_paged_cli(o: &Opts) {
+    reject_kv_disk_in_paged("serve-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);

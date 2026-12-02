@@ -1,0 +1,1110 @@
+//! Chunked single-stream and packed multi-sequence paged prefill.
+
+use super::*;
+
+impl Engine {
+    // ======================================================================== batched prefill
+    pub(super) fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        if self.skip.get() & (1 << cls) != 0 { return; }
+        // dense segments go to the int8 consumer (k_gemm_qx) by default, or to the fdot2 fp16 consumer
+        // (k_gemm_p) with INK_PF_F16=1, and to the legacy 64-row FMA consumer (k_gemm) with
+        // INK_PF_LEGACY=1; the expert GEMMs pick their own kernel in `layer_b`
+        if self.pf_f16 || self.pf_legacy { self.gemm_f16(e, cls, segs, t); }
+        else { self.gemm_i8(e, cls, segs, t); }
+    }
+
+    /// One int8 GEMM per group of segments that share a (input, K): the group's f32 input rows are
+    /// quantised once by k_quant8 into the xq slab, then k_gemm_qx dots them against the int8 weights.
+    /// A call that is not entirely int8-able (a split input, fp16 PB weights, K not a multiple of 32) keeps
+    /// its single fp16 dispatch: the fp16 controllers and the router are one dispatch there, not one per
+    /// input slab.
+    pub(super) fn gemm_i8(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let int8 = |s: &GSeg| s.in2 == 0 && s.k % 32 == 0
+            && matches!(s.wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS);
+        if !segs.iter().all(int8) { return self.gemm_f16(e, cls, segs, t); }
+        let mut i = 0;
+        while i < segs.len() {
+            let s0 = segs[i];
+            let mut j = i + 1;
+            while j < segs.len() && segs[j].in_off == s0.in_off && segs[j].k == s0.k && segs[j].in2 == 0
+                && matches!(segs[j].wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS) { j += 1; }
+            self.gemm_i8_group(e, cls, &segs[i..j], t);
+            i = j;
+        }
+    }
+
+    pub(super) fn gemm_i8_group(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let k = segs[0].k as usize;
+        let qbytes = self.chunk * k;
+        let sbytes = self.chunk * (k / 32) * 4;
+        self.ensure_xq(qbytes + sbytes);
+        let xq = self.xq.borrow();
+        let Some(xq) = xq.as_ref() else { return self.gemm_f16(e, cls, segs, t) };
+        let qa = QuantArgs { src_off: segs[0].in_off, src_stride: k as u32, rows: t as u32, k: k as u32,
+                             dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32 };
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&qa, 5);
+        e.dispatch(((t * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.barrier();
+        let mut a = QxArgs { nseg: segs.len() as u32, t: t as u32, q_off: 0, s_off: 0, ..Default::default() };
+        let mut tiles = 0u32;
+        for (i, sg) in segs.iter().enumerate() {
+            a.seg[i] = QxSeg { w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
+                               k: sg.k, tile_start: tiles, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc };
+            tiles += sg.nrows.div_ceil(64);
+        }
+        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&a, 5);
+        e.dispatch((tiles as usize, t.div_ceil(64), 1), 128);
+        e.barrier();
+        self.rebind_base(e);
+    }
+
+    /// Convert a dispatch's f32 GEMM input into the fp16 scratch (slot 3) and return its offset in halves,
+    /// or None when the dispatch cannot be staged (several input slabs, a split input, K not a multiple of 64).
+    pub(super) fn stage_x(&self, e: &Enc, src_off: u32, k: u32, rows: u32, stride: u32, dst_half: u32) -> Option<u32> {
+        if k % 64 != 0 || rows == 0 { return None; }
+        self.ensure_gemm_scratch(self.xh_cap());
+        let xg = self.xg.borrow();
+        let xg = xg.as_ref()?;
+        let fa = F2HArgs { src_off, dst_off: dst_half, k, rows, src_stride: stride, dst_stride: k };
+        e.pso(&self.gpu.pso("k_f32_to_f16"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xg, 0, 3);
+        e.bytes(&fa, 5);
+        e.dispatch((((k as usize) / 4).div_ceil(256).max(1), rows as usize, 1), 256);
+        e.barrier();
+        Some(dst_half + 1)          // 1-based, so a default-initialised pad means "not staged"
+    }
+    pub(super) fn xh_cap(&self) -> usize { (self.chunk * E + self.chunk * TOPK * FF) * 2 }
+    pub(super) fn xh_dn_off(&self) -> u32 { (self.chunk * E) as u32 }
+
+    pub(super) fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
+        let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+        let mut tiles = 0u32;
+        // rows per block: 64 for legacy FMA, 128 for the fdot2 consumer (k_gemm_p).
+        let rowmul = if self.pf_legacy { 64 } else { 128 };
+        for (i, sg) in segs.iter().enumerate() { a.seg[i] = *sg; a.seg[i].tile_start = tiles; tiles += sg.nrows.div_ceil(rowmul); }
+        let k = if self.pf_legacy { "k_gemm" } else { "k_gemm_p" };
+        let mut xh = None;
+        if !self.pf_legacy {
+            let one = segs.iter().all(|s| s.in_off == segs[0].in_off && s.k == segs[0].k && s.in2 == 0);
+            if one { xh = self.stage_x(e, segs[0].in_off, segs[0].k, t as u32, segs[0].k, 0); }
+        }
+        a.pad[0] = xh.unwrap_or(0);
+        self.go(e, cls, k, &a, (tiles as usize, t.div_ceil(32), 1), 128);
+        if xh.is_some() { self.rebind_base(e); }
+    }
+
+    /// Pre-quantize `rows x k` f32 activations once into `self.xq` (int8 at slot 3, per-32 scales at slot 4)
+    /// for int8 MoE GEMMs (`k_moe_gemm_q9`/`q10`, `k_moe_down_q`/`q10`), eliminating redundant per-block quantization.
+    pub(super) fn stage_xq(&self, e: &Enc, cls: u32, src_off: u32, rows: usize, k: usize) -> bool {
+        if self.skip.get() & (1 << cls) != 0 || rows == 0 || k % 32 != 0 { return false; }
+        let qbytes = (rows * k).div_ceil(64) * 64;
+        let sbytes = rows * (k / 32) * 4;
+        self.ensure_xq(qbytes + sbytes);
+        let xq = self.xq.borrow();
+        let Some(xq) = xq.as_ref() else { return false };
+        let qa = QuantArgs {
+            src_off, src_stride: k as u32, rows: rows as u32, k: k as u32,
+            dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32,
+        };
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&qa, 5);
+        e.dispatch(((rows * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.barrier();
+        true
+    }
+
+    /// Hand the buffer slots the fp16 activation staging borrows back to their layer bindings: buffer
+    /// bindings live on the command buffer and survive a dispatch, so a kernel that reads slot 3 (K/V) or
+    /// slot 4 (conv state) after a GEMM would otherwise read the staging scratch, which is an illegal
+    /// access on the first prefill.
+    pub(super) fn rebind_base(&self, e: &Enc) {
+        e.buf(&self.pb, 0, 1);
+        e.buf(&self.act.borrow(), 0, 2);
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+        e.buf(&self.cs, 0, 4);
+    }
+
+    pub(super) fn ensure_gemm_scratch(&self, xbytes: usize) {
+        let mut xg = self.xg.borrow_mut();
+        if xg.as_ref().map_or(true, |b| b.length() < xbytes) {
+            if xg.is_some() { self.gpu.sync(); }
+            *xg = Some(self.gpu.buffer(xbytes.max(1 << 20)));
+        }
+    }
+    pub(super) fn ensure_xq(&self, bytes: usize) {
+        let mut xq = self.xq.borrow_mut();
+        // Pre-allocate to max chunk MoE staging capacity on first use so an async prefill command
+        // buffer never reallocates (and defensively sync before dropping any previous buffer).
+        let max_need = ((self.chunk * TOPK * FF).div_ceil(64) * 64 + self.chunk * TOPK * (FF / 32) * 4)
+            .max(bytes)
+            .max(1 << 20);
+        if xq.as_ref().map_or(true, |b| b.length() < bytes) {
+            if xq.is_some() { self.gpu.sync(); }
+            *xq = Some(self.gpu.buffer(max_need));
+        }
+    }
+    /// batched loop controllers as GEMMs: g = D.[u^;m^] (split-input GEMM over the mix kernel's normalized copies),
+    /// gain/forget pre-activations = G.g, F.g (K=64 GEMM), then a fused apply + RMSNorm per token
+    /// jobs: (controller index c, u_off, m_off, out_off, norm weight)
+    pub(super) fn ctrl_b(&self, e: &Enc, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize, hout: &[(u32, bool)]) {
+        let b = self.ba.get();
+        let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
+            w_lo: off, w_hi: 0, row_bytes: k * 2, wtype: T_F16, nrows: rows, k, in_off, out_off: out, ldo: rows, wsrc: 1, in2, ..Default::default() };
+        let down: Vec<GSeg> = jobs.iter().map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, b.cat_u[c], b.cat_m[c], b.ctrlg[c])).collect();
+        self.gemm(e, C_CTRLD, &down, t);
+        let mut gf = Vec::new();
+        for &(c, _, _, _, _) in jobs {
+            gf.push(pb(lw.gain[c], E as u32, 64, b.ctrlg[c], 0, b.gain_o[c]));
+            gf.push(pb(lw.forget[c], E as u32, 64, b.ctrlg[c], 0, b.forget_o[c]));
+        }
+        self.gemm(e, C_CTRLA, &gf, t);
+        let mut a = CtrlBArgs { n: jobs.len() as u32, ..Default::default() };
+        for (i, &(c, u, m, out, nw)) in jobs.iter().enumerate() {
+            let (h, nof) = hout.get(i).map(|&(h, n)| (h as i32, n as u32)).unwrap_or((-1, 0));
+            a.job[i] = CtrlBJob { u_off: u, m_off: m, g_off: b.gain_o[c], f_off: b.forget_o[c], out_off: out, norm_w: nw, h_off: h, nof32: nof };
+        }
+        self.go(e, C_CTRLN, "k_ctrl_apply_b", &a, (t, jobs.len(), 1), 256);
+    }
+
+    pub(super) fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
+        GSeg { w_lo: w.off as u32, w_hi: (w.off >> 32) as u32, row_bytes: w.row_bytes, wtype: w.ty, nrows: w.rows, k: w.k,
+               in_off, out_off, ldo: w.rows, ..Default::default() }
+    }
+
+    /// Encode prefill of `t` tokens (toks[p0..p0+t]) as one batch. Optionally computes logits/argmax for the last token.
+    pub fn encode_prefill(&self, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
+        self.encode_prefill_on(0, cb, p0, t, logits, argmax)
+    }
+    pub fn encode_prefill_on(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool) {
+        self.encode_prefill_ex(seq, cb, p0, t, logits, argmax, PrefillOpts::default())
+    }
+    /// Extended paged prefill supporting `PrefillOpts` (SWA bounded replay & SCR repair without
+    /// overwriting exact full-attention K/V or reading unpopulated SWA keys below `swa_min_kpos`).
+    pub fn encode_prefill_ex(&self, seq: usize, cb: &CmdBuf, p0: usize, t: usize, logits: bool, argmax: bool, opts: PrefillOpts) {
+        assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity: call reserve() first");
+        assert!(t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        assert!(self.paged_mode || (!opts.skip_full_kv_write && !opts.skip_swa_kv_write && opts.swa_min_kpos == 0),
+                "PrefillOpts (SWA bounded replay / SCR) requires INK_PAGED_KV=1");
+        self.prepare_qualia_think_span(seq, p0, t);
+        // paged prefill: the chunk's attention reads its whole window plus itself, so both must be in
+        // the pool. When the free list runs low, drain the queued chunks and retire everything older
+        // than this chunk's window; those pages are read by neither this chunk nor the completed ones.
+        if self.paged_mode {
+            let (need, free) = {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("INK_PAGED_KV prefill without a page pool");
+                (p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos), p.free_pages(0))
+            };
+            if need > free {
+                self.gpu.sync();
+                let mut pg = self.paged.borrow_mut();
+                let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
+                let (lo, _) = crate::paged::prefill_range_from(0, p0, t, opts.swa_min_kpos);
+                p.retire_before(seq, 0, lo);
+                assert!(p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos) <= p.free_pages(0),
+                    "sliding-window page pool too small for a {t}-token prefill chunk");
+            }
+        }
+        let mut e = Enc::new(cb);
+        self.bind(&e);
+        // paged prefill: map this chunk's pages (+ COW if writing into a shared page) and put the
+        // entries the prefill kernels read (parity 0) on the device
+        if self.paged_mode {
+            let (copies_full, copies_swa) = {
+                let mut pg = self.paged.borrow_mut();
+                let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
+                let cf = if opts.skip_full_kv_write {
+                    Vec::new()
+                } else {
+                    p.prepare_prefill_cow(seq, 1, p0, t)
+                };
+                let cs = if opts.skip_swa_kv_write {
+                    Vec::new()
+                } else {
+                    p.prepare_prefill_cow_from(seq, 0, p0, t, opts.swa_min_kpos)
+                };
+                p.seqs[seq].n_pos = p.seqs[seq].n_pos.max(p0 + t);
+                p.seqs[seq].swa_min_kpos = opts.swa_min_kpos;
+                (cf, cs)
+            };
+            for (src, dst) in copies_full { self.paged_page_copy(&e, 1, src, dst); }
+            for (src, dst) in copies_swa { self.paged_page_copy(&e, 0, src, dst); }
+            self.paged_write_dirty(&e, seq, 0);
+            // --loop-cd's contrast tail runs the decode path at the chunk's last position, and a decode
+            // step reads the table of parity `pos & 1`: both parities must be mapped before it runs
+            if self.loop_cd.get() != 0.0 { self.paged_write_dirty(&e, seq, 1); }
+        }
+        // --loop-cd: the same contrast for the last position of the chunk, i.e. for the token a prefill
+        // hands to the generation loop (the one a user looks at first)
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = logits && alpha != 0.0;
+        let mut snap: Option<Vec<usize>> = None;
+        let b = self.ba.get();
+        let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
+                             norm_off: self.tok_norm, out0: b.vec(0), out1: b.vec(0),
+                             tok_index: (self.tok_base(seq) + p0) as u32, ty: self.tok_embd.ty, eps: self.eps };
+        self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
+        self.apply_embd_overrides(&e, b.vec(0), &[(seq, p0, t, 0)]);
+        let tap_on = self.dspark_enabled();
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 0); }
+            cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 2); }
+                cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, opts);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+            // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
+            // contrast tail cannot run here: the tail slots' keys for the earlier tokens of the chunk only
+            // exist once the real tail has run, so it runs at the end of the chunk on this snapshot.
+            if cd && pass == cd_pass {
+                let last = ((t - 1) * E) as u32;
+                let mut va2 = VecAlloc { next: 1, n: N_VEC };
+                let mut dv: Vec<usize> = Vec::new();
+                for &v in blocks.iter().chain(std::iter::once(&cur)) {
+                    let d = va2.alloc(&dv);
+                    dv.push(d);
+                    let a = RowCopyArgs { dst: Arena::vec(d), src: b.vec(v) + last, n: E as u32, pad: 0 };
+                    self.go(&e, C_LOOPCD, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
+                }
+                snap = Some(dv);
+            }
+        }
+        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts); }
+        if tap_on {
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st_all.push(b.vec(cur));
+            let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[j_all], t);
+            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+        }
+        if let Some(dv) = snap {
+            let mut cx = Cx { e, cb: None };
+            self.prefill_contrast(&mut cx, seq, p0 + t - 1, &dv);
+            e = cx.e;
+            self.bind(&e);
+        }
+        if logits {
+            let ar = self.ar;
+            let last = ((t - 1) * E) as u32;
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+            st.push(b.vec(cur) + last);
+            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+            self.mix(&e, C_OMIX, &[j]);
+            if cd {
+                self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
+            } else {
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            }
+            if argmax {
+                let nparts = 128u32;
+                let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts,
+                                      out_index: (self.tok_base(seq) + p0 + t) as u32, pad: [0; 3] };
+                self.go(&e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+            }
+        }
+        e.end();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layer_b(&self, e: &Enc, seq: usize, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], opts: PrefillOpts) -> usize {
+        let l = &self.layers[ip];
+        let b = self.ba.get();
+        let vo = |i: usize| b.vec(i);
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = self.cs_off(seq, slot);
+        let tt = t as u32;
+        let es = E as u32;
+        // ---- attention inputs
+        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(cur));
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &[], es);
+            let mut jm = self.mix_job_off(&[vo(b0), vo(b1)], lw.msg_query as i32, 4, &b.msg, &[], es);
+            if l.swa { ja.ncopy[0] = [b.cat_u[0] as i32, b.cat_u[1] as i32, b.cat_u[2] as i32]; }
+            else { for j in 0..3 { ja.ncopy[j][0] = b.cat_u[j] as i32; } }
+            for j in 0..4 { jm.ncopy[j][0] = b.cat_m[j] as i32; }
+            self.mix_t(e, C_MIXA, &[ja, jm], t);
+            let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
+            self.ctrl_b(e, lw, &jobs, t, &[]);
+            xin = b.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            let ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
+            self.mix_t(e, C_MIXA, &[ja], t);
+            xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
+        }
+        // ---- projections (one batched GEMM over all segments)
+        let mut segs = vec![Self::gseg(&l.wq, xin[0], b.q), Self::gseg(&l.wgate, xin[0], b.gate), Self::gseg(&l.wrel, xin[0], b.rel),
+                            Self::gseg(&l.wsink, xin[0], b.sink), Self::gseg(&l.wk, xin[1], b.k), Self::gseg(&l.wv, xin[2], b.v)];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::gseg(kp, xin[1], b.kdyn)); segs.push(Self::gseg(vp, xin[2], b.vdyn)); }
+        self.gemm(e, C_QKV, &segs, t);
+        // ---- K/V conv + cache write, Q/R prep
+        // Paged mode writes every layer's K/V rows through its page table (both kinds). The dense path
+        // keeps the sliding-window scratch: window history in the arena, the chunk's own keys after it,
+        // and the final window copied into the ring.
+        let (kb, vb, kcap) = self.kv_slot(slot);
+        let scap = (EXT + b.cap + 2 * KGUARD) as u32;
+        let (pk, pv, cap, kpos0) = if self.paged_mode {
+            (0, 0, 0, 0)
+        } else if l.swa {
+            (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32, scap, p0 as i32 - (EXT + KGUARD) as i32)
+        } else {
+            (kb, vb, kcap, 0)
+        };
+        let kcopy = |n: usize, pos0: usize, to_ring: u32| {
+            let a = KvCopyArgs { n: n as u32, pos0: pos0 as u32, ring_k: kb, ring_v: vb, cap: kcap, sk_off: b.sk, sv_off: b.sv, scap, kpos0, to_ring, pad: [0; 2] };
+            e.buf(&self.kv_swa.borrow(), 0, 3);
+            self.go(e, C_KVPREP, "k_kvcopy", &a, (n, NKV, 1), 32);
+            e.buf(&self.act.borrow(), 0, 3);
+        };
+        if self.paged_mode {
+            self.bind_paged(e, seq, l.swa, 0);
+        } else if l.swa {
+            if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); }
+            e.buf(&self.act.borrow(), 0, 3);
+        } else {
+            self.bind_kv(e, false);
+        }
+        let ka = KvPrepArgs {
+            t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv, cs_off: cs_slot, q_off: b.q,
+            k_off: b.k, v_off: b.v, r_off: b.rel, kdyn_off: if l.swa { -1 } else { b.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
+            qp_off: b.qp, rp_off: b.rp, qhalf: 0, kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
+            log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0,
+        };
+        if self.paged_mode {
+            let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
+            let wrap = {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("paged prefill without a pool");
+                if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
+            };
+            let flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
+            let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
+            let kname = if !l.swa && self.kv4 { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
+            self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
+        } else {
+            self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
+        }
+        if !self.paged_mode && l.swa { kcopy(t.min(EXT), p0 + t - t.min(EXT), 1); }
+        let su = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+        let su = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
+        // ---- attention (causal, query-tiled)
+        let aa = AttnBArgs { t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv,
+                             window: if l.swa { EXT as u32 } else { 0 }, qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
+                             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0, pad: 0 };
+        if self.paged_mode {
+            let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
+            let wrap = {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("paged prefill without a pool");
+                if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
+            };
+            let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
+            let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
+            // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=EXT).
+            let use_qt16 = t > 16 && (!l.swa || p0 + t <= EXT);
+            let (kname, aqt, atg) = if use_qt16 {
+                (if !l.swa && self.kv4 { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
+            } else {
+                (if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
+            };
+            self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
+            e.unbind(8);
+        }
+        else if t > 16 && (!l.swa || p0 + t <= EXT) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
+        else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+        // ---- output projection + post-conv (+ residual)
+        self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let cv = ConvBArgs { y_off: b.wo_y, ldy: es, res_off: vo(cur), out_off: vo(mid), cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
+                             convw_off: l.attn_post_conv, has_res: (!block_start) as u32, pad: 0 };
+        self.go(e, C_WOPOST, "k_postconv_b", &cv, (E / 256, t, 1), 256);
+        let su = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        self.go(e, C_WOPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
+        if block_start { blocks.push(cur); }
+        // ---- FFN input
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(mid));
+        let x = if let Some(lw) = ctl {
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
+            jf.ncopy[0][0] = b.cat_u[3] as i32;
+            self.mix_t(e, C_MIXF, &[jf], t);
+            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
+            b.finc
+        } else {
+            let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
+            self.mix_t(e, C_MIXF, &[jf], t);
+            b.fin
+        };
+        // ---- router + top-k + expert grouping
+        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es, in_off: x, out_off: b.rlog,
+                        ldo: NEXP as u32, wsrc: 1, ..Default::default() };
+        self.gemm(e, C_ROUTER, &[rs], t);
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
+        self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
+        let tile = 32usize;
+        // gate+up / down: int8 consumer only for dq8_block-supported weight types (IQ4_XS/IQ4_NL/Q8_0);
+        // Q4_K/Q5_0 models cleanly use the fp16 fdot2 consumers (k_moe_gemm_p / k_moe_down_p).
+        let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let mg = if self.pf_legacy { "k_moe_gemm" }
+                 else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
+        let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
+        if use_dn_q10 {
+            // Both gate+up (k_moe_gemm_q10) and down (k_moe_down_q10) consume 64-wide tiles: one route pass!
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+        } else {
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            if mg == "k_moe_gemm_q10" {
+                let ra = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
+                self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            }
+        }
+        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
+        let mut gu = MoeGemmArgs {
+            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
+            out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+        };
+        let mg_dn = if self.pf_legacy { "k_moe_gemm" }
+                    else if self.pf_f16 { "k_moe_gemm_p" } else if !q8_dn { "k_moe_down_p" }
+                    else if use_dn_q10 { "k_moe_down_q10" } else { "k_moe_down_q" };
+        // rows per block again: 32 gate rows (legacy) or 64 (fdot2) for gate+up, 64 / 128 / 256 for down
+        let (gux, dnx, dtg) = if self.pf_legacy { (FF / 32, E / 64, 128) }
+                              else if self.pf_f16 { (FF / 64, E / 128, 128) }
+                              else if use_dn_q10 { (FF / 64, E / 128, 256) }
+                              else { (FF / 64, E / 256, 256) };
+        let stage_moe = !self.pf_legacy;
+        let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
+            && self.stage_xq(e, C_GU, gu.x_off, t, E);
+        let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
+                 else if gu_xq { 1 } else { 0 };
+        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
+        self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+                                     else { (b.tiles, b.ntiles, max_tiles) };
+        let mut dn = MoeGemmArgs {
+            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
+            out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+        };
+        let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
+            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+        let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
+        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, tt * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
+        else if dn_xq { dn.pad = 1; }
+        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
+        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
+        self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let cv = ConvBArgs { y_off: b.ffn_y, ldy: es, res_off: vo(mid), out_off: vo(out), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+                             convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };
+        self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, t, 1), 256);
+        let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
+        out
+    }
+
+    // ======================================================================== packed multi-sequence prefill (phase 3c)
+
+    pub(super) fn ensure_packed_meta(&self, n_u32: usize) {
+        let bytes = (n_u32 * 4).max(4096);
+        let mut m = self.packed_meta.borrow_mut();
+        if m.as_ref().map_or(true, |b| b.length() < bytes) {
+            *m = Some(self.gpu.buffer(bytes));
+        }
+    }
+
+    /// Packed multi-sequence paged prefill: runs one chunk of up to `self.chunk` total tokens across
+    /// one or more independent sequences in a single forward pass (shared dense & MoE GEMMs,
+    /// `k_packed_kvprep_b`, `k_packed_postconv_b`, `k_packed_state_upd`, `k_attn_b_packed`).
+    /// Bit-exact against running `encode_prefill_on` per segment, for both fp16 and `--kv8`, and
+    /// compatible with `--loop-cd`.
+    pub fn prefill_packed(&self, segs: &[PackedSeg]) -> CmdBuf {
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed(&cb, segs);
+        cb.commit();
+        cb
+    }
+
+    /// Like `prefill_packed`, synchronous, returning the raw logits vector for each segment that
+    /// asked for `want_logits` (tests / verification).
+    pub fn prefill_packed_with_logits(&self, segs: &[PackedSeg]) -> Vec<Option<Vec<f32>>> {
+        let mut out = vec![None; segs.len()];
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        if want_count <= 1 {
+            self.prefill_packed(segs).waitUntilCompleted();
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits { out[i] = Some(self.logits().to_vec()); }
+            }
+            return out;
+        }
+        // Multiple segments wanting logits: capture each into a BatchDec slice during the pass.
+        self.batch_arena(want_count.min(MVB_NT).max(want_count));
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed_inner(&cb, segs, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut wi = 0usize;
+        for (i, s) in segs.iter().enumerate() {
+            if s.want_logits {
+                out[i] = Some(self.batch_logits(wi));
+                wi += 1;
+            }
+        }
+        out
+    }
+
+    pub fn encode_prefill_packed(&self, cb: &CmdBuf, segs: &[PackedSeg]) {
+        self.encode_prefill_packed_inner(cb, segs, false);
+    }
+
+    pub(super) fn encode_prefill_packed_inner(&self, cb: &CmdBuf, segs: &[PackedSeg], capture_multi_logits: bool) {
+        assert!(self.paged_mode, "packed prefill requires paged KV");
+        assert!(!segs.is_empty(), "packed prefill needs at least one segment");
+        let total_t: usize = segs.iter().map(|s| s.len).sum();
+        assert!(total_t >= 1 && total_t <= self.chunk, "packed prefill total {total_t} exceeds chunk {}", self.chunk);
+        self.prepare_qualia_think_packed(segs);
+        assert!(total_t <= self.ba.get().cap, "batch arena: call ensure_batch() first");
+        for (i, s) in segs.iter().enumerate() {
+            assert!(s.len >= 1, "empty packed prefill segment");
+            assert!(s.seq < self.streams, "stream {} of {}", s.seq, self.streams);
+            assert!(s.p0 + s.len <= self.max_ctx, "stream {} exceeds max_ctx {}", s.seq, self.max_ctx);
+            for other in &segs[..i] {
+                assert_ne!(s.seq, other.seq, "duplicate stream {} in packed prefill", s.seq);
+            }
+        }
+
+        // Check SWA page headroom for all segments together; if tight, sync and retire stale SWA
+        // pages older than each segment's read window before mapping.
+        {
+            let (need, free) = {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("packed prefill without a page pool");
+                let n: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                (n, p.free_pages(0))
+            };
+            if need > free {
+                self.gpu.sync();
+                let mut pg = self.paged.borrow_mut();
+                let p = pg.as_mut().expect("packed prefill without a page pool");
+                for s in segs {
+                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / crate::paged::KV_BLK); }
+                    p.retire_before(s.seq, 0, lo);
+                }
+                let need2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                assert!(need2 <= p.free_pages(0),
+                    "sliding-window page pool too small for packed prefill ({need2} pages needed, {} free)", p.free_pages(0));
+            }
+        }
+
+        // Build flat uint32 metadata for the packed kernels.
+        let mut seg_t0: Vec<usize> = Vec::with_capacity(segs.len());
+        let mut meta: Vec<u32> = Vec::new();
+        let tok_seg_off = meta.len() as u32;
+        let mut cur_t = 0usize;
+        for (si, s) in segs.iter().enumerate() {
+            seg_t0.push(cur_t);
+            for _ in 0..s.len { meta.push(si as u32); }
+            cur_t += s.len;
+        }
+        let seg_seq_off = meta.len() as u32;
+        for s in segs { meta.push(s.seq as u32); }
+        let seg_t0_off = meta.len() as u32;
+        for &t0 in &seg_t0 { meta.push(t0 as u32); }
+        let seg_len_off = meta.len() as u32;
+        for s in segs { meta.push(s.len as u32); }
+        let seg_p0_off = meta.len() as u32;
+        for s in segs { meta.push(s.p0 as u32); }
+        let any_klo = segs.iter().any(|s| s.swa_min_kpos > 0);
+        let any_swa_wrap = segs.iter().any(|s| s.p0 + s.len > EXT);
+        let build_qtiles = |meta: &mut Vec<u32>, aqt: usize| -> (u32, u32, usize) {
+            let off = meta.len() as u32;
+            let mut n = 0usize;
+            let mut klo: Vec<u32> = Vec::new();
+            for (si, s) in segs.iter().enumerate() {
+                let mut q = 0usize;
+                while q < s.len {
+                    let nq = aqt.min(s.len - q);
+                    meta.push(s.seq as u32);
+                    meta.push((seg_t0[si] + q) as u32);
+                    meta.push((s.p0 + q) as u32);
+                    meta.push(nq as u32);
+                    if any_klo { klo.push(s.swa_min_kpos as u32); }
+                    n += 1;
+                    q += aqt;
+                }
+            }
+            let klo_off = if any_klo {
+                let ko = meta.len() as u32;
+                meta.extend_from_slice(&klo);
+                ko
+            } else { 0u32 };
+            (off, klo_off, n)
+        };
+        let (qtiles_off, qtile_klo_off, n_qtiles) = build_qtiles(&mut meta, if total_t > 16 { 16 } else { 8 });
+        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if total_t > 16 && any_swa_wrap {
+            build_qtiles(&mut meta, 8)
+        } else {
+            (qtiles_off, qtile_klo_off, n_qtiles)
+        };
+        self.ensure_packed_meta(meta.len());
+        {
+            let m = self.packed_meta.borrow();
+            m.as_ref().unwrap().write_range(0, &meta);
+        }
+
+        let mut e = Enc::new(cb);
+        self.bind(&e);
+        // Map pages (+ COW if needed) and flush parity 0 (and parity 1 when --loop-cd is on).
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        for s in segs {
+            let (cf, cs) = {
+                let mut pg = self.paged.borrow_mut();
+                let p = pg.as_mut().expect("packed prefill without a page pool");
+                let cf = p.prepare_prefill_cow(s.seq, 1, s.p0, s.len);
+                let cs = p.prepare_prefill_cow_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos);
+                p.seqs[s.seq].n_pos = s.p0 + s.len;
+                p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
+                (cf, cs)
+            };
+            for (src, dst) in cf { self.paged_page_copy(&e, 1, src, dst); }
+            for (src, dst) in cs { self.paged_page_copy(&e, 0, src, dst); }
+            self.paged_write_dirty(&e, s.seq, 0);
+            if alpha != 0.0 { self.paged_write_dirty(&e, s.seq, 1); }
+        }
+
+        // Embed each segment straight into its packed slice of b.vec(0).
+        let b = self.ba.get();
+        let mut ovr_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(segs.len());
+        for (si, s) in segs.iter().enumerate() {
+            let out = b.vec(0) + (seg_t0[si] * E) as u32;
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: out, out1: out,
+                tok_index: (self.tok_base(s.seq) + s.p0) as u32, ty: self.tok_embd.ty, eps: self.eps,
+            };
+            self.go(&e, C_EMBED, "k_embed", &ea, (s.len, 1, 1), 256);
+            ovr_spans.push((s.seq, s.p0, s.len, seg_t0[si]));
+        }
+        self.apply_embd_overrides(&e, b.vec(0), &ovr_spans);
+
+        let any_logits = segs.iter().any(|s| s.want_logits);
+        let cd = any_logits && alpha != 0.0;
+        let mut cd_snaps: Vec<(usize, usize, u32)> = Vec::new(); // (seg_idx, n_vecs, sk_off)
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len());
+
+        let tap_on = self.dspark_enabled() && segs.len() == 1;
+        for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
+            cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 2); }
+                cur = self.layer_b_packed(&e, total_t, meta_offs, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+            if cd && pass == cd_pass {
+                // Save each want_logits segment's last-token (blocks..., cur) into unused b.sk.
+                let nvec = blocks.len() + 1;
+                let mut sk_off = b.sk;
+                for (si, s) in segs.iter().enumerate() {
+                    if !s.want_logits { continue; }
+                    let last = ((seg_t0[si] + s.len - 1) * E) as u32;
+                    let base = sk_off;
+                    for &v in blocks.iter().chain(std::iter::once(&cur)) {
+                        assert!(sk_off + E as u32 <= b.sv,
+                            "packed --loop-cd snapshot overflowed b.sk ({} > {})", sk_off + E as u32, b.sv);
+                        let a = RowCopyArgs { dst: sk_off, src: b.vec(v) + last, n: E as u32, pad: 0 };
+                        self.go(&e, C_LOOPCD, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
+                        sk_off += E as u32;
+                    }
+                    cd_snaps.push((si, nvec, base));
+                }
+            }
+        }
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        if tap_on {
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st_all.push(b.vec(cur));
+            let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[j_all], total_t);
+            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, total_t, 3);
+        }
+
+        // Compute logits + GPU argmax/sampling for each segment that finished its prompt.
+        let mut wi = 0usize;
+        for (si, s) in segs.iter().enumerate() {
+            if !s.want_logits { continue; }
+            if cd {
+                if let Some(&(_, nvec, base)) = cd_snaps.iter().find(|x| x.0 == si) {
+                    let mut va2 = VecAlloc { next: 1, n: N_VEC };
+                    let mut dv = Vec::with_capacity(nvec);
+                    for k in 0..nvec {
+                        let d = va2.alloc(&dv);
+                        dv.push(d);
+                        let a = RowCopyArgs { dst: Arena::vec(d), src: base + (k * E) as u32, n: E as u32, pad: 0 };
+                        self.go(&e, C_LOOPCD, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
+                    }
+                    let mut cx = Cx { e, cb: None };
+                    self.prefill_contrast(&mut cx, s.seq, s.p0 + s.len - 1, &dv);
+                    e = cx.e;
+                    self.bind(&e);
+                }
+            }
+            let ar = self.ar;
+            let last = ((seg_t0[si] + s.len - 1) * E) as u32;
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+            st.push(b.vec(cur) + last);
+            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+            self.mix(&e, C_OMIX, &[j]);
+            if cd {
+                self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
+            } else {
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            }
+            if capture_multi_logits {
+                let bd = self.batched.borrow();
+                let d = bd.as_ref().unwrap();
+                e.buf(&d.buf, 0, 3);
+                let a = DevCopyArgs { src: ar.logits, dst: (wi * d.stride + ar.logits as usize) as u32, n: self.n_vocab as u32, pad: 0 };
+                self.go(&e, C_OMIX, "k_devcopy", &a, (self.n_vocab.div_ceil(1024), 1, 1), 1024);
+                e.buf(&self.kv_swa.borrow(), 0, 3);
+            }
+            let item = [(s.seq, s.p0 + s.len - 1)];
+            let samp = [s.sample];
+            self.encode_batch_sample(&e, &item, &samp, 0, ar.logits, ar.amax, None);
+            wi += 1;
+        }
+        e.end();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layer_b_packed(
+        &self,
+        e: &Enc,
+        t: usize,
+        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize),
+        slot: usize,
+        ip: usize,
+        cur: usize,
+        blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+    ) -> usize {
+        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs) = meta_offs;
+        let l = &self.layers[ip];
+        let b = self.ba.get();
+        let vo = |i: usize| b.vec(i);
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = (slot * NCH * 3) as u32;
+        let tt = t as u32;
+        let es = E as u32;
+
+        // ---- attention inputs (token-local across all T packed tokens)
+        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(cur));
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &[], es);
+            let mut jm = self.mix_job_off(&[vo(b0), vo(b1)], lw.msg_query as i32, 4, &b.msg, &[], es);
+            if l.swa { ja.ncopy[0] = [b.cat_u[0] as i32, b.cat_u[1] as i32, b.cat_u[2] as i32]; }
+            else { for j in 0..3 { ja.ncopy[j][0] = b.cat_u[j] as i32; } }
+            for j in 0..4 { jm.ncopy[j][0] = b.cat_m[j] as i32; }
+            self.mix_t(e, C_MIXA, &[ja, jm], t);
+            let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
+            self.ctrl_b(e, lw, &jobs, t, &[]);
+            xin = b.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            let ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
+            self.mix_t(e, C_MIXA, &[ja], t);
+            xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
+        }
+
+        // ---- QKV projections (one batched GEMM across all T packed tokens)
+        let mut segs = vec![
+            Self::gseg(&l.wq, xin[0], b.q), Self::gseg(&l.wgate, xin[0], b.gate),
+            Self::gseg(&l.wrel, xin[0], b.rel), Self::gseg(&l.wsink, xin[0], b.sink),
+            Self::gseg(&l.wk, xin[1], b.k), Self::gseg(&l.wv, xin[2], b.v),
+        ];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+            segs.push(Self::gseg(kp, xin[1], b.kdyn));
+            segs.push(Self::gseg(vp, xin[2], b.vdyn));
+        }
+        self.gemm(e, C_QKV, &segs, t);
+
+        // ---- Packed K/V prep + K/V state update + packed paged attention
+        let kind = if l.swa { 0 } else { 1 };
+        let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
+        let (pt_wrap, pt_base, pt_stride) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("packed prefill without a pool");
+            let (pb, ps) = p.pt_stripe(kind);
+            let w = if l.swa { p.seqs[0].swa.wrap } else { p.seqs[0].full.wrap };
+            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+            e.buf(&p.tables[0], 0, 8);
+            (w, pb, ps)
+        };
+        {
+            let pm = self.packed_meta.borrow();
+            e.buf(pm.as_ref().unwrap(), 0, 9);
+        }
+        let ka = KvPrepArgs {
+            t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0, cs_off: cs_slot, q_off: b.q,
+            k_off: b.k, v_off: b.v, r_off: b.rel,
+            kdyn_off: if l.swa { -1 } else { b.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
+            qp_off: b.qp, rp_off: b.rp, qhalf: 0,
+            kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
+            log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0: 0,
+        };
+        let use_kv4 = !l.swa && self.kv4;
+        let pka = PackedKvPrepArgs {
+            a: ka, n_pages, slot: slot_i, pt_wrap, cs_stride: CS_SEQ as u32,
+            pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off, pad0: 0, pad1: 0,
+        };
+        self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
+
+        // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
+        let aa = AttnBArgs {
+            t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0,
+            window: if l.swa { EXT as u32 } else { 0 },
+            qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
+            out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
+        };
+        let use_qt16 = t > 16 && (!l.swa || !any_swa_wrap);
+        let (q_off, klo_off, nq_grid) = if use_qt16 {
+            (qtiles_off, qtile_klo_off, n_qtiles)
+        } else {
+            (qtiles8_off, qtile8_klo_off, n_qtiles8)
+        };
+        let pba = PackedBAttnArgs {
+            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off, pad1: 0,
+        };
+        let (akname, atg) = if use_qt16 {
+            (if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }, 256usize)
+        } else {
+            (if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }, 128usize)
+        };
+        self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
+        e.unbind(9);
+
+        // Update K/V conv state per segment (META at slot 8).
+        {
+            let pm = self.packed_meta.borrow();
+            e.buf(pm.as_ref().unwrap(), 0, 8);
+        }
+        let su_k = PackedStateArgs {
+            a: StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: 0, pad: [0; 3] },
+            cs_stride: CS_SEQ as u32, seg_seq_off, seg_t0_off, seg_len_off,
+        };
+        self.go(e, C_KVPREP, "k_packed_state_upd", &su_k, (NKV * HD / 256, n_segs, 1), 256);
+        let su_v = PackedStateArgs {
+            a: StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: 0, pad: [0; 3] },
+            cs_stride: CS_SEQ as u32, seg_seq_off, seg_t0_off, seg_len_off,
+        };
+        self.go(e, C_KVPREP, "k_packed_state_upd", &su_v, (NKV * HD / 256, n_segs, 1), 256);
+        e.unbind(8);
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+
+        // ---- output projection + packed post-conv (+ residual) + packed state update
+        self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        {
+            let pm = self.packed_meta.borrow();
+            e.buf(pm.as_ref().unwrap(), 0, 8);
+        }
+        let pc_wo = PackedPostConvArgs {
+            a: ConvBArgs {
+                y_off: b.wo_y, ldy: es, res_off: vo(cur), out_off: vo(mid),
+                cs_off: cs_slot + (2 * NKV * HD * 3) as u32, convw_off: l.attn_post_conv,
+                has_res: (!block_start) as u32, pad: 0,
+            },
+            cs_stride: CS_SEQ as u32, tok_seg_off, seg_seq_off, seg_t0_off,
+        };
+        self.go(e, C_WOPOST, "k_packed_postconv_b", &pc_wo, (E / 256, t, 1), 256);
+        let su_wo = PackedStateArgs {
+            a: StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: 0, pad: [0; 3] },
+            cs_stride: CS_SEQ as u32, seg_seq_off, seg_t0_off, seg_len_off,
+        };
+        self.go(e, C_WOPOST, "k_packed_state_upd", &su_wo, (E / 256, n_segs, 1), 256);
+        e.unbind(8);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
+        if block_start { blocks.push(cur); }
+
+        // ---- FFN input + router + MoE experts (100% token-local across all T packed tokens)
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(mid));
+        let x = if let Some(lw) = ctl {
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
+            jf.ncopy[0][0] = b.cat_u[3] as i32;
+            self.mix_t(e, C_MIXF, &[jf], t);
+            self.ctrl_b(e, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
+            b.finc
+        } else {
+            let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
+            self.mix_t(e, C_MIXF, &[jf], t);
+            b.fin
+        };
+        let rs = GSeg {
+            w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es,
+            in_off: x, out_off: b.rlog, ldo: NEXP as u32, wsrc: 1, ..Default::default()
+        };
+        self.gemm(e, C_ROUTER, &[rs], t);
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
+        self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
+        let tile = 32usize;
+        let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let mg = if self.pf_legacy { "k_moe_gemm" }
+                 else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
+        let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
+        if use_dn_q10 {
+            let ra64 = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
+        } else {
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
+            self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
+            if mg == "k_moe_gemm_q10" {
+                let ra64 = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
+                self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
+            }
+        }
+        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
+        let mut gu = MoeGemmArgs {
+            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
+            out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+        };
+        let mg_dn = if self.pf_legacy { "k_moe_gemm" }
+                    else if self.pf_f16 { "k_moe_gemm_p" } else if !q8_dn { "k_moe_down_p" }
+                    else if use_dn_q10 { "k_moe_down_q10" } else { "k_moe_down_q" };
+        let (gux, dnx, dtg) = if self.pf_legacy { (FF / 32, E / 64, 128) }
+                              else if self.pf_f16 { (FF / 64, E / 128, 128) }
+                              else if use_dn_q10 { (FF / 64, E / 128, 256) }
+                              else { (FF / 64, E / 256, 256) };
+        let stage_moe = !self.pf_legacy;
+        let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
+            && self.stage_xq(e, C_GU, gu.x_off, t, E);
+        let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
+                 else if gu_xq { 1 } else { 0 };
+        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
+        self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+                                     else { (b.tiles, b.ntiles, max_tiles) };
+        let mut dn = MoeGemmArgs {
+            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
+            out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+        };
+        let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
+            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+        let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
+        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, tt * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
+        else if dn_xq { dn.pad = 1; }
+        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
+        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
+        self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+
+        // ---- FFN packed post-conv + residual + packed state update
+        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        {
+            let pm = self.packed_meta.borrow();
+            e.buf(pm.as_ref().unwrap(), 0, 8);
+        }
+        let pc_ffn = PackedPostConvArgs {
+            a: ConvBArgs {
+                y_off: b.ffn_y, ldy: es, res_off: vo(mid), out_off: vo(out),
+                cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, convw_off: l.ffn_post_conv,
+                has_res: 1, pad: 0,
+            },
+            cs_stride: CS_SEQ as u32, tok_seg_off, seg_seq_off, seg_t0_off,
+        };
+        self.go(e, C_FFNPOST, "k_packed_postconv_b", &pc_ffn, (E / 256, t, 1), 256);
+        let su_ffn = PackedStateArgs {
+            a: StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: 0, pad: [0; 3] },
+            cs_stride: CS_SEQ as u32, seg_seq_off, seg_t0_off, seg_len_off,
+        };
+        self.go(e, C_FFNPOST, "k_packed_state_upd", &su_ffn, (E / 256, n_segs, 1), 256);
+        e.unbind(8);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
+        out
+    }
+}

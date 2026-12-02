@@ -1,0 +1,1676 @@
+//! Inkling 2 Mini decode engine: weight binding, GPU memory layout and the per-token dispatch schedule.
+
+mod batch;
+mod decode;
+mod kv;
+mod prefill;
+mod verify;
+
+use crate::gguf::*;
+use crate::metal::*;
+
+use std::cell::{Cell, RefCell};
+
+pub const E: usize = 2304;
+pub const NH: usize = 24;
+pub const NKV: usize = 8;
+pub const HD: usize = 128;
+pub const NREL: usize = 16;
+pub const EXT: usize = 1024;
+pub const NEXP: usize = 128;
+pub const TOPK: usize = 8;
+pub const FF: usize = 1152;
+pub const NCH: usize = 2 * NKV * HD + 2 * E; // conv-state channels per slot
+pub const N_PHYS: usize = 24;
+pub const LOOP_START: usize = 6;
+pub const LOOP_END: usize = 18;
+pub const N_PASS: usize = 3;
+pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
+pub const BLOCK: usize = 6;
+pub const KPS_CHUNK: usize = 32;
+/// default `--loop-cd` contrast weight (useful range 0.25-0.5, see docs/loop-cd.md; 0.0 disables it)
+pub const DEFAULT_LOOP_CD: f32 = 0.35;
+
+/// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
+/// 32-wide consumers take the routing's own tiles. Upper bound over `t * TOPK` assignments, split over NEXP
+/// experts (every expert may contribute a partial tile).
+pub fn gu_tiles(name: &str, t: usize) -> usize {
+    let tile = if name == "k_moe_gemm_q10" { 64 } else { 32 };
+    (t * TOPK).div_ceil(tile) + NEXP
+}
+
+/// Batch size at which the 64-assignment consumer starts winning: below it most experts still fit one
+/// 32-assignment tile, and q9's smaller block wins; above it q10 stages each expert's 128 weight rows once
+/// for two tiles' worth of assignments. Measured on the IQ4_XS file: q9 wins at 256, q10 at 384 and up.
+pub const GU_WIDE_MIN: usize = 384;
+pub fn gu_kernel(t: usize) -> &'static str {
+    if t >= GU_WIDE_MIN { "k_moe_gemm_q10" } else { "k_moe_gemm_q9" }
+}
+
+/// Grid, tile-list bound and block size of the gate+up expert consumer `name` over `t` tokens.
+pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
+    (FF / 64, gu_tiles(name, t), if name == "k_moe_gemm_q10" { 256 } else { 128 })
+}
+
+/// Decode-kernel geometry switch. The hand-written decode kernels (`src/hip_dec.hip`) come in two
+/// configurations that differ only in how rows are distributed over lanes:
+///
+///   default      k_mv 2 rows/wave for the short per-layer segments (8 for lm_head), k_moe_down 4
+///                rows/wave -- the fastest shape, ~10% more decode throughput;
+///   INK_STRICT_PARITY=1  k_mv 8 rows/wave everywhere, k_moe_down 8 rows/wave -- reproduces the
+///                committed geometry bit for bit, so the 24-token greedy gate keeps its teeth.
+///
+/// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
+/// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
+///
+static STRICT_PARITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn strict_parity() -> bool {
+    match STRICT_PARITY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = std::env::var("INK_STRICT_PARITY").is_ok();
+            STRICT_PARITY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// Runtime toggle for `strict_parity()` (used by 1-load `inkling gate` to check both default and strict
+/// modes without loading the 14 GiB checkpoint twice).
+pub fn set_strict_parity(v: bool) {
+    STRICT_PARITY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+/// `INK_FUSE_MIX=1`: run the layer's FFN mix on block 0 of the matvec that consumes it instead of a `k_mix`
+/// dispatch of its own (hip_dec.hip's `k_mv_mix`). One launch fewer per layer execution, but the mix and the
+/// matvec stay serialised, so it measures neutral; opt-in because the spin can wedge a card on a bug.
+pub fn fuse_mix() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("INK_FUSE_MIX").is_ok())
+}
+/// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
+const KGUARD: usize = 64;
+/// process-wide default for `Engine::load`: keep only part of the K/V cache in memory while generating and
+/// stream the older part from a temporary file on every token (`--kv-disk`; fp16, --kv8 or --kv4 records)
+pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// hybrid WHT-KV4 (8 full-attention slots) + KV8 (40 SWA slots), implies paged mode (`--kv4` / `INK_KV4_FULL=1`)
+pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
+pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// always-kept trailing recent full-attention pages for sparse decode (`--sparse-recent R` / `INK_SPARSE_RECENT=R`)
+pub static SPARSE_RECENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(crate::sparse::DEFAULT_RECENT_PAGES);
+/// one position of one slot in the K/V file is K then V, 8 groups of HD values; its bytes are
+/// `REC_ELEMS * kvb` (2 per value in fp16, 1 with --kv8)
+const REC_ELEMS: usize = 2 * NKV * HD;
+/// disk-tier (`--kv-disk`) tuning: the smallest context that gets tiered, bytes per file read, reads in flight
+const TIER_MIN: usize = 512;
+const TIER_PIECE: usize = 4 << 20;
+const TIER_THREADS: usize = 4;
+/// slack added on a K/V cache growth: `need + need/HEADROOM_DIV` positions
+const HEADROOM_DIV: usize = 16;
+/// keys per decode-attention split, as a multiple of KPS_CHUNK
+const SPLITS: usize = 8;
+
+/// The disk tier of the K/V cache (`--kv-disk`). While generating, the two cache buffers are rings holding only the newest
+/// positions ("hot"); every older position a layer still attends to is in `file` and is read into `stg` for each token.
+struct Tier {
+    file: std::fs::File,
+    on: Cell<bool>,
+    /// per kind [sliding-window, full]: oldest position the hot ring holds / positions below this are in the file
+    lo: [Cell<usize>; 2], cold: [Cell<usize>; 2],
+    /// positions below this were written to the file earlier in this session (cached K/V never change, so a later tiering
+    /// after a prefill only writes what is new)
+    filed: [Cell<usize>; 2],
+    /// position at which the sizes are reviewed again (needs an idle GPU)
+    next: Cell<usize>,
+    /// smallest context that is tiered
+    min_n: usize,
+    /// staging for the file reads, in two halves: the GPU works on one while the next reads land in the other
+    stg: RefCell<Buf>, half: Cell<usize>, pending: RefCell<[Option<CmdBuf>; 2]>,
+    /// this step's file reads in execution order, and the round (staging half fill) that is loaded
+    plan: RefCell<Vec<Chunk>>, execs: RefCell<Vec<ExecPlan>>, loaded: Cell<usize>,
+    pub read_bytes: Cell<u64>, pub read_time: Cell<std::time::Duration>, unaligned: Cell<bool>,
+}
+#[derive(Clone, Copy)]
+struct Chunk { exec: usize, kind: usize, i: usize, c0: usize, c1: usize, round: usize, off: usize, sp0: usize, ns: usize, kps: usize }
+/// how one layer execution's keys are divided: file chunks cover the splits before `b`, the hot ring the `ns` splits from `sp0`
+#[derive(Clone, Copy)]
+struct ExecPlan { b: usize, kps: usize, nsplit: usize, sp0: usize, ns: usize }
+
+/// The disk tier of the *paged* cache (`--kv-disk` with `INK_PAGED_KV=1`, docs/paged-kv.md). The whole
+/// evictable set is the full-attention pages: the resident pool keeps the newest `hold` of them, the
+/// rest are page blocks in `file`. A step reads its cold keys through `stg`, a two-half staging pool of
+/// one slot's page blocks that `tabs[parity]` maps the cold logical pages into; `k_attn_paged_d` runs
+/// over it unchanged, so the arithmetic of a step is the resident one (`src/pgdisk.rs` has the policy).
+struct PgDiskState {
+    file: std::fs::File,
+    /// full-attention pages of the configured context: the file's page stride
+    n_pages_max: usize,
+    /// resident pages the pool keeps (the rest of the context is in the file)
+    hold: usize,
+    /// bytes of one page of one slot (128 KiB fp16, 64 KiB with --kv8)
+    page_bytes: usize,
+    /// full-attention slots (a page covers every one of them)
+    n_slots: usize,
+    /// pages one staging half holds
+    per_half: usize,
+    /// oldest resident page: everything below it is in the file
+    res_page: Cell<usize>,
+    on: Cell<bool>,
+    /// staging pool: two halves of `per_half` pages of a single slot, host-pinned so the file reads
+    /// land in it and the GPU reads it over PCIe
+    stg: RefCell<Buf>,
+    /// staging page tables, one per step parity: a cold logical page's entry is the staging pid
+    tabs: [Buf; 2],
+    /// the staging half the current command buffer has staged
+    cur: Cell<Option<usize>>,
+    /// the command buffer that last read each staging half; it must finish before the half is refilled
+    pending: RefCell<[Option<CmdBuf>; 2]>,
+    /// this step's cold rounds and (cold boundary, keys per split); the same for every full slot
+    rounds: RefCell<Vec<crate::pgdisk::Round>>,
+    boundary: Cell<(usize, usize)>,
+    read_bytes: Cell<u64>,
+    read_time: Cell<std::time::Duration>,
+}
+
+/// the encoder a decode step is being written to; with the disk tier a step spans several command buffers
+pub struct Cx { e: Enc, cb: Option<CmdBuf> }
+
+/// Phase 3b batched decode arena: `ntok` slices of the single-token decode arena (identical internal
+/// layout, so `Arena::vec`/`ar.*` offsets are reused as they are), then the step's routing tile list.
+struct BatchDec {
+    buf: Buf,
+    /// floats per stream slice
+    stride: usize,
+    ntok: usize,
+    /// sorted (token, slot) assignments of this step, the expert tile list and its length
+    as_off: u32, tiles_off: u32, ntiles_off: u32,
+    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`): 3 slots × MVB_MAX_NT × XQ_MAX bytes
+    xq_off: u32, xd_off: u32,
+    /// expert-grouped verify down-projection partials `[MVB_MAX_NT][TOPK][E]` floats (summed in `k_verify_postconv`)
+    dn_part_off: u32,
+}
+
+/// Parse a boolean environment variable (`0`, `false`, `no`, `off`, or empty = false; any other value = true).
+pub fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
+        Err(_) => false,
+    }
+}
+
+/// process-wide default for `Engine::load`: the opt-in 8-bit K/V cache (`--kv8`)
+pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// initial capacity (positions) of the K/V buffers; they grow with the context
+const KV_CAP0: usize = 64;
+pub const MAX_SPLIT: usize = 256;
+
+/// kernel classes, for skip-mask profiling
+pub const CLS_NAMES: &[&str] = &["embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router", "moe_gu", "moe_down",
+                                 "ctrl_down", "ctrl_apply", "out_mix", "lm_head", "argmax",
+                                 "kvprep", "wo_post", "gather", "moe_comb", "ffn_post", "ctrl_norm", "topk_route",
+                                 "loop_cd"];
+pub(crate) const C_KVPREP: u32 = 15; pub(crate) const C_WOPOST: u32 = 16; pub(crate) const C_FFNPOST: u32 = 19;
+pub(crate) const C_CTRLN: u32 = 20; pub(crate) const C_TOPK: u32 = 21; pub(crate) const C_LOOPCD: u32 = 22;
+pub(crate) const C_EMBED: u32 = 0; pub(crate) const C_MIXA: u32 = 1; pub(crate) const C_QKV: u32 = 2; pub(crate) const C_ATTN: u32 = 3; pub(crate) const C_COMB: u32 = 4; pub(crate) const C_WO: u32 = 5;
+pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate) const C_GU: u32 = 8; pub(crate) const C_DOWN: u32 = 9; pub(crate) const C_CTRLD: u32 = 10; pub(crate) const C_CTRLA: u32 = 11;
+pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
+
+pub const KERNELS: &[&str] = &[
+    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_ctrl_apply_f16", "k_attn", "k_attn_combine",
+    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
+    "k_topk", "k_norm",
+    "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_moe_gemm_q9", "k_moe_gemm_q10", "k_moe_down_q10",
+    "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_ctrl_apply_b",
+    "k_tohalf", "k_moe_route3", "k_moe_comb_h", "k_kvcopy",
+    "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
+    "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
+    "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
+    "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b",
+    "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
+    "k_score_pages_quest",
+    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
+    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_f16_b", "k_mv_f16_b8",
+    "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
+    "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
+    "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
+    "k_moe_tiles_dec_b", "k_attn_paged_b",
+    "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
+    "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
+    "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32", "k_attn_paged_kv4_b",
+    "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
+    "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
+    "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
+    "k_dspark_argmax1", "k_dspark_argmax2",
+    "k_embed_override",
+];
+
+// ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct EmbedArgs { pub emb_lo: u32, pub emb_hi: u32, pub row_bytes: u32, pub norm_off: u32, pub out0: u32, pub out1: u32, pub tok_index: u32, pub ty: u32, pub eps: f32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MixJob { pub n_s: u32, pub n_q: u32, pub s_off: [u32; 6], pub q_off: i32, pub out_off: [u32; 4], pub norm_off: [i32; 4], pub eps: f32, pub tstride: u32, pub ncopy: [[i32; 3]; 4], pub ntok: u32,
+                 pub hcopy: [[i32; 3]; 4], pub hout: [i32; 4], pub hstride: u32, pub nof32: u32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct Seg {
+    pub w_lo: u32, pub w_hi: u32, pub row_bytes: u32, pub wtype: u32,
+    pub nrows: u32, pub k: u32, pub tg_start: u32, pub in_off: u32,
+    pub in2_off: i32, pub norm_off: i32, pub ss_off: i32, pub ss_n: i32,
+    pub out_off: u32, pub epi: u32, pub res_off: i32, pub cs_off: u32,
+    pub convw_off: u32, pub pad: [u32; 3],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MvArgs { pub nseg: u32, pub eps: f32, pub post: u32, pub ctr: u32, pub bias_off: u32, pub sel_off: u32, pub wscale: f32, pub pad: u32, pub seg: [Seg; 12] }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlJob { pub u_off: u32, pub m_off: u32, pub d_off: u32, pub out_off: u32, pub gain_off: u32, pub forget_off: u32, pub res_out: u32, pub ss_off: u32, pub norm_w: i32, pub ctr: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlArgs { pub n_c: u32, pub tstride: u32, pub pad: [u32; 2], pub job: [CtrlJob; 4] }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnArgs {
+    pos: u32, nkeys: u32, first_pos: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32,
+    q_off: u32, k_off: u32, v_off: u32, r_off: u32, sink_off: u32, kdyn_off: i32, vdyn_off: i32, part_off: u32,
+    kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, relbias_w: u32, tau: f32, kps: u32, nsplit: u32,
+    ctr: u32, gate_off: u32, out_off: u32, pad: u32,
+    sp0: u32, noown: u32, gstr: u32, istr: u32, idx0: u32, lastbias: f32,
+}
+
+/// paged decode attention (`k_attn_paged_d`): the dense argument block plus the pool geometry. The
+/// page table itself is a bound buffer (slot 8), not an inline pointer.
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
+/// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table; flags bit 0 = skip_kv_write)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, flags: u32 }
+/// paged prefill attention (`k_attn_b_paged`): AttnBArgs + pool geometry (slot 8 = page table; min_kpos = key floor)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PagedBAttnArgs { a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32 }
+/// page -> page across every slot of the kind (`k_page_copy`: COW / prefix pinning)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PageCopyArgs { n_pages: u32, src: u32, dst: u32, pad: u32 }
+/// one page-table entry (`k_pt_set`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PtSetArgs { idx: u32, pid: u32, pad: [u32; 2] }
+/// raw K/V row relocation across pages (`k_page_reloc_rows`: SCR / NoPE unaligned spans)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_wrap: u32, dst_wrap: u32, n_slots: u32, pad: u32 }
+/// deferred split-K combine for WHT-KV4 (`k_attn_combine_kv4`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u32 }
+/// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged[_kv4]_sparse_d`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
+/// Quest per-page summary builder (`k_summarize_full_pages`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, is_kv4: u32 }
+/// Quest candidate page scorer (`k_score_pages_quest`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
+/// Speculative verify sequential K/V prep (`k_verify_kvprep`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyKvPrepArgs {
+    ntok: u32, tstride: u32, pos0: u32, n_pages: u32, slot: u32, pt_wrap: u32,
+    k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32, cs_off: u32,
+    kdyn_off: i32, vdyn_off: i32,
+    is_kv4: u32, save_hist: u32, hist_slot: u32, pad: u32,
+}
+/// Speculative verify sequential post-conv (`k_verify_postconv`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyPostConvArgs {
+    ntok: u32, tstride: u32, in_off: u32, out_off: u32, convw_off: u32, cs_off: u32,
+    res_off: i32,
+    save_hist: u32, hist_slot: u32, hist_ch_off: u32, pad0: u32, pad1: u32,
+}
+/// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
+/// Generic D2D float slice copy (`k_copy_f32`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 16], seq_id: [u32; 16], close_toks: [u32; 12] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32 }
+
+/// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
+struct SpecScratch {
+    /// Pre-verify snapshot of all 48 slots' 3-tap conv state (`N_SLOT * NCH * 3` floats = 3.66 MiB)
+    cs_pre: Buf,
+    /// Per-slot raw pre-conv inputs `(k, v, wo, moe)` for up to 8 verify tokens (`48 * 8 * NCH` floats = 10.2 MiB)
+    hist: Buf,
+    /// Lazy Prelude+Loop-0 CS snapshots (`[8][18 * NCH * 3]` floats = 11.0 MiB) for `--spec-loop` rollback
+    cs_l0: Option<Buf>,
+}
+
+/// Always-resident Quest page summaries & selection scratch for paged sparse full-attention.
+struct SparseState {
+    cfg: crate::sparse::SparseCfg,
+    max_pages: usize,
+    n_slots: usize,
+    /// `[n_slots][max_pages][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
+    sum_buf: Buf,
+    /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
+    scores_buf: Buf,
+    /// host-pinned `[max_pages]` u32 selected logical page indices read by `k_attn_paged*_sparse_d`
+    sel_buf: Buf,
+    /// complete logical pages `[0 .. summarized_to)` whose summaries are already built
+    summarized_to: Cell<usize>,
+    /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
+    disk_pages_read: Cell<u64>,
+    disk_pages_skipped: Cell<u64>,
+}
+
+/// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
+/// The default (`skip_full_kv_write = false, swa_min_kpos = 0`) is bit-identical to normal prefill.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PrefillOpts {
+    /// Do not overwrite full-attention K/V rows (preserves exact pasted/relocated full-slot pages).
+    pub skip_full_kv_write: bool,
+    /// Do not overwrite sliding-window K/V rows (preserves intact SWA tail pages during seam passes).
+    pub skip_swa_kv_write: bool,
+    /// Clamp SWA prefill attention keys to `>= swa_min_kpos` (prevents reading unpopulated pages before `r0`).
+    pub swa_min_kpos: usize,
+}
+
+// ---- batched decode arg structs (docs/multi-stream.md phase 3b; src/hip_dec.hip, src/hip_paged.hip)
+/// sequences per batched dispatch: `MVB_NT` in src/hip_dec.hip
+pub const MVB_NT: usize = 4;
+/// max tokens per verify dispatch: `MVB_MAX_NT` in src/hip_dec.hip
+pub const MVB_MAX_NT: usize = 8;
+/// conv-state floats per stream: `cs_off(seq, 0)` of stream `seq + 1` minus stream `seq`
+pub const CS_SEQ: usize = N_SLOT * NCH * 3;
+/// segmented matvec over every stream (`k_mv_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MvBArgs { a: MvArgs, ntok: u32, tstride: u32, cs_stride: u32, pad: u32 }
+/// pre-quantize unique Q8_0 input slices for `k_mv_q8_b` / `k_mv_loopcd_q8_b`
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MvQuantBArgs {
+    nslot: u32, ntok: u32, tstride: u32, xq_off: u32,
+    xd_off: u32, pad0: u32, pad1: u32, pad2: u32,
+    in_off: [u32; 4],
+    k: [u32; 4],
+}
+/// zero-LDS batched Q8_0 segmented matvec (`k_mv_q8_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MvQ8BArgs { b: MvBArgs, xq_off: u32, xd_off: u32, pad0: u32, pad1: u32 }
+/// expert gate+up / down over every stream (`k_moe_gu_b`, `k_moe_down_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeBArgs { a: MoeArgs, ntok: u32, tstride: u32, cs_stride: u32, as_off: u32, tiles_off: u32, ntiles_off: u32, pad: u32 }
+/// routing tile list of one batched step (`k_moe_tiles_dec_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct TileArgs { ntok: u32, tstride: u32, sel_off: u32, as_off: u32, tiles_off: u32, ntiles_off: u32, pad: [u32; 2] }
+/// pre-quantize MoE SiTU activations once per verify layer (`k_moe_quant_act_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeQuantActArgs { ntok: u32, tstride: u32, act_off: u32, xq_off: u32, xd_off: u32, pad: [u32; 3] }
+/// one stream of a batched decode attention dispatch (`k_attn_paged_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnTok { pos: u32, nkeys: u32, first_pos: u32, kps: u32, nsplit: u32, sp0: u32, tau: f32, par: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PagedAttnBArgs { pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32, tok: [AttnTok; 8] }
+
+/// multimodal vision embedding override (`k_embed_override` in `src/hip_serve.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct EmbedOvrArgs { out_off: u32, n_ovr: u32, dim: u32, pad: u32 }
+
+/// Phase 3c serving arg structs (src/hip_serve.hip)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedKvPrepArgs {
+    a: KvPrepArgs,
+    n_pages: u32, slot: u32, pt_wrap: u32, cs_stride: u32,
+    pt_base: u32, pt_stride: u32,
+    tok_seg_off: u32, seg_seq_off: u32, seg_t0_off: u32, seg_p0_off: u32,
+    pad0: u32, pad1: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedPostConvArgs {
+    a: ConvBArgs,
+    cs_stride: u32, tok_seg_off: u32, seg_seq_off: u32, seg_t0_off: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedStateArgs {
+    a: StateArgs,
+    cs_stride: u32, seg_seq_off: u32, seg_t0_off: u32, seg_len_off: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedBAttnArgs {
+    a: AttnBArgs,
+    n_pages: u32, slot: u32, pt_wrap: u32, pad0: u32,
+    pt_base: u32, pt_stride: u32, qtiles_off: u32, pad1: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ArgmaxBatchArgs {
+    logits_off: u32, n: u32, part_off: u32, nparts: u32,
+    tstride: u32, ntok: u32, compact_off: u32, pad: u32,
+    out_idx: [u32; 8],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct TopkLogitsBArgs {
+    logits_off: u32, n: u32, topk_off: u32, tstride: u32,
+    ntok: u32, pad0: u32, pad1: u32, pad2: u32,
+    top_k: [u32; 8],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SampleStream {
+    temp: f32, top_p: f32,
+    top_k: u32, out_idx: u32, rng_idx: u32, pad: u32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SampleBatchArgs {
+    topk_off: u32, tstride: u32, ntok: u32, compact_off: u32,
+    softcap: f32,
+    pad0: u32, pad1: u32, pad2: u32,
+    s: [SampleStream; 8],
+}
+
+/// Per-stream GPU sampling parameters for batched decode & packed prefill (Phase 3c).
+/// `temp <= 0.0` runs exact greedy argmax without advancing the stream's RNG state.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchSample {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+}
+impl BatchSample {
+    pub fn greedy() -> BatchSample { BatchSample { temp: 0.0, top_k: 1, top_p: 1.0 } }
+    pub fn is_greedy(&self) -> bool { self.temp <= 0.0 || self.top_k <= 1 }
+}
+impl Default for BatchSample {
+    fn default() -> Self { Self::greedy() }
+}
+
+/// One sequence segment in a packed multi-sequence prefill batch (`Engine::encode_prefill_packed`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackedSeg {
+    pub seq: usize,
+    pub p0: usize,
+    pub len: usize,
+    /// Compute final-token logits and write next token to `TOKS[tok_base(seq) + p0 + len]`.
+    pub want_logits: bool,
+    pub sample: BatchSample,
+    /// Optional lower key-position clamp for SWA attention during bounded SWA replay (0 = disabled).
+    pub swa_min_kpos: usize,
+}
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
+/// --loop-cd: z = (1 + a) * z_last - a * z_early, in place on the final logits vector
+#[allow(dead_code)]
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LoopCdArgs { dst: u32, early: u32, n: u32, a: f32, pad: [u32; 3] }
+/// --loop-cd fused lm_head (`k_mv_loopcd` / `k_mv_loopcd_b`): reads output.weight once for both vectors
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LoopCdMvArgs { seg: Seg, early_off: u32, n_vocab: u32, ntok: u32, tstride: u32, alpha: f32, pad: [u32; 3] }
+/// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
+/// --loop-cd (prefill): one float row gathered out of a per-token vector into a decode vector
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
+/// --loop-cd (prefill): the tail slots' K/V row at the prefill's last position, saved and restored
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 12], dst: [u32; 12] }
+/// the same row through a page table (`k_loopcd_kv_paged`): pool at 3, backup at 8, table at 9
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvBakPagedArgs { n: u32, dir: u32, n_pages: u32, pt_wrap: u32, pos: u32, pad: [u32; 3], slot: [u32; 12], dst: [u32; 12] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
+
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct MoeArgs {
+    pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub x_off: u32,
+    pub norm_off: i32, pub ss_off: i32, pub ss_n: i32, pub eps: f32,
+    pub gu_lo: u32, pub gu_hi: u32, pub gu_expert_bytes: u32, pub gu_row_bytes: u32, pub gu_type: u32,
+    pub act_off: u32, pub wscale: f32, pub beta: f32, pub lbeta: f32,
+    pub dn_lo: u32, pub dn_hi: u32, pub dn_expert_bytes: u32, pub dn_row_bytes: u32,
+    pub dn_type: u32, pub out_off: u32, pub res_off: i32, pub cs_off: u32,
+    pub convw_off: u32, pub pad: [u32; 3],
+}
+
+// ---- prefill arg structs (mirror prefill.metal)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, in_off: u32, out_off: u32, ldo: u32, wsrc: u32, in2: u32 }
+/// int8 dense prefill GEMM (k_gemm_qx, hip_gemm.hip): a segment list whose activations come from the
+/// quantised slab bound to slots 3/4 instead of per-segment arena offsets
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QxSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, out_off: u32, ldo: u32, wsrc: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QxArgs { nseg: u32, t: u32, q_off: u32, s_off: u32, seg: [QxSeg; 10] }
+/// f32 arena rows -> int8 rows + one fp32 scale per 32 values (k_quant8)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuantArgs { src_off: u32, src_stride: u32, rows: u32, k: u32, dst_off: u32, dst_stride: u32, s_off: u32, s_stride: u32 }
+/// f32 rows of the arena -> fp16 rows of a separate buffer (k_f32_to_f16: the destination is its own buffer slot)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct F2HArgs { pub src_off: u32, pub dst_off: u32, pub k: u32, pub rows: u32, pub src_stride: u32, pub dst_stride: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlBJob { pub u_off: u32, pub m_off: u32, pub g_off: u32, pub f_off: u32, pub out_off: u32, pub norm_w: u32, pub h_off: i32, pub nof32: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct CtrlBArgs { pub n: u32, pub pad: [u32; 3], pub job: [CtrlBJob; 4] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct GemmArgs { nseg: u32, t: u32, pad: [u32; 2], seg: [GSeg; 10] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeGemmArgs {
+    w_lo: u32, w_hi: u32, expert_bytes: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, x_off: u32,
+    gather: u32, perm_off: u32, tiles_off: u32, ntiles_off: u32, out_off: u32, ldo: u32, situ: u32, pad: u32,
+    beta: f32, lbeta: f32, pad2: [f32; 2],
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct TopkBArgs { pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub t: u32, pub wscale: f32, pub pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct RouteArgs { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, tiles_off: u32, ntiles_off: u32, tile: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct StateArgs { x_off: u32, ldx: u32, cs_off: u32, nch: u32, t: u32, pad: [u32; 3] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvPrepArgs {
+    t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, cs_off: u32, q_off: u32,
+    k_off: u32, v_off: u32, r_off: u32, kdyn_off: i32, vdyn_off: i32, qp_off: u32, rp_off: u32, qhalf: u32,
+    kconv_w: u32, vconv_w: u32, qclip_w: u32, relclip_w: u32, log_alpha: f32, log_floor: f32, is_full: u32, kpos0: i32,
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct AttnBArgs { t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, window: u32, qp_off: u32,
+                   rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, ghalf: u32, kpos0: i32, pad: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvCopyArgs { n: u32, pos0: u32, ring_k: u32, ring_v: u32, cap: u32, sk_off: u32, sv_off: u32, scap: u32, kpos0: i32, to_ring: u32, pad: [u32; 2] }
+
+/// batch (prefill) arena: per-token activation arrays [T][dim], f32 offsets into the same arena buffer
+#[derive(Clone, Copy, Default)]
+pub struct BArena {
+    vec0: u32, q: u32, gate: u32, k: u32, v: u32, rel: u32, sink: u32, kdyn: u32, vdyn: u32, qp: u32, rp: u32, attn_g: u32,
+    inp: [u32; 3], msg: [u32; 4], cin: [u32; 3], fin: u32, finc: u32, ctrlg: [u32; 4],
+    cat_u: [u32; 4], cat_m: [u32; 4], gain_o: [u32; 4], forget_o: [u32; 4],
+    sk: u32, sv: u32,
+    wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32,
+    tiles_gu: u32, ntiles_gu: u32, act: u32, yd: u32, end: u32,
+    /// tokens this layout was sized for (0: no batch arena allocated)
+    cap: usize,
+}
+impl BArena {
+    /// offsets for a batch of up to `t` tokens.
+    fn new(start: u32, t: usize, kvb: usize) -> BArena {
+        let mut o = start;
+        let align = |n: usize| ((n + 63) / 64 * 64) as u32;
+        let mut b = BArena { cap: t, ..Default::default() };
+
+        // Persistent across Phase 1 (Attention) and Phase 2 (FFN/MoE) within a layer:
+        let take_p = |o: &mut u32, n: usize| { let r = *o; *o += align(n); r };
+        b.vec0 = take_p(&mut o, B_NVEC * t * E);
+        for i in 0..4 { b.msg[i] = take_p(&mut o, t * E); }
+        // `cat_m[3]` is written alongside `msg[0..4]` before Phase 1 and read in Phase 2.
+        b.cat_m[3] = take_p(&mut o, t * E);
+        // sliding-window K/V scratch of the batch (also reused by packed --loop-cd snapshot)
+        b.sk = take_p(&mut o, NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
+        b.sv = take_p(&mut o, NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
+
+        let phase_base = o;
+
+        // Phase 1 (Attention): dead as soon as `k_postconv_b` writes `mid` into `b.vec0`.
+        let mut o1 = phase_base;
+        b.q = take_p(&mut o1, t * NH * HD);
+        b.gate = take_p(&mut o1, t * NH * HD);
+        b.k = take_p(&mut o1, t * NKV * HD);
+        b.v = take_p(&mut o1, t * NKV * HD);
+        b.rel = take_p(&mut o1, t * NH * NREL);
+        b.sink = take_p(&mut o1, t * NH);
+        b.kdyn = take_p(&mut o1, t * 32);
+        b.vdyn = take_p(&mut o1, t * 32);
+        b.qp = take_p(&mut o1, t * NH * HD);
+        b.rp = take_p(&mut o1, t * NH * NREL);
+        b.attn_g = take_p(&mut o1, t * NH * HD);
+        for i in 0..3 { b.inp[i] = take_p(&mut o1, t * E); }
+        for i in 0..3 { b.cin[i] = take_p(&mut o1, t * E); }
+        for i in 0..3 {
+            b.cat_u[i] = take_p(&mut o1, t * E);
+            b.cat_m[i] = take_p(&mut o1, t * E);
+            b.gain_o[i] = take_p(&mut o1, t * E);
+            b.forget_o[i] = take_p(&mut o1, t * E);
+            b.ctrlg[i] = take_p(&mut o1, t * 64);
+        }
+        b.wo_y = take_p(&mut o1, t * E);
+
+        // Phase 2 (FFN / MoE): aliased cleanly over Phase 1 scratch (`mid` lives in `b.vec0`, `msg[3]` & `cat_m[3]` in persistent).
+        let mut o2 = phase_base;
+        b.fin = take_p(&mut o2, t * E);
+        b.finc = take_p(&mut o2, t * E);
+        b.cat_u[3] = take_p(&mut o2, t * E);
+        b.gain_o[3] = take_p(&mut o2, t * E);
+        b.forget_o[3] = take_p(&mut o2, t * E);
+        b.ctrlg[3] = take_p(&mut o2, t * 64);
+        b.ffn_y = take_p(&mut o2, t * E);
+        b.rlog = take_p(&mut o2, t * NEXP);
+        b.sel = take_p(&mut o2, t * 16);
+        b.perm = take_p(&mut o2, t * TOPK);
+        b.inv = take_p(&mut o2, t * TOPK);
+        b.tiles = take_p(&mut o2, (t * TOPK / 32 + NEXP + 1) * 4);
+        b.ntiles = take_p(&mut o2, 64);
+        // the gate+up consumer reads 64-assignment tiles when it runs k_moe_gemm_q10; down keeps the 32-wide list
+        b.tiles_gu = take_p(&mut o2, (t * TOPK / 64 + NEXP + 1) * 4);
+        b.ntiles_gu = take_p(&mut o2, 64);
+        b.act = take_p(&mut o2, t * TOPK * FF);
+        b.yd = take_p(&mut o2, t * TOPK * E);
+
+        b.end = o1.max(o2);
+        b
+    }
+    fn vec(&self, i: usize) -> u32 { self.vec0 + (i * self.cap * E) as u32 }
+}
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(crate) struct ArgmaxArgs { pub logits_off: u32, pub n: u32, pub part_off: u32, pub nparts: u32, pub out_index: u32, pub pad: [u32; 3] }
+
+// ----------------------------------------------------------------------------- weights
+#[derive(Clone, Copy, Default, Debug)]
+pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pub k: u32, pub expert_bytes: u64 }
+
+fn qw(g: &Gguf, name: &str) -> QW {
+    let t = g.tensor(name);
+    let rb = t.row_bytes();
+    // ROCm: the port places weights itself (VRAM + pinned-host overflow), so offsets/addresses come
+    // from the tier plan; without a plan (Metal) the tensor's offset in the mapped file is used.
+    let off = crate::tier::offset_of(name).unwrap_or(t.file_off);
+    QW { off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
+}
+
+pub struct Layer {
+    pub swa: bool,
+    pub wq: QW, pub wgate: QW, pub wk: QW, pub wv: QW, pub wo: QW, pub wrel: QW, pub wsink: QW,
+    pub kconvp: Option<QW>, pub vconvp: Option<QW>,
+    pub attn_norm: i32, pub q_inp_norm: i32, pub k_inp_norm: i32, pub v_inp_norm: i32,
+    pub attn_res_query: i32, pub n_attn_q: u32,
+    pub ffn_res_query: u32, pub ffn_norm: u32,
+    pub q_clip: u32, pub rel_clip: u32, pub rel_bias: u32, pub k_conv: u32, pub v_conv: u32,
+    pub attn_post_conv: u32, pub ffn_post_conv: u32,
+    /// transposed SoA conv weights [4][dim] in PB for coalesced float4 batched decode
+    pub k_conv_t: u32, pub v_conv_t: u32, pub attn_post_conv_t: u32, pub ffn_post_conv_t: u32,
+    pub router: u32, pub exp_bias: u32,
+    pub gu: QW, pub dn: QW,
+}
+
+#[derive(Clone, Copy)]
+pub struct LoopW { pub msg_query: u32, pub down: [u32; 4], pub gain: [u32; 4], pub forget: [u32; 4] }
+
+/// f32 bits -> IEEE fp16 bits, round to nearest even, subnormals preserved. The router/controller
+/// matrices are bf16-origin F32, so this is exact except where |w| < 2^-17: 0.33% of this file's 35.5M
+/// such values lose their last mantissa bits there (fp16 subnormals have fewer effective bits). Max |w|
+/// is 12.7, well inside fp16's range.
+fn f32_to_f16(u: u32) -> u16 { crate::kvrec::f32_to_f16_bits(f32::from_bits(u)) }
+
+struct Pb { data: Vec<u8> }
+impl Pb {
+    fn align(&mut self) { while self.data.len() % 256 != 0 { self.data.push(0); } }
+    fn f32(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name}");
+        self.data.extend_from_slice(g.bytes(t));
+        off
+    }
+    /// Transpose [dim][4] f32 conv weights into [4][dim] SoA for coalesced float4 loads.
+    fn f32_conv_t(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name}");
+        let raw = g.bytes(t);
+        let n_f32 = raw.len() / 4;
+        assert!(n_f32 % 4 == 0);
+        let dim = n_f32 / 4;
+        let mut out = vec![0u8; raw.len()];
+        for c in 0..dim {
+            for k in 0..4 {
+                let s = (c * 4 + k) * 4;
+                let d = (k * dim + c) * 4;
+                out[d..d + 4].copy_from_slice(&raw[s..s + 4]);
+            }
+        }
+        self.data.extend_from_slice(&out);
+        off
+    }
+    /// F32 / F16 / BF16 / Q8_0 -> FP16 for the router and loop-controller matrices. Halves the
+    /// parameter buffer's weight bytes; the decode dot can then use v_dot2c_f32_f16 (gfx1030 has
+    /// no bf16 dot), and prefill's deq16_any becomes a copy. Supporting Q8_0/F16/BF16 lets clean
+    /// Atomic Dynamic GGUFs (e.g. Inkling-2-Mini-AD-IQ4_XS.gguf where loop_*_ctrl_* are Q8_0)
+    /// load natively without re-quantizing.
+    fn f16(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        let raw = g.bytes(t);
+        match t.ty {
+            T_F32 => {
+                assert_eq!(raw.len() % 4, 0, "{name}");
+                for c in raw.chunks_exact(4) {
+                    let u = u32::from_le_bytes(c.try_into().unwrap());
+                    self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+                }
+            }
+            T_F16 => {
+                assert_eq!(raw.len() % 2, 0, "{name}");
+                self.data.extend_from_slice(raw);
+            }
+            T_BF16 => {
+                assert_eq!(raw.len() % 2, 0, "{name}");
+                for c in raw.chunks_exact(2) {
+                    let b = u16::from_le_bytes([c[0], c[1]]);
+                    let u = (b as u32) << 16;
+                    self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+                }
+            }
+            T_Q8_0 => {
+                // Q8_0 block: 2-byte fp16 scale d + 32 signed i8 quants (34 bytes per 32 weights)
+                assert_eq!(raw.len() % 34, 0, "{name}");
+                for blk in raw.chunks_exact(34) {
+                    let d = crate::kvrec::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for &q in &blk[2..] {
+                        let v = d * (q as i8 as f32);
+                        self.data.extend_from_slice(&f32_to_f16(v.to_bits()).to_le_bytes());
+                    }
+                }
+            }
+            other => panic!("{name}: unsupported param tensor type {other} ({})", type_name(other)),
+        }
+        off
+    }
+}
+
+// ----------------------------------------------------------------------------- activation arena (f32 offsets)
+#[derive(Clone, Copy)]
+pub struct Arena {
+    pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
+    pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub logits2: u32, pub amax: u32, pub total: u32,
+}
+const N_VEC: usize = 16;
+/// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
+pub(crate) const B_NVEC: usize = 10;
+
+impl Arena {
+    fn new(max_split: usize, vocab_pad: usize) -> Arena {
+        let mut o = (N_VEC * E) as u32;
+        let mut take = |n: usize| { let r = o; o += ((n + 63) / 64 * 64) as u32; r };
+        let q = take(NH * HD); let gate = take(NH * HD); let k = take(NKV * HD); let v = take(NKV * HD);
+        let rel = take(NH * NREL); let sink = take(NH); let kdyn = take(32); let vdyn = take(32);
+        let attn_g = take(NH * HD);
+        let inp = [take(E), take(E), take(E)];
+        let msg = [take(E), take(E), take(E), take(E)];
+        let cin = [take(E), take(E), take(E)];
+        let ctrlg = [take(64), take(64), take(64), take(64)];
+        let ssp = [take(128), take(128), take(128), take(128)];
+        let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
+        let fin = take(E); let finc = take(E); let fout = take(E); let fout2 = take(E);
+        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let part = take(NH * max_split * (HD + 2));
+        let logits = take(vocab_pad);
+        let logits2 = take(vocab_pad);      // --loop-cd: the contrast pass's logits
+        let amax = take(2 * 256);
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, logits, logits2, amax, total: o }
+    }
+    pub fn vec(i: usize) -> u32 { (i * E) as u32 }
+}
+
+// round-robin vector allocator that never hands out a live vector
+pub(crate) struct VecAlloc { pub next: usize, pub n: usize }
+impl VecAlloc {
+    pub(crate) fn alloc(&mut self, live: &[usize]) -> usize {
+        for _ in 0..self.n {
+            let c = self.next;
+            self.next = (self.next + 1) % self.n;
+            if c != 0 && !live.contains(&c) { return c; }
+        }
+        panic!("vector pool exhausted");
+    }
+}
+
+/// `Engine::snapshot`: the conv state plus the part of the K/V cache a rerun of the decode steps
+/// needs (the sliding-window part). `kv` is raw records, so fp16 and kv8 share the format; on the
+/// paged path `meta` is the page-table/allocator blob `crate::kvsnap` defines, and on the dense rings
+/// it is empty.
+pub struct KvSnapshot { cs: Vec<u8>, kv: Vec<u8>, meta: Vec<u8> }
+impl KvSnapshot {
+    /// the paged page-table blob; empty for a dense snapshot
+    pub fn paged_meta(&self) -> &[u8] { &self.meta }
+    /// bytes of raw K/V records the snapshot holds (the sliding-window part)
+    pub fn payload_len(&self) -> usize { self.kv.len() }
+}
+
+pub struct Engine {
+    pub g: Gguf,
+    pub gpu: Gpu,
+    pub(crate) w: Buf, pub pb: Buf, pub cs: Buf, pub toks: Buf, pub(crate) ctr: Buf,
+    /// expert weights that did not fit in VRAM (pinned host memory, read over PCIe by the MoE kernels)
+    pub whost: Buf,
+    /// CPU expert FFN for the host-tiered experts (`None` when INK_CPU_MOE=0 or the CPU lacks AVX2)
+    pub cpu_moe: std::cell::RefCell<Option<crate::cpu_moe::CpuMoe>>,
+    /// fp16 activation staging for the prefill GEMMs' fdot2 consumers (k_gemm_p / k_moe_gemm_p):
+    /// one slab per dispatch, written by k_f32_to_f16 into buffer slot 3
+    xg: std::cell::RefCell<Option<Buf>>,
+    /// int8 activation staging for the dense prefill GEMM (k_gemm_qx): one slab of token rows plus its
+    /// per-32 scales, written by k_quant8 into buffer slots 3/4
+    xq: std::cell::RefCell<Option<Buf>>,
+    /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
+    act: std::cell::RefCell<Buf>,
+    /// K/V cache (fp16, dense mode only). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
+    /// layers every key. Both buffers are sized to the context and grow with it.
+    pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
+    /// per slot: (is sliding-window, index among the slots of its kind)
+    pub slot_kind: Vec<(bool, usize)>,
+    tier: Option<Tier>,
+    /// `--kv-disk` with `INK_PAGED_KV=1`: the full-attention pages that are not resident, and the staging
+    /// pool a step streams them into
+    pgd: RefCell<Option<PgDiskState>>,
+    /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
+    sparse: RefCell<Option<SparseState>>,
+    /// lossless speculative verification & 48-slot CS rollback scratch (allocated lazily on first verify)
+    spec: RefCell<Option<SpecScratch>>,
+    /// optional native GPU DSpark block-8 drafter (`--dspark <gguf>`)
+    pub dspark: RefCell<Option<crate::dspark::DsparkEngine>>,
+    /// device scratch `[4, cap, E]` f32 for capturing DSpark target visits `[5, 23, 41, 48]`
+    dspark_taps: RefCell<Option<crate::dspark::DsparkTapBuf>>,
+    /// optional `.qualia` static per-layer residual biases (`--qualia <path>`)
+    qualia_biases: RefCell<Option<crate::qualia::QualiaBiases>>,
+    /// FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; mixed into `model_fingerprint`)
+    qualia_fp: std::cell::Cell<u64>,
+    /// Applied `.qualia` ternary weight edits & bias edits (retained for `CpuModel` parity under `--cpu-offload`)
+    qualia_ternary: RefCell<Vec<crate::qualia::TernaryEdit>>,
+    qualia_bias_edits: RefCell<Vec<crate::qualia::BiasEdit>>,
+    /// special token IDs for `<|content_thinking|>` gating of `BIAS_FLAG_THINK_ONLY` biases
+    pub(crate) tok_think_open: Option<u32>,
+    pub(crate) tok_think_close: Vec<u32>,
+    /// per-stream `(next_pos_to_scan, in_think)` cursor over `self.toks`
+    stream_think: RefCell<Vec<(usize, bool)>>,
+    /// active thinking-gate mode for current dispatch: 0=none, 1=all, 2=inline64, 3=buf9
+    qualia_think_mode: std::cell::Cell<u32>,
+    qualia_think_mask: std::cell::Cell<u64>,
+    /// per-stream GPU-visible thinking state (`[streams] u32`) updated in-stream by `k_think_upd`
+    qualia_think_state: Buf,
+    qualia_think_bits: RefCell<Buf>,
+    pub layers: Vec<Layer>,
+    pub(crate) loops: Vec<LoopW>,
+    pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
+    pub ar: Arena,
+    pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pf_legacy: bool, pf_f16: bool,
+    pub skip: std::cell::Cell<u32>,
+    pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
+    /// `--loop-cd <alpha>`: loop-wise contrastive decoding on prefill's last token and decode steps
+    /// (default `DEFAULT_LOOP_CD`, 0 = off), and which loop pass the contrast snapshot is taken at.
+    /// Shaping (`softcap`) stays where it was: it is monotone, so capping the contrasted logits is the
+    /// same as capping both sides.
+    pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
+    /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
+    cs_bak: Buf,
+    /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
+    kv_bak: Buf,
+    /// `INK_PAGED_KV=1`: paged prefill and decode (docs/paged-kv.md). Set at load; `paged` is the pool,
+    /// allocated at load and filled by the prefill. Off is the default (dense) path.
+    pub paged_mode: bool,
+    pub paged: std::cell::RefCell<Option<crate::paged::PagedKv>>,
+    /// phase 3b: the batched decode arena. One single-token `Arena` slice per stream (so every arena
+    /// offset is shared with the single-token path) plus the step's routing tile list, which the
+    /// streams share. Allocated on the first `step_batch`.
+    batched: std::cell::RefCell<Option<BatchDec>>,
+    /// phase 3c: per-stream SplitMix64 RNG states on the GPU (`u64[streams]`) for GPU top-k/top-p sampling
+    rng: Buf,
+    /// phase 3c: reusable metadata buffer (`u32[]`) for packed multi-sequence prefill dispatches
+    packed_meta: std::cell::RefCell<Option<Buf>>,
+    /// multimodal vision embedding overrides per stream (`pos -> [f32; E]`), bypassing `tok_embd` + `tok_norm`
+    embd_overrides: RefCell<Vec<std::collections::HashMap<usize, Vec<f32>>>>,
+    /// lazy GPU staging buffers `(embds_f32, rows_u32)` for `k_embed_override` (0 VRAM when unused)
+    embd_ovr_buf: RefCell<Option<(Buf, Buf)>>,
+    pub max_ctx: usize,
+    /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
+    pub streams: usize,
+    pub n_vocab: usize,
+    /// GGUF `rope.dimension_count`: must be 0 (NoPE) for page sharing / relocation
+    pub rope_dim: u64,
+    pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub situ_beta: f32, pub situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
+}
+
+/// `#define XQ_MAX 4096` in `src/hip_dec.hip`. `k_mv` stages a Q8_0 segment's activation vector as int8
+/// in one `__shared__ signed char xq[XQ_MAX]` per workgroup (`quant_x_i8`), so a Q8_0 segment longer than
+/// this writes past that array -- and nothing in the kernel checks. `xq_max_matches_the_kernel` keeps the
+/// two numbers together.
+pub(crate) const XQ_MAX: usize = 4096;
+/// `#define LM_XQ_MAX 3072` in `src/hip_dec.hip` (batched fused --loop-cd lm_head activation staging)
+pub(crate) const LM_XQ_MAX: usize = 3072;
+
+/// one `k_mv` segment has to fit the int8 activation staging buffer (see `XQ_MAX`)
+fn check_mv_segment(role: &str, ty: u32, k: usize) {
+    assert!(ty != T_Q8_0 || k <= XQ_MAX,
+        "{role}: a Q8_0 k_mv segment of K = {k} exceeds XQ_MAX = {XQ_MAX}, the int8 activation staging \
+         buffer in src/hip_dec.hip (quant_x_i8), and k_mv would write past it. Split the segment, or raise \
+         XQ_MAX in both files.");
+}
+
+pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
+    if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+/// Slot execution order of a decode step, matching `encode_step_cx`. With `--loop-cd`, the contrast
+/// tail (`LOOP_END..N_PHYS`) runs immediately after `cd_pass` finishes and before the real tail, so the
+/// dense disk tier plans cold reads for all 54 executions in the exact order `layer()` runs them.
+pub(crate) fn tier_exec_order(cd: bool, cd_pass: usize) -> Vec<usize> {
+    let cd_pass = cd_pass.min(N_PASS - 1);
+    let mut order: Vec<usize> = (0..LOOP_START).collect();
+    for pass in 0..N_PASS {
+        for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); }
+        if cd && pass == cd_pass { order.extend(LOOP_END..N_PHYS); }
+    }
+    order.extend(LOOP_END..N_PHYS);
+    order
+}
+
+/// `Engine::load_with_opts`: the context, the cache width, and how many independent sequences the
+/// engine is sized for. `Engine::load`/`load_with` are the single-stream presets.
+/// When `page_budget` is `Some`, paged KV is enabled automatically and the page pools are sized
+/// from the budget (`INK_PAGE_MIB`, `INK_PAGE_SPLIT`, respecting `INK_VRAM_RESERVE`) instead of
+/// `streams * max_ctx`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadOpts {
+    pub max_ctx: usize,
+    /// keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact)
+    pub kv8: bool,
+    /// hybrid WHT-KV4 for the 8 full-attention slots while 40 SWA slots stay 8-bit (`--kv4`; implies paged + kv8)
+    pub kv4: bool,
+    /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
+    pub sparse: crate::sparse::SparseCfg,
+    /// independent sequences: per-sequence page tables, conv state and token rows
+    pub streams: usize,
+    /// optional Phase 3c page budget for multi-stream serving (`None` = fixed `streams * max_ctx`)
+    pub page_budget: Option<crate::paged::PageBudget>,
+    /// extra VRAM bytes withheld from `page_budget` (e.g. for `--dspark` weights + draft KV)
+    pub extra_reserve_bytes: usize,
+}
+
+impl Default for LoadOpts {
+    fn default() -> Self {
+        LoadOpts {
+            max_ctx: 4096,
+            kv8: false,
+            kv4: false,
+            sparse: crate::sparse::SparseCfg::default(),
+            streams: 1,
+            page_budget: None,
+            extra_reserve_bytes: 0,
+        }
+    }
+}
+
+fn env_sparse_cfg() -> crate::sparse::SparseCfg {
+    let top_k = SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed)
+        .max(std::env::var("INK_SPARSE_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let recent_pages = std::env::var("INK_SPARSE_RECENT").ok().and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| SPARSE_RECENT.load(std::sync::atomic::Ordering::Relaxed));
+    crate::sparse::SparseCfg { top_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
+}
+
+impl Engine {
+    pub fn load(path: &str, max_ctx: usize) -> Engine {
+        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+    }
+    /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+    }
+    pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, sparse, streams, page_budget, extra_reserve_bytes } = o;
+        let kv4 = kv4_in || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        // Hybrid KV4: 8 full-attention slots use WHT-KV4 while 40 SWA slots stay 8-bit (`--kv8`).
+        let kv8 = kv8_in || kv4;
+        let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
+        assert!(streams >= 1, "an engine serves at least one stream");
+        let t0 = std::time::Instant::now();
+        let g = Gguf::open(path).expect("open gguf");
+        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
+        assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
+        let a = |k: &str| format!("inkling2_loop.{k}");
+        assert_eq!(g.u(&a("embedding_length")) as usize, E);
+        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
+        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
+        assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
+        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
+        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
+        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
+        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
+        assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
+        assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
+        let rope_dim = g.u(&a("rope.dimension_count"));
+        // Paged KV (INK_PAGED_KV=1 or LoadOpts.page_budget.is_some()): pages carry no position, so
+        // sharing/relocation is a raw copy only if the model has no RoPE. The sliding-window pool
+        // must hold the window plus one unaligned slack page for decode, and a prefill chunk's own
+        // pages beside it (paged::swa_pages). Both kinds write and read pages directly; there is no
+        // dense ring in paged mode.
+        let paged_mode = page_budget.is_some() || kv4 || sparse.enabled() || env_flag("INK_PAGED_KV");
+        if paged_mode {
+            assert_eq!(rope_dim, 0,
+                "INK_PAGED_KV needs a NoPE model: page rows are relocatable only if K/V carry no position");
+            assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
+            assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
+                "33 pages = 32 visible + one slack page");
+            let kv_tag = if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
+            let sp_tag = if sparse.enabled() { format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages) } else { String::new() };
+            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{sp_tag}",
+                if page_budget.is_some() { "page-budgeted" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
+                streams);
+        }
+        assert!(paged_mode || streams == 1,
+            "the dense K/V rings are one sequence's; {streams} streams need INK_PAGED_KV=1");
+        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+
+        // ---- ROCm weight placement. The GGUF is 16.2 GiB and the card has 16 GiB: whatever does not
+        // fit goes to pinned host memory (the MoE experts, read over PCIe only for the 8 routed
+        // experts per token). Must happen before any `qw()` reads an offset.
+        let kvb0 = if kv8 { 1 } else { 2 };
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).min(max_ctx);
+        assert!(chunk % 32 == 0 && chunk <= 4096);
+        let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
+        let budget = crate::hip::weight_budget_with(max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes);
+        let mut pl = crate::tier::plan(&g, budget);
+        let (w, whost) = gpu.load_weights(&g, &mut pl);
+        crate::tier::set_plan(pl);
+
+        let mut pb = Pb { data: Vec::new() };
+        let mut layers = Vec::new();
+        for i in 0..N_PHYS {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let swa = swa_pat[i];
+            let opt_f32 = |pb: &mut Pb, s: &str| -> i32 { if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 } };
+            let attn_norm = opt_f32(&mut pb, "attn_norm.weight");
+            let q_inp_norm = opt_f32(&mut pb, "attn_q_inp_norm.weight");
+            let k_inp_norm = opt_f32(&mut pb, "attn_k_inp_norm.weight");
+            let v_inp_norm = opt_f32(&mut pb, "attn_v_inp_norm.weight");
+            let attn_res_query = opt_f32(&mut pb, "attn_res_query.weight");
+            let n_attn_q = g.opt(&n("attn_res_query.weight")).map(|t| if t.ne.len() > 1 { t.ne[1] as u32 } else { 1 }).unwrap_or(0);
+            let layer = Layer {
+                swa,
+                wq: qw(&g, &n("attn_q.weight")), wgate: qw(&g, &n("attn_gate.weight")), wk: qw(&g, &n("attn_k.weight")),
+                wv: qw(&g, &n("attn_v.weight")), wo: qw(&g, &n("attn_output.weight")), wrel: qw(&g, &n("attn_rel.weight")),
+                wsink: qw(&g, &n("attn_sink_proj.weight")),
+                kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
+                vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
+                attn_norm, q_inp_norm, k_inp_norm, v_inp_norm, attn_res_query, n_attn_q,
+                ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
+                ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
+                q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
+                rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
+                rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
+                k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
+                v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
+                attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
+                ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
+                k_conv_t: pb.f32_conv_t(&g, &n("attn_k_conv.weight")),
+                v_conv_t: pb.f32_conv_t(&g, &n("attn_v_conv.weight")),
+                attn_post_conv_t: pb.f32_conv_t(&g, &n("attn_post_conv.weight")),
+                ffn_post_conv_t: pb.f32_conv_t(&g, &n("ffn_post_conv.weight")),
+                router: pb.f16(&g, &n("ffn_gate_inp.weight")),
+                exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                gu: qw(&g, &n("ffn_gate_up_exps.weight")),
+                dn: qw(&g, &n("ffn_down_exps.weight")),
+            };
+            assert!(layer.swa == (layer.attn_norm >= 0));
+            // Per-role weight types. The kernels dispatch on `ty` (hip_dec.hip: dot_q4k_w / dot_q6k_w /
+            // dot_q8_0_w / dot_iq4xs_w / dot_iq4nl_w / dot_f16_w, prefill deq16_any), so this is the list
+            // of types the build actually implements -- not just the ones the Q4_K_M file happens to use.
+            //   Q4_K_M file: gu Q4_K, dn Q8_0/Q5_0, dense Q4_K, output Q6_K
+            //   IQ4_XS file: gu IQ4_XS, dn IQ4_NL, dense Q8_0,  output Q8_0
+            assert!(matches!(layer.gu.ty, T_Q4_K | T_IQ4_XS), "gu type {} (k_moe_gu has Q4_K and IQ4_XS dots)", type_name(layer.gu.ty));
+            assert!(matches!(layer.dn.ty, T_Q8_0 | T_Q5_0 | T_IQ4_NL), "dn type {} (k_moe_down has Q8_0, Q5_0 and IQ4_NL dots)", type_name(layer.dn.ty));
+            for (w, role) in [(&layer.wq, "attn_q"), (&layer.wgate, "attn_gate"), (&layer.wk, "attn_k"),
+                              (&layer.wo, "attn_output"), (&layer.wrel, "attn_rel"), (&layer.wsink, "attn_sink_proj")] {
+                assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {} (k_mv has Q4_K and Q8_0 dots)", type_name(w.ty));
+                check_mv_segment(role, w.ty, w.k as usize);
+            }
+            assert!(matches!(layer.wv.ty, T_Q4_K | T_Q6_K | T_Q8_0), "attn_v type {}", type_name(layer.wv.ty));
+            check_mv_segment("attn_v", layer.wv.ty, layer.wv.k as usize);
+            for (w, role) in [(layer.kconvp.as_ref(), "attn_k_conv_proj"), (layer.vconvp.as_ref(), "attn_v_conv_proj")] {
+                if let Some(w) = w {
+                    assert!(matches!(w.ty, T_Q4_K | T_Q8_0), "{role} type {}", type_name(w.ty));
+                    check_mv_segment(role, w.ty, w.k as usize);
+                }
+            }
+            layers.push(layer);
+        }
+        let mut loops = Vec::new();
+        for i in LOOP_START..LOOP_END {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let names = ["q", "k", "v", "ffn"];
+            let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
+            for c in 0..4 {
+                lw.down[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
+                lw.gain[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
+                lw.forget[c] = pb.f16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
+            }
+            loops.push(lw);
+        }
+        let tok_norm = pb.f32(&g, "token_embd_norm.weight");
+        let output_norm = pb.f32(&g, "output_norm.weight");
+        let output_res_query = pb.f32(&g, "output_res_query.weight");
+        let tok_embd = qw(&g, "token_embd.weight");
+        let output = qw(&g, "output.weight");
+        assert!(matches!(tok_embd.ty, T_Q4_K | T_Q8_0), "token_embd type {} (k_embed has Q4_K and Q8_0 rows)", type_name(tok_embd.ty));
+        assert!(matches!(output.ty, T_Q6_K | T_Q8_0), "output type {} (k_mv has Q6_K and Q8_0 dots)", type_name(output.ty));
+        check_mv_segment("output", output.ty, output.k as usize);      // lm_head is a k_mv segment too
+        let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
+        let n_vocab_pad = output.rows as usize;
+
+        let kvb = kvb0;
+        pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));   // k_attn_h reads up to 95 rows past a relative-bias table
+        let pbuf = gpu.buffer_with(&pb.data);
+
+        let max_split = MAX_SPLIT;
+        let ar = Arena::new(max_split, n_vocab_pad);
+        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
+        // the batch arena is allocated when a prefill needs it and released when generation starts
+        let act = gpu.buffer(ar.total as usize * 4);
+        // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
+        // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
+        let mut slot_kind = Vec::new();
+        let (mut n_swa, mut n_full) = (0usize, 0usize);
+        for s in 0..N_SLOT {
+            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
+        }
+        // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
+        // paged mode has no dense rings: the page pool is the K/V cache and these are placeholders
+        // for buffer slot 3, which paged kernels rebind
+        let cap0 = if paged_mode { 0 } else { KV_CAP0.min(max_ctx) };
+        let (kv_swa, kv_full) = if paged_mode {
+            (gpu.buffer(16), gpu.buffer(16))
+        } else {
+            (gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb), gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb))
+        };
+        let cs = gpu.buffer(streams * N_SLOT * NCH * 3 * 4);
+        // one tail set per stream: the batched contrast saves and restores every stream's conv state
+        let cs_bak = gpu.buffer(streams * (N_PHYS - LOOP_END) * NCH * 3 * 4);
+        // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
+        // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
+        let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
+        let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
+        let rng = gpu.buffer_host(streams.max(1) * 8);
+        let ctr = gpu.buffer(4096 * 4);
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        // ---- CPU expert path: the host-tiered experts' weights are in pinned host memory, so the FFN
+        // for those layers can be computed where the bytes already are (see src/cpu_moe.rs) instead of
+        // being pulled over PCIe by k_moe_gu/k_moe_down.
+        let mut cpu_moe = crate::cpu_moe::CpuMoe::new(&gpu, whost.dev_ptr() as u64, whost.length());
+        if let Some(cm) = cpu_moe.as_mut() {
+            if matches!(cm.mode(), crate::cpu_moe::Mode::All | crate::cpu_moe::Mode::FirstN(_)) {
+                let ts: Vec<(u64, u64, usize, usize, usize)> = layers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        let gb = g.bytes(g.tensor(&format!("blk.{i}.ffn_gate_up_exps.weight")));
+                        let db = g.bytes(g.tensor(&format!("blk.{i}.ffn_down_exps.weight")));
+                        (l.gu.off, l.dn.off, gb.as_ptr() as usize, db.as_ptr() as usize, gb.len() + db.len())
+                    })
+                    .collect();
+                cm.adopt_mmap_experts(&ts);
+            }
+            let n_both = layers.iter().filter(|l| cm.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both).count();
+            eprintln!(
+                "[inkling] CPU MoE: {} of {} layers with their expert FFN on the CPU ({} threads, mode {:?})",
+                n_both, N_PHYS, cm.nthreads(), cm.mode()
+            );
+        }
+        let kv_file = || {
+            let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
+            // uncached I/O: F_NOCACHE on macOS, posix_fadvise(DONTNEED) on Linux (avoids F_NOCACHE==0==F_DUPFD)
+            crate::pgdisk::open_temp_uncached(&path).expect("create the K/V file")
+        };
+        let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
+        let tier = if disk && !paged_mode {
+            let file = kv_file();
+            Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
+                        min_n: TIER_MIN,
+                        stg: RefCell::new(gpu.buffer(16384)), half: Cell::new(0), pending: RefCell::new([None, None]),
+                        plan: RefCell::new(Vec::new()), execs: RefCell::new(Vec::new()), loaded: Cell::new(usize::MAX),
+                        read_bytes: Cell::new(0), read_time: Cell::new(Default::default()), unaligned: Cell::new(false) })
+        } else { None };
+        // the paged cache's evictable set is the full-attention pages (a bounded window can rebuild the
+        // sliding-window pages, nothing can rebuild a full-attention page)
+        let pgd = if disk && paged_mode {
+            assert_eq!(streams, 1, "--kv-disk is a single-stream K/V cache");
+            let pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+            let page_bytes = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb) };
+            let per_half = crate::pgdisk::per_half(Engine::split_kps(max_ctx));
+            Some(PgDiskState {
+                file: kv_file(), n_pages_max: pages, hold: crate::pgdisk::hold_pages(pages), page_bytes, n_slots: n_full,
+                per_half, res_page: Cell::new(0), on: Cell::new(false),
+                stg: RefCell::new(gpu.buffer_host(2 * per_half * page_bytes)),
+                tabs: [gpu.buffer_host(pages * 4), gpu.buffer_host(pages * 4)],
+                cur: Cell::new(None), pending: RefCell::new([None, None]), rounds: RefCell::new(Vec::new()),
+                boundary: Cell::new((0, 0)), read_bytes: Cell::new(0), read_time: Cell::new(Default::default()),
+            })
+        } else { None };
+        let sparse_state = if sparse.enabled() {
+            let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+            Some(SparseState {
+                cfg: sparse,
+                max_pages,
+                n_slots: n_full,
+                sum_buf: gpu.buffer(crate::sparse::summary_table_bytes(n_full, max_pages)),
+                scores_buf: gpu.buffer_host(max_pages * NKV * 4),
+                sel_buf: gpu.buffer_host(max_pages * 4),
+                summarized_to: Cell::new(0),
+                disk_pages_read: Cell::new(0),
+                disk_pages_skipped: Cell::new(0),
+            })
+        } else { None };
+        let mut tok_think_open = None;
+        let mut tok_think_close = Vec::new();
+        if let Some(crate::gguf::Value::AS(vocab)) = g.kv.get("tokenizer.ggml.tokens") {
+            for (i, s) in vocab.iter().enumerate() {
+                match s.as_str() {
+                    "<|content_thinking|>" => tok_think_open = Some(i as u32),
+                    "<|end_message|>"
+                    | "<|content_text|>"
+                    | "<|content_model_end_sampling|>"
+                    | "<|content_tool_call|>"
+                    | "<|content_tool_error|>"
+                    | "<|content_xml|>"
+                    | "<|content_invoke_tool_json|>"
+                    | "<|content_invoke_tool_text|>"
+                    | "<|message_user|>"
+                    | "<|message_system|>"
+                    | "<|message_model|>"
+                    | "<|message_tool|>" => tok_think_close.push(i as u32),
+                    _ => {}
+                }
+            }
+        }
+        let qualia_think_state = gpu.buffer_host((streams * 4).max(64));
+        unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
+        let qualia_think_bits = gpu.buffer_host(1024);
+        let eng = Engine {
+            eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
+            log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
+            log_floor: g.f(&a("attention.log_scale_floor")) as f32,
+            situ_beta: g.f(&a("activation.situ_beta")) as f32,
+            situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
+            wscale: g.f(&a("expert_weights_scale")) as f32,
+            softcap: g.f(&a("final_logit_softcapping")) as f32,
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qualia_biases: RefCell::new(None), qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_bias_edits: RefCell::new(Vec::new()), tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            ar, kv8, kv4, kvb, ba: Default::default(), chunk,
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
+            rng, packed_meta: Default::default(),
+            embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
+            embd_ovr_buf: RefCell::new(None),
+            // prefill GEMM levels: INK_PF_LEGACY=1 selects the original 64x32 FMA consumer (k_gemm /
+            // k_moe_gemm), INK_PF_F16=1 the fp16 fdot2 MoE consumer (k_moe_gemm_p). The default is
+            // k_gemm_qx for dense segments and the int8 consumers for IQ4_XS/IQ4_NL/Q8_0 experts.
+            pf_f16: std::env::var("INK_PF_F16").is_ok(),
+            pf_legacy: std::env::var("INK_PF_LEGACY").is_ok(),
+            skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
+            loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
+            last_out: Default::default(), last_mid: Default::default(),
+            max_ctx, streams, n_vocab, rope_dim,
+        };
+        if paged_mode {
+            let (n_swa, n_full) = eng.paged_slots();
+            let swa_pb = crate::paged::page_bytes(kvb0);
+            let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+            // A prefill keeps its chunk's own pages live beside the window, so each sequence's
+            // sliding-window table length is `swa_pages(chunk)`.
+            let swa_tbl = crate::paged::swa_pages(chunk);
+            let (free, _) = crate::hip::mem_info();
+            let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
+            if let Some(pb) = page_budget {
+                // Phase 3c page-budgeted pool sizing: subtract prefill arena + batched decode arena
+                // + page tables + reserve from `free` after weights are resident.
+                let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
+                let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
+                let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, kvb0).end as usize * 4;
+                let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
+                let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
+                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * 4 + 4) * 4;
+                // Reserve lazy SpecScratch headroom (cs_pre + hist + cs_l0) so first --spec-loop /
+                // Block-8 verify round never OOMs an auto-sized page pool.
+                let spec_scratch_bytes = (N_SLOT * NCH * 3
+                    + N_SLOT * NCH * crate::specdec::SPEC_MAX_VERIFY
+                    + LOOP_END * NCH * 3 * crate::specdec::SPEC_MAX_VERIFY) * 4;
+                let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
+                let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
+                let xq_bytes = xq_moe.max(xq_dense).max(1 << 20);
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes;
+                let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
+                let budget_bytes = match pb.total_mib {
+                    Some(mib) => {
+                        let want = mib << 20;
+                        assert!(want <= avail,
+                            "INK_PAGE_MIB={mib} ({mib} MiB) exceeds available VRAM after weights/activations/reserve ({:.0} MiB free, {:.0} MiB act, {:.0} MiB reserve)",
+                            free as f64 / 1048576.0, act_headroom as f64 / 1048576.0, reserve as f64 / 1048576.0);
+                        want
+                    }
+                    None => avail,
+                };
+                let swa_min = swa_tbl;
+                let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
+                // Allow extra capacity beyond `streams * max_ctx` for prefix cache when VRAM permits.
+                let swa_max = (swa_tbl * streams).max(swa_min) * 2;
+                let full_max = (full_tbl * streams).max(full_min) * 2;
+                let (n_swa_pages, n_full_pages) = crate::paged::budget_pages_hybrid(
+                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_pb, pb.swa_split,
+                ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
+                let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
+                let full_mib = (n_full * n_full_pages * full_pb) as f64 / 1048576.0;
+                eprintln!(
+                    "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
+                    budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
+                    if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
+                );
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid(
+                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4,
+                ));
+            } else {
+                let pool = crate::paged::pool_bytes_hybrid(max_ctx, n_swa, n_full, streams, swa_tbl, swa_pb, full_pb);
+                assert!(pool + reserve <= free,
+                    "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
+                    pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4));
+            }
+        }
+        eng.warm();
+        eng
+    }
+
+    /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
+    pub fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+        let (swa, i) = self.slot_kind[slot];
+        let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        ((i * 2 * NKV * cap * HD) as u32, ((i * 2 + 1) * NKV * cap * HD) as u32, cap as u32)
+    }
+    /// bind the K/V buffer a layer's kernels address through buffer 3
+    fn bind_kv(&self, e: &Enc, swa: bool) { if swa { e.buf(&self.kv_swa.borrow(), 0, 3); } else { e.buf(&self.kv_full.borrow(), 0, 3); } }
+    /// positions the K/V cache can hold right now (paged: the page pool is sized for the whole context)
+    pub fn kv_capacity(&self) -> usize {
+        if self.paged_decode() { self.max_ctx } else if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) }
+    }
+    /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
+    pub fn gen_capacity(&self) -> usize {
+        if self.paged_decode() {
+            let d = self.pgd();
+            return match d.as_ref() {
+                // the pool has to be swapped (--kv-disk) before the first step past `TIER_MIN`
+                Some(d) if !d.on.get() => TIER_MIN.min(self.max_ctx),
+                _ => self.max_ctx,
+            };
+        }
+        match &self.tier { Some(t) if t.on.get() => t.next.get(), Some(t) => self.kv_capacity().min(t.min_n), None => self.kv_capacity() }
+    }
+    /// bytes of K/V cache held in memory (with the disk tier: the hot rings and the read staging)
+    pub fn kv_bytes(&self) -> usize {
+        let pgd = self.pgd();
+        self.kv_swa.borrow().length() + self.kv_full.borrow().length()
+            + self.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
+            + self.paged.borrow().as_ref().map_or(0, |p| p.bytes())
+            // the paged disk tier's staging pool and cold page tables are K/V memory too
+            + pgd.as_ref().map_or(0, |d| if d.on.get() { d.stg.borrow().length() + d.tabs[0].length() + d.tabs[1].length() } else { 0 })
+            // paged sparse Quest summary table (always resident even when cold pages spill to disk)
+            + self.sparse.borrow().as_ref().map_or(0, |s| s.sum_buf.length())
+    }
+    /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
+    /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
+    /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
+    pub fn reserve(&self, n: usize, headroom: bool) {
+        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
+            let old = capc.get();
+            if need <= old { return; }
+            // slack for the tokens about to be generated
+            let want = if headroom { need + need / HEADROOM_DIV } else { need };
+            let cap = (want.div_ceil(64) * 64).min(limit);
+            let eb = self.kvb;
+            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * eb);
+            // every (slot, K|V, group) row block moves to its place in the larger layout
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for blk in 0..nslots * 2 * NKV { std::ptr::copy_nonoverlapping(src.add(blk * old * HD * eb), dst.add(blk * cap * HD * eb), old * HD * eb); }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+        };
+        // paged: the pages live in the pool allocated at load, and there is no dense ring to grow
+        if self.paged_mode { return; }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
+        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
+    }
+    /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
+    pub fn ensure_batch(&self, t: usize) {
+        let t = t.div_ceil(64) * 64;
+        if t <= self.ba.get().cap { return; }
+        let nb = BArena::new(self.ar.total, t, self.kvb);
+        self.realloc_act(nb.end as usize * 4);
+        self.ba.set(nb);
+    }
+    /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
+    /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
+    /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
+    pub fn prepare(&self, n: usize, t: usize) {
+        self.reserve(n + 1, true);
+        self.ensure_batch(t.min(self.chunk));
+        // paged: the pool is written and wired by the prefill; there is no dense ring to warm
+        if self.paged_mode { return; }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        // one trivial dispatch per buffer (a window-history copy of key 0 into the scratch guard area) makes the driver wire them
+        let b = self.ba.get();
+        let a = KvCopyArgs { n: 1, pos0: 0, ring_k: 0, ring_v: 0, cap: 64, sk_off: b.sk, sv_off: b.sv, scap: (EXT + b.cap + 2 * KGUARD) as u32,
+                             kpos0: 0, to_ring: 0, pad: [0; 2] };
+        e.pso(&self.gpu.pso("k_kvcopy")); e.bytes(&a, 5);
+        self.bind_kv(&e, true); e.dispatch((1, 1, 1), 32);
+        e.barrier();
+        self.bind_kv(&e, false); e.dispatch((1, 1, 1), 32);
+        e.end(); cb.commit(); cb.waitUntilCompleted();
+    }
+    /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
+    pub fn shrink_kv(&self) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cap0 = KV_CAP0.min(self.max_ctx);
+        *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        self.swa_cap.set(cap0);
+        self.full_cap.set(cap0);
+    }
+
+    /// touch every page of the mapped model from the GPU once (wires the GPU page mappings: avoids first-use
+    /// page-fault stalls when a rarely used expert is hit for the first time mid-generation)
+    pub fn warm(&self) {
+        // ROCm: the weights were copied to device/pinned host memory at load time, so there is no
+        // demand paging to pre-fault. Reading the device buffers once through the stream is enough to
+        // settle the driver (and to make the first step's timing honest).
+        let t0 = std::time::Instant::now();
+        self.gpu.sync();
+        eprintln!("[inkling] ROCm weights resident ({:.1} GiB device, {:.1} GiB host) in {:.2?}",
+                  self.w.length() as f64 / (1u64 << 30) as f64, self.whost.length() as f64 / (1u64 << 30) as f64, t0.elapsed());
+    }
+
+    /// loader-only report: the weight type census and the placement plan, no step is run.
+    pub fn info(&self) {
+        use crate::gguf::type_name;
+        let mut census: std::collections::BTreeMap<&'static str, (usize, u64)> = Default::default();
+        for t in self.g.tensors.values() {
+            let e = census.entry(type_name(t.ty)).or_default();
+            e.0 += 1; e.1 += t.nbytes;
+        }
+        println!("model {:.2} GiB, {} tensors", self.g.file_len as f64 / (1u64 << 30) as f64, self.g.tensors.len());
+        for (name, (n, bytes)) in &census {
+            println!("  {name:8} {n:4} tensors {:8.3} GiB", *bytes as f64 / (1u64 << 30) as f64);
+        }
+        if let Some((dev, host, nhost, nten)) = crate::tier::stats() {
+            println!("tier: {:.3} GiB device, {:.3} GiB pinned host, {nhost} of {nten} tensors over PCIe",
+                     dev as f64 / (1u64 << 30) as f64, host as f64 / (1u64 << 30) as f64);
+        }
+        let n = |w: &QW| type_name(w.ty);
+        println!("token_embd {} ({}x{}, row {} B), output {} ({}x{})",
+                 n(&self.tok_embd), self.tok_embd.rows, self.tok_embd.k, self.tok_embd.row_bytes,
+                 n(&self.output), self.output.rows, self.output.k);
+        for (i, l) in self.layers.iter().enumerate() {
+            println!("  blk.{i:02}: q {} gate {} k {} v {} o {} rel {} sink {} kcp {} vcp {} gu {} dn {}",
+                     n(&l.wq), n(&l.wgate), n(&l.wk), n(&l.wv), n(&l.wo), n(&l.wrel), n(&l.wsink),
+                     l.kconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"),
+                     l.vconvp.as_ref().map(|w| type_name(w.ty)).unwrap_or("-"), n(&l.gu), n(&l.dn));
+        }
+    }
+
+    /// benchmark the production MoE kernels over every layer with random expert picks (GB/s of expert weights)
+    pub fn kbench_moe(&self, which: &str, grid: (usize, usize), tgs: usize) -> f64 {
+        let ar = self.ar;
+        let a = self.act.borrow().contents().as_ptr() as *mut f32;
+        let mut best = 0.0f64;
+        for rep in 0..5 {
+            let cb = self.gpu.cmd();
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            let mut bytes = 0usize;
+            for l in 0..N_PHYS {
+                for it in 0..2 {
+                    let sel = ar.logits + 100000 + ((l * 2 + it) as u32) * 16;
+                    unsafe { for k in 0..TOPK {
+                        *a.add(sel as usize + k) = (((l * 2 + it) * 53 + k * 17 + rep * 29) % 128) as f32;
+                        *a.add(sel as usize + TOPK + k) = 0.125; } }
+                    let ld = &self.layers[l];
+                    let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
+                        gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes, gu_type: ld.gu.ty,
+                        dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
+                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
+                    e.pso(&self.gpu.pso(which));
+                    e.bytes(&ma, 5);
+                    e.dispatch((grid.0, grid.1, 1), tgs);
+                    e.barrier();
+                    bytes += TOPK * if which.contains("gu") { ld.gu.expert_bytes as usize } else { ld.dn.expert_bytes as usize };
+                }
+            }
+            e.end();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if rep > 0 { best = best.max(bytes as f64 / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e9); }
+        }
+        best
+    }
+
+    /// dev: re-run only the expert GEMMs of every layer on the buffers of the last prefill.
+    /// Times the arithmetic alone, with the routing the prefill left in place.
+    /// Returns (gate/up ms per 24 layers, down ms per 24 layers).
+    pub fn kbench_moe_pf_q(&self, t: usize, gu_kernel: &str, dn_kernel: &str) -> (f64, f64) {
+        let b = self.ba.get();
+        let es = E as u32;
+        let max_tiles = (t * TOPK).div_ceil(32) + NEXP;
+        let mg = if self.pf_legacy { "k_moe_gemm" } else { gu_kernel };
+        let mg_dn = if self.pf_legacy { "k_moe_gemm" } else { dn_kernel };
+        let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
+        let mut res = [0.0f64; 2];
+        for which in 0..2 {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let cb = self.gpu.cmd();
+                let e = Enc::new(&cb);
+                self.bind(&e);
+                for l in &self.layers {
+                    if which == 0 {
+                        let gu = MoeGemmArgs {
+                            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32,
+                            row_bytes: l.gu.row_bytes, wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: b.fin,
+                            gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles, out_off: b.act,
+                            ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+                        };
+                        let (gx, gy, tg) = gu_geom(mg, t);
+                        self.go(&e, C_GU, mg, &gu, (gx, gy, 1), tg);
+                    } else {
+                        let dn = MoeGemmArgs {
+                            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32,
+                            row_bytes: l.dn.row_bytes, wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0,
+                            perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.yd, ldo: es,
+                            situ: 0, pad: self.xh_dn_off() + 1, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+                        };
+                        // rows per block and threads per block of the kernel under test
+                        let (dnx, dtg) = if mg_dn == "k_moe_gemm" || mg_dn == "k_moe_gemm_q" { (E / 64, 128) }
+                                         else if mg_dn == "k_moe_down_p" || mg_dn == "k_moe_down_q" { (E / 256, 256) } else { (E / 128, 128) };
+                        self.go(&e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
+                    }
+                }
+                e.end();
+                cb.commit();
+                cb.waitUntilCompleted();
+                best = best.min((cb.GPUEndTime() - cb.GPUStartTime()) * 1e3);
+            }
+            res[which] = best;
+        }
+        (res[0], res[1])
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `src/hip_dec.hip` and this file both carry XQ_MAX; a smaller value in the kernel is exactly the
+    /// overflow `check_mv_segment` exists to prevent, so they must not drift apart silently.
+    #[test]
+    fn xq_max_matches_the_kernel() {
+        let src = include_str!("../hip_dec.hip");
+        let line = src.lines().find(|l| l.trim_start().starts_with("#define XQ_MAX")).expect("#define XQ_MAX in src/hip_dec.hip");
+        let n: usize = line.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define XQ_MAX <number>");
+        assert_eq!(n, XQ_MAX, "src/hip_dec.hip has XQ_MAX = {n}, src/engine.rs has {XQ_MAX}");
+        let line2 = src.lines().find(|l| l.trim_start().starts_with("#define LM_XQ_MAX")).expect("#define LM_XQ_MAX in src/hip_dec.hip");
+        let n2: usize = line2.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define LM_XQ_MAX <number>");
+        assert_eq!(n2, LM_XQ_MAX, "src/hip_dec.hip has LM_XQ_MAX = {n2}, src/engine.rs has {LM_XQ_MAX}");
+    }
+
+    #[test]
+    fn mv_segment_fits_the_int8_staging_buffer() {
+        // the two models on this box: Q4_K_M's longest Q8_0 segment is 2304, IQ4_XS's is 3072
+        for k in [2304, 3072, XQ_MAX] { check_mv_segment("attn_output", T_Q8_0, k); }
+        // Q4_K/Q6_K segments do not stage int8 activations, so XQ_MAX does not bound them
+        check_mv_segment("attn_output", T_Q4_K, 8 * XQ_MAX);
+        for k in [XQ_MAX + 1, 5120] {
+            let e = std::panic::catch_unwind(|| check_mv_segment("attn_output", T_Q8_0, k)).expect_err("must reject");
+            let m = *e.downcast::<String>().expect("assert! with a format string panics with a String");
+            assert!(m.contains("attn_output") && m.contains(&k.to_string()) && m.contains(&XQ_MAX.to_string()), "{m}");
+        }
+    }
+
+    #[test]
+    fn default_loop_cd_is_in_recommended_range() {
+        assert!(DEFAULT_LOOP_CD >= 0.25 && DEFAULT_LOOP_CD <= 0.5, "DEFAULT_LOOP_CD = {DEFAULT_LOOP_CD}");
+    }
+
+    #[test]
+    fn tier_exec_order_matches_encode_step() {
+        let plain = tier_exec_order(false, 0);
+        assert_eq!(plain.len(), N_SLOT);
+        assert_eq!(&plain[..LOOP_START], &[0, 1, 2, 3, 4, 5]);
+        assert_eq!(&plain[N_SLOT - (N_PHYS - LOOP_END)..], &[18, 19, 20, 21, 22, 23]);
+        let tail: Vec<usize> = (LOOP_END..N_PHYS).collect();
+        for (req, eff) in [(0usize, 0usize), (1, 1), (2, 2), (5, 2)] {
+            let ord = tier_exec_order(true, req);
+            assert_eq!(ord.len(), N_SLOT + (N_PHYS - LOOP_END));
+            assert!(ord.len() <= 64, "sel_log holds 64 layer executions");
+            // contrast tail sits right after pass `eff`
+            let at = LOOP_START + (eff + 1) * (LOOP_END - LOOP_START);
+            assert_eq!(&ord[at..at + tail.len()], &tail[..], "pass {req}");
+            // real tail still runs last
+            assert_eq!(&ord[ord.len() - tail.len()..], &tail[..], "pass {req}");
+            // removing the contrast tail reproduces the plain execution order
+            let mut stripped = ord.clone();
+            stripped.drain(at..at + tail.len());
+            assert_eq!(stripped, plain, "pass {req}");
+        }
+    }
+
+}

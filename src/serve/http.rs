@@ -1,0 +1,940 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+use crate::engine::{BatchSample, Engine};
+use crate::json::{json_escape, parse_json};
+use crate::paged::{seq_page_demand, swa_pages, KV_BLK};
+use crate::specdec::SpecCfg;
+use crate::tokenizer::Tokenizer;
+use super::openai::*;
+use super::scheduler::*;
+use super::*;
+
+// ============================================================================
+// Zero-dependency HTTP/SSE server for `inkling serve-paged` (no persona adapter)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct ServeHttpCfg {
+    pub port: u16,
+    pub max_batch: usize,
+    pub default_temp: f32,
+    pub default_top_k: usize,
+    pub default_top_p: f32,
+    pub default_effort: String,
+    pub default_system: String,
+    pub base_seed: u64,
+    pub prefix_sharing: bool,
+    pub chunk_reuse: bool,
+    pub host_cache_mib: usize,
+    pub ikv_paths: Vec<String>,
+    pub cpu_offload: bool,
+    pub spec: SpecCfg,
+    pub model_id: String,
+    pub vision: Option<Arc<crate::vision::VisionEncoder>>,
+}
+
+pub(super) enum ClientMsg {
+    Token(u32),
+    Done(SeqOutcome),
+    Error(String),
+}
+
+pub(super) struct IncomingReq {
+    pub(super) req: ServeReq,
+    pub(super) thinking_budget: Option<ThinkingBudget>,
+    pub(super) embd_overrides: Vec<(usize, Vec<f32>)>,
+    pub(super) tx: mpsc::Sender<ClientMsg>,
+    pub(super) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(super) enum IkvCmd {
+    Mount {
+        path: String,
+        start_tok: Option<usize>,
+        end_tok: Option<usize>,
+        tx: mpsc::Sender<Result<String, String>>,
+    },
+    Pack {
+        text: String,
+        label: String,
+        bos_sink: usize,
+        out_path: String,
+        mount: bool,
+        tx: mpsc::Sender<Result<String, String>>,
+    },
+}
+
+pub(super) struct HttpShared {
+    pub(super) incoming: VecDeque<IncomingReq>,
+    pub(super) ikv_cmds: VecDeque<IkvCmd>,
+    pub(super) stats: ServeStats,
+    pub(super) max_ctx: usize,
+    pub(super) max_full_toks: usize,
+    pub(super) streams: usize,
+    pub(super) kv8: bool,
+    pub(super) kv4: bool,
+    pub(super) loop_cd: f32,
+}
+
+
+/// Start the multi-stream paged HTTP server (`inkling serve-paged`).
+/// Endpoints: `GET /health`, `GET /stats`, `GET /v1/models`, `POST /generate`,
+/// `POST /v1/completions`, `POST /v1/chat/completions` (full Inkling-2-Mini chat template,
+/// `tools` / `tool_calls`, `reasoning_content`, and OpenAI `chat.completion.chunk` SSE streaming).
+pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
+    let addr = format!("0.0.0.0:{}", cfg.port);
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+    let max_full_toks = {
+        let pg = eng.paged.borrow();
+        pg.as_ref().map(|p| p.full.n_pages * KV_BLK).unwrap_or(eng.max_ctx)
+    };
+    eprintln!(
+        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv8={}, kv4={}, loop_cd={}, prefix_sharing={}, chunk_reuse={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
+        cfg.model_id, cfg.max_batch, eng.max_ctx, eng.kv8, eng.kv4, eng.loop_cd.get(),
+        cfg.prefix_sharing, cfg.chunk_reuse, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
+    );
+
+    let shared = Arc::new((
+        Mutex::new(HttpShared {
+            incoming: VecDeque::new(),
+            ikv_cmds: VecDeque::new(),
+            stats: ServeStats::default(),
+            max_ctx: eng.max_ctx,
+            max_full_toks,
+            streams: cfg.max_batch,
+            kv8: eng.kv8,
+            kv4: eng.kv4,
+            loop_cd: eng.loop_cd.get(),
+        }),
+        Condvar::new(),
+    ));
+    let tk_arc = Arc::new(tk);
+
+    // Spawn HTTP acceptor thread; main thread owns the GPU & `PagedBatchEngine`.
+    let sh_acc = shared.clone();
+    let tk_acc = tk_arc.clone();
+    let cfg_acc = cfg.clone();
+    std::thread::spawn(move || {
+        let mut req_counter = 0u64;
+        for stream in listener.incoming().flatten() {
+            req_counter += 1;
+            let sh = sh_acc.clone();
+            let tk = tk_acc.clone();
+            let c = cfg_acc.clone();
+            let seed_bump = req_counter;
+            std::thread::spawn(move || handle_http_conn(stream, sh, tk, c, seed_bump));
+        }
+    });
+
+    // GPU scheduler loop on the main thread.
+    let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
+        .with_prefix_sharing(cfg.prefix_sharing)
+        .with_chunk_reuse(cfg.chunk_reuse)
+        .with_host_cache_mib(cfg.host_cache_mib)
+        .with_cpu_offload(cfg.cpu_offload, 256)
+        .with_spec(cfg.spec);
+    for p in &cfg.ikv_paths {
+        match engine.mount_ikv(Path::new(p)) {
+            Ok(h) => eprintln!("[inkling serve-paged] mounted .ikv {} ({} tok, {} full pages, mode={})", p, h.n_tokens, h.n_pages, h.mode.name()),
+            Err(e) => eprintln!("[inkling serve-paged] warning: failed to mount .ikv {p}: {e}"),
+        }
+    }
+    let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<std::sync::atomic::AtomicBool>)> = BTreeMap::new();
+
+    loop {
+        // Drain `.ikv` mount/pack commands FIRST (prevents Pack starvation under continuous load),
+        // then newly submitted HTTP inference requests.
+        let mut pending_ikv: Vec<IkvCmd> = Vec::new();
+        let mut pending_inc: Vec<IncomingReq> = Vec::new();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            while g.incoming.is_empty() && g.ikv_cmds.is_empty() && !engine.has_work() {
+                g.stats = engine.stats();
+                g = cvar.wait(g).unwrap();
+            }
+            while let Some(cmd) = g.ikv_cmds.pop_front() {
+                pending_ikv.push(cmd);
+            }
+            while let Some(inc) = g.incoming.pop_front() {
+                pending_inc.push(inc);
+            }
+        }
+        for cmd in pending_ikv {
+            match cmd {
+                IkvCmd::Mount { path, start_tok, end_tok, tx } => {
+                    let res = match (start_tok, end_tok) {
+                        (Some(s), Some(e)) => engine.mount_ikv_slice(Path::new(&path), s, e).map(|n| {
+                            format!("{{\"status\":\"mounted\",\"path\":{},\"tokens\":{n},\"slice\":[{s},{e}]}}\n", json_escape(&path))
+                        }),
+                        (None, None) => engine.mount_ikv(Path::new(&path)).map(|h| {
+                            format!("{{\"status\":\"mounted\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"mode\":{}}}\n",
+                                json_escape(&path), json_escape(&h.label), h.n_tokens, h.n_pages, json_escape(h.mode.name()))
+                        }),
+                        _ => Err("both start_tok and end_tok are required for slice mount".into()),
+                    };
+                    let _ = tx.send(res);
+                }
+                IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx } => {
+                    // Check slot + page budget (preserving active reservations!) before running pack_ikv_on.
+                    let aligned_n = (tk_arc.encode(&text, false).len() / KV_BLK) * KV_BLK;
+                    let total_in = bos_sink.saturating_add(aligned_n);
+                    let total_src = total_in.div_ceil(KV_BLK);
+                    let need_full = total_src + if bos_sink > 0 { aligned_n / KV_BLK } else { 0 };
+                    let need_swa = seq_page_demand(total_in).0.max(swa_pages(eng.chunk).min(total_src));
+                    let (res_swa, res_full) = engine.tracker.reserved_remaining(&engine.active_demands());
+                    let can_fit = if engine.free_slots.is_empty() || engine.inflight_b1.is_some() {
+                        false
+                    } else {
+                        loop {
+                            let (fs, ff) = {
+                                let pg = eng.paged.borrow();
+                                let p = pg.as_ref().unwrap();
+                                (p.free_pages(0), p.free_pages(1))
+                            };
+                            if fs >= res_swa + need_swa && ff >= res_full + need_full {
+                                break true;
+                            }
+                            if !engine.chunk_cache.evict_one_lru(eng, &[], &[]) {
+                                break false;
+                            }
+                        }
+                    };
+                    if can_fit {
+                        let slot = engine.free_slots.pop_front().unwrap();
+                        let outp = Path::new(&out_path);
+                        let res = crate::ikv::pack_ikv_on(eng, slot, &tk_arc, &text, &label, bos_sink, outp)
+                            .map_err(|e| e.to_string())
+                            .and_then(|h| {
+                                if mount {
+                                    engine.mount_ikv(outp)?;
+                                }
+                                Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"bos_stripped\":{},\"mode\":{},\"mounted\":{}}}\n",
+                                    json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_pages, h.bos_stripped, json_escape(h.mode.name()), mount))
+                            });
+                        engine.free_slots.push_back(slot);
+                        let _ = tx.send(res);
+                    } else if engine.active.is_empty() {
+                        let _ = tx.send(Err("insufficient paged KV capacity for pack-ikv".into()));
+                    } else {
+                        // Defer until an active sequence finishes and frees slots/pages.
+                        let (lock, _) = &*shared;
+                        lock.lock().unwrap().ikv_cmds.push_front(IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx });
+                    }
+                }
+            }
+        }
+        for inc in pending_inc {
+            match engine.admit_multimodal(inc.req, inc.thinking_budget, inc.embd_overrides) {
+                Ok(id) => { clients.insert(id, (inc.tx, inc.cancel_flag)); }
+                Err(err) => { let _ = inc.tx.send(ClientMsg::Error(err)); }
+            }
+        }
+        {
+            let (lock, _) = &*shared;
+            lock.lock().unwrap().stats = engine.stats();
+        }
+
+        // Cancel any requests whose HTTP client disconnected.
+        let cancelled_ids: Vec<u64> = clients.iter()
+            .filter(|(_, (_, cf))| cf.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in cancelled_ids {
+            engine.cancel(id);
+            clients.remove(&id);
+        }
+
+        if engine.has_work() {
+            let ev = engine.step();
+            let had_finish = !ev.finished.is_empty();
+            for (id, tok) in ev.emitted {
+                if let Some((tx, cf)) = clients.get(&id) {
+                    if tx.send(ClientMsg::Token(tok)).is_err() {
+                        cf.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            for id in ev.finished {
+                if let Some(outcome) = engine.take_done(id) {
+                    if let Some((tx, _)) = clients.remove(&id) {
+                        let _ = tx.send(ClientMsg::Done(outcome));
+                    }
+                }
+            }
+            if had_finish || engine.stats.decode_steps & 15 == 0 {
+                let (lock, _) = &*shared;
+                lock.lock().unwrap().stats = engine.stats();
+            }
+        }
+    }
+}
+
+pub(super) fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    let hdr = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(hdr.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+pub(super) fn read_chunked_body<R: BufRead>(reader: &mut R, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::new();
+    loop {
+        let mut sz_line = String::new();
+        if reader.read_line(&mut sz_line).unwrap_or(0) == 0 { return Err(()); }
+        let hex = sz_line.trim().split(';').next().unwrap_or("").trim();
+        let sz = usize::from_str_radix(hex, 16).map_err(|_| ())?;
+        if sz == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len() + sz > limit { return Err(()); }
+        let start = out.len();
+        out.resize(start + sz, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| ())?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
+}
+
+pub(super) fn handle_http_conn(
+    mut stream: TcpStream,
+    shared: Arc<(Mutex<HttpShared>, Condvar)>,
+    tk: Arc<Tokenizer>,
+    cfg: ServeHttpCfg,
+    seed_bump: u64,
+) {
+    let mut reader = BufReader::new(match stream.try_clone() { Ok(s) => s, Err(_) => return });
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 { return; }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 { return; }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let mut content_len = 0usize;
+    let mut is_chunked = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+        let trimmed = line.trim();
+        if trimmed.is_empty() { break; }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        }
+    }
+
+    if method == "OPTIONS" {
+        write_http_response(&mut stream, "204 No Content", "text/plain", "");
+        return;
+    }
+
+    if method == "GET" && path == "/health" {
+        let g = shared.0.lock().unwrap();
+        let body = format!(
+            "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"kv4\":{},\"loop_cd\":{}}}\n",
+            g.streams, g.max_ctx, g.kv8, g.kv4, g.loop_cd
+        );
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if method == "GET" && (path == "/v1/models" || path == "/models") {
+        let (max_ctx, model_id) = {
+            let g = shared.0.lock().unwrap();
+            (g.max_ctx, cfg.model_id.clone())
+        };
+        let def_eff = match cfg.default_effort.trim() {
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => cfg.default_effort.trim(),
+            "max" => "xhigh",
+            _ => "high",
+        };
+        let max_out = max_ctx;
+        let in_mods = if cfg.vision.is_some() { "[\"text\",\"image\"]" } else { "[\"text\"]" };
+        let body = format!(
+            "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_model_len\":{max_ctx},\"max_output_tokens\":{max_out},\"capabilities\":{{\"reasoning_efforts\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_effort\":{}}},\"supported_reasoning_levels\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_level\":{},\"interleaved\":{{\"field\":\"reasoning_content\"}},\"modalities\":{{\"input\":{in_mods},\"output\":[\"text\"]}}}}]}}\n",
+            json_escape(&model_id), json_escape(def_eff), json_escape(def_eff)
+        );
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if method == "GET" && path == "/stats" {
+        let s = shared.0.lock().unwrap().stats;
+        let body = format!(
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+            s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
+            s.prompt_tokens, s.cached_prefix_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
+            s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
+            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens,
+            s.host_spills, s.host_promotions, s.host_prefix_entries, s.host_chunk_entries,
+            s.host_cache_bytes, s.mounted_ikv,
+            s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
+            s.reserved_swa_pages, s.reserved_full_pages,
+            s.cpu_demotions, s.cpu_promotions, s.cpu_decode_tokens,
+            s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted
+        );
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+        return;
+    }
+
+    if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/ikv/mount" | "/v1/ikv/pack") {
+        write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}\n");
+        return;
+    }
+
+    const MAX_BODY: usize = 32 << 20;
+    let body_bytes = if is_chunked {
+        match read_chunked_body(&mut reader, MAX_BODY) {
+            Ok(b) => b,
+            Err(()) => {
+                write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"bad chunked body\"}\n");
+                return;
+            }
+        }
+    } else {
+        let mut b = vec![0u8; content_len.min(MAX_BODY)];
+        if reader.read_exact(&mut b).is_err() {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"short body\"}\n");
+            return;
+        }
+        b
+    };
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let json = match parse_json(&body_str) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = format!("{{\"error\":{}}}\n", json_escape(&e));
+            write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+            return;
+        }
+    };
+
+    if path == "/v1/ikv/mount" {
+        let Some(p) = json.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing path\"}\n");
+            return;
+        };
+        let start_tok = json.get("start_tok").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as usize);
+        let end_tok = json.get("end_tok").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as usize);
+        if start_tok.is_some() != end_tok.is_some() {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"both start_tok and end_tok are required for slice mount\"}\n");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.ikv_cmds.push_back(IkvCmd::Mount { path: p.to_string(), start_tok, end_tok, tx });
+            cvar.notify_one();
+        }
+        match rx.recv() {
+            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
+            Ok(Err(e)) => write_http_response(&mut stream, "400 Bad Request", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
+            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
+        }
+        return;
+    }
+
+    if path == "/v1/ikv/pack" {
+        let Some(out_path) = json.get("out").or_else(|| json.get("path")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing out path\"}\n");
+            return;
+        };
+        let text = if let Some(t) = json.get("text").and_then(|v| v.as_str()) {
+            t.to_string()
+        } else if let Some(fp) = json.get("file").and_then(|v| v.as_str()) {
+            match std::fs::read_to_string(fp) {
+                Ok(s) => s,
+                Err(e) => {
+                    write_http_response(&mut stream, "400 Bad Request", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e.to_string())));
+                    return;
+                }
+            }
+        } else {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing text or file\"}\n");
+            return;
+        };
+        let label = json.get("label").and_then(|v| v.as_str())
+            .or_else(|| json.get("file").and_then(|v| v.as_str()))
+            .unwrap_or(out_path).to_string();
+        let bos_sink = json.get("bos_sink").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as usize).unwrap_or(crate::ikv::DEFAULT_BOS_SINK);
+        let mount = json.get("mount").and_then(|v| v.as_bool()).unwrap_or(true);
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.ikv_cmds.push_back(IkvCmd::Pack { text, label, bos_sink, out_path: out_path.to_string(), mount, tx });
+            cvar.notify_one();
+        }
+        match rx.recv() {
+            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
+            Ok(Err(e)) => write_http_response(&mut stream, "400 Bad Request", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
+            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
+        }
+        return;
+    }
+
+    let raw = json.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want_stream = json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let req_model = json.get("model").and_then(|v| v.as_str()).unwrap_or(&cfg.model_id).to_string();
+    let rc_ctl = parse_reasoning_controls(&json, &cfg.default_effort);
+    let stop_seqs = parse_stop_seqs(&json);
+    let n_choices = if want_stream {
+        1usize
+    } else {
+        json.get("n").and_then(|v| v.as_f64()).map(|x| (x.max(1.0) as usize).min(cfg.max_batch)).unwrap_or(1)
+    };
+    let max_new_raw = json.get("max_completion_tokens")
+        .or_else(|| json.get("max_tokens"))
+        .or_else(|| json.get("max_new"))
+        .and_then(|v| v.as_f64())
+        .map(|x| x.max(1.0) as usize)
+        .unwrap_or(2048);
+    let temp = json.get("temperature").or_else(|| json.get("temp"))
+        .and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_temp);
+    let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
+    let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
+    let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
+
+    let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
+        match render_openai_chat_tokens(
+            &json,
+            &cfg.default_system,
+            &cfg.default_effort,
+            &tk,
+            cfg.vision.as_deref(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let msg = format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}\n", json_escape(&e));
+                write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+                return;
+            }
+        }
+    } else if let Some(p) = json.get("prompt").and_then(|v| v.as_str()) {
+        let prompt_text = if raw { p.to_string() } else { format_chat_prompt(&cfg.default_system, &rc_ctl.effort, p) };
+        (tk.encode(&prompt_text, true), Vec::new())
+    } else {
+        write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing prompt\"}\n");
+        return;
+    };
+    let (max_ctx, max_full_toks) = {
+        let g = shared.0.lock().unwrap();
+        (g.max_ctx, g.max_full_toks)
+    };
+    let cap_toks = max_ctx.min(max_full_toks.saturating_sub(2 * KV_BLK));
+    if prompt_toks.len() + 2 >= cap_toks {
+        let msg = format!(
+            "{{\"error\":{{\"message\":\"prompt length {} exceeds context limit {}\",\"type\":\"invalid_request_error\"}}}}\n",
+            prompt_toks.len(), cap_toks
+        );
+        write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+        return;
+    }
+    let max_new = max_new_raw.min(cap_toks - prompt_toks.len() - 2).max(1);
+
+    // Build optional hard thinking-token budget (`reasoning.max_tokens` / `thinking.budget_tokens`).
+    let thinking_budget = rc_ctl.max_thinking_tokens.and_then(|budget| {
+        let ts = tk.encode("<|content_thinking|>", true);
+        let em = tk.encode("<|end_message|>", true);
+        let close = tk.encode("<|end_message|><|message_model|><|content_text|>", true);
+        if ts.len() == 1 && em.len() == 1 && !close.is_empty() {
+            Some(ThinkingBudget {
+                max_tokens: budget,
+                think_start_tok: ts[0],
+                end_msg_tok: em[0],
+                force_close_toks: close,
+            })
+        } else {
+            None
+        }
+    });
+
+    let mut rxs = Vec::with_capacity(n_choices);
+    let mut cancel_flags = Vec::with_capacity(n_choices);
+    {
+        let (lock, cvar) = &*shared;
+        let mut g = lock.lock().unwrap();
+        for ci in 0..n_choices {
+            let req = ServeReq {
+                prompt: prompt_toks.clone(),
+                max_new,
+                sample: BatchSample { temp, top_k, top_p },
+                seed: seed.wrapping_add(ci as u64 * 0x9E37_79B9_7F4A_7C15),
+                eos: Some(tk.eos),
+            };
+            let (tx, rx) = mpsc::channel();
+            let cf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            g.incoming.push_back(IncomingReq {
+                req,
+                thinking_budget: thinking_budget.clone(),
+                embd_overrides: embd_overrides.clone(),
+                tx,
+                cancel_flag: cf.clone(),
+            });
+            rxs.push(rx);
+            cancel_flags.push(cf);
+        }
+        cvar.notify_one();
+    }
+
+    let cmpl_id = format!("chatcmpl-{seed_bump}");
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1700000000);
+
+    if want_stream {
+        let rx = rxs.remove(0);
+        let cancel_flag = cancel_flags.remove(0);
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        if path == "/v1/chat/completions" {
+            let mut parser = InklingStreamParser::new(seed_bump);
+            let mut sent_role = false;
+            let mut tool_count = 0usize;
+            let mut reasoning_toks = 0usize;
+            let mut emitted_toks = 0usize;
+            let mut content_acc = String::new();
+            let mut sent_up_to = 0usize;
+            let max_stop_len = stop_seqs.iter().map(|s| s.len()).max().unwrap_or(0);
+            let mut hit_stop = false;
+            let mut final_out: Option<SeqOutcome> = None;
+            let send_delta = |stream: &mut TcpStream, delta_json: &str| -> bool {
+                let line = format!(
+                    "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{delta_json},\"finish_reason\":null}}]}}\n\n",
+                    json_escape(&cmpl_id), json_escape(&req_model)
+                );
+                stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+            };
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ClientMsg::Token(t) => {
+                        emitted_toks += 1;
+                        let piece = tk.decode_bytes(t);
+                        let is_sp = tk.is_special(t) || t == tk.eos;
+                        for d in parser.push_token(&piece, is_sp) {
+                            match d {
+                                StreamDelta::Reasoning(s) => {
+                                    reasoning_toks += 1;
+                                    if !rc_ctl.include_reasoning { continue; }
+                                    let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                                    let dj = format!("{{{role_pfx}\"reasoning_content\":{}}}", json_escape(&s));
+                                    if !send_delta(&mut stream, &dj) {
+                                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                                StreamDelta::Content(s) => {
+                                    content_acc.push_str(&s);
+                                    let emit_end = if !stop_seqs.is_empty() {
+                                        if let Some(sp) = find_stop_pos(&content_acc, &stop_seqs) {
+                                            hit_stop = true;
+                                            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            sp
+                                        } else {
+                                            let mut e = content_acc.len().saturating_sub(max_stop_len.saturating_sub(1));
+                                            while e > sent_up_to && !content_acc.is_char_boundary(e) { e -= 1; }
+                                            e
+                                        }
+                                    } else {
+                                        content_acc.len()
+                                    };
+                                    if emit_end > sent_up_to {
+                                        let emit_s = &content_acc[sent_up_to..emit_end];
+                                        sent_up_to = emit_end;
+                                        let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                                        let dj = format!("{{{role_pfx}\"content\":{}}}", json_escape(emit_s));
+                                        if !send_delta(&mut stream, &dj) {
+                                            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            return;
+                                        }
+                                    }
+                                    if hit_stop { break; }
+                                }
+                                StreamDelta::ToolCall(tc) => {
+                                    let idx = tool_count;
+                                    tool_count += 1;
+                                    let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                                    let dj = format!(
+                                        "{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}",
+                                        json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                                    );
+                                    if !send_delta(&mut stream, &dj) {
+                                        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        if hit_stop { break; }
+                    }
+                    ClientMsg::Done(out) => {
+                        final_out = Some(out);
+                        break;
+                    }
+                    ClientMsg::Error(e) => {
+                        let line = format!("data: {{\"error\":{{\"message\":{}}}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
+                }
+            }
+            if !hit_stop {
+                for d in parser.finish() {
+                    match d {
+                        StreamDelta::Reasoning(s) => {
+                            if !rc_ctl.include_reasoning { continue; }
+                            let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                            let dj = format!("{{{role_pfx}\"reasoning_content\":{}}}", json_escape(&s));
+                            let _ = send_delta(&mut stream, &dj);
+                        }
+                        StreamDelta::Content(s) => content_acc.push_str(&s),
+                        StreamDelta::ToolCall(tc) => {
+                            let idx = tool_count;
+                            tool_count += 1;
+                            let role_pfx = if !sent_role { sent_role = true; "\"role\":\"assistant\"," } else { "" };
+                            let dj = format!(
+                                "{{{role_pfx}\"tool_calls\":[{{\"index\":{idx},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}}",
+                                json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                            );
+                            let _ = send_delta(&mut stream, &dj);
+                        }
+                    }
+                }
+                let final_end = if !stop_seqs.is_empty() {
+                    if let Some(sp) = find_stop_pos(&content_acc, &stop_seqs) {
+                        hit_stop = true;
+                        sp
+                    } else {
+                        content_acc.len()
+                    }
+                } else {
+                    content_acc.len()
+                };
+                if final_end > sent_up_to {
+                    let emit_s = &content_acc[sent_up_to..final_end];
+                    let role_pfx = if !sent_role { "\"role\":\"assistant\"," } else { "" };
+                    let dj = format!("{{{role_pfx}\"content\":{}}}", json_escape(emit_s));
+                    let _ = send_delta(&mut stream, &dj);
+                }
+            }
+            let (p_toks, c_toks, cached_toks, hit_len) = match final_out {
+                Some(ref out) => (
+                    out.prompt_tokens,
+                    out.tokens.len(),
+                    out.cached_prefix_tokens,
+                    out.tokens.len() >= max_new && out.tokens.last() != Some(&tk.eos),
+                ),
+                None => (prompt_toks.len(), emitted_toks, 0, false),
+            };
+            let finish_reason = if hit_stop { "stop" } else if tool_count > 0 { "tool_calls" } else if hit_len { "length" } else { "stop" };
+            let total_toks = p_toks + c_toks;
+            let end_line = format!(
+                "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{p_toks},\"completion_tokens\":{c_toks},\"total_tokens\":{total_toks},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_toks}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{reasoning_toks}}}}}}}\n\ndata: [DONE]\n\n",
+                json_escape(&cmpl_id), json_escape(&req_model), json_escape(finish_reason)
+            );
+            let _ = stream.write_all(end_line.as_bytes());
+            let _ = stream.flush();
+            return;
+        } else {
+            let mut text_acc = String::new();
+            let mut sent_up_to = 0usize;
+            let max_stop_len = stop_seqs.iter().map(|s| s.len()).max().unwrap_or(0);
+            let mut hit_stop = false;
+            let mut emitted_toks = 0usize;
+            let mut final_out: Option<SeqOutcome> = None;
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ClientMsg::Token(t) => {
+                        emitted_toks += 1;
+                        if t == tk.eos { continue; }
+                        let piece = String::from_utf8_lossy(&tk.decode_bytes(t)).to_string();
+                        text_acc.push_str(&piece);
+                        let emit_end = if !stop_seqs.is_empty() {
+                            if let Some(sp) = find_stop_pos(&text_acc, &stop_seqs) {
+                                hit_stop = true;
+                                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                sp
+                            } else {
+                                let mut e = text_acc.len().saturating_sub(max_stop_len.saturating_sub(1));
+                                while e > sent_up_to && !text_acc.is_char_boundary(e) { e -= 1; }
+                                e
+                            }
+                        } else {
+                            text_acc.len()
+                        };
+                        if emit_end > sent_up_to {
+                            let emit_s = &text_acc[sent_up_to..emit_end];
+                            sent_up_to = emit_end;
+                            let line = format!("data: {{\"token\":{t},\"text\":{}}}\n\n", json_escape(emit_s));
+                            if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        if hit_stop { break; }
+                    }
+                    ClientMsg::Done(out) => {
+                        final_out = Some(out);
+                        break;
+                    }
+                    ClientMsg::Error(e) => {
+                        let line = format!("data: {{\"error\":{}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
+                }
+            }
+            if !hit_stop && text_acc.len() > sent_up_to {
+                let emit_end = find_stop_pos(&text_acc, &stop_seqs).unwrap_or(text_acc.len());
+                if emit_end > sent_up_to {
+                    let line = format!("data: {{\"token\":0,\"text\":{}}}\n\n", json_escape(&text_acc[sent_up_to..emit_end]));
+                    let _ = stream.write_all(line.as_bytes());
+                }
+            }
+            let (p_toks, cached_toks, gen_toks) = match final_out {
+                Some(ref out) => (out.prompt_tokens, out.cached_prefix_tokens, out.tokens.len()),
+                None => (prompt_toks.len(), 0, emitted_toks),
+            };
+            let line = format!(
+                "data: {{\"done\":true,\"prompt_tokens\":{p_toks},\"cached_prefix_tokens\":{cached_toks},\"gen_tokens\":{gen_toks}}}\n\ndata: [DONE]\n\n"
+            );
+            let _ = stream.write_all(line.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+    } else {
+        let mut outcomes: Vec<SeqOutcome> = Vec::with_capacity(n_choices);
+        for rx in rxs {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    ClientMsg::Token(_) => {}
+                    ClientMsg::Done(outcome) => {
+                        outcomes.push(outcome);
+                        break;
+                    }
+                    ClientMsg::Error(e) => {
+                        for cf in &cancel_flags {
+                            cf.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let body = format!("{{\"error\":{{\"message\":{}}}}}\n", json_escape(&e));
+                        write_http_response(&mut stream, "429 Too Many Requests", "application/json", &body);
+                        return;
+                    }
+                }
+            }
+        }
+        if outcomes.is_empty() {
+            return;
+        }
+        let body = if path == "/v1/chat/completions" {
+            let mut choices_json = Vec::with_capacity(outcomes.len());
+            let mut total_completion = 0usize;
+            let mut total_reasoning_toks = 0usize;
+            for (ci, outcome) in outcomes.iter().enumerate() {
+                let mut parser = InklingStreamParser::new(seed_bump.wrapping_add(ci as u64));
+                let mut reasoning = String::new();
+                let mut content = String::new();
+                let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+                for &t in &outcome.tokens {
+                    let piece = tk.decode_bytes(t);
+                    let is_sp = tk.is_special(t) || t == tk.eos;
+                    for d in parser.push_token(&piece, is_sp) {
+                        match d {
+                            StreamDelta::Reasoning(s) => {
+                                total_reasoning_toks += 1;
+                                reasoning.push_str(&s);
+                            }
+                            StreamDelta::Content(s) => content.push_str(&s),
+                            StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                        }
+                    }
+                }
+                for d in parser.finish() {
+                    match d {
+                        StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                        StreamDelta::Content(s) => content.push_str(&s),
+                        StreamDelta::ToolCall(tc) => tool_calls.push(tc),
+                    }
+                }
+                let mut hit_stop = false;
+                if !stop_seqs.is_empty() {
+                    if let Some(sp) = find_stop_pos(&content, &stop_seqs) {
+                        content.truncate(sp);
+                        hit_stop = true;
+                    }
+                }
+                let mut msg_fields = vec![format!("\"role\":\"assistant\"")];
+                if rc_ctl.include_reasoning && !reasoning.is_empty() {
+                    msg_fields.push(format!("\"reasoning_content\":{}", json_escape(&reasoning)));
+                }
+                if content.is_empty() && !tool_calls.is_empty() {
+                    msg_fields.push("\"content\":null".to_string());
+                } else {
+                    msg_fields.push(format!("\"content\":{}", json_escape(&content)));
+                }
+                if !tool_calls.is_empty() {
+                    let tcs_json: Vec<String> = tool_calls.iter().map(|tc| {
+                        format!(
+                            "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+                            json_escape(&tc.id), json_escape(&tc.name), json_escape(&tc.arguments)
+                        )
+                    }).collect();
+                    msg_fields.push(format!("\"tool_calls\":[{}]", tcs_json.join(",")));
+                }
+                let finish_reason = if hit_stop { "stop" } else if !tool_calls.is_empty() { "tool_calls" } else if outcome.tokens.len() >= max_new && outcome.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
+                total_completion += outcome.tokens.len();
+                choices_json.push(format!(
+                    "{{\"index\":{ci},\"message\":{{{}}},\"finish_reason\":{}}}",
+                    msg_fields.join(","), json_escape(finish_reason)
+                ));
+            }
+            let prompt_tokens = outcomes[0].prompt_tokens;
+            let cached_tokens = outcomes[0].cached_prefix_tokens;
+            let total_toks = prompt_tokens + total_completion;
+            format!(
+                "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{total_reasoning_toks}}}}}}}\n",
+                json_escape(&cmpl_id), json_escape(&req_model), choices_json.join(","),
+                prompt_tokens, total_completion, total_toks, cached_tokens
+            )
+        } else {
+            let outcome = &outcomes[0];
+            let bytes: Vec<u8> = outcome.tokens.iter()
+                .take_while(|&&t| t != tk.eos)
+                .flat_map(|&t| tk.decode_bytes(t))
+                .collect();
+            let mut text = String::from_utf8_lossy(&bytes).to_string();
+            if !stop_seqs.is_empty() {
+                if let Some(sp) = find_stop_pos(&text, &stop_seqs) {
+                    text.truncate(sp);
+                }
+            }
+            format!(
+                "{{\"text\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n",
+                json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
+            )
+        };
+        write_http_response(&mut stream, "200 OK", "application/json", &body);
+    }
+}
+

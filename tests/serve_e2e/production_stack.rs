@@ -1,0 +1,319 @@
+//! Single-load end-to-end GPU test for the full production serving stack:
+//!   `batched (-b 4) + --kv4 + --qualia (thinking-gated + ternary) + --dspark (multi-turn) +
+//!    --cpu-offload (demote/promote + COW .qualia parity) + .ikv chunk-reuse + --loop-cd 0.35 +
+//!    hard ThinkingBudget`
+//!
+//! Runs in ONE 14 GiB model load (~20s) so every feature interaction is verified together without
+//! redundant checkpoint reloads:
+//!   ./tools/inkdev.sh test serve_e2e -- production_stack
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use inkling::cpu_decode::{CpuDecoder, CpuModel};
+use inkling::engine::{BatchSample, Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::ikv::pack_ikv;
+use inkling::paged::PageBudget;
+use inkling::serve::{PagedBatchEngine, ServeReq, ThinkingBudget};
+use inkling::session::Session;
+use inkling::tokenizer::Tokenizer;
+
+static GPU: Mutex<()> = Mutex::new(());
+
+fn model() -> String {
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
+}
+
+fn qualia_path() -> String {
+    std::env::var("INK_QUALIA")
+        .unwrap_or_else(|_| "/w/erisinky/ref/mechinterp-weightspace/inkling-full-sauce.qualia".into())
+}
+
+fn dspark_path() -> String {
+    std::env::var("INK_DSPARK")
+        .unwrap_or_else(|_| "/models/dspark-Inkling-2-Mini-Q8_0.gguf".into())
+}
+
+fn kld(p: &[f32], q: &[f32], softcap: f32) -> (f64, usize, usize) {
+    let cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
+    let (mut mp, mut mq, mut ap, mut aq) = (f32::NEG_INFINITY, f32::NEG_INFINITY, 0usize, 0usize);
+    for (i, (&a, &b)) in p.iter().zip(q).enumerate() {
+        let (ca, cb) = (cap(a), cap(b));
+        if ca > mp { mp = ca; ap = i; }
+        if cb > mq { mq = cb; aq = i; }
+    }
+    let (mut sp, mut sq) = (0.0f64, 0.0f64);
+    for (&a, &b) in p.iter().zip(q) {
+        sp += ((cap(a) - mp) as f64).exp();
+        sq += ((cap(b) - mq) as f64).exp();
+    }
+    let (lp, lq) = (mp as f64 + sp.ln(), mq as f64 + sq.ln());
+    let mut kl = 0.0f64;
+    for (&a, &b) in p.iter().zip(q) {
+        let (la, lb) = (cap(a) as f64 - lp, cap(b) as f64 - lq);
+        let pa = la.exp();
+        if pa > 0.0 { kl += pa * (la - lb); }
+    }
+    (kl, ap, aq)
+}
+
+#[test]
+#[ignore]
+fn production_stack_unified_e2e() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    let qpath = qualia_path();
+    let dpath = dspark_path();
+    assert!(Path::new(&qpath).exists(), "missing .qualia cartridge at {qpath}");
+    assert!(Path::new(&dpath).exists(), "missing DSpark GGUF at {dpath}");
+
+    let max_ctx = 4096usize;
+    let extra_reserve_bytes = (478 << 20) + max_ctx * inkling::dspark::DS_KV_TOK_STRIDE;
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx,
+            kv8: false,
+            kv4: true,
+            streams: 4,
+            page_budget: Some(PageBudget::from_env()),
+            extra_reserve_bytes,
+            ..Default::default()
+        },
+    );
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
+
+    // 1. `.qualia` fingerprinting & application
+    let fp_base = eng.model_fingerprint();
+    eng.apply_qualia(&qpath);
+    let fp_qualia = eng.model_fingerprint();
+    assert_ne!(fp_base, fp_qualia, "model_fingerprint must change after apply_qualia");
+
+    let tk = Tokenizer::load(&eng.g);
+
+    // 2. GPU <-> CPU offload parity WITH thinking-gated + ternary `.qualia` active
+    {
+        let think_prompt = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+            <|message_user|><|content_text|>Explain why 7 * 8 = 56 in one sentence.<|end_message|>\
+            <|message_model|><|content_thinking|>Let me check 7 times 8.";
+        let toks = tk.encode(think_prompt, true);
+        let (n_gpu1, n_cpu, n_gpu2) = (2usize, 4usize, 3usize);
+        let total = n_gpu1 + n_cpu + n_gpu2;
+
+        // Pure-GPU reference
+        let (feed, ref_lgs) = {
+            let mut s = Session::new(&eng, &tk);
+            let first = s.prefill(&toks);
+            let mut feed = vec![first];
+            let mut lgs = Vec::with_capacity(total);
+            let mut pos = toks.len();
+            for _ in 0..total {
+                eng.set_tokens(pos, &[*feed.last().unwrap()]);
+                eng.step(pos, true, true).waitUntilCompleted();
+                lgs.push(eng.logits().to_vec());
+                feed.push(eng.token_at(pos + 1));
+                pos += 1;
+            }
+            (feed, lgs)
+        };
+
+        // GPU -> demote -> CPU (COW .qualia + thinking-gated bias) -> promote -> GPU
+        let cpu_model = Arc::new(CpuModel::from_engine(&eng).expect("AVX2 CpuModel with .qualia"));
+        let mut cpu_dec = CpuDecoder::new(Arc::clone(&cpu_model), 6);
+        let mut s = Session::new(&eng, &tk);
+        let _ = s.prefill(&toks);
+        let mut pos = toks.len();
+        for i in 0..n_gpu1 {
+            eng.set_tokens(pos, &[feed[i]]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            pos += 1;
+        }
+        let mut cpu_st = eng.demote_stream_to_cpu(0, feed[n_gpu1]);
+        assert!(cpu_st.in_think, "demoted stream inside <|content_thinking|> must preserve in_think=true");
+        let mut sum_kl_cpu = 0.0f64;
+        for i in n_gpu1..n_gpu1 + n_cpu {
+            let (_am, lg) = cpu_dec.step(&mut cpu_st, feed[i], eng.loop_cd.get(), eng.loop_cd_pass.get());
+            let (kl, _, _) = kld(&ref_lgs[i], lg, eng.softcap);
+            sum_kl_cpu += kl;
+            pos += 1;
+        }
+        eng.promote_stream_to_gpu(0, &cpu_st);
+        let mut sum_kl_gpu2 = 0.0f64;
+        for i in n_gpu1 + n_cpu..total {
+            eng.set_tokens(pos, &[feed[i]]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let (kl, _, _) = kld(&ref_lgs[i], eng.logits(), eng.softcap);
+            sum_kl_gpu2 += kl;
+            pos += 1;
+        }
+        let mean_cpu = sum_kl_cpu / n_cpu as f64;
+        let mean_gpu2 = sum_kl_gpu2 / n_gpu2 as f64;
+        eprintln!("[prod_stack] .qualia+kv4+loopcd CPU-offload parity: CPU KLD={mean_cpu:.6}, post-promote GPU KLD={mean_gpu2:.6}");
+        assert!(mean_cpu < 0.02, "CPU+qualia KLD too high: {mean_cpu}");
+        assert!(mean_gpu2 < 0.02, "post-promote GPU+qualia KLD too high: {mean_gpu2}");
+        eng.reset_stream(0);
+    }
+
+    // 3. Pack an `.ikv` cartridge under `--kv4 --qualia`, attach DSpark, and exercise the full
+    //    `PagedBatchEngine` stack: DSpark multi-turn + thinking budget + .ikv chunk reuse + B=4 swarm + CPU offload.
+    let ikv_path = std::env::temp_dir().join(format!("inkling_prod_stack_{}.ikv", std::process::id()));
+    let doc_text = (0..18)
+        .map(|i| format!("Section {i}: The heterogeneous ROCm paged inference engine combines hybrid WHT-KV4 full attention, 8-bit SWA pages, loop-wise contrastive decoding, and NoPE cross-user chunk reuse without losing numerical stability.\n"))
+        .collect::<String>();
+    let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", 8, &ikv_path).expect("pack_ikv under kv4+qualia");
+    assert_eq!(hdr.model_fp, fp_qualia, ".ikv header must carry the .qualia fingerprint");
+
+    eng.attach_dspark(&dpath, 5);
+
+    let (init_swa, init_full) = {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        (p.free_pages(0), p.free_pages(1))
+    };
+
+    let tok_think_open = tk.encode("<|content_thinking|>", true)[0];
+    let tok_end = tk.encode("<|end_message|>", true)[0];
+    let force_close = tk.encode("<|end_message|><|message_model|><|content_text|>", true);
+
+    {
+        let mut srv = PagedBatchEngine::new(&eng, 4)
+            .with_prefix_sharing(true)
+            .with_chunk_reuse(true)
+            .with_cpu_offload(true, 256);
+        srv.mount_ikv(&ikv_path).expect("mount .ikv with matching .qualia fingerprint");
+
+        // 3a. Turn 1: DSpark + hard ThinkingBudget (8 thinking tokens) + multi-turn prefix capture
+        let t1_prompt = tk.encode(
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+             <|message_user|><|content_text|>Write a short Rust function `fn add(a: i32, b: i32) -> i32`.<|end_message|>",
+            true,
+        );
+        let tb = ThinkingBudget {
+            max_tokens: 8,
+            think_start_tok: tok_think_open,
+            end_msg_tok: tok_end,
+            force_close_toks: force_close.clone(),
+        };
+        let id1 = srv.admit_with_thinking_budget(
+            ServeReq {
+                prompt: t1_prompt.clone(),
+                max_new: 40,
+                sample: BatchSample::greedy(),
+                seed: 7,
+                eos: Some(tk.eos),
+            },
+            Some(tb),
+        ).expect("admit turn 1");
+        let out1 = srv.run();
+        assert_eq!(out1.len(), 1);
+        assert_eq!(out1[0].id, id1);
+        assert!(!out1[0].tokens.is_empty());
+        let st1 = srv.stats();
+        eprintln!(
+            "[prod_stack] Turn 1 (DSpark+qualia+kv4+budget): gen={} tok, verify_rounds={}, draft_acc={}/{}",
+            out1[0].tokens.len(), st1.spec.verify_rounds, st1.spec.draft_accepted, st1.spec.draft_proposed,
+        );
+        assert!(st1.spec.verify_rounds > 0, "Turn 1 must exercise DSpark verify rounds");
+
+        // 3b. Turn 2: multi-turn continuation (prefix hit + DSpark re-attach!)
+        let mut t2_prompt = t1_prompt.clone();
+        t2_prompt.extend_from_slice(&out1[0].tokens);
+        t2_prompt.extend_from_slice(&tk.encode("<|message_user|><|content_text|>Now write `fn mul(a: i32, b: i32) -> i32`.<|end_message|>", true));
+        let id2 = srv.admit(ServeReq {
+            prompt: t2_prompt,
+            max_new: 28,
+            sample: BatchSample::greedy(),
+            seed: 11,
+            eos: Some(tk.eos),
+        }).expect("admit turn 2");
+        let out2 = srv.run();
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].id, id2);
+        let st2 = srv.stats();
+        eprintln!(
+            "[prod_stack] Turn 2 (multi-turn re-attach): cached_prefix={}, prefix_hits={}, gen={}",
+            out2[0].cached_prefix_tokens, st2.prefix_hits, out2[0].tokens.len(),
+        );
+        assert!(st2.prefix_hits >= 1, "Turn 2 must hit prefix cache");
+
+        // 3c. Swarm burst (B=4): active stream gets demoted to CPU during a long prefill while
+        //     another stream hits the mounted `.ikv` cartridge!
+        let short_p = tk.encode(
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+             <|message_user|><|content_text|>Count from 1 to 20 separated by commas.<|end_message|>",
+            true,
+        );
+        let _id_dec = srv.admit(ServeReq {
+            prompt: short_p,
+            max_new: 24,
+            sample: BatchSample::greedy(),
+            seed: 19,
+            eos: Some(tk.eos),
+        }).expect("admit decode stream");
+        // Advance until the first stream finishes prefill and enters Decoding.
+        for _ in 0..8 {
+            let ev = srv.step();
+            if ev.did_decode { break; }
+        }
+        // Now admit 3 concurrent swarm requests: one hitting the `.ikv` cartridge (with >1024-token
+        // trailing context so the `.ikv` span sits outside the SWA window!) + two long prefills!
+        let cart_loaded = inkling::ikv::load_ikv(&ikv_path).expect("load_ikv");
+        let mut ikv_query = tk.encode(
+            "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+             <|message_user|><|content_text|>Document excerpt:\n",
+            true,
+        );
+        ikv_query.extend_from_slice(&cart_loaded.tokens);
+        let trail = (0..60)
+            .map(|i| format!("Follow-up note {i}: verify page alignment, Hadamard sign flips, and chunk reuse across agents.\n"))
+            .collect::<String>();
+        ikv_query.extend_from_slice(&tk.encode(&format!("\n{trail}Summarize in 5 words.<|end_message|>"), true));
+        let long_a = tk.encode(
+            &format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+                 <|message_user|><|content_text|>{}What is 2+2?<|end_message|>",
+                "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu. ".repeat(40)
+            ),
+            true,
+        );
+        let long_b = tk.encode(
+            &format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+                 <|message_user|><|content_text|>{}What is 3+3?<|end_message|>",
+                "One two three four five six seven eight nine ten eleven twelve. ".repeat(15)
+            ),
+            true,
+        );
+        for (idx, p) in [ikv_query, long_a, long_b].into_iter().enumerate() {
+            srv.admit(ServeReq {
+                prompt: p,
+                max_new: 16,
+                sample: BatchSample::greedy(),
+                seed: 30 + idx as u64,
+                eos: Some(tk.eos),
+            }).expect("admit swarm req");
+        }
+        let swarm_out = srv.run();
+        assert_eq!(swarm_out.len(), 4, "all 4 swarm requests must complete");
+        let st = srv.stats();
+        eprintln!(
+            "[prod_stack] Swarm B=4 done: peak_B={}, chunk_hits={}, chunk_reused={}, cpu_demote={}, cpu_promote={}, cpu_tok={}",
+            st.peak_batch, st.chunk_hits, st.chunk_reused_tokens, st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens,
+        );
+        assert!(st.chunk_hits >= 1, "mounted .ikv must trigger chunk_reuse hit");
+        assert!(st.cpu_demotions >= 1, "long swarm prefill must trigger --cpu-offload demotion");
+    }
+
+    let _ = std::fs::remove_file(&ikv_path);
+
+    // 4. Zero page leaks after PagedBatchEngine drop!
+    let (end_swa, end_full) = {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        (p.free_pages(0), p.free_pages(1))
+    };
+    assert_eq!(end_swa, init_swa, "SWA page leak: {end_swa} != {init_swa}");
+    assert_eq!(end_full, init_full, "Full page leak: {end_full} != {init_full}");
+}

@@ -323,28 +323,6 @@ pub(crate) unsafe fn quantize_q8_0(x: *const f32, nb: usize, d: *mut f32, qs: *m
 
 // ------------------------------------------------------------------------------------- row dot products
 
-/// 8 six-bit scales and 8 six-bit mins out of a Q4_K block's 12 scale bytes.
-#[inline]
-unsafe fn q4k_scales(sc: *const u8, scl: &mut [i16; 8], mn: &mut [i16; 8]) {
-    const K1: u32 = 0x3f3f_3f3f;
-    const K2: u32 = 0x0f0f_0f0f;
-    const K3: u32 = 0x0303_0303;
-    let s0 = rd_u32(sc);
-    let s1 = rd_u32(sc.add(4));
-    let s2 = rd_u32(sc.add(8));
-    let mut u = [0u32; 4];
-    u[0] = s0 & K1;
-    let aux = s1 & K1;
-    u[1] = (s2 & K2) | (((s0 >> 6) & K3) << 4);
-    u[2] = aux;
-    u[3] = ((s2 >> 4) & K2) | (((s1 >> 6) & K3) << 4);
-    let b = std::slice::from_raw_parts(u.as_ptr() as *const u8, 16);
-    for j in 0..8 {
-        scl[j] = b[j] as i16;
-        mn[j] = b[8 + j] as i16;
-    }
-}
-
 /// One Q4_K row against a Q8_K activation: the quantized dot `k_moe_gu`'s `dot_q4k` computes in f32.
 ///
 /// Everything the block needs stays in registers: the 12 scale bytes are unpacked into four u32 words

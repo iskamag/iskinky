@@ -1,0 +1,1809 @@
+//! Paged KV management, GPU<->CPU stream handoff, disk tiers, sparse full-attention, snapshots & stream state.
+
+use std::os::unix::fs::FileExt;
+
+use super::*;
+
+impl Engine {
+    // ==================================================================== paged KV (INK_PAGED_KV)
+    /// slots of each kind: sliding-window and full-attention
+    pub(crate) fn paged_slots(&self) -> (usize, usize) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        (n_swa, N_SLOT - n_swa)
+    }
+    /// Copy `self.pb` (norms, conv weights, fp16 router/controllers, rel_bias) to host for `CpuModel`.
+    pub(crate) fn pb_bytes(&self) -> Vec<u8> {
+        self.pb.read_range::<u8>(0, self.pb.length())
+    }
+
+    /// Demote a live GPU paged sequence `seq` to host RAM (`CpuStreamState`) and release all of its
+    /// GPU KV pages immediately so VRAM and the GPU stream slot become free for prefill or other streams.
+    pub fn demote_stream_to_cpu(&self, seq: usize, next_tok: u32) -> crate::cpu_decode::CpuStreamState {
+        assert!(self.paged_decode(), "demote_stream_to_cpu requires paged KV");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert!(!self.tier_on(), "demote_stream_to_cpu does not support active --kv-disk tier");
+        self.gpu.sync();
+
+        let (n_swa, n_full) = self.paged_slots();
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        let cs_off = self.cs_off(seq, 0) as usize;
+        let cs = self.cs.read_range::<f32>(cs_off * 4, N_SLOT * NCH * 3);
+
+        let (n_pos, swa_min_kpos, swa_pages, full_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let ss = &p.seqs[seq];
+            let mut swa_map = std::collections::HashMap::new();
+            let swa_stride = p.swa.n_pages;
+            for idx in 0..ss.swa.entries.len() {
+                let page = ss.swa.page_of[idx];
+                let pid = ss.swa.entries[idx];
+                if page >= 0 && pid != crate::paged::INVALID {
+                    let mut buf = vec![0u8; n_swa * swa_pb];
+                    for s in 0..n_swa {
+                        let chunk = p.swa.buf.read_range::<u8>((s * swa_stride + pid as usize) * swa_pb, swa_pb);
+                        buf[s * swa_pb..(s + 1) * swa_pb].copy_from_slice(&chunk);
+                    }
+                    swa_map.insert(page as usize, buf);
+                }
+            }
+            let mut full_map = std::collections::HashMap::new();
+            let full_stride = p.full.n_pages;
+            for idx in 0..ss.full.entries.len() {
+                let page = ss.full.page_of[idx];
+                let pid = ss.full.entries[idx];
+                if page >= 0 && pid != crate::paged::INVALID {
+                    let mut buf = vec![0u8; n_full * full_pb];
+                    for s in 0..n_full {
+                        let chunk = p.full.buf.read_range::<u8>((s * full_stride + pid as usize) * full_pb, full_pb);
+                        buf[s * full_pb..(s + 1) * full_pb].copy_from_slice(&chunk);
+                    }
+                    full_map.insert(page as usize, buf);
+                }
+            }
+            (ss.n_pos, ss.swa_min_kpos, swa_map, full_map)
+        };
+
+        let in_think = if self.has_think_only_qualia() {
+            unsafe { *(self.qualia_think_state.contents().as_ptr() as *const u32).add(seq) != 0 }
+        } else if n_pos > 0 {
+            self.sync_think_state(seq, n_pos - 1)
+        } else {
+            false
+        };
+
+        // Release GPU pages & zero stream slot CS so VRAM and stream slot are immediately reusable.
+        self.reset_stream(seq);
+
+        crate::cpu_decode::CpuStreamState {
+            n_pos,
+            swa_min_kpos,
+            next_tok,
+            in_think,
+            kv8: self.kv8,
+            kv4: self.kv4,
+            n_swa,
+            n_full,
+            swa_page_bytes: swa_pb,
+            full_page_bytes: full_pb,
+            cs,
+            swa_pages,
+            full_pages,
+        }
+    }
+
+    /// Promote a host-side `CpuStreamState` back onto GPU paged stream `seq`: allocates fresh GPU
+    /// pages, uploads raw page bytes and 48-slot CS, and syncs both decode parity page tables so
+    /// the stream can immediately resume GPU decode at full speed!
+    pub fn promote_stream_to_gpu(&self, seq: usize, state: &crate::cpu_decode::CpuStreamState) {
+        assert!(self.paged_decode(), "promote_stream_to_gpu requires paged KV");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
+        assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
+        self.reset_stream(seq);
+        self.stream_think.borrow_mut()[seq] = (state.n_pos, state.in_think);
+        unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = state.in_think as u32; }
+
+        let (n_swa, n_full) = self.paged_slots();
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        assert_eq!(state.swa_page_bytes, swa_pb);
+        assert_eq!(state.full_page_bytes, full_pb);
+
+        // Upload 48-slot CS
+        let cs_off = self.cs_off(seq, 0) as usize;
+        self.cs.write_range(cs_off * 4, &state.cs);
+
+        // Allocate GPU pages and upload raw page bytes for every live SWA & full page
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            let swa_stride = p.swa.n_pages;
+            let full_stride = p.full.n_pages;
+
+            let mut swa_keys: Vec<usize> = state.swa_pages.keys().copied().collect();
+            swa_keys.sort_unstable();
+            let mut last_swa = -1i64;
+            for page in swa_keys {
+                let buf = &state.swa_pages[&page];
+                let pid = p.swa.alloc();
+                for s in 0..n_swa {
+                    p.swa.buf.write_range((s * swa_stride + pid as usize) * swa_pb, &buf[s * swa_pb..(s + 1) * swa_pb]);
+                }
+                p.seqs[seq].swa.set(page, pid);
+                last_swa = last_swa.max(page as i64);
+            }
+
+            let mut full_keys: Vec<usize> = state.full_pages.keys().copied().collect();
+            full_keys.sort_unstable();
+            let mut last_full = -1i64;
+            for page in full_keys {
+                let buf = &state.full_pages[&page];
+                let pid = p.full.alloc();
+                for s in 0..n_full {
+                    p.full.buf.write_range((s * full_stride + pid as usize) * full_pb, &buf[s * full_pb..(s + 1) * full_pb]);
+                }
+                p.seqs[seq].full.set(page, pid);
+                last_full = last_full.max(page as i64);
+            }
+
+            p.seqs[seq].n_pos = state.n_pos;
+            p.seqs[seq].swa_min_kpos = state.swa_min_kpos;
+            p.seqs[seq].last_page = [last_swa, last_full];
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+
+        // Sync both decode parity page tables on GPU
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        if self.sparse_on() && seq == 0 {
+            let done_pages = state.n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, state.n_pos);
+        }
+    }
+    /// the paged pool exists and decode must go through `k_attn_paged_d`
+    pub fn paged_decode(&self) -> bool { self.paged.borrow().is_some() }
+    /// bytes of paged K/V held in memory (pools + the two page tables of each kind)
+    pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
+
+    /// write the page-table entries one parity has not seen yet (a device write per entry, slot 3)
+    pub(super) fn paged_write_dirty(&self, e: &Enc, seq: usize, parity: usize) {
+        let mut pg = self.paged.borrow_mut();
+        let Some(p) = pg.as_mut() else { return };
+        for kind in 0..2 {
+            let t = if kind == 0 { &mut p.seqs[seq].swa } else { &mut p.seqs[seq].full };
+            let items = t.take_dirty(parity);
+            if items.is_empty() { continue; }
+            e.buf(&p.tables[parity], t.off * 4, 3);
+            for (idx, pid) in items {
+                let a = PtSetArgs { idx, pid, pad: [0; 2] };
+                e.pso(&self.gpu.pso("k_pt_set")); e.bytes(&a, 5); e.dispatch((1, 1, 1), 32);
+            }
+        }
+        // slot 3 was `bind`'s sliding-window ring; leave it as `bind` did
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
+
+    /// After the last prefill chunk: both parity tables must hold every prefill mapping, because the
+    /// first decode step reads either one. GPU idle. Cheap: one write per live entry.
+    pub fn paged_finish_prefill(&self) { self.paged_finish_prefill_on(0) }
+    pub fn paged_finish_prefill_on(&self, seq: usize) {
+        if !self.paged_mode { return; }
+        self.gpu.sync();                                  // every prefill chunk is done before pages retire
+        {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            // the decode window keeps SWA_PAGES pages; the chunk's own pages go back to the pool
+            let keep = (p.seqs[seq].n_pos + 1).saturating_sub(EXT).max(p.seqs[seq].swa_min_kpos) / crate::paged::KV_BLK;
+            p.retire_before(seq, 0, keep);
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
+    }
+
+    // ---- SCR & persistent on-disk KV helpers (src/kvcache_disk.rs, src/scr.rs)
+
+    /// RoPE dimension count from GGUF metadata (0 = NoPE; required for page relocation & disk paste).
+    pub fn rope_dim(&self) -> u32 { self.g.u("inkling2_loop.rope.dimension_count") as u32 }
+    /// Oldest logical position whose SWA K/V row is populated for `seq` (0 on normal runs).
+    pub fn swa_min_kpos(&self, seq: usize) -> usize {
+        self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].swa_min_kpos)
+    }
+    /// Set the SWA key-position floor for `seq` (bounded SWA replay / SCR).
+    pub fn set_swa_min_kpos(&self, seq: usize, min_kpos: usize) {
+        if let Some(p) = self.paged.borrow_mut().as_mut() {
+            p.seqs[seq].swa_min_kpos = min_kpos;
+        }
+    }
+    /// Restore raw f32 logits (`n_vocab * 4` bytes) into the decode arena (used by exact-paste disk restore).
+    pub fn set_logits_bytes(&self, bytes: &[u8]) {
+        assert_eq!(bytes.len(), self.n_vocab * 4, "logits byte width");
+        let off = self.ar.logits as usize * 4;
+        let a = self.act.borrow();
+        a.write_range(off, bytes);
+        a.mark_dirty_down();
+    }
+    /// `(n_swa_slots, n_full_slots)` for the paged pools.
+    pub fn paged_slot_counts(&self) -> (usize, usize) { self.paged_slots() }
+    /// Geometry + `.qualia` fingerprint used to reject disk/.ikv caches from a different model or cartridge.
+    pub fn model_fingerprint(&self) -> u64 {
+        let (n_swa, n_full) = self.paged_slots();
+        let base = crate::kvcache_disk::model_fingerprint(
+            self.n_vocab, n_full, n_swa, self.rope_dim(),
+            self.log_alpha, self.log_floor, self.tok_embd.rows, self.tok_embd.k,
+        );
+        let qf = self.qualia_fp.get();
+        if qf == 0 { base } else { base ^ qf.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
+    }
+    /// Copy stream `seq`'s 3-tap conv state (`N_SLOT * NCH * 3 * 4` bytes = 3.66 MiB) to host.
+    pub fn cs_stream_bytes(&self, seq: usize) -> Vec<u8> {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        let len = CS_SEQ * 4;
+        unsafe { std::slice::from_raw_parts((self.cs.contents().as_ptr() as *const u8).add(off), len).to_vec() }
+    }
+    /// Restore stream `seq`'s 3-tap conv state from raw host bytes (`CS_SEQ * 4`).
+    pub fn set_cs_stream_bytes(&self, seq: usize, bytes: &[u8]) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(bytes.len(), CS_SEQ * 4, "conv-state stream width");
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.cs.contents().as_ptr() as *mut u8).add(off), bytes.len()); }
+    }
+    /// Zero stream `seq`'s 3-tap conv state.
+    pub fn zero_cs_stream(&self, seq: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.gpu.sync();
+        let off = self.cs_off(seq, 0) as usize * 4;
+        unsafe { std::ptr::write_bytes((self.cs.contents().as_ptr() as *mut u8).add(off), 0, CS_SEQ * 4); }
+    }
+    /// Read one raw full-attention page (`kind_page_bytes(1)`) of `(seq, slot_i, logical_page)` from
+    /// either the paged disk tier file (if spilled) or the resident GPU page pool.
+    pub fn read_full_page_raw(&self, seq: usize, slot_i: usize, page: usize, out: &mut [u8]) {
+        let pb = self.kind_page_bytes(1);
+        assert_eq!(out.len(), pb);
+        let dref = self.pgd();
+        let spilled = seq == 0 && dref.as_ref().is_some_and(|d| d.on.get() && page < d.res_page.get());
+        if spilled {
+            let d = dref.as_ref().unwrap();
+            let off = crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, slot_i, page);
+            d.file.read_exact_at(out, off).expect("read spilled full-attention page");
+            return;
+        }
+        drop(dref);
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let idx = p.seqs[seq].full.index_of(page);
+        assert_eq!(p.seqs[seq].full.page_of[idx], page as i64, "full-attention page {page} is not mapped");
+        let pid = p.seqs[seq].full.entries[idx];
+        let raw = p.full.buf.read_range::<u8>((slot_i * p.full.n_pages + pid as usize) * pb, pb);
+        out.copy_from_slice(&raw);
+    }
+    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` on full).
+    pub fn kind_page_bytes(&self, kind: usize) -> usize {
+        if kind == 1 && self.kv4 {
+            crate::kv4::KV4_PAGE_BYTES
+        } else {
+            crate::paged::page_bytes(self.kvb)
+        }
+    }
+    /// Read all slots' raw bytes (`n_slots_of_kind * kind_page_bytes(kind)`) for physical page `pid`.
+    pub fn read_page_all_slots_raw(&self, kind: usize, pid: u32) -> Vec<u8> {
+        let (n_swa, n_full) = self.paged_slots();
+        let n_slots = if kind == 0 { n_swa } else { n_full };
+        let pb = self.kind_page_bytes(kind);
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let class = if kind == 0 { &p.swa } else { &p.full };
+        let stride = class.n_pages;
+        let mut out = vec![0u8; n_slots * pb];
+        for s in 0..n_slots {
+            let chunk = class.buf.read_range::<u8>((s * stride + pid as usize) * pb, pb);
+            out[s * pb..(s + 1) * pb].copy_from_slice(&chunk);
+        }
+        out
+    }
+    /// Write all slots' raw bytes (`n_slots_of_kind * kind_page_bytes(kind)`) into physical page `pid`.
+    pub fn write_page_all_slots_raw(&self, kind: usize, pid: u32, data: &[u8]) {
+        let (n_swa, n_full) = self.paged_slots();
+        let n_slots = if kind == 0 { n_swa } else { n_full };
+        let pb = self.kind_page_bytes(kind);
+        assert_eq!(data.len(), n_slots * pb, "write_page_all_slots_raw size mismatch");
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let class = if kind == 0 { &p.swa } else { &p.full };
+        let stride = class.n_pages;
+        for s in 0..n_slots {
+            class.buf.write_range((s * stride + pid as usize) * pb, &data[s * pb..(s + 1) * pb]);
+        }
+    }
+    /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
+    pub fn sync_paged_tables(&self, seq: usize) {
+        if !self.paged_mode { return; }
+        self.gpu.sync();
+        {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            p.seqs[seq].swa.dirty[0].clear();
+            p.seqs[seq].swa.dirty[1].clear();
+            p.seqs[seq].full.dirty[0].clear();
+            p.seqs[seq].full.dirty[1].clear();
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
+    }
+    /// Copy one physical page (`src_pid -> dst_pid`) across all slots of `kind` (0=swa, 1=full) on GPU.
+    pub fn gpu_page_copy(&self, kind: usize, src_pid: u32, dst_pid: u32) {
+        let (n_slots, n_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            (c.n_slots, c.n_pages)
+        };
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            e.buf(&c.buf, 0, 3);
+        }
+        let a = PageCopyArgs { n_pages: n_pages as u32, src: src_pid, dst: dst_pid, pad: 0 };
+        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        e.pso(&self.gpu.pso(kname));
+        e.bytes(&a, 5);
+        e.dispatch((n_slots, 2 * NKV, 1), 128);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// Relocate raw K/V rows on GPU via `k_page_reloc_rows` (fp16 or kv8, never re-quantised).
+    pub fn gpu_reloc_paged_rows(
+        &self,
+        kind: usize,
+        src_pt: &[u32],
+        dst_pt: &[u32],
+        src_wrap: u32,
+        dst_wrap: u32,
+        copies: &[crate::scr::RowReloc],
+    ) {
+        if copies.is_empty() { return; }
+        let mut sb = Vec::with_capacity(src_pt.len() * 4);
+        for &x in src_pt { sb.extend_from_slice(&x.to_le_bytes()); }
+        let mut db = Vec::with_capacity(dst_pt.len() * 4);
+        for &x in dst_pt { db.extend_from_slice(&x.to_le_bytes()); }
+        let sbuf = self.gpu.buffer_with(&sb);
+        let dbuf = self.gpu.buffer_with(&db);
+        let (n_slots, n_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            (c.n_slots, c.n_pages)
+        };
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let c = if kind == 0 { &p.swa } else { &p.full };
+            e.buf(&c.buf, 0, 3);
+        }
+        e.buf(&sbuf, 0, 8);
+        e.buf(&dbuf, 0, 9);
+        let kv4_reloc = kind == 1 && self.kv4;
+        e.pso(&self.gpu.pso(if kv4_reloc { "k_kv4_reloc_rows" } else { "k_page_reloc_rows" }));
+        for r in copies {
+            if r.len == 0 { continue; }
+            let a = PageRelocArgs {
+                n: r.len as u32,
+                src_pos0: r.old_pos as u32,
+                dst_pos0: r.new_pos as u32,
+                n_pages: n_pages as u32,
+                src_wrap,
+                dst_wrap,
+                n_slots: n_slots as u32,
+                pad: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((r.len, NKV, n_slots), if kv4_reloc { 32 } else { HD });
+        }
+        e.unbind(8);
+        e.unbind(9);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// Persist stream `seq`'s paged KV cache to `path` (see `crate::kvcache_disk::save_stream`).
+    pub fn save_disk_cache(
+        &self,
+        seq: usize,
+        path: &std::path::Path,
+        toks: &[u32],
+        opts: crate::kvcache_disk::SaveOpts,
+    ) -> std::io::Result<crate::kvcache_disk::SaveStats> {
+        crate::kvcache_disk::save_stream(self, seq, path, toks, opts)
+    }
+    /// Load a persisted paged KV cache into stream `seq` with exact full-slot paste + SWA bounded replay.
+    pub fn load_disk_cache(
+        &self,
+        seq: usize,
+        path: &std::path::Path,
+        opts: crate::kvcache_disk::LoadCacheOpts,
+    ) -> std::io::Result<(Vec<u32>, crate::kvcache_disk::LoadStats)> {
+        crate::kvcache_disk::load_stream(self, seq, path, opts)
+    }
+    /// Apply SCR (Suffix Cache Reuse) & arbitrary NoPE chunk relocation on stream `seq`.
+    pub fn scr_apply(
+        &self,
+        seq: usize,
+        old_toks: &[u32],
+        new_toks: &[u32],
+        cfg: crate::scr::ScrConfig,
+    ) -> crate::scr::ScrStats {
+        crate::scr::apply_scr(self, seq, old_toks, new_toks, cfg)
+    }
+
+    /// Raw page-to-page byte copy across every slot of `kind` (`k_page_copy`, works identically for
+    /// fp16 and `--kv8` without re-quantizing). Used by COW before writing into a shared page.
+    pub(super) fn paged_page_copy(&self, e: &Enc, kind: usize, src: u32, dst: u32) {
+        let (n_pages, n_slots) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged page copy without a pool");
+            let class = if kind == 0 { &p.swa } else { &p.full };
+            e.buf(&class.buf, 0, 3);
+            (class.n_pages as u32, class.n_slots)
+        };
+        let a = PageCopyArgs { n_pages, src, dst, pad: 0 };
+        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        self.go(e, C_KVPREP, kname, &a, (n_slots, 2 * NKV, 1), 128);
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
+
+    /// Assert the loaded model has no RoPE (`rope.dimension_count == 0`) before any page sharing or
+    /// NoPE full-slot relocation/assembly.
+    pub fn assert_nope(&self, what: &str) {
+        assert_eq!(self.rope_dim, 0,
+            "{what} requires a NoPE model (rope.dimension_count == 0), got {}", self.rope_dim);
+    }
+
+    /// Snapshot one stream's 48-slot conv seam (`N_SLOT * NCH * 3 * 4` = 3.66 MiB). GPU idle.
+    pub fn snapshot_stream_cs(&self, seq: usize) -> Vec<u8> {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let bytes = CS_SEQ * 4;
+        self.cs.read_range::<u8>(seq * bytes, bytes)
+    }
+
+    /// Restore one stream's 48-slot conv seam from a snapshot. GPU idle.
+    pub fn restore_stream_cs(&self, seq: usize, data: &[u8]) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let bytes = CS_SEQ * 4;
+        assert_eq!(data.len(), bytes, "conv-state snapshot width mismatch");
+        self.cs.write_range::<u8>(seq * bytes, data);
+    }
+
+    /// Flush all live page-table mappings of `seq` to both device step-parity tables. GPU idle.
+    pub fn sync_stream_tables(&self, seq: usize) {
+        if !self.paged_mode { return; }
+        {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            p.seqs[seq].swa.mark_all();
+            p.seqs[seq].full.mark_all();
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_write_dirty(&e, seq, 0);
+        self.paged_write_dirty(&e, seq, 1);
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if seq == 0 && self.sparse_on() {
+            let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[0].n_pos);
+            let done_pages = n_pos / crate::paged::KV_BLK;
+            self.summarize_full_pages(0, done_pages, n_pos);
+        }
+    }
+
+    /// Phase 3d: share `n_tokens` of prefix state (full-attention pages, live SWA window pages, and
+    /// 48-slot conv seam) from `src_seq` into `dst_seq` via refcounted page sharing (zero KV page
+    /// copies). If `n_tokens % 32 != 0`, subsequent writes into the shared tail page trigger COW
+    /// (`k_page_copy`) automatically. GPU idle.
+    pub fn share_prefix_from_stream(&self, src_seq: usize, dst_seq: usize, n_tokens: usize) {
+        self.assert_nope("prefix sharing");
+        assert!(self.paged_mode, "prefix sharing requires paged KV");
+        assert!(src_seq < self.streams && dst_seq < self.streams && src_seq != dst_seq);
+        assert!(n_tokens > 0 && n_tokens <= self.max_ctx);
+        self.gpu.sync();
+        self.reset_stream(dst_seq);
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().expect("paged pool");
+            assert!(p.seqs[src_seq].n_pos >= n_tokens,
+                "src stream {src_seq} only has {} tokens, cannot share {n_tokens}", p.seqs[src_seq].n_pos);
+            let n_full = n_tokens.div_ceil(crate::paged::KV_BLK);
+            p.share_range(src_seq, dst_seq, 1, 0, 0, n_full);
+            let swa_lo = n_tokens.saturating_sub(EXT) / crate::paged::KV_BLK;
+            let swa_hi = (n_tokens - 1) / crate::paged::KV_BLK;
+            p.share_range(src_seq, dst_seq, 0, swa_lo, swa_lo, swa_hi + 1 - swa_lo);
+            p.seqs[dst_seq].n_pos = n_tokens;
+        }
+        let cs = self.snapshot_stream_cs(src_seq);
+        self.restore_stream_cs(dst_seq, &cs);
+        self.sync_stream_tables(dst_seq);
+    }
+
+    /// Phase 3d NoPE full-slot assembly: map an arbitrary ordered slice of live full-attention
+    /// physical page IDs into `dst_seq`'s full-attention table (`0..full_pids.len()`), incrementing
+    /// refcounts with zero page copies. Valid because global attention is NoPE (`rope_dim == 0`).
+    pub fn assemble_full_pages(&self, dst_seq: usize, full_pids: &[u32]) {
+        self.assert_nope("NoPE full-slot page assembly");
+        assert!(self.paged_mode, "NoPE full-slot assembly requires paged KV");
+        assert!(dst_seq < self.streams);
+        self.gpu.sync();
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().expect("paged pool");
+            for (logical_page, &pid) in full_pids.iter().enumerate() {
+                p.share_page(dst_seq, 1, logical_page, pid);
+            }
+        }
+        self.sync_stream_tables(dst_seq);
+    }
+
+    /// Initialize one stream's SplitMix64 RNG state on the GPU (matches `Sampler::new`).
+    pub fn set_stream_rng(&self, seq: usize, seed: u64) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let st = seed ^ 0x9E37_79B9_7F4A_7C15;
+        self.rng.write_range::<u64>(seq * 8, &[st]);
+    }
+
+    /// Trailing compact output slot offset in `toks` (`B` emitted tokens written together per batch step).
+    pub(crate) fn compact_tok_off(&self) -> usize { self.streams * (self.max_ctx + 8) }
+
+    /// Read `n` emitted tokens from the compact trailing slice of `toks` in one small D2H transfer.
+    pub fn read_compact_tokens(&self, n: usize) -> Vec<u32> {
+        assert!(n <= 16);
+        let off = self.compact_tok_off();
+        let raw = self.toks.read_range::<i32>(off * 4, n);
+        raw.into_iter().map(|v| v as u32).collect()
+    }
+
+    /// allocate the page this step starts (if any), COW any shared page about to be written, retire
+    /// the page that fell out of the ring, and write the entries the step's parity table has not
+    /// seen yet. Called once per decode step, before any layer runs.
+    pub(super) fn paged_step_prepare(&self, e: &Enc, seq: usize, pos: usize) {
+        let copies = {
+            let mut pg = self.paged.borrow_mut();
+            match pg.as_mut() { Some(p) => p.prepare_cow(seq, pos), None => return }
+        };
+        for kind in 0..2 {
+            if let Some((src, dst)) = copies[kind] {
+                self.paged_page_copy(e, kind, src, dst);
+            }
+        }
+        self.paged_write_dirty(e, seq, pos & 1);
+    }
+
+    /// (pages per slot, slot index among its kind) of a paged layer
+    pub(super) fn paged_geometry(&self, swa: bool, slot: usize) -> (u32, u32) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged kernel without a page pool");
+        let n = if swa { p.swa.n_pages } else { p.full.n_pages };
+        (n as u32, self.slot_kind[slot].1 as u32)
+    }
+
+    /// conv-state offset of (stream, slot) in floats: the pool is `[stream][slot][NCH][3]`
+    pub fn cs_off(&self, seq: usize, slot: usize) -> u32 {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let cs = self.paged.borrow().as_ref().map_or(seq, |p| p.seqs[seq].cs);
+        ((cs * N_SLOT + slot) * NCH * 3) as u32
+    }
+
+    /// bind a paged layer's pool (slot 3) and the page table of this step's parity (slot 8)
+    pub(super) fn bind_paged(&self, e: &Enc, seq: usize, swa: bool, parity: usize) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged decode without a pool");
+        let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+        e.buf(&class.buf, 0, 3);
+        e.buf(&p.tables[parity], table.off * 4, 8);
+    }
+
+    /// Give the batch arena back (the decode arena and the last logits stay). Nothing may be in flight on the GPU.
+    pub fn release_batch(&self) {
+        if self.ba.get().cap == 0 { return; }
+        self.realloc_act(self.ar.total as usize * 4);
+        self.ba.set(BArena::default());
+    }
+    pub(super) fn realloc_act(&self, bytes: usize) {
+        // Save the small (~4 MiB) decode prefix to host RAM and free the old arena BEFORE
+        // allocating the new one so growing BArena never transiently double-allocates VRAM.
+        let keep = self.ar.total as usize * 4;
+        let mut saved = vec![0u8; keep];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.act.borrow().contents().as_ptr() as *const u8, saved.as_mut_ptr(), keep);
+        }
+        *self.act.borrow_mut() = self.gpu.buffer(64);
+        let nb = self.gpu.buffer(bytes);
+        unsafe {
+            std::ptr::copy_nonoverlapping(saved.as_ptr(), nb.contents().as_ptr() as *mut u8, keep);
+        }
+        *self.act.borrow_mut() = nb;
+    }
+    /// bytes of GPU working memory besides the weights: (K/V cache, activations incl. the prefill and
+    /// batched decode arenas if allocated)
+    pub fn mem(&self) -> (usize, usize) { (self.kv_bytes(), self.act.borrow().length() + self.batch_bytes()) }
+
+    // ======================================================================== disk tier of the K/V cache (--kv-disk)
+    /// a disk tier is active: the dense rings' streaming half, or the paged cache's spilled pages
+    pub fn tier_on(&self) -> bool { self.dense_tier_on() || self.pg_tier_on() }
+    /// the dense `--kv-disk` tier (position rings streaming from a file)
+    pub fn dense_tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
+    pub(super) fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+    }
+    /// what the cache would hold in memory for `n` positions without the tier, bytes
+    /// bytes of one K/V record (one position of one slot, K then V)
+    pub(super) fn rec(&self) -> usize { REC_ELEMS * self.kvb }
+    pub fn kv_exact_bytes(&self, n: usize) -> usize {
+        if self.paged_decode() { return self.pg_exact_bytes(); }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * self.rec()
+    }
+    /// bytes of the cache that are on disk only (read back for every token)
+    pub fn kv_disk_bytes(&self, n: usize) -> usize {
+        if let Some(l) = self.pg_disk_layout() {
+            let n_full = N_SLOT - self.slot_kind.iter().filter(|k| k.0).count();
+            return l.disk_bytes(n_full);
+        }
+        let Some(t) = &self.tier else { return 0 };
+        if !t.on.get() { return 0; }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
+        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * self.rec()
+    }
+    /// (bytes read from the K/V file, time spent reading) since the engine was loaded
+    pub fn tier_io(&self) -> (u64, std::time::Duration) {
+        if let Some(d) = self.pgd().as_ref() { return (d.read_bytes.get(), d.read_time.get()); }
+        self.tier.as_ref().map_or((0, Default::default()), |t| (t.read_bytes.get(), t.read_time.get()))
+    }
+    /// hot ring sizes (positions) and staging bytes for a context of `n` positions: together at most half of what the
+    /// cache would take in memory
+    pub(super) fn tier_targets(&self, n: usize) -> (usize, usize, usize) {
+        let c = self.kv_exact_bytes(n);
+        // staging: two halves, each at least one split of the longest attention (see `step`)
+        let rec = self.rec();
+        let s = (((c / 16) >> 20).clamp(2, 32) << 20).max(2 * Self::split_kps(n) * rec);
+        let hot = (c / 2).saturating_sub(s);
+        ((n.min(EXT) * hot / c / 64 * 64).max(64), (n * hot / c / 64 * 64).max(64), s)
+    }
+    pub(super) fn tier_foff(&self, kind: usize, i: usize, p: usize) -> u64 {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * self.rec()) as u64
+    }
+    /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
+    /// the same keys in the same order)
+    pub(super) fn split_kps(nk: usize) -> usize { KPS_CHUNK * nk.div_ceil(KPS_CHUNK * SPLITS).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT)) }
+    /// file pieces (offset, positions) that hold positions [a, b) of a slot, in position order (a sliding-window slot's
+    /// file is a ring of one window)
+    pub(super) fn tier_pieces(&self, kind: usize, i: usize, a: usize, b: usize) -> Vec<(u64, usize)> {
+        let mut v = Vec::new();
+        let mut p = a;
+        while p < b { let e = if kind == 0 { b.min((p / EXT + 1) * EXT) } else { b }; v.push((self.tier_foff(kind, i, p), e - p)); p = e; }
+        v
+    }
+    /// copy one position (16 rows of HD values, `kvb` bytes each) between two cache buffers / between a cache buffer and a file record
+    unsafe fn rows_copy(w: usize, src: *const u8, i: usize, cap_s: usize, idx_s: usize, dst: *mut u8, cap_d: usize, idx_d: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap_s + idx_s) * w), dst.add(((i * 2 * NKV + r) * cap_d + idx_d) * w), w); }
+    }
+    unsafe fn rows_to_rec(w: usize, src: *const u8, i: usize, cap: usize, idx: usize, rec: *mut u8) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(src.add(((i * 2 * NKV + r) * cap + idx) * w), rec.add(r * w), w); }
+    }
+    unsafe fn rec_to_rows(w: usize, rec: *const u8, dst: *mut u8, i: usize, cap: usize, idx: usize) {
+        for r in 0..2 * NKV { std::ptr::copy_nonoverlapping(rec.add(r * w), dst.add(((i * 2 * NKV + r) * cap + idx) * w), w); }
+    }
+    /// write positions [a, b) of every slot of a kind to the file; `idx(p)` is where position p sits in the kind's buffer now
+    pub(super) fn tier_write(&self, kind: usize, a: usize, b: usize, idx: impl Fn(usize) -> usize) {
+        if a >= b { return; }
+        let t = self.tier.as_ref().unwrap();
+        let (buf, capc, nsl) = self.kind_bufs(kind);
+        let (src, cap) = (buf.borrow().contents().as_ptr() as *const u8, capc.get());
+        let rec = self.rec();
+        let mut recs = vec![0u8; (b - a).min(2048) * rec];
+        for i in 0..nsl {
+            let mut p = a;
+            while p < b {
+                let e = b.min(p + 2048);
+                for q in p..e { unsafe { Self::rows_to_rec(HD * self.kvb, src, i, cap, idx(q), recs.as_mut_ptr().add((q - p) * rec)); } }
+                let mut o = 0;
+                for (off, n) in self.tier_pieces(kind, i, p, e) { t.file.write_all_at(&recs[o..o + n * rec], off).expect("write the K/V file"); o += n * rec; }
+                p = e;
+            }
+        }
+    }
+    /// read file pieces (offset, bytes, destination) into memory, several at a time (uncached reads; large pieces are split)
+    pub(super) fn tier_read(&self, jobs: &[(u64, usize, *mut u8)]) {
+        let t = self.tier.as_ref().unwrap();
+        let t0 = std::time::Instant::now();
+        let piece = TIER_PIECE;
+        let nthreads = TIER_THREADS;
+        let mut parts: Vec<(u64, usize, usize)> = Vec::new();        // (file offset, bytes, destination address)
+        for &(off, bytes, dst) in jobs {
+            let mut o = 0;
+            while o < bytes { let n = (bytes - o).min(piece); parts.push((off + o as u64, n, dst as usize + o)); o += n; }
+        }
+        let total: usize = parts.iter().map(|p| p.1).sum();
+        let file = &t.file;
+        let read = |&(off, n, dst): &(u64, usize, usize)| {
+            let sl = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) };
+            file.read_exact_at(sl, off).expect("read the K/V file");
+        };
+        if parts.len() <= 1 { parts.iter().for_each(read); }
+        else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let (parts, next, read) = (&parts, &next, &read);
+            std::thread::scope(|sc| {
+                for _ in 0..parts.len().min(nthreads) {
+                    sc.spawn(move || loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= parts.len() { break; }
+                        read(&parts[k]);
+                    });
+                }
+            });
+        }
+        t.read_bytes.set(t.read_bytes.get() + total as u64);
+        t.read_time.set(t.read_time.get() + t0.elapsed());
+    }
+    pub(super) fn tier_wait(&self) {
+        let t = self.tier.as_ref().unwrap();
+        for p in t.pending.borrow_mut().iter_mut() { if let Some(cb) = p.take() { cb.waitUntilCompleted(); } }
+    }
+    /// Start keeping only the newest positions in memory: `n` positions are cached, in the normal layout. GPU idle.
+    pub(super) fn tier_enter(&self, n: usize) {
+        if self.paged_mode { return self.pg_enter(n); }
+        let t = self.tier.as_ref().unwrap();
+        if t.on.get() || n < t.min_n { return; }
+        let (hs, hf, s) = self.tier_targets(n);
+        for (kind, h) in [(0usize, hs), (1usize, hf)] {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let old_cap = capc.get();
+            let h = h.min(n);
+            let (first, lo) = (if kind == 0 { n.saturating_sub(EXT) } else { 0 }, n - h.min(n));
+            let idx_old = |p: usize| if kind == 0 { p % old_cap } else { p };
+            // the file runs one split ahead of the hot ring's start, so a split boundary always lies where both have the keys
+            let cold = (lo + Self::split_kps(n + 1 - first) + 64).min(n);
+            self.tier_write(kind, first.max(t.filed[kind].get()), cold, idx_old);
+            t.filed[kind].set(cold.max(t.filed[kind].get()));
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * self.kvb);
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for i in 0..nsl { for p in lo.max(first)..n { Self::rows_copy(HD * self.kvb, src, i, old_cap, idx_old(p), dst, h, p % h); } }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(h);
+            t.lo[kind].set(lo); t.cold[kind].set(cold);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(s);
+        t.half.set(0); t.loaded.set(usize::MAX);
+        t.on.set(true);
+        t.next.set(n + 64);
+    }
+    /// Bring the whole cache back into memory in the normal layout (a prefill attends through it directly). GPU idle.
+    pub fn tier_leave(&self, n: usize) {
+        if self.paged_mode { return self.pg_merge(); }
+        let Some(t) = &self.tier else { return };
+        if !t.on.get() { return; }
+        self.tier_wait();
+        for kind in 0..2 {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let (h, lo) = (capc.get(), t.lo[kind].get());
+            let first = if kind == 0 { n.saturating_sub(EXT) } else { 0 };
+            let cap = if kind == 0 { (n.min(EXT).div_ceil(64) * 64).clamp(KV_CAP0, EXT) } else { (n.div_ceil(64) * 64).clamp(KV_CAP0, self.max_ctx) };
+            let idx_new = |p: usize| if kind == 0 { p % cap } else { p };
+            let nb = self.gpu.buffer(nsl * 2 * NKV * cap * HD * self.kvb);
+            let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+            let rec = self.rec();
+            let mut recs = vec![0u8; 2048 * rec];
+            let rp = recs.as_mut_ptr();
+            let cold_end = lo.max(first).min(n);
+            for i in 0..nsl {
+                let mut p = first;
+                while p < cold_end {
+                    let e = cold_end.min(p + 2048);
+                    let mut o = 0;
+                    let mut jobs: Vec<(u64, usize, *mut u8)> = Vec::new();
+                    for (off, k) in self.tier_pieces(kind, i, p, e) { jobs.push((off, k * rec, unsafe { rp.add(o) })); o += k * rec; }
+                    self.tier_read(&jobs);
+                    for q in p..e { unsafe { Self::rec_to_rows(HD * self.kvb, rp.add((q - p) * rec), dst, i, cap, idx_new(q)); } }
+                    p = e;
+                }
+                for q in cold_end..n { unsafe { Self::rows_copy(HD * self.kvb, src, i, h, q % h, dst, cap, idx_new(q)); } }
+            }
+            drop(recs);
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(16384);
+        t.on.set(false);
+    }
+    /// forget the cache (a new session)
+    pub(super) fn tier_reset(&self) {
+        if self.paged_mode { return self.pg_merge(); }
+        let Some(t) = &self.tier else { return };
+        t.filed[0].set(0); t.filed[1].set(0);
+        if !t.on.get() { return; }
+        self.tier_wait();
+        for kind in 0..2 {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            *buf.borrow_mut() = self.gpu.buffer(nsl * 2 * NKV * KV_CAP0 * HD * self.kvb);
+            capc.set(KV_CAP0);
+        }
+        *t.stg.borrow_mut() = self.gpu.buffer(16384);
+        t.on.set(false);
+    }
+    /// Make room for the step at `pos` (positions 0..pos are cached). Nothing may be in flight on the GPU.
+    pub fn gen_reserve(&self, pos: usize) {
+        // paged: every page the context can reach was allocated at load, so growth is a capacity check -
+        // except that --kv-disk swaps the pool for one that only holds the pages that stay resident
+        if self.paged_decode() {
+            assert!(pos < self.max_ctx, "context full ({} tokens)", self.max_ctx);
+            if !self.pg_tier_on() { self.pg_enter(pos); }
+            return;
+        }
+        let Some(t) = &self.tier else { self.reserve(pos + 1, true); return };
+        if !t.on.get() { self.tier_enter(pos); }
+        if !t.on.get() { self.reserve(pos + 1, true); return; }
+        // the hot rings follow the context so memory stays at half of the cache
+        self.tier_wait();
+        let (hs, hf, s) = self.tier_targets(pos + 1);
+        for (kind, h) in [(0usize, hs), (1usize, hf)] {
+            let (buf, capc, nsl) = self.kind_bufs(kind);
+            let cap = capc.get();
+            if h < cap + 64 { continue; }
+            let nb = self.gpu.buffer(nsl * 2 * NKV * h * HD * self.kvb);
+            unsafe {
+                let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
+                for i in 0..nsl { for p in t.lo[kind].get()..pos { Self::rows_copy(HD * self.kvb, src, i, cap, p % cap, dst, h, p % h); } }
+            }
+            *buf.borrow_mut() = nb;
+            capc.set(h);
+        }
+        if s > t.stg.borrow().length() { *t.stg.borrow_mut() = self.gpu.buffer(s); t.half.set(0); }
+        t.next.set(pos + 64);
+    }
+    /// One decode step, committed: returns the command buffer whose completion means the step is done.
+    pub fn step(&self, pos: usize, logits: bool, argmax: bool) -> CmdBuf { self.step_on(0, pos, logits, argmax) }
+    pub fn step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        assert!(!self.tier_on() || seq == 0, "--kv-disk is a single-stream K/V cache");
+        if self.pg_tier_on() { return self.pg_step_on(seq, pos, logits, argmax); }
+        if self.sparse_on() && seq == 0 { return self.sparse_step_on(seq, pos, logits, argmax); }
+        let cb = self.gpu.cmd();
+        if !self.tier_on() { self.encode_step_on(seq, &cb, pos, logits, argmax); cb.commit(); return cb; }
+        let t = self.tier.as_ref().unwrap();
+        // Rows this step overwrites go to the file first - in fact one split earlier than that (and in batches of 16), so the
+        // keys around the hot ring's start are in both places. Rows older than 32 steps are final (2 steps are in flight).
+        for kind in 0..2 {
+            let (_, capc, _) = self.kind_bufs(kind);
+            let cap = capc.get();
+            let need = (pos + 1).saturating_sub(cap);
+            let lo = t.lo[kind].get().max(need);
+            let done = pos.saturating_sub(32);
+            let want = (lo + Self::split_kps(if kind == 0 { (pos + 1).min(EXT) } else { pos + 1 })).min(done).max(need);
+            if t.cold[kind].get() < want {
+                let upto = (want + 15).min(done).max(want);
+                self.tier_write(kind, t.cold[kind].get().max(t.filed[kind].get()), upto, |p| p % cap);
+                t.cold[kind].set(upto);
+                t.filed[kind].set(upto.max(t.filed[kind].get()));
+            }
+            t.lo[kind].set(lo);
+        }
+        // Plan this step's file reads: per layer execution the splits older than its hot ring, packed into staging halves.
+        // The layer's keys are divided into splits exactly as without the tier (same kps from the window start); the file
+        // supplies whole splits up to a boundary b that the hot ring also reaches, so every split sums the same keys in the
+        // same order as the in-memory path and the results are bit-identical.
+        let rec = self.rec();
+        let half_recs = t.stg.borrow().length() / 2 / rec;
+        let (mut plan, mut execs) = (Vec::new(), Vec::new());
+        let (mut round, mut room) = (0usize, half_recs);
+        let order = tier_exec_order(logits && self.loop_cd.get() != 0.0, self.loop_cd_pass.get());
+        for (exec, &slot) in order.iter().enumerate() {
+            let (swa, i) = self.slot_kind[slot];
+            let kind = if swa { 0 } else { 1 };
+            let w0 = if swa { (pos + 1).saturating_sub(EXT) } else { 0 };
+            let lo = t.lo[kind].get().max(w0);
+            let nk = pos + 1 - w0;
+            let kps = Self::split_kps(nk);
+            let b = w0 + (lo - w0).div_ceil(kps) * kps;
+            if b <= pos && b <= t.cold[kind].get().max(w0) && kps <= half_recs {
+                let (mut c, mut sp) = (w0, 0usize);
+                while c < b {
+                    if room < kps { round += 1; room = half_recs; }
+                    let ns = (room / kps).min((b - c) / kps);
+                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + ns * kps, round, off: (half_recs - room) * rec, sp0: sp, ns, kps });
+                    c += ns * kps; sp += ns; room -= ns * kps;
+                }
+                let nsplit = nk.div_ceil(kps);
+                execs.push(ExecPlan { b, kps, nsplit, sp0: sp, ns: nsplit - sp });
+            } else {
+                // (tiny hot rings in tests) no common boundary: divide the file part and the hot part separately - the same
+                // keys, summed in a different grouping
+                if lo > w0 && !t.unaligned.replace(true) { eprintln!("[inkling] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
+                let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * SPLITS); (kps, nk.div_ceil(kps)) };
+                let (mut c, mut sp) = (w0, 0usize);
+                while c < lo {
+                    if room < (lo - c).min(64) { round += 1; room = half_recs; }
+                    let n = room.min(lo - c);
+                    let (kps, ns) = spl(n);
+                    plan.push(Chunk { exec, kind, i, c0: c, c1: c + n, round, off: (half_recs - room) * rec, sp0: sp, ns, kps });
+                    c += n; sp += ns; room -= n;
+                }
+                let (kps, ns) = spl(pos + 1 - lo);
+                assert!(sp + ns <= MAX_SPLIT, "too many K/V file chunks for one layer");
+                execs.push(ExecPlan { b: lo, kps, nsplit: sp + ns, sp0: sp, ns });
+            }
+        }
+        *t.execs.borrow_mut() = execs;
+        *t.plan.borrow_mut() = plan;
+        t.loaded.set(usize::MAX);
+        let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
+        let Cx { e, cb } = cx;
+        e.end();
+        let cb = cb.unwrap();
+        cb.commit();
+        // the next step starts in the other staging half
+        let h = t.half.get();
+        t.pending.borrow_mut()[h] = Some(cb.clone());
+        t.half.set(h ^ 1);
+        cb
+    }
+    /// make the staging round of chunk `k` of the plan available: switch halves if it is a new one and read it from the file
+    pub(super) fn tier_load(&self, cx: &mut Cx, k: usize) {
+        let t = self.tier.as_ref().unwrap();
+        let plan = t.plan.borrow();
+        let round = plan[k].round;
+        if t.loaded.get() == round { return; }
+        if round > 0 {
+            // hand the commands written so far to the GPU; they keep reading the half we are leaving
+            let ncb = self.gpu.cmd();
+            let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+            oe.end();
+            let ocb = cx.cb.replace(ncb).unwrap();
+            ocb.commit();
+            let h = t.half.get();
+            t.pending.borrow_mut()[h] = Some(ocb);
+            t.half.set(h ^ 1);
+            self.bind(&cx.e);
+        }
+        // whatever last used this half must be finished before it is overwritten
+        let h = t.half.get();
+        let prev = t.pending.borrow_mut()[h].take();
+        if let Some(cb) = prev { cb.waitUntilCompleted(); }
+        let stg = t.stg.borrow();
+        let base = unsafe { (stg.contents().as_ptr() as *mut u8).add(h * (stg.length() / 2)) };
+        let mut jobs = Vec::new();
+        for c in plan.iter().filter(|c| c.round == round) {
+            let mut o = c.off;
+            let rec = self.rec();
+            for (off, n) in self.tier_pieces(c.kind, c.i, c.c0, c.c1) { jobs.push((off, n * rec, unsafe { base.add(o) })); o += n * rec; }
+        }
+        self.tier_read(&jobs);
+        t.loaded.set(round);
+    }
+
+    // ======================================================================== disk tier of the paged cache (--kv-disk with INK_PAGED_KV)
+    pub(super) fn pgd(&self) -> std::cell::Ref<'_, Option<PgDiskState>> { self.pgd.borrow() }
+    /// the paged disk tier is active: full-attention pages are partly in the file
+    pub fn pg_tier_on(&self) -> bool { self.pgd().as_ref().is_some_and(|d| d.on.get()) }
+    /// the paged disk tier's layout: pages spilled to the file, pages the pool holds, pages of the
+    /// context, one page's bytes per slot and the staging shape
+    pub fn pg_disk_layout(&self) -> Option<crate::pgdisk::PgLayout> {
+        let d = self.pgd();
+        d.as_ref().map(|d| crate::pgdisk::PgLayout {
+            spilled_pages: if d.on.get() { d.res_page.get() } else { 0 },
+            pool_pages: if d.on.get() { d.hold + 2 } else { d.n_pages_max },
+            ctx_pages: d.n_pages_max, page_bytes: d.page_bytes, per_half: d.per_half,
+        })
+    }
+    /// dev/test: raw bytes of one (slot, K|V, group) over the logical positions [p0, p1), in position
+    /// order. Reads through whichever layout holds the cache: the dense rings, the dense disk tier's
+    /// file, the page pool or the paged disk tier's file. A sliding-window slot holds one window.
+    pub fn kv_rows_bytes(&self, slot: usize, which: usize, g: usize, p0: usize, p1: usize) -> Vec<u8> {
+        assert!(slot < N_SLOT && which < 2 && g < NKV && p0 <= p1, "K/V row range");
+        let w = HD * self.kvb;
+        let (swa, i) = self.slot_kind[slot];
+        let mut out = Vec::with_capacity((p1 - p0) * w);
+        if self.paged_decode() {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged cache without a pool");
+            let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
+            let dref = self.pgd();
+            let spilled = !swa && dref.as_ref().is_some_and(|d| d.on.get());
+            let res = dref.as_ref().map_or(0, |d| d.res_page.get());
+            let mut pos = p0;
+            while pos < p1 {
+                let page = pos / crate::paged::KV_BLK;
+                let off = pos % crate::paged::KV_BLK;
+                let end = (pos - off + crate::paged::KV_BLK).min(p1);
+                let n = end - pos;
+                if spilled && page < res {
+                    // spilled: the file holds the page block the pool had
+                    let d = dref.as_ref().unwrap();
+                    let at = crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, i, page)
+                        + ((which * NKV + g) * crate::paged::KV_BLK + off) as u64 * w as u64;
+                    let mut v = vec![0u8; n * w];
+                    d.file.read_exact_at(&mut v, at).expect("read the K/V file");
+                    out.extend_from_slice(&v);
+                } else {
+                    let idx = table.index_of(page);
+                    assert_eq!(table.page_of[idx], page as i64, "logical page {page} of slot {slot} is not mapped");
+                    let pid = table.entries[idx];
+                    out.extend_from_slice(&class.buf.read_range::<u8>(class.row(pid, i, which, g, off) * self.kvb, n * w));
+                }
+                pos = end;
+            }
+            return out;
+        }
+        let (kb, vb, cap) = self.kv_slot(slot);
+        let buf = if swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
+        // with the dense tier, positions below the hot ring's start are in the file only
+        let kind = if swa { 0 } else { 1 };
+        let tiered = self.tier.as_ref().is_some_and(|t| t.on.get());
+        let lo = if tiered { self.tier.as_ref().unwrap().lo[kind].get().max(p0) } else { p0 };
+        let cold_end = lo.min(p1);
+        if cold_end > p0 {
+            let t = self.tier.as_ref().unwrap();
+            let at = (which * NKV + g) * w;
+            for (off, n) in self.tier_pieces(kind, i, p0, cold_end) {
+                let mut v = vec![0u8; n * self.rec()];
+                t.file.read_exact_at(&mut v, off).unwrap_or_else(|e| panic!("read the K/V file at {off} for kind {kind} slot {i} positions {p0}..{cold_end}: {e}"));
+                for r in 0..n { out.extend_from_slice(&v[r * self.rec() + at..r * self.rec() + at + w]); }
+            }
+        }
+        let base = (if which == 0 { kb } else { vb }) as usize + g * cap as usize * HD;
+        let mut pos = p0.max(lo);
+        assert!(pos >= p1 || p1 - pos <= cap as usize, "K/V row range wider than the hot ring ({cap} positions)");
+        while pos < p1 {
+            let idx = pos % cap as usize;
+            let run = (cap as usize - idx).min(p1 - pos);
+            out.extend_from_slice(&buf.read_range::<u8>((base + idx * HD) * self.kvb, run * w));
+            pos += run;
+        }
+        out
+    }
+    /// dev/test: the K and V bytes of one KV group's `HD` row of (slot, position). Raw record bytes
+    /// (fp16: HD halves; kv8: HD bytes with the scale in the first eight), so a difference is a real one.
+    pub fn kv_row_bytes(&self, slot: usize, pos: usize, g: usize) -> (Vec<u8>, Vec<u8>) {
+        (self.kv_rows_bytes(slot, 0, g, pos, pos + 1), self.kv_rows_bytes(slot, 1, g, pos, pos + 1))
+    }
+    /// `--kv-disk`'s answer for the paged cache: the pool a resident run would hold
+    pub(super) fn pg_exact_bytes(&self) -> usize {
+        let (n_swa, n_full) = self.paged_slots();
+        let swa_pb = crate::paged::page_bytes(self.kvb);
+        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        crate::paged::pool_bytes_hybrid(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages(self.chunk), swa_pb, full_pb)
+    }
+    /// write pages [from, to) of the full-attention kind to the file and release them. Their rows are
+    /// final: the caller only spills pages below `pgdisk::done_page`. GPU may still be reading them (a
+    /// concurrent read is fine); the pids go to the back of the free list, so a step in flight cannot
+    /// have its page overwritten.
+    pub(super) fn pg_spill(&self, from: usize, to: usize) {
+        if from >= to { return; }
+        let dref = self.pgd();
+        let d = dref.as_ref().expect("spill without a disk tier");
+        let (pb, np, nsl) = (d.page_bytes, d.n_pages_max, d.n_slots);
+        for page in from..to {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("spill without a page pool");
+            let (stride, pid) = (p.full.n_pages, p.seqs[0].full.entry(page));
+            assert!(p.full.pages.refs(pid) > 0, "spill of an unmapped page {page}");
+            for s in 0..nsl {
+                let blk = p.full.buf.read_range::<u8>((s * stride + pid as usize) * pb, pb);
+                let off = crate::pgdisk::file_off(np, pb, s, page);
+                d.file.write_all_at(&blk, off).expect("write the K/V file");
+                crate::pgdisk::advise_dontneed(&d.file, off, pb as u64);
+            }
+            drop(pg);
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().expect("spill without a page pool");
+            let pid = p.seqs[0].full.unset(page).expect("spill of a page the table does not map");
+            p.full.release(pid);
+        }
+    }
+    /// bring every full-attention page back into memory: a prefill attends through the whole history, and
+    /// a fresh session starts from a full pool again. GPU idle.
+    pub(super) fn pg_merge(&self) {
+        if !self.pg_tier_on() { return; }
+        self.gpu.sync();
+        let dref = self.pgd();
+        let d = dref.as_ref().unwrap();
+        let (pb, np, nsl, pages, res) = (d.page_bytes, d.n_pages_max, d.n_slots, d.n_pages_max, d.res_page.get());
+        let (n_used, old_pages) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("--kv-disk without a page pool");
+            (p.seqs[0].n_pos, p.full.n_pages)
+        };
+        let used = if n_used == 0 { 0 } else { (n_used - 1) / crate::paged::KV_BLK + 1 };
+        // the resident run's layout: page p at pid p, everything above the newest page free
+        let mut free = crate::paged::PageFreelist::new(pages);
+        let nb = self.gpu.buffer(nsl * pages * pb);
+        for page in 0..used {
+            let pid = free.alloc();
+            assert_eq!(pid as usize, page);
+            if page >= res {
+                let src = self.paged.borrow();
+                let p = src.as_ref().unwrap();
+                let old = p.seqs[0].full.entry(page);
+                for s in 0..nsl {
+                    let v = p.full.buf.read_range::<u8>((s * old_pages + old as usize) * pb, pb);
+                    nb.write_range((s * pages + pid as usize) * pb, &v);
+                }
+            } else {
+                for s in 0..nsl {
+                    let mut v = vec![0u8; pb];
+                    d.file.read_exact_at(&mut v, crate::pgdisk::file_off(np, pb, s, page)).expect("read the K/V file");
+                    nb.write_range((s * pages + pid as usize) * pb, &v);
+                }
+            }
+        }
+        let mut pg = self.paged.borrow_mut();
+        let p = pg.as_mut().unwrap();
+        p.full.set_pool(nb, pages, free);
+        for page in 0..used { p.seqs[0].full.set(page, page as u32); }
+        p.seqs[0].full.mark_all();
+        drop(pg);
+        d.res_page.set(0);
+        d.on.set(false);
+        d.cur.set(None);
+    }
+    /// Start keeping only the newest pages of the full-attention kind in memory (`n` positions are cached
+    /// in the normal layout). GPU idle.
+    pub(super) fn pg_enter(&self, n: usize) {
+        {
+            let dref = self.pgd();
+            let Some(d) = dref.as_ref() else { return };
+            if d.on.get() || n < TIER_MIN || !self.paged_decode() { return; }
+            if d.hold < Self::split_kps(self.max_ctx) / crate::paged::KV_BLK + 1 {
+                // rounding the resident floor up to a split would want a page whose rows are not final
+                eprintln!("[inkling] --kv-disk: a {}-token context leaves too few pages to tier the paged cache", self.max_ctx);
+                return;
+            }
+        }
+        let (res, last) = {
+            let dref = self.pgd();
+            let d = dref.as_ref().unwrap();
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("--kv-disk without a page pool");
+            (crate::pgdisk::resident_floor(n, d.hold, 0, Self::split_kps(n)),
+             p.seqs[0].n_pos.saturating_sub(1) / crate::paged::KV_BLK)
+        };
+        {
+            let dref = self.pgd();
+            assert!(last + 1 - res <= dref.as_ref().unwrap().hold + 2, "the compact pool cannot hold the resident pages");
+        }
+        if self.sparse_on() {
+            self.summarize_full_pages(0, res.max(n / crate::paged::KV_BLK), n);
+        }
+        self.pg_spill(0, res);
+        // the pool keeps the pages [res, last] at fresh pids in order; a page that stays resident is a
+        // raw byte copy per slot, a page below `res` is already in the file
+        let dref = self.pgd();
+        let d = dref.as_ref().unwrap();
+        let (pb, nsl, pool) = (d.page_bytes, d.n_slots, d.hold + 2);
+        let mut free = crate::paged::PageFreelist::new(pool);
+        let nb = self.gpu.buffer(nsl * pool * pb);
+        let old_pages = { self.paged.borrow().as_ref().unwrap().full.n_pages };
+        for page in res..=last {
+            let pid = free.alloc();
+            let src = self.paged.borrow();
+            let p = src.as_ref().unwrap();
+            let old = p.seqs[0].full.entry(page);
+            for s in 0..nsl {
+                let v = p.full.buf.read_range::<u8>((s * old_pages + old as usize) * pb, pb);
+                nb.write_range((s * pool + pid as usize) * pb, &v);
+            }
+        }
+        {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            p.full.set_pool(nb, pool, free);
+            for page in res..=last { p.seqs[0].full.set(page, (page - res) as u32); }
+            p.seqs[0].full.mark_all();
+        }
+        d.res_page.set(res);
+        d.on.set(true);
+        d.cur.set(None);
+        eprintln!("[inkling] --kv-disk (paged): {} of {} full-attention pages resident, {} in the K/V file ({:.0} MiB of page pool{}, staging {:.0} MiB)",
+                  last + 1 - res, d.n_pages_max, res, (nsl * pool * pb) as f64 / 1048576.0,
+                  if self.kv4 { " (kv4)" } else if self.kv8 { " (kv8)" } else { "" },
+                  (2 * d.per_half * pb) as f64 / 1048576.0);
+    }
+    /// A paged decode step with the disk tier: spill what fell out of the resident window, plan the cold
+    /// rounds, encode, and hand back the final command buffer. The step spans several command buffers
+    /// because the staging halves are refilled from the file between the dispatches that read them.
+    pub(super) fn pg_step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        assert_eq!(seq, 0, "--kv-disk is a single-stream K/V cache");
+        {
+            let dref = self.pgd();
+            let d = dref.as_ref().expect("paged disk step without a tier");
+            let kps = Self::split_kps(pos + 1);            // full-attention slots: every key up to `pos`
+            let floor = crate::pgdisk::resident_floor(pos, d.hold, d.res_page.get(), kps);
+            assert!(floor >= d.res_page.get(), "the resident floor went back at {pos}");
+            assert!(floor * crate::paged::KV_BLK <= pos, "the cold boundary is past the newest key at {pos}");
+            if floor > d.res_page.get() {
+                drop(dref);
+                if self.sparse_on() {
+                    self.summarize_full_pages(0, floor.max(pos / crate::paged::KV_BLK), pos);
+                }
+                self.pg_spill(self.pgd().as_ref().unwrap().res_page.get(), floor);
+                let dref = self.pgd();
+                dref.as_ref().unwrap().res_page.set(floor);
+            } else if self.sparse_on() && pos > 0 && pos % crate::paged::KV_BLK == 0 {
+                drop(dref);
+                self.summarize_full_pages(0, pos / crate::paged::KV_BLK, pos);
+            }
+            let dref = self.pgd();
+            let d = dref.as_ref().unwrap();
+            let b = crate::pgdisk::cold_boundary(floor, kps);
+            *d.rounds.borrow_mut() = crate::pgdisk::rounds(b / kps, kps, d.per_half);
+            d.boundary.set((b, kps));
+            d.cur.set(None);
+        }
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
+        let Cx { e, cb } = cx;
+        e.end();
+        let cb = cb.unwrap();
+        cb.commit();
+        let dref = self.pgd();
+        if let Some(h) = dref.as_ref().unwrap().cur.take() {
+            dref.as_ref().unwrap().pending.borrow_mut()[h] = Some(cb.clone());
+        }
+        cb
+    }
+    /// Make one cold round's staging half available: hand the queued commands to the GPU, refill the half
+    /// from the file with this slot's page blocks and point the cold page table at it.
+    pub(super) fn pg_round(&self, cx: &mut Cx, r: crate::pgdisk::Round, slot_i: usize, parity: usize) {
+        let dref = self.pgd();
+        let d = dref.as_ref().expect("staging without a disk tier");
+        let ncb = self.gpu.cmd();
+        let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+        oe.end();
+        let ocb = cx.cb.replace(ncb).unwrap();
+        ocb.commit();
+        if let Some(h) = d.cur.replace(Some(r.half)) { d.pending.borrow_mut()[h] = Some(ocb); }
+        if let Some(cb) = d.pending.borrow_mut()[r.half].take() { cb.waitUntilCompleted(); }
+        self.bind(&cx.e);
+        let (pb, np, ph) = (d.page_bytes, d.n_pages_max, d.per_half);
+        // a slot's consecutive pages are adjacent in the file, so one read fills the half
+        let stg = d.stg.borrow();
+        let base = unsafe { (stg.dev_ptr() as *mut u8).add(r.half * ph * pb) };
+        let bytes = (r.page1 - r.page0) * pb;
+        let dst = unsafe { std::slice::from_raw_parts_mut(base, bytes) };
+        let t0 = std::time::Instant::now();
+        d.file.read_exact_at(dst, crate::pgdisk::file_off(np, pb, slot_i, r.page0)).expect("read the K/V file");
+        d.read_bytes.set(d.read_bytes.get() + bytes as u64);
+        d.read_time.set(d.read_time.get() + t0.elapsed());
+        let pt = d.tabs[parity].dev_ptr() as *mut u32;
+        for page in r.page0..r.page1 {
+            unsafe { *pt.add(page) = (r.half * ph + page - r.page0) as u32 };
+        }
+    }
+
+    // ======================================================================== paged sparse full-attention (Quest summaries + disk-tier skipping)
+    /// Whether paged sparse full-attention (`--sparse-topk K`) is enabled.
+    pub fn sparse_on(&self) -> bool { self.sparse.borrow().is_some() }
+
+    /// Telemetry for paged sparse + `--kv-disk` (`ikv`) interaction: `(cold_pages_read, cold_pages_skipped)`.
+    pub fn sparse_disk_stats(&self) -> (u64, u64) {
+        self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
+    }
+
+    /// Build always-resident Quest min/max summaries for complete full-attention pages `[summarized_to .. upto_pages)`.
+    /// Called after prefill, at decode page boundaries, and before `pg_spill` moves cold pages to disk.
+    pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
+        let (page0, n_todo, max_pages, n_slots) = {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
+            let prev = st.summarized_to.get();
+            let end = upto_pages.min(st.max_pages);
+            if end <= prev { return; }
+            (prev, end - prev, st.max_pages, st.n_slots)
+        };
+        self.gpu.sync();
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("sparse summary without paged pool");
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            e.buf(&p.full.buf, 0, 3);
+            e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
+            e.buf(&st.sum_buf, 0, 9);
+            e.pso(&self.gpu.pso("k_summarize_full_pages"));
+            for slot_i in 0..n_slots {
+                let a = QuestSumArgs {
+                    n_pages: p.full.n_pages as u32,
+                    max_pages: max_pages as u32,
+                    slot: slot_i as u32,
+                    pt_wrap: p.seqs[seq].full.wrap,
+                    page0: page0 as u32,
+                    n_todo: n_todo as u32,
+                    n_pos: n_pos as u32,
+                    is_kv4: self.kv4 as u32,
+                };
+                e.bytes(&a, 5);
+                e.dispatch((n_todo, NKV, 1), 128);
+            }
+        }
+        e.unbind(3);
+        e.unbind(8);
+        e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.summarized_to.set(page0 + n_todo);
+        }
+    }
+
+    /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` so `layer()` can flush & read scores).
+    pub(super) fn sparse_step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
+        if pos > 0 && pos % crate::paged::KV_BLK == 0 {
+            self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
+        }
+        let cb = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };
+        self.encode_step_cx(&mut cx, seq, pos, logits, argmax);
+        let Cx { e, cb } = cx;
+        e.end();
+        let cb = cb.unwrap();
+        cb.commit();
+        cb
+    }
+
+    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K,
+    /// and write the sorted selected logical pages into `sparse.sel_buf`.
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
+        let (cfg, max_pages, c0, c1) = {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
+            let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
+            (st.cfg, st.max_pages, c0, c1)
+        };
+        let n_cand = c1 - c0;
+        {
+            let e = &cx.e;
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let qa = QuestScoreArgs {
+                slot: slot_i as u32,
+                max_pages: max_pages as u32,
+                cand_start: c0 as u32,
+                n_cand: n_cand as u32,
+                q_off,
+                qclip_w,
+                is_kv4: self.kv4 as u32,
+                pad: 0,
+                tau,
+                pad1: [0; 3],
+            };
+            e.buf(&st.sum_buf, 0, 8);
+            e.buf(&st.scores_buf, 0, 9);
+            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+            e.unbind(8);
+            e.unbind(9);
+        }
+        // Flush current command buffer to read back the tiny (n_cand * NKV * 4 B) score array from pinned RAM.
+        let ncb = self.gpu.cmd();
+        let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+        oe.end();
+        let ocb = cx.cb.replace(ncb).unwrap();
+        ocb.commit();
+        ocb.waitUntilCompleted();
+        self.bind(&cx.e);
+
+        let sel = {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let raw = unsafe { std::slice::from_raw_parts(st.scores_buf.dev_ptr() as *const f32, n_cand * NKV) };
+            let mut cand_scores = Vec::with_capacity(n_cand);
+            for ci in 0..n_cand {
+                let mut mx = f32::NEG_INFINITY;
+                for g in 0..NKV { mx = mx.max(raw[ci * NKV + g]); }
+                cand_scores.push(mx);
+            }
+            let sel = crate::sparse::select_pages(total_pages, cfg, &cand_scores);
+            let dst = unsafe { std::slice::from_raw_parts_mut(st.sel_buf.dev_ptr() as *mut u32, sel.len()) };
+            dst.copy_from_slice(&sel);
+            sel
+        };
+        sel
+    }
+
+    /// Stage ONLY the selected cold pages `cold_sel[r.sel0..r.sel1]` from `--kv-disk` into staging half `r.half`,
+    /// skipping all unselected cold pages on disk.
+    pub(super) fn pg_sparse_round(&self, cx: &mut Cx, r: crate::sparse::SparseDiskRound, cold_sel: &[u32], slot_i: usize, parity: usize) {
+        let dref = self.pgd();
+        let d = dref.as_ref().expect("sparse staging without a disk tier");
+        let ncb = self.gpu.cmd();
+        let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+        oe.end();
+        let ocb = cx.cb.replace(ncb).unwrap();
+        ocb.commit();
+        if let Some(h) = d.cur.replace(Some(r.half)) { d.pending.borrow_mut()[h] = Some(ocb); }
+        if let Some(cb) = d.pending.borrow_mut()[r.half].take() { cb.waitUntilCompleted(); }
+        self.bind(&cx.e);
+        let (pb, np, ph) = (d.page_bytes, d.n_pages_max, d.per_half);
+        let stg = d.stg.borrow();
+        let pt = d.tabs[parity].dev_ptr() as *mut u32;
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for (local_i, &logical_page) in cold_sel[r.sel0..r.sel1].iter().enumerate() {
+            let spid = r.half * ph + local_i;
+            let dst = unsafe { std::slice::from_raw_parts_mut((stg.dev_ptr() as *mut u8).add(spid * pb), pb) };
+            d.file.read_exact_at(dst, crate::pgdisk::file_off(np, pb, slot_i, logical_page as usize)).expect("read sparse K/V page");
+            unsafe { *pt.add(logical_page as usize) = spid as u32; }
+            total_bytes += pb;
+        }
+        d.read_bytes.set(d.read_bytes.get() + total_bytes as u64);
+        d.read_time.set(d.read_time.get() + t0.elapsed());
+    }
+
+    /// conv state and sliding-window K/V, to rerun the same decode steps; every layout (dense or
+    /// paged, fp16 or kv8). A paged snapshot also carries its page-table meta blob (see `KvSnapshot`).
+    pub fn snapshot(&self) -> KvSnapshot {
+        assert!(!self.tier_on(), "the K/V snapshot needs the whole cache in memory (--kv-disk keeps part of it in a file)");
+        let cs = unsafe { std::slice::from_raw_parts(self.cs.contents().as_ptr() as *const u8, self.cs.length()).to_vec() };
+        let (kv, meta) = if self.paged_decode() {
+            self.paged_snapshot()
+        } else {
+            (self.kv_swa.borrow().read_range::<u8>(0, self.kv_swa.borrow().length()), Vec::new())
+        };
+        KvSnapshot { cs, kv, meta }
+    }
+    /// put a snapshot back. Like the dense snapshot, the full-attention rows below the snapshot's
+    /// position are not part of it: they must still be in the pool (nothing cleared it in between).
+    pub fn restore(&self, s: &KvSnapshot) {
+        assert!(!self.tier_on(), "the K/V snapshot needs the whole cache in memory (--kv-disk keeps part of it in a file)");
+        unsafe { std::ptr::copy_nonoverlapping(s.cs.as_ptr(), self.cs.contents().as_ptr() as *mut u8, s.cs.len()); }
+        if !self.paged_decode() {
+            assert!(s.meta.is_empty(), "a paged snapshot cannot be restored into the dense rings");
+            let kv = self.kv_swa.borrow();
+            assert_eq!(s.kv.len(), kv.length(), "dense K/V snapshot width");
+            unsafe { std::ptr::copy_nonoverlapping(s.kv.as_ptr(), kv.contents().as_ptr() as *mut u8, s.kv.len()); }
+            return;
+        }
+        assert!(!s.meta.is_empty(), "a paged K/V snapshot carries the page-table meta blob");
+        let meta = crate::kvsnap::Meta::decode(&s.meta);
+        let pb = crate::paged::page_bytes(self.kvb);
+        let pids = {
+            let mut pg = self.paged.borrow_mut();
+            let p = pg.as_mut().expect("paged restore without a page pool");
+            let pids = meta.apply(p);
+            assert_eq!(pids.len() * p.swa.n_slots * pb, s.kv.len(), "paged K/V snapshot payload width");
+            pids
+        };
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            let mut at = 0;
+            for pid in pids {
+                for slot in 0..p.swa.n_slots {
+                    p.swa.buf.write_range((slot * p.swa.n_pages + pid as usize) * pb, &s.kv[at..at + pb]);
+                    at += pb;
+                }
+            }
+        }
+        // every restored entry, both step parities
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        for seq in 0..self.streams { self.paged_write_dirty(&e, seq, 0); self.paged_write_dirty(&e, seq, 1); }
+        e.unbind(3);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+    /// the sliding-window pages of every stream as raw blocks, plus the page-table meta blob
+    pub(super) fn paged_snapshot(&self) -> (Vec<u8>, Vec<u8>) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged snapshot without a page pool");
+        let meta = crate::kvsnap::capture(p);
+        let pb = crate::paged::page_bytes(self.kvb);
+        let mut kv = Vec::with_capacity(meta.page_count() * p.swa.n_slots * pb);
+        for s in &p.seqs {
+            for &pid in s.swa.entries.iter().filter(|&&pid| pid != crate::paged::INVALID) {
+                for slot in 0..p.swa.n_slots {
+                    kv.extend_from_slice(&p.swa.buf.read_range::<u8>((slot * p.swa.n_pages + pid as usize) * pb, pb));
+                }
+            }
+        }
+        (kv, meta.encode())
+    }
+    /// dev: how peaked is full attention? After a prefill of `n` tokens in one chunk the arena still
+    /// holds the last layer's prepared queries. For the last `nq` query tokens and every head: how many of its keys
+    /// score within `margin` logits of the best one (keys further down contribute less than e^-margin of it).
+    /// Relative bias is ignored (it only exists within 1024 tokens). Returns per margin the mean fraction of keys
+    /// that are within it, and the worst head's fraction. Reads the cache through `kv_rows_bytes`, so it covers
+    /// fp16 and kv8 records, the dense rings and the page pool alike.
+    pub fn kv_screen(&self, n: usize, nq: usize, margins: &[f32]) -> Vec<(f32, f64, f64)> {
+        assert!(nq > 0 && nq <= n && n <= self.chunk, "kvscreen reads the prepared queries of one prefill chunk");
+        let b = self.ba.get();
+        assert!(n <= b.cap, "kvscreen: the batch arena does not hold {n} token rows");
+        let slot = N_PHYS - 1;
+        assert!(!self.slot_kind[slot].0, "last layer is expected to be a full-attention layer");
+        let mut within = vec![(0.0f64, 0.0f64); margins.len()];
+        let mut cnt = 0usize;
+        for g in 0..NKV {
+            let keys = crate::kvrec::rows_to_f32_vec(&self.kv_rows_bytes(slot, 0, g, 0, n), self.kvb, HD);
+            for t in n - nq..n { for hh in 0..3 {
+                let h = g * 3 + hh;
+                let (q, sink) = self.prepared_q(t, h);
+                let sc: Vec<f32> = (0..=t).map(|j| {
+                    let k = &keys[j * HD..(j + 1) * HD];
+                    let mut a = [0f32; 8];
+                    for c in (0..HD).step_by(8) { for u in 0..8 { a[u] += q[c + u] * k[c + u]; } }
+                    a.iter().sum::<f32>()
+                }).collect();
+                let m = sc.iter().cloned().fold(sink, f32::max);
+                for (i, &mg) in margins.iter().enumerate() {
+                    let f = sc.iter().filter(|&&x| x > m - mg).count() as f64 / sc.len() as f64;
+                    within[i].0 += f; within[i].1 = within[i].1.max(f);
+                }
+                cnt += 1;
+            } }
+        }
+        margins.iter().zip(within).map(|(&m, (s, w))| (m, s / cnt as f64, w)).collect()
+    }
+    /// dev: the prepared query vector of head `head` (0..NH) at arena row `t` of the last prefill chunk,
+    /// and that head's logit sink. Half rows on the fp16 attention path, f32 on the fallback.
+    pub fn prepared_q(&self, t: usize, head: usize) -> (Vec<f32>, f32) {
+        let b = self.ba.get();
+        assert!(t < b.cap && head < NH, "prepared query {t}/{head} outside the batch arena");
+        let act = self.act.borrow();
+        let base = act.contents().as_ptr();
+        let elem = (t * NH + head) * HD;
+        let q = unsafe { std::slice::from_raw_parts((base as *const f32).add(b.qp as usize + elem), HD) }.to_vec();
+        let sink = unsafe { *((base as *const f32).add(b.sink as usize + t * NH + head)) };
+        (q, sink)
+    }
+    /// dev: raw bytes of the K/V cache holding real keys after `n` positions: (sliding-window, full-attention),
+    /// per slot, K then V, group by group, in position order. Every record width and layout.
+    pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
+        assert!(n <= self.kv_capacity(), "kvdump: {n} positions are not cached");
+        let (mut swa, mut full) = (Vec::new(), Vec::new());
+        for slot in 0..N_SLOT {
+            let (is_swa, _) = self.slot_kind[slot];
+            let p0 = if is_swa { n.saturating_sub(EXT) } else { 0 };
+            for which in 0..2 { for g in 0..NKV {
+                let rows = self.kv_rows_bytes(slot, which, g, p0, n);
+                if is_swa { swa.extend_from_slice(&rows); } else { full.extend_from_slice(&rows); }
+            } }
+        }
+        (swa, full)
+    }
+
+    pub fn reset(&self) {
+        // the disk tier first: a spill has to go back to a full pool before the pool forgets its tables
+        self.tier_reset();
+        // paged: the next prefill maps every page it reads, so the pool only has to forget its tables
+        if let Some(p) = self.paged.borrow_mut().as_mut() {
+            self.gpu.sync();
+            p.clear();
+        }
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.summarized_to.set(0);
+            st.disk_pages_read.set(0);
+            st.disk_pages_skipped.set(0);
+        }
+        unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
+        for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
+        for st in self.stream_think.borrow_mut().iter_mut() { *st = (0, false); }
+        unsafe { std::ptr::write_bytes(self.qualia_think_state.contents().as_ptr() as *mut u8, 0, self.qualia_think_state.length()); }
+        self.dspark_reset(None);
+    }
+
+    /// Register per-position raw vision embeddings for stream `seq` (injected without `tok_norm` during prefill).
+    pub fn set_embd_overrides(&self, seq: usize, overrides: &[(usize, Vec<f32>)]) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        let mut maps = self.embd_overrides.borrow_mut();
+        let m = &mut maps[seq];
+        for (pos, v) in overrides {
+            assert_eq!(v.len(), E, "vision embedding dim {} != model E={E}", v.len());
+            m.insert(*pos, v.clone());
+        }
+    }
+
+    /// Register a contiguous block of vision embeddings starting at `pos0` for stream `seq`.
+    pub fn set_embd_override_block(&self, seq: usize, pos0: usize, flat_embds: &[f32], n_tokens: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(flat_embds.len(), n_tokens * E, "vision embedding block size mismatch");
+        let mut maps = self.embd_overrides.borrow_mut();
+        let m = &mut maps[seq];
+        for i in 0..n_tokens {
+            m.insert(pos0 + i, flat_embds[i * E..(i + 1) * E].to_vec());
+        }
+    }
+
+    /// Clear all registered vision embedding overrides for stream `seq`.
+    pub fn clear_embd_overrides(&self, seq: usize) {
+        if seq < self.streams {
+            self.embd_overrides.borrow_mut()[seq].clear();
+        }
+    }
+
+    /// True if stream `seq` has any registered vision embedding overrides.
+    pub fn has_embd_overrides(&self, seq: usize) -> bool {
+        seq < self.streams && !self.embd_overrides.borrow()[seq].is_empty()
+    }
+
+    /// Apply any registered vision embedding overrides for `(seq, p0, len, local_t0)` into `A[out_off]`.
+    pub(super) fn apply_embd_overrides(&self, e: &Enc, out_off: u32, spans: &[(usize, usize, usize, usize)]) {
+        let mut rows: Vec<u32> = Vec::new();
+        let mut flat: Vec<f32> = Vec::new();
+        {
+            let maps = self.embd_overrides.borrow();
+            for &(seq, p0, len, local_t0) in spans {
+                let m = &maps[seq];
+                if m.is_empty() { continue; }
+                for dt in 0..len {
+                    if let Some(v) = m.get(&(p0 + dt)) {
+                        rows.push((local_t0 + dt) as u32);
+                        flat.extend_from_slice(v);
+                    }
+                }
+            }
+        }
+        if rows.is_empty() { return; }
+        let n_ovr = rows.len();
+        let embd_bytes = flat.len() * 4;
+        let row_bytes = rows.len() * 4;
+        // Ensure prior GPU work finished before reusing the shared staging buffers.
+        self.gpu.sync();
+        let mut slot = self.embd_ovr_buf.borrow_mut();
+        let need_alloc = match slot.as_ref() {
+            Some((eb, rb)) => eb.length() < embd_bytes || rb.length() < row_bytes,
+            None => true,
+        };
+        if need_alloc {
+            let eb = self.gpu.buffer(embd_bytes.max(64 * E * 4));
+            let rb = self.gpu.buffer(row_bytes.max(64 * 4));
+            *slot = Some((eb, rb));
+        }
+        let (eb, rb) = slot.as_ref().unwrap();
+        eb.write_range(0, &flat);
+        rb.write_range(0, &rows);
+        let a = EmbedOvrArgs { out_off, n_ovr: n_ovr as u32, dim: E as u32, pad: 0 };
+        e.buf(eb, 0, 8);
+        e.buf(rb, 0, 9);
+        self.go(e, C_EMBED, "k_embed_override", &a, (E.div_ceil(256), n_ovr, 1), 256);
+        e.unbind(8);
+        e.unbind(9);
+    }
+
+    /// Clear one stream: its pages, page tables and conv state; the other streams are untouched.
+    /// Nothing may be in flight on the GPU.
+    pub fn reset_stream(&self, seq: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.clear_embd_overrides(seq);
+        self.stream_think.borrow_mut()[seq] = (0, false);
+        unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = 0; }
+        self.dspark_reset(Some(seq));
+        if seq == 0 {
+            self.tier_reset();
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.summarized_to.set(0);
+                st.disk_pages_read.set(0);
+                st.disk_pages_skipped.set(0);
+            }
+        }
+        if self.paged_decode() {
+            self.gpu.sync();
+            let mut pg = self.paged.borrow_mut();
+            pg.as_mut().expect("paged pool").clear_seq(seq);
+        }
+        let (lo, n) = ((seq * N_SLOT * NCH * 3) as usize, N_SLOT * NCH * 3);
+        unsafe {
+            let p = (self.cs.contents().as_ptr() as *mut u8).add(lo * 4);
+            std::ptr::write_bytes(p, 0, n * 4);
+        }
+    }
+
+    pub(super) fn tok_base(&self, seq: usize) -> usize {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        seq * (self.max_ctx + 8)
+    }
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_on(0, start, toks) }
+    pub fn set_tokens_on(&self, seq: usize, start: usize, toks: &[u32]) {
+        {
+            let mut st = self.stream_think.borrow_mut();
+            if start < st[seq].0 {
+                st[seq] = (0, false);
+            }
+        }
+        let start = self.tok_base(seq) + start;
+        let p = self.toks.contents().as_ptr() as *mut i32;
+        for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
+    }
+    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
+        unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(off as usize), n).to_vec() }
+    }
+    /// expert ids chosen by each of the 48 layer executions of the last decode step
+    pub fn routes(&self) -> Vec<[u8; TOPK]> {
+        let v = self.arena(self.ar.sel_log, 48 * 16);
+        (0..48).map(|l| { let mut r = [0u8; TOPK]; for k in 0..TOPK { r[k] = v[l * 16 + k] as u8; } r }).collect()
+    }
+    pub fn token_at(&self, i: usize) -> u32 { self.token_at_on(0, i) }
+    pub fn token_at_on(&self, seq: usize, i: usize) -> u32 {
+        let i = self.tok_base(seq) + i;
+        // `contents_ro_range` returns the base of the host shadow; the value lives at index i
+        let t = &self.toks;
+        let p = t.contents_ro_range(i * 4, 4);
+        unsafe { *((p.as_ptr() as *const u8).add(i * 4) as *const i32) as u32 }
+    }
+    /// Direct 4-byte device read of one emitted token (safe across back-to-back pipelined steps
+    /// without clearing `dirty_down` on unread adjacent token slots).
+    pub fn read_token_dev_on(&self, seq: usize, i: usize) -> u32 {
+        let idx = self.tok_base(seq) + i;
+        self.toks.read_range::<i32>(idx * 4, 1)[0] as u32
+    }
+    pub fn logits(&self) -> &[f32] {
+        // ROCm: pull only the logits range out of the arena (a whole-buffer sync would copy 4.5 MiB
+        // and re-upload it on the next launch, and the sampler reads this every token)
+        let a = self.act.borrow();
+        let off = self.ar.logits as usize * 4;
+        let p = a.contents_ro_range(off, self.n_vocab * 4);
+        unsafe { std::slice::from_raw_parts((p.as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
+    }
+
+
+}

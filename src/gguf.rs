@@ -70,6 +70,7 @@ impl Tensor {
 }
 
 pub struct Gguf {
+    #[allow(dead_code)]
     pub(crate) file: File,
     pub map: *mut u8,
     pub map_len: usize,

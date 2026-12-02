@@ -1,0 +1,722 @@
+//! Phase 3c: ROCm paged continuous-batching scheduler, prefix/chunk KV cache,
+//! OpenAI chat/tool/SSE protocol, and HTTP server (`inkling serve-paged`).
+
+mod cache;
+mod http;
+mod openai;
+mod scheduler;
+
+pub use cache::{nope_replay_start, DEFAULT_HOST_CACHE_MIB};
+pub use http::{run_serve_paged, ServeHttpCfg};
+pub use openai::{
+    parse_reasoning_controls, render_openai_chat_prompt, render_openai_chat_tokens,
+    InklingStreamParser, ParsedToolCall, ReasoningControls,
+};
+pub use scheduler::{PagedBatchEngine, ThinkingBudget};
+
+use std::time::Duration;
+
+use crate::engine::{BatchSample, EXT};
+use crate::paged::{seq_page_demand, swa_pages, KV_BLK};
+use crate::specdec::SpecStats;
+
+// ============================================================================
+// Public request / outcome / stats types
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqState {
+    Queued,
+    Prefilling,
+    Decoding,
+    Done,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServeReq {
+    pub prompt: Vec<u32>,
+    pub max_new: usize,
+    pub sample: BatchSample,
+    pub seed: u64,
+    pub eos: Option<u32>,
+}
+
+impl ServeReq {
+    pub fn greedy(prompt: Vec<u32>, max_new: usize, eos: Option<u32>) -> ServeReq {
+        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SeqOutcome {
+    pub id: u64,
+    pub state: SeqState,
+    pub tokens: Vec<u32>,
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StepEvent {
+    pub did_prefill: bool,
+    pub did_decode: bool,
+    pub prefill_tokens: usize,
+    pub decode_batch: usize,
+    /// `(req_id, emitted_token)` produced on this step (from finishing prefill or decode).
+    pub emitted: Vec<(u64, u32)>,
+    /// Requests that transitioned to `Done` on this step.
+    pub finished: Vec<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServeStats {
+    pub admitted: u64,
+    pub rejected: u64,
+    pub completed: u64,
+    pub cancelled: u64,
+    pub queued: usize,
+    pub prefilling: usize,
+    pub decoding: usize,
+    pub done: usize,
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+    pub gen_tokens: usize,
+    pub prefill_chunks: usize,
+    pub decode_steps: usize,
+    pub peak_batch: usize,
+    pub prefix_hits: usize,
+    pub prefix_entries: usize,
+    pub prefix_evictions: usize,
+    pub chunk_hits: usize,
+    pub chunk_entries: usize,
+    pub chunk_reused_tokens: usize,
+    pub host_spills: usize,
+    pub host_promotions: usize,
+    pub host_prefix_entries: usize,
+    pub host_chunk_entries: usize,
+    pub host_cache_bytes: usize,
+    pub mounted_ikv: usize,
+    pub free_swa_pages: usize,
+    pub free_full_pages: usize,
+    pub total_swa_pages: usize,
+    pub total_full_pages: usize,
+    pub reserved_swa_pages: usize,
+    pub reserved_full_pages: usize,
+    pub cpu_demotions: usize,
+    pub cpu_promotions: usize,
+    pub cpu_decode_tokens: usize,
+    pub spec: SpecStats,
+    pub prompt_time: Duration,
+    pub gen_time: Duration,
+}
+
+// ============================================================================
+// Pure scheduler & reservation model (unit-testable without a GPU)
+// ============================================================================
+
+/// Pure admission & interleaving tracker used both by `PagedBatchEngine` and by GPU-free unit tests.
+#[derive(Clone, Debug)]
+pub struct AdmissionTracker {
+    pub max_batch: usize,
+    pub max_ctx: usize,
+    pub chunk: usize,
+    pub swa_cap: usize,
+    pub full_cap: usize,
+    pub last_was_prefill: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveDemand {
+    pub prompt_len: usize,
+    pub max_new: usize,
+    pub is_prefilling: bool,
+    pub held_swa: usize,
+    pub held_full: usize,
+    /// True if the sequence shares an unaligned tail page that will COW (+1 page) on next write.
+    pub needs_cow_tail: bool,
+}
+
+impl AdmissionTracker {
+    pub fn new(max_batch: usize, max_ctx: usize, chunk: usize, swa_cap: usize, full_cap: usize) -> AdmissionTracker {
+        AdmissionTracker { max_batch, max_ctx, chunk, swa_cap, full_cap, last_was_prefill: false }
+    }
+
+    /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
+    pub fn validate_request(&self, prompt_len: usize, max_new: usize) -> Result<(), String> {
+        if prompt_len == 0 {
+            return Err("empty prompt".into());
+        }
+        let total = prompt_len.saturating_add(max_new);
+        if total > self.max_ctx {
+            return Err(format!("request length {total} (prompt {prompt_len} + max_new {max_new}) exceeds max_ctx {}", self.max_ctx));
+        }
+        let (swa_d, full_d) = seq_page_demand(total);
+        let pf_extra = Self::prefill_swa_extra(prompt_len, self.chunk);
+        if swa_d + pf_extra > self.swa_cap {
+            return Err(format!("request needs {} SWA pages (incl. {pf_extra} prefill slack), pool has {}", swa_d + pf_extra, self.swa_cap));
+        }
+        if full_d > self.full_cap {
+            return Err(format!("request needs {full_d} full pages, pool has {}", self.full_cap));
+        }
+        Ok(())
+    }
+
+    /// Transient extra SWA pages needed during a single prefill chunk when `prompt_len > EXT`.
+    pub fn prefill_swa_extra(prompt_len: usize, chunk: usize) -> usize {
+        if prompt_len <= EXT { return 0; }
+        let peak = prompt_len.div_ceil(KV_BLK).min(swa_pages(chunk));
+        let (dec_swa, _) = seq_page_demand(prompt_len);
+        peak.saturating_sub(dec_swa)
+    }
+
+    /// Remaining unallocated `(swa, full)` pages already promised to `active` sequences, plus
+    /// summed transient SWA slack across all active prefilling sequences with `prompt_len > EXT`.
+    pub fn reserved_remaining(&self, active: &[ActiveDemand]) -> (usize, usize) {
+        let mut rem_swa = 0usize;
+        let mut rem_full = 0usize;
+        let mut pf_extra = 0usize;
+        for a in active {
+            let total = a.prompt_len + a.max_new;
+            let (swa_d, full_d) = seq_page_demand(total);
+            let cow = usize::from(a.needs_cow_tail);
+            rem_swa += swa_d.saturating_sub(a.held_swa) + cow;
+            rem_full += full_d.saturating_sub(a.held_full) + cow;
+            if a.is_prefilling {
+                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
+            }
+        }
+        (rem_swa + pf_extra, rem_full)
+    }
+
+    /// Check if a candidate request (with optional `shared_swa`/`shared_full` pages already pinned
+    /// in the pool and `cow_tail` if prefix match is unaligned) fits without overcommitting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn can_admit(
+        &self,
+        active: &[ActiveDemand],
+        free_swa: usize,
+        free_full: usize,
+        prompt_len: usize,
+        max_new: usize,
+        shared_swa: usize,
+        shared_full: usize,
+        cow_tail: bool,
+    ) -> bool {
+        if active.len() >= self.max_batch { return false; }
+        let total = prompt_len + max_new;
+        let (swa_d, full_d) = seq_page_demand(total);
+        let cow = usize::from(cow_tail);
+        let need_swa = swa_d.saturating_sub(shared_swa) + cow;
+        let need_full = full_d.saturating_sub(shared_full) + cow;
+
+        let mut rem_swa = 0usize;
+        let mut rem_full = 0usize;
+        let mut pf_extra = Self::prefill_swa_extra(prompt_len, self.chunk);
+        for a in active {
+            let atot = a.prompt_len + a.max_new;
+            let (aswa, afull) = seq_page_demand(atot);
+            let acow = usize::from(a.needs_cow_tail);
+            rem_swa += aswa.saturating_sub(a.held_swa) + acow;
+            rem_full += afull.saturating_sub(a.held_full) + acow;
+            if a.is_prefilling {
+                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
+            }
+        }
+        free_swa >= rem_swa + need_swa + pf_extra && free_full >= rem_full + need_full
+    }
+
+    /// Decide whether the next step runs a prefill chunk (`true`) or a batched decode (`false`).
+    /// Enforces: at most 1 prefill chunk between decode steps when any sequence is decoding.
+    pub fn pick_prefill(&self, has_prefilling: bool, has_decoding: bool) -> Option<bool> {
+        match (has_prefilling, has_decoding) {
+            (false, false) => None,
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (true, true) => Some(!self.last_was_prefill),
+        }
+    }
+}
+
+
+// ============================================================================
+// Pure unit tests (allocator/budget/admission/scheduler determinism & invariants)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use super::*;
+    use super::cache::*;
+    use super::openai::*;
+    use super::scheduler::*;
+    use crate::json::parse_json;
+
+    #[test]
+    fn admission_rejects_over_capacity_and_max_ctx() {
+        // Pool: 45 SWA pages, 64 full pages (2048 total full tokens)
+        let tr = AdmissionTracker::new(4, 4096, 256, 45, 64);
+        assert!(tr.validate_request(0, 10).is_err());
+        assert!(tr.validate_request(3000, 2000).is_err()); // > max_ctx
+        assert!(tr.validate_request(1500, 600).is_err());  // 2100 -> 66 full pages > 64
+        assert!(tr.validate_request(512, 128).is_ok());    // 640 -> 20 pages <= 45, 64
+    }
+
+    #[test]
+    fn admission_strict_no_overcommit_tracks_unallocated_reservations() {
+        // Pool has 40 full pages and 40 SWA pages; chunk=256.
+        let tr = AdmissionTracker::new(4, 4096, 256, 40, 40);
+        // Active seq 0 needs 30 full + 30 SWA pages total, but has only allocated 2 of each so far.
+        let active = vec![ActiveDemand {
+            prompt_len: 64,
+            max_new: 896, // total 960 -> 30 pages
+            is_prefilling: false,
+            held_swa: 2,
+            held_full: 2,
+            needs_cow_tail: false,
+        }];
+        // Free pool currently has 38 SWA and 38 full pages, of which 28 are already reserved by seq 0 -> only 10 available!
+        assert_eq!(tr.reserved_remaining(&active), (28, 28));
+        // Seq 1 needing 12 pages MUST be blocked even though 38 > 12 raw free pages!
+        assert!(!tr.can_admit(&active, 38, 38, 64, 320, 0, 0, false));
+        // Seq 1 needing 10 pages (320 tokens) fits exactly!
+        assert!(tr.can_admit(&active, 38, 38, 64, 256, 0, 0, false));
+        // With 4 shared cached prefix pages, seq 1 needing 14 total pages (10 net new) fits!
+        assert!(tr.can_admit(&active, 38, 38, 128, 320, 4, 4, false));
+        // Unaligned shared prefix requires +1 COW tail page -> 11 net new > 10 -> blocked!
+        assert!(!tr.can_admit(&active, 38, 38, 128, 320, 4, 4, true));
+    }
+
+    #[test]
+    fn scheduler_interleaving_caps_prefill_between_decodes() {
+        let mut tr = AdmissionTracker::new(4, 4096, 256, 128, 512);
+        assert_eq!(tr.pick_prefill(false, false), None);
+        // Only prefilling -> prefill
+        assert_eq!(tr.pick_prefill(true, false), Some(true));
+        tr.last_was_prefill = true;
+        // Both prefilling and decoding after a prefill -> MUST decode next!
+        assert_eq!(tr.pick_prefill(true, true), Some(false));
+        tr.last_was_prefill = false;
+        // After decode -> allowed 1 prefill chunk again
+        assert_eq!(tr.pick_prefill(true, true), Some(true));
+        tr.last_was_prefill = true;
+        // Never two prefill chunks back-to-back while a sequence is decoding
+        assert_eq!(tr.pick_prefill(true, true), Some(false));
+    }
+
+    #[test]
+    fn deterministic_fcfs_simulation_and_no_starvation() {
+        // Pure simulation of 12 mixed requests through AdmissionTracker + FIFO freelist:
+        // verifies determinism, zero pool exhaustion, strict FCFS admission, and zero starvation.
+        use crate::paged::PageFreelist;
+
+        fn simulate(seed: u64) -> (Vec<u64>, usize, usize) {
+            let mut tr = AdmissionTracker::new(4, 4096, 128, 80, 120);
+            let mut swa_fl = PageFreelist::new(80);
+            let mut full_fl = PageFreelist::new(120);
+            let mut rng = seed;
+            let mut next = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (rng >> 32) as usize
+            };
+            let mut q: VecDeque<(u64, usize, usize)> = (1..=12).map(|id| {
+                let plen = 32 + (next() % 280);
+                let max_new = 8 + (next() % 96);
+                tr.validate_request(plen, max_new).unwrap();
+                (id as u64, plen, max_new)
+            }).collect();
+
+            struct SimSeq { id: u64, plen: usize, max_new: usize, pos: usize, gen: usize, swa: Vec<u32>, full: Vec<u32> }
+            let mut active: Vec<SimSeq> = Vec::new();
+            let mut done_order = Vec::new();
+            let mut steps = 0usize;
+            let mut max_consec_prefill_with_dec = 0usize;
+            let mut consec = 0usize;
+
+            while !q.is_empty() || !active.is_empty() {
+                // FCFS admission
+                while let Some(&(id, plen, max_new)) = q.front() {
+                    let demands: Vec<ActiveDemand> = active.iter().map(|a| ActiveDemand {
+                        prompt_len: a.plen, max_new: a.max_new, is_prefilling: a.pos < a.plen,
+                        held_swa: a.swa.len(), held_full: a.full.len(), needs_cow_tail: false,
+                    }).collect();
+                    if !tr.can_admit(&demands, swa_fl.free_count(), full_fl.free_count(), plen, max_new, 0, 0, false) {
+                        break;
+                    }
+                    q.pop_front();
+                    active.push(SimSeq { id, plen, max_new, pos: 0, gen: 0, swa: Vec::new(), full: Vec::new() });
+                }
+
+                let has_pf = active.iter().any(|a| a.pos < a.plen);
+                let has_dec = active.iter().any(|a| a.pos >= a.plen);
+                let do_pf = tr.pick_prefill(has_pf, has_dec).unwrap();
+                if do_pf {
+                    if has_dec { consec += 1; max_consec_prefill_with_dec = max_consec_prefill_with_dec.max(consec); }
+                    tr.last_was_prefill = true;
+                    let mut budget = tr.chunk;
+                    for a in &mut active {
+                        if a.pos >= a.plen || budget == 0 { continue; }
+                        let take = (a.plen - a.pos).min(budget);
+                        let end = a.pos + take;
+                        let need_full = end.div_ceil(KV_BLK);
+                        while a.full.len() < need_full { a.full.push(full_fl.alloc()); }
+                        let need_swa = end.div_ceil(KV_BLK).min(swa_pages(tr.chunk));
+                        while a.swa.len() < need_swa { a.swa.push(swa_fl.alloc()); }
+                        a.pos = end;
+                        if a.pos == a.plen { a.gen = 1; }
+                        budget -= take;
+                    }
+                } else {
+                    consec = 0;
+                    tr.last_was_prefill = false;
+                    for a in &mut active {
+                        if a.pos < a.plen { continue; }
+                        a.pos += 1;
+                        a.gen += 1;
+                        let need_full = a.pos.div_ceil(KV_BLK);
+                        while a.full.len() < need_full { a.full.push(full_fl.alloc()); }
+                        let need_swa = a.pos.div_ceil(KV_BLK).min(crate::paged::SWA_PAGES);
+                        while a.swa.len() < need_swa { a.swa.push(swa_fl.alloc()); }
+                    }
+                }
+                // Release finished sequences
+                let mut i = 0;
+                while i < active.len() {
+                    if active[i].gen >= active[i].max_new {
+                        let a = active.remove(i);
+                        for p in a.swa { swa_fl.release(p); }
+                        for p in a.full { full_fl.release(p); }
+                        done_order.push(a.id);
+                    } else {
+                        i += 1;
+                    }
+                }
+                steps += 1;
+                assert!(steps < 5000, "scheduler starved");
+            }
+            assert_eq!(swa_fl.live(), 0, "SWA page leak");
+            assert_eq!(full_fl.live(), 0, "full page leak");
+            assert_eq!(done_order.len(), 12);
+            (done_order, steps, max_consec_prefill_with_dec)
+        }
+
+        let r1 = simulate(0xdeadbeef);
+        let r2 = simulate(0xdeadbeef);
+        assert_eq!(r1, r2, "scheduler must be 100% deterministic");
+        assert!(r1.2 <= 1, "at most 1 prefill chunk between decode steps, saw {}", r1.2);
+    }
+
+    #[test]
+    fn chunk_cache_nope_match_and_replay_boundary() {
+        // Boundary math: only pages strictly > EXT (1024) behind prompt_len are reused without SWA.
+        assert_eq!(nope_replay_start(512, 512), 0);
+        assert_eq!(nope_replay_start(1024, 1024), 0);
+        assert_eq!(nope_replay_start(1055, 1024), 0); // 1055 - 1024 = 31 < 32
+        assert_eq!(nope_replay_start(1056, 1024), 32); // 1 full page reused, 1024 replayed
+        assert_eq!(nope_replay_start(1280, 256), 256); // entire 256-tok chunk reused, 1024-tok suffix replayed
+        assert_eq!(nope_replay_start(1280, 128), 128); // capped by matched_chunk_tokens
+        assert_eq!(nope_replay_start(1536, 1152), 512); // 512 reused (16 full pages), 1024 replayed
+
+        // Multi-chunk greedy matching with arbitrary chunk order ([B, A] + suffix).
+        let mut cc = ChunkCache::new();
+        let a: Vec<u32> = (0..256).map(|i| 1000 + i).collect();
+        let b: Vec<u32> = (0..128).map(|i| 2000 + i).collect();
+        cc.chunks.push(NopeChunkEntry { tokens: a.clone(), full_pids: (10..18).collect(), last_used: 1 });
+        cc.chunks.push(NopeChunkEntry { tokens: b.clone(), full_pids: (20..24).collect(), last_used: 2 });
+
+        // Prompt <= EXT -> None (no page sits outside the 1024-token SWA window).
+        let mut short = b.clone();
+        short.extend_from_slice(&a);
+        assert!(cc.match_nope_chunks(&short).is_none());
+
+        // Prompt [B (128), A (256), suffix (1024)] = 1408 tokens -> matches B + A = 384 tokens!
+        // frontier_lo = (1408 - 1024)/32*32 = 384 -> all 384 tokens (12 full pages) reused!
+        let mut long = b.clone();
+        long.extend_from_slice(&a);
+        long.extend((0..1024).map(|i| 3000 + i));
+        let m = cc.match_nope_chunks(&long).expect("should match [B, A]");
+        assert_eq!(m.chunk_indices, vec![1, 0]);
+        assert_eq!(m.replay_start, 384);
+    }
+
+    #[test]
+    fn admission_sums_concurrent_prefill_swa_slack() {
+        // Two sequences both prefilling prompts > EXT (e.g. 1280 tok, chunk=256) each need
+        // prefill_swa_extra(1280, 256) = swa_pages(256) - seq_page_demand(1280).0 = 41 - 34 = 7.
+        // Concurrent prefill must sum slack (14), NOT take max (7).
+        let tr = AdmissionTracker::new(4, 2048, 256, 200, 200);
+        let extra = AdmissionTracker::prefill_swa_extra(1280, 256);
+        assert!(extra > 0, "expected positive prefill SWA slack");
+        let (swa_d, full_d) = seq_page_demand(1280 + 16);
+        let active = [ActiveDemand {
+            prompt_len: 1280, max_new: 16, is_prefilling: true,
+            held_swa: 0, held_full: 0, needs_cow_tail: false,
+        }];
+        let (res_swa, _) = tr.reserved_remaining(&active);
+        assert_eq!(res_swa, swa_d + extra);
+        // Only enough SWA pages for 2*swa_d + 1*extra -> MUST reject second concurrent prefill!
+        assert!(!tr.can_admit(&active, 2 * swa_d + extra, 2 * full_d, 1280, 16, 0, 0, false));
+        // Enough SWA pages for 2*swa_d + 2*extra -> MUST admit!
+        assert!(tr.can_admit(&active, 2 * swa_d + 2 * extra, 2 * full_d, 1280, 16, 0, 0, false));
+    }
+
+    #[test]
+    fn chunk_cache_swap_remove_eviction_keeps_protected_entry_across_rebuilds() {
+        // Put the protected entry at the tail of `prefixes` (index 2). When index 0 is evicted via
+        // `swap_remove`, the protected entry moves to index 0. Re-finding the protected entry on
+        // every iteration (as `try_admit_fcfs` does) guarantees the second eviction removes the
+        // remaining unprotected entry instead of the moved protected entry.
+        let mut cc = ChunkCache::new();
+        let p0 = vec![10u32; 32];
+        let p1 = vec![20u32; 32];
+        let p_keep = vec![30u32; 32];
+        cc.prefixes.push(PrefixEntry {
+            tokens: p0, full_pids: vec![0], swa_pids: vec![(0, 0)],
+            cs_seam: Vec::new(), first_logits: None, parent_prompt_len: None, last_used: 1,
+        });
+        cc.prefixes.push(PrefixEntry {
+            tokens: p1, full_pids: vec![1], swa_pids: vec![(0, 1)],
+            cs_seam: Vec::new(), first_logits: None, parent_prompt_len: None, last_used: 2,
+        });
+        cc.prefixes.push(PrefixEntry {
+            tokens: p_keep.clone(), full_pids: vec![2], swa_pids: vec![(0, 2)],
+            cs_seam: Vec::new(), first_logits: Some((vec![1.0, 2.0], 0, 0)), parent_prompt_len: None, last_used: 3,
+        });
+
+        let mut query = p_keep.clone();
+        query.push(99);
+        for _ in 0..2 {
+            let pm = cc.find_prefix(&query, 0, 0).expect("protected entry must still match");
+            let victim = cc.pick_lru_evict(&[pm.0], &[], |_, _| 1).expect("unprotected victim");
+            assert!(!victim.0);
+            let removed = cc.prefixes.swap_remove(victim.1);
+            assert_ne!(removed.tokens, p_keep, "must never evict the protected tail entry after swap_remove");
+        }
+        assert_eq!(cc.prefixes.len(), 1);
+        assert_eq!(cc.prefixes[0].tokens, p_keep);
+        assert!(cc.pick_lru_evict(&[0], &[], |_, _| 1).is_none());
+    }
+
+    #[test]
+    fn greedy_argmax_tie_breaks_to_lowest_index() {
+        // Must match GPU `k_argmax_b1`/`k_argmax_b2` (`>` comparison -> lowest index wins ties).
+        assert_eq!(ChunkCache::argmax_low_tie(&[1.0, 5.0, 5.0, 2.0]), 1);
+        assert_eq!(ChunkCache::argmax_low_tie(&[f32::NEG_INFINITY, 0.0, 0.0]), 1);
+        assert_eq!(ChunkCache::argmax_low_tie(&[3.0, 3.0, 3.0]), 0);
+    }
+
+    #[test]
+    fn openai_chat_template_renders_tools_and_multiturn_tool_calls() {
+        let req = r#"{
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "bash", "description": "run cmd", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}],
+            "messages": [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "List files"},
+                {"role": "assistant", "reasoning_content": "Let me run ls", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"z\":1,\"a\":\"ls\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "README.md\n"}
+            ]
+        }"#;
+        let v = parse_json(req).unwrap();
+        let rendered = render_openai_chat_prompt(&v, "", "high").unwrap();
+        assert!(rendered.starts_with("<|message_system|>tool_declare<|content_xml|>"));
+        assert!(rendered.contains("\"name\":\"bash\""));
+        assert!(rendered.contains("<|message_system|><|content_text|>Be brief.<|end_message|>"));
+        assert!(rendered.contains("<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"));
+        assert!(rendered.contains("<|message_model|><|content_thinking|>Let me run ls<|end_message|>"));
+        assert!(rendered.contains("<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"a\":\"ls\",\"z\":1}}<|end_message|><|content_model_end_sampling|>"));
+        assert!(rendered.contains("<|message_tool|>bash<|content_text|>README.md\n<|end_message|>"));
+    }
+
+    #[test]
+    fn inkling_stream_parser_splits_thinking_tool_calls_and_text() {
+        let mut p = InklingStreamParser::new(7);
+        let tokens: &[(&[u8], bool)] = &[
+            (b"<|message_model|>", true),
+            (b"<|content_thinking|>", true),
+            (b"Checking ", false),
+            (b"dir.", false),
+            (b"<|end_message|>", true),
+            (b"<|message_model|>", true),
+            (b"bash", false),
+            (b"<|content_invoke_tool_json|>", true),
+            (b"{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}}", false),
+            (b"<|end_message|>", true),
+            (b"<|message_model|>", true),
+            (b"<|content_text|>", true),
+            (b"Done!", false),
+            (b"<|end_message|>", true),
+            (b"<|content_model_end_sampling|>", true),
+        ];
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tcs = Vec::new();
+        for &(b, sp) in tokens {
+            for d in p.push_token(b, sp) {
+                match d {
+                    StreamDelta::Reasoning(s) => reasoning.push_str(&s),
+                    StreamDelta::Content(s) => content.push_str(&s),
+                    StreamDelta::ToolCall(tc) => tcs.push(tc),
+                }
+            }
+        }
+        assert_eq!(reasoning, "Checking dir.");
+        assert_eq!(content, "Done!");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].name, "bash");
+        assert_eq!(tcs[0].arguments, "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn host_spill_cache_budget_lru_evicts_unpinned_and_protects_ikv() {
+        let mut cc = ChunkCache::new();
+        // Tight host budget: 2048 bytes total.
+        cc.set_host_budget_bytes(2048);
+
+        // Pin an `.ikv` cartridge (800 bytes) — must survive transient spill evictions!
+        let ikv_toks: Vec<u32> = (0..32).map(|i| 500 + i).collect();
+        let ikv_pages = vec![vec![7u8; 672]]; // 672 + 128 = 800 B
+        assert!(cc.insert_host_chunk(ikv_toks.clone(), ikv_pages, "doc.ikv".into(), true));
+        assert_eq!(cc.mounted_ikv, 1);
+
+        // Insert two unpinned spilled chunks (each 600 B): 800 + 600 + 600 = 2000 <= 2048.
+        let c1_toks: Vec<u32> = (0..32).map(|i| 1000 + i).collect();
+        let c2_toks: Vec<u32> = (0..32).map(|i| 2000 + i).collect();
+        assert!(cc.insert_host_chunk(c1_toks.clone(), vec![vec![1u8; 472]], "".into(), false));
+        assert!(cc.insert_host_chunk(c2_toks.clone(), vec![vec![2u8; 472]], "".into(), false));
+        assert_eq!(cc.host_chunks.len(), 3);
+
+        // Insert a third unpinned chunk (600 B) -> must evict LRU unpinned `c1` (NOT pinned `doc.ikv`!).
+        let c3_toks: Vec<u32> = (0..32).map(|i| 3000 + i).collect();
+        assert!(cc.insert_host_chunk(c3_toks.clone(), vec![vec![3u8; 472]], "".into(), false));
+        assert!(cc.host_used_bytes <= 2048);
+        assert!(cc.host_chunks.iter().any(|c| c.tokens == ikv_toks), "pinned .ikv must never be evicted by transient spill");
+        assert!(!cc.host_chunks.iter().any(|c| c.tokens == c1_toks), "LRU unpinned chunk should have been evicted");
+        assert!(cc.host_chunks.iter().any(|c| c.tokens == c2_toks));
+        assert!(cc.host_chunks.iter().any(|c| c.tokens == c3_toks));
+    }
+
+    #[test]
+    fn cross_user_nope_span_matcher_finds_unaligned_and_multi_file_matches() {
+        let mut cc = ChunkCache::new();
+        // User A's cached prefix has 47-token private system prompt + File X (256 tok) + suffix (128 tok).
+        let file_x: Vec<u32> = (0..256).map(|i| 10_000 + i).collect();
+        let file_y: Vec<u32> = (0..192).map(|i| 20_000 + i).collect();
+        let mut user_a = (0..47).map(|i| 100 + i).collect::<Vec<u32>>();
+        user_a.extend_from_slice(&file_x);
+        user_a.extend((0..145).map(|i| 300 + i)); // total 448 = 14 * 32
+        cc.prefixes.push(PrefixEntry {
+            tokens: user_a,
+            full_pids: (0..14).collect(),
+            swa_pids: Vec::new(),
+            cs_seam: Vec::new(),
+            first_logits: None,
+            parent_prompt_len: None,
+            last_used: 1,
+        });
+        // Mounted `.ikv` cartridge in Host RAM for File Y (192 tok = 6 * 32).
+        cc.insert_host_chunk(file_y.clone(), vec![vec![0u8; 64]; 6], "file_y.ikv".into(), true);
+
+        // User B has a DIFFERENT 83-token private system prompt + File X (at unaligned offset 83!)
+        // + 37-token glue + File Y (at unaligned offset 376!) + 1024-token trailing turn!
+        let mut user_b = (0..83).map(|i| 500 + i).collect::<Vec<u32>>();
+        user_b.extend_from_slice(&file_x);
+        user_b.extend((0..37).map(|i| 700 + i));
+        user_b.extend_from_slice(&file_y);
+        user_b.extend((0..1024).map(|i| 900 + i));
+
+        let spans = cc.match_nope_spans(&user_b, 0, EXT);
+        assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
+        assert_eq!(spans[0], StitchedSpan { src: NopeSourceRef::GpuPrefix(0), src_off: 47, dst_off: 83, len: 256 });
+        assert_eq!(spans[1], StitchedSpan { src: NopeSourceRef::HostChunk(0), src_off: 0, dst_off: 83 + 256 + 37, len: 192 });
+    }
+
+    #[test]
+    fn reasoning_controls_parse_openai_openrouter_anthropic_and_vllm() {
+        // Default fallback
+        let v = parse_json(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "low"),
+            ReasoningControls { effort: "0.2".into(), max_thinking_tokens: None, include_reasoning: true }
+        );
+
+        // OpenAI `reasoning_effort` + `max_thinking_tokens`
+        let v = parse_json(r#"{"reasoning_effort":"xhigh","max_thinking_tokens":128}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "low"),
+            ReasoningControls { effort: "0.99".into(), max_thinking_tokens: Some(128), include_reasoning: true }
+        );
+
+        // OpenRouter / Responses `reasoning: {effort, max_tokens, exclude}`
+        let v = parse_json(r#"{"reasoning":{"effort":"medium","max_tokens":64,"exclude":true}}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "low"),
+            ReasoningControls { effort: "0.7".into(), max_thinking_tokens: Some(64), include_reasoning: false }
+        );
+
+        // Anthropic `thinking: {type: "enabled", budget_tokens: 256}` & `{type: "disabled"}`
+        let v = parse_json(r#"{"thinking":{"type":"enabled","budget_tokens":256}}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "high"),
+            ReasoningControls { effort: "0.9".into(), max_thinking_tokens: Some(256), include_reasoning: true }
+        );
+        let v = parse_json(r#"{"reasoning_effort":"high","thinking":{"type":"disabled"}}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "high"),
+            ReasoningControls { effort: "0".into(), max_thinking_tokens: None, include_reasoning: true }
+        );
+
+        // vLLM `chat_template_kwargs.enable_thinking = false` and numeric effort
+        let v = parse_json(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#).unwrap();
+        assert_eq!(parse_reasoning_controls(&v, "high").effort, "0");
+        let v = parse_json(r#"{"reasoning_effort":0.35,"include_reasoning":false}"#).unwrap();
+        assert_eq!(
+            parse_reasoning_controls(&v, "high"),
+            ReasoningControls { effort: "0.35".into(), max_thinking_tokens: None, include_reasoning: false }
+        );
+    }
+
+    #[test]
+    fn thinking_budget_state_tracks_channels_and_near_limit() {
+        let cfg = ThinkingBudget {
+            max_tokens: 3,
+            think_start_tok: 100,
+            end_msg_tok: 101,
+            force_close_toks: vec![101, 102, 103],
+        };
+        let mut st = ThinkingBudgetState::from_opt(Some(cfg)).unwrap();
+        assert!(!st.near_limit());
+        assert!(!st.observe(50)); // outside thinking
+        assert!(!st.observe(100)); // enter thinking
+        assert!(!st.near_limit());
+        assert!(!st.observe(10)); // 1/3
+        assert!(!st.near_limit());
+        assert!(!st.observe(11)); // 2/3 -> next token hits budget
+        assert!(st.near_limit());
+        assert!(st.observe(12));  // 3/3 -> trigger force-close!
+        assert!(!st.observe(101)); // exit thinking
+        assert!(!st.near_limit());
+    }
+
+    #[test]
+    fn stop_seqs_and_multimodal_image_rejection() {
+        let v = parse_json(r#"{"stop":["END","\n\n"]}"#).unwrap();
+        let stops = parse_stop_seqs(&v);
+        assert_eq!(stops, vec!["END".to_string(), "\n\n".to_string()]);
+        assert_eq!(find_stop_pos("hello\n\nworld END", &stops), Some(5));
+        assert_eq!(find_stop_pos("hello world", &stops), None);
+
+        let img_req = parse_json(r#"{
+            "messages": [{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}]}]
+        }"#).unwrap();
+        let err = render_openai_chat_prompt(&img_req, "", "low").unwrap_err();
+        assert!(err.contains("mmproj") || err.contains("image"), "unexpected error: {err}");
+
+        let dis_req = parse_json(r#"{
+            "thinking": {"type": "disabled"},
+            "messages": [{"role":"user","content":"hi"}]
+        }"#).unwrap();
+        let p = render_openai_chat_prompt(&dis_req, "", "high").unwrap();
+        assert!(p.contains("Thinking effort level: 0<|end_message|>"));
+    }
+}

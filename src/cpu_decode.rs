@@ -13,6 +13,7 @@
 
 use std::arch::x86_64::*;
 use std::collections::HashMap;
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -89,13 +90,26 @@ struct CpuLayer {
     dn_ty: DnTy,
 }
 
+struct CpuQualiaBias {
+    layer: usize,
+    pass_mask: u8,
+    target: crate::qualia::BiasTarget,
+    think_only: bool,
+    scaled: Vec<f32>,
+}
+
 /// Immutable host-side model descriptor (`Send + Sync`, zero HIP handles).
-/// Keeps `pb` (~75.6 MiB) on host and borrows raw pointers to `Engine::g`'s `mmap`'d GGUF weights.
+/// Keeps `pb` (~75.6 MiB) on host and borrows raw pointers to `Engine::g`'s `mmap`'d GGUF weights
+/// (or a private COW `mmap` when `.qualia` ternary weight edits are active).
 ///
 /// SAFETY: `CpuModel` must not outlive the `Engine` (specifically its `Gguf` mmap) from which it
 /// was built. `PagedBatchEngine` and tests hold `&Engine` for the lifetime of `Arc<CpuModel>`.
 pub struct CpuModel {
     pb: Vec<u8>,
+    cow_map: Option<(usize, usize)>,
+    qualia_biases: Vec<CpuQualiaBias>,
+    tok_think_open: Option<u32>,
+    tok_think_close: Vec<u32>,
     tok_embd: HostMat,
     tok_norm: u32,
     output: HostMat,
@@ -123,10 +137,19 @@ pub struct CpuModel {
 unsafe impl Send for CpuModel {}
 unsafe impl Sync for CpuModel {}
 
+impl Drop for CpuModel {
+    fn drop(&mut self) {
+        if let Some((ptr, len)) = self.cow_map {
+            unsafe { libc::munmap(ptr as *mut libc::c_void, len); }
+        }
+    }
+}
+
 impl CpuModel {
     /// Build a zero-copy host model view from a loaded `Engine`.
     /// Currently supports `Q8_0` dense projections + `IQ4_XS`/`Q4_K` gate_up + `IQ4_NL`/`Q8_0`/`Q5_0` down
-    /// (covers the target `IQ4_XS` GGUF completely).
+    /// (covers the target `IQ4_XS` GGUF completely). Preserves loaded `.qualia` ternary edits (via a
+    /// `MAP_PRIVATE` COW mmap) and static/thinking-gated `.qualia` residual biases.
     pub fn from_engine(eng: &Engine) -> Option<Self> {
         if !(is_x86_feature_detected!("avx2")
             && is_x86_feature_detected!("fma")
@@ -134,13 +157,58 @@ impl CpuModel {
         {
             return None;
         }
+        let (ternary_edits, bias_edits) = eng.qualia_edits_for_cpu();
+        let has_ternary = ternary_edits.iter().any(|e| e.op != crate::qualia::TernaryOp::Keep);
+        let (map_base, cow_map) = if has_ternary {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    eng.g.map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE,
+                    eng.g.file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return None;
+            }
+            let base = ptr as *mut u8;
+            for ed in &ternary_edits {
+                if ed.op == crate::qualia::TernaryOp::Keep { continue; }
+                let l = &eng.layers[ed.layer as usize];
+                let (tname, qw, is_expert, row_idx) = match ed.target {
+                    crate::qualia::TernaryTarget::MoeUp => (format!("blk.{}.ffn_gate_up_exps.weight", ed.layer), &l.gu, true, FF + ed.index as usize),
+                    crate::qualia::TernaryTarget::MoeGate => (format!("blk.{}.ffn_gate_up_exps.weight", ed.layer), &l.gu, true, ed.index as usize),
+                    crate::qualia::TernaryTarget::MoeDown => (format!("blk.{}.ffn_down_exps.weight", ed.layer), &l.dn, true, ed.index as usize),
+                    crate::qualia::TernaryTarget::AttnQ => (format!("blk.{}.attn_q.weight", ed.layer), &l.wq, false, ed.index as usize),
+                    crate::qualia::TernaryTarget::AttnO => (format!("blk.{}.attn_output.weight", ed.layer), &l.wo, false, ed.index as usize),
+                    crate::qualia::TernaryTarget::AttnGate => (format!("blk.{}.attn_gate.weight", ed.layer), &l.wgate, false, ed.index as usize),
+                };
+                let t = eng.g.tensor(&tname);
+                let exp_off = if is_expert { (ed.expert as usize) * (qw.expert_bytes as usize) } else { 0 };
+                let rb = qw.row_bytes as usize;
+                let off = t.file_off as usize + exp_off + row_idx * rb;
+                let row = unsafe { std::slice::from_raw_parts_mut(base.add(off), rb) };
+                if crate::qualia::patch_quant_row(row, qw.ty, ed.op).is_err() {
+                    unsafe { libc::munmap(ptr, eng.g.map_len); }
+                    return None;
+                }
+            }
+            (base as *const u8, Some((base as usize, eng.g.map_len)))
+        } else {
+            (eng.g.map as *const u8, None)
+        };
+        let tensor_ptr = |name: &str| -> usize {
+            let t = eng.g.tensor(name);
+            unsafe { map_base.add(t.file_off as usize) as usize }
+        };
         let hm = |name: &str, qw: &crate::engine::QW| -> Option<HostMat> {
-            let bytes = eng.g.bytes(eng.g.tensor(name));
             if qw.ty != T_Q8_0 && qw.ty != T_Q4_K {
                 return None;
             }
             Some(HostMat {
-                ptr: bytes.as_ptr() as usize,
+                ptr: tensor_ptr(name),
                 rows: qw.rows as usize,
                 k: qw.k as usize,
                 row_bytes: qw.row_bytes as usize,
@@ -157,8 +225,8 @@ impl CpuModel {
             let n = |s: &str| format!("blk.{i}.{s}");
             let gu_ty = GuTy::from_gguf(l.gu.ty)?;
             let dn_ty = DnTy::from_gguf(l.dn.ty)?;
-            let gu_bytes = eng.g.bytes(eng.g.tensor(&n("ffn_gate_up_exps.weight")));
-            let dn_bytes = eng.g.bytes(eng.g.tensor(&n("ffn_down_exps.weight")));
+            let gu_ptr = tensor_ptr(&n("ffn_gate_up_exps.weight"));
+            let dn_ptr = tensor_ptr(&n("ffn_down_exps.weight"));
             let kconvp = match &l.kconvp {
                 Some(w) => Some(hm(&n("attn_k_conv_proj.weight"), w)?),
                 None => None,
@@ -195,20 +263,34 @@ impl CpuModel {
                 ffn_post_conv: l.ffn_post_conv,
                 router: l.router,
                 exp_bias: l.exp_bias,
-                gu_ptr: gu_bytes.as_ptr() as usize,
+                gu_ptr,
                 gu_row: l.gu.row_bytes as usize,
                 gu_ty,
-                dn_ptr: dn_bytes.as_ptr() as usize,
+                dn_ptr,
                 dn_row: l.dn.row_bytes as usize,
                 dn_ty,
             });
         }
+        let qualia_biases: Vec<CpuQualiaBias> = bias_edits.iter().filter_map(|be| {
+            if be.data.len() != E { return None; }
+            Some(CpuQualiaBias {
+                layer: be.layer as usize,
+                pass_mask: be.pass_mask,
+                target: be.target,
+                think_only: (be.flags & crate::qualia::BIAS_FLAG_THINK_ONLY) != 0,
+                scaled: be.data.iter().map(|&v| v * be.scale).collect(),
+            })
+        }).collect();
         let pb = eng.pb_bytes();
         let (n_swa, n_full) = eng.paged_slots();
         let swa_page_bytes = crate::paged::page_bytes(eng.kvb);
         let full_page_bytes = if eng.kv4 { KV4_PAGE_BYTES } else { swa_page_bytes };
         Some(CpuModel {
             pb,
+            cow_map,
+            qualia_biases,
+            tok_think_open: eng.tok_think_open,
+            tok_think_close: eng.tok_think_close.clone(),
             tok_embd,
             tok_norm: eng.tok_norm,
             output,
@@ -240,6 +322,31 @@ impl CpuModel {
     }
 
     #[inline]
+    fn advance_think_tok(&self, cur: bool, tok: u32) -> bool {
+        if self.tok_think_open == Some(tok) {
+            true
+        } else if self.tok_think_close.contains(&tok) {
+            false
+        } else {
+            cur
+        }
+    }
+
+    #[inline]
+    fn apply_qualia_bias(&self, ip: usize, slot: usize, target: crate::qualia::BiasTarget, in_think: bool, out: &mut [f32]) {
+        if self.qualia_biases.is_empty() { return; }
+        let pass = if slot < N_PHYS { 0 } else { 1 + (slot - N_PHYS) / (LOOP_END - LOOP_START) };
+        let bit = 1u8 << pass;
+        for b in &self.qualia_biases {
+            if b.layer == ip && b.target == target && (b.pass_mask & bit) != 0 && (!b.think_only || in_think) {
+                for r in 0..E {
+                    out[r] += b.scaled[r];
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn pb_f32(&self, off: u32, len: usize) -> &[f32] {
         let ptr = unsafe { self.pb.as_ptr().add(off as usize) as *const f32 };
         unsafe { std::slice::from_raw_parts(ptr, len) }
@@ -262,6 +369,7 @@ pub struct CpuStreamState {
     pub n_pos: usize,
     pub swa_min_kpos: usize,
     pub next_tok: u32,
+    pub in_think: bool,
     pub kv8: bool,
     pub kv4: bool,
     pub n_swa: usize,
@@ -282,6 +390,7 @@ impl CpuStreamState {
             n_pos: 0,
             swa_min_kpos: 0,
             next_tok,
+            in_think: false,
             kv8: m.kv8,
             kv4: m.kv4,
             n_swa: m.n_swa,
@@ -1452,6 +1561,7 @@ impl CpuDecoder {
             mid[r] = if block_start { v } else { cur[r] + v };
         }
         self.wo_out = wo_out;
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostAttn, state.in_think, &mut mid);
         if block_start {
             blocks.push(cur.to_vec());
         }
@@ -1559,6 +1669,7 @@ impl CpuDecoder {
             state.cs[ci + 2] = y;
             out[r] = mid[r] + (y + conv) * CONV_SCL_SWA;
         }
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostFfn, state.in_think, &mut out);
         out
     }
 
@@ -1575,6 +1686,7 @@ impl CpuDecoder {
     pub fn step(&mut self, state: &mut CpuStreamState, tok: u32, loop_cd: f32, loop_cd_pass: usize) -> (u32, &[f32]) {
         let pos = state.n_pos;
         state.ensure_pos_pages(pos);
+        state.in_think = self.model.advance_think_tok(state.in_think, tok);
 
         let mut cur = self.embed(tok);
         let mut blocks: Vec<Vec<f32>> = Vec::with_capacity(8);
