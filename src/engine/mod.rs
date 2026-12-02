@@ -1377,11 +1377,12 @@ impl Engine {
                 };
                 let swa_min = swa_tbl;
                 let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
-                // Allow extra capacity beyond `streams * max_ctx` for prefix cache when VRAM permits.
-                let swa_max = (swa_tbl * streams).max(swa_min) * 2;
+                let (swa_max, swa_split) = crate::paged::dynamic_swa_plan(
+                    budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, pb.swa_split,
+                );
                 let full_max = (full_tbl * streams).max(full_min) * 2;
                 let (n_swa_pages, n_full_pages) = crate::paged::budget_pages_hybrid(
-                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_pb, pb.swa_split,
+                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_pb, swa_split,
                 ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
                 let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
                 let full_mib = (n_full * n_full_pages * full_pb) as f64 / 1048576.0;
