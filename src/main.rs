@@ -83,6 +83,7 @@ options:
   --spec-loop-mode M  --spec-loop draft path: l2t (1-pass Pass 2 KV, default), l02 (Loop 0 -> Loop 2), or l0 (Loop 0 -> Tail)
   --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
   --dspark-n D      max draft tokens per DSpark round (1..=7, default 5 with adaptive K)
+  --qualia PATH     apply a .qualia ternary weight-edit + static residual-bias cartridge at load time (non-destructive)
   --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
   --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
@@ -106,7 +107,7 @@ struct Opts {
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
-    dspark_path: String, dspark_n: usize, mmproj: String, images: Vec<String>, cpu_offload: bool,
+    dspark_path: String, dspark_n: usize, qualia_path: String, mmproj: String, images: Vec<String>, cpu_offload: bool,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
 }
@@ -129,7 +130,7 @@ fn parse() -> (String, Opts) {
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
-                       dspark_path: String::new(), dspark_n: 5, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
+                       dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {
@@ -182,6 +183,7 @@ fn parse() -> (String, Opts) {
             }
             "--dspark" => { o.dspark_path = v(); std::env::set_var("INK_PAGED_KV", "1"); }
             "--dspark-n" => { o.dspark_n = v().parse::<usize>().expect("dspark-n").clamp(1, inkling::specdec::SPEC_MAX_VERIFY - 1); }
+            "--qualia" => o.qualia_path = v(),
             "--mmproj" => o.mmproj = v(),
             "--image" => o.images.push(v()),
             "--cpu-offload" => o.cpu_offload = true,
@@ -244,6 +246,9 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
     eng.loop_cd_pass.set(o.loop_cd_pass);
     if o.loop_cd != 0.0 {
         eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+    }
+    if !o.qualia_path.is_empty() {
+        eng.apply_qualia(&o.qualia_path);
     }
     if !o.dspark_path.is_empty() {
         eng.attach_dspark(&o.dspark_path, o.dspark_n);

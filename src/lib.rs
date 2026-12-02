@@ -21,6 +21,7 @@ pub mod offload;
 pub mod paged;
 pub mod pgdisk;
 pub mod persona;
+pub mod qualia;
 pub mod sampler;
 pub mod scr;
 pub mod serve;
