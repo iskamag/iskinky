@@ -17,7 +17,7 @@ use std::sync::Mutex;
 static GPU: Mutex<()> = Mutex::new(());
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {

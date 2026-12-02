@@ -374,6 +374,85 @@ fn run(o: &Opts) {
               if sampler.greedy() { " (greedy)" } else { "" }, sp_note, kv_note(&eng, sess.n_past), sess.n_past);
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next() == Some('[') {
+                for c2 in chars.by_ref() {
+                    if c2 == 'm' { break; }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// 1-load parity gate: loads the checkpoint ONCE (`ctx=1024`, `--loop-cd 0`, `--effort none`, greedy)
+/// and runs both prompts across default and/or strict parity modes (`INK_GATE_MODE=both|default|strict`,
+/// `INK_GATE_EXP1`, `INK_GATE_EXP2`, or `INK_GATE_PRINT=1` to print actual strings).
+fn run_gate(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx.min(1024));
+    eng.loop_cd.set(0.0);
+    let tk = Tokenizer::load(&eng.g);
+    let mode_cfg = std::env::var("INK_GATE_MODE").unwrap_or_else(|_| "both".into());
+    let modes: Vec<(&str, bool)> = match mode_cfg.as_str() {
+        "default" => vec![("default", false)],
+        "strict" => vec![("strict", true)],
+        _ => vec![("default", false), ("strict", true)],
+    };
+    let print_only = std::env::var("INK_GATE_PRINT").is_ok();
+    let exp1 = std::env::var("INK_GATE_EXP1").unwrap_or_default();
+    let exp2 = std::env::var("INK_GATE_EXP2").unwrap_or_default();
+    let kv8 = eng.kv8;
+    let paged = std::env::var("INK_PAGED_KV").is_ok();
+    let prompts: [(&str, usize, &str); 2] = [
+        ("Say hello in French.", 24, &exp1),
+        ("The capital of France is", 16, &exp2),
+    ];
+    let mut fail = false;
+    for (mname, is_strict) in modes {
+        inkling::engine::set_strict_parity(is_strict);
+        for (idx, &(prompt, n_tok, exp)) in prompts.iter().enumerate() {
+            eng.reset();
+            let text = format!(
+                "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>{prompt}<|end_message|>"
+            );
+            let toks = tk.encode(&text, true);
+            let mut sess = Session::new(&eng, &tk);
+            eng.prepare(toks.len(), toks.len());
+            let first = sess.prefill(&toks);
+            let mut sampler = Sampler::new(0.0, 0, 1.0, eng.softcap, 0);
+            let mut buf: Vec<u8> = Vec::new();
+            let mut r = Renderer::new(true, false);
+            sess.generate(first, n_tok, &mut sampler, |t| { r.push(&tk, t, &mut buf); true });
+            r.end(&mut buf);
+            let got = strip_ansi(&String::from_utf8_lossy(&buf));
+            let tag = format!(
+                "{}{}{}-p{}",
+                mname,
+                if kv8 { "-kv8" } else { "" },
+                if paged { "-paged" } else { "" },
+                idx + 1
+            );
+            if print_only || exp.is_empty() {
+                println!("[gate] {tag:<28} GOT: {got:?}");
+            } else if got == exp {
+                println!("[gate] {tag:<28} MATCH");
+            } else {
+                eprintln!("[gate] {tag:<28} FAIL\n  want: {exp:?}\n  got : {got:?}");
+                fail = true;
+            }
+        }
+    }
+    if fail {
+        std::process::exit(1);
+    }
+}
+
 fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
@@ -1309,6 +1388,7 @@ fn main() {
             }
         }
         "info" => { let eng = Engine::load(&o.model, o.ctx); eng.info(); }
+        "gate" => run_gate(&o),
         "run" => run(&o),
         "chat" => chat(&o),
         "multistream" => run_multistream(&o),

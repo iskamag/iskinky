@@ -58,9 +58,24 @@ pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
 /// Both compute the same sums; only the fp32 reassociation differs (~1e-7 on a logit), which is
 /// enough to move a greedy token after ~15 steps. Standard sampling is unaffected in kind.
 ///
+static STRICT_PARITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub fn strict_parity() -> bool {
-    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("INK_STRICT_PARITY").is_ok())
+    match STRICT_PARITY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let v = std::env::var("INK_STRICT_PARITY").is_ok();
+            STRICT_PARITY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            v
+        }
+    }
+}
+
+/// Runtime toggle for `strict_parity()` (used by 1-load `inkling gate` to check both default and strict
+/// modes without loading the 14 GiB checkpoint twice).
+pub fn set_strict_parity(v: bool) {
+    STRICT_PARITY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 /// `INK_FUSE_MIX=1`: run the layer's FFN mix on block 0 of the matvec that consumes it instead of a `k_mix`
 /// dispatch of its own (hip_dec.hip's `k_mv_mix`). One launch fewer per layer execution, but the mix and the

@@ -5,7 +5,7 @@
 //!
 //! Needs the IQ4_XS model, a GPU and `wikitext-2-raw`; ignored by default.
 //!
-//!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test kv8_quality -- --ignored --nocapture
 //!
 //! `KV8Q_PAGED=1` adds the same comparison with `INK_PAGED_KV=1` on both sides (paged kv8 vs paged
@@ -17,7 +17,7 @@ use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 fn wiki() -> String {
     std::env::var("INK_WIKI").unwrap_or_else(|_| "/models/wikitext-2-raw/wiki.test.raw".into())

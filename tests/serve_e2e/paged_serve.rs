@@ -1,11 +1,11 @@
 //! Multi-stream paged serving end-to-end GPU tests (Phase 3c + 3d).
 //!
 //! Run fp16:
-//!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_serve -- --ignored --nocapture
 //!
 //! Run kv8:
-//!   INK_KV8=1 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_KV8=1 INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_serve -- --ignored --nocapture
 
 use inkling::engine::{BatchSample, Engine, LoadOpts, PackedSeg, DEFAULT_LOOP_CD, HD, NKV, N_SLOT};
@@ -17,7 +17,7 @@ use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
     std::env::var("INK_MODEL")
-        .unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+        .unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn kv8_flag() -> bool {

@@ -15,7 +15,7 @@ static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn model() -> String {
     std::env::var("INK_MODEL")
-        .unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+        .unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn cape(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }

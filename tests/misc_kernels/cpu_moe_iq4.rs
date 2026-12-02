@@ -1,4 +1,4 @@
-//! GPU + CPU integration test for AVX2 IQ4_XS / IQ4_NL `CpuMoe` on `Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf`:
+//! GPU + CPU integration test for AVX2 IQ4_XS / IQ4_NL `CpuMoe` on `Inkling-2-Mini-AD-IQ4_XS.gguf`:
 //! - Verifies `INK_CPU_MOE=4` (first 4 layers on CPU) and `INK_CPU_MOE=all` (all 24 layers on CPU)
 //!   match GPU-resident decode logits closely (tiny KLD, high argmax agreement) under `--loop-cd 0.35`.
 //!
@@ -12,7 +12,7 @@ use std::sync::Mutex;
 static GPU: Mutex<()> = Mutex::new(());
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn kld(p: &[f32], q: &[f32], softcap: f32) -> (f64, usize, usize) {

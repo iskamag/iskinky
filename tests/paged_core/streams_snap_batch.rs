@@ -9,7 +9,7 @@ use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn prompt(n: usize, salt: usize) -> Vec<u32> {

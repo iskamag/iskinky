@@ -3,7 +3,7 @@
 //! page pool must hold (every position of a full-attention slot, the final window of a sliding-window
 //! slot). Needs the IQ4_XS model and a GPU; ignored by default.
 //!
-//!   INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+//!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
 //!
 //! Two processes (dense writes the reference, paged compares), like tests/paged_bitexact.rs: the
@@ -14,7 +14,7 @@ use inkling::engine::{Engine, HD, N_SLOT, EXT};
 use inkling::paged::KV_BLK;
 
 fn model() -> String {
-    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf".into())
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
 fn prompt(n: usize) -> Vec<u32> { (0..n).map(|i| ((i.wrapping_mul(7919).wrapping_add(13)) % 50_000) as u32).collect() }
