@@ -277,7 +277,7 @@ impl<'a> Session<'a> {
                 continue;
             }
             let td0 = Instant::now();
-            let sam_verbatim = if sampler.greedy() && max_rem >= 1 {
+            let sam_verbatim = if max_rem >= 1 {
                 sam.propose(6, max_rem).map(|(_, toks)| toks)
             } else {
                 None
