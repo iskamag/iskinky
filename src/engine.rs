@@ -726,18 +726,48 @@ impl Pb {
         self.data.extend_from_slice(&out);
         off
     }
-    /// F32 -> FP16 for the router and loop-controller matrices. Halves the parameter buffer's weight
-    /// bytes; the decode dot can then use v_dot2c_f32_f16 (gfx1030 has no bf16 dot), and prefill's
-    /// deq16_any becomes a copy. (Measured: a small prefill win, decode neutral -- these dispatches are
-    /// ramp/latency bound, not ALU bound.)
+    /// F32 / F16 / BF16 / Q8_0 -> FP16 for the router and loop-controller matrices. Halves the
+    /// parameter buffer's weight bytes; the decode dot can then use v_dot2c_f32_f16 (gfx1030 has
+    /// no bf16 dot), and prefill's deq16_any becomes a copy. Supporting Q8_0/F16/BF16 lets clean
+    /// Atomic Dynamic GGUFs (e.g. Inkling-2-Mini-AD-IQ4_XS.gguf where loop_*_ctrl_* are Q8_0)
+    /// load natively without re-quantizing.
     fn f16(&mut self, g: &Gguf, name: &str) -> u32 {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
-        assert_eq!(t.ty, T_F32, "{name}");
-        for c in g.bytes(t).chunks_exact(4) {
-            let u = u32::from_le_bytes(c.try_into().unwrap());
-            self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+        let raw = g.bytes(t);
+        match t.ty {
+            T_F32 => {
+                assert_eq!(raw.len() % 4, 0, "{name}");
+                for c in raw.chunks_exact(4) {
+                    let u = u32::from_le_bytes(c.try_into().unwrap());
+                    self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+                }
+            }
+            T_F16 => {
+                assert_eq!(raw.len() % 2, 0, "{name}");
+                self.data.extend_from_slice(raw);
+            }
+            T_BF16 => {
+                assert_eq!(raw.len() % 2, 0, "{name}");
+                for c in raw.chunks_exact(2) {
+                    let b = u16::from_le_bytes([c[0], c[1]]);
+                    let u = (b as u32) << 16;
+                    self.data.extend_from_slice(&f32_to_f16(u).to_le_bytes());
+                }
+            }
+            T_Q8_0 => {
+                // Q8_0 block: 2-byte fp16 scale d + 32 signed i8 quants (34 bytes per 32 weights)
+                assert_eq!(raw.len() % 34, 0, "{name}");
+                for blk in raw.chunks_exact(34) {
+                    let d = crate::kvrec::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for &q in &blk[2..] {
+                        let v = d * (q as i8 as f32);
+                        self.data.extend_from_slice(&f32_to_f16(v.to_bits()).to_le_bytes());
+                    }
+                }
+            }
+            other => panic!("{name}: unsupported param tensor type {other} ({})", type_name(other)),
         }
         off
     }
