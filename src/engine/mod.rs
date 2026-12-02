@@ -229,7 +229,7 @@ pub const KERNELS: &[&str] = &[
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b",
     "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
-    "k_score_pages_quest",
+    "k_score_pages_quest", "k_select_sparse_pages_gpu",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_f16_b", "k_mv_f16_b8",
     "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
@@ -316,6 +316,9 @@ struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, pag
 /// Quest candidate page scorer (`k_score_pages_quest`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
+/// Zero-sync GPU top-K page selector (`k_select_sparse_pages_gpu`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestSelectArgs { total_pages: u32, sink_pages: u32, cand_start: u32, n_cand: u32, top_k: u32, sel_off: u32, pad0: u32, pad1: u32 }
 /// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, slice0: u32 }
@@ -346,6 +349,8 @@ struct VerifyAttnMultiArgs {
     first_pos_u: [u32; 8], nkeys_u: [u32; 8], kps: [u32; 8], nsplit: [u32; 8],
     first_pos: [u32; 8],
     tau: [f32; 8],
+    sel_stride: u32,
+    n_sel: [u32; 8],
 }
 /// Generic D2D float slice copy (`k_copy_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -379,19 +384,20 @@ struct SpecScratch {
     cs_l0: Option<Buf>,
 }
 
-/// Always-resident Quest page summaries & selection scratch for paged sparse full-attention.
+/// Always-resident per-stream Quest page summaries & GPU selection scratch for paged sparse full-attention.
 struct SparseState {
     cfg: crate::sparse::SparseCfg,
     max_pages: usize,
     n_slots: usize,
-    /// `[n_slots][max_pages][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
+    sum_seq_bytes: usize,
+    /// `[streams][n_slots][max_pages][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
     sum_buf: Buf,
     /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
     scores_buf: Buf,
-    /// host-pinned `[max_pages]` u32 selected logical page indices read by `k_attn_paged*_sparse_d`
+    /// host-pinned `[max_slots * max_pages]` u32 selected logical page indices (`max_slots = streams.max(8)`)
     sel_buf: Buf,
-    /// complete logical pages `[0 .. summarized_to)` whose summaries are already built
-    summarized_to: Cell<usize>,
+    /// per-stream count of complete logical pages `[0 .. summarized_to[seq])` already summarized
+    summarized_to: Vec<Cell<usize>>,
     /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
@@ -1378,14 +1384,18 @@ impl Engine {
         } else { None };
         let sparse_state = if sparse.enabled() {
             let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+            let n_str = streams.max(1);
+            let sum_seq_bytes = crate::sparse::summary_table_bytes(n_full, max_pages);
+            let sel_slots = n_str.max(8);
             Some(SparseState {
                 cfg: sparse,
                 max_pages,
                 n_slots: n_full,
-                sum_buf: gpu.buffer(crate::sparse::summary_table_bytes(n_full, max_pages)),
+                sum_seq_bytes,
+                sum_buf: gpu.buffer(n_str * sum_seq_bytes),
                 scores_buf: gpu.buffer_host(max_pages * NKV * 4),
-                sel_buf: gpu.buffer_host(max_pages * 4),
-                summarized_to: Cell::new(0),
+                sel_buf: gpu.buffer_host(sel_slots * max_pages * 4),
+                summarized_to: (0..n_str).map(|_| Cell::new(0)).collect(),
                 disk_pages_read: Cell::new(0),
                 disk_pages_skipped: Cell::new(0),
             })

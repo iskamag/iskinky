@@ -421,8 +421,8 @@ mod tests {
         let mut cc = ChunkCache::new();
         let a: Vec<u32> = (0..256).map(|i| 1000 + i).collect();
         let b: Vec<u32> = (0..128).map(|i| 2000 + i).collect();
-        cc.chunks.push(NopeChunkEntry { tokens: a.clone(), full_pids: (10..18).collect(), last_used: 1 });
-        cc.chunks.push(NopeChunkEntry { tokens: b.clone(), full_pids: (20..24).collect(), last_used: 2 });
+        let id_a = cc.insert_gpu_chunk(a.clone(), (10..18).collect());
+        let id_b = cc.insert_gpu_chunk(b.clone(), (20..24).collect());
 
         // Prompt <= EXT -> None (no page sits outside the 1024-token SWA window).
         let mut short = b.clone();
@@ -435,7 +435,7 @@ mod tests {
         long.extend_from_slice(&a);
         long.extend((0..1024).map(|i| 3000 + i));
         let m = cc.match_nope_chunks(&long).expect("should match [B, A]");
-        assert_eq!(m.chunk_indices, vec![1, 0]);
+        assert_eq!(m.chunk_ids, vec![id_b, id_a]);
         assert_eq!(m.replay_start, 384);
     }
 
@@ -461,40 +461,30 @@ mod tests {
     }
 
     #[test]
-    fn chunk_cache_swap_remove_eviction_keeps_protected_entry_across_rebuilds() {
-        // Put the protected entry at the tail of `prefixes` (index 2). When index 0 is evicted via
-        // `swap_remove`, the protected entry moves to index 0. Re-finding the protected entry on
-        // every iteration (as `try_admit_fcfs` does) guarantees the second eviction removes the
-        // remaining unprotected entry instead of the moved protected entry.
+    fn chunk_cache_stable_id_eviction_keeps_protected_entry() {
         let mut cc = ChunkCache::new();
         let p0 = vec![10u32; 32];
         let p1 = vec![20u32; 32];
         let p_keep = vec![30u32; 32];
-        cc.prefixes.push(PrefixEntry {
-            tokens: p0, full_pids: vec![0], swa_pids: vec![(0, 0)],
-            cs_seam: Vec::new(), first_logits: None, parent_prompt_len: None, last_used: 1,
-        });
-        cc.prefixes.push(PrefixEntry {
-            tokens: p1, full_pids: vec![1], swa_pids: vec![(0, 1)],
-            cs_seam: Vec::new(), first_logits: None, parent_prompt_len: None, last_used: 2,
-        });
-        cc.prefixes.push(PrefixEntry {
-            tokens: p_keep.clone(), full_pids: vec![2], swa_pids: vec![(0, 2)],
-            cs_seam: Vec::new(), first_logits: Some((vec![1.0, 2.0], 0, 0)), parent_prompt_len: None, last_used: 3,
-        });
+        let _id0 = cc.insert_gpu_seam(p0, vec![0], vec![(0, 0)], Vec::new(), None, None);
+        let _id1 = cc.insert_gpu_seam(p1, vec![1], vec![(0, 1)], Vec::new(), None, None);
+        let id_keep = cc.insert_gpu_seam(
+            p_keep.clone(), vec![2], vec![(0, 2)], Vec::new(), Some((vec![1.0, 2.0], 0, 0)), None,
+        );
 
         let mut query = p_keep.clone();
         query.push(99);
         for _ in 0..2 {
             let pm = cc.find_prefix(&query, 0, 0).expect("protected entry must still match");
-            let victim = cc.pick_lru_evict(&[pm.0], &[], |_, _| 1).expect("unprotected victim");
-            assert!(!victim.0);
-            let removed = cc.prefixes.swap_remove(victim.1);
-            assert_ne!(removed.tokens, p_keep, "must never evict the protected tail entry after swap_remove");
+            assert_eq!(pm.0, id_keep);
+            let victim = cc.pick_lru_evict(&[pm.0], |_, _| 1).expect("unprotected victim");
+            assert_ne!(victim, id_keep, "must never evict the protected entry");
+            let removed = cc.entries.remove(&victim).unwrap();
+            assert_ne!(removed.tokens, p_keep);
         }
-        assert_eq!(cc.prefixes.len(), 1);
-        assert_eq!(cc.prefixes[0].tokens, p_keep);
-        assert!(cc.pick_lru_evict(&[0], &[], |_, _| 1).is_none());
+        assert_eq!(cc.entries.len(), 1);
+        assert_eq!(cc.get(id_keep).unwrap().tokens, p_keep);
+        assert!(cc.pick_lru_evict(&[id_keep], |_, _| 1).is_none());
     }
 
     #[test]
@@ -584,38 +574,38 @@ mod tests {
         let c2_toks: Vec<u32> = (0..32).map(|i| 2000 + i).collect();
         assert!(cc.insert_host_chunk(c1_toks.clone(), vec![vec![1u8; 472]], "".into(), false));
         assert!(cc.insert_host_chunk(c2_toks.clone(), vec![vec![2u8; 472]], "".into(), false));
-        assert_eq!(cc.host_chunks.len(), 3);
+        assert_eq!(cc.host_chunk_count, 3);
 
         // Insert a third unpinned chunk (600 B) -> must evict LRU unpinned `c1` (NOT pinned `doc.ikv`!).
         let c3_toks: Vec<u32> = (0..32).map(|i| 3000 + i).collect();
         assert!(cc.insert_host_chunk(c3_toks.clone(), vec![vec![3u8; 472]], "".into(), false));
         assert!(cc.host_used_bytes <= 2048);
-        assert!(cc.host_chunks.iter().any(|c| c.tokens == ikv_toks), "pinned .ikv must never be evicted by transient spill");
-        assert!(!cc.host_chunks.iter().any(|c| c.tokens == c1_toks), "LRU unpinned chunk should have been evicted");
-        assert!(cc.host_chunks.iter().any(|c| c.tokens == c2_toks));
-        assert!(cc.host_chunks.iter().any(|c| c.tokens == c3_toks));
+        assert!(cc.entries.values().any(|c| c.tokens == ikv_toks), "pinned .ikv must never be evicted by transient spill");
+        assert!(!cc.entries.values().any(|c| c.tokens == c1_toks), "LRU unpinned chunk should have been evicted");
+        assert!(cc.entries.values().any(|c| c.tokens == c2_toks));
+        assert!(cc.entries.values().any(|c| c.tokens == c3_toks));
     }
 
     #[test]
     fn cross_user_nope_span_matcher_finds_unaligned_and_multi_file_matches() {
         let mut cc = ChunkCache::new();
-        // User A's cached prefix has 47-token private system prompt + File X (256 tok) + suffix (128 tok).
+        // User A's cached entry has 47-token private system prompt + File X (256 tok) + suffix (128 tok).
         let file_x: Vec<u32> = (0..256).map(|i| 10_000 + i).collect();
         let file_y: Vec<u32> = (0..192).map(|i| 20_000 + i).collect();
         let mut user_a = (0..47).map(|i| 100 + i).collect::<Vec<u32>>();
         user_a.extend_from_slice(&file_x);
         user_a.extend((0..145).map(|i| 300 + i)); // total 448 = 14 * 32
-        cc.prefixes.push(PrefixEntry {
-            tokens: user_a,
-            full_pids: (0..14).collect(),
-            swa_pids: Vec::new(),
-            cs_seam: Vec::new(),
-            first_logits: None,
-            parent_prompt_len: None,
-            last_used: 1,
-        });
+        let id_a = cc.insert_gpu_seam(user_a, (0..14).collect(), Vec::new(), Vec::new(), None, None);
         // Mounted `.ikv` cartridge in Host RAM for File Y (192 tok = 6 * 32).
         cc.insert_host_chunk(file_y.clone(), vec![vec![0u8; 64]; 6], "file_y.ikv".into(), true);
+        let id_y = cc.entries.values().find(|e| e.tokens == file_y).unwrap().id;
+
+        // Also mount 1,000 unrelated `.ikv` chunks to verify O(prompt_len) inverted-index matching!
+        for k in 0..1000u32 {
+            let base = 500_000 + k * 128;
+            let toks: Vec<u32> = (0..128).map(|i| base + i).collect();
+            assert!(cc.insert_host_chunk(toks, vec![vec![0u8; 16]; 4], format!("doc_{k}.ikv"), true));
+        }
 
         // User B has a DIFFERENT 83-token private system prompt + File X (at unaligned offset 83!)
         // + 37-token glue + File Y (at unaligned offset 376!) + 1024-token trailing turn!
@@ -627,8 +617,8 @@ mod tests {
 
         let spans = cc.match_nope_spans(&user_b, 0, EXT);
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
-        assert_eq!(spans[0], StitchedSpan { src: NopeSourceRef::GpuPrefix(0), src_off: 47, dst_off: 83, len: 256 });
-        assert_eq!(spans[1], StitchedSpan { src: NopeSourceRef::HostChunk(0), src_off: 0, dst_off: 83 + 256 + 37, len: 192 });
+        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256 });
+        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192 });
     }
 
     #[test]

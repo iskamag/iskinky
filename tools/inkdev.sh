@@ -46,6 +46,7 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
 
 Benchmarking & debugging:
   bench [inkling-args...]     Run `inkling bench` (default: -m $MODEL -n 64 -c 2048 --effort none)
+  bench-std [args...]         Run standardized 5-point production benchmark (tools/bench_std.py)
   ab <binA> <binB> [--pairs N] [-- bench-args...]
                               Run N-pair (default 3) interleaved A/B benchmark and print paired deltas
   kmoepfq [args...]           Run `inkling kmoepfq`
@@ -351,6 +352,7 @@ main() {
     test) cmd_test "$@" ;;
     nobs-e2e) cmd_nobs_e2e "$@" ;;
     bench) cmd_bench "$@" ;;
+    bench-std) run_in_ink --gpu -- python3 tools/bench_std.py --bin "$TARGET_DIR/release/inkling" --model "$MODEL" "$@" ;;
     ab) cmd_ab "$@" ;;
     kmoepfq) cmd_kmoepfq "$@" ;;
     prof) cmd_prof "$@" ;;

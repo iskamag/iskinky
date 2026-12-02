@@ -199,7 +199,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                             if fs >= res_swa + need_swa && ff >= res_full + need_full {
                                 break true;
                             }
-                            if !engine.chunk_cache.evict_one_lru(eng, &[], &[]) {
+                            if !engine.chunk_cache.evict_one_lru(eng, &[]) {
                                 break false;
                             }
                         }

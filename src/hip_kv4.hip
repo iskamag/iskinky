@@ -1128,6 +1128,92 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     }
 }
 
+struct QuestSelectArgs {
+    uint total_pages, sink_pages, cand_start, n_cand, top_k, sel_off, pad0, pad1;
+};
+
+// Zero-sync GPU top-K page selector after `k_score_pages_quest` (bit-identical tie-breaking to CPU
+// `sparse::select_pages`, sorted ascending output). Supports `n_cand <= 4096` (up to 128K ctx).
+// Slot 5 = QuestSelectArgs, Slot 8 = SCORES[n_cand * NKV], Slot 9 = SEL (u32 array).
+// Grid = (1, 1, 1), block = 256.
+extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                     void * __b6, void * __b7, void * __b8, void * __b9) {
+    const QuestSelectArgs & a = *(const QuestSelectArgs *) __b5;
+    const float * SCORES = (const float *) __b8;
+    uint * SEL = (uint *) __b9 + a.sel_off;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5, lane = tid & 31u;
+
+    __shared__ float sc[4096];
+    __shared__ uchar picked[4096];
+    __shared__ float wv[8];
+    __shared__ uint wi[8];
+
+    const uint nc = min(a.n_cand, 4096u);
+    for (uint ci = tid; ci < nc; ci += 256u) {
+        float mx = -INFINITY;
+        const float * row = SCORES + (ulong) ci * NKV;
+        #pragma unroll
+        for (uint g = 0u; g < NKV; g++) mx = fmaxf(mx, row[g]);
+        sc[ci] = mx;
+        picked[ci] = 0u;
+    }
+    threadgroup_barrier(0);
+
+    const uint k_pick = min(a.top_k, nc);
+    for (uint k = 0u; k < k_pick; k++) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu;
+        for (uint ci = tid; ci < nc; ci += 256u) {
+            const float v = sc[ci];
+            if (v > bv || (v == bv && ci < bi)) {
+                bv = v;
+                bi = ci;
+            }
+        }
+        // Wave-32 argmax reduction (lowest index wins ties)
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const uint oi = (uint) simd_shuffle_xor((int) bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0u) {
+            wv[sg] = bv;
+            wi[sg] = bi;
+        }
+        threadgroup_barrier(0);
+        if (tid == 0u) {
+            float gv = wv[0];
+            uint gi = wi[0];
+            #pragma unroll
+            for (uint w = 1u; w < 8u; w++) {
+                if (wv[w] > gv || (wv[w] == gv && wi[w] < gi)) {
+                    gv = wv[w];
+                    gi = wi[w];
+                }
+            }
+            if (gi < nc) {
+                picked[gi] = 1u;
+                sc[gi] = -INFINITY;
+            }
+        }
+        threadgroup_barrier(0);
+    }
+
+    if (tid == 0u) {
+        uint out = 0u;
+        for (uint p = 0u; p < a.sink_pages; p++) SEL[out++] = p;
+        for (uint ci = 0u; ci < nc; ci++) {
+            if (picked[ci]) SEL[out++] = a.cand_start + ci;
+        }
+        for (uint p = a.cand_start + nc; p < a.total_pages; p++) SEL[out++] = p;
+    }
+}
+
 // ================================================================================================
 // 6. KV4 raw page copy (COW / prefix sharing), row relocation (SCR), and --loop-cd prefill backup.
 extern "C" __global__ void k_kv4_page_copy(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {

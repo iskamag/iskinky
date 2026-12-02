@@ -592,13 +592,7 @@ impl<'a> PagedBatchEngine<'a> {
         // Immediately release all SWA pages and stream state — only the full-attention pages stay pinned!
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
-        self.chunk_cache.clock += 1;
-        let clk = self.chunk_cache.clock;
-        self.chunk_cache.chunks.push(NopeChunkEntry {
-            tokens: tokens.to_vec(),
-            full_pids,
-            last_used: clk,
-        });
+        self.chunk_cache.insert_gpu_chunk(tokens.to_vec(), full_pids);
         Ok(())
     }
 
@@ -740,7 +734,7 @@ impl<'a> PagedBatchEngine<'a> {
             if fs >= need_swa && ff >= need_full {
                 return true;
             }
-            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+            if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
                 return false;
             }
             self.stats.prefix_evictions += 1;
@@ -1000,13 +994,13 @@ impl<'a> PagedBatchEngine<'a> {
             prefilling: self.active.iter().filter(|a| a.state == SeqState::Prefilling).count(),
             decoding: self.active.iter().filter(|a| a.state == SeqState::Decoding).count(),
             done: self.done.len(),
-            prefix_entries: self.chunk_cache.prefixes.len(),
+            prefix_entries: self.chunk_cache.gpu_seam_count,
             prefix_evictions: self.chunk_cache.evictions,
-            chunk_entries: self.chunk_cache.chunks.len(),
+            chunk_entries: self.chunk_cache.gpu_chunk_count,
             host_spills: self.chunk_cache.host_spills,
             host_promotions: self.chunk_cache.host_promotions,
-            host_prefix_entries: self.chunk_cache.host_prefixes.len(),
-            host_chunk_entries: self.chunk_cache.host_chunks.len(),
+            host_prefix_entries: self.chunk_cache.host_seam_count,
+            host_chunk_entries: self.chunk_cache.host_chunk_count,
             host_cache_bytes: self.chunk_cache.host_used_bytes,
             mounted_ikv: self.chunk_cache.mounted_ikv,
             free_swa_pages: free_swa,
@@ -1043,7 +1037,7 @@ impl<'a> PagedBatchEngine<'a> {
     /// 8 queued) that ALREADY matches a GPU-resident prefix so we reuse its hot VRAM pages before
     /// eviction spills them. Does NOT mutate `skips` until admission actually succeeds.
     pub(super) fn pick_next_queue_index(&self, cd_bits: u32, cd_pass: usize) -> usize {
-        if !self.prefix_sharing || self.queue.len() <= 1 || self.chunk_cache.prefixes.is_empty() {
+        if !self.prefix_sharing || self.queue.len() <= 1 || self.chunk_cache.gpu_seam_count == 0 {
             return 0;
         }
         if self.queue[0].skips >= 2 {
@@ -1055,8 +1049,8 @@ impl<'a> PagedBatchEngine<'a> {
         let scan = self.queue.len().min(8);
         let mut best: Option<(usize, usize)> = None; // (q_idx, match_len)
         for qi in 1..scan {
-            if let Some((pidx, _)) = self.chunk_cache.find_prefix(self.queue[qi].cache_keys(), cd_bits, cd_pass) {
-                let mlen = self.chunk_cache.prefixes[pidx].tokens.len();
+            if let Some((pid, _)) = self.chunk_cache.find_prefix(self.queue[qi].cache_keys(), cd_bits, cd_pass) {
+                let mlen = self.chunk_cache.get(pid).unwrap().tokens.len();
                 if best.map_or(true, |(_, bl)| mlen > bl) {
                     best = Some((qi, mlen));
                 }
@@ -1066,25 +1060,22 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// Check if queued request `q_idx` fits in the paged pool (evicting unprotected LRU cache
-    /// entries to Host RAM if needed). Accounts accurately for prefix sharing, Host-RAM prefix
+    /// entries to Host RAM if needed). Accounts accurately for seam sharing, Host-RAM seam
     /// promotion, SWA re-allocation after NoPE stitching, and 2-page streaming reloc scratch.
     pub(super) fn try_fit_queued(&mut self, q_idx: usize, cd_bits: u32, cd_pass: usize) -> bool {
         loop {
-            // Recompute cache matches & credits on EVERY iteration so `swap_remove` during eviction
-            // never leaves protected indices or shared-page credits stale.
             let head = &self.queue[q_idx];
             let keys = head.cache_keys();
             let pm_any = if self.prefix_sharing && !keys.is_empty() {
                 self.chunk_cache.find_prefix_any_tier(keys, cd_bits, cd_pass)
             } else { None };
-            let pm_gpu = pm_any.and_then(|(on_host, idx, exact)| if !on_host { Some((idx, exact)) } else { None });
+            let pm_gpu = pm_any.and_then(|(on_host, id, exact)| if !on_host { Some((id, exact)) } else { None });
             let cm = if pm_any.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_chunks(keys)
             } else { None };
             let is_exact = pm_any.is_some_and(|(_, _, exact)| exact);
             let p0 = match pm_any {
-                Some((false, idx, _)) => self.chunk_cache.prefixes[idx].tokens.len(),
-                Some((true, idx, _)) => self.chunk_cache.host_prefixes[idx].tokens.len(),
+                Some((_, id, _)) => self.chunk_cache.get(id).unwrap().tokens.len(),
                 None => 0,
             };
             let spans = if !is_exact && cm.is_none() && self.chunk_reuse {
@@ -1093,31 +1084,32 @@ impl<'a> PagedBatchEngine<'a> {
                 Vec::new()
             };
 
-            let (shared_swa, shared_full, cow_tail) = if let Some((idx, _)) = pm_gpu {
-                let e = &self.chunk_cache.prefixes[idx];
-                // If stitching runs after a GPU prefix, `attach_stitched_prompt` clears SWA and
-                // allocates a fresh SWA window while `prefixes[idx]` still pins the old SWA pages.
-                let s_swa = if spans.is_empty() { e.swa_pids.len() } else { 0 };
-                (s_swa, e.full_pids.len(), e.tokens.len() % KV_BLK != 0)
+            let (shared_swa, shared_full, cow_tail) = if let Some((id, _)) = pm_gpu {
+                let e = self.chunk_cache.get(id).unwrap();
+                let (full_pids, seam) = e.gpu_pids().unwrap();
+                let s_swa = if spans.is_empty() { seam.map_or(0, |s| s.swa_pids.len()) } else { 0 };
+                (s_swa, full_pids.len(), e.tokens.len() % KV_BLK != 0)
             } else if let Some(ref nm) = cm {
                 (0, nm.replay_start / KV_BLK, false)
             } else {
-                let cow = pm_any.map_or(false, |(on_host, idx, _)| {
-                    on_host && self.chunk_cache.host_prefixes[idx].tokens.len() % KV_BLK != 0
+                let cow = pm_any.map_or(false, |(on_host, id, _)| {
+                    on_host && self.chunk_cache.get(id).unwrap().tokens.len() % KV_BLK != 0
                 });
                 (0, 0, cow)
             };
 
             // Extra transient headroom:
-            // - Host prefix + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
+            // - Host seam + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
             //   `ChunkCache` BEFORE `attach_stitched_prompt` allocates a fresh SWA window.
             // - Unaligned Host span: streaming `gpu_reloc_paged_rows` needs 2 temporary full pages.
             let extra_swa = match pm_any {
-                Some((true, hidx, _)) if !spans.is_empty() => self.chunk_cache.host_prefixes[hidx].swa_pages.len(),
+                Some((true, hid, _)) if !spans.is_empty() => {
+                    self.chunk_cache.get(hid).and_then(|e| e.host_pages()).and_then(|(_, s)| s).map_or(0, |s| s.swa_pages.len())
+                }
                 _ => 0,
             };
             let need_host_reloc_tmp = spans.iter().any(|sp| {
-                !sp.src.is_gpu() && !(sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0)
+                !sp.src_is_gpu && !(sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0)
             });
             let extra_full = if need_host_reloc_tmp { 2 } else { 0 };
 
@@ -1147,21 +1139,18 @@ impl<'a> PagedBatchEngine<'a> {
             }
 
             // Protect every GPU cache entry referenced by this candidate before LRU eviction!
-            let mut skip_p: Vec<usize> = Vec::new();
-            let mut skip_c: Vec<usize> = Vec::new();
-            if let Some((idx, _)) = pm_gpu { skip_p.push(idx); }
-            if let Some(ref nm) = cm { skip_c.extend_from_slice(&nm.chunk_indices); }
+            let mut skip_ids: Vec<CacheId> = Vec::new();
+            if let Some((id, _)) = pm_gpu { skip_ids.push(id); }
+            if let Some(ref nm) = cm { skip_ids.extend_from_slice(&nm.chunk_ids); }
             for sp in &spans {
-                match sp.src {
-                    NopeSourceRef::GpuPrefix(i) if !skip_p.contains(&i) => skip_p.push(i),
-                    NopeSourceRef::GpuChunk(i) if !skip_c.contains(&i) => skip_c.push(i),
-                    _ => {}
+                if sp.src_is_gpu && !skip_ids.contains(&sp.src_id) {
+                    skip_ids.push(sp.src_id);
                 }
             }
-            if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &skip_c) {
+            if !self.chunk_cache.evict_one_lru(self.eng, &skip_ids) {
                 // Never deadlock protecting a cache entry whose own GPU pages block admission
                 // (spilling it to Host RAM frees its VRAM while keeping its KV reusable!).
-                if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+                if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
                     return false;
                 }
             }
@@ -1216,20 +1205,20 @@ impl<'a> PagedBatchEngine<'a> {
             let pm_any = if self.prefix_sharing && !q.cache_keys().is_empty() {
                 self.chunk_cache.find_prefix_any_tier(q.cache_keys(), cd_bits, cd_pass)
             } else { None };
-            // If the best prefix hit sits in Host RAM, promote it straight back into GPU VRAM!
+            // If the best seam hit sits in Host RAM, promote it straight back into GPU VRAM!
             // `try_fit_queued` already guaranteed enough free GPU pages for promotion.
-            let pm2: Option<(usize, bool)> = match pm_any {
-                Some((false, idx, exact)) => Some((idx, exact)),
-                Some((true, hidx, exact)) => {
-                    let gidx = self.chunk_cache.promote_host_prefix(self.eng, hidx);
-                    Some((gidx, exact))
+            let pm2: Option<(CacheId, bool)> = match pm_any {
+                Some((false, id, exact)) => Some((id, exact)),
+                Some((true, hid, exact)) => {
+                    let gid = self.chunk_cache.promote_host_prefix(self.eng, hid);
+                    Some((gid, exact))
                 }
                 None => None,
             };
 
             // Fast path: exact full-prompt hit jumps straight to Decoding!
-            if let Some((idx, true)) = pm2 {
-                self.attach_cached_prefix(q, slot, idx, true, ev);
+            if let Some((id, true)) = pm2 {
+                self.attach_cached_prefix(q, slot, id, true, ev);
                 self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
                 continue;
             }
@@ -1245,21 +1234,21 @@ impl<'a> PagedBatchEngine<'a> {
             }
 
             // General cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching:
-            // works with OR without a preceding prefix hit `P0`, across GPU + Host RAM!
-            let p0 = pm2.map_or(0, |(idx, _)| self.chunk_cache.prefixes[idx].tokens.len());
+            // works with OR without a preceding seam hit `P0`, across GPU + Host RAM!
+            let p0 = pm2.map_or(0, |(id, _)| self.chunk_cache.get(id).unwrap().tokens.len());
             let spans = if self.chunk_reuse {
                 self.chunk_cache.match_nope_spans(q.cache_keys(), p0, self.chunk_swa_replay)
             } else {
                 Vec::new()
             };
             if !spans.is_empty() {
-                self.attach_stitched_prompt(q, slot, pm2.map(|(idx, _)| idx), spans);
+                self.attach_stitched_prompt(q, slot, pm2.map(|(id, _)| id), spans);
                 self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
                 continue;
             }
 
-            if let Some((idx, false)) = pm2 {
-                self.attach_cached_prefix(q, slot, idx, false, ev);
+            if let Some((id, false)) = pm2 {
+                self.attach_cached_prefix(q, slot, id, false, ev);
             } else {
                 self.eng.set_tokens_on(slot, 0, &q.req.prompt);
                 let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
@@ -1299,13 +1288,13 @@ impl<'a> PagedBatchEngine<'a> {
         &mut self,
         q: QueuedReq,
         slot: usize,
-        prefix_idx: Option<usize>,
+        prefix_id: Option<CacheId>,
         spans: Vec<StitchedSpan>,
     ) {
         self.eng.assert_nope("cross-user NoPE chunk stitching");
         let t0 = Instant::now();
 
-        // Pre-resolve every span BEFORE mutating any GPU/cache state so indices cannot be invalidated.
+        // Pre-resolve every span BEFORE mutating any GPU/cache state so IDs stay consistent.
         enum ResolvedSrc {
             GpuPids(Vec<u32>),
             HostPages(Vec<Vec<u8>>),
@@ -1323,26 +1312,16 @@ impl<'a> PagedBatchEngine<'a> {
             let src_p0 = sp.src_off / KV_BLK;
             let src_p1 = (sp.src_off + sp.len).div_ceil(KV_BLK);
             let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
-            let src = match sp.src {
-                NopeSourceRef::GpuChunk(i) => {
-                    self.chunk_cache.touch_chunk(i);
-                    let pids = self.chunk_cache.chunks[i].full_pids[src_p0..src_p1].to_vec();
+            self.chunk_cache.touch(sp.src_id);
+            let e = self.chunk_cache.get(sp.src_id).expect("stitched span source missing");
+            let src = match &e.tier {
+                CacheTier::Gpu { full_pids, .. } => {
+                    let pids = full_pids[src_p0..src_p1].to_vec();
                     pinned_gpu_pids.extend_from_slice(&pids);
                     ResolvedSrc::GpuPids(pids)
                 }
-                NopeSourceRef::GpuPrefix(i) => {
-                    self.chunk_cache.touch_prefix(i);
-                    let pids = self.chunk_cache.prefixes[i].full_pids[src_p0..src_p1].to_vec();
-                    pinned_gpu_pids.extend_from_slice(&pids);
-                    ResolvedSrc::GpuPids(pids)
-                }
-                NopeSourceRef::HostChunk(i) => {
-                    self.chunk_cache.touch_host_chunk(i);
-                    ResolvedSrc::HostPages(self.chunk_cache.host_chunks[i].full_pages[src_p0..src_p1].to_vec())
-                }
-                NopeSourceRef::HostPrefix(i) => {
-                    self.chunk_cache.touch_host_prefix(i);
-                    ResolvedSrc::HostPages(self.chunk_cache.host_prefixes[i].full_pages[src_p0..src_p1].to_vec())
+                CacheTier::Host { full_pages, .. } => {
+                    ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec())
                 }
             };
             resolved.push(ResolvedSpan {
@@ -1362,11 +1341,13 @@ impl<'a> PagedBatchEngine<'a> {
         }
 
         let mut p0 = 0usize;
-        if let Some(pidx) = prefix_idx {
-            self.chunk_cache.touch_prefix(pidx);
+        if let Some(pid) = prefix_id {
+            self.chunk_cache.touch(pid);
             let (plen, full_pids, swa_pids, cs_seam) = {
-                let e = &self.chunk_cache.prefixes[pidx];
-                (e.tokens.len(), e.full_pids.clone(), e.swa_pids.clone(), e.cs_seam.clone())
+                let e = self.chunk_cache.get(pid).expect("seam entry missing");
+                let (fp, seam) = e.gpu_pids().expect("seam entry must be GPU-resident");
+                let s = seam.expect("seam entry must carry GpuSeam");
+                (e.tokens.len(), fp.to_vec(), s.swa_pids.clone(), s.cs_seam.clone())
             };
             {
                 let mut pg = self.eng.paged.borrow_mut();
@@ -1640,9 +1621,10 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.assert_nope("NoPE chunk reuse");
         let n_reuse_pages = nm.replay_start / KV_BLK;
         let mut full_pids = Vec::with_capacity(n_reuse_pages);
-        for &ci in &nm.chunk_indices {
-            self.chunk_cache.touch_chunk(ci);
-            for &pid in &self.chunk_cache.chunks[ci].full_pids {
+        for &cid in &nm.chunk_ids {
+            self.chunk_cache.touch(cid);
+            let (pids, _) = self.chunk_cache.get(cid).unwrap().gpu_pids().unwrap();
+            for &pid in pids {
                 if full_pids.len() < n_reuse_pages {
                     full_pids.push(pid);
                 }
@@ -1678,17 +1660,19 @@ impl<'a> PagedBatchEngine<'a> {
         });
     }
 
-    pub(super) fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_idx: usize, exact: bool, ev: &mut StepEvent) {
+    pub(super) fn attach_cached_prefix(&mut self, q: QueuedReq, slot: usize, cache_id: CacheId, exact: bool, ev: &mut StepEvent) {
         self.eng.assert_nope("prefix cache reuse");
-        self.chunk_cache.touch_prefix(cache_idx);
+        self.chunk_cache.touch(cache_id);
         let (plen, full_pids, swa_pids, cs_seam, first_logits) = {
-            let e = &self.chunk_cache.prefixes[cache_idx];
+            let e = self.chunk_cache.get(cache_id).expect("cached seam entry missing");
+            let (fp, seam) = e.gpu_pids().expect("cached seam entry must be GPU-resident");
+            let s = seam.expect("cached seam entry must carry GpuSeam");
             (
                 e.tokens.len(),
-                e.full_pids.clone(),
-                e.swa_pids.clone(),
-                e.cs_seam.clone(),
-                if exact { e.first_logits.as_ref().map(|x| x.0.clone()) } else { None },
+                fp.to_vec(),
+                s.swa_pids.clone(),
+                s.cs_seam.clone(),
+                if exact { s.first_logits.as_ref().map(|x| x.0.clone()) } else { None },
             )
         };
         {
@@ -1833,17 +1817,14 @@ impl<'a> PagedBatchEngine<'a> {
             (fp, sp)
         };
         let cs_seam = self.eng.snapshot_stream_cs(slot);
-        self.chunk_cache.clock += 1;
-        let clk = self.chunk_cache.clock;
-        self.chunk_cache.prefixes.push(PrefixEntry {
-            tokens: tokens.to_vec(),
+        self.chunk_cache.insert_gpu_seam(
+            tokens.to_vec(),
             full_pids,
             swa_pids,
             cs_seam,
             first_logits,
             parent_prompt_len,
-            last_used: clk,
-        });
+        );
     }
 
     /// Detect if a prefilling sequence at `n_past == 0` shares an uncached page-aligned prefix
@@ -2000,7 +1981,7 @@ impl<'a> PagedBatchEngine<'a> {
                     break;
                 }
             }
-            if !self.chunk_cache.evict_one_lru(&self.eng, &[], &[]) {
+            if !self.chunk_cache.evict_one_lru(&self.eng, &[]) {
                 break;
             }
         }
@@ -2198,7 +2179,7 @@ impl<'a> PagedBatchEngine<'a> {
             if free_swa >= need_swa && free_full >= need_full {
                 break;
             }
-            if !self.chunk_cache.evict_one_lru(self.eng, &[], &[]) {
+            if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
                 break;
             }
             self.stats.prefix_evictions += 1;
@@ -2238,11 +2219,11 @@ impl<'a> PagedBatchEngine<'a> {
                             (p.free_pages(0), p.free_pages(1))
                         };
                         if fs >= 2 && ff >= 2 { break; }
-                        let skip_p: Vec<usize> = self.chunk_cache.prefixes.iter().enumerate()
-                            .filter(|(_, e)| e.tokens.as_slice() == self.active[ai].cache_keys())
-                            .map(|(i, _)| i)
+                        let skip_ids: Vec<CacheId> = self.chunk_cache.entries.values()
+                            .filter(|e| e.is_gpu() && e.has_seam() && e.tokens.as_slice() == self.active[ai].cache_keys())
+                            .map(|e| e.id)
                             .collect();
-                        if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &[]) {
+                        if !self.chunk_cache.evict_one_lru(self.eng, &skip_ids) {
                             break;
                         }
                         self.stats.prefix_evictions += 1;
@@ -2614,11 +2595,11 @@ impl<'a> PagedBatchEngine<'a> {
                 (p.free_pages(0), p.free_pages(1))
             };
             if fs >= need_pg && ff >= need_pg { break; }
-            let skip_p: Vec<usize> = self.chunk_cache.prefixes.iter().enumerate()
-                .filter(|(_, e)| dec_idx.iter().any(|&ai| e.tokens.as_slice() == self.active[ai].cache_keys()))
-                .map(|(i, _)| i)
+            let skip_ids: Vec<CacheId> = self.chunk_cache.entries.values()
+                .filter(|e| e.is_gpu() && e.has_seam() && dec_idx.iter().any(|&ai| e.tokens.as_slice() == self.active[ai].cache_keys()))
+                .map(|e| e.id)
                 .collect();
-            if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &[]) {
+            if !self.chunk_cache.evict_one_lru(self.eng, &skip_ids) {
                 return None;
             }
             self.stats.prefix_evictions += 1;
@@ -2634,7 +2615,7 @@ impl<'a> PagedBatchEngine<'a> {
             let rem_ctx = self.eng.max_ctx.saturating_sub(a.n_past + 2);
             let md = rem_gen.saturating_sub(1).min(rem_ctx);
             if md >= 1 && !a.output.is_empty() {
-                let can_sam = (a.sample.temp <= 0.0 && self.propose_sam(ai, 8, 1).is_some())
+                let can_sam = self.propose_sam(ai, 8, 1).is_some()
                     || (self.spec.max_draft > 0 && self.propose_sam(ai, self.spec.min_ngram, 1).is_some());
                 let can_ds = self.eng.dspark_is_synced(a.slot, a.n_past);
                 if can_sam || can_ds {

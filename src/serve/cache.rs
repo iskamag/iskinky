@@ -1,10 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::engine::{Engine, EXT};
 use crate::paged::KV_BLK;
 
 // ============================================================================
-// Phase 3d ChunkCache (exact-prefix + position-free NoPE full-slot chunks)
+// Unified Content-Addressed NoPE KV Map (GPU VRAM <-> Host RAM / .ikv)
+//
+// Inkling-2-Mini's 8 full-attention layers are 100% NoPE (position-free), so
+// every cached KV sequence — mounted `.ikv` cartridges, position-free chunks,
+// and exact-prefix continuations — lives in ONE unified content-addressed map
+// (`entries: HashMap<CacheId, CacheEntry>`) with O(1) inverted-index lookup.
+// An exact prefix is merely the special case of a cached NoPE entry carrying
+// an optional trailing SWA + 3-tap conv seam (`seam: Some(...)`).
 // ============================================================================
 
 /// Compute the page-aligned bounded SWA replay start position for NoPE chunk reuse.
@@ -21,6 +28,8 @@ pub const DEFAULT_HOST_CACHE_MIB: usize = 6144;
 pub(super) const MIN_STITCH_LEN: usize = 2 * KV_BLK;
 pub(super) const STITCH_ANCHOR: usize = 16;
 
+pub(super) type CacheId = u64;
+
 pub(super) fn default_host_cache_bytes() -> usize {
     let mib = std::env::var("INK_HOST_CACHE_MIB")
         .ok()
@@ -29,9 +38,9 @@ pub(super) fn default_host_cache_bytes() -> usize {
     mib.saturating_mul(1 << 20)
 }
 
-pub(super) struct PrefixEntry {
-    pub(super) tokens: Vec<u32>,
-    pub(super) full_pids: Vec<u32>,
+/// Trailing SWA window + 3-tap conv seam + optional exact-hit logits attached to a GPU NoPE entry
+/// when it begins at position 0 and supports zero-replay continuation.
+pub(super) struct GpuSeam {
     pub(super) swa_pids: Vec<(usize, u32)>,
     pub(super) cs_seam: Vec<u8>,
     /// Cached final-token logits + (loop_cd_bits, loop_cd_pass) for exact full-prompt hits.
@@ -39,61 +48,85 @@ pub(super) struct PrefixEntry {
     /// Set to `Some(prompt.len())` for decode-end captures (`prompt + output`) so Host-RAM spill
     /// can safely replace only its own superseded `prompt` entry without touching shared system prompts.
     pub(super) parent_prompt_len: Option<usize>,
-    pub(super) last_used: u64,
 }
 
-/// Host-RAM spilled exact-prefix entry (raw page bytes across all slots, lossless for fp16/kv8/kv4).
-pub(super) struct HostPrefixEntry {
-    pub(super) tokens: Vec<u32>,
-    pub(super) full_pages: Vec<Vec<u8>>,
+/// Host-RAM spilled counterpart of `GpuSeam`.
+pub(super) struct HostSeam {
     pub(super) swa_pages: Vec<(usize, Vec<u8>)>,
     pub(super) cs_seam: Vec<u8>,
     pub(super) first_logits: Option<(Vec<f32>, u32, usize)>,
     pub(super) parent_prompt_len: Option<usize>,
-    pub(super) bytes: usize,
+}
+
+/// Storage tier of a unified NoPE KV entry (either GPU-pinned `pid`s or Host-RAM raw page bytes).
+pub(super) enum CacheTier {
+    Gpu {
+        full_pids: Vec<u32>,
+        seam: Option<GpuSeam>,
+    },
+    Host {
+        full_pages: Vec<Vec<u8>>,
+        seam: Option<HostSeam>,
+        bytes: usize,
+        pinned: bool,
+        #[allow(dead_code)]
+        label: String,
+    },
+}
+
+/// One unified cached NoPE KV entry (position-free full-attention pages, optionally with a
+/// position-0 continuation seam).
+pub(super) struct CacheEntry {
+    pub(super) id: CacheId,
+    pub(super) tokens: Vec<u32>,
+    pub(super) tier: CacheTier,
     pub(super) last_used: u64,
 }
 
-/// Position-independent NoPE chunk entry: pins ONLY the 8 full-attention pages (zero SWA pages).
-pub(super) struct NopeChunkEntry {
-    pub(super) tokens: Vec<u32>,
-    pub(super) full_pids: Vec<u32>,
-    pub(super) last_used: u64,
-}
+impl CacheEntry {
+    pub(super) fn is_gpu(&self) -> bool {
+        matches!(self.tier, CacheTier::Gpu { .. })
+    }
 
-/// Host-RAM NoPE chunk or mounted `.ikv` cartridge (zero GPU VRAM until hit!).
-pub(super) struct HostNopeChunkEntry {
-    pub(super) tokens: Vec<u32>,
-    pub(super) full_pages: Vec<Vec<u8>>,
-    pub(super) bytes: usize,
-    pub(super) last_used: u64,
-    pub(super) pinned: bool,
-    #[allow(dead_code)]
-    pub(super) label: String,
+    pub(super) fn has_seam(&self) -> bool {
+        match &self.tier {
+            CacheTier::Gpu { seam, .. } => seam.is_some(),
+            CacheTier::Host { seam, .. } => seam.is_some(),
+        }
+    }
+
+    pub(super) fn first_logits_meta(&self) -> Option<(u32, usize)> {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => s.first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
+            CacheTier::Host { seam: Some(s), .. } => s.first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn gpu_pids(&self) -> Option<(&[u32], Option<&GpuSeam>)> {
+        match &self.tier {
+            CacheTier::Gpu { full_pids, seam } => Some((full_pids.as_slice(), seam.as_ref())),
+            CacheTier::Host { .. } => None,
+        }
+    }
+
+    pub(super) fn host_pages(&self) -> Option<(&[Vec<u8>], Option<&HostSeam>)> {
+        match &self.tier {
+            CacheTier::Host { full_pages, seam, .. } => Some((full_pages.as_slice(), seam.as_ref())),
+            CacheTier::Gpu { .. } => None,
+        }
+    }
 }
 
 pub(super) struct NopeChunkMatch {
-    pub(super) chunk_indices: Vec<usize>,
+    pub(super) chunk_ids: Vec<CacheId>,
     pub(super) replay_start: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NopeSourceRef {
-    GpuChunk(usize),
-    HostChunk(usize),
-    GpuPrefix(usize),
-    HostPrefix(usize),
-}
-
-impl NopeSourceRef {
-    pub(super) fn is_gpu(self) -> bool {
-        matches!(self, NopeSourceRef::GpuChunk(_) | NopeSourceRef::GpuPrefix(_))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct StitchedSpan {
-    pub(super) src: NopeSourceRef,
+    pub(super) src_id: CacheId,
+    pub(super) src_is_gpu: bool,
     pub(super) src_off: usize,
     pub(super) dst_off: usize,
     pub(super) len: usize,
@@ -107,16 +140,39 @@ pub(super) fn rolling_hash_init(toks: &[u32]) -> u64 {
     h
 }
 
+/// FNV-1a 64-bit hash over a full token sequence (with length mixed in).
+fn hash_tokens_full(toks: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (toks.len() as u64);
+    for &t in toks {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub(super) struct ChunkCache {
-    pub(super) prefixes: Vec<PrefixEntry>,
-    pub(super) chunks: Vec<NopeChunkEntry>,
-    pub(super) host_prefixes: Vec<HostPrefixEntry>,
-    pub(super) host_chunks: Vec<HostNopeChunkEntry>,
+    pub(super) entries: HashMap<CacheId, CacheEntry>,
+    /// Inverted index: 16-token rolling anchor hash -> `Vec<(entry_id, src_offset)>` across all
+    /// complete 32-token blocks of every GPU & Host entry (O(prompt_len) span matching!).
+    anchor_index: HashMap<u64, Vec<(CacheId, usize)>>,
+    /// Exact full-sequence token hash -> entry IDs (O(1) dedup & parent lookup).
+    exact_index: HashMap<u64, Vec<CacheId>>,
+    /// Opening 16-token rolling hash -> entry IDs with `tokens.len() >= STITCH_ANCHOR`.
+    head_index: HashMap<u64, Vec<CacheId>>,
+    /// Rare short entries (`tokens.len() < STITCH_ANCHOR`) for prefix/seam lookup.
+    short_ids: Vec<CacheId>,
+
+    pub(super) gpu_seam_count: usize,
+    pub(super) gpu_chunk_count: usize,
+    pub(super) host_seam_count: usize,
+    pub(super) host_chunk_count: usize,
+
     pub(super) host_budget_bytes: usize,
     pub(super) host_used_bytes: usize,
     pub(super) host_spills: usize,
     pub(super) host_promotions: usize,
     pub(super) mounted_ikv: usize,
+    pub(super) next_id: CacheId,
     pub(super) clock: u64,
     pub(super) evictions: usize,
 }
@@ -124,26 +180,187 @@ pub(super) struct ChunkCache {
 impl ChunkCache {
     pub(super) fn new() -> ChunkCache {
         ChunkCache {
-            prefixes: Vec::new(),
-            chunks: Vec::new(),
-            host_prefixes: Vec::new(),
-            host_chunks: Vec::new(),
+            entries: HashMap::new(),
+            anchor_index: HashMap::new(),
+            exact_index: HashMap::new(),
+            head_index: HashMap::new(),
+            short_ids: Vec::new(),
+            gpu_seam_count: 0,
+            gpu_chunk_count: 0,
+            host_seam_count: 0,
+            host_chunk_count: 0,
             host_budget_bytes: default_host_cache_bytes(),
             host_used_bytes: 0,
             host_spills: 0,
             host_promotions: 0,
             mounted_ikv: 0,
+            next_id: 1,
             clock: 0,
             evictions: 0,
         }
     }
 
+    pub(super) fn get(&self, id: CacheId) -> Option<&CacheEntry> {
+        self.entries.get(&id)
+    }
+
+    fn adjust_counts(&mut self, tier: &CacheTier, delta: isize) {
+        let upd = |c: &mut usize, d: isize| {
+            if d > 0 {
+                *c += d as usize;
+            } else {
+                *c = c.saturating_sub((-d) as usize);
+            }
+        };
+        match tier {
+            CacheTier::Gpu { seam: Some(_), .. } => upd(&mut self.gpu_seam_count, delta),
+            CacheTier::Gpu { seam: None, .. } => upd(&mut self.gpu_chunk_count, delta),
+            CacheTier::Host { seam: Some(_), .. } => upd(&mut self.host_seam_count, delta),
+            CacheTier::Host { seam: None, .. } => upd(&mut self.host_chunk_count, delta),
+        }
+    }
+
+    fn index_entry(&mut self, id: CacheId, tokens: &[u32]) {
+        // 1. Exact full-sequence hash
+        let eh = hash_tokens_full(tokens);
+        self.exact_index.entry(eh).or_default().push(id);
+
+        // 2. Opening 16-token head index (for O(1) prefix-seam and contiguous-chunk lookup)
+        if tokens.len() >= STITCH_ANCHOR {
+            let hh = rolling_hash_init(&tokens[..STITCH_ANCHOR]);
+            self.head_index.entry(hh).or_default().push(id);
+        } else {
+            self.short_ids.push(id);
+        }
+
+        // 3. Inverted 16-token stride anchor index across complete 32-token full-attention blocks
+        let slen = (tokens.len() / KV_BLK) * KV_BLK;
+        if slen >= MIN_STITCH_LEN {
+            let mut s = 0usize;
+            while s + STITCH_ANCHOR <= slen {
+                let ah = rolling_hash_init(&tokens[s..s + STITCH_ANCHOR]);
+                let bucket = self.anchor_index.entry(ah).or_default();
+                if bucket.len() < 64 {
+                    bucket.push((id, s));
+                }
+                s += STITCH_ANCHOR;
+            }
+        }
+    }
+
+    fn unindex_entry(&mut self, id: CacheId, tokens: &[u32]) {
+        let eh = hash_tokens_full(tokens);
+        if let Some(v) = self.exact_index.get_mut(&eh) {
+            v.retain(|&x| x != id);
+            if v.is_empty() {
+                self.exact_index.remove(&eh);
+            }
+        }
+        if tokens.len() >= STITCH_ANCHOR {
+            let hh = rolling_hash_init(&tokens[..STITCH_ANCHOR]);
+            if let Some(v) = self.head_index.get_mut(&hh) {
+                v.retain(|&x| x != id);
+                if v.is_empty() {
+                    self.head_index.remove(&hh);
+                }
+            }
+        } else {
+            self.short_ids.retain(|&x| x != id);
+        }
+        let slen = (tokens.len() / KV_BLK) * KV_BLK;
+        if slen >= MIN_STITCH_LEN {
+            let mut s = 0usize;
+            while s + STITCH_ANCHOR <= slen {
+                let ah = rolling_hash_init(&tokens[s..s + STITCH_ANCHOR]);
+                if let Some(v) = self.anchor_index.get_mut(&ah) {
+                    v.retain(|&(eid, _)| eid != id);
+                    if v.is_empty() {
+                        self.anchor_index.remove(&ah);
+                    }
+                }
+                s += STITCH_ANCHOR;
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, tokens: Vec<u32>, tier: CacheTier, last_used: u64) -> CacheId {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.adjust_counts(&tier, 1);
+        self.index_entry(id, &tokens);
+        self.entries.insert(id, CacheEntry { id, tokens, tier, last_used });
+        id
+    }
+
+    fn remove_entry(&mut self, id: CacheId) -> Option<CacheEntry> {
+        let e = self.entries.remove(&id)?;
+        self.adjust_counts(&e.tier, -1);
+        self.unindex_entry(id, &e.tokens);
+        Some(e)
+    }
+
+    /// Insert a GPU-resident position-free NoPE chunk (no trailing SWA seam).
+    pub(super) fn insert_gpu_chunk(&mut self, tokens: Vec<u32>, full_pids: Vec<u32>) -> CacheId {
+        self.clock += 1;
+        let clk = self.clock;
+        self.insert_entry(tokens, CacheTier::Gpu { full_pids, seam: None }, clk)
+    }
+
+    /// Insert a GPU-resident NoPE entry with a position-0 continuation seam (prefix special case).
+    pub(super) fn insert_gpu_seam(
+        &mut self,
+        tokens: Vec<u32>,
+        full_pids: Vec<u32>,
+        swa_pids: Vec<(usize, u32)>,
+        cs_seam: Vec<u8>,
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        parent_prompt_len: Option<usize>,
+    ) -> CacheId {
+        self.clock += 1;
+        let clk = self.clock;
+        self.insert_entry(
+            tokens,
+            CacheTier::Gpu {
+                full_pids,
+                seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, parent_prompt_len }),
+            },
+            clk,
+        )
+    }
+
+    /// O(1) lookup of an exact token sequence matching a predicate.
+    fn find_exact_id<F>(&self, tokens: &[u32], mut pred: F) -> Option<CacheId>
+    where
+        F: FnMut(&CacheEntry) -> bool,
+    {
+        let eh = hash_tokens_full(tokens);
+        let ids = self.exact_index.get(&eh)?;
+        for &id in ids {
+            if let Some(e) = self.entries.get(&id) {
+                if e.tokens.as_slice() == tokens && pred(e) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn set_host_budget_bytes(&mut self, budget: usize) {
         self.host_budget_bytes = budget;
         if budget == 0 {
-            self.host_prefixes.clear();
-            self.host_chunks.retain(|c| c.pinned);
-            self.host_used_bytes = self.host_chunks.iter().map(|c| c.bytes).sum();
+            let unpinned_host: Vec<CacheId> = self
+                .entries
+                .values()
+                .filter(|e| matches!(e.tier, CacheTier::Host { pinned: false, .. }))
+                .map(|e| e.id)
+                .collect();
+            for id in unpinned_host {
+                if let Some(e) = self.remove_entry(id) {
+                    if let CacheTier::Host { bytes, .. } = e.tier {
+                        self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
+                    }
+                }
+            }
         } else {
             let _ = self.host_evict_to(budget, false);
         }
@@ -153,27 +370,27 @@ impl ChunkCache {
     /// Never evicts `pinned` `.ikv` cartridges unless `allow_pinned` is true.
     pub(super) fn host_evict_to(&mut self, target_bytes: usize, allow_pinned: bool) -> bool {
         while self.host_used_bytes > target_bytes {
-            let mut victim: Option<(bool, usize, u64)> = None; // (is_chunk, idx, last_used)
-            for (i, e) in self.host_prefixes.iter().enumerate() {
-                if victim.map_or(true, |(_, _, t)| e.last_used < t) {
-                    victim = Some((false, i, e.last_used));
+            let mut victim: Option<(CacheId, u64)> = None;
+            for e in self.entries.values() {
+                if let CacheTier::Host { pinned, .. } = e.tier {
+                    if pinned && !allow_pinned {
+                        continue;
+                    }
+                    if victim.map_or(true, |(_, t)| e.last_used < t) {
+                        victim = Some((e.id, e.last_used));
+                    }
                 }
             }
-            for (i, c) in self.host_chunks.iter().enumerate() {
-                if c.pinned && !allow_pinned { continue; }
-                if victim.map_or(true, |(_, _, t)| c.last_used < t) {
-                    victim = Some((true, i, c.last_used));
-                }
-            }
-            let Some((is_chunk, idx, _)) = victim else {
+            let Some((vid, _)) = victim else {
                 return false;
             };
-            if is_chunk {
-                let c = self.host_chunks.swap_remove(idx);
-                self.host_used_bytes = self.host_used_bytes.saturating_sub(c.bytes);
-            } else {
-                let e = self.host_prefixes.swap_remove(idx);
-                self.host_used_bytes = self.host_used_bytes.saturating_sub(e.bytes);
+            if let Some(removed) = self.remove_entry(vid) {
+                if let CacheTier::Host { bytes, pinned, .. } = removed.tier {
+                    self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
+                    if pinned {
+                        self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
+                    }
+                }
             }
         }
         true
@@ -196,16 +413,21 @@ impl ChunkCache {
         if tokens.is_empty() || tokens.len() % KV_BLK != 0 || full_pages.len() != tokens.len() / KV_BLK {
             return false;
         }
-        if let Some(existing) = self.host_chunks.iter_mut().find(|c| c.tokens == tokens) {
-            if pinned && !existing.pinned {
-                existing.pinned = true;
-                if !label.is_empty() {
-                    existing.label = label;
-                }
-                self.mounted_ikv += 1;
-            }
+        if let Some(eid) = self.find_exact_id(&tokens, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })) {
             self.clock += 1;
-            existing.last_used = self.clock;
+            let clk = self.clock;
+            if let Some(existing) = self.entries.get_mut(&eid) {
+                if let CacheTier::Host { pinned: ref mut ex_pin, label: ref mut ex_lbl, .. } = existing.tier {
+                    if pinned && !*ex_pin {
+                        *ex_pin = true;
+                        if !label.is_empty() {
+                            *ex_lbl = label;
+                        }
+                        self.mounted_ikv += 1;
+                    }
+                }
+                existing.last_used = clk;
+            }
             return true;
         }
         let bytes: usize = full_pages.iter().map(|p| p.len()).sum::<usize>() + tokens.len() * 4;
@@ -217,14 +439,11 @@ impl ChunkCache {
         }
         self.clock += 1;
         let clk = self.clock;
-        self.host_chunks.push(HostNopeChunkEntry {
+        self.insert_entry(
             tokens,
-            full_pages,
-            bytes,
-            last_used: clk,
-            pinned,
-            label,
-        });
+            CacheTier::Host { full_pages, seam: None, bytes, pinned, label },
+            clk,
+        );
         self.host_used_bytes += bytes;
         if pinned {
             self.mounted_ikv += 1;
@@ -232,155 +451,160 @@ impl ChunkCache {
         true
     }
 
-    /// Exact-prefix match on GPU tier only (used by unit tests and fast path).
-    pub(super) fn find_prefix(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(usize, bool)> {
-        let mut best: Option<(usize, usize, bool)> = None; // (idx, len, exact)
-        for (i, e) in self.prefixes.iter().enumerate() {
+    /// O(1)-bucketed exact-prefix seam lookup across GPU (if `gpu_only`) or GPU + Host tiers.
+    /// Returns `Some((id, on_host, exact))`, preferring longer matches and GPU on ties.
+    fn find_seam_match(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize, gpu_only: bool) -> Option<(CacheId, bool, bool)> {
+        if prompt.is_empty() {
+            return None;
+        }
+        let mut best: Option<(CacheId, bool, usize, bool)> = None; // (id, on_host, len, exact)
+        let mut check_id = |id: CacheId| {
+            let Some(e) = self.entries.get(&id) else { return };
+            if !e.has_seam() {
+                return;
+            }
+            let on_host = !e.is_gpu();
+            if gpu_only && on_host {
+                return;
+            }
             let elen = e.tokens.len();
-            if elen == 0 || elen > prompt.len() { continue; }
-            if &prompt[..elen] != e.tokens.as_slice() { continue; }
+            if elen == 0 || elen > prompt.len() {
+                return;
+            }
+            if &prompt[..elen] != e.tokens.as_slice() {
+                return;
+            }
             let exact = elen == prompt.len();
             if exact {
-                let ok_logits = e.first_logits.as_ref().is_some_and(|&(_, cb, cp)| cb == cd_bits && cp == cd_pass);
-                if !ok_logits { continue; }
+                let ok_logits = e.first_logits_meta().is_some_and(|(cb, cp)| cb == cd_bits && cp == cd_pass);
+                if !ok_logits {
+                    return;
+                }
             }
-            if best.map_or(true, |(_, blen, _)| elen > blen) {
-                best = Some((i, elen, exact));
+            let better = match best {
+                None => true,
+                Some((_, b_host, blen, _)) => elen > blen || (elen == blen && !on_host && b_host),
+            };
+            if better {
+                best = Some((id, on_host, elen, exact));
+            }
+        };
+
+        for &id in &self.short_ids {
+            check_id(id);
+        }
+        if prompt.len() >= STITCH_ANCHOR {
+            let hh = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
+            if let Some(ids) = self.head_index.get(&hh) {
+                for &id in ids {
+                    check_id(id);
+                }
             }
         }
-        best.map(|(i, _, exact)| (i, exact))
+        best.map(|(id, on_host, _, exact)| (id, on_host, exact))
     }
 
-    /// Exact-prefix match across BOTH GPU VRAM and Host-RAM spill tier.
-    /// Returns `Some((on_host, idx, exact))`, preferring GPU on equal match length.
-    pub(super) fn find_prefix_any_tier(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(bool, usize, bool)> {
-        let mut best: Option<(bool, usize, usize, bool)> = None; // (on_host, idx, len, exact)
-        for (i, e) in self.prefixes.iter().enumerate() {
-            let elen = e.tokens.len();
-            if elen == 0 || elen > prompt.len() { continue; }
-            if &prompt[..elen] != e.tokens.as_slice() { continue; }
-            let exact = elen == prompt.len();
-            if exact {
-                let ok_logits = e.first_logits.as_ref().is_some_and(|&(_, cb, cp)| cb == cd_bits && cp == cd_pass);
-                if !ok_logits { continue; }
-            }
-            if best.map_or(true, |(_, _, blen, _)| elen > blen) {
-                best = Some((false, i, elen, exact));
-            }
-        }
-        for (i, e) in self.host_prefixes.iter().enumerate() {
-            let elen = e.tokens.len();
-            if elen == 0 || elen > prompt.len() { continue; }
-            if &prompt[..elen] != e.tokens.as_slice() { continue; }
-            let exact = elen == prompt.len();
-            if exact {
-                let ok_logits = e.first_logits.as_ref().is_some_and(|&(_, cb, cp)| cb == cd_bits && cp == cd_pass);
-                if !ok_logits { continue; }
-            }
-            // Strictly greater than GPU match so GPU always wins ties!
-            if best.map_or(true, |(_, _, blen, _)| elen > blen) {
-                best = Some((true, i, elen, exact));
-            }
-        }
-        best.map(|(on_host, i, _, exact)| (on_host, i, exact))
+    /// Exact-prefix seam match on GPU tier only (O(1) bucket lookup).
+    pub(super) fn find_prefix(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(CacheId, bool)> {
+        self.find_seam_match(prompt, cd_bits, cd_pass, true).map(|(id, _, exact)| (id, exact))
     }
 
-    /// Promote a Host-RAM spilled prefix back into GPU VRAM `self.prefixes`.
-    /// Caller must ensure `eng.paged` has at least `hp.swa_pages.len()` free SWA pages and
-    /// `hp.full_pages.len()` free full pages.
-    pub(super) fn promote_host_prefix(&mut self, eng: &Engine, host_idx: usize) -> usize {
-        let hp = self.host_prefixes.swap_remove(host_idx);
-        self.host_used_bytes = self.host_used_bytes.saturating_sub(hp.bytes);
+    /// Exact-prefix seam match across BOTH GPU VRAM and Host-RAM tiers (O(1) bucket lookup).
+    /// Returns `Some((on_host, id, exact))`, preferring GPU on equal match length.
+    pub(super) fn find_prefix_any_tier(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(bool, CacheId, bool)> {
+        self.find_seam_match(prompt, cd_bits, cd_pass, false)
+            .map(|(id, on_host, exact)| (on_host, id, exact))
+    }
+
+    /// Promote a Host-RAM seam entry back into GPU VRAM (keeping the same logical content, returning
+    /// its GPU `CacheId`). Caller must ensure `eng.paged` has enough free SWA and full pages.
+    pub(super) fn promote_host_prefix(&mut self, eng: &Engine, host_id: CacheId) -> CacheId {
+        let removed = self.remove_entry(host_id).expect("promote_host_prefix: missing host entry");
+        let (full_pages, seam, bytes) = match removed.tier {
+            CacheTier::Host { full_pages, seam: Some(s), bytes, .. } => (full_pages, s, bytes),
+            _ => panic!("promote_host_prefix called on non-host-seam entry"),
+        };
+        self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
         let (full_pids, swa_pids) = {
             let mut pg = eng.paged.borrow_mut();
             let p = pg.as_mut().expect("paged pool");
-            let mut fp = Vec::with_capacity(hp.full_pages.len());
-            for _ in 0..hp.full_pages.len() {
+            let mut fp = Vec::with_capacity(full_pages.len());
+            for _ in 0..full_pages.len() {
                 fp.push(p.full.alloc());
             }
-            let mut sp = Vec::with_capacity(hp.swa_pages.len());
-            for &(lp, _) in &hp.swa_pages {
+            let mut sp = Vec::with_capacity(seam.swa_pages.len());
+            for &(lp, _) in &seam.swa_pages {
                 sp.push((lp, p.swa.alloc()));
             }
             (fp, sp)
         };
         eng.gpu.sync();
-        for (&pid, raw) in full_pids.iter().zip(&hp.full_pages) {
+        for (&pid, raw) in full_pids.iter().zip(&full_pages) {
             eng.write_page_all_slots_raw(1, pid, raw);
         }
-        for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&hp.swa_pages) {
+        for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&seam.swa_pages) {
             eng.write_page_all_slots_raw(0, pid, raw);
         }
-        self.clock += 1;
-        let clk = self.clock;
-        self.prefixes.push(PrefixEntry {
-            tokens: hp.tokens,
+        let gid = self.insert_gpu_seam(
+            removed.tokens,
             full_pids,
             swa_pids,
-            cs_seam: hp.cs_seam,
-            first_logits: hp.first_logits,
-            parent_prompt_len: hp.parent_prompt_len,
-            last_used: clk,
-        });
+            seam.cs_seam,
+            seam.first_logits,
+            seam.parent_prompt_len,
+        );
         self.host_promotions += 1;
-        self.prefixes.len() - 1
+        gid
     }
 
-    /// Greedily match a contiguous sequence of GPU cached NoPE full-slot chunks from offset 0 of `prompt`.
-    /// Returns `Some` only when `replay_start > 0` (at least one full-attention page can be reused
-    /// zero-compute outside the trailing 1024-token SWA boundary).
+    /// Greedily match a contiguous sequence of GPU cached NoPE full-slot chunks from offset 0 of
+    /// `prompt` using O(1) `head_index` lookups. Returns `Some` only when `replay_start > 0`.
     pub(super) fn match_nope_chunks(&self, prompt: &[u32]) -> Option<NopeChunkMatch> {
-        if self.chunks.is_empty() || prompt.len() <= EXT { return None; }
+        if self.gpu_chunk_count == 0 || prompt.len() <= EXT {
+            return None;
+        }
         let mut off = 0usize;
-        let mut indices = Vec::new();
-        while off < prompt.len() {
+        let mut ids = Vec::new();
+        while off + STITCH_ANCHOR <= prompt.len() {
             let rem = &prompt[off..];
-            let mut best: Option<(usize, usize)> = None;
-            for (i, c) in self.chunks.iter().enumerate() {
-                let clen = c.tokens.len();
-                if clen > 0 && clen <= rem.len() && &rem[..clen] == c.tokens.as_slice() {
+            let hh = rolling_hash_init(&rem[..STITCH_ANCHOR]);
+            let Some(cands) = self.head_index.get(&hh) else { break };
+            let mut best: Option<(CacheId, usize)> = None;
+            for &id in cands {
+                let Some(e) = self.entries.get(&id) else { continue };
+                if !matches!(e.tier, CacheTier::Gpu { seam: None, .. }) {
+                    continue;
+                }
+                let clen = e.tokens.len();
+                if clen > 0 && clen <= rem.len() && &rem[..clen] == e.tokens.as_slice() {
                     if best.map_or(true, |(_, bl)| clen > bl) {
-                        best = Some((i, clen));
+                        best = Some((id, clen));
                     }
                 }
             }
-            let Some((ci, clen)) = best else { break };
-            indices.push(ci);
+            let Some((cid, clen)) = best else { break };
+            ids.push(cid);
             off += clen;
         }
         let replay_start = nope_replay_start(prompt.len(), off);
-        if replay_start == 0 { return None; }
-        Some(NopeChunkMatch { chunk_indices: indices, replay_start })
+        if replay_start == 0 {
+            return None;
+        }
+        Some(NopeChunkMatch { chunk_ids: ids, replay_start })
     }
 
-    /// Cross-user, arbitrary-offset NoPE full-attention span matcher across ALL cached sources
-    /// (`chunks`, `host_chunks` / `.ikv` cartridges, `prefixes`, and `host_prefixes`).
+    /// Cross-user, arbitrary-offset NoPE full-attention span matcher across ALL unified entries
+    /// (GPU & Host, mounted `.ikv` cartridges, chunks, and seam-attached entries).
     ///
-    /// Searches `prompt[start_pos .. prompt.len().saturating_sub(swa_replay)]` using a 16-token
-    /// stride anchor index so matching works at ANY offset (even non-32-aligned private prefixes!).
+    /// Uses the inverted `anchor_index` so lookup cost is strictly `O(prompt.len())` regardless of
+    /// how many thousands of `.ikv` cartridges or conversations are cached!
     pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize) -> Vec<StitchedSpan> {
         let stitch_limit = prompt.len().saturating_sub(swa_replay);
-        if stitch_limit < start_pos + MIN_STITCH_LEN {
+        if stitch_limit < start_pos + MIN_STITCH_LEN || self.anchor_index.is_empty() {
             return Vec::new();
         }
         let window_len = stitch_limit - start_pos;
         if window_len < STITCH_ANCHOR {
-            return Vec::new();
-        }
-
-        // Hash prompt anchors at stride `STITCH_ANCHOR` (16 tokens). Any match >= 64 tokens must
-        // contain at least three aligned 16-token prompt anchors!
-        let mut anchors: HashMap<u64, Vec<usize>> = HashMap::new();
-        let mut p = start_pos;
-        while p + STITCH_ANCHOR <= stitch_limit {
-            let h = rolling_hash_init(&prompt[p..p + STITCH_ANCHOR]);
-            let b = anchors.entry(h).or_default();
-            if b.len() < 16 {
-                b.push(p);
-            }
-            p += STITCH_ANCHOR;
-        }
-        if anchors.is_empty() {
             return Vec::new();
         }
 
@@ -390,74 +614,63 @@ impl ChunkCache {
         }
 
         let mut candidates: Vec<StitchedSpan> = Vec::new();
-        let mut scan_source = |src: NopeSourceRef, toks: &[u32]| {
-            // Only scan complete full-attention pages of the source (`len / 32 * 32`).
-            let slen = (toks.len() / KV_BLK) * KV_BLK;
-            if slen < MIN_STITCH_LEN {
-                return;
-            }
-            let mut h = rolling_hash_init(&toks[..STITCH_ANCHOR]);
-            let mut s = 0usize;
-            while s + STITCH_ANCHOR <= slen {
-                if let Some(p_offs) = anchors.get(&h) {
-                    let mut best_end_s = s;
-                    for &po in p_offs {
-                        if toks[s..s + STITCH_ANCHOR] != prompt[po..po + STITCH_ANCHOR] {
-                            continue;
-                        }
-                        // Extend left
-                        let mut ls = s;
-                        let mut lp = po;
-                        while ls > 0 && lp > start_pos && toks[ls - 1] == prompt[lp - 1] {
-                            ls -= 1;
-                            lp -= 1;
-                        }
-                        // Extend right
-                        let mut rs = s + STITCH_ANCHOR;
-                        let mut rp = po + STITCH_ANCHOR;
-                        while rs < slen && rp < stitch_limit && toks[rs] == prompt[rp] {
-                            rs += 1;
-                            rp += 1;
-                        }
-                        let len = rs - ls;
-                        if len >= MIN_STITCH_LEN {
-                            candidates.push(StitchedSpan {
-                                src,
-                                src_off: ls,
-                                dst_off: lp,
-                                len,
-                            });
-                            best_end_s = best_end_s.max(rs);
-                        }
-                    }
-                    if best_end_s > s {
-                        s = best_end_s;
-                        if s + STITCH_ANCHOR <= slen {
-                            h = rolling_hash_init(&toks[s..s + STITCH_ANCHOR]);
-                        }
+        // Deduplicate repeated extensions along the same `(entry_id, src_off - dst_off)` diagonal.
+        let mut seen_diags: HashSet<(CacheId, isize)> = HashSet::new();
+
+        let mut h = rolling_hash_init(&prompt[start_pos..start_pos + STITCH_ANCHOR]);
+        let mut p = start_pos;
+        while p + STITCH_ANCHOR <= stitch_limit {
+            if let Some(hits) = self.anchor_index.get(&h) {
+                for &(eid, s) in hits {
+                    let diag = (s as isize) - (p as isize);
+                    if seen_diags.contains(&(eid, diag)) {
                         continue;
                     }
+                    let Some(entry) = self.entries.get(&eid) else { continue };
+                    let slen = (entry.tokens.len() / KV_BLK) * KV_BLK;
+                    if s + STITCH_ANCHOR > slen {
+                        continue;
+                    }
+                    let toks = entry.tokens.as_slice();
+                    if toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] {
+                        continue;
+                    }
+                    seen_diags.insert((eid, diag));
+                    // Extend left
+                    let mut ls = s;
+                    let mut lp = p;
+                    while ls > 0 && lp > start_pos && toks[ls - 1] == prompt[lp - 1] {
+                        ls -= 1;
+                        lp -= 1;
+                    }
+                    // Extend right
+                    let mut rs = s + STITCH_ANCHOR;
+                    let mut rp = p + STITCH_ANCHOR;
+                    while rs < slen && rp < stitch_limit && toks[rs] == prompt[rp] {
+                        rs += 1;
+                        rp += 1;
+                    }
+                    let len = rs - ls;
+                    if len >= MIN_STITCH_LEN {
+                        candidates.push(StitchedSpan {
+                            src_id: eid,
+                            src_is_gpu: entry.is_gpu(),
+                            src_off: ls,
+                            dst_off: lp,
+                            len,
+                        });
+                    }
                 }
-                if s + STITCH_ANCHOR == slen {
-                    break;
-                }
-                let out = (toks[s] as u64 + 1).wrapping_mul(pow);
-                h = h.wrapping_sub(out).wrapping_mul(1_000_003).wrapping_add(toks[s + STITCH_ANCHOR] as u64 + 1);
-                s += 1;
             }
-        };
-
-        for (i, c) in self.chunks.iter().enumerate() {
-            scan_source(NopeSourceRef::GpuChunk(i), &c.tokens);
-        }
-        for (i, c) in self.host_chunks.iter().enumerate() {
-            scan_source(NopeSourceRef::HostChunk(i), &c.tokens);
-        }
-        for (i, e) in self.prefixes.iter().enumerate() {
-            scan_source(NopeSourceRef::GpuPrefix(i), &e.tokens);
-        }
-        for (i, e) in self.host_prefixes.iter().enumerate() {
-            scan_source(NopeSourceRef::HostPrefix(i), &e.tokens);
+            if p + STITCH_ANCHOR == stitch_limit {
+                break;
+            }
+            let out = (prompt[p] as u64 + 1).wrapping_mul(pow);
+            h = h
+                .wrapping_sub(out)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(prompt[p + STITCH_ANCHOR] as u64 + 1);
+            p += 1;
         }
 
         if candidates.is_empty() {
@@ -466,8 +679,9 @@ impl ChunkCache {
 
         // Prefer longest spans; on ties prefer GPU > Host, then page-aligned zero-copy > unaligned.
         candidates.sort_by(|a, b| {
-            b.len.cmp(&a.len)
-                .then_with(|| b.src.is_gpu().cmp(&a.src.is_gpu()))
+            b.len
+                .cmp(&a.len)
+                .then_with(|| b.src_is_gpu.cmp(&a.src_is_gpu))
                 .then_with(|| {
                     let al_a = a.src_off % KV_BLK == 0 && a.dst_off % KV_BLK == 0;
                     let al_b = b.src_off % KV_BLK == 0 && b.dst_off % KV_BLK == 0;
@@ -479,7 +693,6 @@ impl ChunkCache {
         // Greedily accept non-overlapping spans (trimmed to fit if needed).
         let mut chosen: Vec<StitchedSpan> = Vec::new();
         for mut c in candidates {
-            // Skip or trim against already-chosen spans.
             let mut blocked = false;
             for ch in &chosen {
                 let c_end = c.dst_off + c.len;
@@ -510,32 +723,19 @@ impl ChunkCache {
         chosen
     }
 
-    pub(super) fn touch_prefix(&mut self, idx: usize) {
+    pub(super) fn touch(&mut self, id: CacheId) {
         self.clock += 1;
-        self.prefixes[idx].last_used = self.clock;
-    }
-
-    pub(super) fn touch_chunk(&mut self, idx: usize) {
-        self.clock += 1;
-        self.chunks[idx].last_used = self.clock;
-    }
-
-    pub(super) fn touch_host_chunk(&mut self, idx: usize) {
-        self.clock += 1;
-        self.host_chunks[idx].last_used = self.clock;
-    }
-
-    pub(super) fn touch_host_prefix(&mut self, idx: usize) {
-        self.clock += 1;
-        self.host_prefixes[idx].last_used = self.clock;
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.last_used = self.clock;
+        }
     }
 
     pub(super) fn contains_exact_prefix(&self, tokens: &[u32]) -> bool {
-        self.prefixes.iter().any(|e| e.tokens.as_slice() == tokens)
+        self.find_exact_id(tokens, |e| matches!(e.tier, CacheTier::Gpu { seam: Some(_), .. })).is_some()
     }
 
     pub(super) fn contains_exact_chunk(&self, tokens: &[u32]) -> bool {
-        self.chunks.iter().any(|e| e.tokens.as_slice() == tokens)
+        self.find_exact_id(tokens, |e| matches!(e.tier, CacheTier::Gpu { seam: None, .. })).is_some()
     }
 
     /// Lowest-index tie-breaking argmax matching GPU `k_argmax_b1`/`k_argmax_b2`.
@@ -551,133 +751,129 @@ impl ChunkCache {
         best_i as u32
     }
 
-    /// Pick which cache entry to evict (`Some((is_chunk, idx))`), preferring entries that will
-    /// actually return at least one page (`refs == 1`) while skipping protected indices.
-    pub(super) fn pick_lru_evict<F>(&self, skip_prefixes: &[usize], skip_chunks: &[usize], mut pid_refs: F) -> Option<(bool, usize)>
+    /// Pick which GPU cache entry to evict (`Some(CacheId)`), preferring entries that will
+    /// actually return at least one page (`refs == 1`) while skipping protected `CacheId`s.
+    pub(super) fn pick_lru_evict<F>(&self, skip_ids: &[CacheId], mut pid_refs: F) -> Option<CacheId>
     where
         F: FnMut(usize, u32) -> u32,
     {
-        if self.prefixes.is_empty() && self.chunks.is_empty() { return None; }
-        let mut best_freeing: Option<(bool, usize, u64)> = None;
-        let mut best_any: Option<(bool, usize, u64)> = None;
-        for (i, e) in self.prefixes.iter().enumerate() {
-            if skip_prefixes.contains(&i) { continue; }
-            let frees = e.swa_pids.iter().any(|&(_, pid)| pid_refs(0, pid) == 1)
-                || e.full_pids.iter().any(|&pid| pid_refs(1, pid) == 1);
-            if frees && best_freeing.map_or(true, |(_, _, t)| e.last_used < t) {
-                best_freeing = Some((false, i, e.last_used));
+        if self.gpu_seam_count == 0 && self.gpu_chunk_count == 0 {
+            return None;
+        }
+        let mut best_freeing: Option<(CacheId, u64)> = None;
+        let mut best_any: Option<(CacheId, u64)> = None;
+        for e in self.entries.values() {
+            let CacheTier::Gpu { ref full_pids, ref seam } = e.tier else { continue };
+            if skip_ids.contains(&e.id) {
+                continue;
             }
-            if best_any.map_or(true, |(_, _, t)| e.last_used < t) {
-                best_any = Some((false, i, e.last_used));
+            let frees = full_pids.iter().any(|&pid| pid_refs(1, pid) == 1)
+                || seam.as_ref().is_some_and(|s| s.swa_pids.iter().any(|&(_, pid)| pid_refs(0, pid) == 1));
+            if frees && best_freeing.map_or(true, |(_, t)| e.last_used < t) {
+                best_freeing = Some((e.id, e.last_used));
+            }
+            if best_any.map_or(true, |(_, t)| e.last_used < t) {
+                best_any = Some((e.id, e.last_used));
             }
         }
-        for (i, c) in self.chunks.iter().enumerate() {
-            if skip_chunks.contains(&i) { continue; }
-            let frees = c.full_pids.iter().any(|&pid| pid_refs(1, pid) == 1);
-            if frees && best_freeing.map_or(true, |(_, _, t)| c.last_used < t) {
-                best_freeing = Some((true, i, c.last_used));
-            }
-            if best_any.map_or(true, |(_, _, t)| c.last_used < t) {
-                best_any = Some((true, i, c.last_used));
-            }
-        }
-        best_freeing.or(best_any).map(|(is_chunk, idx, _)| (is_chunk, idx))
+        best_freeing.or(best_any).map(|(id, _)| id)
     }
 
-    /// Evict the least-recently-used GPU cache entry across both prefix and NoPE chunk entries
-    /// (skipping protected indices), spilling its raw pages into Host RAM (`host_prefixes`/`host_chunks`)
-    /// before unpinning so evicted agent contexts & chunks promote back in ~1–2 ms!
-    pub(super) fn evict_one_lru(&mut self, eng: &Engine, skip_prefixes: &[usize], skip_chunks: &[usize]) -> bool {
-        let victim = {
+    /// Evict the least-recently-used GPU cache entry across the unified map (skipping protected
+    /// `CacheId`s), spilling its raw pages into Host RAM before unpinning so evicted agent
+    /// contexts & chunks promote back in ~1–2 ms!
+    pub(super) fn evict_one_lru(&mut self, eng: &Engine, skip_ids: &[CacheId]) -> bool {
+        let victim_id = {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().expect("paged pool");
-            self.pick_lru_evict(skip_prefixes, skip_chunks, |kind, pid| p.pid_refs(kind, pid))
+            self.pick_lru_evict(skip_ids, |kind, pid| p.pid_refs(kind, pid))
         };
-        let Some((is_chunk, idx)) = victim else { return false };
+        let Some(vid) = victim_id else { return false };
 
         let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
         let swa_stride = n_swa_slots * eng.kind_page_bytes(0);
         let full_stride = n_full_slots * eng.kind_page_bytes(1);
 
-        if is_chunk {
-            let c = self.chunks.swap_remove(idx);
-            if self.host_budget_bytes > 0 && !self.host_chunks.iter().any(|hc| hc.tokens == c.tokens) {
-                let bytes = c.full_pids.len() * full_stride + c.tokens.len() * 4;
-                if self.host_make_room(bytes, false) {
-                    eng.gpu.sync();
-                    let full_pages: Vec<Vec<u8>> = c.full_pids.iter()
-                        .map(|&pid| eng.read_page_all_slots_raw(1, pid))
-                        .collect();
-                    self.host_chunks.push(HostNopeChunkEntry {
-                        tokens: c.tokens,
-                        full_pages,
-                        bytes,
-                        last_used: c.last_used,
-                        pinned: false,
-                        label: String::new(),
-                    });
-                    self.host_used_bytes += bytes;
-                    self.host_spills += 1;
+        let removed = self.remove_entry(vid).expect("evict_one_lru: missing victim");
+        let (full_pids, seam) = match removed.tier {
+            CacheTier::Gpu { full_pids, seam } => (full_pids, seam),
+            CacheTier::Host { .. } => unreachable!(),
+        };
+
+        if let Some(seam) = seam {
+            // Safe surgical deduplication in Host RAM for seam-attached entries:
+            if let Some(hid) = self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: Some(_), .. })) {
+                if let Some(existing) = self.entries.get_mut(&hid) {
+                    if let CacheTier::Host { seam: Some(ref mut hs), .. } = existing.tier {
+                        if hs.first_logits.is_none() && seam.first_logits.is_some() {
+                            hs.first_logits = seam.first_logits;
+                        }
+                    }
+                    existing.last_used = existing.last_used.max(removed.last_used);
                 }
-            }
-            let mut pg = eng.paged.borrow_mut();
-            let p = pg.as_mut().expect("paged pool");
-            for &pid in &c.full_pids { p.unpin_pid(1, pid); }
-        } else {
-            let e = self.prefixes.swap_remove(idx);
-            // Safe surgical deduplication in Host RAM:
-            // 1. Exact duplicate already in Host RAM -> upgrade `first_logits` if newly available.
-            // 2. Superseded turn-1 prompt whose exact decode-end extension (`parent_prompt_len == Some(e.tokens.len())`)
-            //    is already in Host RAM -> skip spilling duplicate.
-            // 3. Decode-end capture (`parent_prompt_len == Some(plen)`) -> only replace its OWN exact parent
-            //    `e.tokens[..plen]` AFTER verifying `bytes` fits in Host RAM (never touches shared system prompts!).
-            if let Some(existing) = self.host_prefixes.iter_mut().find(|hp| hp.tokens == e.tokens) {
-                if existing.first_logits.is_none() && e.first_logits.is_some() {
-                    existing.first_logits = e.first_logits;
-                }
-                existing.last_used = existing.last_used.max(e.last_used);
             } else {
-                let superseded_by_own_decode = self.host_prefixes.iter().any(|hp| {
-                    hp.parent_prompt_len == Some(e.tokens.len()) && hp.tokens.starts_with(&e.tokens)
+                let superseded_by_own_decode = self.entries.values().any(|hp| {
+                    matches!(hp.tier, CacheTier::Host { seam: Some(ref hs), .. } if hs.parent_prompt_len == Some(removed.tokens.len()))
+                        && hp.tokens.starts_with(&removed.tokens)
                 });
-                let superseded_by_gpu = self.prefixes.iter().any(|gp| {
-                    gp.tokens.len() > e.tokens.len() && gp.tokens.starts_with(&e.tokens)
+                let superseded_by_gpu = self.entries.values().any(|gp| {
+                    matches!(gp.tier, CacheTier::Gpu { seam: Some(_), .. })
+                        && gp.tokens.len() > removed.tokens.len()
+                        && gp.tokens.starts_with(&removed.tokens)
                 });
                 if self.host_budget_bytes > 0 && !superseded_by_own_decode && !superseded_by_gpu {
-                    let bytes = e.full_pids.len() * full_stride
-                        + e.swa_pids.len() * swa_stride
-                        + e.cs_seam.len()
-                        + e.tokens.len() * 4;
-                    let parent_idx = e.parent_prompt_len.and_then(|plen| {
-                        self.host_prefixes.iter().position(|hp| hp.tokens.as_slice() == &e.tokens[..plen])
+                    let bytes = full_pids.len() * full_stride
+                        + seam.swa_pids.len() * swa_stride
+                        + seam.cs_seam.len()
+                        + removed.tokens.len() * 4;
+                    let parent_id = seam.parent_prompt_len.and_then(|plen| {
+                        self.find_exact_id(&removed.tokens[..plen], |e| {
+                            matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
+                        })
                     });
-                    let reclaim = parent_idx.map_or(0, |pi| self.host_prefixes[pi].bytes);
+                    let reclaim = parent_id.map_or(0, |pid| match self.entries.get(&pid) {
+                        Some(CacheEntry { tier: CacheTier::Host { bytes: b, .. }, .. }) => *b,
+                        _ => 0,
+                    });
                     let net_need = bytes.saturating_sub(reclaim);
                     if bytes <= self.host_budget_bytes && self.host_make_room(net_need, false) {
-                        // Re-find parent after `host_make_room` (which may have `swap_remove`d entries).
-                        if let Some(plen) = e.parent_prompt_len {
-                            if let Some(pi) = self.host_prefixes.iter().position(|hp| hp.tokens.as_slice() == &e.tokens[..plen]) {
-                                let old = self.host_prefixes.swap_remove(pi);
-                                self.host_used_bytes = self.host_used_bytes.saturating_sub(old.bytes);
+                        if let Some(plen) = seam.parent_prompt_len {
+                            if let Some(pid) = self.find_exact_id(&removed.tokens[..plen], |e| {
+                                matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
+                            }) {
+                                if let Some(old) = self.remove_entry(pid) {
+                                    if let CacheTier::Host { bytes: ob, .. } = old.tier {
+                                        self.host_used_bytes = self.host_used_bytes.saturating_sub(ob);
+                                    }
+                                }
                             }
                         }
                         eng.gpu.sync();
-                        let full_pages: Vec<Vec<u8>> = e.full_pids.iter()
+                        let full_pages: Vec<Vec<u8>> = full_pids
+                            .iter()
                             .map(|&pid| eng.read_page_all_slots_raw(1, pid))
                             .collect();
-                        let swa_pages: Vec<(usize, Vec<u8>)> = e.swa_pids.iter()
+                        let swa_pages: Vec<(usize, Vec<u8>)> = seam
+                            .swa_pids
+                            .iter()
                             .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
                             .collect();
-                        self.host_prefixes.push(HostPrefixEntry {
-                            tokens: e.tokens,
-                            full_pages,
-                            swa_pages,
-                            cs_seam: e.cs_seam,
-                            first_logits: e.first_logits,
-                            parent_prompt_len: e.parent_prompt_len,
-                            bytes,
-                            last_used: e.last_used,
-                        });
+                        self.insert_entry(
+                            removed.tokens,
+                            CacheTier::Host {
+                                full_pages,
+                                seam: Some(HostSeam {
+                                    swa_pages,
+                                    cs_seam: seam.cs_seam,
+                                    first_logits: seam.first_logits,
+                                    parent_prompt_len: seam.parent_prompt_len,
+                                }),
+                                bytes,
+                                pinned: false,
+                                label: String::new(),
+                            },
+                            removed.last_used,
+                        );
                         self.host_used_bytes += bytes;
                         self.host_spills += 1;
                     }
@@ -685,8 +881,37 @@ impl ChunkCache {
             }
             let mut pg = eng.paged.borrow_mut();
             let p = pg.as_mut().expect("paged pool");
-            for &(_, pid) in &e.swa_pids { p.unpin_pid(0, pid); }
-            for &pid in &e.full_pids { p.unpin_pid(1, pid); }
+            for &(_, pid) in &seam.swa_pids {
+                p.unpin_pid(0, pid);
+            }
+            for &pid in &full_pids {
+                p.unpin_pid(1, pid);
+            }
+        } else {
+            if self.host_budget_bytes > 0
+                && self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })).is_none()
+            {
+                let bytes = full_pids.len() * full_stride + removed.tokens.len() * 4;
+                if self.host_make_room(bytes, false) {
+                    eng.gpu.sync();
+                    let full_pages: Vec<Vec<u8>> = full_pids
+                        .iter()
+                        .map(|&pid| eng.read_page_all_slots_raw(1, pid))
+                        .collect();
+                    self.insert_entry(
+                        removed.tokens,
+                        CacheTier::Host { full_pages, seam: None, bytes, pinned: false, label: String::new() },
+                        removed.last_used,
+                    );
+                    self.host_used_bytes += bytes;
+                    self.host_spills += 1;
+                }
+            }
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().expect("paged pool");
+            for &pid in &full_pids {
+                p.unpin_pid(1, pid);
+            }
         }
         self.evictions += 1;
         true
@@ -695,20 +920,30 @@ impl ChunkCache {
     pub(super) fn clear(&mut self, eng: &Engine) {
         let mut pg = eng.paged.borrow_mut();
         if let Some(p) = pg.as_mut() {
-            for e in self.prefixes.drain(..) {
-                for &(_, pid) in &e.swa_pids { p.unpin_pid(0, pid); }
-                for &pid in &e.full_pids { p.unpin_pid(1, pid); }
-            }
-            for c in self.chunks.drain(..) {
-                for &pid in &c.full_pids { p.unpin_pid(1, pid); }
+            for (_, e) in self.entries.drain() {
+                if let CacheTier::Gpu { full_pids, seam } = e.tier {
+                    if let Some(s) = seam {
+                        for &(_, pid) in &s.swa_pids {
+                            p.unpin_pid(0, pid);
+                        }
+                    }
+                    for &pid in &full_pids {
+                        p.unpin_pid(1, pid);
+                    }
+                }
             }
         } else {
-            self.prefixes.clear();
-            self.chunks.clear();
+            self.entries.clear();
         }
-        self.host_prefixes.clear();
-        self.host_chunks.clear();
+        self.anchor_index.clear();
+        self.exact_index.clear();
+        self.head_index.clear();
+        self.short_ids.clear();
+        self.gpu_seam_count = 0;
+        self.gpu_chunk_count = 0;
+        self.host_seam_count = 0;
+        self.host_chunk_count = 0;
         self.host_used_bytes = 0;
+        self.mounted_ikv = 0;
     }
 }
-
