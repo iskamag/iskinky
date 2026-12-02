@@ -176,6 +176,8 @@ struct DsSlotState {
     full_pages: Vec<u32>,
     /// Online self-calibration multiplier (`actual_accept / predicted_prob`) for adaptive K.
     cal_ema: f32,
+    /// Online smoothed per-token acceptance probability (for swarm ROI gating & asymmetric slots).
+    acc_ema: f32,
     /// Per-slot draft probabilities of the most recent `draft_block` call (for `observe_accept`).
     last_probs: Vec<f32>,
     last_used: u64,
@@ -190,6 +192,7 @@ impl DsSlotState {
             synced_keys: Vec::new(),
             full_pages: Vec::new(),
             cal_ema: 0.90,
+            acc_ema: 0.62,
             last_probs: Vec::new(),
             last_used: 0,
         }
@@ -769,8 +772,25 @@ impl DsparkEngine {
             let pred = s.last_probs[i].clamp(0.20, 0.99);
             let ratio = (obs / pred).clamp(0.0, 1.60);
             s.cal_ema = (0.94 * s.cal_ema + 0.06 * ratio).clamp(0.50, 1.35);
+            s.acc_ema = (0.86 * s.acc_ema + 0.14 * obs).clamp(0.15, 0.96);
         }
         s.last_probs.clear();
+    }
+
+    /// Online smoothed per-token acceptance probability for stream `seq`.
+    pub fn acc_ema(&self, seq: usize) -> f32 {
+        let st = self.state.borrow();
+        st.find_owner(seq).map_or(0.65, |ds| st.slots[ds].acc_ema)
+    }
+
+    /// Gentle exploration recovery when a swarm step falls back to plain batched decode:
+    /// nudges `acc_ema` slowly toward `0.68` (~16 plain steps) so streams entering code/JSON re-probe without thrashing.
+    pub fn note_plain_step(&self, seq: usize) {
+        let mut st = self.state.borrow_mut();
+        if let Some(ds) = st.find_owner(seq) {
+            let s = &mut st.slots[ds];
+            s.acc_ema = (s.acc_ema + 0.008).min(0.68);
+        }
     }
 
     pub fn is_synced(&self, seq: usize, pos: usize) -> bool {
@@ -1914,14 +1934,14 @@ impl DsparkEngine {
 }
 
 /// Choose optimal draft count `k* in 1..=probs.len()` maximizing expected `tok / ms` against
-/// Inkling-2-Mini's sparse 8-of-128 MoE verify cost curve (`T(k) = draft + base_ver + k * per_tok`).
+/// Inkling-2-Mini's measured piecewise verify cost curve on RX 6800 (capturing the `K=3 -> K=4`
+/// `_b -> _b8` transition cliff with `T=1..=8` Dual-Row Loop-CD Tail).
 pub fn choose_adaptive_k(probs: &[f32], cal: f32) -> usize {
     if probs.is_empty() {
         return 0;
     }
-    // Empirically calibrated to RX 6800 verify scaling (`K=1..6 -> 24..44 ms` incl. 3.2 ms draft).
-    const T_FIXED: f32 = 20.5;
-    const T_PER_K: f32 = 3.6;
+    // Measured RX 6800 round time `T_draft(3.2 ms) + T_verify(k + 1)` for `k = 1..=7`.
+    const ROUND_MS: [f32; 8] = [19.3, 25.5, 27.7, 29.7, 33.7, 36.2, 39.2, 41.2];
     let mut cum = 1.0f32;
     let mut exp_tok = 1.0f32;
     let mut best_k = 1usize;
@@ -1931,7 +1951,12 @@ pub fn choose_adaptive_k(probs: &[f32], cal: f32) -> usize {
         let pk = (p * cal).clamp(0.05, 0.98);
         cum *= pk;
         exp_tok += cum;
-        let tps = exp_tok / (T_FIXED + T_PER_K * (k as f32));
+        let round_ms = if k < ROUND_MS.len() {
+            ROUND_MS[k]
+        } else {
+            ROUND_MS[ROUND_MS.len() - 1] + 3.0 * ((k + 1 - ROUND_MS.len()) as f32)
+        };
+        let tps = exp_tok / round_ms;
         if tps > best_tps {
             best_tps = tps;
             best_k = k;

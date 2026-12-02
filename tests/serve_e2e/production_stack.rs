@@ -70,18 +70,18 @@ fn production_stack_unified_e2e() {
     assert!(Path::new(&dpath).exists(), "missing DSpark GGUF at {dpath}");
 
     let max_ctx = 4096usize;
-    let extra_reserve_bytes = inkling::dspark::dspark_vram_reserve(max_ctx, 4);
+    let extra_reserve_bytes = inkling::dspark::dspark_vram_reserve(max_ctx, 8);
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
             max_ctx,
             kv8: false,
             kv4: true,
-            // Exercise GPU-native multi-stream Quest sparse full-attention live across B=1, B=4,
+            // Exercise GPU-native multi-stream Quest sparse full-attention live across B=1, B=4, B=8,
             // and DSpark/DualSAM verify (threshold = 2 + 8 + 2 = 12 pages = 384 tok, triggered by
             // both `ikv_query` (~2200 tok) and `long_a` (~650 tok)!).
             sparse: SparseCfg { top_k: 8, sink_pages: 2, recent_pages: 2 },
-            streams: 4,
+            streams: 8,
             page_budget: Some(PageBudget::from_env()),
             extra_reserve_bytes,
             ..Default::default()
@@ -183,7 +183,7 @@ fn production_stack_unified_e2e() {
     let force_close = tk.encode("<|end_message|><|message_model|><|content_text|>", true);
 
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 8)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_cpu_offload(true, 256);
@@ -351,6 +351,37 @@ fn production_stack_unified_e2e() {
         eprintln!("[prod_stack] Stochastic B=2 DualSAM+DSpark+sparse: verify_rounds={sam_rounds}, gens=[{}, {}]",
             sam_out[0].tokens.len(), sam_out[1].tokens.len());
         assert!(sam_rounds >= 1, "Stochastic B=2 echo must run speculative verify rounds");
+
+        // 3d3. B=8 swarm burst (kv4 + sparse + loopcd + qualia + DSpark sync retention through B=8->1 drain!)
+        let b8_prompts = [
+            "List 3 prime numbers.",
+            "Name 3 noble gases.",
+            "Write `fn id(x: i32) -> i32` in Rust.",
+            "Define entropy in one sentence.",
+            "What is the capital of Japan?",
+            "Name 3 sorting algorithms.",
+            "What is 7 * 8?",
+            "Give one benefit of Rust ownership.",
+        ];
+        for (idx, q) in b8_prompts.iter().enumerate() {
+            let p = tk.encode(
+                &format!("<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|>\
+                          <|message_user|><|content_text|>{q}<|end_message|>"),
+                true,
+            );
+            srv.admit(ServeReq {
+                prompt: p,
+                max_new: 10 + (idx % 3) * 4,
+                sample: BatchSample::greedy(),
+                seed: 300 + idx as u64,
+                eos: Some(tk.eos),
+            }).expect("admit B=8 swarm req");
+        }
+        let b8_out = srv.run();
+        assert_eq!(b8_out.len(), 8, "all 8 B=8 swarm requests must complete");
+        assert_eq!(srv.stats().peak_batch, 8, "B=8 swarm burst must reach peak_batch=8");
+        eprintln!("[prod_stack] B=8 swarm burst done: peak_B={}, total_gen={}",
+            srv.stats().peak_batch, b8_out.iter().map(|o| o.tokens.len()).sum::<usize>());
         drop(srv);
 
         // Verify 100% greedy token-for-token parity against single-stream non-speculative greedy decode!

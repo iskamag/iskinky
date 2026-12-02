@@ -70,7 +70,7 @@ impl Engine {
         }
         self.prepare_qualia_think_packed(&qsegs);
 
-        let seq_map = 0u32;
+        let seq_map = 0u64;
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
 
@@ -610,7 +610,7 @@ impl Engine {
             let e = &cx.e;
             self.bind_batch(e, d);
             self.done.set(slots_keep);
-            let seq_map = 0u32;
+            let seq_map = 0u64;
 
             // If cd is enabled and Pass 0 already ran during kept-prefix (`L02`/`L0`, `cd_pass == 0`),
             // run exact batched Contrast Tail now (against the cleanly restored Tail CS[18..24] at pos0).
@@ -729,7 +729,7 @@ impl Engine {
 
     /// `--loop-cd` contrast tail during `verify_batch_on` / `spec_loop_round_on` (does not record into `spec.hist`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn contrast_logits_verify(&self, e: &Enc, seq: usize, pos: usize, ntok: usize, seq_map: u32, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
+    pub(super) fn contrast_logits_verify(&self, e: &Enc, seq: usize, pos: usize, ntok: usize, seq_map: u64, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
         let span = [VerifySpan { seq, pos0: pos, slice0: 0, ntok }];
         self.contrast_logits_verify_multi(e, &span, ntok, seq_map, d, cur, blocks, prelude);
     }
@@ -737,7 +737,7 @@ impl Engine {
     /// `--loop-cd` contrast tail across multiple packed speculative verify streams.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn contrast_logits_verify_multi(
-        &self, e: &Enc, spans: &[VerifySpan], total_ntok: usize, seq_map: u32,
+        &self, e: &Enc, spans: &[VerifySpan], total_ntok: usize, seq_map: u64,
         d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize,
     ) {
         for sp in spans { self.cs_bak(e, sp.seq, 0); }
@@ -756,7 +756,7 @@ impl Engine {
     /// Single-stream wrapper around `layer_verify_multi` (used by `--spec-loop`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_verify_batch(
-        &self, e: &Enc, seq: usize, pos0: usize, ntok: usize, seq_map: u32, d: &BatchDec,
+        &self, e: &Enc, seq: usize, pos0: usize, ntok: usize, seq_map: u64, d: &BatchDec,
         slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
         msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
     ) -> usize {
@@ -764,13 +764,26 @@ impl Engine {
         self.layer_verify_multi(e, &span, None, ntok, seq_map, d, slot, ip, cur, blocks, msg, va, pinned, save_hist)
     }
 
-    /// Whether Zero-Shadow Dual-Row Loop-CD Tail can batch `ntok` real + `ntok` early rows (`<= 8`)
+    /// Whether Zero-Shadow Dual-Row Loop-CD Tail can batch `ntok` real + `ntok` early rows (`<= 16`)
     /// through layers `18..23` in one pass (disabled under `strict_parity()`, `INK_DUAL_TAIL=0`, or
     /// when a `.qualia` bias/gate/lowrank distinguishes real vs contrast tail layers).
     pub(super) fn dual_tail_enabled(&self, ntok: usize) -> bool {
         static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if ntok == 0 || ntok > 4 || strict_parity() {
+        if ntok == 0 || ntok > MVB_MAX_NT || strict_parity() {
             return false;
+        }
+        // `ntok > 4` (`2 * ntok = 10..=16`) relies on the chunked `t0 += NT` loop in the IQ4_XS/IQ4_NL
+        // verify MoE kernels (and host `cpu_moe_batch`).
+        if ntok > MVB_NT {
+            let cpu_moe = self.cpu_moe.borrow();
+            let tail_ok = (LOOP_END..N_PHYS).all(|ip| {
+                let l = &self.layers[ip];
+                let on_cpu = cpu_moe.as_ref().is_some_and(|c| c.sides(l.gu.off, l.dn.off) == crate::cpu_moe::MoeSide::Both);
+                on_cpu || (l.gu.ty == T_IQ4_XS && l.dn.ty == T_IQ4_NL)
+            });
+            if !tail_ok {
+                return false;
+            }
         }
         if !*ALLOW.get_or_init(|| std::env::var_os("INK_DUAL_TAIL").map_or(true, |v| v != "0")) {
             return false;
@@ -846,6 +859,9 @@ impl Engine {
         });
         if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2 || any_sparse) {
             let sel_stride = if any_sparse { self.sparse.borrow().as_ref().unwrap().max_pages as u32 } else { 0 };
+            // Rebase `slice0` into `0..8` when running `dual_early` spans (`slice0 >= ntok`)
+            // so `vam.first_pos[8]` and `vam.tau[8]` stay strictly in-bounds for `T = 5..=8`.
+            let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
                 tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
@@ -854,30 +870,31 @@ impl Engine {
             let mut max_nsplit = 1usize;
             let mut max_ntok = 1usize;
             for (i, &sp) in spans.iter().enumerate() {
+                let rel_s0 = sp.slice0 - slice_base;
                 vam.seq[i] = sp.seq as u32;
                 vam.pos0[i] = sp.pos0 as u32;
                 vam.ntok[i] = sp.ntok as u32;
-                vam.slice0[i] = sp.slice0 as u32;
+                vam.slice0[i] = rel_s0 as u32;
                 max_ntok = max_ntok.max(sp.ntok);
                 for b in 0..sp.ntok {
                     let pos = sp.pos0 + b;
                     let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
                     let fp = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
-                    let sb = sp.slice0 + b;
+                    let sb = rel_s0 + b;
                     vam.first_pos[sb] = fp as u32;
                     vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
                 }
                 let total_pages = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK + 1;
                 let (fpu, nkeys_u) = if any_sparse && self.sparse_can_select(sp.seq, total_pages) {
-                    let sb_last = sp.slice0 + sp.ntok - 1;
-                    let tau_last = vam.tau[sb_last];
-                    e.buf(&d.buf, sb_last * d.stride * 4, 2);
+                    let sb_abs_last = sp.slice0 + sp.ntok - 1;
+                    let tau_last = vam.tau[rel_s0 + sp.ntok - 1];
+                    e.buf(&d.buf, sb_abs_last * d.stride * 4, 2);
                     let n_sel = self.sparse_select_gpu(e, sp.seq, i, slot_i as usize, total_pages, ar.q, l.q_clip, tau_last);
                     e.buf(&d.buf, 0, 2);
                     vam.n_sel[i] = n_sel as u32;
                     (0usize, n_sel * crate::paged::KV_BLK)
                 } else {
-                    let fpu = vam.first_pos[sp.slice0] as usize;
+                    let fpu = vam.first_pos[rel_s0] as usize;
                     (fpu, (sp.pos0 + sp.ntok) - fpu)
                 };
                 let (kps, nsplit) = if nkeys_u <= 128 {
@@ -893,6 +910,7 @@ impl Engine {
                 vam.nsplit[i] = nsplit as u32;
                 max_nsplit = max_nsplit.max(nsplit);
             }
+            if slice_base > 0 { e.buf(&d.buf, slice_base * d.stride * 4, 2); }
             {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().unwrap();
@@ -912,6 +930,7 @@ impl Engine {
             if max_nsplit > 1 {
                 self.go(e, C_ATTN, "k_attn_verify_combine_multi", &vam, (NH, max_ntok, spans.len()), 32);
             }
+            if slice_base > 0 { e.buf(&d.buf, 0, 2); }
         } else {
             for &sp in spans {
                 let mut ba = PagedAttnBArgs {
@@ -986,7 +1005,7 @@ impl Engine {
     /// first, restore the single slot's CS sub-range from `cs_bak`, then run `real` overwriting K/V in place.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_verify_multi(
-        &self, e: &Enc, spans: &[VerifySpan], dual_early: Option<&[VerifySpan]>, ntok: usize, seq_map: u32, d: &BatchDec,
+        &self, e: &Enc, spans: &[VerifySpan], dual_early: Option<&[VerifySpan]>, ntok: usize, seq_map: u64, d: &BatchDec,
         slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
         msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
     ) -> usize {
@@ -1107,7 +1126,7 @@ impl Engine {
         } else {
             let bma = MoeBArgs {
                 a: ma, ntok: ntok_exec as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-                as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map,
+                as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map as u32,
             };
             let ta = TileArgs {
                 ntok: ntok_exec as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,

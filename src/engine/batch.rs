@@ -23,16 +23,17 @@ impl Engine {
         let as_off = base as u32;
         let tiles_off = as_off + (ntok * TOPK) as u32;
         let ntiles_off = tiles_off + (ntok * TOPK * 3) as u32;
-        // 3 slots of pre-quantized Q8_0 activations (aligned to 64 floats)
+        // 3 slots of pre-quantized Q8_0 activations (aligned to 64 floats); also sized for
+        // `k_moe_quant_act_b` across up to `ntok` slices (up to 16 under Dual-Row Tail at B=8).
         const XQ_MAX: usize = 4096;
         const Q8_SLOTS: usize = 3;
         let xq_off = ((ntiles_off as usize + 4).div_ceil(64) * 64) as u32;
-        let xq_floats = (Q8_SLOTS * MVB_MAX_NT * XQ_MAX) / 4;
+        let xq_floats = ((Q8_SLOTS * MVB_MAX_NT * XQ_MAX) / 4).max((ntok * TOPK * FF) / 4);
         let xd_off = xq_off + xq_floats as u32;
-        let xd_floats = Q8_SLOTS * MVB_MAX_NT * (XQ_MAX / 32);
-        // Expert-grouped verify down-projection partials: [MVB_MAX_NT][TOPK][E] floats (~576 KiB)
+        let xd_floats = (Q8_SLOTS * MVB_MAX_NT * (XQ_MAX / 32)).max(ntok * TOPK * (FF / 32));
+        // Expert-grouped verify down-projection partials: [ntok.max(MVB_MAX_NT)][TOPK][E] floats
         let dn_part_off = ((xd_off as usize + xd_floats).div_ceil(64) * 64) as u32;
-        let dn_part_floats = MVB_MAX_NT * TOPK * E;
+        let dn_part_floats = ntok.max(MVB_MAX_NT) * TOPK * E;
         let total = dn_part_off as usize + dn_part_floats;
         let buf = self.gpu.buffer(total * 4);
         *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off, dn_part_off });
@@ -51,12 +52,12 @@ impl Engine {
         e.buf(&self.ctr, 0, 7);
     }
 
-    /// Pack per-token stream slot IDs into one u32 (`seq + 1` in byte `b`; 0 falls back to `b`).
-    pub(super) fn pack_seq_map(items: &[(usize, usize)]) -> u32 {
-        let mut map = 0u32;
+    /// Pack per-token stream slot IDs into one u64 (`seq + 1` in byte `b`; 0 falls back to `b`).
+    pub(super) fn pack_seq_map(items: &[(usize, usize)]) -> u64 {
+        let mut map = 0u64;
         for (b, &(seq, _)) in items.iter().enumerate() {
-            assert!(b < MVB_NT && seq < 255, "seq_map supports up to {MVB_NT} tokens and seq < 255");
-            map |= ((seq as u32) + 1) << (b * 8);
+            assert!(b < MVB_MAX_NT && seq < 255, "seq_map supports up to {MVB_MAX_NT} tokens and seq < 255");
+            map |= ((seq as u64) + 1) << (b * 8);
         }
         map
     }
@@ -117,7 +118,7 @@ impl Engine {
         assert!(self.paged_decode(), "the batched decode path is the paged path (INK_PAGED_KV=1)");
         assert!(items.len() >= 1 && items.len() <= self.streams,
             "a batched step decodes 1..=streams sequences");
-        assert!(items.len() <= MVB_NT, "at most {MVB_NT} streams per batched dispatch");
+        assert!(items.len() <= MVB_MAX_NT, "at most {MVB_MAX_NT} streams per batched dispatch");
         assert!(!self.tier_on(), "the disk tier is single-stream: batched decode cannot use it");
         assert!(!fuse_mix(), "INK_FUSE_MIX is not part of the batched path");
         if let Some(samps) = sampling {
@@ -163,7 +164,11 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let tap_on = self.dspark_enabled();
+        for ip in 0..LOOP_START {
+            if tap_on && ip == 5 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 0); }
+            cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
@@ -173,6 +178,8 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
                 cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
@@ -232,6 +239,9 @@ impl Engine {
                 self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
             } else {
                 self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
+            }
+            if tap_on {
+                self.dspark_copy_tap(cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3);
             }
             self.apply_qualia_logits(&e, self.ar.logits, d.stride as u32, ntok);
         }
@@ -378,7 +388,7 @@ impl Engine {
     /// stream's snapshot (its slice holds it) before the real tail, which overwrites the K/V rows the
     /// contrast tail writes at the current position, and every stream's tail conv state is saved and put
     /// back because the 3-tap ring is not idempotent.
-    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u32, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
+    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
         let ntok = items.len();
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 0); }
         let (mut early, pinned) = (cur, [prelude]);
@@ -392,7 +402,7 @@ impl Engine {
     }
 
     /// `k_mv_b` over every stream: same segment list, one weight fetch per row for all tokens
-    pub(super) fn mv_batch(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, d: &BatchDec, ntok: usize, seq_map: u32) {
+    pub(super) fn mv_batch(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, d: &BatchDec, ntok: usize, seq_map: u64) {
         if self.skip.get() & (1 << cls) != 0 { return; }
         let strict = strict_parity();
         // Zero-LDS Q8_0 fast path: pre-quantize each unique (in_off, K) once into BatchDec scratch
@@ -417,32 +427,49 @@ impl Engine {
                 }
             }
             if ok {
-                let mut qa = MvQuantBArgs {
-                    nslot: nslot as u32, ntok: ntok as u32, tstride: d.stride as u32,
-                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
-                    in_off: [0; 4], k: [0; 4],
-                };
-                let mut max_nb = 0u32;
-                for s in 0..nslot {
-                    qa.in_off[s] = slots[s].0;
-                    qa.k[s] = slots[s].1;
-                    max_nb = max_nb.max(slots[s].1 / 32);
-                }
-                self.go(e, cls, "k_mv_quant_b", &qa, (max_nb as usize, ntok, nslot), 32);
-                let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
+                let mut a_base = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
                 let mut tg = 0u32;
                 for (i, s) in segs.iter().enumerate() {
-                    a.seg[i] = *s;
-                    a.seg[i].tg_start = tg;
-                    a.seg[i].pad[0] = qidx[i];
+                    a_base.seg[i] = *s;
+                    a_base.seg[i].tg_start = tg;
+                    a_base.seg[i].pad[0] = qidx[i];
                     tg += s.nrows.div_ceil(8);
                 }
-                let q = MvQ8BArgs {
-                    b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map },
-                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0,
-                };
-                let kname = if ntok > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
-                self.go(e, cls, kname, &q, (tg as usize, 1, 1), 128);
+                for c0 in (0..ntok).step_by(MVB_MAX_NT) {
+                    let cn = (ntok - c0).min(MVB_MAX_NT);
+                    let off = (c0 * d.stride) as u32;
+                    let mut qa = MvQuantBArgs {
+                        nslot: nslot as u32, ntok: cn as u32, tstride: d.stride as u32,
+                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                        in_off: [0; 4], k: [0; 4],
+                    };
+                    let mut max_nb = 0u32;
+                    for s in 0..nslot {
+                        qa.in_off[s] = slots[s].0 + off;
+                        qa.k[s] = slots[s].1;
+                        max_nb = max_nb.max(slots[s].1 / 32);
+                    }
+                    self.go(e, cls, "k_mv_quant_b", &qa, (max_nb as usize, cn, nslot), 32);
+                    let mut ac = a_base;
+                    if c0 > 0 {
+                        for i in 0..segs.len() {
+                            ac.seg[i].in_off += off;
+                            ac.seg[i].out_off += off;
+                            if ac.seg[i].res_off >= 0 { ac.seg[i].res_off += off as i32; }
+                        }
+                    }
+                    let (sm_lo, sm_hi) = if c0 == 0 {
+                        (seq_map as u32, (seq_map >> 32) as u32)
+                    } else {
+                        (0u32, 0u32)
+                    };
+                    let q = MvQ8BArgs {
+                        b: MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: sm_lo },
+                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: sm_hi, pad1: 0,
+                    };
+                    let kname = if cn > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
+                    self.go(e, cls, kname, &q, (tg as usize, 1, 1), 128);
+                }
                 return;
             }
         }
@@ -452,16 +479,28 @@ impl Engine {
         if !strict && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_F16 && s.epi == 0 && s.k % 8 == 0)
         {
-            let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
+            let mut a_base = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
             let mut tg = 0u32;
             for (i, s) in segs.iter().enumerate() {
-                a.seg[i] = *s;
-                a.seg[i].tg_start = tg;
+                a_base.seg[i] = *s;
+                a_base.seg[i].tg_start = tg;
                 tg += s.nrows.div_ceil(4);
             }
-            let b = MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
-            let kname = if ntok > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
-            self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
+            for c0 in (0..ntok).step_by(MVB_MAX_NT) {
+                let cn = (ntok - c0).min(MVB_MAX_NT);
+                let mut ac = a_base;
+                if c0 > 0 {
+                    let off = (c0 * d.stride) as u32;
+                    for i in 0..segs.len() {
+                        ac.seg[i].in_off += off;
+                        ac.seg[i].out_off += off;
+                    }
+                    if ac.post == 1 { ac.sel_off += off; }
+                }
+                let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: 0 };
+                let kname = if cn > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
+                self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
+            }
             return;
         }
         let mut a = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
@@ -486,10 +525,12 @@ impl Engine {
                 for i in 0..segs.len() {
                     ac.seg[i].in_off += off;
                     ac.seg[i].out_off += off;
+                    if ac.seg[i].res_off >= 0 { ac.seg[i].res_off += off as i32; }
                 }
                 if ac.post == 1 { ac.sel_off += off; }
             }
-            let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: seq_map };
+            let chunk_sm = if c0 < 8 { (seq_map >> (c0 * 8)) as u32 } else { 0u32 };
+            let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: chunk_sm };
             self.go(e, cls, "k_mv_b", &b, (tg as usize, 1, 1), 128);
         }
     }
@@ -529,7 +570,7 @@ impl Engine {
     /// One layer of a batched decode step: the single-token layer with a token axis. The arena offsets
     /// are the single-token `Arena` offsets, relative to each stream's slice.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u32, d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                    msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         let ntok = items.len();
         self.done.set(self.done.get() + 1);
@@ -748,7 +789,7 @@ impl Engine {
             && ntok >= 2
             && *ALLOW_TILED_MOE.get_or_init(|| std::env::var_os("INK_BATCH_TILED_MOE").map_or(true, |v| v != "0"));
         let bma = MoeBArgs { a: ma, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-                             as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map };
+                             as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map as u32 };
         let ta = TileArgs { ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off, tiles_off: d.tiles_off,
                             ntiles_off: d.ntiles_off, pad: [0; 2] };
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
@@ -763,9 +804,11 @@ impl Engine {
             let mut bma_gu = bma;
             bma_gu.a.norm_off = d.xq_off as i32;
             bma_gu.a.ss_off = d.xd_off as i32;
-            self.go(e, C_GU, "k_moe_gu_verify_b", &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
+            let gu_k = if ntok > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
+            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
         } else {
-            self.go(e, C_GU, "k_moe_gu_b", &bma, (FF / 4, ntok * TOPK, 1), 128);
+            let gu_k = if ntok > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
+            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok * TOPK, 1), 128);
         }
         if tiled_moe && l.dn.ty == T_IQ4_NL {
             let mqa = MoeQuantActArgs {
@@ -777,14 +820,25 @@ impl Engine {
             bma_dn.a.out_off = d.dn_part_off;
             bma_dn.a.norm_off = d.xq_off as i32;
             bma_dn.a.ss_off = d.xd_off as i32;
-            self.go(e, C_DOWN, "k_moe_down_verify_b", &bma_dn, (E / 16, ntok * TOPK, 1), 128);
+            let dn_k = if ntok > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
+            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok * TOPK, 1), 128);
             let spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
                 .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
                 .collect();
             let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
             self.run_verify_postconv(e, C_DOWN, &spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, d.dn_part_off, false);
         } else {
-            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+            for c0 in (0..ntok).step_by(MVB_NT) {
+                let cn = (ntok - c0).min(MVB_NT);
+                if c0 > 0 { e.buf(&d.buf, c0 * d.stride * 4, 2); }
+                let bma_c = MoeBArgs {
+                    ntok: cn as u32,
+                    pad: (seq_map >> (c0 * 8)) as u32,
+                    ..bma
+                };
+                self.go(e, C_DOWN, "k_moe_down_b", &bma_c, ((E as u32 / dn_rw / 4) as usize, cn, 1), 128);
+            }
+            if ntok > MVB_NT { e.buf(&d.buf, 0, 2); }
         }
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
@@ -1603,6 +1657,16 @@ impl Engine {
 
     pub fn dspark_max_draft(&self) -> usize {
         self.dspark.borrow().as_ref().map_or(0, |ds| ds.max_draft)
+    }
+
+    pub fn dspark_acc_ema(&self, seq: usize) -> f32 {
+        self.dspark.borrow().as_ref().map_or(0.65, |ds| ds.acc_ema(seq))
+    }
+
+    pub fn dspark_note_plain_step(&self, seq: usize) {
+        if let Some(ds) = self.dspark.borrow().as_ref() {
+            ds.note_plain_step(seq);
+        }
     }
 
     pub fn dspark_try_reattach(&self, seq: usize, prefix_keys: &[u32], exact: bool) -> bool {

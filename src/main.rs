@@ -1526,8 +1526,8 @@ fn main() {
 
 fn paged_batch_size(o: &Opts) -> usize {
     let raw = o.batch.split(',').next().unwrap_or("4").parse::<usize>().unwrap_or(4);
-    let clamped = raw.clamp(1, engine::MVB_NT);
-    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_NT {
+    let clamped = raw.clamp(1, engine::MVB_MAX_NT);
+    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_MAX_NT {
         eprintln!("[inkling] batch-paged/serve-paged: clamping -b {raw} to max_batch={clamped}");
     }
     clamped
