@@ -714,12 +714,21 @@ impl Engine {
     /// Apply one `PbEdit` directly onto `self.pb` (keeping transposed SoA conv twins in sync).
     fn apply_pb_edit(&self, p: crate::qualia::PbEdit) {
         use crate::qualia::{PbKind, PbOp};
+        let max_elems = p.kind.elem_count(p.layer);
+        assert!(
+            max_elems > 0 && (p.idx as usize) < max_elems,
+            ".qualia PB {:?} layer={} idx={} out of bounds (valid len={max_elems})",
+            p.kind, p.layer, p.idx
+        );
+        let pb_len = self.pb.length();
         let patch_f32 = |byte_off: usize| {
+            assert!(byte_off + 4 <= pb_len, ".qualia PB f32 offset {byte_off} out of bounds ({pb_len})");
             let mut v = self.pb.read_range::<f32>(byte_off, 1)[0];
             v = match p.op { PbOp::Add => v + p.value, PbOp::Scale => v * p.value };
             self.pb.write_range(byte_off, &v.to_le_bytes());
         };
         let patch_f16 = |byte_off: usize| {
+            assert!(byte_off + 2 <= pb_len, ".qualia PB f16 offset {byte_off} out of bounds ({pb_len})");
             let raw = self.pb.read_range::<u8>(byte_off, 2);
             let mut v = crate::kvrec::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
             v = match p.op { PbOp::Add => v + p.value, PbOp::Scale => v * p.value };
@@ -836,6 +845,13 @@ impl Engine {
         self.qualia_gains.borrow_mut().extend(qf.gains.iter().copied());
         self.qualia_gates_src.borrow_mut().extend(qf.gates.iter().cloned());
         self.qualia_ctrlscales.borrow_mut().extend(qf.ctrlscales.iter().copied());
+        for lg in &qf.logits {
+            assert!(
+                (lg.tok as usize) < self.n_vocab,
+                ".qualia LogitBias tok={} out of vocab range ({})",
+                lg.tok, self.n_vocab
+            );
+        }
         self.qualia_logits_src.borrow_mut().extend(qf.logits.iter().copied());
         for bi in &qf.biases {
             let mut b = bi.clone();

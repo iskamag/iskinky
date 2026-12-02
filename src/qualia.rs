@@ -268,6 +268,30 @@ impl PbKind {
     pub fn is_f16(self) -> bool {
         matches!(self, Self::CtrlDown | Self::CtrlGain | Self::CtrlForget)
     }
+
+    /// Valid element count for `(self, layer)` in Inkling-2-Mini's `PB` buffer (0 if absent on `layer`).
+    pub fn elem_count(self, layer: u8) -> usize {
+        let l = layer as usize;
+        let is_full = l % 6 == 5;
+        let is_loop = (6..18).contains(&l);
+        match self {
+            Self::OutputResQuery => QUALIA_E,
+            _ if l >= 24 => 0,
+            Self::ExpBias => 128,
+            Self::AttnNorm => if is_full { 0 } else { QUALIA_E },
+            Self::QInpNorm | Self::KInpNorm | Self::VInpNorm => if is_full { QUALIA_E } else { 0 },
+            Self::FfnNorm | Self::FfnResQuery => QUALIA_E,
+            Self::AttnResQuery => if l == 0 { 0 } else if is_full { 3 * QUALIA_E } else { QUALIA_E },
+            Self::QClip => 24 * 128,
+            Self::RelClip => 24 * 16,
+            Self::RelBiasTable => 1024 * 16,
+            Self::KConv | Self::VConv => 8 * 128 * 4,
+            Self::AttnPostConv | Self::FfnPostConv => QUALIA_E * 4,
+            Self::CtrlDown => if is_loop { 4 * 64 * 2 * QUALIA_E } else { 0 },
+            Self::CtrlGain | Self::CtrlForget => if is_loop { 4 * QUALIA_E * 64 } else { 0 },
+            Self::MsgQuery => if is_loop { 4 * QUALIA_E } else { 0 },
+        }
+    }
 }
 
 #[repr(u8)]
@@ -472,10 +496,17 @@ impl QualiaFile {
         }
 
         // 3. BIAS (16 B header + dim*4 B payload)
+        let max_bias = (b.len().saturating_sub(off)) / 16;
+        if n_bias > max_bias {
+            return Err(format!(".qualia n_bias={n_bias} exceeds remaining bytes"));
+        }
         let mut biases = Vec::with_capacity(n_bias);
         for _ in 0..n_bias {
             need(off, 16, "bias header")?;
             let layer = b[off];
+            if layer as usize >= 24 {
+                return Err(format!(".qualia bias layer {layer} >= 24"));
+            }
             let pass_mask = b[off + 1];
             let target = BiasTarget::from_u8(b[off + 2])?;
             let flags = b[off + 3];
@@ -519,17 +550,27 @@ impl QualiaFile {
         need(off, n_pb.checked_mul(12).ok_or("n_pb overflow")?, "pb")?;
         let mut pbs = Vec::with_capacity(n_pb);
         for _ in 0..n_pb {
-            pbs.push(PbEdit {
-                kind: PbKind::from_u8(b[off])?,
-                layer: b[off + 1],
-                op: PbOp::from_u8(b[off + 2])?,
-                idx: u32_at(off + 4),
-                value: f32_at(off + 8),
-            });
+            let kind = PbKind::from_u8(b[off])?;
+            let layer = b[off + 1];
+            let op = PbOp::from_u8(b[off + 2])?;
+            let idx = u32_at(off + 4);
+            let value = f32_at(off + 8);
+            let max_elems = kind.elem_count(layer);
+            if max_elems == 0 || (idx as usize) >= max_elems {
+                return Err(format!(
+                    ".qualia PB {:?} layer={layer} idx={idx} out of bounds (valid len={max_elems})",
+                    kind
+                ));
+            }
+            pbs.push(PbEdit { kind, layer, op, idx, value });
             off += 12;
         }
 
         // 5. GATE (12 B header + kind-specific payload)
+        let max_gate = (b.len().saturating_sub(off)) / 12;
+        if n_gate > max_gate {
+            return Err(format!(".qualia n_gate={n_gate} exceeds remaining bytes"));
+        }
         let mut gates = Vec::with_capacity(n_gate);
         for _ in 0..n_gate {
             need(off, 12, "gate header")?;
@@ -550,6 +591,9 @@ impl QualiaFile {
                     let mut exps = Vec::with_capacity(n);
                     for _ in 0..n {
                         let e = u16_at(off);
+                        if e >= 128 {
+                            return Err(format!(".qualia RouteSoft expert id {e} >= 128"));
+                        }
                         let theta = f32_at(off + 2);
                         let gamma = f32_at(off + 6);
                         off += 10;
@@ -583,9 +627,14 @@ impl QualiaFile {
         need(off, n_ctrlscale.checked_mul(8).ok_or("n_ctrlscale overflow")?, "ctrlscale")?;
         let mut ctrlscales = Vec::with_capacity(n_ctrlscale);
         for _ in 0..n_ctrlscale {
+            let layer = b[off];
+            let ctrl = b[off + 1];
+            if !(6..18).contains(&(layer as usize)) || ctrl >= 4 {
+                return Err(format!(".qualia ctrlscale invalid layer={layer} ctrl={ctrl}"));
+            }
             ctrlscales.push(CtrlScale {
-                layer: b[off],
-                ctrl: b[off + 1],
+                layer,
+                ctrl,
                 pass_mask: b[off + 2],
                 kappa: f32_at(off + 4),
             });
@@ -593,10 +642,18 @@ impl QualiaFile {
         }
 
         // 7. LOWRANK (8 B header + 2*r*E*4 B)
+        let min_lr = 8 + QUALIA_E * 8;
+        let max_lr = (b.len().saturating_sub(off)) / min_lr;
+        if n_lowrank > max_lr {
+            return Err(format!(".qualia n_lowrank={n_lowrank} exceeds remaining bytes"));
+        }
         let mut lowranks = Vec::with_capacity(n_lowrank);
         for _ in 0..n_lowrank {
             need(off, 8, "lowrank header")?;
             let layer = b[off];
+            if layer as usize >= 24 {
+                return Err(format!(".qualia lowrank layer {layer} >= 24"));
+            }
             let pass_mask = b[off + 1];
             let target = BiasTarget::from_u8(b[off + 2])?;
             let r = b[off + 3];
@@ -1233,6 +1290,21 @@ mod tests {
         let mut bad = q.clone();
         bad.biases[0].gate_id = 99;
         assert!(QualiaFile::from_bytes(&bad.to_bytes()).is_err());
+
+        // Reject crafted header counts (OOM guard), out-of-bounds PB idx, and bad RouteSoft expert id
+        let mut crafted = vec![0u8; 56];
+        crafted[0..8].copy_from_slice(QUALIA_MAGIC);
+        crafted[8..12].copy_from_slice(&2u32.to_le_bytes());
+        crafted[24..28].copy_from_slice(&u32::MAX.to_le_bytes()); // n_bias = 0xFFFF_FFFF
+        assert!(QualiaFile::from_bytes(&crafted).is_err());
+
+        let mut bad_pb = q.clone();
+        bad_pb.pbs[0].idx = 999_999;
+        assert!(QualiaFile::from_bytes(&bad_pb.to_bytes()).is_err());
+
+        let mut bad_exp = q.clone();
+        bad_exp.gates[0].params = GateParams::RouteSoft(vec![(200, 0.0, 1.0)]);
+        assert!(QualiaFile::from_bytes(&bad_exp.to_bytes()).is_err());
 
         // Load real lighthouse.q2 if present in workspace
         let lh = Path::new("ref/research/neon/cartridges/lighthouse.q2");
