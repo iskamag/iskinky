@@ -398,6 +398,17 @@ impl Engine {
     }
     pub(super) fn cs_bak(&self, e: &Enc, seq: usize, dir: u32) { self.cs_bak_tok(e, seq, seq, dir) }
 
+    /// Restore a sub-range `[sub_off .. sub_off + sub_len)` (in floats) of one tail slot's
+    /// (`LOOP_END..N_PHYS`) conv state from `cs_bak` (used by Dual-Row Loop-CD Tail).
+    pub(super) fn cs_bak_slot_restore(&self, e: &Enc, seq: usize, slot: usize, sub_off: u32, sub_len: u32) {
+        let slot_local = slot - LOOP_END;
+        let off = self.cs_off(seq, slot) + sub_off;
+        let bak_byte_off = ((seq * (N_PHYS - LOOP_END) + slot_local) * NCH * 3 + sub_off as usize) * 4;
+        e.buf(&self.cs_bak, bak_byte_off, 8);
+        self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n: sub_len, dir: 1, pad: 0 }, ((sub_len as usize).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
+    }
+
     /// --loop-cd on the prefill path: the tail slots' K/V row at `pos`, out to `kv_bak` (dir 0) or back
     /// (dir 1). One table entry per (slot, K or V); the sliding-window slots and the full-attention slots
     /// live in different buffers, so they are two dispatches with an entry each per slot.

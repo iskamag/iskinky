@@ -53,7 +53,12 @@ impl Engine {
             "verify_batch_multi total_ntok={total_ntok} exceeds SPEC_MAX_VERIFY");
 
         self.ensure_spec_scratch();
-        self.batch_arena(total_ntok);
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let cd = alpha != 0.0;
+        let dual_tail = cd && self.dual_tail_enabled(total_ntok);
+
+        self.batch_arena(if dual_tail { total_ntok * 2 } else { total_ntok });
         for &(seq, pos0, tokens) in blocks {
             self.set_tokens_on(seq, pos0, tokens);
         }
@@ -109,18 +114,16 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut cur_blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let alpha = self.loop_cd.get();
-        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
-        let cd = alpha != 0.0;
 
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 0); }
-            cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
+            cur = self.layer_verify_multi(&e, &spans, None, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
         }
         let prelude = cur;
         let prelude_blocks = cur_blocks.clone();
         let mut bank = (0usize, 0usize);
+        let mut saved_early_nvec = 0usize;
         for pass in 0..N_PASS {
             if pass > 0 { cur = prelude; cur_blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -128,21 +131,68 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 2); }
-                cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut cur_blocks, msg, &mut va, &pinned, true);
+                cur = self.layer_verify_multi(&e, &spans, None, total_ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut cur_blocks, msg, &mut va, &pinned, true);
             }
             bank = (*cur_blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if cd && pass == cd_pass {
-                self.contrast_logits_verify_multi(&e, &spans, total_ntok, seq_map, d, cur, &cur_blocks, prelude);
+                if dual_tail {
+                    // Save Pass-`cd_pass` hidden states [cur_blocks.., cur] into `ar.msg[0..4]` of
+                    // free slices `total_ntok..2*total_ntok` (completely disjoint from `Arena::vec(0..16)`
+                    // and untouched by Pass 1/2!).
+                    let nvec = cur_blocks.len() + 1;
+                    assert!(nvec <= 4, "dual_tail expected <= 4 state vectors, got {nvec}");
+                    saved_early_nvec = nvec;
+                    for b in 0..total_ntok {
+                        let s_src = (b * d.stride) as u32;
+                        let s_dst = ((total_ntok + b) * d.stride) as u32;
+                        for (vi, &v) in cur_blocks.iter().enumerate() {
+                            self.copy_f32(&e, &d.buf, s_src + Arena::vec(v), &d.buf, s_dst + self.ar.msg[vi], E as u32);
+                        }
+                        self.copy_f32(&e, &d.buf, s_src + Arena::vec(cur), &d.buf, s_dst + self.ar.msg[cur_blocks.len()], E as u32);
+                    }
+                } else {
+                    self.contrast_logits_verify_multi(&e, &spans, total_ntok, seq_map, d, cur, &cur_blocks, prelude);
+                }
             }
         }
-        for ip in LOOP_END..N_PHYS {
-            cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
+        if dual_tail {
+            // Align saved Pass-`cd_pass` state vectors from `ar.msg[0..4]` into Pass 2's exact
+            // arena vector slots `[cur_blocks.., cur]` so layers 18..23 batch both rows 1x!
+            assert_eq!(saved_early_nvec, cur_blocks.len() + 1);
+            for b in 0..total_ntok {
+                let s_dst = ((total_ntok + b) * d.stride) as u32;
+                for (vi, &v) in cur_blocks.iter().enumerate() {
+                    self.copy_f32(&e, &d.buf, s_dst + self.ar.msg[vi], &d.buf, s_dst + Arena::vec(v), E as u32);
+                }
+                self.copy_f32(&e, &d.buf, s_dst + self.ar.msg[cur_blocks.len()], &d.buf, s_dst + Arena::vec(cur), E as u32);
+            }
+            for sp in &spans { self.cs_bak(&e, sp.seq, 0); }
+            let early_spans: Vec<VerifySpan> = spans.iter()
+                .map(|sp| VerifySpan { slice0: sp.slice0 + total_ntok, ..*sp })
+                .collect();
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_verify_multi(&e, &spans, Some(&early_spans), total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
+            }
+        } else {
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_verify_multi(&e, &spans, None, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
+            }
         }
 
         // 5. Output mix + lm_head (fused --loop-cd if enabled) + greedy argmax into compact token slots.
         if cd {
-            self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok);
-            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
+            if dual_tail {
+                self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok * 2);
+                if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
+                for b in 0..total_ntok {
+                    let src = ((total_ntok + b) * d.stride) as u32 + self.ar.fout;
+                    let dst = (b * d.stride) as u32 + self.ar.fout2;
+                    self.copy_f32(&e, &d.buf, src, &d.buf, dst, E as u32);
+                }
+            } else {
+                self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok);
+                if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
+            }
             self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, total_ntok);
         } else {
             self.output_logits_batch(&e, cur, &cur_blocks, self.ar.logits, d, total_ntok);
@@ -692,7 +742,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         self.in_cd_tail.set(true);
         for ip in LOOP_END..N_PHYS {
-            early = self.layer_verify_multi(e, spans, total_ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
+            early = self.layer_verify_multi(e, spans, None, total_ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
         }
         self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, total_ntok);
@@ -707,65 +757,35 @@ impl Engine {
         msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
     ) -> usize {
         let span = [VerifySpan { seq, pos0, slice0: 0, ntok }];
-        self.layer_verify_multi(e, &span, ntok, seq_map, d, slot, ip, cur, blocks, msg, va, pinned, save_hist)
+        self.layer_verify_multi(e, &span, None, ntok, seq_map, d, slot, ip, cur, blocks, msg, va, pinned, save_hist)
     }
 
-    /// One layer of a packed multi-stream speculative verify pass (`sum(sp.ntok) == total_ntok <= 8`).
-    /// All heavy GEMVs (`QKV`, `WO`, `router`), loop controllers, depth mixes, and MoE experts run
-    /// ONCE in parallel across all `total_ntok` slices; per-stream 4-tap convs (`k_verify_kvprep`,
-    /// `k_verify_postconv`) and GQA-packed shared-KV attention run per stream span.
+    /// Whether Zero-Shadow Dual-Row Loop-CD Tail can batch `ntok` real + `ntok` early rows (`<= 8`)
+    /// through layers `18..23` in one pass (disabled under `strict_parity()`, `INK_DUAL_TAIL=0`, or
+    /// when a `.qualia` bias/gate/lowrank distinguishes real vs contrast tail layers).
+    pub(super) fn dual_tail_enabled(&self, ntok: usize) -> bool {
+        static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if ntok == 0 || ntok > 4 || strict_parity() {
+            return false;
+        }
+        if !*ALLOW.get_or_init(|| std::env::var_os("INK_DUAL_TAIL").map_or(true, |v| v != "0")) {
+            return false;
+        }
+        let has_tail_qualia_asym = self.qualia_bias_edits.borrow().iter().any(|be| {
+            (be.layer as usize) >= LOOP_END
+                && ((be.flags & (crate::qualia::BIAS_FLAG_NO_CD_TAIL | crate::qualia::BIAS_FLAG_THINK_ONLY)) != 0
+                    || be.gate_id != crate::qualia::NO_GATE)
+        }) || self.qualia_lowranks_src.borrow().iter().any(|lr| (lr.layer as usize) >= LOOP_END);
+        !has_tail_qualia_asym
+    }
+
+    /// Packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn layer_verify_multi(
-        &self, e: &Enc, spans: &[VerifySpan], ntok: usize, seq_map: u32, d: &BatchDec,
-        slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
-        msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
-    ) -> usize {
-        self.done.set(self.done.get() + 1);
+    fn run_verify_kv_attn(
+        &self, e: &Enc, spans: &[VerifySpan], d: &BatchDec, slot: usize, ip: usize, save_hist: bool,
+    ) {
         let l = &self.layers[ip];
         let ar = self.ar;
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
-        let mut st = blocks.clone(); st.push(cur);
-        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
-
-        // ---- attention inputs
-        let xin: [u32; 3];
-        if let Some(lw) = ctl {
-            let (b0, b1) = msg.unwrap();
-            let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &[]);
-            if l.swa { ja.ncopy[0] = [ar.cat[0] as i32, ar.cat[1] as i32, ar.cat[2] as i32]; }
-            else { for j in 0..3 { ja.ncopy[j][0] = ar.cat[j] as i32; } }
-            let mut jm = self.mix_job(&[b0, b1], lw.msg_query as i32, 4, &ar.msg, &[]);
-            for j in 0..4 { jm.ncopy[j][0] = (ar.cat[j] + E as u32) as i32; }
-            self.mix_batch(e, C_MIXA, &[ja, jm], d, ntok);
-            let mut cj = Vec::new();
-            for j in 0..3 {
-                let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
-                cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
-                                  forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
-            }
-            self.ctrl_dec_batch(e, ip, slot, &cj, d, ntok);
-            xin = ar.cin;
-        } else {
-            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
-            self.mix_batch(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)], d, ntok);
-            xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
-        }
-        if l.swa {
-            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], d.stride as u32, ntok, 0);
-        } else {
-            for j in 0..3 {
-                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], d.stride as u32, ntok, 0);
-            }
-        }
-        // ---- fused QKV projections (parallel across all `total_ntok` verify slices)
-        let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
-                            Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
-        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
-        self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, d.stride as u32, ntok, 0);
-
-        // ---- packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = !l.swa && self.kv4;
         let slot_i = self.slot_kind[slot].1 as u32;
@@ -807,14 +827,17 @@ impl Engine {
             e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
             e.buf(&p.tables[0], 0, 8);
             let spec_b = self.spec.borrow();
-            e.buf(&spec_b.as_ref().unwrap().hist, 0, 9);
+            if save_hist {
+                e.buf(&spec_b.as_ref().unwrap().hist, 0, 9);
+            } else {
+                e.buf(&d.buf, 0, 9);
+            }
         }
         self.go(e, C_ATTN, "k_verify_kvprep_multi", &vkpm, (NKV, 2, spans.len()), 128);
         e.unbind(8);
         e.unbind(9);
 
         if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2) {
-            // Single-dispatch GQA-packed shared-KV verify attention across ALL spans!
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
                 tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
@@ -900,6 +923,99 @@ impl Engine {
                 if sp.slice0 > 0 { e.buf(&d.buf, 0, 2); }
             }
         }
+    }
+
+    /// Packed multi-span sequential 4-tap post-conv (+ residual + optional MoE tiled down sum).
+    #[allow(clippy::too_many_arguments)]
+    fn run_verify_postconv(
+        &self, e: &Enc, cls: u32, spans: &[VerifySpan], d: &BatchDec, slot: usize,
+        in_off: u32, out_off: u32, convw_off: u32, res_off: i32,
+        hist_ch_off: u32, cs_ch_off: u32, pad0: u32, save_hist: bool,
+    ) {
+        let mut pcm = VerifyPostConvMultiArgs {
+            n_spans: spans.len() as u32, tstride: d.stride as u32,
+            in_off, out_off, convw_off, res_off,
+            save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off,
+            pad0, ..Default::default()
+        };
+        for (i, &sp) in spans.iter().enumerate() {
+            pcm.ntok[i] = sp.ntok as u32;
+            pcm.slice0[i] = sp.slice0 as u32;
+            pcm.cs_off[i] = self.cs_off(sp.seq, slot) + cs_ch_off;
+        }
+        let spec_b = self.spec.borrow();
+        if save_hist {
+            e.buf(&spec_b.as_ref().unwrap().hist, 0, 8);
+        } else {
+            e.buf(&d.buf, 0, 8);
+        }
+        self.go(e, cls, "k_verify_postconv_multi", &pcm, (E / 32, spans.len(), 1), 32);
+        e.unbind(8);
+    }
+
+    /// One layer of a packed multi-stream speculative verify pass (`sum(sp.ntok) == total_ntok <= 8`).
+    /// When `dual_early` is `Some(early_spans)` (Zero-Shadow Dual-Row Loop-CD Tail for `total_ntok <= 4`),
+    /// all heavy GEMVs (`QKV`, `WO`, `router`), depth mixes, and MoE experts run ONCE across `2 * ntok`
+    /// slices (`real` in `0..ntok`, `early` in `ntok..2*ntok`); K/V attention & 4-tap convs run `early`
+    /// first, restore the single slot's CS sub-range from `cs_bak`, then run `real` overwriting K/V in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layer_verify_multi(
+        &self, e: &Enc, spans: &[VerifySpan], dual_early: Option<&[VerifySpan]>, ntok: usize, seq_map: u32, d: &BatchDec,
+        slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
+    ) -> usize {
+        self.done.set(self.done.get() + 1);
+        let l = &self.layers[ip];
+        let ar = self.ar;
+        let ntok_exec = if dual_early.is_some() { ntok * 2 } else { ntok };
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
+        let mut st = blocks.clone(); st.push(cur);
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+
+        // ---- attention inputs
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &[]);
+            if l.swa { ja.ncopy[0] = [ar.cat[0] as i32, ar.cat[1] as i32, ar.cat[2] as i32]; }
+            else { for j in 0..3 { ja.ncopy[j][0] = ar.cat[j] as i32; } }
+            let mut jm = self.mix_job(&[b0, b1], lw.msg_query as i32, 4, &ar.msg, &[]);
+            for j in 0..4 { jm.ncopy[j][0] = (ar.cat[j] + E as u32) as i32; }
+            self.mix_batch(e, C_MIXA, &[ja, jm], d, ntok_exec);
+            let mut cj = Vec::new();
+            for j in 0..3 {
+                let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
+                cj.push(CtrlJob { u_off: u, m_off: ar.msg[j], d_off: lw.down[j], out_off: ar.ctrlg[j], gain_off: lw.gain[j],
+                                  forget_off: lw.forget[j], res_out: ar.cin[j], ss_off: ar.ssp[j], norm_w: norms[j], ctr: 8 + j as u32 });
+            }
+            self.ctrl_dec_batch(e, ip, slot, &cj, d, ntok_exec);
+            xin = ar.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            self.mix_batch(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)], d, ntok_exec);
+            xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
+        }
+        if l.swa {
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[0], d.stride as u32, ntok_exec, 0);
+        } else {
+            for j in 0..3 {
+                self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], d.stride as u32, ntok_exec, 0);
+            }
+        }
+        // ---- fused QKV projections (parallel across all `ntok_exec` verify slices)
+        let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
+                            Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
+        self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok_exec, seq_map);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, d.stride as u32, ntok_exec, 0);
+
+        // ---- packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention
+        if let Some(early_spans) = dual_early {
+            self.run_verify_kv_attn(e, early_spans, d, slot, ip, false);
+            for sp in spans { self.cs_bak_slot_restore(e, sp.seq, slot, 0, (2 * NKV * HD * 3) as u32); }
+        }
+        self.run_verify_kv_attn(e, spans, d, slot, ip, save_hist);
 
         // ---- output projection (raw, parallel) + packed multi-span sequential 4-tap attn_post_conv (+ residual)
         let block_start = ip % BLOCK == 0;
@@ -907,54 +1023,42 @@ impl Engine {
         let mid = va.alloc(&live);
         let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
         so.epi = 0; so.res_off = -1;
-        self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
-        {
-            let mut pcm = VerifyPostConvMultiArgs {
-                n_spans: spans.len() as u32, tstride: d.stride as u32,
-                in_off: Arena::vec(mid), out_off: Arena::vec(mid),
-                convw_off: l.attn_post_conv,
-                res_off: if block_start { -1 } else { Arena::vec(cur) as i32 },
-                save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD) as u32,
-                pad0: 0, ..Default::default()
-            };
-            for (i, &sp) in spans.iter().enumerate() {
-                pcm.ntok[i] = sp.ntok as u32;
-                pcm.slice0[i] = sp.slice0 as u32;
-                pcm.cs_off[i] = self.cs_off(sp.seq, slot) + (2 * NKV * HD * 3) as u32;
-            }
-            let spec_b = self.spec.borrow();
-            e.buf(&spec_b.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_WO, "k_verify_postconv_multi", &pcm, (E / 32, spans.len(), 1), 32);
-            e.unbind(8);
+        self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok_exec, seq_map);
+        let attn_res = if block_start { -1 } else { Arena::vec(cur) as i32 };
+        let attn_cs_off = (2 * NKV * HD * 3) as u32;
+        if let Some(early_spans) = dual_early {
+            self.run_verify_postconv(e, C_WO, early_spans, d, slot, Arena::vec(mid), Arena::vec(mid), l.attn_post_conv, attn_res, (2 * NKV * HD) as u32, attn_cs_off, 0, false);
+            for sp in spans { self.cs_bak_slot_restore(e, sp.seq, slot, attn_cs_off, (E * 3) as u32); }
         }
-        self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), d.stride as u32, ntok);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
-        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], Arena::vec(mid), d.stride as u32, ntok);
+        self.run_verify_postconv(e, C_WO, spans, d, slot, Arena::vec(mid), Arena::vec(mid), l.attn_post_conv, attn_res, (2 * NKV * HD) as u32, attn_cs_off, 0, save_hist);
+        self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), d.stride as u32, ntok_exec);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok_exec, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], Arena::vec(mid), d.stride as u32, ntok_exec);
         if block_start { blocks.push(cur); }
 
-        // ---- FFN input + router + MoE experts (parallel across `total_ntok`, skip fused post-conv via pad[2]=1)
+        // ---- FFN input + router + MoE experts (parallel across `ntok_exec`, skip fused post-conv via pad[2]=1)
         let mut st = blocks.clone(); st.push(mid);
         let x_off = if let Some(lw) = ctl {
             let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
             jf.ncopy[0][0] = ar.cat[3] as i32;
-            self.mix_batch(e, C_MIXF, &[jf], d, ntok);
+            self.mix_batch(e, C_MIXF, &[jf], d, ntok_exec);
             let job = CtrlJob { u_off: ar.fin, m_off: ar.msg[3], d_off: lw.down[3], out_off: ar.ctrlg[3], gain_off: lw.gain[3],
                                 forget_off: lw.forget[3], res_out: ar.finc, ss_off: ar.ssp[3], norm_w: l.ffn_norm as i32, ctr: 11 };
-            self.ctrl_dec_batch(e, ip, slot, &[job], d, ntok);
+            self.ctrl_dec_batch(e, ip, slot, &[job], d, ntok_exec);
             ar.finc
         } else {
             let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
-            self.mix_batch(e, C_MIXF, &[jf], d, ntok);
+            self.mix_batch(e, C_MIXF, &[jf], d, ntok_exec);
             ar.fin
         };
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let split_router = self.qualia_needs_split_router(ip, slot);
         let rpost = MvArgs { post: (!split_router) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok, seq_map);
+        self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok_exec, seq_map);
         if split_router {
-            self.eval_qualia_route_soft(e, ip, slot, ar.rlog, d.stride as u32, ntok);
-            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, ar.rlog, d.stride as u32, ntok, 0);
-            self.run_topk_strided(e, ar.rlog, l.exp_bias, sel, d.stride as u32, ntok);
+            self.eval_qualia_route_soft(e, ip, slot, ar.rlog, d.stride as u32, ntok_exec);
+            self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, ar.rlog, d.stride as u32, ntok_exec, 0);
+            self.run_topk_strided(e, ar.rlog, l.exp_bias, sel, d.stride as u32, ntok_exec);
         }
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
@@ -970,71 +1074,58 @@ impl Engine {
             pad: [dn_rw, strict_parity() as u32, 1], // pad[2]=1: skip fused post-conv, output raw y into Arena::vec(out)
         };
         let bma = MoeBArgs {
-            a: ma, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
+            a: ma, ntok: ntok_exec as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
             as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map,
         };
         let ta = TileArgs {
-            ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
+            ntok: ntok_exec as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off,
             tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: [0; 2],
         };
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
         if !strict_parity() && l.gu.ty == T_IQ4_XS {
             let qa = MvQuantBArgs {
-                nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
+                nslot: 1, ntok: ntok_exec as u32, tstride: d.stride as u32,
                 xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
                 in_off: [x_off, 0, 0, 0],
                 k: [E as u32, 0, 0, 0],
             };
-            self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok, 1), 32);
+            self.go(e, C_GU, "k_mv_quant_b", &qa, (E / 32, ntok_exec, 1), 32);
             let mut bma_gu = bma;
             bma_gu.a.norm_off = d.xq_off as i32;
             bma_gu.a.ss_off = d.xd_off as i32;
-            let gu_k = if ntok > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
-            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
+            let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
+            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok_exec * TOPK, 1), 128);
         } else {
-            let gu_k = if ntok > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
-            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok * TOPK, 1), 128);
+            let gu_k = if ntok_exec > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
+            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok_exec * TOPK, 1), 128);
         }
         let use_tiled_dn = !strict_parity() && l.dn.ty == T_IQ4_NL;
         let dn_part_off = if use_tiled_dn {
             let mqa = MoeQuantActArgs {
-                ntok: ntok as u32, tstride: d.stride as u32, act_off: ar.act,
+                ntok: ntok_exec as u32, tstride: d.stride as u32, act_off: ar.act,
                 xq_off: d.xq_off, xd_off: d.xd_off, pad: [0; 3],
             };
-            self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok), 32);
+            self.go(e, C_DOWN, "k_moe_quant_act_b", &mqa, (FF / 32, TOPK, ntok_exec), 32);
             let mut bma_dn = bma;
             bma_dn.a.out_off = d.dn_part_off;
             bma_dn.a.norm_off = d.xq_off as i32;
             bma_dn.a.ss_off = d.xd_off as i32;
-            let dn_k = if ntok > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
-            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok * TOPK, 1), 128);
+            let dn_k = if ntok_exec > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
+            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok_exec * TOPK, 1), 128);
             d.dn_part_off
         } else {
-            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok, 1), 128);
+            self.go(e, C_DOWN, "k_moe_down_b", &bma, ((E as u32 / dn_rw / 4) as usize, ntok_exec, 1), 128);
             0
         };
-        {
-            let mut pcm = VerifyPostConvMultiArgs {
-                n_spans: spans.len() as u32, tstride: d.stride as u32,
-                in_off: Arena::vec(out), out_off: Arena::vec(out),
-                convw_off: l.ffn_post_conv,
-                res_off: Arena::vec(mid) as i32,
-                save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD + E) as u32,
-                pad0: dn_part_off, ..Default::default()
-            };
-            for (i, &sp) in spans.iter().enumerate() {
-                pcm.ntok[i] = sp.ntok as u32;
-                pcm.slice0[i] = sp.slice0 as u32;
-                pcm.cs_off[i] = self.cs_off(sp.seq, slot) + ((2 * NKV * HD + E) * 3) as u32;
-            }
-            let spec_b = self.spec.borrow();
-            e.buf(&spec_b.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_DOWN, "k_verify_postconv_multi", &pcm, (E / 32, spans.len(), 1), 32);
-            e.unbind(8);
+        let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
+        if let Some(early_spans) = dual_early {
+            self.run_verify_postconv(e, C_DOWN, early_spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, dn_part_off, false);
+            for sp in spans { self.cs_bak_slot_restore(e, sp.seq, slot, ffn_cs_off, (E * 3) as u32); }
         }
-        self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
-        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
-        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x_off, Arena::vec(out), d.stride as u32, ntok);
+        self.run_verify_postconv(e, C_DOWN, spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, dn_part_off, save_hist);
+        self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok_exec);
+        self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok_exec, 0);
+        self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x_off, Arena::vec(out), d.stride as u32, ntok_exec);
         self.last_out.set(out);
         self.last_mid.set(mid);
         out
