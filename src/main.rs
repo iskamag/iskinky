@@ -82,7 +82,7 @@ options:
   --spec-loop-n K   draft tokens per --spec-loop round (1..=7, default 3)
   --spec-loop-mode M  --spec-loop draft path: l2t (1-pass Pass 2 KV, default), l02 (Loop 0 -> Loop 2), or l0 (Loop 0 -> Tail)
   --dspark PATH     load Inkling-2-Mini native DSpark block-8 drafter GGUF for lossless speculative decoding (implies paged KV)
-  --dspark-n D      max draft tokens per DSpark round (1..=7, default 4)
+  --dspark-n D      max draft tokens per DSpark round (1..=7, default 5 with adaptive K)
   --mmproj PATH     load Inkling-2-Mini inkling2v vision projector GGUF into Host RAM (0 MB VRAM, CPU AVX2)
   --image PATH      attach image file/URL/data-URL to `run` prompt (repeatable; requires --mmproj)
   --cpu-offload     dynamic CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
@@ -129,7 +129,7 @@ fn parse() -> (String, Opts) {
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
-                       dspark_path: String::new(), dspark_n: 4, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
+                       dspark_path: String::new(), dspark_n: 5, mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
                        chunk_reuse: None, host_cache_mib: None };
     while let Some(a) = args.next() {

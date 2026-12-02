@@ -231,9 +231,7 @@ impl<'a> Session<'a> {
                 let (emitted, accepted, committed) = if sampler.greedy() {
                     crate::specdec::verify_greedy(&drafts, &target_am)
                 } else {
-                    let lg_vecs: Vec<Vec<f32>> = (0..ntok).map(|b| eng.batch_logits(b)).collect();
-                    let lg_refs: Vec<&[f32]> = lg_vecs.iter().map(|v| v.as_slice()).collect();
-                    crate::specdec::verify_rejection_stochastic(&drafts, draft_dists.as_ref().unwrap(), &lg_refs, sampler)
+                    crate::specdec::verify_rejection_stochastic_lazy(&drafts, draft_dists.as_ref().unwrap(), |b| eng.batch_logits(b), sampler)
                 };
 
                 if diag {
@@ -309,14 +307,10 @@ impl<'a> Session<'a> {
 
                 let (emitted, accepted, committed) = if sampler.greedy() {
                     crate::specdec::verify_greedy(&drafts, &target_am)
+                } else if let Some(ref dists) = draft_dists {
+                    crate::specdec::verify_rejection_stochastic_lazy(&drafts, dists, |b| eng.batch_logits(b), sampler)
                 } else {
-                    let lg_vecs: Vec<Vec<f32>> = (0..ntok).map(|b| eng.batch_logits(b)).collect();
-                    let lg_refs: Vec<&[f32]> = lg_vecs.iter().map(|v| v.as_slice()).collect();
-                    if let Some(ref dists) = draft_dists {
-                        crate::specdec::verify_rejection_stochastic(&drafts, dists, &lg_refs, sampler)
-                    } else {
-                        crate::specdec::verify_rejection_deterministic(&drafts, &lg_refs, sampler)
-                    }
+                    crate::specdec::verify_rejection_deterministic_lazy(&drafts, |b| eng.batch_logits(b), sampler)
                 };
 
                 if diag {

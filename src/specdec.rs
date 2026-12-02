@@ -163,21 +163,30 @@ pub fn verify_rejection_deterministic(
     sampler: &mut Sampler,
 ) -> (Vec<u32>, usize, usize) {
     assert_eq!(target_logits.len(), drafts.len() + 1, "target_logits length mismatch");
+    verify_rejection_deterministic_lazy(drafts, |i| target_logits[i].to_vec(), sampler)
+}
+
+/// Lazy variant of `verify_rejection_deterministic`: only pulls `get_logits(i)` over PCIe for
+/// slots actually tested (stops immediately on first rejection instead of pulling all `K + 1` rows).
+pub fn verify_rejection_deterministic_lazy<F: FnMut(usize) -> Vec<f32>>(
+    drafts: &[u32],
+    mut get_logits: F,
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
     if sampler.greedy() {
-        let am: Vec<u32> = target_logits.iter().map(|lg| {
+        let am: Vec<u32> = (0..=drafts.len()).map(|i| {
+            let lg = get_logits(i);
             lg.iter().enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .map_or(0, |(i, _)| i as u32)
+                .map_or(0, |(idx, _)| idx as u32)
         }).collect();
         return verify_greedy(drafts, &am);
     }
     let mut emitted = Vec::with_capacity(drafts.len() + 1);
     let mut accepted = 0usize;
     for (i, &d) in drafts.iter().enumerate() {
-        // Sampling directly from `p` and checking `sampled == d` is mathematically IDENTICAL
-        // to accepting `d` with prob `p(d)` and otherwise sampling from `p(x | x != d)`!
-        // Proof: P(out = d) = p(d); P(out = x != d) = (1 - p(d)) * p(x)/(1 - p(d)) = p(x).
-        let t = sampler.sample(target_logits[i]);
+        let lg = get_logits(i);
+        let t = sampler.sample(&lg);
         emitted.push(t);
         if t == d {
             accepted += 1;
@@ -185,7 +194,8 @@ pub fn verify_rejection_deterministic(
             return (emitted, accepted, accepted + 1);
         }
     }
-    let bonus = sampler.sample(target_logits[drafts.len()]);
+    let lg_bonus = get_logits(drafts.len());
+    let bonus = sampler.sample(&lg_bonus);
     emitted.push(bonus);
     (emitted, accepted, accepted + 1)
 }
@@ -219,11 +229,24 @@ pub fn verify_rejection_stochastic(
 ) -> (Vec<u32>, usize, usize) {
     assert_eq!(drafts.len(), draft_q.len(), "drafts/draft_q length mismatch");
     assert_eq!(target_logits.len(), drafts.len() + 1, "target_logits length mismatch");
+    verify_rejection_stochastic_lazy(drafts, draft_q, |i| target_logits[i].to_vec(), sampler)
+}
+
+/// Lazy variant of `verify_rejection_stochastic`: only pulls `get_logits(i)` over PCIe for slots
+/// actually tested, stopping immediately on the first rejection.
+pub fn verify_rejection_stochastic_lazy<F: FnMut(usize) -> Vec<f32>>(
+    drafts: &[u32],
+    draft_q: &[DraftDist],
+    mut get_logits: F,
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
+    assert_eq!(drafts.len(), draft_q.len(), "drafts/draft_q length mismatch");
     if sampler.greedy() {
-        let am: Vec<u32> = target_logits.iter().map(|lg| {
+        let am: Vec<u32> = (0..=drafts.len()).map(|i| {
+            let lg = get_logits(i);
             lg.iter().enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
-                .map_or(0, |(i, _)| i as u32)
+                .map_or(0, |(idx, _)| idx as u32)
         }).collect();
         return verify_greedy(drafts, &am);
     }
@@ -231,7 +254,8 @@ pub fn verify_rejection_stochastic(
     let mut emitted = Vec::with_capacity(drafts.len() + 1);
     let mut accepted = 0usize;
     for (i, &d) in drafts.iter().enumerate() {
-        let p_dist = sampler.probs(target_logits[i]);
+        let lg = get_logits(i);
+        let p_dist = sampler.probs(&lg);
         let p_d = p_dist.iter().find(|&&(id, _)| id == d).map_or(0.0f32, |&(_, p)| p);
         let q_d = draft_q[i].prob_of(d);
         let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else if p_d > 0.0 { 1.0 } else { 0.0 };
@@ -262,13 +286,14 @@ pub fn verify_rejection_stochastic(
                 }
                 picked
             } else {
-                sampler.sample(target_logits[i])
+                sampler.sample(&lg)
             };
             emitted.push(tok);
             return (emitted, accepted, accepted + 1);
         }
     }
-    let bonus = sampler.sample(target_logits[drafts.len()]);
+    let lg_bonus = get_logits(drafts.len());
+    let bonus = sampler.sample(&lg_bonus);
     emitted.push(bonus);
     (emitted, accepted, accepted + 1)
 }
