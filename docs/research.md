@@ -6,6 +6,8 @@ design decisions and traps that do not change with the next kernel.
 
 Implementation plans: [roadmap.md](roadmap.md) (index), [paged-kv.md](paged-kv.md),
 [parallelism.md](parallelism.md), [specdec.md](specdec.md).
+Mechanistic interpretability (weight-space levers, champion `.qualia` cartridges, measured
+dead ends): [mi-ledger.md](mi-ledger.md) and `tools/mi/README.md`.
 
 ## Model facts
 
