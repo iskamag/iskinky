@@ -121,7 +121,7 @@ fn load_fp16_ref() -> (Vec<u32>, Vec<f32>, Vec<Vec<f32>>) {
     let path = std::env::temp_dir().join(format!("inkling-kv4-ref-{}.bin", std::process::id()));
     let exe = std::env::current_exe().expect("current_exe");
     let st = std::process::Command::new(exe)
-        .args(["--exact", "fp16_ref_child", "--ignored", "--nocapture"])
+        .args(["--exact", "kv4_sparse::fp16_ref_child", "--ignored", "--nocapture"])
         .env("KV4_REF_OUT", &path)
         .env("INK_MODEL", model())
         .status()

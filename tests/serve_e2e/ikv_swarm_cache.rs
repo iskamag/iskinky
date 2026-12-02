@@ -41,6 +41,10 @@ fn ikv_and_swarm_cache_end_to_end() {
     eng.assert_nope("ikv_and_swarm_cache_end_to_end");
     let tk = Tokenizer::load(&eng.g);
 
+    // Part 0 (shared --kv4 Engine): packed KV4 prefill bit-exactness + auto --spec-lookup
+    super::paged_serve_kv4::check_kv4_packed_and_spec_lookup(&eng, &tk);
+    for s in 0..eng.streams { eng.reset_stream(s); }
+
     let (init_swa, init_full) = {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();

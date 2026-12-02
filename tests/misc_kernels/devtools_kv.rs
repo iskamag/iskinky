@@ -92,7 +92,7 @@ fn case(ctx: usize, n_short: usize, n_long: usize, nq: usize, path: &str) {
         let exe = std::env::current_exe().unwrap();
         for role in ["dense", "paged"] {
             let st = std::process::Command::new(&exe)
-                .args(["--exact", "dev_tools_read_every_layout", "--ignored", "--nocapture"])
+                .args(["--exact", "devtools_kv::dev_tools_read_every_layout", "--ignored", "--nocapture"])
                 .env("DEVTOOLS_KV_ROLE", role)
                 .env("DEVTOOLS_KV_CTX", ctx.to_string())
                 .env("DEVTOOLS_KV_SHORT", n_short.to_string())

@@ -116,7 +116,7 @@ fn case(ctx: usize, n_prompt: usize, steps: usize, path: &str) {
         let exe = std::env::current_exe().unwrap();
         for role in ["dense", "paged"] {
             let st = std::process::Command::new(&exe)
-                .args(["--exact", "paged_decode_is_bit_identical", "--ignored", "--nocapture"])
+                .args(["--exact", "bitexact::paged_decode_is_bit_identical", "--ignored", "--nocapture"])
                 .env("PAGED_TEST_ROLE", role).env("PAGED_TEST_CTX", ctx.to_string())
                 .env("PAGED_TEST_NS", n_prompt.to_string()).env("PAGED_TEST_STEPS", steps.to_string())
                 .env("PAGED_TEST_FILE", path)
