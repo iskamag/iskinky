@@ -482,9 +482,11 @@ pub fn weight_budget_with(
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
-    // decode arena (~4.5 MiB) + batched-decode slices (~4.4 MiB/stream) + BArena (~384 KiB/chunk tok) + xq (~10 KiB/chunk tok)
-    let act = (8 + 5 * streams.max(1)) << 20;
-    let batch = chunk * 400 * 1024;
+    // pbuf (~76 MiB) + decode arena + conv state + batched-decode slices (max(streams, SPEC_MAX_VERIFY))
+    // + SpecScratch headroom + BArena/xq so auto-sized page pools never panic after weight load.
+    let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
+    let act = (112 + 8 * streams.max(1) + 5 * bdec_slots) << 20;
+    let batch = chunk * 424 * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
     let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);
     let _ = (N_PHYS, LOOP_START, LOOP_END, E);

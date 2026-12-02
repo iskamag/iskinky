@@ -12,8 +12,8 @@ use crate::paged::{INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;
 use crate::specdec::{
-    propose_ngram, verify_greedy, verify_rejection_deterministic_lazy,
-    verify_rejection_stochastic_lazy, SpecCfg,
+    verify_greedy, verify_rejection_deterministic_lazy, verify_rejection_stochastic_lazy,
+    DualSamDrafter, SpecCfg, TokenSam,
 };
 use super::cache::*;
 use super::*;
@@ -108,11 +108,28 @@ pub(super) struct ActiveSeq {
     pub(super) thinking_budget: Option<ThinkingBudgetState>,
     /// Content-addressed cache-key tokens for multimodal prompts (`None` for text-only prompts).
     pub(super) cache_keys: Option<Vec<u32>>,
+    /// O(1) Dual Suffix Automaton (prompt + generated tokens) for zero-cost verbatim speculation.
+    pub(super) sam: DualSamDrafter,
+    /// Read-only cursor `(state, match_len)` into `PagedBatchEngine::ikv_sam`.
+    pub(super) ikv_state: usize,
+    pub(super) ikv_ml: usize,
 }
 
 impl ActiveSeq {
     pub(super) fn cache_keys(&self) -> &[u32] {
         self.cache_keys.as_deref().unwrap_or(&self.prompt)
+    }
+
+    #[inline]
+    pub(super) fn observe_sam(&mut self, tok: u32, ikv_sam: &TokenSam) {
+        if !self.sam.static_sam.is_empty() || !self.sam.dynamic_sam.is_empty() {
+            self.sam.observe_committed(tok);
+        }
+        if !ikv_sam.is_empty() {
+            let (st, ml) = ikv_sam.step_cursor_ext(self.ikv_state, self.ikv_ml, tok);
+            self.ikv_state = st;
+            self.ikv_ml = ml;
+        }
     }
 }
 
@@ -175,6 +192,8 @@ pub struct PagedBatchEngine<'a> {
     pub(super) pending_promote: Option<ParkedCpuStream>,
     pub(super) inflight_b1: Option<InflightB1>,
     pub(super) spec: SpecCfg,
+    /// Shared immutable Suffix Automaton across all mounted `.ikv` cartridges (0 per-stream clone).
+    pub(super) ikv_sam: TokenSam,
     pub(super) chunk_cache: ChunkCache,
     pub(super) next_id: u64,
     pub(super) free_slots: VecDeque<usize>,
@@ -230,6 +249,7 @@ impl<'a> PagedBatchEngine<'a> {
             pending_promote: None,
             inflight_b1: None,
             spec: SpecCfg::default(),
+            ikv_sam: TokenSam::new(),
             chunk_cache: ChunkCache::new(),
             next_id: 1,
             free_slots,
@@ -329,6 +349,7 @@ impl<'a> PagedBatchEngine<'a> {
     pub fn mount_ikv_cartridge(&mut self, cart: IkvCartridge) -> Result<(), String> {
         self.eng.assert_nope("mount_ikv_cartridge");
         cart.validate_for_engine(self.eng)?;
+        self.ikv_sam.add_document(&cart.tokens);
         if !self.chunk_cache.insert_host_chunk(cart.tokens, cart.pages, cart.header.label, true) {
             return Err("invalid or unaligned .ikv cartridge".into());
         }
@@ -345,12 +366,63 @@ impl<'a> PagedBatchEngine<'a> {
         let (toks, pages) = cart.slice_tokens_aligned(start_tok, end_tok)
             .ok_or_else(|| format!("empty aligned slice [{start_tok}..{end_tok}) in {}", path.display()))?;
         let n = toks.len();
+        self.ikv_sam.add_document(&toks);
         let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
         if !self.chunk_cache.insert_host_chunk(toks, pages, label, true) {
             return Err(format!("failed to insert .ikv slice [{start_tok}..{end_tok})"));
         }
         self.chunk_reuse = true;
         Ok(n)
+    }
+
+    /// Build a per-sequence `DualSamDrafter` + primed `.ikv` cursor (`O(prompt)` when speculation
+    /// is enabled; empty zero-cost shell when neither `--dspark` nor `--spec-lookup` is active).
+    pub(super) fn init_seq_sam(&self, prompt: &[u32], output: &[u32]) -> (DualSamDrafter, usize, usize) {
+        let sam_on = self.spec.max_draft > 0 || self.eng.dspark_enabled();
+        let min_m = self.spec.min_ngram.max(3);
+        let max_k = crate::specdec::SPEC_MAX_VERIFY - 1;
+        let mut sam = if sam_on {
+            // Cap static prompt SAM to the last 32K tokens to bound build time (<3 ms) & host RAM.
+            let p_slice = &prompt[prompt.len().saturating_sub(32768)..];
+            DualSamDrafter::from_prompt(p_slice, min_m, max_k)
+        } else {
+            DualSamDrafter::new(min_m, max_k)
+        };
+        let (mut st, mut ml) = (0usize, 0usize);
+        if sam_on && !self.ikv_sam.is_empty() {
+            let tail = &prompt[prompt.len().saturating_sub(64)..];
+            for &t in tail {
+                (st, ml) = self.ikv_sam.step_cursor_ext(st, ml, t);
+            }
+        }
+        if sam_on {
+            for &t in output {
+                sam.observe_committed(t);
+                if !self.ikv_sam.is_empty() {
+                    (st, ml) = self.ikv_sam.step_cursor_ext(st, ml, t);
+                }
+            }
+        }
+        (sam, st, ml)
+    }
+
+    /// Query both the sequence's `DualSamDrafter` (prompt + output) and the shared `.ikv` corpus SAM.
+    /// Longest match wins; ties break in favor of the sequence's own SAM.
+    pub(super) fn propose_sam(&self, ai: usize, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
+        let a = &self.active[ai];
+        let local = a.sam.propose(min_match, max_k);
+        let ikv = if !self.ikv_sam.is_empty() {
+            self.ikv_sam.propose_ext(a.ikv_state, a.ikv_ml, min_match, max_k)
+        } else {
+            None
+        };
+        match (local, ikv) {
+            (Some((ll, lt)), Some((il, it))) => {
+                if il > ll { Some((il, it)) } else { Some((ll, lt)) }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
     }
 
     /// Enqueue a new generation request (FCFS). Rejects immediately with `Err` if the request's
@@ -680,6 +752,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.promote_stream_to_gpu(slot, &p.state);
         self.eng.set_tokens_on(slot, p.state.n_pos, &[p.state.next_tok]);
         self.eng.set_stream_rng(slot, p.seed.wrapping_add(p.output.len() as u64 * 0x9E37_79B9_7F4A_7C15));
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&p.prompt, &p.output);
         self.active.push(ActiveSeq {
             id: p.id,
             slot,
@@ -697,6 +770,9 @@ impl<'a> PagedBatchEngine<'a> {
             swa_min_kpos: p.state.swa_min_kpos,
             thinking_budget: p.thinking_budget,
             cache_keys: p.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
         });
         let promote_idx = self.active.len() - 1;
         if self.maybe_force_close_thinking(promote_idx, ev) {
@@ -811,6 +887,7 @@ impl<'a> PagedBatchEngine<'a> {
             a.n_past = inf.pos + 1;
             a.needs_cow_tail = false;
             a.output.push(tok);
+            a.observe_sam(tok, &self.ikv_sam);
             if let Some(tb) = a.thinking_budget.as_mut() {
                 budget_hit = tb.observe(tok);
             }
@@ -1165,6 +1242,7 @@ impl<'a> PagedBatchEngine<'a> {
                 self.attach_cached_prefix(q, slot, idx, false, ev);
             } else {
                 self.eng.set_tokens_on(slot, 0, &q.req.prompt);
+                let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
                 self.active.push(ActiveSeq {
                     id: q.id,
                     slot,
@@ -1182,6 +1260,9 @@ impl<'a> PagedBatchEngine<'a> {
                     swa_min_kpos: 0,
                     thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                     cache_keys: q.cache_keys,
+                    sam,
+                    ikv_state,
+                    ikv_ml,
                 });
             }
             self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
@@ -1509,6 +1590,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.chunk_reused_tokens += total_stitched;
         self.stats.cached_prefix_tokens += total_stitched;
 
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         self.active.push(ActiveSeq {
             id: q.id,
             slot,
@@ -1526,6 +1608,9 @@ impl<'a> PagedBatchEngine<'a> {
             swa_min_kpos: warm0,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
         });
     }
 
@@ -1549,6 +1634,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.chunk_hits += 1;
         self.stats.chunk_reused_tokens += nm.replay_start;
         self.stats.cached_prefix_tokens += nm.replay_start;
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         self.active.push(ActiveSeq {
             id: q.id,
             slot,
@@ -1566,6 +1652,9 @@ impl<'a> PagedBatchEngine<'a> {
             swa_min_kpos: nm.replay_start,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
         });
     }
 
@@ -1620,6 +1709,7 @@ impl<'a> PagedBatchEngine<'a> {
                 t
             };
             self.eng.set_tokens_on(slot, plen, &[first_tok]);
+            let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[first_tok]);
             let mut seq = ActiveSeq {
                 id: q.id,
                 slot,
@@ -1637,6 +1727,9 @@ impl<'a> PagedBatchEngine<'a> {
                 swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                 cache_keys: q.cache_keys,
+                sam,
+                ikv_state,
+                ikv_ml,
             };
             self.stats.gen_tokens += 1;
             let hit_eos = seq.eos == Some(first_tok);
@@ -1660,6 +1753,7 @@ impl<'a> PagedBatchEngine<'a> {
         } else {
             // Strict prefix match: write only the suffix tokens starting at `plen`!
             self.eng.set_tokens_on(slot, plen, &q.req.prompt[plen..]);
+            let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
             self.active.push(ActiveSeq {
                 id: q.id,
                 slot,
@@ -1677,6 +1771,9 @@ impl<'a> PagedBatchEngine<'a> {
                 swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                 cache_keys: q.cache_keys,
+                sam,
+                ikv_state,
+                ikv_ml,
             });
         }
     }
@@ -1896,11 +1993,14 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.prefill_packed(&segs).waitUntilCompleted();
             None
         };
-        if self.eng.dspark_enabled() && segs.len() == 1 {
-            let a = &self.active[active_indices[0]];
-            let s = segs[0];
-            let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
-            self.eng.dspark_inject_taps_keys(s.seq, s.p0, s.len, keys);
+        if self.eng.dspark_enabled() {
+            let mut tap_row0 = 0usize;
+            for (&ai, &s) in active_indices.iter().zip(&segs) {
+                let a = &self.active[ai];
+                let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
+                self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
+                tap_row0 += s.len;
+            }
         }
 
         let mut ev = StepEvent {
@@ -1930,6 +2030,7 @@ impl<'a> PagedBatchEngine<'a> {
                     cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
                 }
                 a.output.push(first_tok);
+                a.observe_sam(first_tok, &self.ikv_sam);
                 if let Some(tb) = a.thinking_budget.as_mut() {
                     let _ = tb.observe(first_tok);
                 }
@@ -2027,9 +2128,11 @@ impl<'a> PagedBatchEngine<'a> {
         a.thinking_budget = None;
         for &ct in &close_toks {
             a.output.push(ct);
+            a.observe_sam(ct, &self.ikv_sam);
             ev.emitted.push((a.id, ct));
         }
         a.output.push(next_tok);
+        a.observe_sam(next_tok, &self.ikv_sam);
         ev.emitted.push((a.id, next_tok));
         self.stats.gen_tokens += close_toks.len() + 1;
         let hit_eos = a.eos == Some(next_tok);
@@ -2155,13 +2258,18 @@ impl<'a> PagedBatchEngine<'a> {
                             };
                             spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
                         } else {
-                            let (drafts, draft_dists) = if self.eng.dspark_is_synced(slot, pos) {
+                            let sam_verbatim = if s.temp <= 0.0 {
+                                self.propose_sam(ai, 8, max_d).map(|(_, toks)| toks)
+                            } else {
+                                None
+                            };
+                            let (drafts, draft_dists) = if let Some(toks) = sam_verbatim {
+                                (toks, None)
+                            } else if self.eng.dspark_is_synced(slot, pos) {
                                 self.eng.dspark_draft_block(slot, pos, last_tok, max_d, s.temp, seed)
                             } else if self.spec.max_draft > 0 {
-                                let mut hist = Vec::with_capacity(self.active[ai].prompt.len() + self.active[ai].output.len());
-                                hist.extend_from_slice(&self.active[ai].prompt);
-                                hist.extend_from_slice(&self.active[ai].output);
-                                (propose_ngram(&hist, self.spec, max_d), None)
+                                let k = self.spec.max_draft.min(max_d);
+                                (self.propose_sam(ai, self.spec.min_ngram, k).map_or_else(Vec::new, |(_, t)| t), None)
                             } else {
                                 (Vec::new(), None)
                             };
@@ -2200,6 +2308,7 @@ impl<'a> PagedBatchEngine<'a> {
                             let a = &mut self.active[ai];
                             for &tok in &emitted {
                                 a.output.push(tok);
+                                a.observe_sam(tok, &self.ikv_sam);
                                 if let Some(tb) = a.thinking_budget.as_mut() {
                                     if tb.observe(tok) { budget_hit = true; }
                                 }
@@ -2294,13 +2403,8 @@ impl<'a> PagedBatchEngine<'a> {
             // instead of staying locked out by `self.inflight_b1.is_some()`.
             let spec_wants_next = self.spec.loop_enabled()
                 || self.eng.dspark_is_synced(slot, cur_pos + 1)
-                || (self.spec.max_draft > 0 && {
-                    let a = &self.active[ai];
-                    let mut hist = Vec::with_capacity(a.prompt.len() + a.output.len());
-                    hist.extend_from_slice(&a.prompt);
-                    hist.extend_from_slice(&a.output);
-                    !propose_ngram(&hist, self.spec, 1).is_empty()
-                });
+                || (self.spec.max_draft > 0 && self.propose_sam(ai, self.spec.min_ngram, 1).is_some())
+                || (self.eng.dspark_enabled() && sample.temp <= 0.0 && self.propose_sam(ai, 8, 1).is_some());
             let budget_near = self.active[ai].thinking_budget.as_ref().is_some_and(|tb| tb.near_limit());
             let pipe_has_pages = {
                 let next_page = (cur_pos + 1) / KV_BLK;
@@ -2340,6 +2444,7 @@ impl<'a> PagedBatchEngine<'a> {
                 a.n_past = cur_pos + 1;
                 a.needs_cow_tail = false;
                 a.output.push(tok);
+                a.observe_sam(tok, &self.ikv_sam);
                 if let Some(tb) = a.thinking_budget.as_mut() {
                     budget_hit = tb.observe(tok);
                 }
@@ -2399,6 +2504,14 @@ impl<'a> PagedBatchEngine<'a> {
             return ev;
         }
 
+        if dec_idx.len() <= crate::specdec::SPEC_MAX_VERIFY
+            && (self.spec.max_draft > 0 || self.eng.dspark_enabled())
+        {
+            if let Some(ev) = self.step_decode_spec_multi(&dec_idx, t0) {
+                return ev;
+            }
+        }
+
         let items: Vec<(usize, usize)> = dec_idx.iter().map(|&i| (self.active[i].slot, self.active[i].n_past)).collect();
         let samps: Vec<BatchSample> = dec_idx.iter().map(|&i| self.active[i].sample).collect();
         self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
@@ -2415,6 +2528,7 @@ impl<'a> PagedBatchEngine<'a> {
             a.n_past += 1;
             a.needs_cow_tail = false;
             a.output.push(tok);
+            a.observe_sam(tok, &self.ikv_sam);
             let budget_hit = a.thinking_budget.as_mut().is_some_and(|tb| tb.observe(tok));
             ev.emitted.push((a.id, tok));
             let hit_eos = a.eos == Some(tok);
@@ -2462,6 +2576,266 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.peak_batch = self.stats.peak_batch.max(items.len());
         self.stats.gen_time += t0.elapsed();
         ev
+    }
+
+    /// True multi-stream packed speculative decode for `B = 2..=4` swarms:
+    /// drafts for every synced/SAM-ready stream under the shared `sum(1 + k_i) <= 8` budget,
+    /// verifies ALL `B` streams simultaneously in ONE `verify_batch_multi` target pass (unsynced
+    /// peers ride along as len-1 blocks), and commits/rolls back via ONE `commit_verify_multi`.
+    pub(super) fn step_decode_spec_multi(&mut self, dec_idx: &[usize], t0: Instant) -> Option<StepEvent> {
+        let b = dec_idx.len();
+        let extra_budget = crate::specdec::SPEC_MAX_VERIFY.saturating_sub(b);
+        if b < 2 || extra_budget == 0 {
+            return None;
+        }
+        // Ensure 2-page COW+boundary headroom per active stream before launching speculative verify.
+        let need_pg = 2 * b;
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_pg && ff >= need_pg { break; }
+            let skip_p: Vec<usize> = self.chunk_cache.prefixes.iter().enumerate()
+                .filter(|(_, e)| dec_idx.iter().any(|&ai| e.tokens.as_slice() == self.active[ai].cache_keys()))
+                .map(|(i, _)| i)
+                .collect();
+            if !self.chunk_cache.evict_one_lru(self.eng, &skip_p, &[]) {
+                return None;
+            }
+            self.stats.prefix_evictions += 1;
+        }
+
+        // Identify which streams can draft this round so unused draft budget rolls over to synced peers.
+        let mut eligible = vec![false; b];
+        let mut max_ds = vec![0usize; b];
+        let mut elig_cnt = 0usize;
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            let a = &self.active[ai];
+            let rem_gen = a.max_new.saturating_sub(a.output.len());
+            let rem_ctx = self.eng.max_ctx.saturating_sub(a.n_past + 2);
+            let md = rem_gen.saturating_sub(1).min(rem_ctx);
+            if md >= 1 && !a.output.is_empty() {
+                let can_sam = (a.sample.temp <= 0.0 && self.propose_sam(ai, 8, 1).is_some())
+                    || (self.spec.max_draft > 0 && self.propose_sam(ai, self.spec.min_ngram, 1).is_some());
+                let can_ds = self.eng.dspark_is_synced(a.slot, a.n_past);
+                if can_sam || can_ds {
+                    eligible[i] = true;
+                    max_ds[i] = md;
+                    elig_cnt += 1;
+                }
+            }
+        }
+        if elig_cnt == 0 {
+            return None;
+        }
+
+        struct StreamDraft {
+            ai: usize,
+            slot: usize,
+            pos: usize,
+            slice0: usize,
+            seed: u64,
+            drafts: Vec<u32>,
+            draft_dists: Option<Vec<crate::specdec::DraftDist>>,
+            vtoks: Vec<u32>,
+        }
+
+        let mut raw_drafts: Vec<(Vec<u32>, Option<Vec<crate::specdec::DraftDist>>)> = (0..b).map(|_| (Vec::new(), None)).collect();
+        let mut ds_indices: Vec<usize> = Vec::with_capacity(b);
+        let mut ds_reqs: Vec<(usize, usize, u32, usize, f32, u64)> = Vec::with_capacity(b);
+        let mut rem_budget = extra_budget;
+        let mut rem_elig = elig_cnt;
+
+        // Pass 1 (CPU, ~2 us): resolve zero-cost DualSAM hits & queue all DSpark-synced streams for ONE batched draft pass!
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            if !eligible[i] || rem_budget == 0 { continue; }
+            let a = &self.active[ai];
+            let slot = a.slot;
+            let pos = a.n_past;
+            let s = a.sample;
+            let last_tok = *a.output.last().expect("decoding stream must have pending token");
+            let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let share = rem_budget.div_ceil(rem_elig).min(max_ds[i]);
+            rem_elig -= 1;
+
+            if s.temp <= 0.0 {
+                if let Some((_, toks)) = self.propose_sam(ai, 8, share) {
+                    rem_budget = rem_budget.saturating_sub(toks.len());
+                    raw_drafts[i] = (toks, None);
+                    continue;
+                }
+            }
+            if self.eng.dspark_is_synced(slot, pos) {
+                let k_cap = share.min(self.eng.dspark_max_draft());
+                if k_cap >= 1 {
+                    rem_budget = rem_budget.saturating_sub(k_cap);
+                    ds_indices.push(i);
+                    ds_reqs.push((slot, pos, last_tok, k_cap, s.temp, seed));
+                }
+            } else if self.spec.max_draft > 0 {
+                let k = self.spec.max_draft.min(share);
+                if let Some((_, toks)) = self.propose_sam(ai, self.spec.min_ngram, k) {
+                    rem_budget = rem_budget.saturating_sub(toks.len());
+                    raw_drafts[i] = (toks, None);
+                }
+            }
+        }
+
+        // Pass 2 (GPU, 1x weight read across all DSpark streams!): batched multi-stream DSpark drafting!
+        if !ds_reqs.is_empty() {
+            let ds_out = self.eng.dspark_draft_block_multi(&ds_reqs);
+            for (idx, res) in ds_indices.into_iter().zip(ds_out) {
+                raw_drafts[idx] = res;
+            }
+        }
+
+        let mut plans: Vec<StreamDraft> = Vec::with_capacity(b);
+        let mut slice0 = 0usize;
+        let mut total_prop = 0usize;
+        for (i, &ai) in dec_idx.iter().enumerate() {
+            let a = &self.active[ai];
+            let slot = a.slot;
+            let pos = a.n_past;
+            let last_tok = *a.output.last().expect("decoding stream must have pending token");
+            let seed = a.seed.wrapping_add((a.output.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (drafts, draft_dists) = std::mem::take(&mut raw_drafts[i]);
+            let mut vtoks = Vec::with_capacity(1 + drafts.len());
+            vtoks.push(last_tok);
+            vtoks.extend_from_slice(&drafts);
+            total_prop += drafts.len();
+            let len = vtoks.len();
+            plans.push(StreamDraft { ai, slot, pos, slice0, seed, drafts, draft_dists, vtoks });
+            slice0 += len;
+        }
+
+        if total_prop == 0 {
+            return None;
+        }
+
+        let blocks: Vec<(usize, usize, &[u32])> = plans.iter()
+            .map(|p| (p.slot, p.pos, p.vtoks.as_slice()))
+            .collect();
+        let ams = self.eng.verify_batch_multi(&blocks);
+
+        let mut ev = StepEvent {
+            did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: b,
+            emitted: Vec::with_capacity(slice0), finished: Vec::new(),
+        };
+        let mut commits: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(b);
+        let mut to_finish: Vec<usize> = Vec::new();
+        let mut to_close_think: Vec<usize> = Vec::new();
+        let mut total_emitted = 0usize;
+        let mut total_acc = 0usize;
+
+        for (p, am) in plans.iter().zip(ams.iter()) {
+            let s = self.active[p.ai].sample;
+            let (emitted, n_acc, n_commit) = if p.drafts.is_empty() {
+                let tok = if s.temp <= 0.0 {
+                    am[0]
+                } else {
+                    let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                    smp.sample(&self.eng.batch_logits(p.slice0))
+                };
+                (vec![tok], 0usize, 1usize)
+            } else if s.temp <= 0.0 {
+                verify_greedy(&p.drafts, am)
+            } else {
+                let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                let s0 = p.slice0;
+                if let Some(ref dists) = p.draft_dists {
+                    verify_rejection_stochastic_lazy(&p.drafts, dists, |k| self.eng.batch_logits(s0 + k), &mut smp)
+                } else {
+                    verify_rejection_deterministic_lazy(&p.drafts, |k| self.eng.batch_logits(s0 + k), &mut smp)
+                }
+            };
+
+            let mut pushed = 0usize;
+            let mut finished = false;
+            let mut budget_hit = false;
+            {
+                let a = &mut self.active[p.ai];
+                for &tok in &emitted {
+                    a.output.push(tok);
+                    a.observe_sam(tok, &self.ikv_sam);
+                    if let Some(tb) = a.thinking_budget.as_mut() {
+                        if tb.observe(tok) { budget_hit = true; }
+                    }
+                    ev.emitted.push((a.id, tok));
+                    pushed += 1;
+                    let hit_eos = a.eos == Some(tok);
+                    if hit_eos || a.output.len() >= a.max_new || p.pos + pushed + 1 >= self.eng.max_ctx {
+                        a.state = SeqState::Done;
+                        finished = true;
+                        break;
+                    }
+                    if budget_hit {
+                        break;
+                    }
+                }
+                let actual_commit = pushed.min(n_commit).max(1);
+                a.n_past = p.pos + actual_commit;
+                a.needs_cow_tail = false;
+                commits.push((p.slot, p.pos, p.slice0, actual_commit, p.vtoks.len()));
+                total_emitted += pushed;
+                total_acc += n_acc.min(actual_commit.saturating_sub(1));
+            }
+            if finished {
+                to_finish.push(p.ai);
+            } else if budget_hit {
+                to_close_think.push(p.ai);
+            }
+        }
+
+        self.eng.commit_verify_multi(&commits);
+
+        for p in &plans {
+            let a = &self.active[p.ai];
+            if a.state != SeqState::Done {
+                let pending = *a.output.last().unwrap();
+                self.eng.set_tokens_on(a.slot, a.n_past, &[pending]);
+            }
+        }
+        for ai in to_close_think {
+            if self.maybe_force_close_thinking(ai, &mut ev) {
+                to_finish.push(ai);
+            }
+        }
+
+        to_finish.sort_unstable_by(|a, b| b.cmp(a));
+        for ai in to_finish {
+            let a = self.active.remove(ai);
+            if self.prefix_sharing
+                && a.swa_min_kpos == 0
+                && a.n_past > a.prompt.len()
+                && a.n_past >= KV_BLK
+                && a.prompt.len() + a.output.len() == a.n_past + 1
+            {
+                let mut full_toks = Vec::with_capacity(a.n_past);
+                full_toks.extend_from_slice(a.cache_keys());
+                full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
+                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+            }
+            self.eng.reset_stream(a.slot);
+            self.free_slots.push_back(a.slot);
+            ev.finished.push(a.id);
+            self.done.insert(a.id, SeqOutcome {
+                id: a.id, state: SeqState::Done, tokens: a.output,
+                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        }
+
+        self.stats.spec.verify_rounds += 1;
+        self.stats.spec.draft_proposed += total_prop;
+        self.stats.spec.draft_accepted += total_acc;
+        self.stats.spec.verify_emitted += total_emitted;
+        self.stats.gen_tokens += total_emitted;
+        self.stats.decode_steps += 1;
+        self.stats.peak_batch = self.stats.peak_batch.max(b);
+        self.stats.gen_time += t0.elapsed();
+        Some(ev)
     }
 }
 

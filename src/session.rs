@@ -198,7 +198,14 @@ impl<'a> Session<'a> {
         eng.release_batch();
 
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
+        let hist_slice = &self.history[self.history.len().saturating_sub(32768)..];
+        let mut sam = crate::specdec::DualSamDrafter::from_prompt(
+            hist_slice,
+            cfg.min_ngram.max(3),
+            crate::specdec::SPEC_MAX_VERIFY - 1,
+        );
         self.history.push(tok);
+        sam.observe_committed(tok);
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
 
@@ -248,6 +255,7 @@ impl<'a> Session<'a> {
                 for &et in &emitted {
                     self.spec_stats.verify_emitted += 1;
                     self.history.push(et);
+                    sam.observe_committed(et);
                     last_tok = et;
                     n += 1;
                     pushed += 1;
@@ -269,12 +277,20 @@ impl<'a> Session<'a> {
                 continue;
             }
             let td0 = Instant::now();
-            let (drafts, draft_dists) = if eng.dspark_is_synced(self.stream, self.n_past) && max_rem >= 1 {
+            let sam_verbatim = if sampler.greedy() && max_rem >= 1 {
+                sam.propose(6, max_rem).map(|(_, toks)| toks)
+            } else {
+                None
+            };
+            let (drafts, draft_dists) = if let Some(toks) = sam_verbatim {
+                (toks, None)
+            } else if eng.dspark_is_synced(self.stream, self.n_past) && max_rem >= 1 {
                 let d_temp = if sampler.greedy() { 0.0 } else { sampler.temp };
                 let seed = (self.n_past as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (tok as u64);
                 eng.dspark_draft_block(self.stream, self.n_past, tok, max_rem, d_temp, seed)
-            } else if cfg.max_draft > 0 {
-                (crate::specdec::propose_ngram(&self.history, cfg, max_rem), None)
+            } else if cfg.max_draft > 0 && max_rem >= 1 {
+                let k = cfg.max_draft.min(max_rem);
+                (sam.propose(cfg.min_ngram, k).map_or_else(Vec::new, |(_, t)| t), None)
             } else {
                 (Vec::new(), None)
             };
@@ -292,6 +308,7 @@ impl<'a> Session<'a> {
                     sampler.sample(eng.logits())
                 };
                 self.history.push(tok);
+                sam.observe_committed(tok);
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
             } else {
@@ -333,6 +350,7 @@ impl<'a> Session<'a> {
                 for &et in &emitted {
                     self.spec_stats.verify_emitted += 1;
                     self.history.push(et);
+                    sam.observe_committed(et);
                     last_tok = et;
                     n += 1;
                     pushed += 1;

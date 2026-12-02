@@ -226,16 +226,16 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
     }
 }
 
-fn dspark_reserve_bytes(o: &Opts) -> usize {
+fn dspark_reserve_bytes(o: &Opts, streams: usize) -> usize {
     if !o.dspark_path.is_empty() {
-        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
+        inkling::dspark::dspark_vram_reserve(o.ctx, streams)
     } else {
         0
     }
 }
 
 fn run(o: &Opts) {
-    let extra_reserve_bytes = dspark_reserve_bytes(o);
+    let extra_reserve_bytes = dspark_reserve_bytes(o, 1);
     let eng = if extra_reserve_bytes > 0 {
         Engine::load_with_opts(&o.model, LoadOpts {
             max_ctx: o.ctx,
@@ -1295,11 +1295,7 @@ fn run_batch_paged(o: &Opts) {
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
-    let extra_reserve_bytes = if !o.dspark_path.is_empty() {
-        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
-    } else {
-        0
-    };
+    let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
@@ -1395,11 +1391,7 @@ fn run_serve_paged_cli(o: &Opts) {
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
-    let extra_reserve_bytes = if !o.dspark_path.is_empty() {
-        (478 << 20) + o.ctx * inkling::dspark::DS_KV_TOK_STRIDE
-    } else {
-        0
-    };
+    let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,

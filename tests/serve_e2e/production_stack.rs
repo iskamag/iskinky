@@ -70,7 +70,7 @@ fn production_stack_unified_e2e() {
     assert!(Path::new(&dpath).exists(), "missing DSpark GGUF at {dpath}");
 
     let max_ctx = 4096usize;
-    let extra_reserve_bytes = (478 << 20) + max_ctx * inkling::dspark::DS_KV_TOK_STRIDE;
+    let extra_reserve_bytes = inkling::dspark::dspark_vram_reserve(max_ctx, 4);
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
@@ -295,15 +295,50 @@ fn production_stack_unified_e2e() {
                 eos: Some(tk.eos),
             }).expect("admit swarm req");
         }
+        let rounds_before_swarm = srv.stats().spec.verify_rounds;
+        let acc_before_swarm = srv.stats().spec.draft_accepted;
         let swarm_out = srv.run();
         assert_eq!(swarm_out.len(), 4, "all 4 swarm requests must complete");
         let st = srv.stats();
+        let swarm_rounds = st.spec.verify_rounds - rounds_before_swarm;
+        let swarm_acc = st.spec.draft_accepted - acc_before_swarm;
         eprintln!(
-            "[prod_stack] Swarm B=4 done: peak_B={}, chunk_hits={}, chunk_reused={}, cpu_demote={}, cpu_promote={}, cpu_tok={}",
-            st.peak_batch, st.chunk_hits, st.chunk_reused_tokens, st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens,
+            "[prod_stack] Swarm B=4 done: peak_B={}, swarm_verify_rounds={}, swarm_acc={}, chunk_hits={}, chunk_reused={}, cpu_demote={}, cpu_promote={}, cpu_tok={}",
+            st.peak_batch, swarm_rounds, swarm_acc, st.chunk_hits, st.chunk_reused_tokens, st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens,
         );
         assert!(st.chunk_hits >= 1, "mounted .ikv must trigger chunk_reuse hit");
         assert!(st.cpu_demotions >= 1, "long swarm prefill must trigger --cpu-offload demotion");
+        assert!(swarm_rounds >= 1, "Swarm B=4 must run multi-stream speculative verification");
+        assert!(swarm_acc >= 1, "Swarm B=4 multi-stream DSpark/SAM must accept draft tokens");
+
+        // 3d. Shared-prefix B=2 swarm with DSpark active-slot fork + lossless greedy parity!
+        let sys_prefix = "<|message_system|><|content_text|>Thinking effort level: 0.2. Always answer concisely in Rust.<|end_message|>";
+        let p_a = tk.encode(&format!("{sys_prefix}<|message_user|><|content_text|>Write `fn sq(x: i32) -> i32`.<|end_message|>"), true);
+        let p_b = tk.encode(&format!("{sys_prefix}<|message_user|><|content_text|>Write `fn cube(x: i32) -> i32`.<|end_message|>"), true);
+        let r_before = srv.stats().spec.verify_rounds;
+        let a_before = srv.stats().spec.draft_accepted;
+        let id_a = srv.admit(ServeReq { prompt: p_a.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 41, eos: Some(tk.eos) }).unwrap();
+        let id_b = srv.admit(ServeReq { prompt: p_b.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 42, eos: Some(tk.eos) }).unwrap();
+        let pair_out = srv.run();
+        let st_pair = srv.stats();
+        let pair_rounds = st_pair.spec.verify_rounds - r_before;
+        let pair_acc = st_pair.spec.draft_accepted - a_before;
+        eprintln!("[prod_stack] Shared-prefix B=2 DSpark: verify_rounds={}, draft_acc={}", pair_rounds, pair_acc);
+        assert!(pair_rounds >= 2 && pair_acc >= 2, "Shared-prefix B=2 swarm must run multi-stream DSpark");
+        let tok_a = pair_out.iter().find(|o| o.id == id_a).unwrap().tokens.clone();
+        let tok_b = pair_out.iter().find(|o| o.id == id_b).unwrap().tokens.clone();
+        drop(srv);
+
+        // Verify 100% greedy token-for-token parity against single-stream non-speculative greedy decode!
+        for (label, prompt, got) in [("pair_a", &p_a, &tok_a), ("pair_b", &p_b, &tok_b)] {
+            let mut sess = inkling::session::Session::new(&eng, &tk);
+            let first = sess.prefill(prompt);
+            let mut ref_toks = Vec::new();
+            let mut smp = inkling::sampler::Sampler::new(0.0, 0, 1.0, eng.softcap, 0);
+            sess.generate(first, 20, &mut smp, |t| { ref_toks.push(t); true });
+            eng.reset_stream(0);
+            assert_eq!(got.as_slice(), ref_toks.as_slice(), "multi-stream DSpark {label} must be 100% lossless greedy");
+        }
     }
 
     let _ = std::fs::remove_file(&ikv_path);

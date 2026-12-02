@@ -750,7 +750,7 @@ impl Engine {
         let mut cur = 0usize;
         let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len());
 
-        let tap_on = self.dspark_enabled() && segs.len() == 1;
+        let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
             cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);

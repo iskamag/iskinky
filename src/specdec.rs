@@ -7,6 +7,8 @@
 //! kernels with sequential 4-tap convs across the verify block) + exact 48-slot conv-state
 //! rollback (`k_spec_cs_restore`).
 
+use std::collections::HashMap;
+
 use crate::sampler::Sampler;
 
 /// Maximum verify block size (`1` committed input token + up to `7` speculative drafts = `8`, matching `MVB_MAX_NT`).
@@ -298,9 +300,323 @@ pub fn verify_rejection_stochastic_lazy<F: FnMut(usize) -> Vec<f32>>(
     (emitted, accepted, accepted + 1)
 }
 
+// ============================================================================
+// O(1) Dual Suffix Automaton Drafter (`TokenSam` + `DualSamDrafter`)
+// ============================================================================
+
+/// Sentinel token separating distinct files / `.ikv` cartridges in a `TokenSam` corpus so
+/// speculative continuations never bridge across unrelated document boundaries.
+pub const SAM_BOUNDARY_SENTINEL: u32 = u32::MAX;
+
+#[derive(Clone, Debug)]
+struct SamState {
+    len: usize,
+    link: i32,
+    /// End position (0-based token index in `tokens`) of the most recent occurrence reaching this state.
+    end_pos: usize,
+    /// Previous distinct occurrence end position (`usize::MAX` if none), used when `end_pos` is
+    /// the very last token of the corpus (no continuation yet) or precedes a boundary sentinel.
+    prev_end_pos: usize,
+    next: HashMap<u32, usize>,
+}
+
+/// Linear-time `O(1)` amortized Suffix Automaton over a `u32` token stream.
+/// Supports both an internal cursor (`step_cursor`/`propose`) and stateless external cursors
+/// (`step_cursor_ext`/`propose_ext`) so many concurrent streams can share one immutable `.ikv` corpus.
+#[derive(Clone, Debug)]
+pub struct TokenSam {
+    states: Vec<SamState>,
+    tokens: Vec<u32>,
+    last: usize,
+    cur_state: usize,
+    cur_match_len: usize,
+}
+
+impl TokenSam {
+    pub fn new() -> Self {
+        Self {
+            states: vec![SamState {
+                len: 0,
+                link: -1,
+                end_pos: 0,
+                prev_end_pos: usize::MAX,
+                next: HashMap::new(),
+            }],
+            tokens: Vec::new(),
+            last: 0,
+            cur_state: 0,
+            cur_match_len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.states.clear();
+        self.states.push(SamState {
+            len: 0,
+            link: -1,
+            end_pos: 0,
+            prev_end_pos: usize::MAX,
+            next: HashMap::new(),
+        });
+        self.tokens.clear();
+        self.last = 0;
+        self.cur_state = 0;
+        self.cur_match_len = 0;
+    }
+
+    pub fn len_tokens(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Extend the SAM corpus by one token (`O(1)` amortized).
+    pub fn push_corpus_token(&mut self, tok: u32) {
+        let pos = self.tokens.len();
+        self.tokens.push(tok);
+
+        let cur = self.states.len();
+        let new_len = self.states[self.last].len + 1;
+        self.states.push(SamState {
+            len: new_len,
+            link: 0,
+            end_pos: pos,
+            prev_end_pos: usize::MAX,
+            next: HashMap::new(),
+        });
+
+        let mut p = self.last as i32;
+        while p >= 0 && !self.states[p as usize].next.contains_key(&tok) {
+            self.states[p as usize].next.insert(tok, cur);
+            p = self.states[p as usize].link;
+        }
+        if p == -1 {
+            self.states[cur].link = 0;
+        } else {
+            let q = self.states[p as usize].next[&tok];
+            if self.states[p as usize].len + 1 == self.states[q].len {
+                self.states[cur].link = q as i32;
+            } else {
+                let clone = self.states.len();
+                let mut cloned = self.states[q].clone();
+                cloned.len = self.states[p as usize].len + 1;
+                self.states.push(cloned);
+                while p >= 0 && self.states[p as usize].next.get(&tok).copied() == Some(q) {
+                    self.states[p as usize].next.insert(tok, clone);
+                    p = self.states[p as usize].link;
+                }
+                self.states[q].link = clone as i32;
+                self.states[cur].link = clone as i32;
+            }
+        }
+        self.last = cur;
+        // Propagate most recent end_pos up suffix links so lookups prefer latest occurrences
+        // while preserving `prev_end_pos` when `pos` is the live tail token with no continuation yet.
+        let mut up = self.states[cur].link;
+        let mut hops = 0usize;
+        while up > 0 && hops < 16 {
+            let st = &mut self.states[up as usize];
+            if st.end_pos != pos {
+                st.prev_end_pos = st.end_pos;
+                st.end_pos = pos;
+            }
+            up = st.link;
+            hops += 1;
+        }
+    }
+
+    pub fn extend_corpus(&mut self, toks: &[u32]) {
+        self.tokens.reserve(toks.len());
+        self.states.reserve(toks.len() * 2);
+        for &t in toks {
+            self.push_corpus_token(t);
+        }
+    }
+
+    /// Append a separate document / `.ikv` cartridge separated by `SAM_BOUNDARY_SENTINEL`.
+    pub fn add_document(&mut self, toks: &[u32]) {
+        if toks.is_empty() { return; }
+        if !self.tokens.is_empty() {
+            self.push_corpus_token(SAM_BOUNDARY_SENTINEL);
+        }
+        self.extend_corpus(toks);
+    }
+
+    pub fn reset_cursor(&mut self) {
+        self.cur_state = 0;
+        self.cur_match_len = 0;
+    }
+
+    /// Advance an external `(state, match_len)` cursor over this read-only SAM (`O(1)` amortized).
+    #[inline]
+    pub fn step_cursor_ext(&self, mut st: usize, mut ml: usize, tok: u32) -> (usize, usize) {
+        if self.tokens.is_empty() || st >= self.states.len() {
+            return (0, 0);
+        }
+        while st != 0 && !self.states[st].next.contains_key(&tok) {
+            let link = self.states[st].link;
+            if link < 0 {
+                st = 0;
+                ml = 0;
+                break;
+            }
+            st = link as usize;
+            ml = self.states[st].len;
+        }
+        if let Some(&nxt) = self.states[st].next.get(&tok) {
+            (nxt, ml + 1)
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn step_cursor(&mut self, tok: u32) {
+        let (st, ml) = self.step_cursor_ext(self.cur_state, self.cur_match_len, tok);
+        self.cur_state = st;
+        self.cur_match_len = ml;
+    }
+
+    /// Query continuation tokens from an external cursor `(st, ml)`, truncating at any boundary sentinel.
+    /// Falls back through suffix links if the longest matched state only ends at the live corpus tail.
+    pub fn propose_ext(&self, mut st: usize, mut ml: usize, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
+        if ml < min_match || max_k == 0 || st >= self.states.len() {
+            return None;
+        }
+        while st > 0 && ml >= min_match {
+            let s = &self.states[st];
+            for ep in [s.end_pos, s.prev_end_pos] {
+                if ep == usize::MAX { continue; }
+                let start = ep + 1;
+                if start >= self.tokens.len() { continue; }
+                let end = (start + max_k).min(self.tokens.len());
+                let mut toks = self.tokens[start..end].to_vec();
+                if let Some(pos) = toks.iter().position(|&t| t == SAM_BOUNDARY_SENTINEL) {
+                    toks.truncate(pos);
+                }
+                if !toks.is_empty() {
+                    return Some((ml, toks));
+                }
+            }
+            if s.link <= 0 { break; }
+            st = s.link as usize;
+            ml = self.states[st].len;
+        }
+        None
+    }
+
+    pub fn propose(&self, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
+        self.propose_ext(self.cur_state, self.cur_match_len, min_match, max_k)
+    }
+}
+
+impl Default for TokenSam {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Dual Suffix Automaton combining:
+/// - `static_sam`: prompt tokens (and optional static docs),
+/// - `dynamic_sam`: tokens generated so far in the current session (self-repetition, JSON/tool schemas).
+#[derive(Clone, Debug)]
+pub struct DualSamDrafter {
+    pub static_sam: TokenSam,
+    pub dynamic_sam: TokenSam,
+    pub min_match: usize,
+    pub max_k: usize,
+}
+
+impl DualSamDrafter {
+    pub fn new(min_match: usize, max_k: usize) -> Self {
+        Self {
+            static_sam: TokenSam::new(),
+            dynamic_sam: TokenSam::new(),
+            min_match: min_match.max(1),
+            max_k: max_k.clamp(1, SPEC_MAX_VERIFY - 1),
+        }
+    }
+
+    pub fn from_prompt(prompt: &[u32], min_match: usize, max_k: usize) -> Self {
+        let mut d = Self::new(min_match, max_k);
+        d.add_static_tokens(prompt);
+        let tail_start = prompt.len().saturating_sub(64);
+        d.prime_cursors(&prompt[tail_start..]);
+        d
+    }
+
+    pub fn add_static_tokens(&mut self, toks: &[u32]) {
+        self.static_sam.add_document(toks);
+    }
+
+    pub fn prime_cursors(&mut self, tail_toks: &[u32]) {
+        self.static_sam.reset_cursor();
+        self.dynamic_sam.reset_cursor();
+        for &t in tail_toks {
+            self.static_sam.step_cursor(t);
+            self.dynamic_sam.step_cursor(t);
+        }
+    }
+
+    /// Commit one accepted token into both cursors + the dynamic automaton (`O(1)` amortized).
+    pub fn observe_committed(&mut self, tok: u32) {
+        self.static_sam.step_cursor(tok);
+        self.dynamic_sam.step_cursor(tok);
+        self.dynamic_sam.push_corpus_token(tok);
+    }
+
+    /// Query the best draft proposal (longest match wins; ties break in favor of `dynamic_sam`).
+    pub fn propose(&self, min_match: usize, max_k: usize) -> Option<(usize, Vec<u32>)> {
+        let mk = max_k.min(self.max_k);
+        let mm = min_match.max(1);
+        let s = self.static_sam.propose(mm, mk);
+        let d = self.dynamic_sam.propose(mm, mk);
+        match (s, d) {
+            (Some((sl, st)), Some((dl, dt))) => {
+                if dl >= sl { Some((dl, dt)) } else { Some((sl, st)) }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dual_sam_matches_ikv_and_respects_boundaries() {
+        let mut sam = DualSamDrafter::new(3, 5);
+        sam.add_static_tokens(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        sam.add_static_tokens(&[100, 200, 300, 400, 500]);
+        sam.prime_cursors(&[10, 20, 30]);
+        let (ml, toks) = sam.propose(3, 5).expect("expected 3-tok match");
+        assert_eq!(ml, 3);
+        assert_eq!(toks, vec![40, 50, 60, 70, 80]);
+
+        // Never cross boundary sentinel between file 1 and file 2
+        sam.prime_cursors(&[60, 70, 80]);
+        assert!(sam.propose(3, 5).is_none());
+
+        // Dynamic SAM captures self-repetition and breaks ties over static SAM
+        for &t in &[10, 20, 30, 99, 98, 97, 10, 20, 30] {
+            sam.observe_committed(t);
+        }
+        let (ml2, toks2) = sam.propose(3, 3).expect("expected dynamic match");
+        assert_eq!(ml2, 3);
+        assert_eq!(toks2, vec![99, 98, 97]);
+
+        // Shared read-only external cursor over a TokenSam
+        let mut shared = TokenSam::new();
+        shared.add_document(&[1, 2, 3, 4, 5, 6]);
+        let (mut st, mut ml) = (0usize, 0usize);
+        for &t in &[1, 2, 3] { (st, ml) = shared.step_cursor_ext(st, ml, t); }
+        let (ml3, toks3) = shared.propose_ext(st, ml, 3, 4).expect("external cursor match");
+        assert_eq!(ml3, 3);
+        assert_eq!(toks3, vec![4, 5, 6]);
+    }
 
     #[test]
     fn ngram_prefers_longest_and_most_recent_match() {

@@ -2,6 +2,14 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct VerifySpan {
+    pub seq: usize,
+    pub pos0: usize,
+    pub slice0: usize,
+    pub ntok: usize,
+}
+
 impl Engine {
     /// Verify `tokens` (`1..=8` consecutive tokens starting at `pos` on stream `seq`) in ONE
     /// batched-decode GEMV/MoE pass on paged KV, returning the `tokens.len()` greedy target argmaxes.
@@ -9,21 +17,48 @@ impl Engine {
     /// Caller MUST follow with `self.commit_verify_on(seq, pos, acc, tokens.len())` to finalize
     /// the accepted prefix `1..=tokens.len()` and roll back conv state & rejected pages!
     pub fn verify_batch_on(&self, seq: usize, pos: usize, tokens: &[u32]) -> Vec<u32> {
-        let ntok = tokens.len();
-        assert!(self.paged_decode(), "verify_batch_on requires paged KV (INK_PAGED_KV=1)");
-        assert!(ntok >= 1 && ntok <= crate::specdec::SPEC_MAX_VERIFY, "verify block {ntok} out of range 1..=8");
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
-        assert!(pos + ntok < self.max_ctx, "verify block exceeds max_ctx");
-        assert!(!self.tier_on(), "verify_batch_on does not run with --kv-disk active");
+        self.verify_batch_multi(&[(seq, pos, tokens)]).pop().unwrap()
+    }
+
+    /// Multi-stream packed speculative verification: verifies `blocks = [(seq, pos0, tokens), ...]`
+    /// with `sum(tokens.len()) <= SPEC_MAX_VERIFY (8)` in ONE shared target forward pass (all dense
+    /// GEMVs, MoE `gu`/`down`, loop controllers, LM head, and argmax run once across all streams!).
+    ///
+    /// Returns per-block greedy target argmax vectors matching each block's length. Full logits for
+    /// packed slice `slice0 + b` remain readable via `self.batch_logits(slice0 + b)`.
+    /// Caller MUST follow with `self.commit_verify_multi(&commits)` where each entry is
+    /// `(seq, pos0, slice0, acc, tokens.len())`.
+    pub fn verify_batch_multi(&self, blocks: &[(usize, usize, &[u32])]) -> Vec<Vec<u32>> {
+        assert!(!blocks.is_empty(), "verify_batch_multi requires at least one block");
+        assert!(self.paged_decode(), "verify_batch_multi requires paged KV (INK_PAGED_KV=1)");
+        assert!(!self.tier_on(), "verify_batch_multi does not run with --kv-disk active");
         assert!(!fuse_mix());
 
-        self.ensure_spec_scratch();
-        self.batch_arena(ntok);
-        self.set_tokens_on(seq, pos, tokens);
-        self.prepare_qualia_think_span(seq, pos, tokens.len());
+        let mut spans = Vec::with_capacity(blocks.len());
+        let mut total_ntok = 0usize;
+        let mut qsegs = Vec::with_capacity(blocks.len());
+        for &(seq, pos0, tokens) in blocks {
+            let n = tokens.len();
+            assert!(n >= 1, "verify block must be non-empty");
+            assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+            assert!(pos0 + n < self.max_ctx, "verify block exceeds max_ctx");
+            spans.push(VerifySpan { seq, pos0, slice0: total_ntok, ntok: n });
+            qsegs.push(PackedSeg {
+                seq, p0: pos0, len: n, want_logits: false,
+                sample: BatchSample::default(), swa_min_kpos: 0,
+            });
+            total_ntok += n;
+        }
+        assert!(total_ntok <= crate::specdec::SPEC_MAX_VERIFY,
+            "verify_batch_multi total_ntok={total_ntok} exceeds SPEC_MAX_VERIFY");
 
-        // All verify `mv_batch` dispatches have `epi == 0` (CS is updated solely by `k_verify_kvprep`
-        // and `k_verify_postconv`), so `seq_map` is unused and works for any `ntok <= 8`.
+        self.ensure_spec_scratch();
+        self.batch_arena(total_ntok);
+        for &(seq, pos0, tokens) in blocks {
+            self.set_tokens_on(seq, pos0, tokens);
+        }
+        self.prepare_qualia_think_packed(&qsegs);
+
         let seq_map = 0u32;
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
@@ -32,40 +67,47 @@ impl Engine {
         let e = Enc::new(&cb);
         self.bind_batch(&e, d);
 
-        // 1. Snapshot all 48 slots' CS of `seq` before verify so partial acceptance can restore exact CS.
+        // 1. Snapshot all 48 slots' CS for every participating stream into its `spec.cs_pre` slot.
         {
             let n = (N_SLOT * NCH * 3) as u32;
-            let off = self.cs_off(seq, 0);
             let sp = self.spec.borrow();
-            e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8);
-            self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+            let cs_pre = &sp.as_ref().unwrap().cs_pre;
+            for s in &spans {
+                let off = self.cs_off(s.seq, 0);
+                e.buf(cs_pre, s.seq * (n as usize) * 4, 8);
+                self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+            }
             e.unbind(8);
         }
 
-        // 2. Prepare paged KV tables for [pos .. pos + ntok) (deferred SWA retirement) & sync BOTH parities.
-        let copies = {
-            let mut pg = self.paged.borrow_mut();
-            pg.as_mut().unwrap().prepare_verify(seq, pos, ntok)
-        };
-        for (kind, src, dst) in copies { self.paged_page_copy(&e, kind, src, dst); }
-        self.paged_write_dirty(&e, seq, 0);
-        self.paged_write_dirty(&e, seq, 1);
-
-        // 3. Embed all `ntok` consecutive tokens into slices 0..ntok.
-        for b in 0..ntok {
-            let base = (b * d.stride) as u32;
-            let ea = EmbedArgs {
-                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
-                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: base, out1: base,
-                tok_index: (self.tok_base(seq) + pos + b) as u32, ty: self.tok_embd.ty, eps: self.eps,
+        // 2. Prepare paged KV tables for every stream's `[pos0 .. pos0 + ntok)` & sync BOTH parities.
+        for s in &spans {
+            let copies = {
+                let mut pg = self.paged.borrow_mut();
+                pg.as_mut().unwrap().prepare_verify(s.seq, s.pos0, s.ntok)
             };
-            self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+            for (kind, src, dst) in copies { self.paged_page_copy(&e, kind, src, dst); }
+            self.paged_write_dirty(&e, s.seq, 0);
+            self.paged_write_dirty(&e, s.seq, 1);
         }
 
-        // 4. Forward pass through prelude, 3 loop passes (+ --loop-cd contrast), and tail.
+        // 3. Embed all `total_ntok` tokens into contiguous arena slices `0..total_ntok`.
+        for s in &spans {
+            for b in 0..s.ntok {
+                let base = ((s.slice0 + b) * d.stride) as u32;
+                let ea = EmbedArgs {
+                    emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                    row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: base, out1: base,
+                    tok_index: (self.tok_base(s.seq) + s.pos0 + b) as u32, ty: self.tok_embd.ty, eps: self.eps,
+                };
+                self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+            }
+        }
+
+        // 4. Shared forward pass through prelude, 3 loop passes (+ --loop-cd contrast), and tail.
         self.done.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur_blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
@@ -73,102 +115,126 @@ impl Engine {
 
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
-            if tap_on && ip == 5 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 0); }
-            cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], true);
+            if tap_on && ip == 5 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 0); }
+            cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
         }
         let prelude = cur;
-        let prelude_blocks = blocks.clone();
+        let prelude_blocks = cur_blocks.clone();
         let mut bank = (0usize, 0usize);
         for pass in 0..N_PASS {
-            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            if pass > 0 { cur = prelude; cur_blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             for ip in LOOP_START..LOOP_END {
-                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
-                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
-                cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, true);
+                if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 1); }
+                if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(&cb, &d.buf, Arena::vec(cur), d.stride as u32, total_ntok, 2); }
+                cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, slot_of(pass, ip), ip, cur, &mut cur_blocks, msg, &mut va, &pinned, true);
             }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            bank = (*cur_blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if cd && pass == cd_pass {
-                self.contrast_logits_verify(&e, seq, pos, ntok, seq_map, d, cur, &blocks, prelude);
+                self.contrast_logits_verify_multi(&e, &spans, total_ntok, seq_map, d, cur, &cur_blocks, prelude);
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer_verify_batch(&e, seq, pos, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], true);
+            cur = self.layer_verify_multi(&e, &spans, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
         }
 
         // 5. Output mix + lm_head (fused --loop-cd if enabled) + greedy argmax into compact token slots.
         if cd {
-            self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
-            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3); }
-            self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
+            self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok);
+            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
+            self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, total_ntok);
         } else {
-            self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
-            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3); }
+            self.output_logits_batch(&e, cur, &cur_blocks, self.ar.logits, d, total_ntok);
+            if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
         }
         let nparts = 128u32;
         let co = self.compact_tok_off() as u32;
         let mut am = ArgmaxBatchArgs {
             logits_off: self.ar.logits, n: self.n_vocab as u32, part_off: self.ar.amax, nparts,
-            tstride: d.stride as u32, ntok: ntok as u32, compact_off: u32::MAX, pad: 0, out_idx: [0; 8],
+            tstride: d.stride as u32, ntok: total_ntok as u32, compact_off: u32::MAX, pad: 0, out_idx: [0; 8],
         };
-        for b in 0..ntok { am.out_idx[b] = co + b as u32; }
-        self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, ntok, 1), 1024);
-        self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (ntok, 1, 1), 32);
+        for b in 0..total_ntok { am.out_idx[b] = co + b as u32; }
+        self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, total_ntok, 1), 1024);
+        self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (total_ntok, 1, 1), 32);
 
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
-        self.read_compact_tokens(ntok)
+        let flat = self.read_compact_tokens(total_ntok);
+        spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect()
     }
 
     /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `verify_batch_on`
     /// call: releases any rejected pages, retires dead SWA pages, and restores all 48 slots' 3-tap
     /// conv state to exact position `pos + acc` when `acc < ntok`.
     pub fn commit_verify_on(&self, seq: usize, pos: usize, acc: usize, ntok: usize) {
+        self.commit_verify_multi(&[(seq, pos, 0, acc, ntok)]);
+    }
+
+    /// Commit accepted prefixes for all streams verified in `verify_batch_multi`:
+    /// each tuple is `(seq, pos0, slice0, acc, ntok)`.
+    pub fn commit_verify_multi(&self, commits: &[(usize, usize, usize, usize, usize)]) {
+        if commits.is_empty() { return; }
         {
             let mut pg = self.paged.borrow_mut();
             let p = pg.as_mut().unwrap();
-            p.commit_verify(seq, pos, acc, ntok);
+            for &(seq, pos, _slice0, acc, ntok) in commits {
+                p.commit_verify(seq, pos, acc, ntok);
+            }
         }
-        if self.has_think_only_qualia() && pos + acc > 0 {
-            let st = self.sync_think_state(seq, pos + acc - 1);
-            unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = st as u32; }
+        if self.has_think_only_qualia() {
+            for &(seq, pos, _slice0, acc, _ntok) in commits {
+                if pos + acc > 0 {
+                    let st = self.sync_think_state(seq, pos + acc - 1);
+                    unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = st as u32; }
+                }
+            }
         }
-        if acc < ntok {
+        if commits.iter().any(|&(_, _, _, acc, ntok)| acc < ntok) {
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
             self.bind(&e);
-            self.paged_write_dirty(&e, seq, 0);
-            self.paged_write_dirty(&e, seq, 1);
-            let a = SpecCsRestoreArgs {
-                cs_base: self.cs_off(seq, 0),
-                acc: acc as u32,
-                n_total: (N_SLOT * NCH) as u32,
-                pad: 0,
-            };
             {
                 let sp = self.spec.borrow();
                 let s = sp.as_ref().unwrap();
-                e.buf(&s.cs_pre, 0, 8);
                 e.buf(&s.hist, 0, 9);
+                for &(seq, _pos, slice0, acc, ntok) in commits {
+                    if acc < ntok {
+                        self.paged_write_dirty(&e, seq, 0);
+                        self.paged_write_dirty(&e, seq, 1);
+                        let a = SpecCsRestoreArgs {
+                            cs_base: self.cs_off(seq, 0),
+                            acc: acc as u32,
+                            n_total: (N_SLOT * NCH) as u32,
+                            slice0: slice0 as u32,
+                        };
+                        e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
+                        self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
+                    }
+                }
             }
-            self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
             e.unbind(8);
             e.unbind(9);
             e.end();
             cb.commit();
-            // Same FIFO HIP stream: no host sync needed before `dspark_inject_taps` / next GPU step!
+            // Same FIFO HIP stream: no host sync needed before `dspark_inject_taps_slice` / next GPU step!
         }
         if self.dspark_enabled() {
-            if let Some(ds) = self.dspark.borrow().as_ref() {
-                ds.observe_accept(ntok.saturating_sub(1), acc.saturating_sub(1));
+            for &(seq, pos, slice0, acc, ntok) in commits {
+                if let Some(ds) = self.dspark.borrow().as_ref() {
+                    ds.observe_accept(seq, ntok.saturating_sub(1), acc.saturating_sub(1));
+                }
+                self.dspark_inject_taps_slice(seq, pos, slice0, acc);
             }
-            self.dspark_inject_taps(seq, pos, acc);
         }
-        if self.sparse_on() && seq == 0 {
-            let done_pages = (pos + acc) / crate::paged::KV_BLK;
-            self.summarize_full_pages(0, done_pages, pos + acc);
+        if self.sparse_on() {
+            for &(seq, pos, _slice0, acc, _ntok) in commits {
+                if seq == 0 {
+                    let done_pages = (pos + acc) / crate::paged::KV_BLK;
+                    self.summarize_full_pages(0, done_pages, pos + acc);
+                }
+            }
         }
     }
 
@@ -251,7 +317,7 @@ impl Engine {
                 let off = self.cs_off(seq, 0);
                 {
                     let sp = self.spec.borrow();
-                    e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8);
+                    e.buf(&sp.as_ref().unwrap().cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
                 }
                 self.go(e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
                 e.unbind(8);
@@ -454,7 +520,8 @@ impl Engine {
             {
                 let sp = self.spec.borrow();
                 let cs_pre = &sp.as_ref().unwrap().cs_pre;
-                self.copy_f32(&cx.e, cs_pre, cs_restore_off, &self.cs, self.cs_off(seq, slots_keep), cs_restore_n);
+                let seq_pre_off = (seq * N_SLOT * NCH * 3) as u32;
+                self.copy_f32(&cx.e, cs_pre, seq_pre_off + cs_restore_off, &self.cs, self.cs_off(seq, slots_keep), cs_restore_n);
             }
         }
         // When thinking-gated `.qualia` biases are active, finalize the draft+bonus CB first so
@@ -576,12 +643,12 @@ impl Engine {
                 cs_base: self.cs_off(seq, 0),
                 acc: acc as u32,
                 n_total: (N_SLOT * NCH) as u32,
-                pad: 0,
+                slice0: 0,
             };
             {
                 let sp = self.spec.borrow();
                 let s = sp.as_ref().unwrap();
-                e.buf(&s.cs_pre, 0, 8);
+                e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
                 e.buf(&s.hist, 0, 9);
             }
             self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
@@ -605,27 +672,48 @@ impl Engine {
         }
     }
 
-    /// `--loop-cd` contrast tail during `verify_batch_on` (does not record into `spec.hist`).
+    /// `--loop-cd` contrast tail during `verify_batch_on` / `spec_loop_round_on` (does not record into `spec.hist`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn contrast_logits_verify(&self, e: &Enc, seq: usize, pos: usize, ntok: usize, seq_map: u32, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
-        self.cs_bak_tok(e, seq, 0, 0);
+        let span = [VerifySpan { seq, pos0: pos, slice0: 0, ntok }];
+        self.contrast_logits_verify_multi(e, &span, ntok, seq_map, d, cur, blocks, prelude);
+    }
+
+    /// `--loop-cd` contrast tail across multiple packed speculative verify streams.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn contrast_logits_verify_multi(
+        &self, e: &Enc, spans: &[VerifySpan], total_ntok: usize, seq_map: u32,
+        d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize,
+    ) {
+        for sp in spans { self.cs_bak(e, sp.seq, 0); }
         let (mut early, pinned) = (cur, [prelude, cur]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         for ip in LOOP_END..N_PHYS {
-            early = self.layer_verify_batch(e, seq, pos, ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
+            early = self.layer_verify_multi(e, spans, total_ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
         }
-        self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
-        self.cs_bak_tok(e, seq, 0, 1);
+        self.output_mix_batch(e, early, &st, self.ar.fout2, d, total_ntok);
+        for sp in spans { self.cs_bak(e, sp.seq, 1); }
     }
 
-    /// One layer of a speculative verify block `[pos .. pos + ntok)` on stream `seq`.
-    /// Dense GEMVs (`QKV`, `WO`, `router`), loop controllers, depth mixes, and MoE experts run
-    /// in parallel across all `ntok` tokens; the 4-tap convs (`k_verify_kvprep`, `k_verify_postconv`)
-    /// run sequentially in registers across `0..ntok`, and `k_attn_paged[_kv4]_b` attends with `noown=1`.
+    /// Single-stream wrapper around `layer_verify_multi` (used by `--spec-loop`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_verify_batch(
         &self, e: &Enc, seq: usize, pos0: usize, ntok: usize, seq_map: u32, d: &BatchDec,
+        slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
+    ) -> usize {
+        let span = [VerifySpan { seq, pos0, slice0: 0, ntok }];
+        self.layer_verify_multi(e, &span, ntok, seq_map, d, slot, ip, cur, blocks, msg, va, pinned, save_hist)
+    }
+
+    /// One layer of a packed multi-stream speculative verify pass (`sum(sp.ntok) == total_ntok <= 8`).
+    /// All heavy GEMVs (`QKV`, `WO`, `router`), loop controllers, depth mixes, and MoE experts run
+    /// ONCE in parallel across all `total_ntok` slices; per-stream 4-tap convs (`k_verify_kvprep`,
+    /// `k_verify_postconv`) and GQA-packed shared-KV attention run per stream span.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn layer_verify_multi(
+        &self, e: &Enc, spans: &[VerifySpan], ntok: usize, seq_map: u32, d: &BatchDec,
         slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
         msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], save_hist: bool,
     ) -> usize {
@@ -633,7 +721,6 @@ impl Engine {
         let l = &self.layers[ip];
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let cs_slot = self.cs_off(seq, slot);
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
         let mut st = blocks.clone(); st.push(cur);
         let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
@@ -661,45 +748,16 @@ impl Engine {
             self.mix_batch(e, C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)], d, ntok);
             xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
         }
-        // ---- fused QKV projections (parallel across all `ntok` verify tokens)
+        // ---- fused QKV projections (parallel across all `total_ntok` verify slices)
         let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
                             Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
         self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
 
-        // ---- sequential 4-tap K/V conv + norm + paged KV write over [pos0 .. pos0 + ntok)
+        // ---- packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = !l.swa && self.kv4;
         let slot_i = self.slot_kind[slot].1 as u32;
-        let (n_pages, pt_wrap, pt_base, pt_stride, tbl_off) = {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged decode without a pool");
-            let n = if l.swa { p.swa.n_pages } else { p.full.n_pages };
-            let (b, s) = p.pt_stripe(kind);
-            let tbl = if l.swa { &p.seqs[seq].swa } else { &p.seqs[seq].full };
-            (n as u32, tbl.wrap, b, s, tbl.off)
-        };
-        let vkp = VerifyKvPrepArgs {
-            ntok: ntok as u32, tstride: d.stride as u32, pos0: pos0 as u32,
-            n_pages, slot: slot_i, pt_wrap,
-            k_off: ar.k, v_off: ar.v, kconv_w: l.k_conv, vconv_w: l.v_conv, cs_off: cs_slot,
-            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
-            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
-            is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32, pad: 0,
-        };
-        {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().unwrap();
-            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-            e.buf(&p.tables[0], tbl_off * 4, 8);
-            let sp = self.spec.borrow();
-            e.buf(&sp.as_ref().unwrap().hist, 0, 9);
-        }
-        self.go(e, C_ATTN, "k_verify_kvprep", &vkp, (NKV, 2, 1), 128);
-        e.unbind(8);
-        e.unbind(9);
-
-        // ---- causal paged decode attention across all `ntok` verify tokens (`noown = 1`: K/V already in pool)
         let base = AttnArgs {
             cs_off: (slot * NCH * 3) as u32,
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
@@ -708,39 +766,131 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, noown: 1, ..Default::default()
         };
-        let mut ba = PagedAttnBArgs {
-            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
-            ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
-            tok: [AttnTok::default(); 8],
+        let (n_pages, pt_wrap, pt_base, pt_stride) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged decode without a pool");
+            let n = if l.swa { p.swa.n_pages } else { p.full.n_pages };
+            let (b, s) = p.pt_stripe(kind);
+            let tbl = if l.swa { &p.seqs[spans[0].seq].swa } else { &p.seqs[spans[0].seq].full };
+            (n as u32, tbl.wrap, b, s)
         };
-        let mut maxsplit = 1usize;
-        for b in 0..ntok {
-            let pos = pos0 + b;
-            let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
-            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
-            let nkeys = pos + 1 - first_pos;
-            let kps = Self::split_kps(nkeys);
-            let nsplit = nkeys.div_ceil(kps);
-            let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-            ba.tok[b] = AttnTok {
-                pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
-                nsplit: nsplit as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
-            };
-            maxsplit = maxsplit.max(nsplit);
+        let mut vkpm = VerifyKvPrepMultiArgs {
+            n_spans: spans.len() as u32, tstride: d.stride as u32,
+            n_pages, slot: slot_i, pt_wrap, pt_base, pt_stride,
+            k_off: ar.k, v_off: ar.v, kconv_w: l.k_conv, vconv_w: l.v_conv,
+            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
+            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
+            is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32,
+            ..Default::default()
+        };
+        for (i, &sp) in spans.iter().enumerate() {
+            vkpm.seq[i] = sp.seq as u32;
+            vkpm.pos0[i] = sp.pos0 as u32;
+            vkpm.ntok[i] = sp.ntok as u32;
+            vkpm.slice0[i] = sp.slice0 as u32;
+            vkpm.cs_off[i] = self.cs_off(sp.seq, slot);
         }
         {
             let pg = self.paged.borrow();
             let p = pg.as_ref().unwrap();
             e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
             e.buf(&p.tables[0], 0, 8);
-            e.buf(&p.tables[1], 0, 9);
+            let spec_b = self.spec.borrow();
+            e.buf(&spec_b.as_ref().unwrap().hist, 0, 9);
         }
-        let attn_k = if use_kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
-        self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
+        self.go(e, C_ATTN, "k_verify_kvprep_multi", &vkpm, (NKV, 2, spans.len()), 128);
         e.unbind(8);
         e.unbind(9);
 
-        // ---- output projection (raw, parallel) + sequential 4-tap attn_post_conv (+ residual)
+        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2) {
+            // Single-dispatch GQA-packed shared-KV verify attention across ALL spans!
+            let mut vam = VerifyAttnMultiArgs {
+                a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
+                tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
+                ..Default::default()
+            };
+            let mut max_nsplit = 1usize;
+            let mut max_ntok = 1usize;
+            for (i, &sp) in spans.iter().enumerate() {
+                vam.seq[i] = sp.seq as u32;
+                vam.pos0[i] = sp.pos0 as u32;
+                vam.ntok[i] = sp.ntok as u32;
+                vam.slice0[i] = sp.slice0 as u32;
+                max_ntok = max_ntok.max(sp.ntok);
+                for b in 0..sp.ntok {
+                    let pos = sp.pos0 + b;
+                    let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
+                    let fp = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+                    let sb = sp.slice0 + b;
+                    vam.first_pos[sb] = fp as u32;
+                    vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
+                }
+                let fpu = vam.first_pos[sp.slice0] as usize;
+                let nkeys_u = (sp.pos0 + sp.ntok) - fpu;
+                let (kps, nsplit) = if nkeys_u <= 128 {
+                    (nkeys_u.max(1), 1usize)
+                } else {
+                    let target_splits = if spans.len() >= 2 { 4 } else if nkeys_u > 4096 { 16 } else { SPLITS };
+                    let k = KPS_CHUNK * nkeys_u.div_ceil(KPS_CHUNK * target_splits).max(nkeys_u.div_ceil(KPS_CHUNK * MAX_SPLIT));
+                    (k, nkeys_u.div_ceil(k))
+                };
+                vam.first_pos_u[i] = fpu as u32;
+                vam.nkeys_u[i] = nkeys_u as u32;
+                vam.kps[i] = kps as u32;
+                vam.nsplit[i] = nsplit as u32;
+                max_nsplit = max_nsplit.max(nsplit);
+            }
+            {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+                e.buf(&p.tables[0], 0, 8);
+            }
+            let gqa_k = if use_kv4 { "k_attn_verify_kv4_gqa_multi" } else { "k_attn_verify_gqa_multi" };
+            self.go(e, C_ATTN, gqa_k, &vam, (max_nsplit, NKV, spans.len()), max_ntok * 32);
+            e.unbind(8);
+            if max_nsplit > 1 {
+                self.go(e, C_ATTN, "k_attn_verify_combine_multi", &vam, (NH, max_ntok, spans.len()), 32);
+            }
+        } else {
+            for &sp in spans {
+                let mut ba = PagedAttnBArgs {
+                    pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+                    ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
+                    tok: [AttnTok::default(); 8],
+                };
+                let mut maxsplit = 1usize;
+                for b in 0..sp.ntok {
+                    let pos = sp.pos0 + b;
+                    let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
+                    let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+                    let nkeys = pos + 1 - first_pos;
+                    let kps = Self::split_kps(nkeys);
+                    let nsplit = nkeys.div_ceil(kps);
+                    let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
+                    ba.tok[b] = AttnTok {
+                        pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
+                        nsplit: nsplit as u32, sp0: 0, tau, par: (((sp.seq as u32) + 1) << 8) | ((pos & 1) as u32),
+                    };
+                    maxsplit = maxsplit.max(nsplit);
+                }
+                if sp.slice0 > 0 { e.buf(&d.buf, sp.slice0 * d.stride * 4, 2); }
+                {
+                    let pg = self.paged.borrow();
+                    let p = pg.as_ref().unwrap();
+                    e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+                    e.buf(&p.tables[0], 0, 8);
+                    e.buf(&p.tables[1], 0, 9);
+                }
+                let attn_k = if use_kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
+                self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
+                e.unbind(8);
+                e.unbind(9);
+                if sp.slice0 > 0 { e.buf(&d.buf, 0, 2); }
+            }
+        }
+
+        // ---- output projection (raw, parallel) + packed multi-span sequential 4-tap attn_post_conv (+ residual)
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
@@ -748,23 +898,28 @@ impl Engine {
         so.epi = 0; so.res_off = -1;
         self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
         {
-            let pc = VerifyPostConvArgs {
-                ntok: ntok as u32, tstride: d.stride as u32,
+            let mut pcm = VerifyPostConvMultiArgs {
+                n_spans: spans.len() as u32, tstride: d.stride as u32,
                 in_off: Arena::vec(mid), out_off: Arena::vec(mid),
-                convw_off: l.attn_post_conv, cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
+                convw_off: l.attn_post_conv,
                 res_off: if block_start { -1 } else { Arena::vec(cur) as i32 },
                 save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD) as u32,
-                pad0: 0, pad1: 0,
+                pad0: 0, ..Default::default()
             };
-            let sp = self.spec.borrow();
-            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_WO, "k_verify_postconv", &pc, (E / 32, 1, 1), 32);
+            for (i, &sp) in spans.iter().enumerate() {
+                pcm.ntok[i] = sp.ntok as u32;
+                pcm.slice0[i] = sp.slice0 as u32;
+                pcm.cs_off[i] = self.cs_off(sp.seq, slot) + (2 * NKV * HD * 3) as u32;
+            }
+            let spec_b = self.spec.borrow();
+            e.buf(&spec_b.as_ref().unwrap().hist, 0, 8);
+            self.go(e, C_WO, "k_verify_postconv_multi", &pcm, (E / 32, spans.len(), 1), 32);
             e.unbind(8);
         }
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
         if block_start { blocks.push(cur); }
 
-        // ---- FFN input + router + MoE experts (parallel across `ntok`, skip fused post-conv via pad[2]=1)
+        // ---- FFN input + router + MoE experts (parallel across `total_ntok`, skip fused post-conv via pad[2]=1)
         let mut st = blocks.clone(); st.push(mid);
         let x_off = if let Some(lw) = ctl {
             let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
@@ -791,7 +946,7 @@ impl Engine {
             gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
             gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
-            dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+            dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: 0,
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 1], // pad[2]=1: skip fused post-conv, output raw y into Arena::vec(out)
         };
@@ -816,7 +971,7 @@ impl Engine {
             bma_gu.a.norm_off = d.xq_off as i32;
             bma_gu.a.ss_off = d.xd_off as i32;
             let gu_k = if ntok > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
-            self.go(e, C_GU, gu_k, &bma_gu, (FF / 4, ntok * TOPK, 1), 128);
+            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
         } else {
             let gu_k = if ntok > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
             self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok * TOPK, 1), 128);
@@ -840,17 +995,22 @@ impl Engine {
             0
         };
         {
-            let pc = VerifyPostConvArgs {
-                ntok: ntok as u32, tstride: d.stride as u32,
+            let mut pcm = VerifyPostConvMultiArgs {
+                n_spans: spans.len() as u32, tstride: d.stride as u32,
                 in_off: Arena::vec(out), out_off: Arena::vec(out),
-                convw_off: l.ffn_post_conv, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+                convw_off: l.ffn_post_conv,
                 res_off: Arena::vec(mid) as i32,
                 save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off: (2 * NKV * HD + E) as u32,
-                pad0: dn_part_off, pad1: 0,
+                pad0: dn_part_off, ..Default::default()
             };
-            let sp = self.spec.borrow();
-            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
-            self.go(e, C_DOWN, "k_verify_postconv", &pc, (E / 32, 1, 1), 32);
+            for (i, &sp) in spans.iter().enumerate() {
+                pcm.ntok[i] = sp.ntok as u32;
+                pcm.slice0[i] = sp.slice0 as u32;
+                pcm.cs_off[i] = self.cs_off(sp.seq, slot) + ((2 * NKV * HD + E) * 3) as u32;
+            }
+            let spec_b = self.spec.borrow();
+            e.buf(&spec_b.as_ref().unwrap().hist, 0, 8);
+            self.go(e, C_DOWN, "k_verify_postconv_multi", &pcm, (E / 32, spans.len(), 1), 32);
             e.unbind(8);
         }
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);

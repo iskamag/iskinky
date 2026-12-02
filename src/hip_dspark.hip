@@ -421,13 +421,15 @@ struct DsQkRopeKvArgs {
 };
 
 // Grid = (ntok, n_heads, 1), block = 128 (4 waves).
-// Slots: 0 = K_or_Q (f32), 1 = head_norm_w ([128] f32), 2 = V (f32), 3 = KV (u8), 4 = DsQkRopeKvArgs.
-extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4) {
+// Slots: 0 = K_or_Q (f32), 1 = head_norm_w ([128] f32), 2 = V (f32), 3 = KV (u8), 4 = DsQkRopeKvArgs,
+//        5 = ptab (const uint*, paged Layer-1 logical-page -> physical-page table when is_kv_write && !is_swa).
+extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     float * X = (float *) __b0;
     const float * nw = (const float *) __b1;
     const float * V = (const float *) __b2;
     uchar * KV = (uchar *) __b3;
     const DsQkRopeKvArgs & a = *(const DsQkRopeKvArgs *) __b4;
+    const uint * ptab = (const uint *) __b5;
 
     const uint t = blockIdx.x;
     const uint h = blockIdx.y;
@@ -481,8 +483,10 @@ extern "C" __global__ void k_dspark_qk_rope_kv(void * __b0, void * __b1, void * 
     const float vinv = vmax > 0.0f ? (127.0f / vmax) : 0.0f;
 
     const uint pos_i = a.pos0 + t;
-    const uint slot = a.is_swa ? (pos_i % DS_SWA_RING) : pos_i;
-    if (!a.is_swa && slot >= a.kv_cap) return;
+    if (!a.is_swa && pos_i >= a.kv_cap) return;
+    const uint slot = a.is_swa
+        ? (pos_i % DS_SWA_RING)
+        : (ptab[pos_i >> 5] * 32u + (pos_i & 31u));
 
     uchar * tok_ptr = KV + (ulong) a.kv_layer_off_bytes + (ulong) slot * DS_KV_TOK_STRIDE;
     uchar * kptr = tok_ptr + (ulong) h * DS_KV_HEAD_STRIDE;
@@ -512,9 +516,9 @@ struct DsAttnArgs {
 };
 
 // Stage 1: Grid = (n_splits, DS_NKV, 1), block = n_blk * 32.
-// Slots: 0 = Q, 1 = K_blk, 2 = V_blk, 3 = KV, 4 = out, 5 = part, 6 = DsAttnArgs.
+// Slots: 0 = Q, 1 = K_blk, 2 = V_blk, 3 = KV, 4 = out, 5 = part, 6 = DsAttnArgs, 7 = ptab (full layer).
 extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b2, void * __b3,
-                                            void * __b4, void * __b5, void * __b6) {
+                                            void * __b4, void * __b5, void * __b6, void * __b7) {
     const float * Q = (const float *) __b0;
     const float * Kb = (const float *) __b1;
     const float * Vb = (const float *) __b2;
@@ -522,6 +526,7 @@ extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b
     float * out = (float *) __b4;
     float * part = (float *) __b5;
     const DsAttnArgs & a = *(const DsAttnArgs *) __b6;
+    const uint * ptab = (const uint *) __b7;
 
     const uint sp = blockIdx.x;
     const uint kvh = blockIdx.y;
@@ -550,7 +555,9 @@ extern "C" __global__ void k_dspark_attn_p1(void * __b0, void * __b1, void * __b
     const uchar * kv_layer = KV + (ulong) a.kv_layer_off_bytes;
 
     for (uint pos = p_lo; pos < p_hi; pos++) {
-        const uint slot = a.is_swa ? (pos % DS_SWA_RING) : pos;
+        const uint slot = a.is_swa
+            ? (pos % DS_SWA_RING)
+            : (ptab[pos >> 5] * 32u + (pos & 31u));
         const uchar * tok_ptr = kv_layer + (ulong) slot * DS_KV_TOK_STRIDE;
         const uchar * kptr = tok_ptr + (ulong) kvh * DS_KV_HEAD_STRIDE;
         const uchar * vptr = tok_ptr + (ulong) (DS_NKV + kvh) * DS_KV_HEAD_STRIDE;

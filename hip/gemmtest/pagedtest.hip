@@ -1075,6 +1075,250 @@ static bool test_gpu_sampling() {
     return ok;
 }
 
+// ------------------------------------------------------------------------------------------------
+// GQA-packed shared-KV verify attention (`k_attn_verify_gqa`, `k_attn_verify_kv4_gqa`, `k_attn_verify_combine`)
+// parity against `k_attn_paged_b` and `k_attn_paged_kv4_b` (both nsplit=1 and nsplit>1, SWA & Full, non-zero slice0).
+static bool test_verify_gqa() {
+    printf("GQA-packed shared-KV verify attention vs k_attn_paged[_kv4]_b\n");
+    bool ok = true;
+    const uint n_pages = 64, slot = 0, ntok = 6, slice0 = 2;
+    const uint max_slices = slice0 + ntok;
+    const uint tstride = 262144; // plenty of room for q, rel, sink, gate, out, part (24*8*130=24960)
+    const uint q_off = 0, r_off = q_off + NH * HD, sink_off = r_off + NH * NREL;
+    const uint gate_off = sink_off + 64, out_off = gate_off + NH * HD, part_off = out_off + NH * HD;
+
+    // Parameter block (qclip, relclip, relbias)
+    const uint qclip_w = 0;
+    const uint relclip_w = qclip_w + NH * HD * 4;
+    const uint relbias_w = relclip_w + NH * NREL * 4;
+    const size_t pb_bytes = relbias_w + EXT * NREL * 4;
+    std::vector<float> pb(pb_bytes / 4);
+    for (size_t i = 0; i < pb.size(); i++) pb[i] = frnd() * 0.5f;
+    void * PBd = dev_alloc(pb_bytes);
+    hipMemcpy(PBd, pb.data(), pb_bytes, hipMemcpyHostToDevice);
+
+    // Arena inputs for all slices
+    std::vector<float> A_in((size_t) max_slices * tstride, 0.0f);
+    for (uint s = 0; s < max_slices; s++) {
+        float * At = A_in.data() + (size_t) s * tstride;
+        for (uint i = 0; i < NH * HD; i++) At[q_off + i] = frnd() * 0.5f;
+        for (uint i = 0; i < NH * NREL; i++) At[r_off + i] = frnd() * 0.5f;
+        for (uint i = 0; i < NH; i++) At[sink_off + i] = frnd() * 0.5f;
+        for (uint i = 0; i < NH * HD; i++) At[gate_off + i] = frnd();
+    }
+    void * A_ref = dev_alloc(A_in.size() * 4);
+    void * A_gqa = dev_alloc(A_in.size() * 4);
+    void * CTRd = dev_alloc(1024 * 4);
+    void * CSd = dev_alloc(256 * 4);
+    void * izero = nullptr;
+
+    // 1. FP16 / KV8 pool (SWA nsplit=1, SWA nsplit=8, Full nsplit=8)
+    {
+        const size_t pool_elems = (size_t) n_pages * 2 * NKV * 32 * HD;
+        std::vector<kv_t> pool(pool_elems);
+        for (size_t i = 0; i < pool_elems; i++) {
+#ifdef KV8
+            pool[i] = (kv_t) (int) (rnd() % 121u) - 60;
+#else
+            pool[i] = (h16) (frnd() * 0.25f);
+#endif
+        }
+        void * KVd = dev_alloc(pool_elems * sizeof(kv_t));
+        hipMemcpy(KVd, pool.data(), pool_elems * sizeof(kv_t), hipMemcpyHostToDevice);
+
+        struct Case { uint pos0, pt_wrap, is_swa, kps_override; const char * name; };
+        Case cases[] = {
+            {20, 33, 1, 32, "fp16/kv8 SWA short (nsplit=1, slice0=2)"},
+            {1100, 33, 1, 128, "fp16/kv8 SWA full window (nsplit=8, slice0=2)"},
+            {510, 0, 0, 64, "fp16/kv8 Full 516 keys (nsplit=9, slice0=2)"},
+        };
+        for (const auto & c : cases) {
+            std::vector<uint> pt(n_pages, 0);
+            for (uint i = 0; i < n_pages; i++) pt[i] = (i * 7u + 3u) % n_pages;
+            void * PTd = dev_alloc(n_pages * 4);
+            hipMemcpy(PTd, pt.data(), n_pages * 4, hipMemcpyHostToDevice);
+
+            hipMemcpy(A_ref, A_in.data(), A_in.size() * 4, hipMemcpyHostToDevice);
+            hipMemcpy(A_gqa, A_in.data(), A_in.size() * 4, hipMemcpyHostToDevice);
+            hipMemset(CTRd, 0, 1024 * 4);
+
+            AttnArgs base{};
+            base.q_off = q_off; base.r_off = r_off; base.sink_off = sink_off; base.part_off = part_off;
+            base.qclip_w = qclip_w; base.relclip_w = relclip_w; base.relbias_w = relbias_w;
+            base.gate_off = gate_off; base.out_off = out_off; base.istr = HD; base.noown = 1;
+            base.kdyn_off = -1; base.vdyn_off = -1;
+
+            // Reference: k_attn_paged_b over slices [slice0 .. slice0 + ntok) (shifted base pointer A_ref + slice0 * tstride)
+            PagedAttnBArgs ba{};
+            ba.pa.a = base; ba.pa.n_pages = n_pages; ba.pa.slot = slot; ba.pa.pt_wrap = c.pt_wrap;
+            ba.ntok = ntok; ba.tstride = tstride; ba.cs_stride = 0; ba.pt_base = 0; ba.pt_stride = n_pages;
+            uint maxsplit = 1;
+            for (uint b = 0; b < ntok; b++) {
+                uint pos = c.pos0 + b;
+                uint fp = (c.is_swa && pos + 1 > EXT) ? (pos + 1 - EXT) : 0u;
+                uint nk = pos + 1 - fp;
+                uint kps = c.kps_override;
+                uint nsp = (nk + kps - 1) / kps;
+                ba.tok[b] = AttnTok{pos, nk, fp, kps, nsp, 0, c.is_swa ? 1.0f : (1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f))), (1u << 8)};
+                if (nsp > maxsplit) maxsplit = nsp;
+            }
+            void * ba_d = dev_alloc(sizeof ba);
+            hipMemcpy(ba_d, &ba, sizeof ba, hipMemcpyHostToDevice);
+            void * A_ref_s = (float *) A_ref + (size_t) slice0 * tstride;
+            void * ra[10] = {&izero, &PBd, &A_ref_s, &KVd, &CSd, &ba_d, &izero, &CTRd, &PTd, &PTd};
+            hipError_t e1 = hipModuleLaunchKernel(fn((const void *) k_attn_paged_b), maxsplit, NKV, ntok, 128, 1, 1, 0, nullptr, ra, nullptr);
+
+            // Candidate: k_attn_verify_gqa (+ k_attn_verify_combine if nsplit > 1)
+            VerifyAttnArgs va{};
+            va.a = base; va.n_pages = n_pages; va.slot = slot; va.pt_wrap = c.pt_wrap;
+            va.pos0 = c.pos0; va.ntok = ntok; va.tstride = tstride; va.slice0 = slice0; va.is_kv4 = 0;
+            for (uint b = 0; b < ntok; b++) {
+                va.first_pos[b] = ba.tok[b].first_pos;
+                va.tau[b] = ba.tok[b].tau;
+            }
+            va.first_pos_u = va.first_pos[0];
+            va.nkeys_u = (c.pos0 + ntok) - va.first_pos_u;
+            va.kps = c.kps_override;
+            va.nsplit = (va.nkeys_u + va.kps - 1) / va.kps;
+            void * va_d = dev_alloc(sizeof va);
+            hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
+            void * ga[9] = {&izero, &PBd, &A_gqa, &KVd, &izero, &va_d, &izero, &izero, &PTd};
+            hipError_t e2 = hipModuleLaunchKernel(fn((const void *) k_attn_verify_gqa), va.nsplit, NKV, 1, ntok * 32, 1, 1, 0, nullptr, ga, nullptr);
+            hipError_t e3 = hipSuccess;
+            if (va.nsplit > 1) {
+                void * ca[6] = {&izero, &izero, &A_gqa, &izero, &izero, &va_d};
+                e3 = hipModuleLaunchKernel(fn((const void *) k_attn_verify_combine), NH, ntok, 1, 32, 1, 1, 0, nullptr, ca, nullptr);
+            }
+            hipError_t err = hipDeviceSynchronize();
+            if (e1 || e2 || e3 || err) { printf("    hip error: e1=%d e2=%d e3=%d sync=%s\n", (int)e1, (int)e2, (int)e3, hipGetErrorString(err)); ok = false; }
+
+            std::vector<float> h_ref(A_in.size()), h_gqa(A_in.size());
+            hipMemcpy(h_ref.data(), A_ref, A_in.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(h_gqa.data(), A_gqa, A_in.size() * 4, hipMemcpyDeviceToHost);
+            float max_d = 0.0f, max_mag = 0.0f;
+            uint n_nan_r = 0, n_nan_g = 0;
+            for (uint b = 0; b < ntok; b++) {
+                const float * r0 = h_ref.data() + (size_t) (slice0 + b) * tstride + out_off;
+                const float * g0 = h_gqa.data() + (size_t) (slice0 + b) * tstride + out_off;
+                for (uint i = 0; i < NH * HD; i++) {
+                    if (!std::isfinite(r0[i])) n_nan_r++;
+                    if (!std::isfinite(g0[i])) n_nan_g++;
+                    max_d = std::max(max_d, fabsf(r0[i] - g0[i]));
+                    max_mag = std::max(max_mag, fabsf(r0[i]));
+                }
+            }
+            const float * rs0 = h_ref.data() + (size_t) slice0 * tstride + out_off;
+            const float * gs0 = h_gqa.data() + (size_t) slice0 * tstride + out_off;
+            float tol = 1e-4f * std::max(1.0f, max_mag);
+            if (n_nan_r || n_nan_g || max_mag < 1e-4f || max_d >= tol) {
+                printf("    diag: r0=[%.4f,%.4f] g0=[%.4f,%.4f] nan_r=%u nan_g=%u\n", rs0[0], rs0[1], gs0[0], gs0[1], n_nan_r, n_nan_g);
+            }
+            char msg[160];
+            snprintf(msg, sizeof msg, "%s (max_diff=%.2e, max_mag=%.2e)", c.name, max_d, max_mag);
+            ok &= report(msg, n_nan_r == 0 && n_nan_g == 0 && max_mag > 1e-4f && max_d < tol);
+            hipFree(PTd); hipFree(ba_d); hipFree(va_d);
+        }
+        hipFree(KVd);
+    }
+
+    // 2. WHT-KV4 pool (Full nsplit=1 and nsplit=9)
+    {
+        const size_t kv4_bytes = (size_t) n_pages * 2 * NKV * KV4_BLK_BYTES;
+        std::vector<uchar> kv4(kv4_bytes);
+        for (size_t blk = 0; blk < (size_t) n_pages * 2 * NKV; blk++) {
+            uchar * p = kv4.data() + blk * KV4_BLK_BYTES;
+            for (uint i = 0; i < KV4_BLK_WORDS_B; i++) p[i] = (uchar) (rnd() & 0xFFu);
+            float * sc = (float *) (p + KV4_BLK_WORDS_B);
+            for (uint r = 0; r < 32; r++) sc[r] = 0.02f + 0.03f * fabsf(frnd());
+        }
+        void * KV4d = dev_alloc(kv4_bytes);
+        hipMemcpy(KV4d, kv4.data(), kv4_bytes, hipMemcpyHostToDevice);
+
+        struct Case { uint pos0, kps_override; const char * name; };
+        Case cases[] = {
+            {20, 32, "WHT-KV4 Full short (nsplit=1, slice0=2)"},
+            {510, 64, "WHT-KV4 Full 516 keys (nsplit=9, slice0=2)"},
+        };
+        for (const auto & c : cases) {
+            std::vector<uint> pt(n_pages, 0);
+            for (uint i = 0; i < n_pages; i++) pt[i] = (i * 5u + 1u) % n_pages;
+            void * PTd = dev_alloc(n_pages * 4);
+            hipMemcpy(PTd, pt.data(), n_pages * 4, hipMemcpyHostToDevice);
+
+            hipMemcpy(A_ref, A_in.data(), A_in.size() * 4, hipMemcpyHostToDevice);
+            hipMemcpy(A_gqa, A_in.data(), A_in.size() * 4, hipMemcpyHostToDevice);
+            hipMemset(CTRd, 0, 1024 * 4);
+
+            AttnArgs base{};
+            base.q_off = q_off; base.r_off = r_off; base.sink_off = sink_off; base.part_off = part_off;
+            base.qclip_w = qclip_w; base.relclip_w = relclip_w; base.relbias_w = relbias_w;
+            base.gate_off = gate_off; base.out_off = out_off; base.istr = HD; base.noown = 1;
+            base.kdyn_off = -1; base.vdyn_off = -1;
+
+            PagedAttnBArgs ba{};
+            ba.pa.a = base; ba.pa.n_pages = n_pages; ba.pa.slot = slot; ba.pa.pt_wrap = 0;
+            ba.ntok = ntok; ba.tstride = tstride; ba.cs_stride = 0; ba.pt_base = 0; ba.pt_stride = n_pages;
+            uint maxsplit = 1;
+            for (uint b = 0; b < ntok; b++) {
+                uint pos = c.pos0 + b;
+                uint nk = pos + 1;
+                uint kps = c.kps_override;
+                uint nsp = (nk + kps - 1) / kps;
+                ba.tok[b] = AttnTok{pos, nk, 0, kps, nsp, 0, 1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f)), (1u << 8)};
+                if (nsp > maxsplit) maxsplit = nsp;
+            }
+            void * ba_d = dev_alloc(sizeof ba);
+            hipMemcpy(ba_d, &ba, sizeof ba, hipMemcpyHostToDevice);
+            void * A_ref_s = (float *) A_ref + (size_t) slice0 * tstride;
+            void * ra[10] = {&izero, &PBd, &A_ref_s, &KV4d, &CSd, &ba_d, &izero, &CTRd, &PTd, &PTd};
+            hipModuleLaunchKernel(fn((const void *) k_attn_paged_kv4_b), maxsplit, NKV, ntok, 128, 1, 1, 0, nullptr, ra, nullptr);
+
+            VerifyAttnArgs va{};
+            va.a = base; va.n_pages = n_pages; va.slot = slot; va.pt_wrap = 0;
+            va.pos0 = c.pos0; va.ntok = ntok; va.tstride = tstride; va.slice0 = slice0; va.is_kv4 = 1;
+            for (uint b = 0; b < ntok; b++) {
+                va.first_pos[b] = 0;
+                va.tau[b] = ba.tok[b].tau;
+            }
+            va.first_pos_u = 0;
+            va.nkeys_u = c.pos0 + ntok;
+            va.kps = c.kps_override;
+            va.nsplit = (va.nkeys_u + va.kps - 1) / va.kps;
+            void * va_d = dev_alloc(sizeof va);
+            hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
+            void * ga[9] = {&izero, &PBd, &A_gqa, &KV4d, &izero, &va_d, &izero, &izero, &PTd};
+            hipModuleLaunchKernel(fn((const void *) k_attn_verify_kv4_gqa), va.nsplit, NKV, 1, ntok * 32, 1, 1, 0, nullptr, ga, nullptr);
+            if (va.nsplit > 1) {
+                void * ca[6] = {&izero, &izero, &A_gqa, &izero, &izero, &va_d};
+                hipModuleLaunchKernel(fn((const void *) k_attn_verify_combine), NH, ntok, 1, 32, 1, 1, 0, nullptr, ca, nullptr);
+            }
+            hipError_t err = hipDeviceSynchronize();
+            if (err) { printf("    hip error: %s\n", hipGetErrorString(err)); ok = false; }
+
+            std::vector<float> h_ref(A_in.size()), h_gqa(A_in.size());
+            hipMemcpy(h_ref.data(), A_ref, A_in.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(h_gqa.data(), A_gqa, A_in.size() * 4, hipMemcpyDeviceToHost);
+            float max_d = 0.0f, max_mag = 0.0f;
+            for (uint b = 0; b < ntok; b++) {
+                const float * r0 = h_ref.data() + (size_t) (slice0 + b) * tstride + out_off;
+                const float * g0 = h_gqa.data() + (size_t) (slice0 + b) * tstride + out_off;
+                for (uint i = 0; i < NH * HD; i++) {
+                    max_d = std::max(max_d, fabsf(r0[i] - g0[i]));
+                    max_mag = std::max(max_mag, fabsf(r0[i]));
+                }
+            }
+            char msg[160];
+            snprintf(msg, sizeof msg, "%s (max_diff=%.2e, max_mag=%.2e)", c.name, max_d, max_mag);
+            ok &= report(msg, max_mag > 1e-4f && max_d < 1e-4f);
+            hipFree(PTd); hipFree(ba_d); hipFree(va_d);
+        }
+        hipFree(KV4d);
+    }
+
+    hipFree(PBd); hipFree(A_ref); hipFree(A_gqa); hipFree(CTRd); hipFree(CSd);
+    return ok;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -1117,6 +1361,8 @@ int main() {
     ok &= test_packed_prefill();
     printf("\n");
     ok &= test_gpu_sampling();
+    printf("\n");
+    ok &= test_verify_gqa();
 #ifdef KV8
     printf("\n");
     ok &= test_kv8_copy();

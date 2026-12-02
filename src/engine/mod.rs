@@ -240,6 +240,9 @@ pub const KERNELS: &[&str] = &[
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32", "k_attn_paged_kv4_b",
+    "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
+    "k_verify_kvprep_multi", "k_verify_postconv_multi",
+    "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_combine_multi",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
@@ -311,24 +314,37 @@ struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, pag
 /// Quest candidate page scorer (`k_score_pages_quest`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
-/// Speculative verify sequential K/V prep (`k_verify_kvprep`)
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct VerifyKvPrepArgs {
-    ntok: u32, tstride: u32, pos0: u32, n_pages: u32, slot: u32, pt_wrap: u32,
-    k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32, cs_off: u32,
-    kdyn_off: i32, vdyn_off: i32,
-    is_kv4: u32, save_hist: u32, hist_slot: u32, pad: u32,
-}
-/// Speculative verify sequential post-conv (`k_verify_postconv`)
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct VerifyPostConvArgs {
-    ntok: u32, tstride: u32, in_off: u32, out_off: u32, convw_off: u32, cs_off: u32,
-    res_off: i32,
-    save_hist: u32, hist_slot: u32, hist_ch_off: u32, pad0: u32, pad1: u32,
-}
 /// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, pad: u32 }
+struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, slice0: u32 }
+/// Multi-span packed verify K/V prep (`k_verify_kvprep_multi`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyKvPrepMultiArgs {
+    n_spans: u32, tstride: u32, n_pages: u32, slot: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
+    k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32,
+    kdyn_off: i32, vdyn_off: i32,
+    is_kv4: u32, save_hist: u32, hist_slot: u32,
+    seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
+}
+/// Multi-span packed verify post-conv (`k_verify_postconv_multi`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyPostConvMultiArgs {
+    n_spans: u32, tstride: u32, in_off: u32, out_off: u32, convw_off: u32,
+    res_off: i32,
+    save_hist: u32, hist_slot: u32, hist_ch_off: u32, pad0: u32,
+    ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
+}
+/// Multi-span packed GQA shared-KV verify attention (`k_attn_verify[_kv4]_gqa_multi`, `k_attn_verify_combine_multi`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyAttnMultiArgs {
+    a: AttnArgs,
+    n_pages: u32, slot: u32, pt_wrap: u32, n_spans: u32,
+    tstride: u32, pt_base: u32, pt_stride: u32, is_kv4: u32,
+    seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8],
+    first_pos_u: [u32; 8], nkeys_u: [u32; 8], kps: [u32; 8], nsplit: [u32; 8],
+    first_pos: [u32; 8],
+    tau: [f32; 8],
+}
 /// Generic D2D float slice copy (`k_copy_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
@@ -1334,9 +1350,9 @@ impl Engine {
                 let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
                 let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
                 let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * 4 + 4) * 4;
-                // Reserve lazy SpecScratch headroom (cs_pre + hist + cs_l0) so first --spec-loop /
-                // Block-8 verify round never OOMs an auto-sized page pool.
-                let spec_scratch_bytes = (N_SLOT * NCH * 3
+                // Reserve lazy SpecScratch headroom (per-stream cs_pre + hist + cs_l0) so first
+                // --spec-loop / multi-stream verify round never OOMs an auto-sized page pool.
+                let spec_scratch_bytes = (streams * N_SLOT * NCH * 3
                     + N_SLOT * NCH * crate::specdec::SPEC_MAX_VERIFY
                     + LOOP_END * NCH * 3 * crate::specdec::SPEC_MAX_VERIFY) * 4;
                 let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;

@@ -3,10 +3,38 @@
 //!
 //! Two .so's come from the same translation unit: the default fp16 K/V cache and, with `-DKV8`, the
 //! 8-bit cache (`--kv8`). The engine picks one at load; the fp16 build is unchanged.
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::process::Command;
 
-fn build_kernels(so: &str, kv8: bool) {
-    let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
+const HIP_INPUTS: &[&str] = &[
+    "src/kernels.hip",
+    "hip/msl_compat.h",
+    "src/hip_gemm.hip",
+    "src/hip_dec.hip",
+    "src/hip_attn.hip",
+    "src/hip_paged.hip",
+    "src/hip_serve.hip",
+    "src/hip_kv4.hip",
+    "src/hip_spec.hip",
+    "src/hip_dspark.hip",
+    "src/hip_prefill.hip",
+];
+
+fn hip_inputs_hash(arch: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    arch.hash(&mut h);
+    for p in HIP_INPUTS {
+        p.hash(&mut h);
+        if let Ok(bytes) = std::fs::read(p) {
+            bytes.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn build_kernels(so: &str, kv8: bool, arch: &str) {
     let mut cmd = Command::new(std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".into()));
     cmd.arg(format!("--offload-arch={arch}"))
         .args(["-O3", "-shared", "-fPIC", "-I", "hip", "-I", "/opt/rocm/include"]);
@@ -19,27 +47,14 @@ fn build_kernels(so: &str, kv8: bool) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/kernels.hip");
-    println!("cargo:rerun-if-changed=hip/msl_compat.h");
-    println!("cargo:rerun-if-changed=src/hip_gemm.hip");
-    // hip_dec.hip is #included by the generated kernels.hip: without this line, editing only
-    // hip_dec.hip leaves the stale .so in place and the change silently does nothing.
-    println!("cargo:rerun-if-changed=src/hip_dec.hip");
-    // same for the hand-written prefill attention (k_attn_b -> k_attn_b_h), see hip/gen.py hook_attn
-    println!("cargo:rerun-if-changed=src/hip_attn.hip");
-    // paged K/V kernels (k_attn_paged_d, ingest), included by src/hip_gemm.hip
-    println!("cargo:rerun-if-changed=src/hip_paged.hip");
-    // multi-stream serving kernels (packed prefill + GPU sampling), included by src/hip_paged.hip
-    println!("cargo:rerun-if-changed=src/hip_serve.hip");
-    // hybrid WHT-KV4 full-attention + Quest paged sparse kernels, included by src/hip_paged.hip
-    println!("cargo:rerun-if-changed=src/hip_kv4.hip");
-    println!("cargo:rerun-if-changed=src/hip_spec.hip");
-    println!("cargo:rerun-if-changed=src/hip_dspark.hip");
+    for p in HIP_INPUTS {
+        println!("cargo:rerun-if-changed={p}");
+    }
     println!("cargo:rerun-if-changed=src/stb_image.h");
     println!("cargo:rerun-if-changed=src/stb_image_wrap.c");
-    // hip_prefill.hip is the translation unit actually compiled; without this line an edit to it (and to
-    // anything the other .hip files do not include) leaves a stale .so that silently does nothing.
-    println!("cargo:rerun-if-changed=src/hip_prefill.hip");
+    println!("cargo:rerun-if-env-changed=INK_GPU_ARCH");
+    println!("cargo:rerun-if-env-changed=HIPCC");
+
     let out = std::env::var("OUT_DIR").unwrap();
     // Compile tiny zero-dependency stb_image wrapper for multimodal PNG/JPEG/BMP/GIF decoding on CPU.
     let stbi_obj = format!("{out}/stb_image_wrap.o");
@@ -57,12 +72,54 @@ fn main() {
     assert!(st.success(), "ar failed on libstb_image_wrap.a");
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=stb_image_wrap");
-    let so = format!("{out}/libinkling_kernels.so");
-    let so8 = format!("{out}/libinkling_kernels_kv8.so");
-    build_kernels(&so, false);
-    build_kernels(&so8, true);
-    println!("cargo:rustc-env=INK_KERNELS_SO={so}");
-    println!("cargo:rustc-env=INK_KERNELS_KV8_SO={so8}");
+
+    // Content-addressed cache under target/hip_cache so `build`, `test --lib`, and `test --test *`
+    // share the exact same compiled `.so`s without redundant 30s hipcc invocations!
+    let arch = std::env::var("INK_GPU_ARCH").unwrap_or_else(|_| "gfx1030".into());
+    let hash = hip_inputs_hash(&arch);
+    let cache_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            Path::new(&out)
+                .ancestors()
+                .find(|p| p.file_name().and_then(|n| n.to_str()) == Some("target"))
+                .map(|p| p.to_path_buf())
+        })
+        .unwrap_or_else(|| Path::new(&out).to_path_buf())
+        .join("hip_cache");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let so = cache_dir.join(format!("libinkling_kernels_{arch}_{hash:016x}.so"));
+    let so8 = cache_dir.join(format!("libinkling_kernels_kv8_{arch}_{hash:016x}.so"));
+    let so_s = so.to_string_lossy().into_owned();
+    let so8_s = so8.to_string_lossy().into_owned();
+
+    let need_fp16 = !so.exists();
+    let need_kv8 = !so8.exists();
+    if need_fp16 && need_kv8 {
+        let so_tmp = format!("{so_s}.tmp.{}", std::process::id());
+        let so8_tmp = format!("{so8_s}.tmp.{}", std::process::id());
+        let a1 = arch.clone();
+        let a2 = arch.clone();
+        let t1 = std::thread::spawn(move || build_kernels(&so_tmp, false, &a1));
+        let t2 = std::thread::spawn(move || build_kernels(&so8_tmp, true, &a2));
+        t1.join().expect("fp16 hipcc panicked");
+        t2.join().expect("kv8 hipcc panicked");
+        std::fs::rename(format!("{so_s}.tmp.{}", std::process::id()), &so).unwrap();
+        std::fs::rename(format!("{so8_s}.tmp.{}", std::process::id()), &so8).unwrap();
+    } else {
+        if need_fp16 {
+            let tmp = format!("{so_s}.tmp.{}", std::process::id());
+            build_kernels(&tmp, false, &arch);
+            std::fs::rename(&tmp, &so).unwrap();
+        }
+        if need_kv8 {
+            let tmp = format!("{so8_s}.tmp.{}", std::process::id());
+            build_kernels(&tmp, true, &arch);
+            std::fs::rename(&tmp, &so8).unwrap();
+        }
+    }
+    println!("cargo:rustc-env=INK_KERNELS_SO={so_s}");
+    println!("cargo:rustc-env=INK_KERNELS_KV8_SO={so8_s}");
     // link the HIP runtime and load it at run time without LD_LIBRARY_PATH gymnastics
     println!("cargo:rustc-link-search=native=/opt/rocm/lib");
     println!("cargo:rustc-link-lib=dylib=rocblas");

@@ -909,7 +909,7 @@ impl Engine {
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
     pub fn attach_dspark(&self, path: &str, max_draft: usize) {
         let cap = self.chunk.max(crate::specdec::SPEC_MAX_VERIFY);
-        let ds = crate::dspark::DsparkEngine::load(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft);
+        let ds = crate::dspark::DsparkEngine::load(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft, self.streams);
         let taps = crate::dspark::DsparkTapBuf::new(&self.gpu, cap);
         *self.dspark.borrow_mut() = Some(ds);
         *self.dspark_taps.borrow_mut() = Some(taps);
@@ -935,22 +935,30 @@ impl Engine {
     }
 
     pub fn dspark_try_reattach(&self, seq: usize, prefix_keys: &[u32], exact: bool) -> bool {
-        self.dspark.borrow().as_ref().is_some_and(|ds| ds.try_reattach(seq, prefix_keys, exact))
+        self.dspark.borrow().as_ref().is_some_and(|ds| ds.try_reattach(&self.gpu, seq, prefix_keys, exact))
     }
 
     /// Inject `n_tok` committed target tokens (`p0 .. p0 + n_tok`) from the most recent target
     /// prefill/verify/step pass into DSpark's 3-layer draft KV cache and update `f_rnn`.
     pub fn dspark_inject_taps(&self, seq: usize, p0: usize, n_tok: usize) {
+        self.dspark_inject_taps_slice(seq, p0, 0, n_tok);
+    }
+
+    pub fn dspark_inject_taps_slice(&self, seq: usize, p0: usize, tap_row0: usize, n_tok: usize) {
         let base = (self.tok_base(seq) + p0) * 4;
         let keys: Vec<u32> = self.toks.read_range::<u32>(base, n_tok);
-        self.dspark_inject_taps_keys(seq, p0, n_tok, &keys);
+        self.dspark_inject_taps_slice_keys(seq, p0, tap_row0, n_tok, &keys);
     }
 
     pub fn dspark_inject_taps_keys(&self, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
+        self.dspark_inject_taps_slice_keys(seq, p0, 0, n_tok, keys);
+    }
+
+    pub fn dspark_inject_taps_slice_keys(&self, seq: usize, p0: usize, tap_row0: usize, n_tok: usize, keys: &[u32]) {
         let ds_b = self.dspark.borrow();
         let taps_b = self.dspark_taps.borrow();
         if let (Some(ds), Some(taps)) = (ds_b.as_ref(), taps_b.as_ref()) {
-            ds.inject_taps(&self.gpu, taps, seq, p0, n_tok, keys);
+            ds.inject_taps_slice(&self.gpu, taps, tap_row0, seq, p0, n_tok, keys);
         }
     }
 
@@ -967,6 +975,18 @@ impl Engine {
         let ds_b = self.dspark.borrow();
         let Some(ds) = ds_b.as_ref() else { return (Vec::new(), None) };
         ds.draft_block(self, seq, pos0, anchor_tok, n_draft, temp, rng_seed)
+    }
+
+    /// Batched multi-stream DSpark drafting (`sum(1 + k_i) <= 8` in ONE 3-layer + LM-head pass!).
+    pub fn dspark_draft_block_multi(
+        &self,
+        reqs: &[(usize, usize, u32, usize, f32, u64)],
+    ) -> Vec<(Vec<u32>, Option<Vec<crate::specdec::DraftDist>>)> {
+        let ds_b = self.dspark.borrow();
+        let Some(ds) = ds_b.as_ref() else {
+            return (0..reqs.len()).map(|_| (Vec::new(), None)).collect();
+        };
+        ds.draft_block_multi(self, reqs)
     }
 
     /// Copy `ntok` target feature rows (`[ntok, E]` f32, strided by `src_stride` floats) into tap slot `tap_idx` (0..4).
@@ -989,7 +1009,7 @@ impl Engine {
 
     pub(super) fn ensure_spec_scratch(&self) {
         if self.spec.borrow().is_some() { return; }
-        let cs_pre = self.gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let cs_pre = self.gpu.buffer(self.streams * N_SLOT * NCH * 3 * 4);
         let hist = self.gpu.buffer(N_SLOT * crate::specdec::SPEC_MAX_VERIFY * NCH * 4);
         *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist, cs_l0: None });
     }
@@ -1021,7 +1041,7 @@ impl Engine {
         self.bind(&e);
         let n = (N_SLOT * NCH * 3) as u32;
         let off = self.cs_off(seq, 0);
-        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8); }
+        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, seq * N_SLOT * NCH * 3 * 4, 8); }
         self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
         e.unbind(8);
         e.end();
@@ -1035,7 +1055,7 @@ impl Engine {
         self.bind(&e);
         let n = (N_SLOT * NCH * 3) as u32;
         let off = self.cs_off(seq, 0);
-        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, 0, 8); }
+        { let sp = self.spec.borrow(); e.buf(&sp.as_ref().unwrap().cs_pre, seq * N_SLOT * NCH * 3 * 4, 8); }
         self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 1, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
         e.unbind(8);
         e.end();
