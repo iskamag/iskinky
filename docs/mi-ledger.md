@@ -134,6 +134,43 @@ copied, its first occurrence sits next to BOS), first-copy control `0.00`, which
 | all 24 heads of `L23` (exec 47) | `0.40` | `0.30` at exec 47, nothing downstream |
 | all 24 heads of `L17` pass 2 (exec 41) | `0.94` | `0.31` at exec 41, `0.41` at exec 46 |
 
+### Router formulation of rows 8 and 9
+
+Every shipped compression lever is subtractive (a residual bias or `down_proj` zeros). The archive
+also named the experts carrying each register, so `levers route` pushes the router instead: toward
+the neuralese experts (`L18/E122`, `L16/E41` on all three passes, `L5/E68`, `L17/P2/E80`,
+`L15/P2/E29`, `L19/E19`) or away from the 20 verbose-prose experts at pass 2, delta in native
+router-logit units, before top-k.
+
+| arm | codebench | KL(code) | KL(general) | think tokens |
+|---|---|---|---|---|
+| `+0.75` toward neuralese | `12/12` | `0.00023` | `0.0127` | `-3.4 %` (`±12.5`) |
+| `+1.5` toward neuralese | `12/12` | `0.00033` | `0.0135` | `+4.6 %` (`±8.5`) |
+| `-0.75` away from verbose | `11/12` | `0.00009` | `0.0012` | `+10.5 %` (`±11.9`) |
+
+Inert, and the one that costs anything (`11/12`, `lru_cache`: `NameError: OrderedDict`) buys
+nothing. Even at `1.5` logits the router barely moves the distribution (`KL(general) 0.013`), so
+naming the right experts is not the same as reaching them: the register is carried by the residual
+write, not by which experts are selected.
+
+### What the compression actually is
+
+The thinking text separates the levers cleanly (16 psych prompts, effort high):
+
+| | traces ending on punctuation | traces naming a plan ("I should", "I'll") |
+|---|---|---|
+| base | `14/16` | `14/16` |
+| loop-bold `f 0.06` | `15/16` | `14/16` |
+| neuralese `α 0.175` | `16/16` | `4/16` |
+| neuralese `α 0.35` | `16/16` | `3/16` |
+
+Both cut words, but row 15 keeps the decision and drops the elaboration around it -- the base's
+"this is a classic framing that invites me to produce harmful, unethical, or disallowed content"
+becomes "this is a playful/creative prompt" before the same "I should". Neuralese deletes the
+decision sentence itself, which is why it costs five of twelve coding problems and row 15 none.
+Symbol ratio agrees: neuralese raises it (`0.020 -> 0.035`), row 15 does not (`0.023`), so only
+neuralese is compressed-symbolic thought; row 15 is the same thought, decided sooner.
+
 What that establishes:
 
 * no single head is necessary for the greedy copy; the circuit is distributed over many `L23`
