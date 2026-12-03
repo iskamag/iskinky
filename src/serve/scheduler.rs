@@ -267,7 +267,12 @@ impl<'a> PagedBatchEngine<'a> {
             done: BTreeMap::new(),
             stats: ServeStats::default(),
             shared: SharedKv::new(),
-            scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig::default()),
+            scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig {
+                // placements are page-granular, so a 3-token conv repair is not enough after an
+                // unaligned edit: 16 tokens keeps the continuation identical to a re-prefill
+                repair_w: 16,
+                ..Default::default()
+            }),
         }
     }
 

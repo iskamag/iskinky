@@ -131,5 +131,9 @@ fn repair_width_sweep() {
         let agree = out.tokens.iter().zip(&base[i]).take_while(|(a, b)| a == b).count();
         println!("[scr_serve] {edit:4} {w:4} {reused:6} {replayed:8}  {agree}/{}", out.tokens.len());
         assert!(reused >= 32, "arm {i}: nothing reused");
+        // a 3-token repair only fixes the conv seam; an unaligned edit needs the wider window
+        if w >= 16 {
+            assert_eq!(agree, out.tokens.len(), "arm {i} (edit {edit}, W {w}): continuation diverged");
+        }
     }
 }
