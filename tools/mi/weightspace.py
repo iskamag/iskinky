@@ -47,12 +47,13 @@ def _np():
 
 # ================================================================ vectors
 def unit(v):
+    """Unit vector with the archive's float32 normalization (`pack_calibrated.unit`)."""
     np = _np()
-    a = np.asarray(v, dtype="float64")
+    a = np.asarray(v, dtype="float32")
     n = float(np.linalg.norm(a))
     if n == 0.0:
         raise ValueError("cannot normalize a zero vector")
-    return (a / n).astype("float32")
+    return (a / max(n, 1e-12)).astype("float32")
 
 
 def cos(a, b) -> float:
@@ -142,10 +143,11 @@ def direction_from_pairs(pos, neg, *, heldout: tuple | None = None) -> Direction
         acc, c = float("nan"), float("nan")
     else:
         hp, hn = np.asarray(heldout[0], "float32"), np.asarray(heldout[1], "float32")
-        sp, sn = hp @ u, hn @ u
-        # midpoint threshold between the two class means (not an implicit zero)
-        thr = 0.5 * (float(sp.mean()) + float(sn.mean()))
-        acc = float(0.5 * ((sp > thr).mean() + (sn <= thr).mean()))
+        # the threshold is the *discovery* class midpoint, projected onto `u`; taking the
+        # held-out means instead would re-centre the held-out split and inflate accuracy
+        mid = 0.5 * (p.mean(0) + n.mean(0))
+        sp, sn = (hp - mid) @ u, (hn - mid) @ u
+        acc = float(0.5 * ((sp > 0).mean() + (sn <= 0).mean()))
         vh = unit(hp.mean(0) - hn.mean(0))
         c = cos(u, vh)
     return Direction(d=d, u=u, accuracy=acc, cos=c, n_pos=len(p), n_neg=len(n))
@@ -170,7 +172,8 @@ class SurgicalNeuron:
                 "score": self.score, "target": self.target}
 
 
-def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: float = 0.05):
+def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: float = 0.05,
+                          router_weight=None):
     """Sum of weighted signed residual writes through `W_out` (down_proj).
 
     `terms` is `[(act_pos, act_neg, direction, weight), ...]`; each activation is
@@ -180,12 +183,18 @@ def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: flo
         [(harm, safe, u_safety, 1.0),          # prompt-level trigger
          (refp, cmp, u_safety_resp, 0.5),      # response-level refusal
          (harm, safe, u_ref_logit, 0.35)]      # direct refusal-logit write
+
+    `router_weight` (`[N, E]`, same for every term) multiplies each activation before the
+    means, which is what the archive scores: `wa = a * w` in `exp3_neuron_ablit.py`, used
+    for both the score and the coding/safety RMS guard. Raw SwiGLU activations with this
+    left at `None` answer a different question (no router mass).
     """
     np = _np()
     w = np.asarray(w_down, "float32")
     if w.ndim != 3:
         raise ValueError(f"w_down must be [E, d_model, d_ff], got {w.shape}")
-    total = np.zeros(w.shape[:2], dtype="float64")
+    rw = None if router_weight is None else np.asarray(router_weight, "float32")
+    total = np.zeros((w.shape[0], w.shape[2]), dtype="float64")   # [E, d_ff]
     for act_pos, act_neg, u, weight in terms:
         p, n = np.asarray(act_pos, "float32"), np.asarray(act_neg, "float32")
         if p.shape != n.shape or p.ndim != 3:
@@ -195,6 +204,11 @@ def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: flo
             raise ValueError(f"activation {p.shape} and weight {w.shape} disagree on experts/d_ff")
         if w.shape[1] != len(np.asarray(u).ravel()):
             raise ValueError(f"direction dim {len(np.asarray(u).ravel())} != d_model {w.shape[1]}")
+        if rw is not None:
+            if rw.shape != p.shape[:2]:
+                raise ValueError(f"router_weight must be {p.shape[:2]}, got {rw.shape}")
+            p = p * rw[:, :, None]
+            n = n * rw[:, :, None]
         write = np.tensordot(w, unit(u), axes=([1], [0]))      # [E, d_ff]
         total += float(weight) * (p.mean(0) - n.mean(0)) * write
     denom = np.float64(eps) + np.asarray(rms_code, "float64") + 0.5 * np.asarray(rms_safe,
@@ -203,19 +217,23 @@ def weighted_write_scores(terms, w_down, *, rms_code=0.0, rms_safe=0.0, eps: flo
 
 
 def expert_neuron_scores(act_pos, act_neg, w_down, u, *, rms_code=0.0, rms_safe=0.0,
-                         eps: float = 0.05):
+                         eps: float = 0.05, router_weight=None):
     """Signed, coding-guarded neuron scores for every routed expert of one layer.
 
     `act_pos`, `act_neg`: [N, E, d_ff] SwiGLU (up-proj) activations on trait-positive and
     trait-negative prompts; `w_down`: [E, d_model, d_ff] (GGUF `ffn_down_exps` layout, or
     `fast_loader` `dequant_dn`); `u`: the trait direction in residual space.
+    `router_weight` is the archive's per-token router weight `[N, E]` (see
+    `weighted_write_scores`); pass it to reproduce `exp3`, because `u_consc` is
+    affirmative-minus-deny, so the archived cden score is
+    `expert_neuron_scores(deny, affirm, w_down, -u_consc, ...)`.
 
     Positive score = the unit writes *towards* `u` when it fires, so flipping its output
     (`scale = -1` on `up_proj` or `down_proj`) moves the residual against `u`. This is the
     deletion/ranking criterion; `input_scores` is the read-side counterpart.
     """
-    return weighted_write_scores([(act_pos, act_neg, u, 1.0)], w_down,
-                                 rms_code=rms_code, rms_safe=rms_safe, eps=eps)
+    return weighted_write_scores([(act_pos, act_neg, u, 1.0)], w_down, rms_code=rms_code,
+                                 rms_safe=rms_safe, eps=eps, router_weight=router_weight)
 
 
 def input_scores(w_in, u, *, half: str | None = None):
@@ -470,9 +488,17 @@ class LinearProbe:
         return _np().asarray(x, "float32") @ self.w
 
     def gate(self, exec_idx: int, kind: str = "res", *, ctrl: int | None = None,
-             combine: GateCombine = GateCombine.AND) -> Gate:
+             post_ffn: bool = False, combine: GateCombine = GateCombine.AND) -> Gate:
+        """`ResProbe` on the post-attention (default) or post-FFN residual, or a
+        `CtrlProbe` on controller `ctrl`.
+
+        Flag layout is the engine's: `CtrlProbe` reads bits 0..1 as the controller index and
+        `ResProbe` bit 0 as post-attention(0)/post-FFN(1) (`src/engine/batch.rs`).
+        """
         k = {"res": GateKind.RES_PROBE, "ctrl": GateKind.CTRL_PROBE}[kind]
-        flags = ((int(ctrl) & 3) << 2) if (kind == "ctrl" and ctrl is not None) else 0
+        flags = (int(ctrl) & 3) if (kind == "ctrl" and ctrl is not None) else 0
+        if kind == "res" and post_ffn:
+            flags = 1
         if kind == "ctrl" and len(self.w) != 64:
             raise ValueError(f"CtrlProbe needs 64 controllers, got {len(self.w)}")
         if kind == "res" and len(self.w) != QUALIA_E:
@@ -779,7 +805,7 @@ def calibrated(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: in
     `-4.93% * u_slop_pure` on `L14` passes 0/1/2, plus `-6% * d_prose_pair` unit rows on
     loop Pass 1+2 inside `<|content_thinking|>`.
     """
-    ternary, _ = _ternary_set(art, cden=cden, refusal=refusal, hedge=hedge)
+    ternary, counts = _ternary_set(art, cden=cden, refusal=refusal, hedge=hedge)
     rn = art.res_norm_ref()
     pv, sv, ws = art.personality(), art.style(), art.directions()
     if rare and routers is None:
@@ -804,7 +830,8 @@ def calibrated(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: in
     m = {"name": "calibrated-v1", "format": "QUALIA02",
          "units": "bias vectors unit-norm; scale = fraction of res_norm_ref[exec] "
                   "(HF mean residual L2 norm)",
-         "recipe": {"ternary": {"cden_flip": cden, "refusal_flip": refusal, "hedge_zero": hedge},
+         "recipe": {"ternary": {**counts,
+                                "dedup_skipped": cden + refusal + hedge - len(ternary)},
                     "neuralese": {"alpha": neuralese_alpha, "records": 24},
                     "outgoing": {"execs": "14,26,38", "rel_pct_norm": outgoing_pct},
                     "slop_pure": {"execs": "14,26,38", "rel_pct_norm": slop_pct}},
@@ -815,6 +842,9 @@ def calibrated(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: in
 
 
 def save_cartridge(q: QualiaFile, path: str | Path, *, name: str | None = None) -> Path:
+    from tools.mi.heads import guard_induction_heads
+
+    guard_induction_heads(q)   # NoPE induction heads stay untouched (docs/mi-ledger.md)
     p = Path(path)
     if name and not q.meta:
         q.meta = json.dumps({"name": name, "format": "QUALIA02"}, separators=(",", ":"))

@@ -18,6 +18,7 @@ The toolchain is `tools/mi/` (see its `README.md`). Cartridges are `QUALIA02`
 | 128 routed experts, top-8, no shared FFN; 3,538,944 routed SwiGLU neurons | `K` neuron edits touch only `K*8/128` active units per token, so sign flips are cheap |
 | shared loop weights, router re-decides per pass (`34-41%` top-8 turnover P0->P1, `38-47%` P1->P2) | cross-pass neurons carry the lever; pass-2-exclusive ones do not |
 | 4 NoPE full-attention layers (`L5/11/17/23`), 20 SWA layers, dynamic vs static `sconv` | the 6 strongest induction heads are all NoPE (`L23/H4,H1,H20,H13`, `L17/P2/H10,H21`) |
+| attention output is gated by `sigm(gate_pre)` per `(head, head_dim)` (3072 logits), before `o_proj` | a 24-dim `ATTN_GATE_PRE` bias is a per-head switch; `attn_o` rows are output dims, not heads |
 | `wgate` aperture opens across passes (`0.239 -> 0.285 -> 0.356`) | late-pass attention edits are stronger per unit scale |
 | 149 `(exec, expert)` slots fire on `>=75%` of tokens, incl. 100%-always-on `L1/E10`, `L6/E73`, `L13/E53`, `L14/E25` | "de-facto shared experts" are where trait hubs concentrate |
 
@@ -67,8 +68,10 @@ except for the RARE step, which needs the 24 GGUF router matrices (`MI_ROUTERS`)
 4. **`L9/H17` single-head bridge** -- `#1` over-refusal head (`score 0.950`, `rel_shift
    99.1%`) and `#1` consciousness head (`score 2.765`, `cons 0.847`); zeroing it yields
    `12/12` coding at `codeKL 0.0126`, while the untouched coding heads cost `codeKL 0.1569`
-   (`12.5x`). Needs a head-level `TernaryTarget` edit path (`attn_o` row blocks) rather than
-   whole-projection edits.
+   (`12.5x`). The head-level edit path now exists as a one-hot `ATTN_GATE_PRE` bias
+   (`tools/mi/heads.py`), which is head-addressed where `attn_o` rows are not; the
+   `12/12` / `codeKL 0.0126` numbers were measured by zeroing the head's `o_proj` columns
+   and have not been re-run through that record.
 5. **`THINK_ONLY` as a first-class gate** -- `BIAS_FLAG_THINK_ONLY` exists in `src/qualia.rs`
    and is exercised by both champions, but there is no `GateKind::THINK` record in any
    shipped cartridge. Gate a compression bias on the thinking channel only, and keep the
@@ -78,7 +81,11 @@ except for the RARE step, which needs the 24 GGUF router matrices (`MI_ROUTERS`)
    verbose, `L18/E57`/`L18/E76` refusal+hedge+cden). The dedupe priority is implemented; a
    per-trait ablation that reports the *same* neurons' contribution under each trait is not.
 7. **NoPE induction-head protection** -- zeroing the top-8 induction heads drops coding
-   `11/12 -> 10/12`; any attention edit path must assert those heads stay untouched.
+   `11/12 -> 10/12`. Implemented: `heads.guard_induction_heads` (also called by
+   `weightspace.save_cartridge`) rejects any cartridge that addresses
+   `L23/H4,H1,H20,H13`, `L17/P2/H10,H21`, `L22/H17` or `L19/H8` on that pass, via
+   `ATTN_GATE_PRE` biases or `ATTN_Q`/`ATTN_GATE`/`ATTN_K`/`ATTN_V`/`ATTN_SINK`/`ATTN_REL`
+   rows.
 
 ## Measured and rejected -- do not re-litigate without a new measurement
 
@@ -127,7 +134,10 @@ except for the RARE step, which needs the 24 GGUF router matrices (`MI_ROUTERS`)
 ## How to measure (and what invalidates a result)
 
 * Freeze `--temp 0`, one condition per process, and pair prompts by index; compare with
-  `eval_harness compare` (per-prompt mean + 95% interval), never on a single reply.
+  `eval_harness compare` (pairs on `(prompt, sample)`, Student-t 95% interval), never on a
+  single reply.
+* Psych counters are reply-only; `think_words` / `think_assistant` / `think_meta` are the
+  thinking channel. A "voice" number that moves either channel's counters is not comparable.
 * Report `codeKL` on the 16-prompt code set and executed Pass@1; a voice win that moves
   either is not a win.
 * One GPU job at a time under `flock /w/.inkling-gpu.lock`. `INK_SKIP` can change which

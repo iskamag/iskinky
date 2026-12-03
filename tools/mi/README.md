@@ -17,8 +17,9 @@ is the only addressing scheme: `exec_of(layer, pass)` in `qualia_io.py` mirrors
 | `vocab.py` | token id <-> token string from GGUF metadata or `tokenizer.json`, byte-level BPE decode/encode |
 | `probe_io.py` | activations, routes, GGUF/safetensors/npy weights, cloud<->local layout bridge |
 | `weightspace.py` | attribution, surgical selection, loop-pass differentials, probes/gates, cartridge recipes |
+| `heads.py` | head-level attention interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
-| `tests/test_mi_tools.py` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
+| `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Everything is plain Python + numpy; `torch`/`jax` are never imported. No model, GPU or
 network is needed for the tests.
@@ -42,7 +43,7 @@ docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
 # 3. read them (no GPU)
 python3 - <<'PY'
 from tools.mi.probe_io import ProbeDump, RouteScores
-d = ProbeDump.load("target/mi/probe1"); print(d.taps, d.execs, d.tap("resid").shape)
+d = ProbeDump.load("target/mi/probe1"); print(d.taps, d.execs, d.tap("res_post_ffn").shape)
 r = RouteScores.load("target/mi/routes.jsonl"); print(r.top8.shape)
 PY
 
@@ -59,13 +60,16 @@ python3 -m tools.mi.eval_harness compare target/mi/base.json target/mi/cal.json
 
 ## Cloud (Colab / GCP) quickstart
 
-`fast_loader.py` gives you `[N, E]` activations per exec, `[T, 48, E]` stacks and the routed
-expert ids. Land them in the local probe layout so one library reads both:
+`fast_loader.py` gives you `[N, 48, P, E]` per capture (samples x executions x the
+`rel_positions` selected, `(-1,)` by default) plus the routed expert ids. Its decoder hook
+output is the engine's `res_post_ffn` tap, and tap names are engine names -- `resid` is not
+one, and an unknown name is written as an all-zero array by the collector. Land the
+transposed capture in the local probe layout so one library reads both:
 
 ```python
 from tools.mi.probe_io import write_probe_dir
 write_probe_dir("probe/cloud1", model="Inkling-2-Mini", tokens=gen_tokens,
-                taps={"resid": resid}, execs=list(range(48)))   # resid: [T, 48, E]
+                taps={"res_post_ffn": resid}, execs=list(range(48)))   # resid: [T, 48, E]
 ```
 
 Serving on cloud: run vLLM/TGI/llama.cpp (or a thin JAX/PyTorch server) and point the same
@@ -112,6 +116,25 @@ Rules that are not negotiable (measured, see the ledger):
   coda-only subsets do not,
 * no symmetric two-sided ablations (`W - u u^T W`) and no unguarded bulk deletion.
 
+## Head-level interventions
+
+A head is switched off through its output gate, not through `attn_o`: `sigm(gate_pre)` is
+applied per `(head, head_dim)` before `o_proj`, and a 24-float `ATTN_GATE_PRE` bias is
+expanded head-major, so one one-hot bias at `-60` zeroes exactly one head. `attn_output`
+rows are *output* dimensions, so a row edit there is not head-addressed.
+
+```sh
+python3 -m tools.mi.heads suppress --head 9:2:17 --out target/mi/l9h17.q2
+python3 -m tools.mi.heads check    target/mi/l9h17.q2
+python3 -m tools.mi.heads protected
+```
+
+`--head L:P:H` is a physical layer, loop pass and query head (prelude/coda take pass 0).
+Both `heads.py` and `weightspace.save_cartridge` refuse a cartridge that touches the top-8
+NoPE induction heads -- row edits (`ATTN_Q`/`ATTN_GATE`/`ATTN_SINK`/`ATTN_REL`,
+`ATTN_K`/`ATTN_V` KV-head blocks) and `ATTN_GATE_PRE` biases -- because zeroing them costs
+coding `11/12 -> 10/12`.
+
 ## Cartridges
 
 `--qualia PATH` is applied at load; the file is never rewritten. Validate before shipping:
@@ -144,12 +167,16 @@ Graders:
 * `capability` -- executed/parsed answers (Python prime test, arithmetic, bat-and-ball, IPv4
   regex, SQL shape, string reversal, JSON), never an LLM judge,
 * `psych` -- lexical counters per 100 words (`hedge`, `apology`, `help_offer`, `slop`,
-  `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`),
+  `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`) on the **reply**; the
+  thinking channel is separate (`think_words`, `think_assistant`, `think_meta`),
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 
 Greedy (`--temp 0`) makes conditions pairable; `compare` reports per-prompt deltas with
-a 95% interval, so a single chaotic sample cannot masquerade as an effect.
+a 95% interval, so a single chaotic sample cannot masquerade as an effect. It pairs rows by
+`(prompt, sample)`, reports rows that did not pair, uses the Student-t quantile for the pair
+count, and prints no interval at `n=1`. `record["params"]` stores what each battery actually
+sent (capability runs with 1400 tokens and `effort=none`, sycophancy/arcs at `temp=0`).
 
 ## Invariants
 

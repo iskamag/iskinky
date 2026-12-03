@@ -528,6 +528,9 @@ class QualiaFile:
         for p in self.pbs:
             out += struct.pack("<BBBBIf", int(p.kind), p.layer, int(p.op), 0, p.idx, p.value)
         for g in self.gates:
+            err = gate_params_error(g)
+            if err is not None:
+                raise QualiaError(f"cannot encode GATE record: {err}")
             n = len(g.params.exps) if isinstance(g.params, RouteSoftParams) else 0
             out += struct.pack("<BBBBIHH", int(g.kind), int(g.combine), g.exec, 0, n, g.flags, 0)
             if isinstance(g.params, RouteSoftParams):
@@ -591,13 +594,9 @@ class QualiaFile:
         for g in self.gates:
             if g.exec >= N_EXEC:
                 raise QualiaError(f"gate exec {g.exec} >= {N_EXEC}")
-            if isinstance(g.params, RouteSoftParams):
-                if any(e >= N_EXPERTS for e, _, _ in g.params.exps):
-                    raise QualiaError(f"RouteSoft expert id >= {N_EXPERTS}")
-            if isinstance(g.params, ProbeParams):
-                expect = 64 if g.kind == GateKind.CTRL_PROBE else QUALIA_E
-                if len(g.params.w) != expect:
-                    raise QualiaError(f"{g.kind.name} dim {len(g.params.w)} != {expect}")
+            err = gate_params_error(g)
+            if err is not None:
+                raise QualiaError(err)
         if strict:
             self._validate_strict()
 
@@ -684,6 +683,27 @@ def _valid_meta(meta: str) -> bool:
         return True
     except json.JSONDecodeError:
         return False
+
+
+def gate_params_error(g: Gate) -> str | None:
+    """Payload/kind mismatch in a `GATE` record (the format keys the payload on `kind`)."""
+    kind, params = g.kind, g.params
+    if kind in (GateKind.THINK, GateKind.MIX_WEIGHT):
+        if not isinstance(params, NoParams):
+            return f"{kind.name} gate carries {type(params).__name__} (the format has no payload)"
+        return None
+    if kind == GateKind.ROUTE_SOFT:
+        if not isinstance(params, RouteSoftParams):
+            return f"ROUTE_SOFT gate needs RouteSoftParams, got {type(params).__name__}"
+        if any(e >= N_EXPERTS for e, _, _ in params.exps):
+            return f"ROUTE_SOFT expert id >= {N_EXPERTS}"
+        return None
+    if not isinstance(params, ProbeParams):
+        return f"{kind.name} gate needs ProbeParams, got {type(params).__name__}"
+    expect = 64 if kind == GateKind.CTRL_PROBE else QUALIA_E
+    if len(params.w) != expect:
+        return f"{kind.name} dim {len(params.w)} != {expect}"
+    return None
 
 
 # ---------------------------------------------------------------- compose

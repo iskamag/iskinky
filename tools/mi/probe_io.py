@@ -282,6 +282,8 @@ class SafetensorsFile:
         meta = self.header[name]
         start, end = meta["data_offsets"]
         dt = meta["dtype"]
+        if dt not in _ST_DTYPES:
+            raise ValueError(f"{name}: unsupported safetensors dtype {dt}")
         if dt == "BF16":
             self._f.seek(self._base + start)
             bits = np.frombuffer(self._f.read(end - start), dtype="<u2").astype(np.uint32) << 16
@@ -289,7 +291,7 @@ class SafetensorsFile:
         else:
             arr = np.frombuffer(self._read_at(self._base + start, end - start),
                                 dtype=_ST_DTYPES[dt]).reshape(meta["shape"])
-        return arr if dtype is None else arr.astype(dtype)
+        return arr.copy() if dtype is None else arr.astype(dtype)
 
     def _read_at(self, off: int, n: int) -> bytes:
         self._f.seek(off)
@@ -312,8 +314,10 @@ def read_npy_header(path: str | Path) -> tuple[tuple[int, ...], str, int]:
         header = f.read(hdr_len).decode("latin1")
         off = f.tell()
     import ast
-    descr = ast.literal_eval(header)["descr"]
-    shape = ast.literal_eval(header)["shape"]
+    hdr = ast.literal_eval(header)
+    descr, shape = hdr["descr"], hdr["shape"]
+    if hdr.get("fortran_order"):
+        raise ValueError(f"{path}: fortran_order .npy is not supported (the engine rejects it too)")
     if descr not in _NPY_DTYPES:
         raise ValueError(f"{path}: unsupported .npy dtype {descr}")
     return tuple(shape), _NPY_DTYPES[descr], off
@@ -324,7 +328,7 @@ def read_npy(path: str | Path):
     shape, dtype, off = read_npy_header(path)
     with open(path, "rb") as f:
         f.seek(off)
-        return np.frombuffer(f.read(), dtype=dtype).reshape(shape)
+        return np.frombuffer(f.read(), dtype=dtype).reshape(shape).copy()
 
 
 def write_npy(path: str | Path, arr, dtype="<f4") -> None:
@@ -396,6 +400,16 @@ class ProbeDump:
         missing = set(meta["taps"]) - set(dump.arrays) if taps is None else set(taps) - set(dump.arrays)
         if missing:
             raise FileNotFoundError(f"{root}: missing tap arrays {sorted(missing)}")
+        n_tok, n_exec = len(meta.get("tokens", [])), len(meta.get("execs", []))
+        for name, arr in dump.arrays.items():
+            if arr.ndim != 3 or arr.shape[1] != n_exec:
+                raise ValueError(f"{root / (name + '.npy')}: expected [n_tokens, {n_exec}, dim], "
+                                 f"got {arr.shape}")
+            if arr.shape[0] != n_tok:
+                # the engine drops a whole step when no requested tap fires (`cursor == 0`),
+                # so fewer rows than `meta["tokens"]` means the tap never recorded
+                raise ValueError(f"{root / (name + '.npy')}: {arr.shape[0]} token rows for "
+                                 f"{n_tok} tokens")
         return dump
 
     def tap(self, name: str):
@@ -438,6 +452,8 @@ def write_probe_dir(root: str | Path, *, model: str, tokens: Iterable[int],
         data = np.asarray(arr, dtype="float32")
         if data.ndim != 3 or data.shape[1] != len(execs):
             raise ValueError(f"{name}: expected [n_tokens, {len(execs)}, dim], got {data.shape}")
+        if data.shape[0] != len(toks):
+            raise ValueError(f"{name}: {data.shape[0]} token rows for {len(toks)} tokens")
         write_npy(root / f"{name}.npy", data)
     meta = {"model": model, "qualia_fp": qualia_fp, "taps": list(taps),
             "execs": [int(e) for e in execs], "n_tokens": len(toks), "tokens": toks}
@@ -503,7 +519,7 @@ class RouteText:
                 groups = parts[1].split(";")
                 rows.append([[int(e) for e in g.split(",")] for g in groups])
         if not rows:
-            raise ValueError(f"{path}: no `G` route rows")
+            return cls(prompt, gen, np.zeros((0, N_EXEC, 8), dtype="int32"))
         return cls(prompt, gen, np.asarray(rows, dtype="int32"))
 
 
