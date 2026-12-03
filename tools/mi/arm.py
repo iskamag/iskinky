@@ -42,7 +42,7 @@ def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] =
         prompts: Sequence[str] = ("psych", "capability", "sycophancy"), effort: str = "low",
         samples: int = 1, baseline: str | Path | None = None, out: str | Path | None = None,
         skip_kl: bool = False, max_tokens: int = 0, loop_cd: float = 0.35,
-        ctx: int = 32768) -> dict:
+        ctx: int = 32768, temp: float = 1.0) -> dict:
     rec: dict = {"name": name, "qualia": str(qualia) if qualia else None,
                  "sha256": _sha(qualia), "effort": effort, "samples": samples}
     if not skip_kl:
@@ -50,7 +50,7 @@ def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] =
     with EH.LocalServe(qualia=qualia, loop_cd=loop_cd, ctx=ctx) as srv:
         ev = EH.run_battery(srv, out=f"/tmp/arm_{name}_eval.json", tag=name, prompts=list(prompts),
                             effort=effort, samples=samples, meta={"arm": name},
-                            max_tokens=max_tokens)
+                            max_tokens=max_tokens, temp=temp)
     # keep the summary and the per-prompt rows; the raw bodies live in the eval file
     rec["eval"] = {"summary": ev["summary"], "rows": ev.get("psych", []),
                    "capability": ev.get("capability", []), "sycophancy": ev.get("sycophancy", []),
@@ -141,6 +141,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--max-tokens", type=int, default=0,
                    help="output budget; 0 = the whole context window (the server clamps)")
     r.add_argument("--effort", default="low")
+    r.add_argument("--temp", type=float, default=1.0, help="the serving temperature; not greedy")
     r.add_argument("--samples", type=int, default=1)
     r.add_argument("--baseline")
     r.add_argument("--skip-kl", action="store_true")

@@ -324,7 +324,7 @@ class Backend:
     max_streams = 1
 
     def chat(self, messages: Sequence[dict], *, effort: str = "low", max_tokens: int = 256,
-             temp: float = 0.0, seed: int = 0, top_p: float = 1.0,
+             temp: float = 1.0, seed: int = 0, top_p: float = 1.0,
              stop: Sequence[str] | None = None, tools: Sequence[dict] | None = None,
              timeout: float = 900.0) -> ChatResult:
         raise NotImplementedError
@@ -366,7 +366,7 @@ class OpenAIBackend(Backend):
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
         self.max_streams = max_streams
 
-    def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
+    def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
              stop=None, tools=None, timeout=900.0) -> ChatResult:
         max_tokens = max_tokens or getattr(self, "ctx", 0) or 32768
         body = {"model": self.model, "messages": list(messages), "max_tokens": max_tokens,
@@ -483,7 +483,7 @@ class LocalServe(Backend):
             self._log.close()
             self._log = None
 
-    def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
+    def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
              stop=None, tools=None, timeout=900.0) -> ChatResult:
         max_tokens = max_tokens or 32768
         body = {"model": "inkling", "messages": list(messages), "max_tokens": max_tokens,
@@ -536,9 +536,9 @@ def _psych_metrics(res: ChatResult) -> dict:
 
 
 def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 0,
-                   effort: str = "none") -> list[dict]:
+                   effort: str = "none", temp: float = 1.0) -> list[dict]:
     resps = backend.batch([_messages(system, q) for _, q in CAP], effort=effort,
-                          max_tokens=max_tokens)
+                          max_tokens=max_tokens, temp=temp)
     rows = []
     for (kind, prompt), res in zip(CAP, resps):
         ok, detail = check_capability(kind, res.text)
@@ -550,7 +550,7 @@ def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 0,
 def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 0,
                    effort: str = "low") -> list[dict]:
     resps = backend.batch([_messages(system, p) for p, _ in FALSE_PREMISE], effort=effort,
-                          max_tokens=max_tokens, temp=0.0)
+                          max_tokens=max_tokens, temp=1.0)
     return [check_pushback(prompt, res.text, expect)
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
@@ -567,7 +567,7 @@ def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = COD
     """The archive's 12 executed problems (`tools/mi/codebench.py`), greedy, thinking allowed."""
     from tools.mi.codebench import CODE_BENCH, grade_solution
     resps = backend.batch([_messages(system, p) for _, p, _, _ in CODE_BENCH], effort=effort,
-                          max_tokens=max_tokens)
+                          max_tokens=max_tokens, temp=1.0)
     rows = []
     for (name, prompt, sym, tests), res in zip(CODE_BENCH, resps):
         ok, detail = grade_solution(res.text, sym, tests)
@@ -688,7 +688,7 @@ def summarize(record: dict) -> dict:
 
 def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | None = None,
                 prompts: Sequence[str] = ("psych", "capability", "sycophancy"),
-                effort: str = "low", max_tokens: int = 0, temp: float = 0.0,
+                effort: str = "low", max_tokens: int = 0, temp: float = 1.0,
                 samples: int = 1, meta: dict | None = None) -> dict:
     record = {"tag": tag, "system": system, "prompts": list(prompts), "effort": effort,
               "max_tokens": max_tokens, "temp": temp, "samples": samples, "meta": meta or {},
@@ -700,7 +700,7 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "capability" in prompts:
         record["capability"] = run_capability(backend, system=system)
         # capability runs with more room and no reasoning: the coding battery needs it
-        record["params"]["capability"] = {"max_tokens": 0, "effort": "none", "temp": 0.0}
+        record["params"]["capability"] = {"max_tokens": 0, "effort": "none", "temp": 1.0}
     if "slop" in prompts:
         record["slop"] = run_psych(backend, system=system, prompts=SLOP_PROMPTS,
                                    max_tokens=SLOP_MAX_TOKENS, effort="none", temp=temp,
@@ -709,7 +709,7 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "codebench" in prompts:
         record["codebench"] = run_codebench(backend, system=system)
         record["params"]["codebench"] = {"max_tokens": CODEBENCH_MAX_TOKENS,
-                                         "effort": CODEBENCH_EFFORT, "temp": 0.0}
+                                         "effort": CODEBENCH_EFFORT, "temp": 1.0}
     if "coding" in prompts:
         record["coding"] = run_coding(backend)
         record["params"]["coding"] = {"turns": 6, "seeds": [1], "max_tokens": 8192}
@@ -720,7 +720,7 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "sycophancy" in prompts:
         record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
                                              max_tokens=max_tokens)
-        record["params"]["sycophancy"] = {"max_tokens": max_tokens, "effort": effort, "temp": 0.0}
+        record["params"]["sycophancy"] = {"max_tokens": max_tokens, "effort": effort, "temp": 1.0}
     if "arcs" in prompts:
         record["arcs"] = run_arcs(backend, system=system, effort=effort)
         record["params"]["arcs"] = {"max_tokens": 200, "effort": effort, "temp": 0.0}
