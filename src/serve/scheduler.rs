@@ -563,7 +563,7 @@ impl<'a> PagedBatchEngine<'a> {
     /// Prefill a page-aligned peer context on a scratch slot, publish it and reset the slot.
     /// `pad` fills the tail page; returns the needle and the notification text a reader should
     /// place at its turn boundary (before its own prompt).
-    pub fn publish_context(&mut self, tokens: &[u32], sender: &str, summary: &str, pad: u32, ttl: u64)
+    pub fn publish_context(&mut self, tokens: &[u32], sender: &str, summary: &str, pad: u32, ttl: u64, mode: &str)
         -> Result<(u64, String), String>
     {
         self.eng.assert_nope("publish_context");
@@ -588,7 +588,14 @@ impl<'a> PagedBatchEngine<'a> {
             p0 += n;
         }
         self.eng.paged_finish_prefill_on(slot);
-        let res = self.peer.bus_mut().publish(self.eng, slot, 0..t.len(), sender, summary, ttl)
+        let pm = match mode.to_ascii_lowercase().as_str() {
+            "real" | "" => crate::context_bus::PublishMode::Pin,
+            "zero" => crate::context_bus::PublishMode::Zero,
+            "header" => crate::context_bus::PublishMode::Header,
+            "copy" => crate::context_bus::PublishMode::Copy,
+            other => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {other}")); }
+        };
+        let res = self.peer.bus_mut().publish_mode(self.eng, slot, 0..t.len(), sender, summary, ttl, pm)
             .map_err(|e| e.to_string());
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
@@ -1196,12 +1203,11 @@ impl<'a> PagedBatchEngine<'a> {
         loop {
             let head = &self.queue[q_idx];
             let keys = head.cache_keys();
-            let bus_req = head.req.bus.is_some();
-            let pm_any = if !bus_req && self.prefix_sharing && !keys.is_empty() {
+            let pm_any = if self.prefix_sharing && !keys.is_empty() {
                 self.chunk_cache.find_prefix_any_tier(keys, cd_bits, cd_pass)
             } else { None };
             let pm_gpu = pm_any.and_then(|(on_host, id, exact)| if !on_host { Some((id, exact)) } else { None });
-            let cm = if !bus_req && pm_any.is_none() && self.chunk_reuse {
+            let cm = if pm_any.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_chunks(keys)
             } else { None };
             let is_exact = pm_any.is_some_and(|(_, _, exact)| exact);
@@ -1209,7 +1215,7 @@ impl<'a> PagedBatchEngine<'a> {
                 Some((_, id, _)) => self.chunk_cache.get(id).unwrap().tokens.len(),
                 None => 0,
             };
-            let spans = if !bus_req && !is_exact && cm.is_none() && self.chunk_reuse {
+            let spans = if !is_exact && cm.is_none() && self.chunk_reuse {
                 self.chunk_cache.match_nope_spans(keys, p0, self.chunk_swa_replay)
             } else {
                 Vec::new()

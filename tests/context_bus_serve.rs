@@ -29,7 +29,7 @@ fn publish_attach_release_through_the_scheduler() {
     let passage = tk.encode(
         "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, \
          stopping only at the salt marsh and the old ferry pier.", true);
-    let (needle, notice) = srv.publish_context(&passage, "rail", "night train timetable", pad, 0)
+    let (needle, notice) = srv.publish_context(&passage, "rail", "night train timetable", pad, 0, "real")
         .expect("publish_context");
     assert!(notice.contains("rail"));
     assert!(srv.peer_stats().live == 1);
@@ -50,7 +50,7 @@ fn publish_attach_release_through_the_scheduler() {
     assert_eq!(srv.peer_stats().attached_entries, 0, "attachment must be detached when the turn ends");
 
     // Same prompt with a different needle is a different context; both run, neither aliases.
-    let (needle2, _) = srv.publish_context(&passage, "twin", "same text, new needle", pad, 0).expect("publish 2");
+    let (needle2, _) = srv.publish_context(&passage, "twin", "same text, new needle", pad, 0, "real").expect("publish 2");
     let req2 = ServeReq { bus: Some(PeerAttach::new(needle2, 1, 7)), ..ServeReq::greedy(prompt.clone(), 8, None) };
     let id2 = srv.admit(req2).expect("admit second peer request");
     let outs2 = srv.run();

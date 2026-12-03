@@ -44,6 +44,8 @@ pub enum PublishMode {
     Copy,
     /// private, zero-filled pages (the content-free control arm)
     Zero,
+    /// real first page, zero-filled body (header-only control)
+    Header,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -247,6 +249,21 @@ impl ContextBus {
                 }
                 out
             }
+            PublishMode::Header => {
+                let (n_slots, page_bytes) = {
+                    let pg = eng.paged.borrow();
+                    let p = pg.as_ref().unwrap();
+                    (p.full.n_slots, p.full.page_bytes)
+                };
+                let zeros = vec![0u8; n_slots * page_bytes];
+                let mut out = Vec::with_capacity(np);
+                for k in 0..np {
+                    let dst = alloc_full(eng);
+                    if k == 0 { eng.copy_page_rows(1, pids[0], dst); } else { eng.write_page_all_slots_raw(1, dst, &zeros); }
+                    out.push(dst);
+                }
+                out
+            }
             PublishMode::Zero => {
                 let (n_slots, page_bytes) = {
                     let pg = eng.paged.borrow();
@@ -279,6 +296,7 @@ impl ContextBus {
         match mode {
             PublishMode::Copy => self.stats.copied += 1,
             PublishMode::Zero => self.stats.zeroed += 1,
+            PublishMode::Header => self.stats.copied += 1,
             PublishMode::Pin => {}
         }
         Ok(needle)

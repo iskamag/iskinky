@@ -139,13 +139,19 @@ pub fn aligned(prompt: &[u32], steps: usize, align: bool, pad: u32) -> Vec<u32> 
 /// Prefill every agent's prompt, packed into as few batched forward passes as the chunk allows,
 /// and return each agent's first latent-step input (`h_0`).
 pub fn prefill_agents(eng: &Engine, prompts: &[Vec<u32>], chunk: usize) -> Vec<Vec<f32>> {
+    prefill_agents_seed(eng, prompts, chunk, false).0
+}
+
+/// Like `prefill_agents`, optionally also returning every agent's prompt-final logits (soft step 0).
+pub fn prefill_agents_seed(eng: &Engine, prompts: &[Vec<u32>], chunk: usize, want_logits: bool)
+    -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
     let n = prompts.len();
     assert!(n >= 1);
     for (i, p) in prompts.iter().enumerate() { assert!(!p.is_empty(), "agent {i} has an empty prompt"); }
     let chunk = chunk.max(1).min(eng.chunk);
     for i in 0..n { eng.set_tokens_on(i, 0, &prompts[i]); }
     let mut off = vec![0usize; n];
-    let mut h0: Vec<Option<Vec<f32>>> = vec![None; n];
+    let mut h0: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None; n];
     while h0.iter().any(|x| x.is_none()) {
         let mut segs: Vec<PackedSeg> = Vec::new();
         let mut used = 0usize;
@@ -164,7 +170,9 @@ pub fn prefill_agents(eng: &Engine, prompts: &[Vec<u32>], chunk: usize) -> Vec<V
         assert!(used > 0, "packed prefill made no progress");
         eng.ensure_batch(used);
         let hs = if segs.iter().any(|s| s.want_logits) {
-            eng.prefill_packed_hidden(&segs)
+            if want_logits { eng.prefill_packed_hidden_logits(&segs) } else {
+                eng.prefill_packed_hidden(&segs).into_iter().map(|x| x.map(|h| (h, Vec::new()))).collect()
+            }
         } else {
             eng.prefill_packed(&segs).waitUntilCompleted();
             vec![None; segs.len()]
@@ -174,7 +182,10 @@ pub fn prefill_agents(eng: &Engine, prompts: &[Vec<u32>], chunk: usize) -> Vec<V
             if let Some(h) = &hs[si] { h0[s.seq] = Some(h.clone()); }
         }
     }
-    h0.into_iter().map(|h| h.unwrap()).collect()
+    let mut hs = Vec::with_capacity(n);
+    let mut ls = Vec::with_capacity(n);
+    for h in h0 { let (a, b) = h.unwrap(); hs.push(a); ls.push(b); }
+    (hs, ls)
 }
 
 /// Run the latent phase for all agents in lockstep, one batched decode per step. `traces` must
@@ -197,6 +208,39 @@ pub fn run_latent(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize], wa: 
             traces[i].hidden.push(eng.batch_hidden_slot(i));
             if probe {
                 let lg = eng.batch_logits(i);
+                let p = softmax(&lg, eng.softcap);
+                traces[i].argmax.push(argmax_of(&p));
+                traces[i].entropy.push(entropy(&p));
+                traces[i].probs.push(p);
+            }
+        }
+    }
+}
+
+/// Soft-embedding latent rollout: each step mixes the model's own next-token distribution
+/// (top-k, temperature 2) in the normed embedding dictionary. `seed_logits[i]` is agent `i`'s
+/// distribution after the prompt (prefill with `prefill_agents_seed(..., true)`).
+pub fn run_latent_soft(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize],
+                       seed_logits: &[Vec<f32>], cfg: &SwarmCfg, norm_w: &[f32], eps: f32,
+                       probe: bool, scfg: &latent::SoftCfg, wa: Option<&Wa>) {
+    let n = traces.len();
+    assert_eq!(n, plens.len());
+    assert_eq!(n, seed_logits.len());
+    assert!(cfg.steps >= 1);
+    for i in 0..n { eng.set_tokens_on(i, plens[i], &vec![cfg.pad_token; cfg.steps]); }
+    let mut prev: Vec<Vec<(u32, f32)>> = seed_logits.iter()
+        .map(|l| latent::topk_soft(l, eng.softcap, scfg.temp, scfg.top_k)).collect();
+    for t in 0..cfg.steps {
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|i| latent::soft_input(eng, &prev[i], &traces[i].hidden[t], wa, norm_w, eps, scfg))
+            .collect();
+        let items: Vec<(usize, usize)> = (0..n).map(|i| (i, plens[i] + t)).collect();
+        eng.step_batch_latent(&items, &vecs, true).waitUntilCompleted();
+        for i in 0..n {
+            traces[i].hidden.push(eng.batch_hidden_slot(i));
+            let lg = eng.batch_logits(i);
+            prev[i] = latent::topk_soft(&lg, eng.softcap, scfg.temp, scfg.top_k);
+            if probe {
                 let p = softmax(&lg, eng.softcap);
                 traces[i].argmax.push(argmax_of(&p));
                 traces[i].entropy.push(entropy(&p));

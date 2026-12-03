@@ -1887,6 +1887,13 @@ impl Engine {
     /// The `token_embd_norm` weight (the RMSNorm the layers see on an embedding row), `E` floats.
     pub fn tok_norm_weights(&self) -> Vec<f32> { self.pb.read_range::<f32>(self.tok_norm as usize, E) }
 
+    /// One token-embedding row (raw input-embedding space, no norm). Used by the soft latent step,
+    /// which mixes the model's own next-token distribution in the embedding dictionary.
+    pub fn token_embd_row(&self, id: u32) -> Vec<f32> {
+        let t = self.g.tensor("token_embd.weight");
+        crate::swarm::fit::dequant_row(&self.g, t, id)
+    }
+
     /// Zero every layer's learned relative-position bias table. NoPE means `B[|d|]` is the only
     /// positional signal a short-`d` bus can use; this is the no-positional-bias measurement arm.
     /// One-way (the table is restored by a fresh load), which is all a per-configuration arm needs.
@@ -1894,7 +1901,8 @@ impl Engine {
         let n = crate::engine::EXT * crate::engine::NREL;
         let zeros = vec![0.0f32; n];
         for l in &self.layers {
-            self.pb.write_range::<f32>(l.rel_bias as usize * 4, &zeros);
+            // `Layer::rel_bias` is a byte offset into the parameter buffer
+            self.pb.write_range::<f32>(l.rel_bias as usize, &zeros);
         }
     }
 

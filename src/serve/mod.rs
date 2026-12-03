@@ -9,8 +9,8 @@ mod scheduler;
 pub use cache::{nope_replay_start, DEFAULT_HOST_CACHE_MIB};
 pub use http::{run_serve_paged, ServeHttpCfg};
 pub use openai::{
-    parse_reasoning_controls, render_openai_chat_prompt, render_openai_chat_tokens,
-    InklingStreamParser, ParsedToolCall, ReasoningControls,
+    format_chat_prompt, parse_reasoning_controls, render_openai_chat_prompt,
+    render_openai_chat_tokens, InklingStreamParser, ParsedToolCall, ReasoningControls,
 };
 pub use scheduler::{PagedBatchEngine, ThinkingBudget};
 

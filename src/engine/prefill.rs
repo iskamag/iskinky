@@ -692,6 +692,34 @@ impl Engine {
         out
     }
 
+    /// Like `prefill_packed_hidden`, plus each `want_logits` segment's full logits (the soft latent
+    /// step needs the prompt's next-token distribution to seed step 0).
+    pub fn prefill_packed_hidden_logits(&self, segs: &[PackedSeg]) -> Vec<Option<(Vec<f32>, Vec<f32>)>> {
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        assert!(want_count >= 1, "prefill_packed_hidden_logits needs a want_logits segment");
+        let mut out = vec![None; segs.len()];
+        if want_count == 1 {
+            self.prefill_packed(segs).waitUntilCompleted();
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits { out[i] = Some((self.hidden_at(s.seq), self.logits().to_vec())); }
+            }
+            return out;
+        }
+        self.batch_arena(want_count);
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed_inner(&cb, segs, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut wi = 0usize;
+        for (i, s) in segs.iter().enumerate() {
+            if s.want_logits {
+                out[i] = Some((self.batch_hidden_slot(wi), self.batch_logits(wi)));
+                wi += 1;
+            }
+        }
+        out
+    }
+
     pub(super) fn encode_prefill_packed_inner(&self, cb: &CmdBuf, segs: &[PackedSeg], capture_multi_logits: bool) {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");

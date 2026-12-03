@@ -53,7 +53,7 @@ pub(super) struct IncomingReq {
 }
 
 pub(super) enum BusCmd {
-    Publish { text: String, sender: String, summary: String, ttl: u64, tx: mpsc::Sender<Result<String, String>> },
+    Publish { text: String, sender: String, summary: String, ttl: u64, mode: String, tx: mpsc::Sender<Result<String, String>> },
     Release { needle: u64, tx: mpsc::Sender<Result<String, String>> },
 }
 
@@ -244,11 +244,11 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         }
         for cmd in pending_bus {
             match cmd {
-                BusCmd::Publish { text, sender, summary, ttl, tx } => {
+                BusCmd::Publish { text, sender, summary, ttl, mode, tx } => {
                     let toks = tk_arc.encode(&text, true);
                     let pad = engine.eng.g.kv.get("tokenizer.ggml.padding_token_id")
                         .map(|v| match v { crate::gguf::Value::U(u) => *u as u32, _ => 0 }).unwrap_or(0);
-                    let res = engine.publish_context(&toks, &sender, &summary, pad, ttl)
+                    let res = engine.publish_context(&toks, &sender, &summary, pad, ttl, &mode)
                         .map(|(n, notice)| format!("{{\"status\":\"published\",\"needle\":{n},\"notice\":{}}}\n", json_escape(&notice)));
                     let _ = tx.send(res);
                 }
@@ -545,11 +545,12 @@ pub(super) fn handle_http_conn(
         let sender = json.get("sender").and_then(|v| v.as_str()).unwrap_or("peer").to_string();
         let summary = json.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let ttl = json.get("ttl").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as u64).unwrap_or(0);
+        let mode = json.get("mode").and_then(|v| v.as_str()).unwrap_or("real").to_string();
         let (tx, rx) = mpsc::channel();
         {
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
-            g.bus_cmds.push_back(BusCmd::Publish { text, sender, summary, ttl, tx });
+            g.bus_cmds.push_back(BusCmd::Publish { text, sender, summary, ttl, mode, tx });
             cvar.notify_one();
         }
         match rx.recv() {

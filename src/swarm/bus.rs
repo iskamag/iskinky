@@ -96,6 +96,7 @@ pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usiz
     let mut bus = ContextBus::new();
     let mut needles = Vec::new();
     let mut atts = Vec::new();
+    let mut bases: Vec<usize> = Vec::new();
     let mut page = 0usize;
     let pmode = match mode { Publish::Share => PublishMode::Pin, Publish::Copy => PublishMode::Copy };
     for (i, &(src, n_past)) in agents.iter().enumerate() {
@@ -125,35 +126,39 @@ pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usiz
                 Ok(a)
             }
         }.unwrap_or_else(|e| panic!("swarm bus attach: {e}"));
+        bases.push(page);
         page += np * gain;
         atts.push(att);
     }
     if aperture == Aperture::Near {
         // Only the bus pages the reader's first query can see: the window at pos = 32*pages starts
         // at page `pages - 32` (SWA_PAGES - 1 = 32). Mapping older ones would collide with the
-        // reader's own first page in the 33-entry wrapping table.
+        // reader's own first page in the 33-entry wrapping table. A sliding-window tile is a
+        // different page class, so this maps the SOURCE's SWA pid for the same logical page (the
+        // near aperture was always the window view of the same content, not a copy of the body).
         let start = page.saturating_sub(SWA_PAGES - 1);
         for lp in start..page {
-            let (ai, pid) = atts.iter().enumerate()
-                .find_map(|(ai, a)| {
-                    let base = a.at / KV_BLK;
-                    let g = a.pages / a.gain;
-                    (0..a.gain).find_map(|k| {
-                        let off = lp.checked_sub(base + k * g)?;
-                        (off < g).then(|| {
-                            let pid = a.refs.iter()
-                                .find(|&&(kind, p, _)| kind == 1 && p == base + k * g + off)
-                                .map(|&(_, _, pid)| pid).unwrap();
-                            (ai, pid)
-                        })
-                    })
-                })
-                .expect("bus page has no source");
+            let ai = (0..atts.len()).rev().find(|&i| lp >= bases[i]).expect("bus page has no source");
+            let a = &atts[ai];
+            let g = a.pages / a.gain;
+            let local = (lp - bases[ai]) % g;
+            let (src, n_past) = agents[ai];
+            let pid = source_swa_pid(eng, src, local, n_past / KV_BLK);
             map_swa(eng, &mut atts[ai], lp, pid);
         }
     }
     eng.sync_stream_tables(reader);
     Mounted { reader, pages: page, aperture, bus, needles, atts }
+}
+
+/// The source agent's sliding-window pid for logical page `local` (0..n_pages).
+fn source_swa_pid(eng: &Engine, src: usize, local: usize, _n_pages: usize) -> u32 {
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().expect("swarm bus requires paged KV");
+    let tab = &p.seqs[src].swa;
+    let idx = tab.index_of(local);
+    assert_eq!(tab.page_of[idx], local as i64, "agent {src} has no sliding-window page {local}");
+    tab.entries[idx]
 }
 
 /// Replace the mapping at one logical page with `pid` (header-only control).

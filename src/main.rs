@@ -116,6 +116,9 @@ struct Opts {
     swarm_k: usize, swarm_gain: usize, wa_path: String, swarm_control: bool,
     swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize, swarm_no_bus: bool,
     swarm_mode: String, swarm_select: String, bus_mode: String, no_relbias: bool, text_summary: bool,
+    bus_publish: String, bus_compare: bool, agent_context: String,
+    swarm_chat: bool, reader_prompt: String, soft_topk: usize, soft_temp: f32, soft_target: f32, blend: f32,
+    reader_prompt_file: String, context_file: String, assistant_prefix: String,
 }
 
 fn parse() -> (String, Opts) {
@@ -140,7 +143,7 @@ fn parse() -> (String, Opts) {
                        swarm_k: 0, swarm_gain: 1, wa_path: String::new(), swarm_control: false,
                        swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0, swarm_no_bus: false,
                        swarm_mode: "latent".into(), swarm_select: "fps".into(), bus_mode: "real".into(),
-                       no_relbias: false, text_summary: false };
+                       no_relbias: false, text_summary: false, bus_publish: "share".into(), bus_compare: false, agent_context: String::new(), swarm_chat: false, reader_prompt: String::new(), soft_topk: 256, soft_temp: 2.0, soft_target: 44.98, blend: 0.0, reader_prompt_file: String::new(), context_file: String::new(), assistant_prefix: String::new() };
     let mut kv_explicit = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -248,6 +251,18 @@ fn parse() -> (String, Opts) {
             "--bus-mode" => o.bus_mode = v(),
             "--no-relbias" => o.no_relbias = true,
             "--text-summary" => o.text_summary = true,
+            "--bus-publish" => o.bus_publish = v(),
+            "--bus-compare" => o.bus_compare = true,
+            "--context" => o.agent_context = v(),
+            "--chat" => o.swarm_chat = true,
+            "--reader-prompt" => o.reader_prompt = v(),
+            "--soft-topk" => o.soft_topk = v().parse().expect("soft-topk"),
+            "--soft-temp" => o.soft_temp = v().parse().expect("soft-temp"),
+            "--soft-target" => o.soft_target = v().parse().expect("soft-target"),
+            "--blend" => o.blend = v().parse().expect("blend"),
+            "--reader-prompt-file" => o.reader_prompt_file = v(),
+            "--context-file" => o.context_file = v(),
+            "--assistant-prefix" => o.assistant_prefix = v(),
             "-h" | "--help" => { println!("{USAGE}"); std::process::exit(0) }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
@@ -1144,7 +1159,11 @@ fn steer(o: &Opts) {
         wa_path: o.wa_path.clone(), swarm_control: o.swarm_control, swarm_threads: o.swarm_threads,
         swarm_rho: o.swarm_rho, swarm_vocab: o.swarm_vocab, swarm_holdout: o.swarm_holdout, swarm_no_bus: o.swarm_no_bus,
         swarm_mode: o.swarm_mode.clone(), swarm_select: o.swarm_select.clone(), bus_mode: o.bus_mode.clone(),
-        no_relbias: o.no_relbias, text_summary: o.text_summary,
+        no_relbias: o.no_relbias, text_summary: o.text_summary, bus_publish: o.bus_publish.clone(), bus_compare: o.bus_compare, agent_context: o.agent_context.clone(), swarm_chat: o.swarm_chat,
+        reader_prompt: o.reader_prompt.clone(), soft_topk: o.soft_topk, soft_temp: o.soft_temp,
+        soft_target: o.soft_target, blend: o.blend,
+        reader_prompt_file: o.reader_prompt_file.clone(), context_file: o.context_file.clone(),
+        assistant_prefix: o.assistant_prefix.clone(),
     };
     if !o2.temp_set { o2.temp = 0.0; }
     run(&o2);
@@ -1642,14 +1661,16 @@ fn main() {
 fn swarm_load(o: &Opts, streams: usize) -> Engine {
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
-    Engine::load_with_opts(&o.model, LoadOpts {
+    let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
         kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
-    })
+    });
+    if o.no_relbias { eng.zero_rel_bias(); }
+    eng
 }
 
 fn swarm_inject(o: &Opts) -> inkling::swarm::Inject {
@@ -1738,6 +1759,7 @@ fn run_swarm_rollout(o: &Opts) {
     let arms: Vec<inkling::swarm::Inject> = if o.swarm_inject.is_empty() {
         vec![inkling::swarm::Inject::NormTok, inkling::swarm::Inject::Hidden, inkling::swarm::Inject::Raw]
     } else { vec![swarm_inject(o)] };
+    assert!(!arms.contains(&inkling::swarm::Inject::Soft), "swarm-rollout does not drive the soft arm; use swarm");
     if wa.is_none() && arms.iter().any(|a| *a != inkling::swarm::Inject::Hidden) {
         eprintln!("[rollout] the norm/raw arms need --wa PATH (run `inkling swarm-fit` first)");
         std::process::exit(2);
@@ -1832,7 +1854,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
     cfg.pad_token = swarm_pad_token(&eng.g);
     let arm = cfg.inject;
     if cfg.agent_mode == inkling::swarm::AgentMode::Latent
-        && wa.is_none() && arm != inkling::swarm::Inject::Hidden {
+        && wa.is_none() && arm != inkling::swarm::Inject::Hidden && arm != inkling::swarm::Inject::Soft {
         eprintln!("[swarm] the {} injection arm needs --wa PATH (`inkling swarm-fit`)", arm.label());
         std::process::exit(2);
     }
@@ -1841,11 +1863,16 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
     println!("[swarm] {n} agents, {} steps, mode {}, inject {}, aperture {:?}, novelty keep {k}/{n}, gain {}, bus {}, ctx {}",
              o.swarm_steps, cfg.agent_mode.label(), arm.label(), cfg.aperture, o.swarm_gain, o.bus_mode, o.ctx);
 
+    let chat = |s: &str| if o.swarm_chat { inkling::serve::format_chat_prompt("", &o.effort, s) } else { s.to_string() };
+    let context_text = if o.context_file.is_empty() { o.agent_context.clone() }
+        else { std::fs::read_to_string(&o.context_file).expect("read --context-file") };
     let prompts: Vec<Vec<u32>> = (0..n).map(|i| {
-        inkling::swarm::aligned(&tk.encode(&format!("{}\n\n{}", o.prompt, swarm_focus(i)), true), o.swarm_steps, true, cfg.pad_token)
+        let text = chat(&format!("{}\n\n{}\n\n{}", context_text, o.prompt, swarm_focus(i))) + &o.assistant_prefix;
+        inkling::swarm::aligned(&tk.encode(&text, true), o.swarm_steps, true, cfg.pad_token)
     }).collect();
     let t0 = std::time::Instant::now();
-    let h0 = inkling::swarm::prefill_agents(&eng, &prompts, eng.chunk);
+    let (h0, seed_logits) = inkling::swarm::prefill_agents_seed(&eng, &prompts, eng.chunk,
+                                                                cfg.inject == inkling::swarm::Inject::Soft);
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let prompt_toks: usize = prompts.iter().map(|p| p.len()).sum();
     let mut traces: Vec<inkling::swarm::AgentTrace> = (0..n).map(|i| inkling::swarm::AgentTrace {
@@ -1857,7 +1884,19 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
     let t1 = std::time::Instant::now();
     match cfg.agent_mode {
         inkling::swarm::AgentMode::Latent => {
-            inkling::swarm::run_latent(&eng, &mut traces, &plens, wa.as_ref(), &cfg, &norm_w, 1e-6, false);
+            if cfg.inject == inkling::swarm::Inject::Soft {
+                let scfg = inkling::swarm::latent::SoftCfg {
+                    top_k: o.soft_topk, temp: o.soft_temp, target_norm: o.soft_target, ridge_blend: o.blend,
+                };
+                inkling::swarm::run_latent_soft(&eng, &mut traces, &plens, &seed_logits, &cfg, &norm_w,
+                                                1e-6, false, &scfg, wa.as_ref());
+                if wa.is_some() == false && o.blend > 0.0 {
+                    eprintln!("[swarm] --blend needs --wa");
+                    std::process::exit(2);
+                }
+            } else {
+                inkling::swarm::run_latent(&eng, &mut traces, &plens, wa.as_ref(), &cfg, &norm_w, 1e-6, false);
+            }
         }
         inkling::swarm::AgentMode::Text => {
             inkling::swarm::run_text_agents(&eng, &mut traces, &plens, o.swarm_steps);
@@ -1900,27 +1939,43 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         }).collect();
         format!("\n\nIndependent solutions:\n{}", texts.join("\n---\n"))
     } else { String::new() };
-    let instr = tk.encode(&format!("{}{}\n\nA panel of {} independent agents has each reasoned about this problem.\nGive the final answer only:", o.prompt, panel, keep.len()), true);
+    let instr_text = if !o.reader_prompt_file.is_empty() {
+        std::fs::read_to_string(&o.reader_prompt_file).expect("read --reader-prompt-file")
+    } else if !o.reader_prompt.is_empty() {
+        o.reader_prompt.clone()
+    } else {
+        format!("{}{}\n\nA panel of {} independent agents has each reasoned about this problem.\nGive the final answer only:", o.prompt, panel, keep.len())
+    };
+    let instr = tk.encode(&(chat(&instr_text) + &o.assistant_prefix), true);
     let mut outs = Vec::new();
 
     // control: the same reader instruction, no bus
     eng.reset_stream(reader);
-    let ctrl = swarm_reader(&eng, &tk, reader, &instr, 0, 0, o.n.min(32));
-    println!("[swarm] control (no bus): {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s  answer {:?}",
+    let ctrl = swarm_reader(&eng, &tk, reader, &instr, 0, 0, o.n);
+    let ctrl_hit = if o.reference.is_empty() { String::new() }
+        else { format!(" score {}", if ctrl.text.contains(&o.reference) { "HIT" } else { "MISS" }) };
+    println!("[swarm] control (no bus): {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s{}  answer {:?}",
              ctrl.prefill_ms, ctrl.decode_ms, ctrl.tokens.len(),
-             ctrl.tokens.len() as f64 / (ctrl.decode_ms / 1e3).max(1e-9), ctrl.text.trim());
+             ctrl.tokens.len() as f64 / (ctrl.decode_ms / 1e3).max(1e-9), ctrl_hit, ctrl.text.trim());
     eng.reset_stream(reader);
 
     if o.swarm_no_bus {
         println!("[swarm] --no-bus: agent phase only (control answer above)");
+        if !o.out_path.is_empty() { let _ = std::fs::write(&o.out_path, &ctrl.text); }
         return outs;
     }
     if o.bus_mode.eq_ignore_ascii_case("none") {
         println!("[swarm] --bus-mode none: control only");
+        if !o.out_path.is_empty() { let _ = std::fs::write(&o.out_path, &ctrl.text); }
         return outs;
     }
     let layout = inkling::swarm::BusLayout::parse(&o.bus_mode)
         .unwrap_or_else(|| { eprintln!("unknown --bus-mode '{}' (real|zero|shuffle|header|none)", o.bus_mode); std::process::exit(2) });
+    cfg.publish = match o.bus_publish.to_ascii_lowercase().as_str() {
+        "share" | "pin" => inkling::swarm::Publish::Share,
+        "copy" => inkling::swarm::Publish::Copy,
+        other => { eprintln!("unknown --bus-publish '{other}' (share|copy)"); std::process::exit(2); }
+    };
     let gains: Vec<usize> = if gain_sweep { vec![1, 2, 4] } else { vec![cfg.gain] };
     let mut reference: Option<Vec<f32>> = None;
     for &g in &gains {
@@ -1936,7 +1991,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         let p0 = bus.pages * 32;
         let min_kpos = if cfg.aperture == inkling::swarm::Aperture::Far { p0 } else { 0 };
         println!("[swarm] gain {g}: bus {} {} pages ({} tokens), p0 {p0}, publish {:.1} ms", layout.label(), bus.pages, bus.pages * 32, publish_ms);
-        let out = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n.min(32));
+        let out = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
         let dense = inkling::swarm::bus::assert_dense(&eng, reader, p0 + instr.len() - 1, min_kpos);
         println!("[swarm] gain {g}: post-forward dense invariant {:?}", dense);
         if dense.is_err() { panic!("[swarm] dense invariant failed: {:?}", dense); }
@@ -1962,10 +2017,38 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         println!("[swarm] gain {g}: {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s{hit}  answer {:?}",
                  out.prefill_ms, out.decode_ms, out.tokens.len(),
                  out.tokens.len() as f64 / (out.decode_ms / 1e3).max(1e-9), out.text.trim());
+        if o.bus_compare && layout == inkling::swarm::BusLayout::Real {
+            // content control at the identical page layout: same reader, same positions, zero rows
+            let real_logits = out.logits.clone();
+            bus.release(&eng);
+            eng.reset_stream(reader);
+            let zero = inkling::swarm::bus::publish_layout(&eng, &agents, reader, g, cfg.aperture, cfg.publish,
+                                                           inkling::swarm::BusLayout::Zero);
+            inkling::swarm::bus::assert_bus_dense(&eng, reader, zero.pages, cfg.aperture)
+                .unwrap_or_else(|e| panic!("[swarm] zero admission: {e}"));
+            let zout = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
+            let d = inkling::swarm::kld(&inkling::swarm::softmax(&real_logits, eng.softcap),
+                                        &inkling::swarm::softmax(&zout.logits, eng.softcap));
+            let pd = zout.tokens.iter().zip(&out.tokens).take_while(|(a, b)| a != b).count();
+            println!("[swarm] gain {g}: real vs zero content KLD {d:.4}, answer prefix shared {pd}/{}", out.tokens.len());
+            zero.release(&eng);
+            eng.reset_stream(reader);
+            // re-publish the real bus so the release accounting below is unchanged
+            let bus2 = inkling::swarm::bus::publish_layout(&eng, &agents, reader, g, cfg.aperture, cfg.publish, layout);
+            let before = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+            bus2.release(&eng);
+            let after = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+            println!("[swarm] gain {g}: release ok, live full pages {before} -> {after}");
+            outs.push(out);
+            continue;
+        }
         let before = eng.paged.borrow().as_ref().unwrap().full.pages.live();
         bus.release(&eng);
         let after = eng.paged.borrow().as_ref().unwrap().full.pages.live();
         println!("[swarm] gain {g}: release ok, live full pages {before} -> {after}");
+        if !o.out_path.is_empty() && !gain_sweep {
+            let _ = std::fs::write(&o.out_path, &out.text);
+        }
         outs.push(out);
     }
     outs

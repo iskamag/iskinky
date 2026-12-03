@@ -350,3 +350,28 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// Dequantize one row of `[d, rows]` to f32.
+pub fn dequant_row(g: &Gguf, t: &crate::gguf::Tensor, row: u32) -> Vec<f32> {
+    let d = t.ne[0] as usize;
+    assert!((row as usize) < t.ne[1] as usize, "{}: row {row} of {}", t.name, t.ne[1]);
+    let rb = t.row_bytes() as usize;
+    let raw = &g.bytes(t)[row as usize * rb..(row as usize + 1) * rb];
+    let mut out = vec![0f32; d];
+    match t.ty {
+        T_Q8_0 => {
+            for blk in 0..d / 32 {
+                let b = &raw[blk * 34..blk * 34 + 34];
+                let scale = crate::kvrec::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                for i in 0..32 { out[blk * 32 + i] = scale * b[2 + i] as i8 as f32; }
+            }
+        }
+        T_F32 => for i in 0..d { out[i] = f32::from_le_bytes(raw[i * 4..][..4].try_into().unwrap()); },
+        T_F16 | T_BF16 => for i in 0..d {
+            let h = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+            out[i] = if t.ty == T_F16 { crate::kvrec::f16_to_f32(h) } else { f32::from_bits((h as u32) << 16) };
+        },
+        other => panic!("{}: unsupported type {other}", t.name),
+    }
+    out
+}
