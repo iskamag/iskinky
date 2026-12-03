@@ -49,6 +49,10 @@ options:
                     where z_early is the same position's logits at the end of an early loop pass
                     (default 0.35; 0 = off, 0.25-0.5 recommended)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
+  --loop-cd-verify-packed
+                    verify a multi-token block with the packed contrast tail: one tail pass for the block
+                    instead of one per token. Fast; the contrast reads its own rows below each token
+                    where decode reads the real ones (small KLD, not decode-identical)
   --kv-disk         keep only half of the K/V cache in memory while generating (single-stream run/chat)
   --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
   --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
@@ -98,7 +102,7 @@ struct Opts {
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
     batch: String, prompts_file: String, independent: bool,
     port: u16, temp_set: bool,
-    loop_cd: f32, loop_cd_pass: usize,
+    loop_cd: f32, loop_cd_pass: usize, cd_verify_packed: bool,
     kv_cache_save: String, kv_cache_load: String, swa_replay: usize, kv_cache_exact: bool,
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
@@ -118,7 +122,7 @@ fn parse() -> (String, Opts) {
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false,
                        batch: "4".into(), prompts_file: String::new(), independent: false,
                        port: 8090, temp_set: false,
-                       loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0,
+                       loop_cd: engine::DEFAULT_LOOP_CD, loop_cd_pass: 0, cd_verify_packed: engine::env_flag("INK_CD_VERIFY_PACKED"),
                        kv_cache_save: String::new(), kv_cache_load: String::new(), swa_replay: engine::EXT,
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
@@ -214,6 +218,7 @@ fn parse() -> (String, Opts) {
             "--hide-thinking" => o.hide_thinking = true,
             "--loop-cd" => o.loop_cd = v().parse().expect("loop-cd alpha"),
             "--loop-cd-pass" => o.loop_cd_pass = v().parse().expect("loop-cd pass"),
+            "--loop-cd-verify-packed" => o.cd_verify_packed = true,
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
@@ -251,6 +256,7 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 fn set_loop_cd(eng: &Engine, o: &Opts) {
     eng.loop_cd.set(o.loop_cd);
     eng.loop_cd_pass.set(o.loop_cd_pass);
+    eng.cd_verify_packed.set(o.cd_verify_packed);
     if o.loop_cd != 0.0 {
         eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
     }
@@ -1089,7 +1095,7 @@ fn steer(o: &Opts) {
         system: o.system.clone(), temp: o.temp, top_p: o.top_p, top_k: o.top_k, seed: o.seed,
         hide_thinking: o.hide_thinking, n_set: o.n_set, batch: o.batch.clone(),
         prompts_file: o.prompts_file.clone(), independent: o.independent, port: o.port,
-        temp_set: o.temp_set, loop_cd: o.loop_cd, loop_cd_pass: o.loop_cd_pass,
+        temp_set: o.temp_set, loop_cd: o.loop_cd, loop_cd_pass: o.loop_cd_pass, cd_verify_packed: o.cd_verify_packed,
         kv_cache_save: o.kv_cache_save.clone(), kv_cache_load: o.kv_cache_load.clone(),
         swa_replay: o.swa_replay, kv_cache_exact: o.kv_cache_exact, scr_repair: o.scr_repair,
         scr_max_spans: o.scr_max_spans, spec_draft: o.spec_draft, spec_loop: o.spec_loop,

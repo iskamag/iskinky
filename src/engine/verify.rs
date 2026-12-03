@@ -58,11 +58,10 @@ impl Engine {
         let cd = alpha != 0.0;
         // A *packed* contrast tail writes the contrast K/V row of every token of a block before any
         // query runs, so the contrast at token `b` of a span reads the contrast rows it wrote for the
-        // tokens before it in that span. Sequential decode always reads the real rows of positions
-        // `< pos`. Only a span with more than one token can read itself (spans are different streams,
-        // each with its own page table), so every span of one token -- the batched serving path -- keeps
-        // `dual_tail` (real+early rows through the tail in one pass) and the packed tail exactly as is.
-        let cd_per_token = cd && spans.iter().any(|s| s.ntok > 1);
+        // tokens before it in that span; sequential decode reads the real rows of positions `< pos`.
+        // The per-token walk reads what decode reads; `--loop-cd-verify-packed` takes the fast form and
+        // its deviation (one tail pass for the block instead of one per token).
+        let cd_per_token = cd && !self.cd_verify_packed.get() && spans.iter().any(|s| s.ntok > 1);
         let dual_tail = cd && !cd_per_token && self.dual_tail_enabled(total_ntok);
 
         // The spare slices `total_ntok..2*total_ntok` hold the `cd_pass` state vectors until the tail
