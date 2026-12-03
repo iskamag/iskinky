@@ -106,6 +106,8 @@ pub struct ServeStats {
     pub chunk_hits: usize,
     pub chunk_entries: usize,
     pub chunk_reused_tokens: usize,
+    /// tokens mounted from a span computed under a different parent chain (an injection, not a hit)
+    pub span_injected_tokens: usize,
     pub host_spills: usize,
     pub host_promotions: usize,
     pub host_prefix_entries: usize,
@@ -632,8 +634,9 @@ mod tests {
 
         let spans = cc.match_nope_spans(&user_b, 0, EXT);
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
-        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false });
-        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false });
+        // both spans come from a different parent chain: these are injections, not cache hits
+        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false, injected: true });
+        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false, injected: true });
     }
 
     #[test]

@@ -2007,6 +2007,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.sync_qualia_think_on(slot, cur);
 
         self.stats.prompt_tokens += prefilled_gap_toks;
+        self.stats.span_injected_tokens += spans.iter().filter(|s| s.injected).map(|s| s.len).sum::<usize>();
         self.stats.prompt_time += t0.elapsed();
         self.stats.chunk_hits += 1;
         self.stats.chunk_reused_tokens += total_stitched;

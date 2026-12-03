@@ -169,6 +169,10 @@ pub(super) struct StitchedSpan {
     /// True when the span reaches the exact end of a seam-carrying entry (e.g. `.ikv` v2) and
     /// can paste its trailing SWA window + 3-tap conv seam directly with zero SWA replay!
     pub(super) use_tail_seam: bool,
+    /// The span's rows were computed under a different parent chain, so they are not what this
+    /// prompt would have computed: mounting them is an *injection* (a peer or a cartridge), not a
+    /// cache hit. NoPE makes the row relocatable; it does not make it history-independent.
+    pub(super) injected: bool,
 }
 
 pub(super) fn rolling_hash_init(toks: &[u32]) -> u64 {
@@ -763,6 +767,8 @@ impl ChunkCache {
                     }
                     let len = rs - ls;
                     if len >= MIN_STITCH_LEN {
+                        // same path <=> the entry reproduces the prompt up to the span start
+                        let injected = !(ls == lp && toks[..ls] == prompt[..lp]);
                         candidates.push(StitchedSpan {
                             src_id: eid,
                             src_is_gpu: entry.is_gpu(),
@@ -770,6 +776,7 @@ impl ChunkCache {
                             dst_off: lp,
                             len,
                             use_tail_seam,
+                            injected,
                         });
                     }
                 }

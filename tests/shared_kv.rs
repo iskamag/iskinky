@@ -214,3 +214,47 @@ fn ttl_frees_only_unattached() {
     assert_eq!(kv.live(), 0);
     println!("[shared_kv] ttl: unattached expired, attached spared, then freed after detach");
 }
+
+/// A span's rows are a function of the *whole* prefix, not of its own tokens (NoPE removes the
+/// position, not the history). So mounting a span at a mid-prompt offset is an injection, not a
+/// recompute: this measures how far it moves the next-token distribution.
+#[test]
+#[ignore]
+fn mid_prompt_mount_is_an_injection_not_a_recompute() {
+    let eng = engine(3, 1024);
+    let chat: Vec<u32> = (0..64).map(|i| 1000 + i).collect();      // 2 pages of "conversation"
+    let doc: Vec<u32> = (0..96).map(|i| 20_000 + i).collect();     // 3 pages of "document"
+    let tail: Vec<u32> = (0..48).map(|i| 30_000 + i).collect();
+    let at = chat.len();
+
+    // producer: the document on its own, so its rows are computed with no chat prefix
+    eng.reset_stream(2);
+    shared_kv::prefill_stream(&eng, 2, &doc, 0, 0);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 2, &doc, 0, doc.len(), "doc", "", 0, Publish::Share, false).expect("publish");
+
+    // baseline: every token computed in place, in order
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &chat, 0, 0);
+    shared_kv::prefill_stream(&eng, 0, &doc, at, 0);
+    shared_kv::prefill_stream(&eng, 0, &tail, at + doc.len(), 0);
+    let l_ref = logits(&eng);
+
+    // injected: the document's rows mounted where the prompt wants them
+    eng.reset_stream(1);
+    shared_kv::prefill_stream(&eng, 1, &chat, 0, 0);
+    let m = kv.attach(&eng, 1, id, at, 1, Aperture::Near).expect("attach");
+    shared_kv::prefill_stream(&eng, 1, &tail, at + doc.len(), 0);
+    let l_inj = logits(&eng);
+    shared_kv::assert_dense(&eng, 1, at + doc.len() + tail.len() - 1, 0).expect("density");
+
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let max_abs = l_ref.iter().zip(&l_inj).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d = kld(&l_ref, &l_inj);
+    let argmax = |v: &[f32]| v.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+    println!("[shared_kv] mid-prompt mount of {} tokens: bitwise equal {}, max |dlogit| {:.4}, KLD {:.4}, argmax {} vs {}",
+             doc.len(), bits(&l_ref) == bits(&l_inj), max_abs, d, argmax(&l_ref), argmax(&l_inj));
+    kv.detach(&eng, &m);
+    kv.release(&eng, id).expect("release");
+    assert_eq!(kv.live(), 0);
+}
