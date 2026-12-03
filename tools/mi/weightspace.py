@@ -27,18 +27,20 @@ from typing import Iterable, Mapping, Sequence
 
 try:
     from tools.mi.qualia_io import (
-        BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, N_LAYERS, NO_GATE, QUALIA_E, BiasEdit,
+        BIAS_CTRL_SHIFT, BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, N_LAYERS, NO_GATE, QUALIA_E, BiasEdit,
         BiasTarget,
-        Gate, GateCombine, GateKind, LowRank, ProbeParams, QualiaFile, TernaryEdit, TernaryOp,
-        TernaryTarget, exec_of, exec_to_layer_pass,
+        GainEdit, Gate, GateCombine, GateKind, LowRank, PbEdit, PbKind, PbOp, ProbeParams,
+        QualiaFile, TernaryEdit, TernaryOp, TernaryTarget, exec_of, exec_to_layer_pass,
+        f16_bits,
     )
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from tools.mi.qualia_io import (
         BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, N_LAYERS, NO_GATE, QUALIA_E, BiasEdit,
         BiasTarget,
-        Gate, GateCombine, GateKind, LowRank, ProbeParams, QualiaFile, TernaryEdit, TernaryOp,
-        TernaryTarget, exec_of, exec_to_layer_pass,
+        GainEdit, Gate, GateCombine, GateKind, LowRank, PbEdit, PbKind, PbOp, ProbeParams,
+        QualiaFile, TernaryEdit, TernaryOp, TernaryTarget, exec_of, exec_to_layer_pass,
+        f16_bits,
     )
 
 
@@ -575,6 +577,55 @@ def residual_bias(exec_idx: int, vec, scale: float, *, flags: int = 0,
     layer, pass_idx = exec_to_layer_pass(exec_idx)
     return BiasEdit(layer, 1 << pass_idx, target, flags, gate_id, float(scale),
                     [float(v) for v in _np().asarray(vec, "float32")])
+
+
+def router_logit_bias(exec_idx: int, delta, *, scale: float = 1.0,
+                      gate_id: int = NO_GATE) -> BiasEdit:
+    """Pass-masked additive bias on the 128 router logits, before top-k.
+
+    `delta` is in native logit units (the engine adds `scale * delta` to the logits; the top-8 is
+    chosen on `sigmoid(logit) + exp_probs_b`, so a negative delta removes an expert only where it
+    is near the boundary). `pass_mask` comes from `exec_idx`, so the bias is pass-selective.
+    """
+    np = _np()
+    v = np.asarray(delta, "float32").ravel()
+    if v.size != N_EXPERTS:
+        raise ValueError(f"router logit bias needs {N_EXPERTS} values, got {v.size}")
+    layer, pass_idx = exec_to_layer_pass(exec_idx)
+    return BiasEdit(layer, 1 << pass_idx, BiasTarget.ROUTER_LOGIT, 0, gate_id, float(scale),
+                    [float(x) for x in v])
+
+
+def ctrl_latent_bias(exec_idx: int, ctrl: int, vec, *, scale: float = 1.0,
+                     gate_id: int = NO_GATE) -> BiasEdit:
+    """Bias on one controller's 64-d latent (`g_j <- g_j + scale*vec`), passes 1-2 only.
+
+    The controller index travels in bits 2..3 of `flags` (`BIAS_CTRL_SHIFT`), which is what
+    `apply_qualia_ctrl_bias` filters on.
+    """
+    np = _np()
+    v = np.asarray(vec, "float32").ravel()
+    if v.size != 64:
+        raise ValueError(f"controller latent bias needs 64 values, got {v.size}")
+    if not 0 <= int(ctrl) <= 3:
+        raise ValueError(f"controller index must be 0..3, got {ctrl}")
+    layer, pass_idx = exec_to_layer_pass(exec_idx)
+    if pass_idx == 0:
+        raise ValueError("controllers only exist on loop passes 1-2 (pass 0 has no message)")
+    return BiasEdit(layer, 1 << pass_idx, BiasTarget.CTRL_LATENT, int(ctrl) << 2, gate_id,
+                    float(scale), [float(x) for x in v])
+
+
+def gain_edit(layer: int, target: TernaryTarget, expert: int, index: int, scale: float) -> GainEdit:
+    """`act <- scale * act` on a quantized row (block scales), exact for -1/0/1, fp16 otherwise."""
+    if target not in (TernaryTarget.MOE_UP, TernaryTarget.MOE_GATE, TernaryTarget.MOE_DOWN):
+        raise ValueError(f"gain not implemented for {target.name} (expert rows only)")
+    return GainEdit(int(layer), target, int(expert), int(index), f16_bits(float(scale)))
+
+
+def pb_edit(kind: PbKind, layer: int, op: PbOp, idx: int, value: float) -> PbEdit:
+    """Patch one parameter-block slot (norms, clips, conv taps, router bias, controller rows)."""
+    return PbEdit(int(kind), int(layer), op, int(idx), float(value))
 
 
 def calibrated_bias(exec_idx: int, vec, pct_norm: float, res_norm_ref: Sequence[float], *,

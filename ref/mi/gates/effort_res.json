@@ -1,0 +1,588 @@
+{
+ "pos": "ref/research/mi-probe/effort_high",
+ "neg": "ref/research/mi-probe/effort_none",
+ "label": null,
+ "calibrate": true,
+ "tap": "res_post_ffn",
+ "heldout": 2,
+ "top": 4,
+ "min_auroc": 0.9,
+ "gates": [
+  {
+   "exec": 0,
+   "phys": 0,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6845466155810983,
+   "tpr_heldout": 0.5172413793103449,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": -0.07575565996516455,
+    "gamma": 6.760190486907959
+   }
+  },
+  {
+   "exec": 1,
+   "phys": 1,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7289272030651341,
+   "tpr_heldout": 0.7931034482758621,
+   "fpr_heldout": 0.46296296296296297,
+   "terms": {
+    "theta": -1.9046124523959151,
+    "gamma": 1.6173179149627686
+   }
+  },
+  {
+   "exec": 2,
+   "phys": 2,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6960408684546615,
+   "tpr_heldout": 0.6724137931034483,
+   "fpr_heldout": 0.3888888888888889,
+   "terms": {
+    "theta": -3.6020876322007993,
+    "gamma": 0.8516137003898621
+   }
+  },
+  {
+   "exec": 3,
+   "phys": 3,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7327586206896551,
+   "tpr_heldout": 0.7413793103448276,
+   "fpr_heldout": 0.4074074074074074,
+   "terms": {
+    "theta": -3.2034904732254423,
+    "gamma": 0.6002340912818909
+   }
+  },
+  {
+   "exec": 4,
+   "phys": 4,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6618773946360154,
+   "tpr_heldout": 0.7068965517241379,
+   "fpr_heldout": 0.5,
+   "terms": {
+    "theta": 0.2234943217686277,
+    "gamma": 0.4176288843154907
+   }
+  },
+  {
+   "exec": 5,
+   "phys": 5,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.684227330779055,
+   "tpr_heldout": 0.7758620689655172,
+   "fpr_heldout": 0.46296296296296297,
+   "terms": {
+    "theta": 7.120603817261882,
+    "gamma": 0.342378705739975
+   }
+  },
+  {
+   "exec": 6,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6673052362707536,
+   "tpr_heldout": 0.6551724137931034,
+   "fpr_heldout": 0.3888888888888889,
+   "terms": {
+    "theta": -0.31408468470490486,
+    "gamma": 9.956085205078125
+   }
+  },
+  {
+   "exec": 7,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6794380587484036,
+   "tpr_heldout": 0.8103448275862069,
+   "fpr_heldout": 0.5185185185185185,
+   "terms": {
+    "theta": -0.2873120898739887,
+    "gamma": 4.4431891441345215
+   }
+  },
+  {
+   "exec": 8,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6819923371647509,
+   "tpr_heldout": 0.6379310344827587,
+   "fpr_heldout": 0.35185185185185186,
+   "terms": {
+    "theta": -1.1227705658996805,
+    "gamma": 2.448047399520874
+   }
+  },
+  {
+   "exec": 9,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6931673052362708,
+   "tpr_heldout": 0.6896551724137931,
+   "fpr_heldout": 0.4074074074074074,
+   "terms": {
+    "theta": -2.4725949953506934,
+    "gamma": 1.6744288206100464
+   }
+  },
+  {
+   "exec": 10,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6973180076628352,
+   "tpr_heldout": 0.4827586206896552,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": -2.3861222873897714,
+    "gamma": 0.9622555375099182
+   }
+  },
+  {
+   "exec": 11,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6724137931034483,
+   "tpr_heldout": 0.5344827586206896,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": -2.4978941646702832,
+    "gamma": 0.6192377805709839
+   }
+  },
+  {
+   "exec": 12,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7148786717752235,
+   "tpr_heldout": 0.7413793103448276,
+   "fpr_heldout": 0.46296296296296297,
+   "terms": {
+    "theta": 0.031728944227755525,
+    "gamma": 6.010047912597656
+   }
+  },
+  {
+   "exec": 13,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7784163473818646,
+   "tpr_heldout": 0.6379310344827587,
+   "fpr_heldout": 0.25925925925925924,
+   "terms": {
+    "theta": 0.17607312303633832,
+    "gamma": 2.7141149044036865
+   }
+  },
+  {
+   "exec": 14,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7956577266922095,
+   "tpr_heldout": 0.6551724137931034,
+   "fpr_heldout": 0.24074074074074073,
+   "terms": {
+    "theta": 0.10685596969022643,
+    "gamma": 1.3809930086135864
+   }
+  },
+  {
+   "exec": 15,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8045977011494253,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.3148148148148148,
+   "terms": {
+    "theta": -0.35367172185021883,
+    "gamma": 0.8254940509796143
+   }
+  },
+  {
+   "exec": 16,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9141123882503193,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.16666666666666666,
+   "terms": {
+    "theta": 0.6614734770959296,
+    "gamma": 0.38321173191070557
+   }
+  },
+  {
+   "exec": 17,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8952745849297573,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 1.0029164203756706,
+    "gamma": 0.317391961812973
+   }
+  },
+  {
+   "exec": 18,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7736270753512133,
+   "tpr_heldout": 0.7758620689655172,
+   "fpr_heldout": 0.3888888888888889,
+   "terms": {
+    "theta": -0.036717802655852755,
+    "gamma": 2.4778788089752197
+   }
+  },
+  {
+   "exec": 19,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.770434227330779,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.37037037037037035,
+   "terms": {
+    "theta": 0.5393162947493726,
+    "gamma": 1.3988797664642334
+   }
+  },
+  {
+   "exec": 20,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7816091954022989,
+   "tpr_heldout": 0.5344827586206896,
+   "fpr_heldout": 0.12962962962962962,
+   "terms": {
+    "theta": 0.2323029856034292,
+    "gamma": 0.8991653323173523
+   }
+  },
+  {
+   "exec": 21,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7873563218390804,
+   "tpr_heldout": 0.6379310344827587,
+   "fpr_heldout": 0.25925925925925924,
+   "terms": {
+    "theta": 0.6151617014588312,
+    "gamma": 0.665637731552124
+   }
+  },
+  {
+   "exec": 22,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8425925925925926,
+   "tpr_heldout": 0.6896551724137931,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": 2.10815719825002,
+    "gamma": 0.3141762614250183
+   }
+  },
+  {
+   "exec": 23,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8087484035759898,
+   "tpr_heldout": 0.7931034482758621,
+   "fpr_heldout": 0.35185185185185186,
+   "terms": {
+    "theta": -2.299739376397076,
+    "gamma": 0.23181548714637756
+   }
+  },
+  {
+   "exec": 24,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8502554278416348,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.35185185185185186,
+   "terms": {
+    "theta": 0.4481510629561221,
+    "gamma": 1.8935375213623047
+   }
+  },
+  {
+   "exec": 25,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8815453384418902,
+   "tpr_heldout": 0.8103448275862069,
+   "fpr_heldout": 0.2777777777777778,
+   "terms": {
+    "theta": -0.009886382309212127,
+    "gamma": 0.8593886494636536
+   }
+  },
+  {
+   "exec": 26,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9310344827586207,
+   "tpr_heldout": 0.7931034482758621,
+   "fpr_heldout": 0.16666666666666666,
+   "terms": {
+    "theta": 0.5476656140347507,
+    "gamma": 0.42664432525634766
+   }
+  },
+  {
+   "exec": 27,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.896551724137931,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": 1.0788356176489673,
+    "gamma": 0.26073503494262695
+   }
+  },
+  {
+   "exec": 28,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 2.2420902535861345,
+    "gamma": 0.12481582164764404
+   }
+  },
+  {
+   "exec": 29,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 0.7273651005360102,
+    "gamma": 0.09682893007993698
+   }
+  },
+  {
+   "exec": 30,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9307151979565773,
+   "tpr_heldout": 0.9137931034482759,
+   "fpr_heldout": 0.2777777777777778,
+   "terms": {
+    "theta": 0.9538678803219326,
+    "gamma": 0.6570629477500916
+   }
+  },
+  {
+   "exec": 31,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9054916985951469,
+   "tpr_heldout": 0.9137931034482759,
+   "fpr_heldout": 0.35185185185185186,
+   "terms": {
+    "theta": 0.4689141301335086,
+    "gamma": 0.3930041491985321
+   }
+  },
+  {
+   "exec": 32,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9013409961685823,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.16666666666666666,
+   "terms": {
+    "theta": 0.5930340985859861,
+    "gamma": 0.26365020871162415
+   }
+  },
+  {
+   "exec": 33,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9118773946360154,
+   "tpr_heldout": 0.7931034482758621,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 2.3401889489781666,
+    "gamma": 0.20615127682685852
+   }
+  },
+  {
+   "exec": 34,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.935823754789272,
+   "tpr_heldout": 0.8275862068965517,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 7.684879682713877,
+    "gamma": 0.11672601103782654
+   }
+  },
+  {
+   "exec": 35,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9425287356321839,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.09259259259259259,
+   "terms": {
+    "theta": 12.297372220162552,
+    "gamma": 0.08681266754865646
+   }
+  },
+  {
+   "exec": 36,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.896551724137931,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": 0.16742834875528273,
+    "gamma": 1.0215036869049072
+   }
+  },
+  {
+   "exec": 37,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.896551724137931,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": -0.053632650655911496,
+    "gamma": 0.510154128074646
+   }
+  },
+  {
+   "exec": 38,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.8275862068965517,
+   "fpr_heldout": 0.14814814814814814,
+   "terms": {
+    "theta": -0.06249449339580132,
+    "gamma": 0.23640675842761993
+   }
+  },
+  {
+   "exec": 39,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.8275862068965517,
+   "fpr_heldout": 0.14814814814814814,
+   "terms": {
+    "theta": 2.054863712927471,
+    "gamma": 0.14987502992153168
+   }
+  },
+  {
+   "exec": 40,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.037037037037037035,
+   "terms": {
+    "theta": 9.122279782769448,
+    "gamma": 0.07495737075805664
+   }
+  },
+  {
+   "exec": 41,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.07407407407407407,
+   "terms": {
+    "theta": 26.31262143929881,
+    "gamma": 0.03925291821360588
+   }
+  },
+  {
+   "exec": 42,
+   "phys": 18,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.921455938697318,
+   "tpr_heldout": 0.8275862068965517,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": 0.3632389450821222,
+    "gamma": 0.9885312914848328
+   }
+  },
+  {
+   "exec": 43,
+   "phys": 19,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8393997445721584,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.3888888888888889,
+   "terms": {
+    "theta": -0.18872526696795117,
+    "gamma": 0.6543542146682739
+   }
+  },
+  {
+   "exec": 44,
+   "phys": 20,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8809067688378033,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.2222222222222222,
+   "terms": {
+    "theta": -0.3104061353759347,
+    "gamma": 0.43635672330856323
+   }
+  },
+  {
+   "exec": 45,
+   "phys": 21,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9252873563218391,
+   "tpr_heldout": 0.7931034482758621,
+   "fpr_heldout": 0.18518518518518517,
+   "terms": {
+    "theta": 0.7201189718569658,
+    "gamma": 0.2502029836177826
+   }
+  },
+  {
+   "exec": 46,
+   "phys": 22,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9310344827586207,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.12962962962962962,
+   "terms": {
+    "theta": 2.9850448111612433,
+    "gamma": 0.13049830496311188
+   }
+  },
+  {
+   "exec": 47,
+   "phys": 23,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9406130268199234,
+   "tpr_heldout": 0.7241379310344828,
+   "fpr_heldout": 0.05555555555555555,
+   "terms": {
+    "theta": 3.9074525065518815,
+    "gamma": 0.09630841761827469
+   }
+  }
+ ]
+}

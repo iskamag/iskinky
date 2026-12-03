@@ -394,6 +394,17 @@ class ProbeDump:
         return str(self.meta.get("mode", "decode"))
 
     @property
+    def think(self):
+        """Per-row `<|content_thinking|>` state (bool array), or None for captures without it."""
+        s = self.meta.get("think")
+        if not s:
+            return None
+        if len(s) != len(self.tokens):
+            raise ValueError(f"{self.root}: think has {len(s)} bits for {len(self.tokens)} rows")
+        np = _np()
+        return np.array([c == "1" for c in s], dtype=bool)
+
+    @property
     def samples(self) -> list[tuple[int, int]]:
         """`[(first_row, rows)]` per captured sample; `[(0, n_tokens)]` for a single-prompt run."""
         s = self.meta.get("samples")
@@ -461,7 +472,8 @@ class ProbeDump:
 def write_probe_dir(root: str | Path, *, model: str, tokens: Iterable[int],
                     taps: dict[str, object], execs: Sequence[int],
                     qualia_fp: str = "0000000000000000", mode: str = "prefill",
-                    samples: Sequence[Sequence[int]] | None = None) -> ProbeDump:
+                    samples: Sequence[Sequence[int]] | None = None,
+                    think: Sequence[bool] | str | None = None) -> ProbeDump:
     """Write a probe directory (cloud captures land in the same local layout)."""
     np = _np()
     root = Path(root)
@@ -485,8 +497,12 @@ def write_probe_dir(root: str | Path, *, model: str, tokens: Iterable[int],
             if a != at:
                 raise ValueError(f"samples are not contiguous: {spans}")
             at += b
+    think_s = think if isinstance(think, str) else ("" if think is None else "".join("1" if b else "0" for b in think))
+    if think_s and len(think_s) != len(toks):
+        raise ValueError(f"think has {len(think_s)} bits for {len(toks)} tokens")
     meta = {"model": model, "qualia_fp": qualia_fp, "mode": mode, "taps": list(taps),
-            "execs": [int(e) for e in execs], "n_tokens": len(toks), "samples": spans, "tokens": toks}
+            "execs": [int(e) for e in execs], "n_tokens": len(toks), "samples": spans,
+            "think": think_s, "tokens": toks}
     (root / "meta.json").write_text(json.dumps(meta) + "\n")
     return ProbeDump.load(root)
 
@@ -564,3 +580,29 @@ def save_direction(path: str | Path, vec, *, shape: Sequence[int] | None = None)
 
 def load_direction(path: str | Path):
     return read_npy(path)
+
+
+# ================================================================ CLI
+def _cli(argv=None) -> int:
+    import argparse
+    import sys
+    ap = argparse.ArgumentParser(prog="tools.mi.probe_io", description="inspect a probe capture dir")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("inspect", help="meta, taps, shapes, samples and think balance")
+    i.add_argument("dir")
+    a = ap.parse_args(argv)
+    d = ProbeDump.load(a.dir)
+    print(f"{a.dir}: mode {d.mode}, model {d.model}, qualia {d.qualia_fp}")
+    print(f"  taps {d.taps}")
+    print(f"  execs {d.execs}")
+    for t in d.taps:
+        arr = d.tap(t)
+        print(f"  {t:14s} {arr.shape} finite={bool(_np().isfinite(arr).all())} "
+              f"rms={float(_np().sqrt((arr ** 2).mean())):.4f}")
+    print(f"  samples {len(d.samples)} rows {d.samples}")
+    th = d.think
+    if th is None:
+        print("  think: not captured")
+    else:
+        print(f"  think: {int(th.sum())}/{len(th)} rows inside <|content_thinking|>")
+    return 0

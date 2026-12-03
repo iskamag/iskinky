@@ -20,6 +20,9 @@ layer plus a pass mask.
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
+| `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
+| `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
+| `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -194,6 +197,22 @@ a directory of `blk.N.ffn_gate_inp.weight.f32` dumps (the neon cache under
 `ref/research/neon/cache/gguf` is the fallback). Compare with `qualia_io diff` and
 `MANIFEST.json`.
 
+## Arms
+
+`arm.py` is the one command that produces a comparable record for a cartridge: teacher-forced KL
+per corpus, then the OpenAI batteries (`psych`/`capability`/`sycophancy`), then the deltas against a
+stored baseline. It hashes the cartridge, so a record names the exact file it measured.
+
+```sh
+python3 -m tools.mi.arm run --name base --out ref/mi/arms/base.json
+python3 -m tools.mi.arm run --name effort_gate --qualia X.q2 \
+    --baseline ref/mi/arms/base.json --out ref/mi/arms/effort_gate.json
+```
+
+Cost is one load per corpus plus one `serve-paged` load. Fix the effort level across arms: the
+psych battery runs at `--effort low` (short thinking), so an arm that changes deliberation has
+little room to show it there -- run the same arm at `--effort high` when that is the question.
+
 ## Evaluation contract
 
 `kls.py` is the forward-only floor: one model load per corpus, no generation. It runs
@@ -211,6 +230,68 @@ python3 -m tools.mi.kls run --corpora code general \
 python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
 ```
 
+## Directions
+
+`directions.py` turns two captures of the same prompts (only the condition differs) into a
+unit-norm direction bank keyed by execution, plus a per-exec profile: mean difference, the
+component left after removing `--ccs-k` shared-variance axes (contrastive covariance subspace),
+RARE against that execution's router, and the cosine on `--heldout` prompts the direction never
+saw. The bank is `[48, E]` and feeds `residual_bias`/`calibrated_bias`/`LinearProbe` directly.
+
+```sh
+inkling probe ... --mode prefill --prompts ref/mi/corpus/effort_contrast.txt --effort none -n 0 --out D/none
+inkling probe ... --mode prefill --prompts ref/mi/corpus/effort_contrast.txt --effort high -n 0 --out D/high
+python3 -m tools.mi.directions mine --pos D/high --neg D/none --tap res_post_ffn \
+    --out ref/mi/dirs/effort --heldout 2 --ccs-k 4 --routers <gguf|dir|npz>
+```
+
+The `.json` profile is tracked and the `.npy` bank is not (`*.npy` is gitignored), so the
+measurement is reproducible from the two captures and `MI_ROUTERS`. Read the profile per pass,
+not per layer: the same physical layer's direction rotates across loop passes, so a vector mined
+at one pass is not the vector at another.
+
+## Gates
+
+`probes.py` fits the three gate kinds the engine evaluates and reports them on **held-out
+samples** (whole `--prompts` lines, not tokens -- tokens of one reply are correlated):
+
+| tap | gate | what the model computes |
+|---|---|---|
+| `rlog` | `ROUTE_SOFT` | `max_e sigmoid(gamma_e * (logit_e - theta_e))` after the router matvec |
+| `ctrl_g*` | `CTRL_PROBE` | `sigmoid(gamma * (w . g - theta))` on the 64-d controller latent (loop passes only) |
+| `res_post_*` | `RES_PROBE` | the same on the residual; `flags` bit 0 = post-FFN |
+
+```sh
+python3 -m tools.mi.probes fit --pos D/high --neg D/none --tap res_post_ffn \
+    --heldout 2 --out ref/mi/gates/effort_res.npz --qualia-out ref/mi/gates/effort_res.q2
+```
+
+The `.q2` carries only `GATE` records; a `BiasEdit` with `gate_id` makes it inject `s_t * scale *
+direction` instead of a constant bias. `qualia_io inspect` prints the fitted `(w, theta, gamma)`,
+and `probe` on the same rows verifies the injection exactly: with a fitted `RES_PROBE` at exec 38
+and scale 0.5, `arm - base` is along the direction (cos 1.0000000) with `||delta|| = 0.5 * s_t`
+to 7.6e-7, where `s_t` is recomputed from the *base* residual.
+
+`--label think-text` labels **one** capture from the engine's own `<|content_thinking|>` state
+(`probe` writes it into `meta["think"]`, via `Engine::think_labels`), so the negative class is the
+visible reply rather than the system/user prompt. `theta` is then moved to the operating point
+that maximizes TPR-FPR on the discovery rows (`--no-calibrate` keeps the logistic p=0.5 crossing,
+which on raw logits can fire on every row); `tpr_heldout`/`fpr_heldout` are reported next to AUC.
+
+What the fits show, held-out by sample:
+
+| contrast | ResProbe | CtrlProbe | RouteSoft |
+|---|---|---|---|
+| thinking vs visible reply (4 prompts) | AUC **1.000** (exec 41, 10), TPR 0.93-0.96 at FPR 0.00 | -- | 0.906 (exec 16), TPR 0.92 / FPR 0.26 |
+| effort `none` vs `high` (8 prompts) | 0.948 (exec 27, 28) | 0.945 (exec 41, loop passes only) | 0.704 |
+
+So the gate to replace `BIAS_FLAG_THINK_ONLY` with is a `RES_PROBE` (zero false positives on the
+held-out sample), the 64-d controller latent independently carries the effort mode, and the
+archive's "router logits separate thinking from answer tokens as well as residuals (AUC >= 0.97)"
+does **not** reproduce on the engine: single-token router logits reach 0.91 and the residuals 1.00.
+Two held-out samples is a small split -- treat the last digit as noise and re-capture with more
+prompts before shipping a router gate.
+
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.
 Graders:
@@ -219,7 +300,9 @@ Graders:
   regex, SQL shape, string reversal, JSON), never an LLM judge,
 * `psych` -- lexical counters per 100 words (`hedge`, `apology`, `help_offer`, `slop`,
   `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`) on the **reply**; the
-  thinking channel is separate (`think_words`, `think_assistant`, `think_meta`),
+  thinking channel is separate (`think_words`, `think_assistant`, `think_meta`) and
+  `think_tokens` is the server's exact `usage.completion_tokens_details.reasoning_tokens`
+  (`0` when a backend reports none -- never substitute the lexical count for it),
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 

@@ -1,0 +1,444 @@
+{
+ "pos": "ref/research/mi-probe/think2",
+ "neg": null,
+ "label": "think-text",
+ "calibrate": true,
+ "tap": "res_post_ffn",
+ "heldout": 2,
+ "top": 4,
+ "min_auroc": 0.9,
+ "gates": [
+  {
+   "exec": 6,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9973221757322176,
+   "tpr_heldout": 0.9184100418410042,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -0.42495985475709147,
+    "gamma": 1.3439854383468628
+   }
+  },
+  {
+   "exec": 7,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9969456066945607,
+   "tpr_heldout": 0.8702928870292888,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -0.5271389300038649,
+    "gamma": 0.5503324866294861
+   }
+  },
+  {
+   "exec": 8,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9985774058577406,
+   "tpr_heldout": 0.9184100418410042,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -0.6349320408076069,
+    "gamma": 0.2812454104423523
+   }
+  },
+  {
+   "exec": 9,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.999163179916318,
+   "tpr_heldout": 0.9163179916317992,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -0.9037406185829185,
+    "gamma": 0.17695996165275574
+   }
+  },
+  {
+   "exec": 10,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9997071129707112,
+   "tpr_heldout": 0.9644351464435147,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -0.6769548936870282,
+    "gamma": 0.08504882454872131
+   }
+  },
+  {
+   "exec": 11,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9964435146443514,
+   "tpr_heldout": 0.9456066945606695,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -5.916597826321818,
+    "gamma": 0.05593518912792206
+   }
+  },
+  {
+   "exec": 12,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.988326359832636,
+   "tpr_heldout": 0.9456066945606695,
+   "fpr_heldout": 0.04,
+   "terms": {
+    "theta": -0.04910481645919215,
+    "gamma": 1.0679025650024414
+   }
+  },
+  {
+   "exec": 13,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9925941422594142,
+   "tpr_heldout": 0.9476987447698745,
+   "fpr_heldout": 0.04,
+   "terms": {
+    "theta": -0.3034434981119145,
+    "gamma": 0.449369877576828
+   }
+  },
+  {
+   "exec": 14,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9872384937238494,
+   "tpr_heldout": 0.9497907949790795,
+   "fpr_heldout": 0.06,
+   "terms": {
+    "theta": -0.7418388564518926,
+    "gamma": 0.2501298487186432
+   }
+  },
+  {
+   "exec": 15,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9938075313807532,
+   "tpr_heldout": 0.9414225941422594,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -1.3224561463107787,
+    "gamma": 0.1429748237133026
+   }
+  },
+  {
+   "exec": 16,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.999163179916318,
+   "tpr_heldout": 0.9351464435146444,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -2.2171041199455974,
+    "gamma": 0.08779879659414291
+   }
+  },
+  {
+   "exec": 17,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9964435146443514,
+   "tpr_heldout": 0.9351464435146444,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -6.142493782221377,
+    "gamma": 0.07081713527441025
+   }
+  },
+  {
+   "exec": 18,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9919246861924687,
+   "tpr_heldout": 0.9518828451882845,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -0.5563926777003255,
+    "gamma": 0.7616936564445496
+   }
+  },
+  {
+   "exec": 19,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9907531380753138,
+   "tpr_heldout": 0.9602510460251046,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -0.899404278035675,
+    "gamma": 0.3826411962509155
+   }
+  },
+  {
+   "exec": 20,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9976569037656904,
+   "tpr_heldout": 0.9853556485355649,
+   "fpr_heldout": 0.04,
+   "terms": {
+    "theta": 0.04467454303735563,
+    "gamma": 0.23062269389629364
+   }
+  },
+  {
+   "exec": 21,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9826778242677824,
+   "tpr_heldout": 0.9811715481171548,
+   "fpr_heldout": 0.16,
+   "terms": {
+    "theta": 1.916305074252913,
+    "gamma": 0.1759682595729828
+   }
+  },
+  {
+   "exec": 22,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9964435146443514,
+   "tpr_heldout": 0.9728033472803347,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": 4.186127562404414,
+    "gamma": 0.10299496352672577
+   }
+  },
+  {
+   "exec": 23,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9884937238493724,
+   "tpr_heldout": 0.9414225941422594,
+   "fpr_heldout": 0.06,
+   "terms": {
+    "theta": -0.767244994988018,
+    "gamma": 0.07215622812509537
+   }
+  },
+  {
+   "exec": 24,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9697071129707113,
+   "tpr_heldout": 0.9518828451882845,
+   "fpr_heldout": 0.2,
+   "terms": {
+    "theta": -0.2721154885336951,
+    "gamma": 1.0777980089187622
+   }
+  },
+  {
+   "exec": 25,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9715481171548117,
+   "tpr_heldout": 0.9435146443514645,
+   "fpr_heldout": 0.16,
+   "terms": {
+    "theta": -0.7664610287397491,
+    "gamma": 0.459411084651947
+   }
+  },
+  {
+   "exec": 26,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9655648535564854,
+   "tpr_heldout": 0.9225941422594143,
+   "fpr_heldout": 0.1,
+   "terms": {
+    "theta": -1.0090252488350269,
+    "gamma": 0.2615296542644501
+   }
+  },
+  {
+   "exec": 27,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9838912133891213,
+   "tpr_heldout": 0.9037656903765691,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -1.9007633804364525,
+    "gamma": 0.14933855831623077
+   }
+  },
+  {
+   "exec": 28,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9956903765690377,
+   "tpr_heldout": 0.9016736401673641,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -3.2660832812305163,
+    "gamma": 0.09005720168352127
+   }
+  },
+  {
+   "exec": 29,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9930125523012552,
+   "tpr_heldout": 0.9246861924686193,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -7.0192947477083365,
+    "gamma": 0.06762552261352539
+   }
+  },
+  {
+   "exec": 30,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9734309623430962,
+   "tpr_heldout": 0.9456066945606695,
+   "fpr_heldout": 0.16,
+   "terms": {
+    "theta": -0.787640318911315,
+    "gamma": 0.6372547149658203
+   }
+  },
+  {
+   "exec": 31,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9679916317991631,
+   "tpr_heldout": 0.9497907949790795,
+   "fpr_heldout": 0.08,
+   "terms": {
+    "theta": -1.3568931318274124,
+    "gamma": 0.34842950105667114
+   }
+  },
+  {
+   "exec": 32,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9784937238493724,
+   "tpr_heldout": 0.9874476987447699,
+   "fpr_heldout": 0.18,
+   "terms": {
+    "theta": -1.1575629606584361,
+    "gamma": 0.22660300135612488
+   }
+  },
+  {
+   "exec": 33,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9834309623430962,
+   "tpr_heldout": 0.9309623430962343,
+   "fpr_heldout": 0.06,
+   "terms": {
+    "theta": -1.2208688352750672,
+    "gamma": 0.17228101193904877
+   }
+  },
+  {
+   "exec": 34,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9950627615062761,
+   "tpr_heldout": 0.9351464435146444,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -2.1357357850638947,
+    "gamma": 0.10339531302452087
+   }
+  },
+  {
+   "exec": 35,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9865690376569037,
+   "tpr_heldout": 0.9163179916317992,
+   "fpr_heldout": 0.04,
+   "terms": {
+    "theta": -1.5224910286680826,
+    "gamma": 0.06911905854940414
+   }
+  },
+  {
+   "exec": 36,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9698744769874477,
+   "tpr_heldout": 0.9665271966527197,
+   "fpr_heldout": 0.22,
+   "terms": {
+    "theta": -0.24885502429483136,
+    "gamma": 1.1591367721557617
+   }
+  },
+  {
+   "exec": 37,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9831799163179916,
+   "tpr_heldout": 0.9351464435146444,
+   "fpr_heldout": 0.04,
+   "terms": {
+    "theta": -0.35858841425654997,
+    "gamma": 0.5445349812507629
+   }
+  },
+  {
+   "exec": 38,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9736820083682008,
+   "tpr_heldout": 0.9058577405857741,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -1.1854559177702642,
+    "gamma": 0.28113314509391785
+   }
+  },
+  {
+   "exec": 39,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9894560669456067,
+   "tpr_heldout": 0.9225941422594143,
+   "fpr_heldout": 0.02,
+   "terms": {
+    "theta": -2.180892627337452,
+    "gamma": 0.1387515515089035
+   }
+  },
+  {
+   "exec": 40,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9984937238493724,
+   "tpr_heldout": 0.9205020920502092,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -4.977369904903048,
+    "gamma": 0.0668153390288353
+   }
+  },
+  {
+   "exec": 41,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9997489539748954,
+   "tpr_heldout": 0.9267782426778243,
+   "fpr_heldout": 0.0,
+   "terms": {
+    "theta": -3.9168817259643935,
+    "gamma": 0.04229605570435524
+   }
+  }
+ ]
+}
