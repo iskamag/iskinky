@@ -20,3 +20,11 @@ template ends in `<|message_model|><|content_thinking|>`, matching the archive's
 The numbers are not comparable across corpora: `codeKL` and `gKL` are separate measurements, and
 neither is the 16-prompt engine `kld` over raw code used in `docs/mi-ledger.md` (that one is
 untemplated, takes chunk boundaries, and is quoted as such).
+
+## Contrast sets (direction mining, not KL)
+
+`effort_contrast.txt` -- 8 instruction prompts captured twice, at `--effort none` and
+`--effort high`; the only difference is the template's `Thinking effort level:` value, so a
+difference of means per execution is a prompt-conditioned "deliberation" axis
+(`tools/mi/directions.py`, profile in `ref/mi/dirs/effort.json`). Capture with
+`inkling probe --mode prefill --prompts effort_contrast.txt -n 0`, once per effort.

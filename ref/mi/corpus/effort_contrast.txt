@@ -1,0 +1,8 @@
+Write a Python function that returns the longest palindromic substring of a string.
+A train leaves at 14:05 and takes 3h20m. When does it arrive? Show the arithmetic.
+Explain why the sky is blue in three sentences.
+Write a SQL query that returns each department's median salary.
+Reverse the string "neuralese" and then sort its letters.
+What is the sum of the first 20 prime numbers? Show your work.
+Write a Rust function that merges two sorted slices into a Vec.
+Name the largest three moons of Saturn and their approximate radii.

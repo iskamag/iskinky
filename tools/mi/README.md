@@ -20,6 +20,7 @@ layer plus a pass mask.
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
+| `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -210,6 +211,26 @@ python3 -m tools.mi.kls run --corpora code general \
     --qualia ref/champions/inkling-calibrated.qualia --out ref/mi/kls/calibrated.json
 python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
 ```
+
+## Directions
+
+`directions.py` turns two captures of the same prompts (only the condition differs) into a
+unit-norm direction bank keyed by execution, plus a per-exec profile: mean difference, the
+component left after removing `--ccs-k` shared-variance axes (contrastive covariance subspace),
+RARE against that execution's router, and the cosine on `--heldout` prompts the direction never
+saw. The bank is `[48, E]` and feeds `residual_bias`/`calibrated_bias`/`LinearProbe` directly.
+
+```sh
+inkling probe ... --mode prefill --prompts ref/mi/corpus/effort_contrast.txt --effort none -n 0 --out D/none
+inkling probe ... --mode prefill --prompts ref/mi/corpus/effort_contrast.txt --effort high -n 0 --out D/high
+python3 -m tools.mi.directions mine --pos D/high --neg D/none --tap res_post_ffn \
+    --out ref/mi/dirs/effort --heldout 2 --ccs-k 4 --routers <gguf|dir|npz>
+```
+
+The `.json` profile is tracked and the `.npy` bank is not (`*.npy` is gitignored), so the
+measurement is reproducible from the two captures and `MI_ROUTERS`. Read the profile per pass,
+not per layer: the same physical layer's direction rotates across loop passes, so a vector mined
+at one pass is not the vector at another.
 
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.
