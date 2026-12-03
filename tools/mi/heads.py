@@ -52,7 +52,9 @@ REL_FEATS = 16
 
 # Top-8 induction/copy heads, unique physical heads in rank order from
 # `ref/mechinterp-weightspace/exp1_anatomy.json:functional_scan.top_induction_heads`
-# (the first six are the NoPE ones named in the ledger). `(layer, pass, head)`.
+# (the first six are the NoPE ones named in the ledger). `(layer, pass, head)`. The guard stands on
+# the coding measurement, not on necessity for copying: `docs/mi-ledger.md` "Head-level circuits"
+# shows no single one of them is needed for the greedy copy, nor the whole of L17 pass 2.
 INDUCTION_HEADS: tuple[tuple[int, int, int], ...] = (
     (23, 0, 4), (23, 0, 1), (23, 0, 20), (23, 0, 13),
     (17, 2, 10), (17, 2, 21),

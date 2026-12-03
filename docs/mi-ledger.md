@@ -111,6 +111,48 @@ The NoPE induction-head guard (`heads.guard_induction_heads`, also called by
 `L17/P2/H10,H21`, `L22/H17` or `L19/H8` on that pass, because zeroing them costs coding
 `11/12 -> 10/12`.
 
+## Head-level circuits: induction, measured causally
+
+`tools/mi/circuits.py` closes one head's output gate (or a set of heads) and measures two things
+with one `inkling probe` load per arm: the greedy copy rate on repeated random word sequences
+(`ref/mi/circuits/induction_{prompts.txt,trials.json}`: 8 sequences x 23 positions x 2 copies, the
+first copy as the control), and the per-execution change of `res_post_ffn` on
+`ref/mi/corpus/effort_contrast.txt` against the base capture. Records:
+`ref/mi/circuits/induction_heads.json` (18 single heads), `induction_groups.json` (5 head sets).
+
+Base: second-copy `0.94` (`0.98` over `j >= 1`; the token after the sequence opener is never
+copied, its first occurrence sits next to BOS), first-copy control `0.00`, which every arm keeps.
+
+| arm | second-copy | influence (`rms(arm - base) / rms(base)`) |
+|---|---|---|
+| any single head of the archive's top 12, `L9/P2/H17`, `L16/P2/H23`, two controls | `0.92-0.95` (loss `<= 0.02`) | own exec `0.004-0.08` |
+| the 4 top `L23` heads (`H4`, `H1`, `H20`, `H13`) | `0.76` | |
+| the 6 protected heads (those + `L17/P2` `H10`, `H21`) | `0.79` | |
+| the archive's top 12 | `0.52` | |
+| all 24 heads of `L23` (exec 47) | `0.40` | `0.30` at exec 47, nothing downstream |
+| all 24 heads of `L17` pass 2 (exec 41) | `0.94` | `0.31` at exec 41, `0.41` at exec 46 |
+
+What that establishes:
+
+* no single head is necessary for the greedy copy; the circuit is distributed over many `L23`
+  heads. The four with the largest logit-lens write (`copy_logit_write`) are a minority of it:
+  removing them costs under half of what all of `L23` costs, and the misses spread evenly over
+  positions rather than at long range;
+* `L17` pass 2 is not causally part of the copy circuit: removing every head of it leaves the
+  copy rate at base while changing 41% of the residual at exec 46. A logit-lens write is not a
+  causal role, so the archive's #5/#6 "induction heads" (`L17/P2` `H10`, `H21`) are not induction
+  heads in the necessity sense. The guard in `heads.py` keeps protecting all eight on its coding
+  measurement, which this does not touch;
+* 40% of copying survives without any `L23` attention: other layers copy as well (the SWA heads of
+  `L19`/`L22` rank next in the archive; not isolated here);
+* a head's own-exec change is a small fraction of the residual, and the downstream reach is where
+  it is amplified: `L16/P2/H23` (coding) `0.08` at exec 40 -> `0.15` at exec 46 (7 execs above 5%),
+  `L17/P2/H10` `0.07` -> `0.15`, `L9/P2/H17` (refusal/consciousness) `0.02` at exec 33 -> `0.11`
+  at exec 46.
+
+Not measured here: the coding cost of these suppressions on the engine (the `11/12 -> 10/12` above
+came from zeroing `o_proj` columns in PyTorch).
+
 ## Backlog (measured, not ported)
 
 1. **`exp6b` causal proprioception** -- counterfactual ridge on identical text with forced
