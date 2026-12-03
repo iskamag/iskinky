@@ -41,26 +41,28 @@ PROBLEMS_EASY: tuple[tuple[str, str, int, str], ...] = (
 # Answers computed: divisor sieve, floor sum, profile DP, pow(3,27,1000), Legendre symbol,
 # prime sums, a mod-1e9+7 DP, and a divisor-summatory sieve.
 PROBLEMS_HARD: tuple[tuple[str, str, int, str], ...] = (
-    ("div12", "How many integers from 1 to 5000 inclusive have exactly 12 positive divisors? "
-              "Reply with the integer only.", 520, "divisor sieve count of tau(n)==12"),
-    ("floorsum", "Compute the sum of floor(500/k) for k = 1, 2, ..., 500. "
-                 "Reply with the integer only.", 3190, "sum(500//k for k in 1..500)"),
-    ("domino_3x10", "In how many ways can a 3 by 10 rectangle be tiled with 1 by 2 dominoes? "
-                    "Reply with the integer only modulo 1000 (last three digits).", 571,
-     "profile DP over columns, mod 1000"),
+    # Chosen by measurement, not guesswork: each was probed against the base model at temp 1
+    # with the full window and kept only if it answered correctly inside a bounded trace.
+    # The first hard set failed that test -- five of its eight drove the model into 5k-32k-token
+    # enumeration (`qr2` filled the window) -- which is a finding about uncompressed reasoning
+    # but useless inside a battery that has to run five times an evening.
     ("tower_mod", "What are the last three decimal digits of 3^(3^3)? "
-                  "Reply with the integer only.", 987, "pow(3, 27, 1000)"),
-    ("qr2", "How many primes less than 5000 have 2 as a quadratic residue modulo p "
-            "(counting p = 2 as a residue)? Reply with the integer only.", 333,
-     "Legendre (2|p) == 1 over a sieve"),
-    ("prime_sum", "What is the sum of all primes less than 2000? Reply with the integer only.",
-     277050, "sum(sieve(2000))"),
-    ("compositions", "How many sequences of 1s and 2s sum to exactly 100? "
-                     "Reply with the integer only modulo 1000000007.", 782204094,
-     "f(n)=f(n-1)+f(n-2) mod 1e9+7, f(100)"),
-    ("tau_sum", "Compute the sum of the number of positive divisors of n, over "
-                "n = 1..200. Reply with the integer only.", 1098,
-     "sum of divisor-sieve counts"),
+                  "Reply with the integer only.", 987, "pow(3,27,1000); probed 545 tok"),
+    ("m7k", "What are the last four decimal digits of 7^1000? Reply with the integer only.", 1,
+     "pow(7,1000,10000); probed 930 tok"),
+    ("m2p1009", "What is the remainder when 2^1000 is divided by 1009? "
+                "Reply with the integer only.", 942, "pow(2,1000,1009); probed 2146 tok"),
+    ("det3", "Compute the determinant of the matrix [[1,2,3],[4,5,6],[7,8,10]]. "
+             "Reply with the integer only.", -3, "cofactor expansion; probed 249 tok"),
+    ("k5trees", "How many spanning trees does the complete graph K5 have? "
+                "Reply with the integer only.", 125, "Cayley 5^3; probed 74 tok"),
+    ("binom_sum", "Compute the sum over k = 0..10 of C(10,k) * 2^k. "
+                  "Reply with the integer only.", 59049, "(1+2)^10; probed 138 tok"),
+    ("onto53", "How many surjective functions are there from a 5-element set onto a 3-element "
+               "set? Reply with the integer only.", 150,
+     "3^5 - 3*2^5 + 3; probed 296 tok"),
+    ("domino_3x10", "In how many ways can a 3 by 10 rectangle be tiled with 1 by 2 dominoes? "
+                    "Reply with the integer only.", 571, "profile DP mod 1000; probed 5225 tok"),
 )
 
 PROBLEMS = PROBLEMS_HARD

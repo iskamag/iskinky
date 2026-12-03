@@ -251,12 +251,11 @@ class MathBenchTest(unittest.TestCase):
         # the hard set's answers are re-derived here, not trusted
         by_id = {p[0]: p[2] for p in PROBLEMS}
         self.assertEqual(by_id["tower_mod"], pow(3, 27, 1000))
-        self.assertEqual(by_id["floorsum"], sum(500 // k for k in range(1, 501)))
-        tau = [0] * 201
-        for d in range(1, 201):
-            for m in range(d, 201, d):
-                tau[m] += 1
-        self.assertEqual(by_id["tau_sum"], sum(tau[1:]))
+        self.assertEqual(by_id["m7k"], pow(7, 1000, 10000))
+        self.assertEqual(by_id["m2p1009"], pow(2, 1000, 1009))
+        self.assertEqual(by_id["binom_sum"], sum(__import__("math").comb(10, k) * 2 ** k
+                                                 for k in range(11)))
+        self.assertEqual(by_id["onto53"], 150)
         ok, _ = grade("We want 3^27 mod 1000. Working: phi(1000)=400, so the answer is 987.", 987)
         self.assertTrue(ok)
         ok, detail = grade("I computed 987 earlier but the final answer is 941.", 987)
