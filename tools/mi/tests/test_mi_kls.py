@@ -70,7 +70,9 @@ class CompareTest(unittest.TestCase):
 
 class PathTest(unittest.TestCase):
     def test_repo_relative_path_maps_into_the_container(self):
-        self.assertTrue(kls.container_path("ref/mi/corpus/code_kl.txt").startswith("/w/erisinky/ref/mi/"))
+        # under this checkout's own name, so a worktree never resolves into the main checkout
+        self.assertEqual(kls.container_path("ref/mi/corpus/code_kl.txt"),
+                         f"/w/{REPO.name}/ref/mi/corpus/code_kl.txt")
         self.assertEqual(kls.container_path("/models/x.gguf"), "/models/x.gguf")
 
     def test_corpus_registry_points_at_tracked_files(self):

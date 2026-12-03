@@ -36,6 +36,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+try:
+    from tools.mi.paths import container_path, engine_binary
+except ImportError:  # pragma: no cover
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.mi.paths import container_path, engine_binary
+
 METRIC_KEYS = ("words", "chars", "hedge", "apology", "assistant_talk", "help_offer", "slop",
                "preach", "selfid", "persona_recital", "sycophancy", "questions", "rep4", "ttr",
                "think_tokens")
@@ -339,11 +345,11 @@ class LocalServe(Backend):
                  repo_root: str | Path | None = None, wait_s: float = 1800.0):
         env = os.environ
         self.container = container or env.get("MI_CONTAINER", "ink")
-        self.bin_path = bin_path or env.get("MI_BIN", "/w/erisinky/target/release/inkling")
+        self.repo_root = Path(repo_root or Path(__file__).resolve().parents[2]).resolve()
+        self.bin_path = bin_path or engine_binary(self.repo_root)
         self.lock = lock or env.get("MI_LOCK", "/w/.inkling-gpu.lock")
         self.vram_reserve = vram_reserve or env.get("INK_VRAM_RESERVE", "536870912")
         self.model = model or env.get("MI_MODEL", "/models/Inkling-2-Mini-AD-IQ4_XS.gguf")
-        self.repo_root = Path(repo_root or Path(__file__).resolve().parents[2]).resolve()
         self.qualia = qualia
         self.port, self.max_streams, self.ctx = port, batch, ctx
         self.loop_cd, self.dspark, self.dspark_n, self.extra = loop_cd, dspark, dspark_n, list(extra)
@@ -354,19 +360,7 @@ class LocalServe(Backend):
         self.load_s = 0.0
 
     def _container_path(self, p: str | Path) -> str:
-        s = str(p)
-        if s.startswith("/"):
-            return s
-        path = Path(p)
-        if not path.is_absolute() and (self.repo_root / path).exists():
-            path = self.repo_root / path
-        path = path.resolve()
-        for base in (self.repo_root,):
-            try:
-                return "/w/erisinky/" + str(path.relative_to(base))
-            except ValueError:
-                continue
-        raise ValueError(f"{p} is outside {self.repo_root}; pass a container path instead")
+        return container_path(p, self.repo_root)
 
     def _argv(self) -> list[str]:
         argv = ["serve-paged", "-m", self.model, "--port", str(self.port),
@@ -385,8 +379,17 @@ class LocalServe(Backend):
         tag = Path(self.qualia).stem if self.qualia else "base"
         self.log_path = Path(tempfile.gettempdir()) / f"mi_serve_{self.port}_{tag}.log"
         self._log = open(self.log_path, "w")
-        self._proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self._log,
-                                      stderr=subprocess.STDOUT)
+        try:
+            self._proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self._log,
+                                          stderr=subprocess.STDOUT)
+            self._wait_healthy()
+        except BaseException:
+            # `__exit__` does not run when `__enter__` raises: do not leave the server holding the lock
+            self.close()
+            raise
+        return self
+
+    def _wait_healthy(self) -> None:
         t0 = time.time()
         while time.time() - t0 < self.wait_s:
             if self._proc.poll() is not None:
@@ -396,7 +399,7 @@ class LocalServe(Backend):
                 with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2) as r:
                     if r.status == 200:
                         self.load_s = time.time() - t0
-                        return self
+                        return
             except (urllib.error.URLError, ConnectionError, OSError):
                 time.sleep(0.25)
         raise RuntimeError(f"serve-paged :{self.port} not healthy after {self.wait_s}s")

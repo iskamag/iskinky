@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from tools.mi import probes as PR  # noqa: E402
+from tools.mi import weightspace as W  # noqa: E402
 from tools.mi.probe_io import ProbeDump, write_probe_dir  # noqa: E402
 from tools.mi.qualia_io import GateKind, ProbeParams, QualiaFile, RouteSoftParams  # noqa: E402
 
@@ -89,6 +90,41 @@ class FitTest(unittest.TestCase):
     def test_tap_without_a_gate_kind_is_rejected(self):
         with self.assertRaises(KeyError):
             PR.kind_of("q")
+
+    def test_tpr_fpr_describe_the_gate_that_is_written(self):
+        # one short thinking span per sample (the engine's state is one span per reply) gives a ~20%
+        # class prior with overlapping classes, which puts the ridge's p=0.5 crossing far from the
+        # Youden cut; the summary must report the gate's operating point, not the ridge's
+        rng = np.random.default_rng(0)
+        dim, rows = 8, 10
+        think = np.zeros(60, dtype=int)
+        for s in range(6):
+            start, length = int(rng.integers(0, 6)), int(rng.integers(1, 4))
+            think[s * rows + start:s * rows + start + length] = 1
+        arr = (rng.normal(size=(60, 1, dim)) * 0.2).astype("f4")
+        arr[:, 0, 0] += 0.5 * (think - 0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            write_probe_dir(root, model="m", tokens=list(range(60)), taps={"res_post_ffn": arr},
+                            execs=[0], samples=[[i * 10, 10] for i in range(6)],
+                            think="".join(map(str, think)))
+            _a, gates, summary = PR.fit(root, None, "res_post_ffn", heldout=2, labels=True)
+            dump = ProbeDump.load(root)
+        x = dump.tap("res_post_ffn")[:, 0, :].astype("float32")
+        g = gates[0]
+        # the same discovery / held-out split `fit` uses (last 2 samples held out)
+        lab = PR.think_text_labels(dump)
+        disc = lab[:40] >= 0
+        probe = W.fit_linear_probe(x[:40][disc], (lab[:40][disc] == 1).astype("float32"))
+        held, yh = x[40:].astype("float64"), lab[40:]
+
+        def rates(theta):
+            fire = 1 / (1 + np.exp(-probe.gamma * (held @ probe.w - theta))) > 0.5
+            return float(fire[yh == 1].mean()), float(fire[yh == 0].mean())
+
+        self.assertNotAlmostEqual(g.params.theta, probe.theta, places=3)   # the data tells the two cuts apart
+        self.assertEqual(rates(g.params.theta), (summary[0]["tpr_heldout"], summary[0]["fpr_heldout"]))
+        self.assertNotEqual(rates(probe.theta), rates(g.params.theta))
 
 
 if __name__ == "__main__":

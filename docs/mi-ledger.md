@@ -199,7 +199,9 @@ Do not re-litigate these without a new measurement.
 
 * `QUALIA02`, little-endian, 56-byte header, sections `TERNARY -> GAIN -> BIAS -> PB ->
   GATE -> CTRLSCALE -> LOWRANK -> LOGIT_BIAS -> META`. `qualia_io` mirrors every structural
-  check in `src/qualia.rs`; a file that validates there cannot fail structural load.
+  check in `src/qualia.rs`, and `validate --strict` the ranges the engine `assert!`s at load
+  (row-edit rows per target, controller edits on the loop layers, logit-bias tokens below the
+  vocab); a file that validates there cannot fail structural load.
 * A `GATE` payload is keyed on its `kind`: `THINK`/`MIX_WEIGHT` carry none, `ROUTE_SOFT`
   carries `(expert, theta, gamma)` terms, `CTRL_PROBE` a 64-wide probe, `RES_PROBE` a
   2304-wide one.

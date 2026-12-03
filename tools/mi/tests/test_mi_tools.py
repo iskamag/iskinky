@@ -203,6 +203,51 @@ class TestQualiaCodec(unittest.TestCase):
         with self.assertRaises(Q.QualiaError):
             bad_meta.validate(strict=True)
 
+    def test_strict_rejects_what_the_engine_asserts_on(self):
+        # `Engine::patch_qualia_row` panics on each of these at load; `--strict` must get there first
+        T = Q.TernaryTarget
+        bad_edits = [
+            Q.GainEdit(14, T.MOE_UP, 200, 5, Q.f16_bits(0.5)),          # expert >= 128
+            Q.GainEdit(14, T.MOE_UP, 3, 1152, Q.f16_bits(0.5)),         # up-half index >= d_ff
+            Q.GainEdit(9, T.ATTN_Q, 0, 4000, Q.f16_bits(0.5)),          # past the 3072 q rows
+            Q.TernaryEdit(23, T.ATTN_SINK, 0, 3000, Q.TernaryOp.FLIP),  # past the 24 sink rows
+            Q.TernaryEdit(9, T.KCONV, 0, 0, Q.TernaryOp.FLIP),          # no conv proj on an SWA layer
+            Q.TernaryEdit(3, T.CTRL_GAIN, 1, 12, Q.TernaryOp.ZERO),     # prelude has no controller
+            Q.TernaryEdit(14, T.CTRL_DOWN, 7, 0, Q.TernaryOp.ZERO),     # ctrl index >= 4
+            Q.TernaryEdit(14, T.CTRL_DOWN, 0, 64, Q.TernaryOp.ZERO),    # past the 64 latent rows
+            Q.TernaryEdit(14, T.MSG_QUERY, 0, 4, Q.TernaryOp.ZERO),     # past the 4 message rows
+        ]
+        for rec in bad_edits:
+            q = _tiny_qualia()
+            (q.gains if isinstance(rec, Q.GainEdit) else q.ternary).append(rec)
+            with self.assertRaises(Q.QualiaError, msg=f"{rec}"):
+                q.validate(strict=True)
+        # structural-only validation leaves these to the engine, as before
+        q = _tiny_qualia()
+        q.gains.append(Q.GainEdit(14, Q.TernaryTarget.MOE_UP, 200, 5, Q.f16_bits(0.5)))
+        q.validate()
+        # a down row is an output dimension (2304 of them), not a neuron index
+        q = _tiny_qualia()
+        q.ternary.append(Q.TernaryEdit(14, Q.TernaryTarget.MOE_DOWN, 3, 2000, Q.TernaryOp.FLIP))
+        q.validate(strict=True)
+
+    def test_strict_bounds_logit_tokens_by_the_vocab(self):
+        q = _tiny_qualia()
+        q.logits = [Q.LogitBias(Q.N_VOCAB - 1, -1.5)]
+        q.validate(strict=True)
+        q.logits = [Q.LogitBias(Q.N_VOCAB, -1.5)]
+        with self.assertRaises(Q.QualiaError):
+            q.validate(strict=True)
+        q.validate(strict=True, n_vocab=None)          # the bound is skippable
+
+    def test_vocab_size_comes_from_the_gguf_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf = Path(tmp) / "m.gguf"
+            write_gguf(gguf, {"general.architecture": "inkling2_loop",
+                              "inkling2_loop.vocab_size_unpadded": 200058,
+                              "inkling2_loop.vocab_size": 201024}, [])
+            self.assertEqual(Q.n_vocab_from_gguf(gguf), 200058)
+
     def test_exec_maps(self):
         for ex in range(Q.N_EXEC):
             layer, pass_idx = Q.exec_to_layer_pass(ex)

@@ -625,7 +625,7 @@ def gain_edit(layer: int, target: TernaryTarget, expert: int, index: int, scale:
 
 def pb_edit(kind: PbKind, layer: int, op: PbOp, idx: int, value: float) -> PbEdit:
     """Patch one parameter-block slot (norms, clips, conv taps, router bias, controller rows)."""
-    return PbEdit(int(kind), int(layer), op, int(idx), float(value))
+    return PbEdit(PbKind(kind), int(layer), PbOp(op), int(idx), float(value))
 
 
 def calibrated_bias(exec_idx: int, vec, pct_norm: float, res_norm_ref: Sequence[float], *,

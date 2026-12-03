@@ -31,6 +31,8 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from tools.mi.paths import container_path, engine_binary  # noqa: E402
+
 REPO = Path(__file__).resolve().parents[2]
 
 # corpus name -> (repo-relative file, needs `--special`)
@@ -45,21 +47,6 @@ _AGREE = re.compile(r"argmax agreement (\d+)/(\d+)")
 _WORST = re.compile(r"worst position (\d+): KLD ([0-9.eE+-]+)")
 _NPOS = re.compile(r"kld over (\d+) positions")
 _NDUMP = re.compile(r"kld dump: (\d+) positions written")
-
-
-def container_path(path: str | Path, repo_root: str | Path | None = None) -> str:
-    """Host path -> `/w/erisinky/...` for the `ink` container (absolute paths pass through)."""
-    s = str(path)
-    if s.startswith("/"):
-        try:
-            rel = Path(s).resolve().relative_to(Path(repo_root or REPO).resolve())
-        except ValueError:
-            return s
-        return "/w/erisinky/" + str(rel)
-    p = Path(path)
-    if not p.is_absolute():
-        p = Path(repo_root or REPO) / p
-    return "/w/erisinky/" + str(p.resolve().relative_to(Path(repo_root or REPO).resolve()))
 
 
 def parse_kld(text: str) -> dict:
@@ -95,7 +82,7 @@ def kld(corpus: str, *, qualia: str | Path | None = None, n: int = 98304,
         raise FileNotFoundError(src)
     env = os.environ
     container = container or env.get("MI_CONTAINER", "ink")
-    bin_path = bin_path or env.get("MI_BIN", "/w/erisinky/target/release/inkling")
+    bin_path = bin_path or engine_binary()
     lock = lock or env.get("MI_LOCK", "/w/.inkling-gpu.lock")
     model = model or env.get("MI_MODEL", "/models/Inkling-2-Mini-AD-IQ4_XS.gguf")
     vram_reserve = vram_reserve or env.get("INK_VRAM_RESERVE", "536870912")

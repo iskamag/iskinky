@@ -23,6 +23,7 @@ layer plus a pass mask.
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
+| `paths.py` | host path -> `ink` container path (`/w/<checkout>/...`, worktree-safe) and the default engine binary |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -86,7 +87,10 @@ the same prompt agree bit-for-bit whether it was captured alone or as a line in 
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,
-`MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`.
+`MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`. Relative paths (cartridges, corpora, dump dirs) are
+mapped into the container under the checkout's own name (`/w/erisinky/...`, or `/w/<worktree>/...`
+from a worktree; `tools/mi/paths.py`), and `MI_BIN` defaults to the checkout's own
+`target/release/inkling` when it has one, else the main checkout's.
 
 ## Cloud (Colab / GCP) quickstart
 
@@ -176,6 +180,11 @@ python3 -m tools.mi.qualia_io inspect  ref/champions/inkling-full-sauce.qualia -
 python3 -m tools.mi.qualia_io diff     a.q2 b.q2
 python3 -m tools.mi.qualia_io compose  out.q2 voice.q2 gate.q2 --name stack
 ```
+
+`validate --strict` also applies the ranges the engine only `assert!`s at load
+(`Engine::patch_qualia_row`: row count per target, controller edits on the loop layers with
+`expert < 4`, conv-projection rows on the full-attention layers only) and bounds logit-bias
+tokens by the vocab (`N_VOCAB`, or the `vocab_size_unpadded` of `--gguf`).
 
 `compose` renumbers gates, sums logit deltas per token and dedupes ternary edits by
 `(layer, target, expert, index)`; a conflicting op is an error. `--ternary-policy all` keeps
