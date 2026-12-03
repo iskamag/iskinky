@@ -17,11 +17,3 @@ token. The per-token fix needs the `cd_pass` state per verified token: the kept-
 (`!is_l2t && cd_pass == 0`) already has it per slice in the batch arena (the draft loop copies each
 draft's arena into slice `b`), a later `cd_pass` only has it live and would need spare slices, as
 `verify_batch_multi` does.
-
-
-## 4. Audit remaining `--loop-cd 1e-30` identity assertions
-
-The blend is `y0 - alpha*y1`; with `alpha=1e-30` a logit that is exactly `0` becomes `~-7e-30`, so
-bit-exact identity is wrong. `tests/paged_core/streams_snap_batch.rs` now compares with `1e-20`
-tolerance for that case. Audit other tests that assert `0e0` for `--loop-cd 1e-30`
-(`tests/disk_tier_e2e/kv4_sparse.rs`, `tests/serve_e2e/paged_serve.rs`) and use the same tolerance.
