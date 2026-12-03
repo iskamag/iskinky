@@ -34,9 +34,11 @@ pub const DEFAULT_LOOP_CD: f32 = 0.35;
 /// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
 /// 32-wide consumers take the routing's own tiles. Upper bound over `t * TOPK` assignments, split over NEXP
 /// experts (every expert may contribute a partial tile).
-pub fn gu_tiles(name: &str, t: usize) -> usize {
+pub fn gu_tiles(name: &str, t: usize) -> usize { gu_tiles_t(name, t, TOPK) }
+/// as `gu_tiles`, for `t * topk` assignments (`topk` = runtime selected-expert count)
+pub fn gu_tiles_t(name: &str, t: usize, topk: usize) -> usize {
     let tile = if name == "k_moe_gemm_q10" { 64 } else { 32 };
-    (t * TOPK).div_ceil(tile) + NEXP
+    (t * topk).div_ceil(tile) + NEXP
 }
 
 /// Batch size at which the 64-assignment consumer starts winning: below it most experts still fit one
@@ -48,8 +50,9 @@ pub fn gu_kernel(t: usize) -> &'static str {
 }
 
 /// Grid, tile-list bound and block size of the gate+up expert consumer `name` over `t` tokens.
-pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) {
-    (FF / 64, gu_tiles(name, t), if name == "k_moe_gemm_q10" { 256 } else { 128 })
+pub fn gu_geom(name: &str, t: usize) -> (usize, usize, usize) { gu_geom_t(name, t, TOPK) }
+pub fn gu_geom_t(name: &str, t: usize, topk: usize) -> (usize, usize, usize) {
+    (FF / 64, gu_tiles_t(name, t, topk), if name == "k_moe_gemm_q10" { 256 } else { 128 })
 }
 
 /// Decode-kernel geometry switch. The hand-written decode kernels (`src/hip_dec.hip`) come in two
@@ -597,11 +600,11 @@ struct MoeGemmArgs {
     beta: f32, lbeta: f32, pad2: [f32; 2],
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-pub(crate) struct TopkBArgs { pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub t: u32, pub wscale: f32, pub pad: [u32; 3] }
+pub(crate) struct TopkBArgs { pub logits_off: u32, pub bias_off: u32, pub sel_off: u32, pub t: u32, pub wscale: f32, pub topk: u32, pub pad: [u32; 2] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct RouteArgs { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, tiles_off: u32, ntiles_off: u32, tile: u32, pad: u32 }
+struct RouteArgs { sel_off: u32, t: u32, perm_off: u32, inv_off: u32, tiles_off: u32, ntiles_off: u32, tile: u32, topk: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32 }
+struct MoeCombArgs { yd_off: u32, inv_off: u32, sel_off: u32, out_off: u32, topk: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ConvBArgs { y_off: u32, ldy: u32, res_off: u32, out_off: u32, cs_off: u32, convw_off: u32, has_res: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1021,6 +1024,10 @@ pub struct Engine {
     pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
     pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pf_legacy: bool, pf_f16: bool,
+    /// Opt-in `--prefill-fast`: runs prompt chunks outside the trailing 512-token exact window
+    /// with MoE top-6 + 256-token SWA window (~1.18x prefill, KLD < 0.01, exact decode/tail).
+    pub pf_fast: std::cell::Cell<bool>,
+    pub pf_cheat: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
     /// `--loop-cd <alpha>`: loop-wise contrastive decoding on prefill's last token and decode steps
@@ -1452,6 +1459,8 @@ impl Engine {
             // k_gemm_qx for dense segments and the int8 consumers for IQ4_XS/IQ4_NL/Q8_0 experts.
             pf_f16: std::env::var("INK_PF_F16").is_ok(),
             pf_legacy: std::env::var("INK_PF_LEGACY").is_ok(),
+            pf_fast: std::cell::Cell::new(false),
+            pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),

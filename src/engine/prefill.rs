@@ -3,6 +3,14 @@
 use super::*;
 
 impl Engine {
+    /// Opt-in fast approximate prefill (`--prefill-fast`): outside the trailing 512-token exact
+    /// window, use MoE top-6 and a 256-token SWA window (~1.18x prefill, KLD 0.004..0.009).
+    pub fn set_prefill_fast(&self, on: bool) { self.pf_fast.set(on); }
+    pub fn prefill_fast(&self) -> bool { self.pf_fast.get() }
+    #[inline] pub fn pf_topk_now(&self) -> usize { if self.pf_cheat.get() { 6 } else { TOPK } }
+    #[inline] pub fn pf_swa_now(&self) -> usize { if self.pf_cheat.get() { 256 } else { EXT } }
+    #[inline] pub fn pf_tail_tokens(&self) -> usize { 512 }
+
     // ======================================================================== batched prefill
     pub(super) fn gemm(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         if self.skip.get() & (1 << cls) != 0 { return; }
@@ -358,6 +366,8 @@ impl Engine {
         let cs_slot = self.cs_off(seq, slot);
         let tt = t as u32;
         let es = E as u32;
+        let topk = self.pf_topk_now();
+        let swin = self.pf_swa_now();
         // ---- attention inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
         let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(cur));
@@ -447,7 +457,7 @@ impl Engine {
         self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
         // ---- attention (causal, query-tiled)
         let aa = AttnBArgs { t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv,
-                             window: if l.swa { EXT as u32 } else { 0 }, qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
+                             window: if l.swa { swin as u32 } else { 0 }, qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
                              out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0, pad: 0 };
         if self.paged_mode {
             let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
@@ -458,8 +468,8 @@ impl Engine {
             };
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
             let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
-            // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=EXT).
-            let use_qt16 = t > 16 && (!l.swa || p0 + t <= EXT);
+            // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=swin).
+            let use_qt16 = t > 16 && (!l.swa || p0 + t <= swin);
             let (kname, aqt, atg) = if use_qt16 {
                 (if !l.swa && self.kv4 { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
             } else {
@@ -468,7 +478,7 @@ impl Engine {
             self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
             e.unbind(8);
         }
-        else if t > 16 && (!l.swa || p0 + t <= EXT) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
+        else if t > 16 && (!l.swa || p0 + t <= swin) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
@@ -503,7 +513,7 @@ impl Engine {
         self.gemm(e, C_ROUTER, &[rs], t);
         self.eval_qualia_route_soft(e, ip, slot, b.rlog, NEXP as u32, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, b.rlog, NEXP as u32, t, 0);
-        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, topk: topk as u32, pad: [0; 2] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let tile = 32usize;
         // gate+up / down: int8 consumer only for dq8_block-supported weight types (IQ4_XS/IQ4_NL/Q8_0);
@@ -515,17 +525,17 @@ impl Engine {
         let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
         if use_dn_q10 {
             // Both gate+up (k_moe_gemm_q10) and down (k_moe_down_q10) consume 64-wide tiles: one route pass!
-            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, topk: topk as u32 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
         } else {
-            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, topk: topk as u32 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             if mg == "k_moe_gemm_q10" {
                 let ra = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
                 self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             }
         }
-        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let max_tiles = (t * topk).div_ceil(tile) + NEXP;
         let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
         let mut gu = MoeGemmArgs {
             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
@@ -546,10 +556,10 @@ impl Engine {
         let gu_xh = stage_moe && mg == "k_moe_gemm_p";
         gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
                  else if gu_xq { 1 } else { 0 };
-        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
+        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom_t(mg, t, topk) };
         self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
         if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
-        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
@@ -557,13 +567,13 @@ impl Engine {
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
         let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
-            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+            && self.stage_xq(e, C_DOWN, b.act, t * topk, FF);
         let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
-        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, tt * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
+        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, (t * topk) as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         else if dn_xq { dn.pad = 1; }
         self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
-        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
+        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
@@ -691,7 +701,8 @@ impl Engine {
         let seg_p0_off = meta.len() as u32;
         for s in segs { meta.push(s.p0 as u32); }
         let any_klo = segs.iter().any(|s| s.swa_min_kpos > 0);
-        let any_swa_wrap = segs.iter().any(|s| s.p0 + s.len > EXT);
+        let swin = self.pf_swa_now();
+        let any_swa_wrap = segs.iter().any(|s| s.p0 + s.len > swin);
         let build_qtiles = |meta: &mut Vec<u32>, aqt: usize| -> (u32, u32, usize) {
             let off = meta.len() as u32;
             let mut n = 0usize;
@@ -967,9 +978,11 @@ impl Engine {
         self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
+        let topk = self.pf_topk_now();
+        let swin = self.pf_swa_now();
         let aa = AttnBArgs {
             t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0,
-            window: if l.swa { EXT as u32 } else { 0 },
+            window: if l.swa { swin as u32 } else { 0 },
             qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
         };
@@ -1058,7 +1071,7 @@ impl Engine {
         self.gemm(e, C_ROUTER, &[rs], t);
         self.eval_qualia_route_soft(e, ip, slot, b.rlog, NEXP as u32, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, b.rlog, NEXP as u32, t, 0);
-        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, topk: topk as u32, pad: [0; 2] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let tile = 32usize;
         let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
@@ -1067,17 +1080,17 @@ impl Engine {
                  else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
         let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
         if use_dn_q10 {
-            let ra64 = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, pad: 0 };
+            let ra64 = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, topk: topk as u32 };
             self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
         } else {
-            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
+            let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, topk: topk as u32 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
             if mg == "k_moe_gemm_q10" {
                 let ra64 = RouteArgs { tiles_off: b.tiles_gu, ntiles_off: b.ntiles_gu, tile: 64, ..ra };
                 self.go(e, C_ROUTER, "k_moe_route", &ra64, (1, 1, 1), 1024);
             }
         }
-        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let max_tiles = (t * topk).div_ceil(tile) + NEXP;
         let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
         let mut gu = MoeGemmArgs {
             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
@@ -1097,10 +1110,10 @@ impl Engine {
         let gu_xh = stage_moe && mg == "k_moe_gemm_p";
         gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
                  else if gu_xq { 1 } else { 0 };
-        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom(mg, t) };
+        let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom_t(mg, t, topk) };
         self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
         if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
-        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles("k_moe_gemm_q10", t)) }
+        let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
@@ -1108,13 +1121,13 @@ impl Engine {
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
         let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
-            && self.stage_xq(e, C_DOWN, b.act, t * TOPK, FF);
+            && self.stage_xq(e, C_DOWN, b.act, t * topk, FF);
         let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
-        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, tt * TOPK as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
+        if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, (t * topk) as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         else if dn_xq { dn.pad = 1; }
         self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
-        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
+        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
 
         // ---- FFN packed post-conv + residual + packed state update

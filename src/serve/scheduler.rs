@@ -1988,12 +1988,20 @@ impl<'a> PagedBatchEngine<'a> {
 
         self.eng.ensure_batch(total_t);
         let want_count = segs.iter().filter(|s| s.want_logits).count();
+        let tail = self.eng.pf_tail_tokens();
+        let cheap = self.eng.pf_fast.get()
+            && want_count == 0
+            && active_indices.iter().zip(&segs).all(|(&ai, s)| {
+                self.active[ai].prompt.len().saturating_sub(s.p0 + s.len) >= tail
+            });
+        self.eng.pf_cheat.set(cheap);
         let captured_logits = if self.prefix_sharing && want_count > 0 {
             Some(self.eng.prefill_packed_with_logits(&segs))
         } else {
             self.eng.prefill_packed(&segs).waitUntilCompleted();
             None
         };
+        self.eng.pf_cheat.set(false);
         if self.eng.dspark_enabled() {
             let mut tap_row0 = 0usize;
             for (&ai, &s) in active_indices.iter().zip(&segs) {

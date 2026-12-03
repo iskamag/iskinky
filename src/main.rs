@@ -84,6 +84,7 @@ options:
   --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
+  --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
   --raw             do not apply the chat template; print special tokens";
 
@@ -100,7 +101,7 @@ struct Opts {
     embd_override: String, scores: bool, probe_spec: String,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
-    chunk_reuse: Option<bool>, host_cache_mib: Option<usize>,
+    chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -119,7 +120,7 @@ fn parse() -> (String, Opts) {
                        embd_override: String::new(), scores: false, probe_spec: String::new(),
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
-                       chunk_reuse: None, host_cache_mib: None };
+                       chunk_reuse: None, host_cache_mib: None, prefill_fast: false };
     let mut kv_explicit = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -183,6 +184,7 @@ fn parse() -> (String, Opts) {
             "--bos-sink" => o.bos_sink = v().parse().expect("bos-sink"),
             "--chunk-reuse" => o.chunk_reuse = Some(true),
             "--no-chunk-reuse" => o.chunk_reuse = Some(false),
+            "--prefill-fast" => o.prefill_fast = true,
             "--host-cache-mib" => o.host_cache_mib = Some(v().parse().expect("host-cache-mib")),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--kv-cache-save" => o.kv_cache_save = v(),
@@ -240,6 +242,10 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
     eng.loop_cd_pass.set(o.loop_cd_pass);
     if o.loop_cd != 0.0 {
         eprintln!("[inkling] --loop-cd {} against pass {}", o.loop_cd, o.loop_cd_pass);
+    }
+    if o.prefill_fast {
+        eng.set_prefill_fast(true);
+        eprintln!("[inkling] --prefill-fast enabled (topk=6, swa=256 outside trailing 512-tok exact tail)");
     }
     if !o.qualia_path.is_empty() {
         eng.apply_qualia(&o.qualia_path);
@@ -1041,7 +1047,7 @@ fn steer(o: &Opts) {
         scores: false, probe_spec: String::new(), steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
         base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
-        bos_sink: o.bos_sink, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib,
+        bos_sink: o.bos_sink, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
     };
     if !o2.temp_set { o2.temp = 0.0; }
     run(&o2);
@@ -1590,6 +1596,7 @@ fn run_batch_paged(o: &Opts) {
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
         .with_chunk_reuse(chunk_reuse)
+        .with_chunk_swa_replay(o.swa_replay)
         .with_host_cache_mib(host_cache_mib)
         .with_cpu_offload(o.cpu_offload, 256)
         .with_spec(spec);
@@ -1684,6 +1691,7 @@ fn run_serve_paged_cli(o: &Opts) {
         base_seed: o.seed,
         prefix_sharing: !o.independent,
         chunk_reuse: o.chunk_reuse.unwrap_or(!o.independent),
+        chunk_swa_replay: o.swa_replay,
         host_cache_mib: o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB),
         ikv_paths: o.ikv_paths.clone(),
         cpu_offload: o.cpu_offload,
