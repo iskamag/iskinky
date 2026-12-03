@@ -157,6 +157,12 @@ impl AdmissionTracker {
         AdmissionTracker { max_batch, max_ctx, chunk, swa_cap, full_cap, last_was_prefill: false }
     }
 
+    /// The output room this request has left: a caller asking for the whole window gets what
+    /// fits rather than an error, so "output limit = context window" is expressible.
+    pub fn clamp_max_new(&self, prompt_len: usize, max_new: usize) -> usize {
+        clamp_max_new(self.max_ctx, prompt_len, max_new)
+    }
+
     /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
     pub fn validate_request(&self, prompt_len: usize, max_new: usize) -> Result<(), String> {
         if prompt_len == 0 {
@@ -772,5 +778,23 @@ mod tests {
         let hit = cc.find_prefix_any_tier(&p_pos0, 0, 0).expect("pos0_valid .ikv must hit prefix cache");
         assert!(hit.0, "should hit Host tier");
         assert!(!hit.2, "strict prefix (not exact full prompt)");
+    }
+}
+
+/// Room left for output: a caller that asks for the whole window gets what fits instead of an
+/// error (OpenAI clamps the same way), so a battery never silently caps one arm.
+pub fn clamp_max_new(max_ctx: usize, prompt_len: usize, max_new: usize) -> usize {
+    max_new.min(max_ctx.saturating_sub(prompt_len + 1))
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::clamp_max_new;
+
+    #[test]
+    fn a_request_for_the_whole_window_gets_what_fits() {
+        assert_eq!(clamp_max_new(32768, 100, 32768), 32667); // the window, minus the prompt
+        assert_eq!(clamp_max_new(32768, 100, 50), 50);       // a smaller ask is untouched
+        assert_eq!(clamp_max_new(32768, 32768, 2048), 0);    // a full prompt leaves nothing
     }
 }

@@ -41,8 +41,8 @@ def _sha(path: str | Path | None) -> str | None:
 def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] = ("code", "general"),
         prompts: Sequence[str] = ("psych", "capability", "sycophancy"), effort: str = "low",
         samples: int = 1, baseline: str | Path | None = None, out: str | Path | None = None,
-        skip_kl: bool = False, max_tokens: int = 200, loop_cd: float = 0.35,
-        ctx: int = 16384) -> dict:
+        skip_kl: bool = False, max_tokens: int = 0, loop_cd: float = 0.35,
+        ctx: int = 32768) -> dict:
     rec: dict = {"name": name, "qualia": str(qualia) if qualia else None,
                  "sha256": _sha(qualia), "effort": effort, "samples": samples}
     if not skip_kl:
@@ -131,12 +131,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
                    choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
                             "arcs"])
-    r.add_argument("--ctx", type=int, default=16384,
-                   help="server context; the coding harness needs 32768 for its history")
+    r.add_argument("--ctx", type=int, default=32768, help="server context window")
     r.add_argument("--loop-cd", type=float, default=0.35,
                    help="loop-wise contrastive decoding; the server default is 0.35")
-    r.add_argument("--max-tokens", type=int, default=200,
-                   help="psych budget; raise it with --effort high so thinking leaves a reply")
+    r.add_argument("--max-tokens", type=int, default=0,
+                   help="output budget; 0 = the whole context window (the server clamps)")
     r.add_argument("--effort", default="low")
     r.add_argument("--samples", type=int, default=1)
     r.add_argument("--baseline")

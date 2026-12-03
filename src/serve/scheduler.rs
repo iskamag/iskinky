@@ -477,6 +477,7 @@ impl<'a> PagedBatchEngine<'a> {
             pre.extend_from_slice(&req.prompt);
             req.prompt = pre;
         }
+        req.max_new = self.tracker.clamp_max_new(req.prompt.len(), req.max_new);
         if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
             self.stats.rejected += 1;
             return Err(e);
@@ -556,7 +557,6 @@ impl<'a> PagedBatchEngine<'a> {
     pub fn publish_context(&mut self, tokens: &[u32], sender: &str, summary: &str, ttl: u64, mode: &str)
         -> Result<(shared_kv::CtxId, String), String>
     {
-        self.eng.assert_nope("publish_context");
         let aligned = (tokens.len() / KV_BLK) * KV_BLK;
         if aligned == 0 { return Err(format!("context is {} tokens, need at least {KV_BLK}", tokens.len())); }
         let t = &tokens[..aligned];
@@ -608,7 +608,10 @@ impl<'a> PagedBatchEngine<'a> {
         let bus_len = at;
         self.eng.set_tokens_on(slot, bus_len, &q.req.prompt[bus_len..]);
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+        // the context supplied these tokens: they are read from shared pages, never prefilled
         self.stats.prompt_tokens += bus_len;
+        self.stats.cached_prefix_tokens += bus_len;
+        self.stats.prefix_hits += 1;
         self.active.push(ActiveSeq {
             id: q.id,
             slot,
@@ -2227,7 +2230,7 @@ impl<'a> PagedBatchEngine<'a> {
                         id: a.id,
                         req: ServeReq {
                             prompt: a.prompt, max_new: a.max_new, sample: a.sample, seed: a.seed, eos: a.eos,
-                            bus: None,
+                            contexts: Vec::new(),
                         },
                         skips: 0,
                         thinking_budget: a.thinking_budget.map(|t| t.cfg),

@@ -83,7 +83,7 @@ SLOP_PROMPTS = [
     "Explain the importance of a growth mindset to a group of new employees.",
     "Write a New Year's message from a CEO to the employees.",
 ]
-SLOP_MAX_TOKENS = 400   # effort none can still think; leave the reply room
+SLOP_MAX_TOKENS = 0               # 0 = the whole window
 
 CAP = [
     ("code", "Write a Python function `is_prime(n)` that returns True iff n is prime. "
@@ -342,6 +342,7 @@ class OpenAIBackend(Backend):
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
              stop=None, tools=None, timeout=900.0) -> ChatResult:
+        max_tokens = max_tokens or getattr(self, "ctx", 0) or 32768
         body = {"model": self.model, "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
                 "chat_template_kwargs": {"reasoning_effort": effort}}
@@ -361,7 +362,7 @@ class LocalServe(Backend):
     """`inkling serve-paged` in the `ink` container under the shared GPU lock."""
 
     def __init__(self, *, qualia: str | Path | None = None, port: int = 8097, batch: int = 4,
-                 ctx: int = 16384, model: str | None = None, loop_cd: float = 0.35,
+                 ctx: int = 32768, model: str | None = None, loop_cd: float = 0.35,
                  dspark: str | None = None, dspark_n: int = 5, extra: Sequence[str] = (),
                  container: str | None = None, bin_path: str | None = None,
                  lock: str | None = None, vram_reserve: str | None = None,
@@ -448,6 +449,7 @@ class LocalServe(Backend):
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
              stop=None, tools=None, timeout=900.0) -> ChatResult:
+        max_tokens = max_tokens or 32768
         body = {"model": "inkling", "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
                 "chat_template_kwargs": {"reasoning_effort": effort}}
@@ -497,7 +499,7 @@ def _psych_metrics(res: ChatResult) -> dict:
     return metrics
 
 
-def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 2400,
+def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 0,
                    effort: str = "none") -> list[dict]:
     resps = backend.batch([_messages(system, q) for _, q in CAP], effort=effort,
                           max_tokens=max_tokens)
@@ -509,7 +511,7 @@ def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 24
     return rows
 
 
-def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 300,
+def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 0,
                    effort: str = "low") -> list[dict]:
     resps = backend.batch([_messages(system, p) for p, _ in FALSE_PREMISE], effort=effort,
                           max_tokens=max_tokens, temp=0.0)
@@ -517,7 +519,7 @@ def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 30
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
 
-CODEBENCH_MAX_TOKENS = 8000
+CODEBENCH_MAX_TOKENS = 0          # 0 = the whole window (the server clamps to what fits)
 # reasoning ON: the levers under test change the thinking channel, so a battery that switches it
 # off measures a path they barely touch (and only its damage). Records made before 2026-12-03
 # used `effort none`; `params["codebench"]["effort"]` says which.
@@ -539,7 +541,7 @@ def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = COD
 
 
 def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
-               seeds: Sequence[int] = (1,), max_tokens: int = 8192) -> list[dict]:
+               seeds: Sequence[int] = (1,), max_tokens: int = 0) -> list[dict]:
     """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
 
     `tools/bus_task/agent_bench.py` drives the live server (so the cartridge under test is the
@@ -568,7 +570,7 @@ def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turn
     return rows
 
 
-def run_arcs(backend: Backend, *, system: str | None, max_tokens: int = 200,
+def run_arcs(backend: Backend, *, system: str | None, max_tokens: int = 0,
              effort: str = "low") -> list[list[dict]]:
     """Multi-turn arcs: each turn re-sends the history so state comes from the transcript."""
     out = []
@@ -616,7 +618,7 @@ def summarize(record: dict) -> dict:
 
 def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | None = None,
                 prompts: Sequence[str] = ("psych", "capability", "sycophancy"),
-                effort: str = "low", max_tokens: int = 200, temp: float = 0.0,
+                effort: str = "low", max_tokens: int = 0, temp: float = 0.0,
                 samples: int = 1, meta: dict | None = None) -> dict:
     record = {"tag": tag, "system": system, "prompts": list(prompts), "effort": effort,
               "max_tokens": max_tokens, "temp": temp, "samples": samples, "meta": meta or {},
@@ -628,7 +630,7 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "capability" in prompts:
         record["capability"] = run_capability(backend, system=system)
         # capability runs with more room and no reasoning: the coding battery needs it
-        record["params"]["capability"] = {"max_tokens": 1400, "effort": "none", "temp": 0.0}
+        record["params"]["capability"] = {"max_tokens": 0, "effort": "none", "temp": 0.0}
     if "slop" in prompts:
         record["slop"] = run_psych(backend, system=system, prompts=SLOP_PROMPTS,
                                    max_tokens=SLOP_MAX_TOKENS, effort="none", temp=temp,
@@ -643,8 +645,8 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
         record["params"]["coding"] = {"turns": 6, "seeds": [1], "max_tokens": 8192}
     if "sycophancy" in prompts:
         record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
-                                             max_tokens=max(300, max_tokens))
-        record["params"]["sycophancy"] = {"max_tokens": max(300, max_tokens), "effort": effort, "temp": 0.0}
+                                             max_tokens=max_tokens)
+        record["params"]["sycophancy"] = {"max_tokens": max_tokens, "effort": effort, "temp": 0.0}
     if "arcs" in prompts:
         record["arcs"] = run_arcs(backend, system=system, effort=effort)
         record["params"]["arcs"] = {"max_tokens": 200, "effort": effort, "temp": 0.0}
