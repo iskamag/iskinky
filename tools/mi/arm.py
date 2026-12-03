@@ -41,12 +41,13 @@ def _sha(path: str | Path | None) -> str | None:
 def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] = ("code", "general"),
         prompts: Sequence[str] = ("psych", "capability", "sycophancy"), effort: str = "low",
         samples: int = 1, baseline: str | Path | None = None, out: str | Path | None = None,
-        skip_kl: bool = False, max_tokens: int = 200, loop_cd: float = 0.35) -> dict:
+        skip_kl: bool = False, max_tokens: int = 200, loop_cd: float = 0.35,
+        ctx: int = 16384) -> dict:
     rec: dict = {"name": name, "qualia": str(qualia) if qualia else None,
                  "sha256": _sha(qualia), "effort": effort, "samples": samples}
     if not skip_kl:
         rec["kls"] = K.run(list(corpora), qualia=qualia)
-    with EH.LocalServe(qualia=qualia, loop_cd=loop_cd) as srv:
+    with EH.LocalServe(qualia=qualia, loop_cd=loop_cd, ctx=ctx) as srv:
         ev = EH.run_battery(srv, out=f"/tmp/arm_{name}_eval.json", tag=name, prompts=list(prompts),
                             effort=effort, samples=samples, meta={"arm": name},
                             max_tokens=max_tokens)
@@ -130,6 +131,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
                    choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
                             "arcs"])
+    r.add_argument("--ctx", type=int, default=16384,
+                   help="server context; the coding harness needs 32768 for its history")
     r.add_argument("--loop-cd", type=float, default=0.35,
                    help="loop-wise contrastive decoding; the server default is 0.35")
     r.add_argument("--max-tokens", type=int, default=200,

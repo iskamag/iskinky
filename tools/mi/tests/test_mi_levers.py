@@ -122,6 +122,7 @@ class _Backend:
             thinking = ""
             text = self.text
             usage = {"completion_tokens_details": {"reasoning_tokens": 0}}
+            finish_reason = "length"
         return [R() for _ in msgs]
 
 
@@ -133,6 +134,9 @@ class BatteryWiringTest(unittest.TestCase):
             self.assertEqual(len(rec["slop"]), len(EH.SLOP_PROMPTS))
             self.assertEqual(rec["params"]["slop"]["effort"], "none")
             self.assertLessEqual(set(EH.METRIC_KEYS), set(rec["summary"]["slop"]))
+            # a capped battery must say so instead of quietly rewarding the shorter arm
+            self.assertEqual(rec["summary"]["slop"]["truncated"], float(len(EH.SLOP_PROMPTS)))
+            self.assertEqual(rec["summary"]["codebench"]["truncated"], 12)
             self.assertGreater(rec["summary"]["slop"]["slop"], 0.0)
             self.assertEqual(rec["summary"]["codebench"]["passed"], 0)
             self.assertEqual(rec["summary"]["codebench"]["n"], 12)

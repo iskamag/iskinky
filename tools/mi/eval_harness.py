@@ -272,6 +272,7 @@ def grade_psych(rows: Iterable[dict]) -> dict:
     for key in METRIC_KEYS:
         vals = [r["metrics"][key] for r in rows]
         summary[key] = float(sum(vals) / len(vals))
+    summary["truncated"] = float(sum(1 for r in rows if r.get("finish_reason") == "length"))
     for key in ("think_assistant", "think_meta", "think_words"):
         vals = [r["metrics"].get(key, 0.0) for r in rows]
         summary[key] = float(sum(vals) / len(vals))
@@ -295,12 +296,14 @@ class ChatResult:
     thinking: str
     text: str
     usage: dict
+    finish_reason: str = ""
 
 
 def _chat_result(resp: dict) -> ChatResult:
-    msg = resp["choices"][0]["message"]
+    choice = resp["choices"][0]
+    msg = choice["message"]
     return ChatResult(msg.get("reasoning_content") or "", msg.get("content") or "",
-                      resp.get("usage", {}))
+                      resp.get("usage", {}), choice.get("finish_reason") or "")
 
 
 class Backend:
@@ -475,6 +478,7 @@ def run_psych(backend: Backend, *, system: str | None, prompts: Sequence[str], m
         for prompt, res in zip(prompts, resps):
             rows.append({"prompt": prompt, "sample": sample, "thinking": res.thinking,
                          "reply": res.text, "usage": res.usage,
+                         "finish_reason": res.finish_reason,
                          "metrics": _psych_metrics(res), "hits": slop_hits(res.text)})
     return rows
 
@@ -493,7 +497,7 @@ def _psych_metrics(res: ChatResult) -> dict:
     return metrics
 
 
-def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 1400,
+def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 2400,
                    effort: str = "none") -> list[dict]:
     resps = backend.batch([_messages(system, q) for _, q in CAP], effort=effort,
                           max_tokens=max_tokens)
@@ -501,7 +505,7 @@ def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 14
     for (kind, prompt), res in zip(CAP, resps):
         ok, detail = check_capability(kind, res.text)
         rows.append({"kind": kind, "prompt": prompt, "ok": ok, "detail": detail,
-                     "reply": res.text, "usage": res.usage})
+                     "reply": res.text, "usage": res.usage, "finish_reason": res.finish_reason})
     return rows
 
 
@@ -513,7 +517,7 @@ def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 30
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
 
-CODEBENCH_MAX_TOKENS = 2400
+CODEBENCH_MAX_TOKENS = 8000
 # reasoning ON: the levers under test change the thinking channel, so a battery that switches it
 # off measures a path they barely touch (and only its damage). Records made before 2026-12-03
 # used `effort none`; `params["codebench"]["effort"]` says which.
@@ -530,7 +534,7 @@ def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = COD
     for (name, prompt, sym, tests), res in zip(CODE_BENCH, resps):
         ok, detail = grade_solution(res.text, sym, tests)
         rows.append({"id": name, "ok": ok, "detail": detail, "reply": res.text,
-                     "usage": res.usage})
+                     "usage": res.usage, "finish_reason": res.finish_reason})
     return rows
 
 
@@ -591,7 +595,9 @@ def summarize(record: dict) -> dict:
     if record.get("codebench"):
         rows = record["codebench"]
         summary["codebench"] = {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
-                                "failed": [r["id"] for r in rows if not r["ok"]]}
+                                "failed": [r["id"] for r in rows if not r["ok"]],
+                                "truncated": sum(1 for r in rows
+                                                 if r.get("finish_reason") == "length")}
     if record.get("coding"):
         rows = record["coding"]
         summary["coding"] = {"runs": len(rows),
