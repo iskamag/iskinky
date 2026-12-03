@@ -1,0 +1,192 @@
+# Shared K/V: one protocol
+
+Status: `src/shared_kv.rs` implements spans, mounts, publishing and the attach rule; serving and the
+swarm use it. Splice, snapshots and the persistence layer are specified here, not implemented (§10).
+
+## 1. Law
+
+A stream computes exactly the range of its token sequence that nothing can supply. Everything else
+is mapped.
+
+Prefix reuse, chunk stitching, `.ikv` cartridges, peer contexts, swarms and "continue where I left
+off" are instances of this law. They differ in who can supply a range and where the pages were
+produced. They do not differ in how a stream consumes them.
+
+## 2. Objects
+
+**Span.** The K/V of a page-aligned token range. It consists of:
+
+- the tokens of the range. They are the identity, because the K/V of a range is a function of the
+  tokens of that range. They are also the cache key.
+- the pages that hold the rows. Storage (VRAM, host RAM, disk) is a tier of the span, not a kind of
+  span. Several streams can map the same pages; the page allocator counts references.
+- optionally a **seam**: the sliding-window tail (at most `EXT` = 1024 tokens) and the 3-tap conv
+  state after the last token of the range.
+
+**Mount.** One span mapped into a stream at a page-aligned position, one or more times (`gain`).
+
+A stream is an assembly: `[span][span]…[own tokens]`.
+
+## 3. Operations
+
+```
+resolve(stream_tokens)      -> spans it can map, and the gaps it must compute
+mount(stream, span, at)     -> page-table write + refcount; zero pages allocated
+publish(stream, range)      -> a span; the pages are pinned (or copied) and outlive the stream
+```
+
+`resolve` has one answer per existing mechanism:
+
+| mechanism | its span |
+|---|---|
+| prefix cache hit | starts at 0, reaches an entry's end, carries a seam |
+| chunk stitching | several spans at arbitrary offsets |
+| `.ikv` cartridge | tier is disk |
+| peer context, swarm bus | produced by a different stream's token range |
+| next turn of a conversation | produced by this stream one turn ago |
+| `Zero` / `Header` control | rows are synthetic (see §6) |
+
+## 4. The attach rule
+
+A span contains no position, so a mount can go anywhere page-aligned:
+
+| part | why it is position-free | cost of a mount |
+|---|---|---|
+| full pages | NoPE: the reader derives `d = pos - p` from the logical page | refcount + table write |
+| window tail | the rows are position-free; only the table mapping is rebased (`dst_p0 + k`) | ≤ `SWA_PAGES-1` entries |
+| conv seam | a 2-token dependency, so it can be replayed instead of carried (`warm0 = cur-3`) | 4-token replay, or one `CS_SEQ * 4` write |
+
+`.ikv` v2 is the proof for the first two: it stores window pages with their logical pages, pastes them
+at a rebased offset, and bounds the replay with `nope_replay_start` — pages more than `EXT` behind the
+frontier are never read again. The same file is the proof for the third: it either carries the seam or
+replays the warm-up.
+
+Therefore a span is **fully visible at any page-aligned offset**, and the 3.66 MiB seam snapshot is a
+policy choice, not a requirement. It pays off only when the same span is mounted at a frontier
+repeatedly; otherwise a 4-token replay is cheaper.
+
+The reader must not write inside a mounted range. Mounts are page-aligned and below the reader's own
+tokens, so write-on-copy (`k_page_copy` on a shared tail page) can only touch the reader's own page.
+
+## 5. Accounting law
+
+A request is charged for its gaps, not for its length:
+
+```
+demand = Σ gap_pages           (sliding-window and full-attention counted separately)
+```
+
+`prompt.len()` is not a demand. Any admission path that uses it charges the request for pages it will
+map. Such a path will either reject requests that fit, or evict cache entries to make room for pages
+that are never allocated.
+
+## 6. Identity, and the control lane
+
+Real content is identified by its token span. A control span carries a token vector for layout and
+accounting, and its rows are synthetic:
+
+- `Zero`: the span's own zero-filled pages. It must not map another span's rows, including through
+  the window, or the control measures content it claims to exclude.
+- `Header`: the first full page real, the rest zero.
+
+A content index must therefore not return a control span for a token lookup: keep it out of the
+index, or key it `(tokens, lane)` with `lane ∈ {real, zero, header}`.
+
+## 7. Splice: the one primitive
+
+```
+splice(base, at, parts) -> snapshot'        part = Inline{tokens} | Span{id, gain}
+```
+
+`Inline` is computed, `Span` is mapped. Everything else is sugar:
+
+```
+append(s, toks)          = splice(s, len(s), [Inline toks])
+insert span b into a @p  = splice(a, p, [Span b])
+"edit token p"           = splice(s, p, [Inline new])
+```
+
+`delete` does not exist as an operation: an edit truncates at `at`, because the rows after it were
+computed from the token that changed. Keeping a suffix across an edit is an O(tail) operation and the
+API must not pretend otherwise.
+
+An edit is page-granular: the page containing `at` is copied on write, everything after it is
+discarded, and the new parts are computed. Content addressing makes a converging edit free.
+
+## 8. Ownership: identity and residency are separate
+
+**Identity (lease).** `create` returns a lease. While it lives the id is valid and `splice/append/
+generate` succeed. Refcount = leases + attachments + children. A child does not keep a parent handle
+alive: handles form a provenance DAG, lifetime is per snapshot.
+
+**Residency (tier).** Under pool pressure the pages demote and the lease is unchanged:
+
+| pressure | pages | next mount pays |
+|---|---|---|
+| none | VRAM | 0 |
+| VRAM tight | host RAM (`CacheTier::Host`) | ~1-2 ms promotion |
+| host tight | `.ikv` chunk on disk | disk read |
+
+The failure mode of pressure is latency, never silent recompute. `GET /kv/{id}` reports residency,
+leases, attached and children so a harness can see pressure without inferring it from latency.
+
+Implicit pins alone are not enough: the base prompt would compete with every other tenant for VRAM and
+"a turn costs only the delta" would become load-dependent. Fully pinned leases are not enough either:
+one client starves the pool. Demote first, refuse only when host and disk are exhausted.
+
+## 9. Persistence: identity, never residency
+
+Persist, per snapshot:
+
+```
+{id, parent, tokens,                       # tokens, never text (tokenizer drift)
+ fingerprint: weights + quantisation + qualia + rope + EXT,
+ start: {bos_sink, pos0_valid},             # a sink changes the rows at position 0
+ embd: [{pos, vectors}] | {pos, image_ref, encoder_fp},   # not derivable from tokens
+ policy: {sampler, rng_state, thinking_budget, effort},   # a resumed mid-thinking turn
+ ttl, lease, pages_hash}
+```
+
+Never persist page tables, pool geometry or kernel flags: they are derived and version-fragile. That
+is why `.ikv` fingerprints its header.
+
+Restoration is **verify or refuse**, never best effort:
+
+1. re-derive from tokens,
+2. compare the derived page set against `pages_hash`,
+3. equal -> exact; different -> mark the snapshot `rebuilt`, or refuse.
+
+A restore costs one prefill of the whole sequence, because full-attention rows depend on the whole
+prefix. That is the price of not persisting pages; bit-exact resume is a level you buy by persisting
+them (`.ikv` per snapshot, or a resident lease).
+
+Restore can fail. It must not fail silently: changed fingerprint (weights, quantisation, qualia), a
+different start-of-stream convention, a non-token input (vision), a sequence longer than the new
+`max_ctx` (refuse, never truncate), or a torn log record.
+
+## 10. What is not generalized yet
+
+1. Contexts are always prepended (`at = 0`). `mount` takes any page-aligned `at`; the serving path
+   does not use it.
+2. There is no snapshot layer: `SharedKv` holds published spans and the `ChunkCache` holds its own
+   LRU. Both can supply a span, but no single object owns "this sequence, this lifetime".
+3. The seam is captured per span, not per frontier policy (see §4).
+4. `splice` does not exist as an API; the serving request declares contexts, not parts.
+
+## 11. Validation
+
+`tests/shared_kv.rs` (GPU): a mount maps the publisher's pages and allocates none; the mapped page id
+equals the publisher's; near maps the window, far does not; a `Zero` span owns no real row; TTL frees
+only unattached spans; a refused release does not poison a span.
+
+`tests/shared_kv_serve.rs` (GPU): 32 tokens mounted + 29 prefilled = 61 prompt tokens, 32 cached; two
+contexts on one turn; live full pages unchanged. Second turn of a session: 111 prompt tokens, 99
+cached, 12 prefilled — the whole 64-token context and the whole transcript are reused, and only the
+new question (plus the last sampled token, which was never an input) is computed.
+
+`tests/swarm_core.rs` (GPU, unchanged from the pre-`SharedKv` gates): `share ≡ copy` byte-identical
+over 200058 logits; translation invariance at `p0 = 64` without a manual conv-state restore; a 36-page
+near span maps 32 window pages.
+
+`tools/shared_kv_http_smoke.sh`: publish, list, mount on a chat turn, `gain = 2`, release, stats, and a
+clean 400 for an unknown span.

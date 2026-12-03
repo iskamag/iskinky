@@ -87,3 +87,66 @@ fn publish_mount_release_through_the_scheduler() {
     assert_eq!(live, live0, "context pages leaked: {live0} -> {live}");
     println!("[shared_kv_serve] live full pages {live0} -> {live}");
 }
+
+/// The second turn of a session must not recompute the first turn: the mounted context and the
+/// transcript so far are one cached span (the mounted pages are pinned by reference, not copied), so
+/// the prefill covers only the new question.
+#[test]
+#[ignore]
+fn second_turn_reuses_the_mounted_prefix() {
+    let eng = Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: 2048, streams: 4, page_budget: Some(PageBudget::from_env()), ..Default::default()
+    });
+    let tk = Tokenizer::load(&eng.g);
+    let mut srv = PagedBatchEngine::new(&eng, 4);
+    srv.set_prefix_sharing(true);
+
+    let passage = tk.encode(
+        "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, stopping \
+         only at the salt marsh and the old ferry pier, where the guard hands the mail to the \
+         ferryman and the ferryman signs for it in a book that lives in a tin box under the bench.", true);
+    let (id, notice) = srv.publish_context(&passage, "rail", "night timetable", 0, "real").expect("publish");
+    let bus_len = srv.shared_list().into_iter().find(|c| c.id == id).expect("listed").tokens;
+
+    let q1 = tk.encode("What time does the train reach the coast?", true);
+    let mut turn1: Vec<u32> = tk.encode(&notice, true);
+    turn1.extend_from_slice(&q1);
+
+    let before = srv.stats();
+    let rid = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1)],
+                                   ..ServeReq::greedy(turn1.clone(), 8, None) }).expect("admit turn 1");
+    let out1 = srv.run().into_iter().find(|o| o.id == rid).expect("turn 1 outcome");
+    let st1 = srv.stats();
+    assert_eq!(st1.prompt_tokens - before.prompt_tokens, bus_len + turn1.len(),
+               "turn 1 prefills its prompt after the mounted context");
+
+    // turn 2 continues the exact token sequence turn 1 ended with. The last generated token was
+    // sampled, never fed as input, so it is not in the captured span — the client resends it.
+    let mut turn2 = turn1.clone();
+    turn2.extend_from_slice(&out1.tokens);
+    let transcript = turn2.len();
+    let q2 = tk.encode("And when does it stop at the ferry pier?", true);
+    turn2.extend_from_slice(&q2);
+
+    let rid2 = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1)],
+                                    ..ServeReq::greedy(turn2.clone(), 8, None) }).expect("admit turn 2");
+    let out2 = srv.run().into_iter().find(|o| o.id == rid2).expect("turn 2 outcome");
+    let st2 = srv.stats();
+    let prefilled = st2.prompt_tokens - st1.prompt_tokens;
+    let cached = st2.cached_prefix_tokens - st1.cached_prefix_tokens;
+    println!("[shared_kv_serve] turn 2: {} prompt tokens, {cached} cached, {prefilled} prefilled",
+             bus_len + transcript + q2.len());
+    assert_eq!(cached + prefilled, bus_len + transcript + q2.len(),
+               "every prompt token is either cached or prefetched exactly once");
+    // the whole context and the whole transcript are reused; only the new question (and the last
+    // generated token, which was never an input) is computed
+    assert!(cached >= bus_len + transcript - 1, "turn 2 cached {cached} < context {bus_len} + transcript {transcript}");
+    assert!(prefilled <= q2.len() + 1, "turn 2 recomputed {prefilled} tokens for a {}-token question", q2.len());
+    assert!(!out2.tokens.is_empty());
+    assert_eq!(srv.peer_stats().attached_ctx, 0);
+
+    // the reused span must not have copied the mounted rows: the reader's pages are still the bus's
+    srv.release_peer(id).expect("release");
+    assert_eq!(srv.peer_stats().live, 0);
+    println!("[shared_kv_serve] turn 2 reused the mounted prefix without recomputing it");
+}

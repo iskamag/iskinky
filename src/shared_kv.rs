@@ -231,8 +231,12 @@ impl SharedKv {
     }
 
     /// Publish `tokens` (the exact token vector of `start..end` in `src`) as a context.
+    ///
+    /// `seam` captures the conv state after the last token (3.66 MiB). Only a mount that ends at a
+    /// reader's frontier can install it, so a span that is only ever read — a far/control arm, or
+    /// every agent but the last of a concatenation — should pass `false`.
     pub fn publish(&mut self, eng: &Engine, src: usize, tokens: &[u32], start: usize, end: usize,
-                   sender: &str, summary: &str, ttl: u64, kind: Publish) -> Result<CtxId, KvError> {
+                   sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool) -> Result<CtxId, KvError> {
         let mut deny = |e: KvError| { self.stats.denied += 1; e };
         if end <= start { return Err(deny(KvError::EmptyRange)); }
         if start % KV_BLK != 0 { return Err(deny(KvError::Misaligned { what: "context start", value: start })); }
@@ -271,7 +275,7 @@ impl SharedKv {
                 }
             }
             drop(pg);
-            cs = eng.snapshot_stream_cs(src);
+            if seam { cs = eng.snapshot_stream_cs(src); }
         }
 
         // own the pages before the source stream can move on
@@ -320,7 +324,9 @@ impl SharedKv {
                     eng.write_page_all_slots_raw(0, dst, &zeros);
                     out_swa.push((lp, dst));
                 }
-                (out_full, out_swa, vec![0u8; cs.len()])
+                // a control owns a content-free seam of the same width when one was requested
+                let n = if seam { crate::engine::CS_SEQ * 4 } else { 0 };
+                (out_full, out_swa, vec![0u8; n])
             }
         };
 

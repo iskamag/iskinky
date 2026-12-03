@@ -580,7 +580,7 @@ impl<'a> PagedBatchEngine<'a> {
             Some(p) => p,
             None => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {mode}")); }
         };
-        let res = self.shared.publish(self.eng, slot, t, 0, t.len(), sender, summary, ttl, pm)
+        let res = self.shared.publish(self.eng, slot, t, 0, t.len(), sender, summary, ttl, pm, true)
             .map_err(|e| e.to_string());
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
@@ -591,6 +591,13 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Pages a request's contexts will supply (full pages x gain, and the window pages a near
     /// mount maps), so admission charges the request only for what it will actually compute.
+    /// Token length of everything the request mounts (its contexts' own tokens, `gain` copies).
+    fn mounted_len(&self, ctxs: &[crate::serve::CtxAttach]) -> usize {
+        let mut n = 0;
+        for c in ctxs { if let Some(e) = self.shared.get(c.id) { n += e.tokens.len() * c.gain; } }
+        n
+    }
+
     fn context_demand(&self, ctxs: &[crate::serve::CtxAttach]) -> (usize, usize) {
         let (mut swa, mut full) = (0usize, 0usize);
         for c in ctxs {
@@ -607,8 +614,22 @@ impl<'a> PagedBatchEngine<'a> {
     /// the reader's window reads the contexts' own tails (near aperture), so no layer execution sees
     /// a hole and nothing is re-prefilled. A context that closed between admission and this point
     /// retires the request cleanly instead of taking the GPU thread down with it.
-    pub(super) fn admit_peer_bus(&mut self, mut q: QueuedReq, slot: usize, ev: &mut StepEvent) {
+    pub(super) fn admit_peer_bus(&mut self, mut q: QueuedReq, slot: usize, cd_bits: u32, cd_pass: usize,
+                                ev: &mut StepEvent) {
         let ctxs = std::mem::take(&mut q.req.contexts);
+        let bus_len = self.mounted_len(&ctxs);
+        // The previous turn's span already holds these very pages (capture pins whatever the stream
+        // mapped). Reuse it instead of mounting: same rows, one attachment, and the reader's own tail
+        // is not prefilled again.
+        if self.prefix_sharing && bus_len > 0 {
+            if let Some((on_host, id, exact)) = self.chunk_cache.find_prefix_any_tier(q.cache_keys(), cd_bits, cd_pass) {
+                if self.chunk_cache.get(id).is_some_and(|e| e.tokens.len() >= bus_len) {
+                    let id = if on_host { self.chunk_cache.promote_host_prefix(self.eng, id) } else { id };
+                    self.attach_cached_prefix(q, slot, id, exact, ev);
+                    return;
+                }
+            }
+        }
         let mut mounts = Vec::with_capacity(ctxs.len());
         let mut at = 0usize;
         for c in &ctxs {
@@ -623,7 +644,7 @@ impl<'a> PagedBatchEngine<'a> {
             at += m.len;
             mounts.push(m);
         }
-        let bus_len = at;
+        assert_eq!(at, bus_len, "mount length disagrees with the request's context length");
         self.eng.set_tokens_on(slot, bus_len, &q.req.prompt[bus_len..]);
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         // the context supplied these tokens: they are read from shared pages, never prefilled
@@ -1238,9 +1259,15 @@ impl<'a> PagedBatchEngine<'a> {
             // A request that mounts contexts is resolved by the mount alone: its prompt begins with
             // rows it already shares, so prefix/span reuse would plan the same pages twice.
             let has_ctx = !head.req.contexts.is_empty();
-            let pm_any = if self.prefix_sharing && !keys.is_empty() && !has_ctx {
+            let bus_len = if has_ctx { self.mounted_len(&head.req.contexts) } else { 0 };
+            let pm_any = if self.prefix_sharing && !keys.is_empty() {
                 self.chunk_cache.find_prefix_any_tier(keys, cd_bits, cd_pass)
             } else { None };
+            // A cached span that covers the whole mounted prefix is the same pages: it replaces the
+            // mount, and charging both would count the context twice.
+            let pm_any = if has_ctx {
+                pm_any.filter(|&(_, id, _)| self.chunk_cache.get(id).is_some_and(|e| e.tokens.len() >= bus_len))
+            } else { pm_any };
             let pm_gpu = pm_any.and_then(|(on_host, id, exact)| if !on_host { Some((id, exact)) } else { None });
             let cm = if pm_any.is_none() && self.chunk_reuse && !has_ctx {
                 self.chunk_cache.match_nope_chunks(keys)
@@ -1270,11 +1297,11 @@ impl<'a> PagedBatchEngine<'a> {
                 (0, 0, cow)
             };
 
-            // A mounted context reads pages that already exist: they are neither allocated nor
-            // prefilled, so they come off the demand instead of onto it.
-            let (ctx_swa, ctx_full) = self.context_demand(&head.req.contexts);
-            shared_swa += ctx_swa;
-            shared_full += ctx_full;
+            if has_ctx && pm_any.is_none() {
+                let (swa, full) = self.context_demand(&head.req.contexts);
+                shared_swa += swa;
+                shared_full += full;
+            }
 
             // Extra transient headroom:
             // - Host seam + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
@@ -1381,7 +1408,7 @@ impl<'a> PagedBatchEngine<'a> {
                 self.eng.set_embd_overrides(slot, &q.embd_overrides);
             }
             if !q.req.contexts.is_empty() {
-                self.admit_peer_bus(q, slot, ev);
+                self.admit_peer_bus(q, slot, cd_bits, cd_pass, ev);
                 self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
                 continue;
             }

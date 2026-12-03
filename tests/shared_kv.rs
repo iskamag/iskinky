@@ -68,7 +68,7 @@ fn mount_and_lifecycle() {
     let (live0, _) = live_pages(&eng);
 
     let mut kv = SharedKv::new();
-    let id = kv.publish(&eng, 0, passage, 0, aligned, "keeper", "the daily boat count", 0, Publish::Share)
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "keeper", "the daily boat count", 0, Publish::Share, true)
         .expect("publish");
     let ctx = kv.get(id).unwrap().clone();
     assert_eq!(ctx.tokens, passage, "the context carries the tokens its rows were computed from");
@@ -165,8 +165,8 @@ fn zero_control_owns_zero_rows() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    let real = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Share).expect("publish real");
-    let zero = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Zero).expect("publish zero");
+    let real = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Share, true).expect("publish real");
+    let zero = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
     let (r, z) = (kv.get(real).unwrap().clone(), kv.get(zero).unwrap().clone());
 
     assert_eq!(z.tokens, r.tokens, "a control keeps the same token vector and page layout");
@@ -201,8 +201,8 @@ fn ttl_frees_only_unattached() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    let a = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share).expect("publish a");
-    let b = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share).expect("publish b");
+    let a = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share, false).expect("publish a");
+    let b = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share, false).expect("publish b");
     let m = kv.attach(&eng, 1, b, 0, 1, Aperture::Far).expect("attach b");
 
     let now = u64::MAX;
