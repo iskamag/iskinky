@@ -29,6 +29,10 @@ commands:
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
   gate              run the 4-prompt quality gate against ref/ baselines
+  swarm-fit         fit the latent-step projection W_a from the GGUF (--out PATH [--rho R] [--threads N])
+  swarm-rollout     one agent's latent rollout, all three injection arms (--wa PATH -p TEXT --steps N)
+  swarm             N-agent latent swarm + bus + summarizer (--agents N --steps N --wa PATH --aperture near|far)
+  swarm-gain        bus page-duplication sweep R=1,2,4 (same flags as swarm)
 
 options:
   -m, --model PATH  GGUF file (default: /models/Inkling-2-Mini-AD-IQ4_XS.gguf)
@@ -108,6 +112,9 @@ struct Opts {
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
+    swarm_agents: usize, swarm_steps: usize, swarm_inject: String, swarm_aperture: String,
+    swarm_k: usize, swarm_gain: usize, wa_path: String, swarm_control: bool,
+    swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -127,7 +134,10 @@ fn parse() -> (String, Opts) {
                        min_tokens: 33, min_chars: 64,
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
-                       chunk_reuse: None, host_cache_mib: None, prefill_fast: false };
+                       chunk_reuse: None, host_cache_mib: None, prefill_fast: false,
+                       swarm_agents: 4, swarm_steps: 32, swarm_inject: String::new(), swarm_aperture: "near".into(),
+                       swarm_k: 0, swarm_gain: 1, wa_path: String::new(), swarm_control: false,
+                       swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0 };
     let mut kv_explicit = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -217,6 +227,18 @@ fn parse() -> (String, Opts) {
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
+            "--agents" => o.swarm_agents = v().parse().expect("agents"),
+            "--steps" => o.swarm_steps = v().parse().expect("steps"),
+            "--inject" => o.swarm_inject = v(),
+            "--aperture" => o.swarm_aperture = v(),
+            "--novelty-k" => o.swarm_k = v().parse().expect("novelty-k"),
+            "--gain" => o.swarm_gain = v().parse().expect("gain"),
+            "--wa" => o.wa_path = v(),
+            "--control" => o.swarm_control = true,
+            "--threads" => o.swarm_threads = v().parse().expect("threads"),
+            "--rho" => o.swarm_rho = v().parse().expect("rho"),
+            "--vocab" => o.swarm_vocab = v().parse().expect("vocab"),
+            "--holdout" => o.swarm_holdout = v().parse().expect("holdout"),
             "-h" | "--help" => { println!("{USAGE}"); std::process::exit(0) }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
@@ -1108,6 +1130,10 @@ fn steer(o: &Opts) {
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
         base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
         bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
+        swarm_agents: o.swarm_agents, swarm_steps: o.swarm_steps, swarm_inject: o.swarm_inject.clone(),
+        swarm_aperture: o.swarm_aperture.clone(), swarm_k: o.swarm_k, swarm_gain: o.swarm_gain,
+        wa_path: o.wa_path.clone(), swarm_control: o.swarm_control, swarm_threads: o.swarm_threads,
+        swarm_rho: o.swarm_rho, swarm_vocab: o.swarm_vocab, swarm_holdout: o.swarm_holdout,
     };
     if !o2.temp_set { o2.temp = 0.0; }
     run(&o2);
@@ -1591,8 +1617,310 @@ fn main() {
         "serve-paged" => run_serve_paged_cli(&o),
         "pack-ikv" => run_pack_ikv(&o),
         "inspect-ikv" => run_inspect_ikv(&o),
+        "swarm-fit" => { run_swarm_fit(&o); }
+        "swarm-rollout" => { run_swarm_rollout(&o); }
+        "swarm" => { run_swarm(&o); }
+        "swarm-gain" => { run_swarm_gain(&o); }
         _ => println!("{USAGE}"),
     }
+}
+
+
+// ======================================================================== latent agent swarms
+
+fn swarm_load(o: &Opts, streams: usize) -> Engine {
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
+    Engine::load_with_opts(&o.model, LoadOpts {
+        max_ctx: o.ctx,
+        kv8,
+        kv4,
+        streams,
+        page_budget: Some(PageBudget::from_env()),
+        ..Default::default()
+    })
+}
+
+fn swarm_inject(o: &Opts) -> inkling::swarm::Inject {
+    if o.swarm_inject.is_empty() { return inkling::swarm::Inject::NormTok; }
+    inkling::swarm::Inject::parse(&o.swarm_inject)
+        .unwrap_or_else(|| { eprintln!("unknown --inject '{}' (norm|hidden|raw)", o.swarm_inject); std::process::exit(2) })
+}
+
+fn swarm_aperture(o: &Opts) -> inkling::swarm::Aperture {
+    inkling::swarm::Aperture::parse(&o.swarm_aperture)
+        .unwrap_or_else(|| { eprintln!("unknown --aperture '{}' (near|far)", o.swarm_aperture); std::process::exit(2) })
+}
+
+fn swarm_wa(o: &Opts) -> Option<inkling::swarm::Wa> {
+    if o.wa_path.is_empty() { return None; }
+    Some(inkling::swarm::Wa::load(std::path::Path::new(&o.wa_path))
+        .unwrap_or_else(|e| { eprintln!("load W_a {}: {e}", o.wa_path); std::process::exit(1) }))
+}
+
+fn swarm_pad_token(g: &inkling::gguf::Gguf) -> u32 {
+    g.kv.get("tokenizer.ggml.padding_token_id")
+        .map(|v| match v { inkling::gguf::Value::U(u) => *u as u32, _ => 0 })
+        .unwrap_or(0)
+}
+
+fn swarm_cfg(o: &Opts, n: usize) -> inkling::swarm::SwarmCfg {
+    inkling::swarm::SwarmCfg {
+        agents: n, steps: o.swarm_steps, page_align: true, pad_token: 0,
+        aperture: swarm_aperture(o), inject: swarm_inject(o), novelty_k: o.swarm_k,
+        gain: o.swarm_gain, publish: inkling::swarm::Publish::Share,
+    }
+}
+
+fn run_swarm_fit(o: &Opts) {
+    let g = inkling::gguf::Gguf::open(&o.model).expect("open gguf");
+    let vocab = if o.swarm_vocab > 0 { o.swarm_vocab } else { g.u("inkling2_loop.vocab_size_unpadded") as usize };
+    let tin = g.tensor("token_embd.weight");
+    let tout = g.tensor("output.weight");
+    println!("[swarm-fit] W_in {} {:?}, W_out {} {:?}, {vocab} rows, rho_rel {}, threads {}, holdout {}",
+             tin.name, tin.ne, tout.name, tout.ne, o.swarm_rho, o.swarm_threads, o.swarm_holdout);
+    let d = tin.ne[0] as usize;
+    let t0 = std::time::Instant::now();
+    let win = inkling::swarm::fit::dequant_rows(&g, tin, vocab);
+    let wout = inkling::swarm::fit::dequant_rows(&g, tout, vocab);
+    println!("[swarm-fit] dequantized {} rows per matrix in {:.1}s", vocab, t0.elapsed().as_secs_f64());
+    // optional held-out rows: fit on v % holdout != 0, report on v % holdout == 0
+    let held: Vec<usize> = if o.swarm_holdout > 1 { (0..vocab).step_by(o.swarm_holdout).collect() } else { (0..vocab.min(16)).collect() };
+    let (win_fit, wout_fit, n_fit) = if o.swarm_holdout > 1 {
+        let keep: Vec<usize> = (0..vocab).filter(|v| v % o.swarm_holdout != 0).collect();
+        let mut wf = Vec::with_capacity(keep.len() * d);
+        let mut of = Vec::with_capacity(keep.len() * d);
+        for &v in &keep { wf.extend_from_slice(&win[v * d..(v + 1) * d]); of.extend_from_slice(&wout[v * d..(v + 1) * d]); }
+        (wf, of, keep.len())
+    } else { (win.clone(), wout.clone(), vocab) };
+    let t1 = std::time::Instant::now();
+    let wa = inkling::swarm::fit::fit_from_rows(&win_fit, &wout_fit, n_fit, d, o.swarm_rho, o.swarm_threads);
+    println!("[swarm-fit] fitted in {:.1}s: d {}, gamma {:.6}, rho {:.6e}, fit rows {}", t1.elapsed().as_secs_f64(),
+             wa.d, wa.gamma, wa.rho, n_fit);
+    let mut cos: Vec<f32> = held.iter().map(|&v| wa.reproduce_cos(&wout[v * d..(v + 1) * d], &win[v * d..(v + 1) * d])).collect();
+    let mean = cos.iter().sum::<f32>() / cos.len() as f32;
+    cos.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!("[swarm-fit] cos(W_a W_out[v], W_in[v]) on {} rows: mean {:.6}, min {:.6}, p1 {:.6}, max {:.6}",
+             cos.len(), mean, cos[0], cos[cos.len() / 100], cos[cos.len() - 1]);
+    let first: Vec<String> = held.iter().take(8).map(|&v| format!("{:.4}", wa.reproduce_cos(&wout[v * d..(v + 1) * d], &win[v * d..(v + 1) * d]))).collect();
+    println!("[swarm-fit] first 8 held-out cos: {}", first.join(" "));
+    let out = if o.out_path.is_empty() { "wa.bin".to_string() } else { o.out_path.clone() };
+    wa.save(std::path::Path::new(&out)).expect("save W_a");
+    println!("[swarm-fit] wrote {out} ({} MiB)", (24 + wa.w.len() * 4) / (1 << 20));
+}
+
+fn drift(h: &[Vec<f32>]) -> Vec<f32> {
+    (1..h.len()).map(|t| h[t].iter().zip(&h[t - 1]).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()).collect()
+}
+
+fn run_swarm_rollout(o: &Opts) {
+    let eng = swarm_load(o, 1);
+    let tk = Tokenizer::load(&eng.g);
+    let wa = swarm_wa(o);
+    let toks = tk.encode(&o.prompt, true);
+    println!("[rollout] prompt {} tokens, {} latent steps", toks.len(), o.swarm_steps);
+    let arms: Vec<inkling::swarm::Inject> = if o.swarm_inject.is_empty() {
+        vec![inkling::swarm::Inject::NormTok, inkling::swarm::Inject::Hidden, inkling::swarm::Inject::Raw]
+    } else { vec![swarm_inject(o)] };
+    if wa.is_none() && arms.iter().any(|a| *a != inkling::swarm::Inject::Hidden) {
+        eprintln!("[rollout] the norm/raw arms need --wa PATH (run `inkling swarm-fit` first)");
+        std::process::exit(2);
+    }
+    let norm_w = eng.tok_norm_weights();
+    let eps = 1e-6;
+    let mut all: Vec<(inkling::swarm::Inject, inkling::swarm::AgentTrace)> = Vec::new();
+    for &arm in &arms {
+        eng.reset_stream(0);
+        let cfg = inkling::swarm::SwarmCfg { agents: 1, steps: o.swarm_steps, page_align: false, pad_token: 0,
+                                             inject: arm, novelty_k: 0, gain: 1,
+                                             aperture: inkling::swarm::Aperture::Near, publish: inkling::swarm::Publish::Share };
+        let t0 = std::time::Instant::now();
+        let h0 = inkling::swarm::prefill_agents(&eng, std::slice::from_ref(&toks), eng.chunk);
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut tr = inkling::swarm::AgentTrace { stream: 0, prompt_len: toks.len(), n_past: toks.len() + o.swarm_steps,
+                                                   hidden: h0, argmax: Vec::new(), entropy: Vec::new(), probs: Vec::new() };
+        let t1 = std::time::Instant::now();
+        inkling::swarm::run_latent(&eng, std::slice::from_mut(&mut tr), &[toks.len()], wa.as_ref(), &cfg, &norm_w, eps, true);
+        let ms = t1.elapsed().as_secs_f64() * 1e3;
+        let dr = drift(&tr.hidden);
+        println!("[rollout] arm {:<9} prefill {:.0} ms, {} steps in {:.0} ms ({:.1} ms/step)",
+                 arm.label(), prefill_ms, o.swarm_steps, ms, ms / o.swarm_steps as f64);
+        println!("step   drift   entropy  argmax  text");
+        for t in 0..o.swarm_steps {
+            if t < 4 || t + 4 >= o.swarm_steps || t % 8 == 0 {
+                println!("{:4} {:8.4} {:8.4} {:7}  {:?}", t, dr[t], tr.entropy[t], tr.argmax[t],
+                         String::from_utf8_lossy(&tk.decode_bytes(tr.argmax[t])));
+            }
+        }
+        let mean_drift: f32 = dr.iter().sum::<f32>() / dr.len() as f32;
+        let mut distinct = std::collections::BTreeSet::new();
+        for &a in &tr.argmax { distinct.insert(a); }
+        println!("[rollout] arm {:<9} mean drift {:.4}, mean entropy {:.4} (uniform {:.4}), distinct argmax {} of {}",
+                 arm.label(), mean_drift, tr.entropy.iter().sum::<f32>() / tr.entropy.len() as f32,
+                 (eng.n_vocab as f32).ln(), distinct.len(), o.swarm_steps);
+        all.push((arm, tr));
+    }
+    for a in 0..all.len() {
+        for b in a + 1..all.len() {
+            let (pa, pb) = (&all[a].1.probs, &all[b].1.probs);
+            let n = pa.len().min(pb.len());
+            let mean: f32 = (0..n).map(|t| inkling::swarm::kld(&pa[t], &pb[t])).sum::<f32>() / n as f32;
+            let head: f32 = (0..n.min(8)).map(|t| inkling::swarm::kld(&pa[t], &pb[t])).sum::<f32>() / n.min(8) as f32;
+            let tail0 = n.saturating_sub(8);
+            let tail: f32 = (tail0..n).map(|t| inkling::swarm::kld(&pa[t], &pb[t])).sum::<f32>() / (n - tail0).max(1) as f32;
+            println!("[rollout] KLD({} || {}) mean {:.4} first8 {:.4} last8 {:.4}",
+                     all[a].0.label(), all[b].0.label(), mean, head, tail);
+        }
+    }
+}
+
+struct ReaderOut { tokens: Vec<u32>, text: String, logits: Vec<f32>, prefill_ms: f64, decode_ms: f64 }
+
+fn swarm_reader(eng: &Engine, tk: &Tokenizer, reader: usize, instr: &[u32], p0: usize, min_kpos: usize, ntok: usize) -> ReaderOut {
+    let t0 = std::time::Instant::now();
+    inkling::swarm::reader_prefill(eng, reader, instr, p0, min_kpos);
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let logits = eng.logits().to_vec();
+    let pos = p0 + instr.len();
+    let t1 = std::time::Instant::now();
+    let tokens = inkling::swarm::reader_decode(eng, reader, pos, ntok);
+    let decode_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let text: String = tokens.iter().map(|&t| String::from_utf8_lossy(&tk.decode_bytes(t)).into_owned()).collect();
+    ReaderOut { tokens, text, logits, prefill_ms, decode_ms }
+}
+
+fn swarm_focus(i: usize) -> &'static str {
+    const F: [&str; 8] = [
+        "Work it out arithmetically, checking every intermediate value.",
+        "Restate the problem formally, then solve the equations one by one.",
+        "Look for a closed form or invariant before computing.",
+        "Estimate the magnitude first, then compute the exact value.",
+        "Try the smallest cases, then generalise.",
+        "Consider the edge cases and rule them out.",
+        "Search for a known identity that applies here.",
+        "Solve it twice by different routes and compare.",
+    ];
+    F[i % F.len()]
+}
+
+fn run_swarm(o: &Opts) -> Vec<ReaderOut> { run_swarm_inner(o, false) }
+fn run_swarm_gain(o: &Opts) -> Vec<ReaderOut> { run_swarm_inner(o, true) }
+
+fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
+    let n = o.swarm_agents.max(1);
+    let reader = n;
+    let eng = swarm_load(o, n + 1);
+    let tk = Tokenizer::load(&eng.g);
+    let wa = swarm_wa(o);
+    let mut cfg = swarm_cfg(o, n);
+    cfg.pad_token = swarm_pad_token(&eng.g);
+    let arm = cfg.inject;
+    if wa.is_none() && arm != inkling::swarm::Inject::Hidden {
+        eprintln!("[swarm] the {} injection arm needs --wa PATH (`inkling swarm-fit`)", arm.label());
+        std::process::exit(2);
+    }
+    let k = if o.swarm_k == 0 || o.swarm_k >= n { n } else { o.swarm_k };
+    cfg.novelty_k = k;
+    println!("[swarm] {n} agents, {} steps, inject {}, aperture {:?}, novelty keep {k}/{n}, gain {}, ctx {}",
+             o.swarm_steps, arm.label(), cfg.aperture, o.swarm_gain, o.ctx);
+
+    let prompts: Vec<Vec<u32>> = (0..n).map(|i| {
+        inkling::swarm::aligned(&tk.encode(&format!("{}\n\n{}", o.prompt, swarm_focus(i)), true), o.swarm_steps, true, cfg.pad_token)
+    }).collect();
+    let t0 = std::time::Instant::now();
+    let h0 = inkling::swarm::prefill_agents(&eng, &prompts, eng.chunk);
+    let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let prompt_toks: usize = prompts.iter().map(|p| p.len()).sum();
+    let mut traces: Vec<inkling::swarm::AgentTrace> = (0..n).map(|i| inkling::swarm::AgentTrace {
+        stream: i, prompt_len: prompts[i].len(), n_past: prompts[i].len() + o.swarm_steps,
+        hidden: vec![h0[i].clone()], argmax: Vec::new(), entropy: Vec::new(), probs: Vec::new(),
+    }).collect();
+    let plens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+    let norm_w = eng.tok_norm_weights();
+    let t1 = std::time::Instant::now();
+    inkling::swarm::run_latent(&eng, &mut traces, &plens, wa.as_ref(), &cfg, &norm_w, 1e-6, false);
+    let latent_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let steps_total = n * o.swarm_steps;
+    println!("[swarm] agent prefill {} tok in {:.0} ms ({:.1} tok/s); latent {:.0} ms ({:.1} ms/step, {:.2} steps/s)",
+             prompt_toks, prefill_ms, prompt_toks as f64 / (prefill_ms / 1e3).max(1e-9),
+             latent_ms, latent_ms / steps_total as f64, steps_total as f64 / (latent_ms / 1e3).max(1e-9));
+    for a in &traces {
+        println!("[swarm]   agent {}: {} + {} = {} tokens ({} pages), h drift {:.3}",
+                 a.stream, a.prompt_len, o.swarm_steps, a.n_past, a.n_past / 32,
+                 { let d = drift(&a.hidden); d.iter().sum::<f32>() / d.len() as f32 });
+    }
+    let means: Vec<Vec<f32>> = traces.iter().map(|a| a.mean_hidden()).collect();
+    let keep = inkling::swarm::novelty::select(&means, k);
+    let all_idx: Vec<usize> = (0..n).collect();
+    println!("[swarm] novelty keep {:?} (mean pairwise cosine diversity {:.4} vs all {:.4})",
+             keep, inkling::swarm::novelty::diversity(&means, &keep), inkling::swarm::novelty::diversity(&means, &all_idx));
+    {
+        let pg = eng.paged.borrow();
+        if let Some(p) = pg.as_ref() {
+            println!("[swarm] pages: swa live {} free {}; full live {} free {}",
+                     p.swa.pages.live(), p.swa.pages.free_count(), p.full.pages.live(), p.full.pages.free_count());
+        }
+    }
+
+    let instr = tk.encode(&format!("{}\n\nA panel of {} independent agents has each reasoned about this problem.\nGive the final answer only:", o.prompt, keep.len()), true);
+    let mut outs = Vec::new();
+
+    // control: the same reader instruction, no bus
+    eng.reset_stream(reader);
+    let ctrl = swarm_reader(&eng, &tk, reader, &instr, 0, 0, o.n.min(32));
+    println!("[swarm] control (no bus): {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s  answer {:?}",
+             ctrl.prefill_ms, ctrl.decode_ms, ctrl.tokens.len(),
+             ctrl.tokens.len() as f64 / (ctrl.decode_ms / 1e3).max(1e-9), ctrl.text.trim());
+    eng.reset_stream(reader);
+
+    let gains: Vec<usize> = if gain_sweep { vec![1, 2, 4] } else { vec![cfg.gain] };
+    let mut reference: Option<Vec<f32>> = None;
+    for &g in &gains {
+        cfg.gain = g;
+        let agents: Vec<(usize, usize)> = keep.iter().map(|&j| (traces[j].stream, traces[j].n_past)).collect();
+        eng.reset_stream(reader);
+        let t = std::time::Instant::now();
+        let bus = inkling::swarm::bus::publish(&eng, &agents, reader, g, cfg.aperture, cfg.publish);
+        let publish_ms = t.elapsed().as_secs_f64() * 1e3;
+        // admission check BEFORE any reader read
+        inkling::swarm::bus::assert_bus_dense(&eng, reader, bus.pages, cfg.aperture)
+            .unwrap_or_else(|e| panic!("[swarm] bus admission: {e}"));
+        let p0 = bus.pages * 32;
+        let min_kpos = if cfg.aperture == inkling::swarm::Aperture::Far { p0 } else { 0 };
+        println!("[swarm] gain {g}: bus {} pages ({} tokens), p0 {p0}, publish {:.1} ms", bus.pages, bus.pages * 32, publish_ms);
+        let out = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n.min(32));
+        let dense = inkling::swarm::bus::assert_dense(&eng, reader, p0 + instr.len() - 1, min_kpos);
+        println!("[swarm] gain {g}: post-forward dense invariant {:?}", dense);
+        if dense.is_err() { panic!("[swarm] dense invariant failed: {:?}", dense); }
+        match &reference {
+            Some(r) => {
+                let mean_abs: f32 = r.iter().zip(&out.logits).map(|(a, b)| (a - b).abs()).sum::<f32>() / r.len() as f32;
+                let pl = inkling::swarm::softmax(r, eng.softcap);
+                let ql = inkling::swarm::softmax(&out.logits, eng.softcap);
+                println!("[swarm] gain {g} vs gain 1: mean |dlogit| {mean_abs:.4}, KLD {:.4}",
+                         inkling::swarm::kld(&pl, &ql));
+            }
+            None => {
+                reference = Some(out.logits.clone());
+                let pl = inkling::swarm::softmax(&ctrl.logits, eng.softcap);
+                let ql = inkling::swarm::softmax(&out.logits, eng.softcap);
+                println!("[swarm] bus vs control: KLD {:.4}, ||dlogit||1 {:.2}",
+                         inkling::swarm::kld(&pl, &ql),
+                         ctrl.logits.iter().zip(&out.logits).map(|(a, b)| (a - b).abs()).sum::<f32>());
+            }
+        }
+        let hit = if o.reference.is_empty() { String::new() }
+                  else { format!(" score {}", if out.text.contains(&o.reference) { "HIT" } else { "MISS" }) };
+        println!("[swarm] gain {g}: {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s{hit}  answer {:?}",
+                 out.prefill_ms, out.decode_ms, out.tokens.len(),
+                 out.tokens.len() as f64 / (out.decode_ms / 1e3).max(1e-9), out.text.trim());
+        let before = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+        bus.release(&eng);
+        let after = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+        println!("[swarm] gain {g}: release ok, live full pages {before} -> {after}");
+        outs.push(out);
+    }
+    outs
 }
 
 fn paged_batch_size(o: &Opts) -> usize {

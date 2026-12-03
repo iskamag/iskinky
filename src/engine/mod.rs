@@ -1112,6 +1112,8 @@ pub struct Engine {
     embd_overrides: RefCell<Vec<std::collections::HashMap<usize, Vec<f32>>>>,
     /// lazy GPU staging buffers `(embds_f32, rows_u32)` for `k_embed_override` (0 VRAM when unused)
     embd_ovr_buf: RefCell<Option<(Buf, Buf)>>,
+    /// staging buffer for batched latent-input injection (`Engine::step_batch_latent`)
+    latent_buf: RefCell<Option<Buf>>,
     pub max_ctx: usize,
     /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
     pub streams: usize,
@@ -1511,6 +1513,7 @@ impl Engine {
             rng, packed_meta: Default::default(),
             embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
             embd_ovr_buf: RefCell::new(None),
+            latent_buf: RefCell::new(None),
             // prefill GEMM levels: INK_PF_LEGACY=1 selects the original 64x32 FMA consumer (k_gemm /
             // k_moe_gemm), INK_PF_F16=1 the fp16 fdot2 MoE consumer (k_moe_gemm_p). The default is
             // k_gemm_qx for dense segments and the int8 consumers for IQ4_XS/IQ4_NL/Q8_0 experts.

@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Options for one batched decode dispatch (`Engine::encode_step_batch_opts`).
+#[derive(Clone, Copy, Default)]
+pub struct BatchStepCfg<'a> {
+    pub logits: bool,
+    pub sampling: Option<&'a [BatchSample]>,
+    /// write `fout` (the LM-head input) for every stream, without running the lm_head
+    pub hidden: bool,
+    /// per-item latent input; replaces the token embedding at `(seq, pos)` verbatim
+    pub inject: Option<&'a [Vec<f32>]>,
+}
+
 impl Engine {
     // ======================================================================== batched decode (phase 3b)
     //
@@ -115,10 +126,30 @@ impl Engine {
     }
 
     pub fn encode_step_batch_seqs(&self, cb: &CmdBuf, items: &[(usize, usize)], logits: bool, sampling: Option<&[BatchSample]>) {
+        self.encode_step_batch_opts(cb, items, BatchStepCfg { logits, sampling, hidden: false, inject: None });
+    }
+
+    /// Batched latent step: one decode forward per active stream, the token embedding at `(seq, pos)`
+    /// replaced verbatim by `vecs[b]`, and the LM-head input (`fout`) computed without running the
+    /// lm_head unless `logits` is set. No token is emitted and no argmax is written.
+    ///
+    /// `vecs.len() == items.len()`. Synchronous: the staging upload must not race an in-flight step
+    /// reading the same buffer, so callers wait for each returned command buffer.
+    pub fn step_batch_latent(&self, items: &[(usize, usize)], vecs: &[Vec<f32>], logits: bool) -> CmdBuf {
+        assert_eq!(items.len(), vecs.len(), "one latent vector per batch item");
+        let cb = self.gpu.cmd();
+        self.encode_step_batch_opts(&cb, items, BatchStepCfg { logits, sampling: None, hidden: !logits, inject: Some(vecs) });
+        cb.commit();
+        cb
+    }
+
+    fn encode_step_batch_opts(&self, cb: &CmdBuf, items: &[(usize, usize)], cfg: BatchStepCfg<'_>) {
+        let (logits, sampling) = (cfg.logits, cfg.sampling);
         assert!(self.paged_decode(), "the batched decode path is the paged path (INK_PAGED_KV=1)");
         assert!(items.len() >= 1 && items.len() <= self.streams,
             "a batched step decodes 1..=streams sequences");
         assert!(items.len() <= MVB_MAX_NT, "at most {MVB_MAX_NT} streams per batched dispatch");
+        assert!(!(cfg.hidden && cfg.logits), "hidden-only and logits are exclusive");
         assert!(!self.tier_on(), "the disk tier is single-stream: batched decode cannot use it");
         assert!(!fuse_mix(), "INK_FUSE_MIX is not part of the batched path");
         if let Some(samps) = sampling {
@@ -159,6 +190,7 @@ impl Engine {
                                  tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps };
             self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
         }
+        if let Some(vecs) = cfg.inject { self.batch_inject(&e, d, ntok, vecs); }
 
         self.done.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
@@ -224,6 +256,9 @@ impl Engine {
             for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         }
 
+        if cfg.hidden {
+            self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+        }
         if logits {
             if cd {
                 if dual_tail {
@@ -314,6 +349,32 @@ impl Engine {
         let d = bd.as_ref().expect("batch_logits before the first batched step");
         assert!(seq < d.ntok, "stream {seq} of {}", d.ntok);
         d.buf.read_range::<f32>((seq * d.stride + off as usize) * 4, self.n_vocab)
+    }
+
+    /// The LM-head input (`fout`) of batch slot `b` of the last batched step, `E` floats.
+    pub fn batch_hidden_slot(&self, b: usize) -> Vec<f32> {
+        let bd = self.batched.borrow();
+        let d = bd.as_ref().expect("batch_hidden_slot before the first batched step");
+        assert!(b < d.ntok, "batch slot {b} of {}", d.ntok);
+        d.buf.read_range::<f32>((b * d.stride + self.ar.fout as usize) * 4, E)
+    }
+
+    /// Upload `vecs` once and copy each into its stream's vec-0 slice of the batch arena,
+    /// replacing the token embedding that `k_embed` just wrote. One H2D per step, no per-stream sync.
+    fn batch_inject(&self, e: &Enc, d: &BatchDec, ntok: usize, vecs: &[Vec<f32>]) {
+        assert_eq!(vecs.len(), ntok, "one latent vector per batch item");
+        let mut flat: Vec<f32> = Vec::with_capacity(vecs.len() * E);
+        for v in vecs { assert_eq!(v.len(), E, "latent vector dim {} != {E}", v.len()); flat.extend_from_slice(v); }
+        let need = flat.len() * 4;
+        let mut slot = self.latent_buf.borrow_mut();
+        if slot.as_ref().map_or(true, |b| b.length() < need) {
+            *slot = Some(self.gpu.buffer(need.max(MVB_MAX_NT * E * 4)));
+        }
+        let buf = slot.as_ref().unwrap();
+        buf.write_range(0, &flat);
+        for b in 0..vecs.len() {
+            self.copy_f32(e, buf, (b * E) as u32, &d.buf, (b * d.stride) as u32, E as u32);
+        }
     }
 
     /// state of the batched arena: (streams, bytes) or (0, 0) before the first batched step

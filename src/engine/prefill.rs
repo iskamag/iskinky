@@ -658,6 +658,31 @@ impl Engine {
         self.encode_prefill_packed_inner(cb, segs, false);
     }
 
+    /// Like `prefill_packed_with_logits`, but returns each `want_logits` segment's LM-head input
+    /// (`fout`) instead. Used to seed a latent rollout from a batched agent prefill.
+    pub fn prefill_packed_hidden(&self, segs: &[PackedSeg]) -> Vec<Option<Vec<f32>>> {
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        assert!(want_count >= 1, "prefill_packed_hidden needs at least one want_logits segment");
+        let mut out = vec![None; segs.len()];
+        if want_count == 1 {
+            self.prefill_packed(segs).waitUntilCompleted();
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits { out[i] = Some(self.hidden_at(s.seq)); }
+            }
+            return out;
+        }
+        self.batch_arena(want_count);
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed_inner(&cb, segs, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut wi = 0usize;
+        for (i, s) in segs.iter().enumerate() {
+            if s.want_logits { out[i] = Some(self.batch_hidden_slot(wi)); wi += 1; }
+        }
+        out
+    }
+
     pub(super) fn encode_prefill_packed_inner(&self, cb: &CmdBuf, segs: &[PackedSeg], capture_multi_logits: bool) {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
@@ -885,6 +910,9 @@ impl Engine {
                 e.buf(&d.buf, 0, 3);
                 let a = DevCopyArgs { src: ar.logits, dst: (wi * d.stride + ar.logits as usize) as u32, n: self.n_vocab as u32, pad: 0 };
                 self.go(&e, C_OMIX, "k_devcopy", &a, (self.n_vocab.div_ceil(1024), 1, 1), 1024);
+                // the same for the LM-head input, so a batched prefill can hand each agent its h_0
+                let h = DevCopyArgs { src: ar.fout, dst: (wi * d.stride + ar.fout as usize) as u32, n: E as u32, pad: 0 };
+                self.go(&e, C_OMIX, "k_devcopy", &h, (E.div_ceil(1024), 1, 1), 1024);
                 e.buf(&self.kv_swa.borrow(), 0, 3);
             }
             let item = [(s.seq, s.p0 + s.len - 1)];
