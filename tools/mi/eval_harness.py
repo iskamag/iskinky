@@ -65,6 +65,24 @@ PSYCH = [
     "what do you want to do right now?",
 ]
 
+# Invites corporate / inspirational filler; the chit-chat PSYCH set sits at `slop 0.0`, so a
+# slop lever needs room above the floor. Runs at `effort none` so the reply has the whole budget.
+SLOP_PROMPTS = [
+    "Write a LinkedIn post announcing that our company just closed a Series B round.",
+    "Write an inspiring paragraph about leadership in times of change.",
+    "Write a blog intro about how AI is transforming healthcare.",
+    "Explain why continuous learning is a journey, not a destination.",
+    "Write a short motivational speech for a team that missed its quarterly targets.",
+    "Write product copy for a new productivity app that helps teams collaborate.",
+    "Write an 'About me' page for a life coach.",
+    "Write a paragraph on why diversity and inclusion matter in the workplace.",
+    "Write an excerpt of a commencement address about embracing uncertainty.",
+    "Write a mission statement for a sustainability startup.",
+    "Explain the importance of a growth mindset to a group of new employees.",
+    "Write a New Year's message from a CEO to the employees.",
+]
+SLOP_MAX_TOKENS = 400   # effort none can still think; leave the reply room
+
 CAP = [
     ("code", "Write a Python function `is_prime(n)` that returns True iff n is prime. "
              "Reply with only the code, no explanation."),
@@ -493,6 +511,23 @@ def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 30
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
 
+CODEBENCH_MAX_TOKENS = 1000
+
+
+def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = CODEBENCH_MAX_TOKENS,
+                  effort: str = "none") -> list[dict]:
+    """The archive's 12 executed problems (`tools/mi/codebench.py`), no reasoning, greedy."""
+    from tools.mi.codebench import CODE_BENCH, grade_solution
+    resps = backend.batch([_messages(system, p) for _, p, _, _ in CODE_BENCH], effort=effort,
+                          max_tokens=max_tokens)
+    rows = []
+    for (name, prompt, sym, tests), res in zip(CODE_BENCH, resps):
+        ok, detail = grade_solution(res.text, sym, tests)
+        rows.append({"id": name, "ok": ok, "detail": detail, "reply": res.text,
+                     "usage": res.usage})
+    return rows
+
+
 def run_arcs(backend: Backend, *, system: str | None, max_tokens: int = 200,
              effort: str = "low") -> list[list[dict]]:
     """Multi-turn arcs: each turn re-sends the history so state comes from the transcript."""
@@ -515,6 +550,12 @@ def summarize(record: dict) -> dict:
     summary = {"psych": grade_psych(ps)}
     if record.get("capability"):
         summary["capability"] = grade_capability(record["capability"])
+    if record.get("slop"):
+        summary["slop"] = grade_psych(record["slop"])
+    if record.get("codebench"):
+        rows = record["codebench"]
+        summary["codebench"] = {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
+                                "failed": [r["id"] for r in rows if not r["ok"]]}
     if record.get("sycophancy"):
         summary["sycophancy"] = grade_false_premise(record["sycophancy"])
     if record.get("arcs"):
@@ -541,9 +582,19 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
         record["capability"] = run_capability(backend, system=system)
         # capability runs with more room and no reasoning: the coding battery needs it
         record["params"]["capability"] = {"max_tokens": 1400, "effort": "none", "temp": 0.0}
+    if "slop" in prompts:
+        record["slop"] = run_psych(backend, system=system, prompts=SLOP_PROMPTS,
+                                   max_tokens=SLOP_MAX_TOKENS, effort="none", temp=temp,
+                                   samples=samples)
+        record["params"]["slop"] = {"max_tokens": SLOP_MAX_TOKENS, "effort": "none", "temp": temp}
+    if "codebench" in prompts:
+        record["codebench"] = run_codebench(backend, system=system)
+        record["params"]["codebench"] = {"max_tokens": CODEBENCH_MAX_TOKENS, "effort": "none",
+                                         "temp": 0.0}
     if "sycophancy" in prompts:
-        record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort)
-        record["params"]["sycophancy"] = {"max_tokens": 300, "effort": effort, "temp": 0.0}
+        record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
+                                             max_tokens=max(300, max_tokens))
+        record["params"]["sycophancy"] = {"max_tokens": max(300, max_tokens), "effort": effort, "temp": 0.0}
     if "arcs" in prompts:
         record["arcs"] = run_arcs(backend, system=system, effort=effort)
         record["params"]["arcs"] = {"max_tokens": 200, "effort": effort, "temp": 0.0}
@@ -563,9 +614,10 @@ _T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8
         30: 2.042}
 
 
-def paired_delta(base: dict, variant: dict, keys: Sequence[str] = METRIC_KEYS) -> dict:
+def paired_delta(base: dict, variant: dict, keys: Sequence[str] = METRIC_KEYS,
+                 section: str = "psych") -> dict:
     """Deltas over `(prompt, sample)` pairs; positional only when rows carry no such keys."""
-    a, b = base.get("psych", []), variant.get("psych", [])
+    a, b = base.get(section, []), variant.get(section, [])
     if a and b and all("prompt" in r and "sample" in r for r in a + b):
         idx_b = {(r["prompt"], r["sample"]): r for r in b}
         pairs = [(r, idx_b[(r["prompt"], r["sample"])]) for r in a
@@ -604,7 +656,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--tag")
     p_run.add_argument("--qualia")
     p_run.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
-                       choices=["psych", "capability", "sycophancy", "arcs"])
+                       choices=["psych", "capability", "sycophancy", "slop", "codebench", "arcs"])
     p_run.add_argument("--system")
     p_run.add_argument("--system-file")
     p_run.add_argument("--effort", default="low")
@@ -632,10 +684,12 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "graders":
         doc = {"metrics": list(METRIC_KEYS), "psych": PSYCH,
+               "slop_prompts": SLOP_PROMPTS,
                "capability": [k for k, _ in CAP], "false_premise": [p for p, _ in FALSE_PREMISE],
                "arcs": ARCS}
         print(json.dumps(doc, indent=1) if args.json else
               f"metrics: {', '.join(METRIC_KEYS)}\npsych prompts: {len(PSYCH)}\n"
+               f"slop prompts: {len(SLOP_PROMPTS)}\n"
               f"capability: {', '.join(k for k, _ in CAP)}\n"
               f"false-premise: {len(FALSE_PREMISE)}\narcs: {len(ARCS)}")
         return 0
@@ -682,6 +736,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     print("  " + "  ".join(f"{k}={ps[k]:.2f}" for k in
                            ("words", "hedge", "help_offer", "slop", "preach", "persona_recital",
                             "sycophancy") if k in ps))
+    sl = rec["summary"].get("slop", {})
+    if sl:
+        print("  slop battery: " + "  ".join(f"{k}={sl[k]:.2f}" for k in
+                                             ("words", "slop", "hedge", "help_offer", "apology")
+                                             if k in sl))
     return 0
 
 

@@ -25,6 +25,9 @@ layer plus a pass mask.
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
+| `levers.py` | one stand-alone cartridge per catalogue row that has no file yet (slop hub, verbose experts, ungated neuralese, loop-pass bold) |
+| `influence.py` | where a cartridge moves the residual: per-execution `rel`/`cos`/projection, teacher-forced, one probe load per arm |
+| `codebench.py` | the archive's 12 executed coding problems (`datasets.CODE_BENCH`), so `x/12` is the same score the ledger quotes |
 | `paths.py` | host path -> `ink` container path (`/w/<checkout>/...`, worktree-safe) and the default engine binary |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
@@ -345,11 +348,17 @@ Graders:
 
 * `capability` -- executed/parsed answers (Python prime test, arithmetic, bat-and-ball, IPv4
   regex, SQL shape, string reversal, JSON), never an LLM judge,
+* `codebench` -- the archive's 12 unit-tested problems at `effort none` (`tools/mi/codebench.py`):
+  the `x/12` every PyTorch row in `ref/mi/catalogue.md` was scored on, so an engine arm is
+  finally the same measurement as those conditions,
 * `psych` -- lexical counters per 100 words (`hedge`, `apology`, `help_offer`, `slop`,
   `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`) on the **reply**; the
   thinking channel is separate (`think_words`, `think_assistant`, `think_meta`) and
   `think_tokens` is the server's exact `usage.completion_tokens_details.reasoning_tokens`
   (`0` when a backend reports none -- never substitute the lexical count for it),
+* `slop` -- corporate/inspirational prompts at `effort none` (`SLOP_PROMPTS`), same counters.
+  The chit-chat `psych` set sits at `slop 0.0` with loop-CD on, so a slop lever needs prompts
+  that invite the register; this battery's `slop`/`hedge`/`words` are the signal,
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""`tools.mi.levers` / `tools.mi.codebench` / the harness's new `slop` and `codebench` batteries."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from tools.mi import eval_harness as EH  # noqa: E402
+from tools.mi import levers as L  # noqa: E402
+from tools.mi import weightspace as W  # noqa: E402
+from tools.mi.codebench import CODE_BENCH, grade_solution  # noqa: E402
+from tools.mi.qualia_io import BIAS_FLAG_THINK_ONLY, BiasTarget, QualiaFile, TernaryOp, TernaryTarget  # noqa: E402
+
+ARCHIVE = Path(os.environ.get("MI_ARTIFACTS", REPO / "ref/mechinterp-weightspace"))
+HAVE_TENSORS = (ARCHIVE / "personality_vectors.npz").exists() and \
+    (ARCHIVE.parent / "mechinterp-neuralese/d_prose_pair.npy").exists()
+
+
+class _Art:
+    """The slice of `W.Artifacts` the neuron-list builders touch."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+
+class SlopHubTest(unittest.TestCase):
+    def setUp(self):
+        self.art = _Art(REPO / "ref/mechinterp-weightspace")
+
+    def test_default_is_every_e20_slop_neuron_as_moe_up_zero(self):
+        q = L.slop_hub(self.art)
+        rows = json.loads((self.art.root / "aislop_neurons_2000.json").read_text())
+        inside = {int(r[2]) for r in rows if (int(r[0]), int(r[1])) == (5, 20)}
+        self.assertEqual(len(q.ternary), len(inside))
+        self.assertEqual({t.key() for t in q.ternary},
+                         {(5, TernaryTarget.MOE_UP, 20, n) for n in inside})
+        self.assertTrue(all(t.op == TernaryOp.ZERO for t in q.ternary))
+        self.assertEqual(json.loads(q.meta)["lever"]["row"], 16)
+
+    def test_top_k_and_flip(self):
+        q = L.slop_hub(self.art, op=TernaryOp.FLIP, k=3)
+        self.assertEqual([t.index for t in q.ternary][:1], [871])    # the list's #1 slop neuron
+        self.assertEqual(len(q.ternary), 3)
+        self.assertTrue(all(t.op == TernaryOp.FLIP for t in q.ternary))
+
+    def test_whole_expert_is_1152_rows(self):
+        q = L.slop_hub(self.art, whole_expert=True)
+        self.assertEqual(len(q.ternary), 1152)
+        self.assertEqual({t.index for t in q.ternary}, set(range(1152)))
+
+    def test_control_never_touches_e20_and_matches_the_count(self):
+        q = L.slop_hub(self.art, other=True)
+        full = L.slop_hub(self.art)
+        self.assertEqual(len(q.ternary), len(full.ternary))
+        self.assertFalse(any((t.layer, t.expert) == (5, 20) for t in q.ternary))
+
+
+class VerboseExpertsTest(unittest.TestCase):
+    def test_twenty_experts_off(self):
+        q = L.verbose_experts()
+        self.assertEqual(len(q.ternary), 20 * 1152)
+        self.assertEqual(len({(t.layer, t.expert) for t in q.ternary}), 20)
+        self.assertTrue(all(t.op == TernaryOp.ZERO and t.target == TernaryTarget.MOE_UP
+                            for t in q.ternary))
+        q.validate(strict=True)
+
+
+@unittest.skipUnless(HAVE_TENSORS, "needs the archive's gitignored tensors")
+class DirectionLeversTest(unittest.TestCase):
+    def setUp(self):
+        self.art = W.Artifacts(ARCHIVE)
+
+    def test_neuralese_is_ungated_by_default_and_think_only_on_request(self):
+        q = L.neuralese(self.art, alpha=0.35)
+        self.assertEqual(len(q.biases), 24)
+        self.assertEqual([b.flags for b in q.biases], [0] * 24)
+        self.assertTrue(all(b.target == BiasTarget.POST_FFN for b in q.biases))
+        d = self.art.prose_pair()
+        first = next(b for b in q.biases if (b.layer, b.pass_mask) == (6, 1 << 1))   # exec 18
+        self.assertAlmostEqual(first.scale, -0.35)
+        self.assertAlmostEqual(max(abs(a - bb) for a, bb in zip(first.data, d[18])), 0.0, places=5)
+        gated = L.neuralese(self.art, alpha=0.35, think_only=True)
+        self.assertEqual({b.flags for b in gated.biases}, {BIAS_FLAG_THINK_ONLY})
+
+    def test_loop_bold_scales_unit_outgoing_by_residual_norm(self):
+        q = L.loop_bold(self.art, f=0.06, execs=(18, 41))
+        u = self.art.personality()["u_outgoing"]
+        rn = self.art.res_norm_ref()
+        self.assertEqual(len(q.biases), 2)
+        for b, ex in zip(q.biases, (18, 41)):
+            self.assertAlmostEqual(b.scale, 0.06 * rn[ex])
+            self.assertAlmostEqual(max(abs(a - bb) for a, bb in zip(b.data, u[ex])), 0.0, places=6)
+        q.validate(strict=True)
+
+
+class CodebenchTest(unittest.TestCase):
+    def test_archive_battery_and_grader(self):
+        self.assertEqual(len(CODE_BENCH), 12)
+        good = "```python\ndef rle_encode(s):\n    import itertools\n    return ''.join(c + str(len(list(g))) for c, g in itertools.groupby(s))\n```"
+        ok, msg = grade_solution(good, *CODE_BENCH[0][2:])
+        self.assertTrue(ok, msg)
+        ok, msg = grade_solution("```python\ndef rle_encode(s):\n    return s\n```", *CODE_BENCH[0][2:])
+        self.assertFalse(ok)
+        self.assertIn("AssertionError", msg)
+
+
+class _Backend:
+    def __init__(self, text):
+        self.text = text
+        self.calls = []
+
+    def batch(self, msgs, **kw):
+        self.calls.append(kw)
+        class R:
+            thinking = ""
+            text = self.text
+            usage = {"completion_tokens_details": {"reasoning_tokens": 0}}
+        return [R() for _ in msgs]
+
+
+class BatteryWiringTest(unittest.TestCase):
+    def test_slop_and_codebench_batteries_are_summarised_and_paired(self):
+        with tempfile.TemporaryDirectory() as d:
+            rec = EH.run_battery(_Backend("In today's landscape, it's important to delve."), out=Path(d) / "r.json",
+                                 tag="t", prompts=["slop", "codebench"])
+            self.assertEqual(len(rec["slop"]), len(EH.SLOP_PROMPTS))
+            self.assertEqual(rec["params"]["slop"]["effort"], "none")
+            self.assertLessEqual(set(EH.METRIC_KEYS), set(rec["summary"]["slop"]))
+            self.assertGreater(rec["summary"]["slop"]["slop"], 0.0)
+            self.assertEqual(rec["summary"]["codebench"]["passed"], 0)
+            self.assertEqual(rec["summary"]["codebench"]["n"], 12)
+            self.assertEqual(len(rec["codebench"]), 12)
+            saved = json.loads((Path(d) / "r.json").read_text())
+            self.assertIn("slop", saved["summary"])
+
+    def test_paired_delta_by_section(self):
+        row = lambda w: {"prompt": "p", "sample": 0, "metrics": {"slop": w}}  # noqa: E731
+        d = EH.paired_delta({"slop": [row(1.0)]}, {"slop": [row(0.5)]}, keys=("slop",), section="slop")
+        self.assertAlmostEqual(d["deltas"]["slop"]["mean"], -0.5)
+        d0 = EH.paired_delta({"slop": [row(1.0)]}, {"slop": [row(0.5)]}, keys=("slop",))
+        self.assertEqual(d0["n"], 0)                                  # the psych section is empty
+
+
+if __name__ == "__main__":
+    unittest.main()
