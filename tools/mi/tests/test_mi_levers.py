@@ -245,15 +245,21 @@ class TraceCompositionTest(unittest.TestCase):
 
 class MathBenchTest(unittest.TestCase):
     def test_answers_are_reproducible_and_grading_takes_the_last_integer(self):
-        from tools.mi.mathbench import PROBLEMS, grade, score
+        from tools.mi.mathbench import PROBLEMS, PROBLEMS_EASY, grade, score
         self.assertEqual(len(PROBLEMS), 8)
-        # spot-check the two cheapest computations
-        self.assertEqual(pow(17, 13, 1000), 937)
-        self.assertEqual(PROBLEMS[0][2], 937)
-        self.assertEqual(PROBLEMS[3][2], sum(100 // 5 ** k for k in (1, 2, 3)))
-        ok, _ = grade("We want 17^13 mod 1000. Working: 17^2 = 289, so the answer is 937.", 937)
+        self.assertEqual(len(PROBLEMS_EASY), 8)
+        # the hard set's answers are re-derived here, not trusted
+        by_id = {p[0]: p[2] for p in PROBLEMS}
+        self.assertEqual(by_id["tower_mod"], pow(3, 27, 1000))
+        self.assertEqual(by_id["floorsum"], sum(500 // k for k in range(1, 501)))
+        tau = [0] * 201
+        for d in range(1, 201):
+            for m in range(d, 201, d):
+                tau[m] += 1
+        self.assertEqual(by_id["tau_sum"], sum(tau[1:]))
+        ok, _ = grade("We want 3^27 mod 1000. Working: phi(1000)=400, so the answer is 987.", 987)
         self.assertTrue(ok)
-        ok, detail = grade("I computed 937 earlier but the final answer is 941.", 937)
+        ok, detail = grade("I computed 987 earlier but the final answer is 941.", 987)
         self.assertFalse(ok)                      # the last integer is the answer
         self.assertIn("941", detail)
         rows = [{"id": "a", "ok": True, "finish_reason": "stop"},

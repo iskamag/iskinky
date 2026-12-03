@@ -16,8 +16,8 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-# (id, prompt, expected integer, how the answer was computed)
-PROBLEMS: tuple[tuple[str, str, int, str], ...] = (
+# v1: too easy -- a reasoner saturates it, kept so the calibration is on record.
+PROBLEMS_EASY: tuple[tuple[str, str, int, str], ...] = (
     ("modpow", "Compute 17^13 mod 1000. Reply with the integer only.", 937, "pow(17,13,1000)"),
     ("even_subsets", "How many subsets of {1,2,3,4,5,6,7,8,9,10} have an even sum? "
                      "Reply with the integer only.", 512, "2**9"),
@@ -34,6 +34,36 @@ PROBLEMS: tuple[tuple[str, str, int, str], ...] = (
     ("odd_divisors", "How many integers from 1 to 1000 inclusive have an odd number of positive "
                      "divisors? Reply with the integer only.", 31, "isqrt(1000)"),
 )
+
+
+# The first set was too easy (a reasoner saturates it), so these are chosen to need real
+# enumeration: each one has a cheap-to-verify exact answer and an expensive-to-guess path.
+# Answers computed: divisor sieve, floor sum, profile DP, pow(3,27,1000), Legendre symbol,
+# prime sums, a mod-1e9+7 DP, and a divisor-summatory sieve.
+PROBLEMS_HARD: tuple[tuple[str, str, int, str], ...] = (
+    ("div12", "How many integers from 1 to 5000 inclusive have exactly 12 positive divisors? "
+              "Reply with the integer only.", 520, "divisor sieve count of tau(n)==12"),
+    ("floorsum", "Compute the sum of floor(500/k) for k = 1, 2, ..., 500. "
+                 "Reply with the integer only.", 3190, "sum(500//k for k in 1..500)"),
+    ("domino_3x10", "In how many ways can a 3 by 10 rectangle be tiled with 1 by 2 dominoes? "
+                    "Reply with the integer only modulo 1000 (last three digits).", 571,
+     "profile DP over columns, mod 1000"),
+    ("tower_mod", "What are the last three decimal digits of 3^(3^3)? "
+                  "Reply with the integer only.", 987, "pow(3, 27, 1000)"),
+    ("qr2", "How many primes less than 5000 have 2 as a quadratic residue modulo p "
+            "(counting p = 2 as a residue)? Reply with the integer only.", 333,
+     "Legendre (2|p) == 1 over a sieve"),
+    ("prime_sum", "What is the sum of all primes less than 2000? Reply with the integer only.",
+     277050, "sum(sieve(2000))"),
+    ("compositions", "How many sequences of 1s and 2s sum to exactly 100? "
+                     "Reply with the integer only modulo 1000000007.", 782204094,
+     "f(n)=f(n-1)+f(n-2) mod 1e9+7, f(100)"),
+    ("tau_sum", "Compute the sum of the number of positive divisors of n, over "
+                "n = 1..200. Reply with the integer only.", 1098,
+     "sum of divisor-sieve counts"),
+)
+
+PROBLEMS = PROBLEMS_HARD
 
 
 def last_integer(text: str) -> int | None:
