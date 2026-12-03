@@ -236,6 +236,15 @@ impl Engine {
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
                 let (lo, _) = crate::paged::prefill_range_from(0, p0, t, opts.swa_min_kpos);
                 p.retire_before(seq, 0, lo);
+                // other streams may hold prefill-wide SWA tables; their pages below the current
+                // window floor can never be read again, so drop them before failing the pool check
+                for s in 0..p.seqs.len() {
+                    let npos = p.seqs[s].n_pos;
+                    if npos == 0 { continue; }
+                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    if p.seqs[s].swa_min_kpos > 0 { lo = lo.max(p.seqs[s].swa_min_kpos / crate::paged::KV_BLK); }
+                    p.retire_before(s, 0, lo);
+                }
                 assert!(p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos) <= p.free_pages(0),
                     "sliding-window page pool too small for a {t}-token prefill chunk");
             }
@@ -658,6 +667,59 @@ impl Engine {
         self.encode_prefill_packed_inner(cb, segs, false);
     }
 
+    /// Like `prefill_packed_with_logits`, but returns each `want_logits` segment's LM-head input
+    /// (`fout`) instead. Used to seed a latent rollout from a batched agent prefill.
+    pub fn prefill_packed_hidden(&self, segs: &[PackedSeg]) -> Vec<Option<Vec<f32>>> {
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        assert!(want_count >= 1, "prefill_packed_hidden needs at least one want_logits segment");
+        let mut out = vec![None; segs.len()];
+        if want_count == 1 {
+            self.prefill_packed(segs).waitUntilCompleted();
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits { out[i] = Some(self.hidden_at(s.seq)); }
+            }
+            return out;
+        }
+        self.batch_arena(want_count);
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed_inner(&cb, segs, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut wi = 0usize;
+        for (i, s) in segs.iter().enumerate() {
+            if s.want_logits { out[i] = Some(self.batch_hidden_slot(wi)); wi += 1; }
+        }
+        out
+    }
+
+    /// Like `prefill_packed_hidden`, plus each `want_logits` segment's full logits (the soft latent
+    /// step needs the prompt's next-token distribution to seed step 0).
+    pub fn prefill_packed_hidden_logits(&self, segs: &[PackedSeg]) -> Vec<Option<(Vec<f32>, Vec<f32>)>> {
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        assert!(want_count >= 1, "prefill_packed_hidden_logits needs a want_logits segment");
+        let mut out = vec![None; segs.len()];
+        if want_count == 1 {
+            self.prefill_packed(segs).waitUntilCompleted();
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits { out[i] = Some((self.hidden_at(s.seq), self.logits().to_vec())); }
+            }
+            return out;
+        }
+        self.batch_arena(want_count);
+        let cb = self.gpu.cmd();
+        self.encode_prefill_packed_inner(&cb, segs, true);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let mut wi = 0usize;
+        for (i, s) in segs.iter().enumerate() {
+            if s.want_logits {
+                out[i] = Some((self.batch_hidden_slot(wi), self.batch_logits(wi)));
+                wi += 1;
+            }
+        }
+        out
+    }
+
     pub(super) fn encode_prefill_packed_inner(&self, cb: &CmdBuf, segs: &[PackedSeg], capture_multi_logits: bool) {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
@@ -691,6 +753,17 @@ impl Engine {
                     let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
+                }
+                // Idle streams keep their prefill-sized SWA table (window + the chunk that mapped
+                // it) until someone retires it. A packed batch that touches only some streams must
+                // still drop every stream's pages below its current window floor, otherwise a full
+                // pool is reported even though those pages can never be read again.
+                for seq in 0..p.seqs.len() {
+                    let npos = p.seqs[seq].n_pos;
+                    if npos == 0 { continue; }
+                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    if p.seqs[seq].swa_min_kpos > 0 { lo = lo.max(p.seqs[seq].swa_min_kpos / crate::paged::KV_BLK); }
+                    p.retire_before(seq, 0, lo);
                 }
                 let need2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
                 assert!(need2 <= p.free_pages(0),
@@ -885,6 +958,9 @@ impl Engine {
                 e.buf(&d.buf, 0, 3);
                 let a = DevCopyArgs { src: ar.logits, dst: (wi * d.stride + ar.logits as usize) as u32, n: self.n_vocab as u32, pad: 0 };
                 self.go(&e, C_OMIX, "k_devcopy", &a, (self.n_vocab.div_ceil(1024), 1, 1), 1024);
+                // the same for the LM-head input, so a batched prefill can hand each agent its h_0
+                let h = DevCopyArgs { src: ar.fout, dst: (wi * d.stride + ar.fout as usize) as u32, n: E as u32, pad: 0 };
+                self.go(&e, C_OMIX, "k_devcopy", &h, (E.div_ceil(1024), 1, 1), 1024);
                 e.buf(&self.kv_swa.borrow(), 0, 3);
             }
             let item = [(s.seq, s.p0 + s.len - 1)];

@@ -1875,5 +1875,60 @@ impl Engine {
         unsafe { std::slice::from_raw_parts((p.as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
 
+    /// The vector the LM head consumes (`output_mix` + `output_norm`) of stream `seq`'s last step:
+    /// `E` floats out of `ar.fout`. The latent step (`crate::swarm`) feeds this back through `W_a`.
+    /// Not `batch_logits_at`: that reads `n_vocab` floats and would over-read a hidden vector.
+    /// Single-stream path only: `ar.fout` lives in the shared arena, so this is the last
+    /// single-stream forward that ran (any `seq`). The batched path uses `batch_hidden_slot`.
+    pub fn hidden_at(&self, _seq: usize) -> Vec<f32> {
+        self.act.borrow().read_range::<f32>(self.ar.fout as usize * 4, E)
+    }
+
+    /// The `token_embd_norm` weight (the RMSNorm the layers see on an embedding row), `E` floats.
+    pub fn tok_norm_weights(&self) -> Vec<f32> { self.pb.read_range::<f32>(self.tok_norm as usize, E) }
+
+    /// One token-embedding row (raw input-embedding space, no norm). Used by the soft latent step,
+    /// which mixes the model's own next-token distribution in the embedding dictionary.
+    pub fn token_embd_row(&self, id: u32) -> Vec<f32> {
+        let t = self.g.tensor("token_embd.weight");
+        crate::swarm::fit::dequant_row(&self.g, t, id)
+    }
+
+    /// Zero every layer's learned relative-position bias table. NoPE means `B[|d|]` is the only
+    /// positional signal a short-`d` bus can use; this is the no-positional-bias measurement arm.
+    /// One-way (the table is restored by a fresh load), which is all a per-configuration arm needs.
+    pub fn zero_rel_bias(&self) {
+        let n = crate::engine::EXT * crate::engine::NREL;
+        let zeros = vec![0.0f32; n];
+        for l in &self.layers {
+            // `Layer::rel_bias` is a byte offset into the parameter buffer
+            self.pb.write_range::<f32>(l.rel_bias as usize, &zeros);
+        }
+    }
+
+    /// Allocate a private page in `dst_seq`'s table of `kind` at logical page `dst_page` and return
+    /// its pid (replacing whatever was mapped there). Part of `crate::swarm::bus`'s copy mode.
+    pub fn alloc_page_at(&self, dst_seq: usize, kind: usize, dst_page: usize) -> u32 {
+        self.gpu.sync();
+        let mut pg = self.paged.borrow_mut();
+        let p = pg.as_mut().expect("alloc_page_at requires paged KV");
+        let pid = if kind == 0 { p.swa.pages.alloc() } else { p.full.pages.alloc() };
+        p.share_page(dst_seq, kind, dst_page, pid);
+        // `share_page` incremented the fresh page; drop the allocator's own reference
+        if kind == 0 { p.swa.pages.release(pid); } else { p.full.pages.release(pid); }
+        pid
+    }
+
+    /// Copy every K/V row of pid `src` to pid `dst` of the same pool (one `k_page_copy`). GPU idle.
+    pub fn copy_page_rows(&self, kind: usize, src: u32, dst: u32) {
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        self.paged_page_copy(&e, kind, src, dst);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
 
 }

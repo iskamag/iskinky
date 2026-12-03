@@ -44,3 +44,8 @@ hip/gemmtest/iq4_kv8
 *.npz
 *.npy
 *.safetensors
+
+# latent-swarm precompute artifact (regenerate with tools/fit_wa.py)
+wa.bin
+ref/research/
+traj_*.bin

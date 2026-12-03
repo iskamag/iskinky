@@ -18,7 +18,7 @@ pub(super) fn normalize_effort(effort: &str) -> String {
     }
 }
 
-pub(super) fn format_chat_prompt(system: &str, effort: &str, user: &str) -> String {
+pub fn format_chat_prompt(system: &str, effort: &str, user: &str) -> String {
     let eff = normalize_effort(effort);
     let mut s = String::new();
     if !system.is_empty() {

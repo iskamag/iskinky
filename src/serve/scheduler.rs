@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::context_bus::{provenance_key, Attachment, BusStats, PeerBus};
 use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
 use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_MAX_NT};
 use crate::ikv::{IkvCartridge, IkvHeader};
@@ -113,6 +114,8 @@ pub(super) struct ActiveSeq {
     /// Read-only cursor `(state, match_len)` into `PagedBatchEngine::ikv_sam`.
     pub(super) ikv_state: usize,
     pub(super) ikv_ml: usize,
+    /// peer-bus attachment this sequence reads (detached when the slot is retired)
+    pub(super) bus_att: Option<Attachment>,
 }
 
 impl ActiveSeq {
@@ -201,6 +204,8 @@ pub struct PagedBatchEngine<'a> {
     pub(super) active: Vec<ActiveSeq>,
     pub(super) done: BTreeMap<u64, SeqOutcome>,
     pub(super) stats: ServeStats,
+    /// published peer contexts; the bus pages stay pinned until `release`/`expire`
+    pub(super) peer: PeerBus,
 }
 
 impl<'a> Drop for PagedBatchEngine<'a> {
@@ -215,7 +220,9 @@ impl<'a> Drop for PagedBatchEngine<'a> {
             }
         }
         self.eng.gpu.sync();
-        for a in self.active.drain(..) {
+        let active: Vec<ActiveSeq> = self.active.drain(..).collect();
+        for a in active {
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
         }
         self.chunk_cache.clear(self.eng);
@@ -257,6 +264,7 @@ impl<'a> PagedBatchEngine<'a> {
             active: Vec::new(),
             done: BTreeMap::new(),
             stats: ServeStats::default(),
+            peer: PeerBus::new(),
         }
     }
 
@@ -455,10 +463,30 @@ impl<'a> PagedBatchEngine<'a> {
     /// Like `admit_with_thinking_budget`, with optional per-position vision embedding overrides.
     pub fn admit_multimodal(
         &mut self,
-        req: ServeReq,
+        mut req: ServeReq,
         thinking_budget: Option<ThinkingBudget>,
         embd_overrides: Vec<(usize, Vec<f32>)>,
     ) -> Result<u64, String> {
+        if let Some(b) = req.bus {
+            let (len, prov) = match self.peer.entry(b.needle) {
+                Some(e) if !e.closed => (e.length, e.provenance),
+                Some(_) => return Err(format!("peer needle {} is closed", b.needle)),
+                None => return Err(format!("unknown peer needle {}", b.needle)),
+            };
+            if b.gain == 0 { return Err("peer gain must be >= 1".into()); }
+            let bus_len = len * b.gain;
+            if req.prompt.len() + bus_len + 2 >= self.eng.max_ctx {
+                return Err(format!("peer context ({bus_len} tok) + prompt ({}) exceeds max_ctx {}",
+                                   req.prompt.len(), self.eng.max_ctx));
+            }
+            let key = provenance_key(b.needle, b.marker, prov);
+            let mut pre = Vec::with_capacity(bus_len);
+            while pre.len() < bus_len {
+                for &x in &key { if pre.len() < bus_len { pre.push(x); } }
+            }
+            pre.extend_from_slice(&req.prompt);
+            req.prompt = pre;
+        }
         if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
             self.stats.rejected += 1;
             return Err(e);
@@ -494,6 +522,7 @@ impl<'a> PagedBatchEngine<'a> {
             }
             let a = self.active.remove(pos);
             self.eng.gpu.sync();
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             self.done.insert(id, SeqOutcome {
@@ -529,6 +558,95 @@ impl<'a> PagedBatchEngine<'a> {
             return true;
         }
         false
+    }
+
+    /// Prefill a page-aligned peer context on a scratch slot, publish it and reset the slot.
+    /// `pad` fills the tail page; returns the needle and the notification text a reader should
+    /// place at its turn boundary (before its own prompt).
+    pub fn publish_context(&mut self, tokens: &[u32], sender: &str, summary: &str, pad: u32, ttl: u64, mode: &str)
+        -> Result<(u64, String), String>
+    {
+        self.eng.assert_nope("publish_context");
+        if tokens.is_empty() { return Err("empty peer context".into()); }
+        let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for publish_context".to_string())?;
+        let mut t = tokens.to_vec();
+        while t.len() % KV_BLK != 0 { t.push(pad); }
+        if t.len() >= self.eng.max_ctx {
+            self.free_slots.push_back(slot);
+            return Err(format!("peer context {} tok >= max_ctx {}", t.len(), self.eng.max_ctx));
+        }
+        self.eng.gpu.sync();
+        self.eng.reset_stream(slot);
+        self.eng.set_tokens_on(slot, 0, &t);
+        self.eng.ensure_batch(t.len().min(self.eng.chunk));
+        let mut p0 = 0usize;
+        while p0 < t.len() {
+            let n = (t.len() - p0).min(self.eng.chunk);
+            let seg = PackedSeg { seq: slot, p0, len: n, want_logits: p0 + n == t.len(),
+                                  sample: BatchSample::greedy(), swa_min_kpos: 0 };
+            self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+            p0 += n;
+        }
+        self.eng.paged_finish_prefill_on(slot);
+        let pm = match mode.to_ascii_lowercase().as_str() {
+            "real" | "" => crate::context_bus::PublishMode::Pin,
+            "zero" => crate::context_bus::PublishMode::Zero,
+            "header" => crate::context_bus::PublishMode::Header,
+            "copy" => crate::context_bus::PublishMode::Copy,
+            other => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {other}")); }
+        };
+        let res = self.peer.bus_mut().publish_mode(self.eng, slot, 0..t.len(), sender, summary, ttl, pm)
+            .map_err(|e| e.to_string());
+        self.eng.reset_stream(slot);
+        self.free_slots.push_back(slot);
+        let needle = res?;
+        let text = self.peer.entry(needle).map(|e| e.notice().text()).unwrap_or_default();
+        Ok((needle, text))
+    }
+
+    /// Map a validated peer needle at the start of the request's turn: prompt tokens begin after
+    /// the bus pages, and the sliding-window slots are clamped to the reader's own range (far bus).
+    pub(super) fn admit_peer_bus(&mut self, q: QueuedReq, slot: usize) {
+        let b = q.req.bus.expect("admit_peer_bus without a bus spec");
+        let bus_len = self.peer.entry(b.needle).expect("validated needle").length * b.gain;
+        let att = self.peer.attach_peer_context(self.eng, slot, b.needle, 0, b.gain)
+            .unwrap_or_else(|e| panic!("peer attach: {e}"));
+        crate::context_bus::ContextBus::assert_attached_dense(self.eng, &att)
+            .unwrap_or_else(|e| panic!("peer bus admission: {e}"));
+        self.eng.set_tokens_on(slot, bus_len, &q.req.prompt[bus_len..]);
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
+        self.stats.prompt_tokens += bus_len;
+        self.active.push(ActiveSeq {
+            id: q.id,
+            slot,
+            state: SeqState::Prefilling,
+            prompt: q.req.prompt,
+            max_new: q.req.max_new,
+            sample: q.req.sample,
+            seed: q.req.seed,
+            eos: q.req.eos,
+            n_past: bus_len,
+            cached_prefix_tokens: 0,
+            needs_cow_tail: false,
+            output: Vec::new(),
+            cache_split_at: None,
+            swa_min_kpos: bus_len,
+            thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
+            cache_keys: q.cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
+            bus_att: Some(att),
+        });
+    }
+
+    fn detach_bus(&mut self, a: &ActiveSeq) {
+        if let Some(att) = &a.bus_att { self.peer.detach(self.eng, att); }
+    }
+
+    pub fn peer_stats(&mut self) -> BusStats { self.peer.stats() }
+    pub fn release_peer(&mut self, needle: u64) -> Result<(), String> {
+        self.peer.release(self.eng, needle).map_err(|e| e.to_string())
     }
 
     /// Explicitly prefill and pin an exact prefix into the `ChunkCache` (asserts `rope_dim == 0`).
@@ -783,10 +901,12 @@ impl<'a> PagedBatchEngine<'a> {
             sam,
             ikv_state,
             ikv_ml,
+            bus_att: None,
         });
         let promote_idx = self.active.len() - 1;
         if self.maybe_force_close_thinking(promote_idx, ev) {
             let a = self.active.remove(promote_idx);
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
@@ -926,6 +1046,7 @@ impl<'a> PagedBatchEngine<'a> {
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
                 self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
@@ -1218,6 +1339,11 @@ impl<'a> PagedBatchEngine<'a> {
             if !q.embd_overrides.is_empty() {
                 self.eng.set_embd_overrides(slot, &q.embd_overrides);
             }
+            if q.req.bus.is_some() {
+                self.admit_peer_bus(q, slot);
+                self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+                continue;
+            }
 
             // Re-check cache match across GPU + Host RAM right before attaching (content-addressed for vision!).
             let pm_any = if self.prefix_sharing && !q.cache_keys().is_empty() {
@@ -1290,6 +1416,7 @@ impl<'a> PagedBatchEngine<'a> {
                     sam,
                     ikv_state,
                     ikv_ml,
+                    bus_att: None,
                 });
             }
             self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
@@ -1838,6 +1965,7 @@ impl<'a> PagedBatchEngine<'a> {
             sam,
             ikv_state,
             ikv_ml,
+            bus_att: None,
         });
     }
 
@@ -1883,6 +2011,7 @@ impl<'a> PagedBatchEngine<'a> {
             sam,
             ikv_state,
             ikv_ml,
+            bus_att: None,
         });
     }
 
@@ -1960,6 +2089,7 @@ impl<'a> PagedBatchEngine<'a> {
                 sam,
                 ikv_state,
                 ikv_ml,
+                bus_att: None,
             };
             self.stats.gen_tokens += 1;
             let hit_eos = seq.eos == Some(first_tok);
@@ -2004,6 +2134,7 @@ impl<'a> PagedBatchEngine<'a> {
                 sam,
                 ikv_state,
                 ikv_ml,
+                bus_att: None,
             });
         }
     }
@@ -2099,6 +2230,7 @@ impl<'a> PagedBatchEngine<'a> {
                         id: a.id,
                         req: ServeReq {
                             prompt: a.prompt, max_new: a.max_new, sample: a.sample, seed: a.seed, eos: a.eos,
+                            bus: None,
                         },
                         skips: 0,
                         thinking_budget: a.thinking_budget.map(|t| t.cfg),
@@ -2291,6 +2423,7 @@ impl<'a> PagedBatchEngine<'a> {
         to_finish.sort_unstable_by(|a, b| b.cmp(a));
         for ai in to_finish {
             let a = self.active.remove(ai);
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
@@ -2590,6 +2723,7 @@ impl<'a> PagedBatchEngine<'a> {
                                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
                                 self.capture_prefix_from_slot(a.slot, &full_toks, None);
                             }
+                            self.detach_bus(&a);
                             self.eng.reset_stream(a.slot);
                             self.free_slots.push_back(a.slot);
                             ev.finished.push(a.id);
@@ -2716,6 +2850,7 @@ impl<'a> PagedBatchEngine<'a> {
                         self.capture_prefix_from_slot(a.slot, &full_toks, None);
                     }
                 }
+                self.detach_bus(&a);
                 self.eng.reset_stream(a.slot);
                 self.free_slots.push_back(a.slot);
                 ev.finished.push(a.id);
@@ -2799,6 +2934,7 @@ impl<'a> PagedBatchEngine<'a> {
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
                 self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
@@ -3118,6 +3254,7 @@ impl<'a> PagedBatchEngine<'a> {
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
                 self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
+            self.detach_bus(&a);
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
