@@ -358,8 +358,12 @@ Graders:
   `think_tokens` is the server's exact `usage.completion_tokens_details.reasoning_tokens`
   (`0` when a backend reports none -- never substitute the lexical count for it),
 * `slop` -- corporate/inspirational prompts at `effort none` (`SLOP_PROMPTS`), same counters.
-  The chit-chat `psych` set sits at `slop 0.0` with loop-CD on, so a slop lever needs prompts
-  that invite the register; this battery's `slop`/`hedge`/`words` are the signal,
+  Its `slop` number is a **canned-phrase rate**, not a slop level: the 21-term lexicon
+  separates the archive's own cliche/crisp pairs (`ref/mi/corpus/aislop_pairs.json`, 7.1 vs
+  0.0 per 100 words) and reads 0.0 on the model's own register, which paraphrases it ("a new
+  era", "vote of confidence", "compass and spark"). So judge a slop lever on `words` and on
+  the `u_aislop` projection (`influence.py --dirs style_vectors.npz:u_aislop`), never on this
+  number alone -- `tests/test_mi_slopmeter.py` pins the blind spot,
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 
