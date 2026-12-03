@@ -189,3 +189,38 @@ class LoopBoldPassesTest(unittest.TestCase):
         self.assertEqual({b.pass_mask for b in p1.biases}, {1 << 1})
         self.assertEqual({b.pass_mask for b in p2.biases}, {1 << 2})
         self.assertEqual(len(L.loop_bold(art, f=0.06).biases), 24)
+
+
+class CodingBudgetTest(unittest.TestCase):
+    def test_zero_means_the_window_not_zero_tokens(self):
+        """`agent_bench` passes its --max-tokens verbatim, so 0 must be resolved before it."""
+        import tools.mi.eval_harness as EH
+
+        class _Srv:
+            port = 8099
+            ctx = 32768
+
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["argv"] = argv
+            class R:
+                stderr = ""
+                stdout = ""
+            return R()
+
+        import subprocess
+        real = subprocess.run
+        subprocess.run = fake_run
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "coding_1.json"
+                out.write_text(json.dumps({"seed": 1, "passed": 1, "failed": 0, "score": 1.0,
+                                           "compile_ok": True, "turns": []}))
+                # the harness writes `out`; point its argv at that path
+                EH.run_coding(_Srv(), seeds=(1,), max_tokens=0)
+        finally:
+            subprocess.run = real
+        argv = seen["argv"]
+        self.assertIn("--max-tokens", argv)
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "32768")

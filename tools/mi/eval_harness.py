@@ -553,12 +553,15 @@ def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turn
     port = getattr(backend, "port", None)
     if port is None:
         raise ValueError("coding needs the local backend (an OpenAI-compatible port to drive)")
+    # `agent_bench` puts its `--max-tokens` straight into the request body, so it does not know
+    # the "0 = whole window" convention: resolve it here (the server clamps per turn).
+    per_turn = max_tokens or getattr(backend, "ctx", 0) or 32768
     rows = []
     for seed in seeds:
         out = Path(tempfile.mkdtemp(prefix="coding-")) / f"coding_{seed}.json"
         argv = [sys.executable, str(REPO / "tools/bus_task/agent_bench.py"), "--task", str(task),
                 "--base-url", f"http://127.0.0.1:{port}", "--turns", str(turns),
-                "--max-tokens", str(max_tokens), "--seed", str(seed), "--out", str(out)]
+                "--max-tokens", str(per_turn), "--seed", str(seed), "--out", str(out)]
         proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True)
         if not out.exists():
             rows.append({"seed": seed, "error": (proc.stderr or proc.stdout)[-400:]})
