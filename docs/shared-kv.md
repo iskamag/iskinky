@@ -16,8 +16,9 @@ produced. They do not differ in how a stream consumes them.
 
 **Span.** The K/V of a page-aligned token range. It consists of:
 
-- the tokens of the range. They are the identity, because the K/V of a range is a function of the
-  tokens of that range. They are also the cache key.
+- the tokens of the range, and the run that produced them. A row is a function of the *whole* prefix
+  that produced it, so the tokens alone do not identify it: `(producer, tokens)` does. A token-keyed
+  lookup is sound only when it implies the same producer chain, which is what a prefix match is.
 - the pages that hold the rows. Storage (VRAM, host RAM, disk) is a tier of the span, not a kind of
   span. Several streams can map the same pages; the page allocator counts references.
 - optionally a **seam**: the sliding-window tail (at most `EXT` = 1024 tokens) and the 3-tap conv
@@ -40,7 +41,7 @@ publish(stream, range)      -> a span; the pages are pinned (or copied) and outl
 | mechanism | its span |
 |---|---|
 | prefix cache hit | starts at 0, reaches an entry's end, carries a seam |
-| chunk stitching | several spans at arbitrary offsets |
+| chunk stitching | several spans at arbitrary offsets (an injection when the chains differ) |
 | `.ikv` cartridge | tier is disk |
 | peer context, swarm bus | produced by a different stream's token range |
 | next turn of a conversation | produced by this stream one turn ago |
@@ -171,13 +172,19 @@ different start-of-stream convention, a non-token input (vision), a sequence lon
 2. There is no snapshot layer: `SharedKv` holds published spans and the `ChunkCache` holds its own
    LRU. Both can supply a span, but no single object owns "this sequence, this lifetime".
 3. The seam is captured per span, not per frontier policy (see §4).
-4. `splice` does not exist as an API; the serving request declares contexts, not parts.
+4. `splice` does not exist as an API; the serving request declares contexts, not parts. Context
+   *edits* are served by SCR (`INK_SCR=1`, `src/scr.rs`), which reuses the surviving suffix of an
+   edited ancestor inside one request; there is no context object that could hold an edit across
+   requests.
 
 ## 11. Validation
 
-`tests/shared_kv.rs` (GPU): a mount maps the publisher's pages and allocates none; the mapped page id
+What the GPU suites actually exercise. Anything not listed here is unverified.
+
+`tests/shared_kv.rs`: a mount maps the publisher's pages and allocates none; the mapped page id
 equals the publisher's; near maps the window, far does not; a `Zero` span owns no real row; TTL frees
-only unattached spans; a refused release does not poison a span.
+only unattached spans; a refused release does not poison a span. `mid_prompt_mount_is_an_injection_not_a_recompute`
+prints the divergence of a 96-token mid-prompt span from the same tokens computed in place.
 
 `tests/shared_kv_serve.rs` (GPU): 32 tokens mounted + 29 prefilled = 61 prompt tokens, 32 cached; two
 contexts on one turn; live full pages unchanged. Second turn of a session: 111 prompt tokens, 99
@@ -188,5 +195,13 @@ new question (plus the last sampled token, which was never an input) is computed
 over 200058 logits; translation invariance at `p0 = 64` without a manual conv-state restore; a 36-page
 near span maps 32 window pages.
 
+`tests/scr_serve.rs`: a prompt that diverges inside a cached ancestor reuses its surviving suffix
+(`INK_SCR=1`); a sweep of edit size against `repair_w` prints reuse, replay and agreement with a
+from-scratch run.
+
 `tools/shared_kv_http_smoke.sh`: publish, list, mount on a chat turn, `gain = 2`, release, stats, and a
 clean 400 for an unknown span.
+
+Not covered: the seam path is only exercised through the swarm's translation-invariance gate; nothing
+tests a placement with a gap (there is no such API yet), cross-request concurrency of `SharedKv`, or
+any restore path.
