@@ -39,7 +39,8 @@ pub(super) fn default_host_cache_bytes() -> usize {
 }
 
 /// Trailing SWA window + 3-tap conv seam + optional exact-hit logits attached to a GPU NoPE entry
-/// when it begins at position 0 and supports zero-replay continuation.
+/// (supports zero-replay continuation at pos 0 when `pos0_valid` is true, and zero-replay tail
+/// pasting at arbitrary offsets when matched to the end of the entry).
 pub(super) struct GpuSeam {
     pub(super) swa_pids: Vec<(usize, u32)>,
     pub(super) cs_seam: Vec<u8>,
@@ -48,14 +49,44 @@ pub(super) struct GpuSeam {
     /// Set to `Some(prompt.len())` for decode-end captures (`prompt + output`) so Host-RAM spill
     /// can safely replace only its own superseded `prompt` entry without touching shared system prompts.
     pub(super) parent_prompt_len: Option<usize>,
+    /// True when this entry was prefilled from pos 0 with no stripped BOS sink (eligible for
+    /// bit-exact pos-0 `find_prefix` / `find_prefix_any_tier` hits). False for BOS-stripped `.ikv`
+    /// cartridges or non-zero-start slices, which still paste their trailing SWA+CS seam via
+    /// arbitrary-offset stitching!
+    pub(super) pos0_valid: bool,
 }
 
-/// Host-RAM spilled counterpart of `GpuSeam`.
+impl GpuSeam {
+    pub(super) fn swa_pages_lp0_check_gpu(&self) -> Option<usize> {
+        let lp0 = self.swa_pids.first()?.0;
+        for (i, &(lp, _)) in self.swa_pids.iter().enumerate() {
+            if lp != lp0 + i {
+                return None;
+            }
+        }
+        Some(lp0)
+    }
+}
+
+/// Host-RAM spilled counterpart of `GpuSeam` (also used by mounted `.ikv` v2 cartridges).
 pub(super) struct HostSeam {
     pub(super) swa_pages: Vec<(usize, Vec<u8>)>,
     pub(super) cs_seam: Vec<u8>,
     pub(super) first_logits: Option<(Vec<f32>, u32, usize)>,
     pub(super) parent_prompt_len: Option<usize>,
+    pub(super) pos0_valid: bool,
+}
+
+impl HostSeam {
+    pub(super) fn swa_pages_lp0_check_host(&self) -> Option<usize> {
+        let lp0 = self.swa_pages.first()?.0;
+        for (i, (lp, _)) in self.swa_pages.iter().enumerate() {
+            if *lp != lp0 + i {
+                return None;
+            }
+        }
+        Some(lp0)
+    }
 }
 
 /// Storage tier of a unified NoPE KV entry (either GPU-pinned `pid`s or Host-RAM raw page bytes).
@@ -68,18 +99,19 @@ pub(super) enum CacheTier {
         full_pages: Vec<Vec<u8>>,
         seam: Option<HostSeam>,
         bytes: usize,
-        pinned: bool,
-        #[allow(dead_code)]
-        label: String,
     },
 }
 
 /// One unified cached NoPE KV entry (position-free full-attention pages, optionally with a
-/// position-0 continuation seam).
+/// trailing SWA + 3-tap conv seam). `pinned` and `label` live on the entry so mounted `.ikv`
+/// cartridges retain their pinned identity across GPU promotion <-> Host-RAM spill!
 pub(super) struct CacheEntry {
     pub(super) id: CacheId,
     pub(super) tokens: Vec<u32>,
     pub(super) tier: CacheTier,
+    pub(super) pinned: bool,
+    #[allow(dead_code)]
+    pub(super) label: String,
     pub(super) last_used: u64,
 }
 
@@ -92,6 +124,14 @@ impl CacheEntry {
         match &self.tier {
             CacheTier::Gpu { seam, .. } => seam.is_some(),
             CacheTier::Host { seam, .. } => seam.is_some(),
+        }
+    }
+
+    pub(super) fn has_pos0_seam(&self) -> bool {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => s.pos0_valid,
+            CacheTier::Host { seam: Some(s), .. } => s.pos0_valid,
+            _ => false,
         }
     }
 
@@ -130,6 +170,9 @@ pub(super) struct StitchedSpan {
     pub(super) src_off: usize,
     pub(super) dst_off: usize,
     pub(super) len: usize,
+    /// True when the span reaches the exact end of a seam-carrying entry (e.g. `.ikv` v2) and
+    /// can paste its trailing SWA window + 3-tap conv seam directly with zero SWA replay!
+    pub(super) use_tail_seam: bool,
 }
 
 pub(super) fn rolling_hash_init(toks: &[u32]) -> u64 {
@@ -283,12 +326,12 @@ impl ChunkCache {
         }
     }
 
-    fn insert_entry(&mut self, tokens: Vec<u32>, tier: CacheTier, last_used: u64) -> CacheId {
+    fn insert_entry(&mut self, tokens: Vec<u32>, tier: CacheTier, pinned: bool, label: String, last_used: u64) -> CacheId {
         let id = self.next_id;
         self.next_id += 1;
         self.adjust_counts(&tier, 1);
         self.index_entry(id, &tokens);
-        self.entries.insert(id, CacheEntry { id, tokens, tier, last_used });
+        self.entries.insert(id, CacheEntry { id, tokens, tier, pinned, label, last_used });
         id
     }
 
@@ -303,7 +346,7 @@ impl ChunkCache {
     pub(super) fn insert_gpu_chunk(&mut self, tokens: Vec<u32>, full_pids: Vec<u32>) -> CacheId {
         self.clock += 1;
         let clk = self.clock;
-        self.insert_entry(tokens, CacheTier::Gpu { full_pids, seam: None }, clk)
+        self.insert_entry(tokens, CacheTier::Gpu { full_pids, seam: None }, false, String::new(), clk)
     }
 
     /// Insert a GPU-resident NoPE entry with a position-0 continuation seam (prefix special case).
@@ -316,14 +359,32 @@ impl ChunkCache {
         first_logits: Option<(Vec<f32>, u32, usize)>,
         parent_prompt_len: Option<usize>,
     ) -> CacheId {
+        self.insert_gpu_seam_ex(tokens, full_pids, swa_pids, cs_seam, first_logits, parent_prompt_len, true, false, String::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_gpu_seam_ex(
+        &mut self,
+        tokens: Vec<u32>,
+        full_pids: Vec<u32>,
+        swa_pids: Vec<(usize, u32)>,
+        cs_seam: Vec<u8>,
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        parent_prompt_len: Option<usize>,
+        pos0_valid: bool,
+        pinned: bool,
+        label: String,
+    ) -> CacheId {
         self.clock += 1;
         let clk = self.clock;
         self.insert_entry(
             tokens,
             CacheTier::Gpu {
                 full_pids,
-                seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, parent_prompt_len }),
+                seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, parent_prompt_len, pos0_valid }),
             },
+            pinned,
+            label,
             clk,
         )
     }
@@ -351,7 +412,7 @@ impl ChunkCache {
             let unpinned_host: Vec<CacheId> = self
                 .entries
                 .values()
-                .filter(|e| matches!(e.tier, CacheTier::Host { pinned: false, .. }))
+                .filter(|e| !e.pinned && matches!(e.tier, CacheTier::Host { .. }))
                 .map(|e| e.id)
                 .collect();
             for id in unpinned_host {
@@ -372,8 +433,8 @@ impl ChunkCache {
         while self.host_used_bytes > target_bytes {
             let mut victim: Option<(CacheId, u64)> = None;
             for e in self.entries.values() {
-                if let CacheTier::Host { pinned, .. } = e.tier {
-                    if pinned && !allow_pinned {
+                if matches!(e.tier, CacheTier::Host { .. }) {
+                    if e.pinned && !allow_pinned {
                         continue;
                     }
                     if victim.map_or(true, |(_, t)| e.last_used < t) {
@@ -385,9 +446,9 @@ impl ChunkCache {
                 return false;
             };
             if let Some(removed) = self.remove_entry(vid) {
-                if let CacheTier::Host { bytes, pinned, .. } = removed.tier {
+                if let CacheTier::Host { bytes, .. } = removed.tier {
                     self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
-                    if pinned {
+                    if removed.pinned {
                         self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
                     }
                 }
@@ -408,29 +469,62 @@ impl ChunkCache {
         self.host_evict_to(target, allow_pinned)
     }
 
-    /// Insert a host-resident NoPE chunk (e.g. a mounted `.ikv` cartridge or slice) at 0 VRAM cost.
+    /// Insert a host-resident NoPE chunk (no trailing SWA seam) at 0 VRAM cost.
+    #[cfg(test)]
     pub(super) fn insert_host_chunk(&mut self, tokens: Vec<u32>, full_pages: Vec<Vec<u8>>, label: String, pinned: bool) -> bool {
+        self.insert_host_chunk_with_seam(tokens, full_pages, None, label, pinned)
+    }
+
+    /// Insert a host-resident NoPE chunk or `.ikv` cartridge (optionally with a trailing SWA + CS
+    /// seam!) at 0 VRAM cost.
+    pub(super) fn insert_host_chunk_with_seam(
+        &mut self,
+        tokens: Vec<u32>,
+        full_pages: Vec<Vec<u8>>,
+        seam: Option<HostSeam>,
+        label: String,
+        pinned: bool,
+    ) -> bool {
         if tokens.is_empty() || tokens.len() % KV_BLK != 0 || full_pages.len() != tokens.len() / KV_BLK {
             return false;
         }
-        if let Some(eid) = self.find_exact_id(&tokens, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })) {
-            self.clock += 1;
-            let clk = self.clock;
-            if let Some(existing) = self.entries.get_mut(&eid) {
-                if let CacheTier::Host { pinned: ref mut ex_pin, label: ref mut ex_lbl, .. } = existing.tier {
-                    if pinned && !*ex_pin {
-                        *ex_pin = true;
+        let has_new_seam = seam.is_some();
+        if let Some(eid) = self.find_exact_id(&tokens, |e| matches!(e.tier, CacheTier::Host { .. })) {
+            let need_replace = self.entries.get(&eid).is_some_and(|e| match &e.tier {
+                CacheTier::Host { seam: None, .. } => has_new_seam,
+                CacheTier::Host { seam: Some(ex), .. } => {
+                    seam.as_ref().is_some_and(|ns| ns.pos0_valid && !ex.pos0_valid)
+                }
+                _ => false,
+            });
+            if !need_replace {
+                self.clock += 1;
+                let clk = self.clock;
+                if let Some(existing) = self.entries.get_mut(&eid) {
+                    if pinned && !existing.pinned {
+                        existing.pinned = true;
                         if !label.is_empty() {
-                            *ex_lbl = label;
+                            existing.label = label;
                         }
                         self.mounted_ikv += 1;
                     }
+                    existing.last_used = clk;
                 }
-                existing.last_used = clk;
+                return true;
             }
-            return true;
+            if let Some(old) = self.remove_entry(eid) {
+                if let CacheTier::Host { bytes, .. } = old.tier {
+                    self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
+                }
+                if old.pinned {
+                    self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
+                }
+            }
         }
-        let bytes: usize = full_pages.iter().map(|p| p.len()).sum::<usize>() + tokens.len() * 4;
+        let seam_bytes = seam.as_ref().map_or(0, |s| {
+            s.swa_pages.iter().map(|(_, p)| p.len()).sum::<usize>() + s.cs_seam.len()
+        });
+        let bytes: usize = full_pages.iter().map(|p| p.len()).sum::<usize>() + seam_bytes + tokens.len() * 4;
         if !pinned && !self.host_make_room(bytes, false) {
             return false;
         }
@@ -441,7 +535,9 @@ impl ChunkCache {
         let clk = self.clock;
         self.insert_entry(
             tokens,
-            CacheTier::Host { full_pages, seam: None, bytes, pinned, label },
+            CacheTier::Host { full_pages, seam, bytes },
+            pinned,
+            label,
             clk,
         );
         self.host_used_bytes += bytes;
@@ -460,7 +556,7 @@ impl ChunkCache {
         let mut best: Option<(CacheId, bool, usize, bool)> = None; // (id, on_host, len, exact)
         let mut check_id = |id: CacheId| {
             let Some(e) = self.entries.get(&id) else { return };
-            if !e.has_seam() {
+            if !e.has_pos0_seam() {
                 return;
             }
             let on_host = !e.is_gpu();
@@ -545,13 +641,16 @@ impl ChunkCache {
         for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&seam.swa_pages) {
             eng.write_page_all_slots_raw(0, pid, raw);
         }
-        let gid = self.insert_gpu_seam(
+        let gid = self.insert_gpu_seam_ex(
             removed.tokens,
             full_pids,
             swa_pids,
             seam.cs_seam,
             seam.first_logits,
             seam.parent_prompt_len,
+            seam.pos0_valid,
+            removed.pinned,
+            removed.label,
         );
         self.host_promotions += 1;
         gid
@@ -598,12 +697,18 @@ impl ChunkCache {
     ///
     /// Uses the inverted `anchor_index` so lookup cost is strictly `O(prompt.len())` regardless of
     /// how many thousands of `.ikv` cartridges or conversations are cached!
+    /// Seam-carrying page-aligned entries (e.g. `.ikv` v2) can match all the way up to
+    /// `prompt.len() - 1` when the match reaches the cartridge's exact end, pasting the trailing
+    /// SWA + CS seam directly with zero SWA replay!
     pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize) -> Vec<StitchedSpan> {
-        let stitch_limit = prompt.len().saturating_sub(swa_replay);
-        if stitch_limit < start_pos + MIN_STITCH_LEN || self.anchor_index.is_empty() {
+        let nope_limit = prompt.len().saturating_sub(swa_replay);
+        let seam_limit = prompt.len().saturating_sub(1);
+        let has_any_seam = self.gpu_seam_count > 0 || self.host_seam_count > 0;
+        let scan_limit = if has_any_seam { seam_limit.max(nope_limit) } else { nope_limit };
+        if scan_limit < start_pos + MIN_STITCH_LEN || self.anchor_index.is_empty() {
             return Vec::new();
         }
-        let window_len = stitch_limit - start_pos;
+        let window_len = scan_limit - start_pos;
         if window_len < STITCH_ANCHOR {
             return Vec::new();
         }
@@ -619,7 +724,7 @@ impl ChunkCache {
 
         let mut h = rolling_hash_init(&prompt[start_pos..start_pos + STITCH_ANCHOR]);
         let mut p = start_pos;
-        while p + STITCH_ANCHOR <= stitch_limit {
+        while p + STITCH_ANCHOR <= scan_limit {
             if let Some(hits) = self.anchor_index.get(&h) {
                 for &(eid, s) in hits {
                     let diag = (s as isize) - (p as isize);
@@ -627,6 +732,11 @@ impl ChunkCache {
                         continue;
                     }
                     let Some(entry) = self.entries.get(&eid) else { continue };
+                    let has_tail_seam = entry.has_seam() && entry.tokens.len() % KV_BLK == 0;
+                    let ext_limit = if has_tail_seam { seam_limit } else { nope_limit };
+                    if p + STITCH_ANCHOR > ext_limit {
+                        continue;
+                    }
                     let slen = (entry.tokens.len() / KV_BLK) * KV_BLK;
                     if s + STITCH_ANCHOR > slen {
                         continue;
@@ -646,9 +756,17 @@ impl ChunkCache {
                     // Extend right
                     let mut rs = s + STITCH_ANCHOR;
                     let mut rp = p + STITCH_ANCHOR;
-                    while rs < slen && rp < stitch_limit && toks[rs] == prompt[rp] {
+                    while rs < slen && rp < ext_limit && toks[rs] == prompt[rp] {
                         rs += 1;
                         rp += 1;
+                    }
+                    let use_tail_seam = has_tail_seam && rs == entry.tokens.len();
+                    if !use_tail_seam && rp > nope_limit {
+                        if lp >= nope_limit {
+                            continue;
+                        }
+                        let trim = rp - nope_limit;
+                        rs -= trim;
                     }
                     let len = rs - ls;
                     if len >= MIN_STITCH_LEN {
@@ -658,11 +776,12 @@ impl ChunkCache {
                             src_off: ls,
                             dst_off: lp,
                             len,
+                            use_tail_seam,
                         });
                     }
                 }
             }
-            if p + STITCH_ANCHOR == stitch_limit {
+            if p + STITCH_ANCHOR == scan_limit {
                 break;
             }
             let out = (prompt[p] as u64 + 1).wrapping_mul(pow);
@@ -677,10 +796,11 @@ impl ChunkCache {
             return Vec::new();
         }
 
-        // Prefer longest spans; on ties prefer GPU > Host, then page-aligned zero-copy > unaligned.
+        // Prefer longest spans; on ties prefer tail-seam > GPU > Host, then page-aligned > unaligned.
         candidates.sort_by(|a, b| {
             b.len
                 .cmp(&a.len)
+                .then_with(|| b.use_tail_seam.cmp(&a.use_tail_seam))
                 .then_with(|| b.src_is_gpu.cmp(&a.src_is_gpu))
                 .then_with(|| {
                     let al_a = a.src_off % KV_BLK == 0 && a.dst_off % KV_BLK == 0;
@@ -704,6 +824,7 @@ impl ChunkCache {
                     }
                     if c.dst_off < ch.dst_off {
                         c.len = ch.dst_off - c.dst_off;
+                        c.use_tail_seam = false;
                     } else {
                         let shift = ch_end - c.dst_off;
                         c.src_off += shift;
@@ -711,6 +832,9 @@ impl ChunkCache {
                         c.len = c.len.saturating_sub(shift);
                     }
                 }
+            }
+            if !blocked && !c.use_tail_seam && c.dst_off + c.len > nope_limit {
+                c.len = nope_limit.saturating_sub(c.dst_off);
             }
             if !blocked && c.len >= MIN_STITCH_LEN {
                 chosen.push(c);
@@ -801,6 +925,10 @@ impl ChunkCache {
         };
 
         if let Some(seam) = seam {
+            let bytes = full_pids.len() * full_stride
+                + seam.swa_pids.len() * swa_stride
+                + seam.cs_seam.len()
+                + removed.tokens.len() * 4;
             // Safe surgical deduplication in Host RAM for seam-attached entries:
             if let Some(hid) = self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: Some(_), .. })) {
                 if let Some(existing) = self.entries.get_mut(&hid) {
@@ -808,9 +936,52 @@ impl ChunkCache {
                         if hs.first_logits.is_none() && seam.first_logits.is_some() {
                             hs.first_logits = seam.first_logits;
                         }
+                        if seam.pos0_valid {
+                            hs.pos0_valid = true;
+                        }
+                    }
+                    if removed.pinned && !existing.pinned {
+                        existing.pinned = true;
+                        if !removed.label.is_empty() {
+                            existing.label = removed.label;
+                        }
                     }
                     existing.last_used = existing.last_used.max(removed.last_used);
                 }
+            } else if removed.pinned {
+                // Pinned mounted `.ikv` cartridges ALWAYS spill back to Host RAM intact!
+                if self.host_budget_bytes > 0 && self.host_used_bytes + bytes > self.host_budget_bytes {
+                    let _ = self.host_evict_to(self.host_budget_bytes.saturating_sub(bytes), false);
+                }
+                eng.gpu.sync();
+                let full_pages: Vec<Vec<u8>> = full_pids
+                    .iter()
+                    .map(|&pid| eng.read_page_all_slots_raw(1, pid))
+                    .collect();
+                let swa_pages: Vec<(usize, Vec<u8>)> = seam
+                    .swa_pids
+                    .iter()
+                    .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
+                    .collect();
+                self.insert_entry(
+                    removed.tokens,
+                    CacheTier::Host {
+                        full_pages,
+                        seam: Some(HostSeam {
+                            swa_pages,
+                            cs_seam: seam.cs_seam,
+                            first_logits: seam.first_logits,
+                            parent_prompt_len: seam.parent_prompt_len,
+                            pos0_valid: seam.pos0_valid,
+                        }),
+                        bytes,
+                    },
+                    true,
+                    removed.label,
+                    removed.last_used,
+                );
+                self.host_used_bytes += bytes;
+                self.host_spills += 1;
             } else {
                 let superseded_by_own_decode = self.entries.values().any(|hp| {
                     matches!(hp.tier, CacheTier::Host { seam: Some(ref hs), .. } if hs.parent_prompt_len == Some(removed.tokens.len()))
@@ -822,13 +993,9 @@ impl ChunkCache {
                         && gp.tokens.starts_with(&removed.tokens)
                 });
                 if self.host_budget_bytes > 0 && !superseded_by_own_decode && !superseded_by_gpu {
-                    let bytes = full_pids.len() * full_stride
-                        + seam.swa_pids.len() * swa_stride
-                        + seam.cs_seam.len()
-                        + removed.tokens.len() * 4;
                     let parent_id = seam.parent_prompt_len.and_then(|plen| {
                         self.find_exact_id(&removed.tokens[..plen], |e| {
-                            matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
+                            !e.pinned && matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
                         })
                     });
                     let reclaim = parent_id.map_or(0, |pid| match self.entries.get(&pid) {
@@ -839,7 +1006,7 @@ impl ChunkCache {
                     if bytes <= self.host_budget_bytes && self.host_make_room(net_need, false) {
                         if let Some(plen) = seam.parent_prompt_len {
                             if let Some(pid) = self.find_exact_id(&removed.tokens[..plen], |e| {
-                                matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
+                                !e.pinned && matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
                             }) {
                                 if let Some(old) = self.remove_entry(pid) {
                                     if let CacheTier::Host { bytes: ob, .. } = old.tier {
@@ -867,11 +1034,12 @@ impl ChunkCache {
                                     cs_seam: seam.cs_seam,
                                     first_logits: seam.first_logits,
                                     parent_prompt_len: seam.parent_prompt_len,
+                                    pos0_valid: seam.pos0_valid,
                                 }),
                                 bytes,
-                                pinned: false,
-                                label: String::new(),
                             },
+                            false,
+                            removed.label,
                             removed.last_used,
                         );
                         self.host_used_bytes += bytes;
@@ -888,11 +1056,19 @@ impl ChunkCache {
                 p.unpin_pid(1, pid);
             }
         } else {
-            if self.host_budget_bytes > 0
+            if (removed.pinned || self.host_budget_bytes > 0)
                 && self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })).is_none()
             {
                 let bytes = full_pids.len() * full_stride + removed.tokens.len() * 4;
-                if self.host_make_room(bytes, false) {
+                let ok = if removed.pinned {
+                    if self.host_budget_bytes > 0 && self.host_used_bytes + bytes > self.host_budget_bytes {
+                        let _ = self.host_evict_to(self.host_budget_bytes.saturating_sub(bytes), false);
+                    }
+                    true
+                } else {
+                    self.host_make_room(bytes, false)
+                };
+                if ok {
                     eng.gpu.sync();
                     let full_pages: Vec<Vec<u8>> = full_pids
                         .iter()
@@ -900,7 +1076,9 @@ impl ChunkCache {
                         .collect();
                     self.insert_entry(
                         removed.tokens,
-                        CacheTier::Host { full_pages, seam: None, bytes, pinned: false, label: String::new() },
+                        CacheTier::Host { full_pages, seam: None, bytes },
+                        removed.pinned,
+                        removed.label,
                         removed.last_used,
                     );
                     self.host_used_bytes += bytes;

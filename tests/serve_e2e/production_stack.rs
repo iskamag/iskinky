@@ -169,6 +169,43 @@ fn production_stack_unified_e2e() {
         .collect::<String>();
     let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", 8, &ikv_path).expect("pack_ikv under kv4+qualia");
     assert_eq!(hdr.model_fp, fp_qualia, ".ikv header must carry the .qualia fingerprint");
+    assert!(hdr.has_seam(), "v2 .ikv under kv4+qualia must carry trailing SWA+CS seam");
+
+    // Also pack a sub-1024-tok pos-0 `.ikv` (`bos_sink=0`) with SWA+CS seam under `--kv4 --loop-cd --qualia`
+    // and verify 100% bit-exact zero-replay prefix reload!
+    let ikv0_path = std::env::temp_dir().join(format!("inkling_prod_pos0_{}.ikv", std::process::id()));
+    let hdr0 = pack_ikv(&eng, &tk, &doc_text, "prod_doc_pos0", 0, &ikv0_path).expect("pack_ikv bos_sink=0 under kv4+qualia");
+    assert_eq!(hdr0.bos_stripped, 0);
+    assert!(hdr0.has_seam());
+    {
+        let cart0 = inkling::ikv::load_ikv(&ikv0_path).expect("load pos0 .ikv");
+        let suffix = tk.encode("\nSummarize the engine architecture in one short sentence.", false);
+        let mut p0 = Vec::with_capacity(cart0.tokens.len() + suffix.len());
+        p0.extend_from_slice(&cart0.tokens);
+        p0.extend_from_slice(&suffix);
+
+        let ref_out = {
+            let mut s0 = PagedBatchEngine::new(&eng, 2).with_prefix_sharing(false).with_chunk_reuse(false);
+            s0.admit(ServeReq::greedy(p0.clone(), 16, Some(tk.eos))).unwrap();
+            s0.run().pop().unwrap()
+        };
+        let seam_out = {
+            let mut s1 = PagedBatchEngine::new(&eng, 2).with_prefix_sharing(true).with_chunk_reuse(true);
+            s1.mount_ikv(&ikv0_path).expect("mount pos0 .ikv under kv4+qualia");
+            s1.admit(ServeReq::greedy(p0, 16, Some(tk.eos))).unwrap();
+            let o = s1.run().pop().unwrap();
+            let st = s1.stats();
+            assert_eq!(st.prefix_hits, 1, "pos-0 .ikv must hit prefix cache");
+            assert_eq!(o.cached_prefix_tokens, cart0.tokens.len());
+            o
+        };
+        assert_eq!(seam_out.tokens, ref_out.tokens, "pos-0 .ikv SWA+CS seam must be 100% bit-exact under kv4+loopcd+qualia");
+        eprintln!(
+            "[prod_stack] pos-0 .ikv SWA+CS seam BIT-EXACT ({} tok reused, {} swa seam pages, 0 replay)",
+            cart0.tokens.len(), hdr0.n_swa_pages
+        );
+    }
+    let _ = std::fs::remove_file(&ikv0_path);
 
     eng.attach_dspark(&dpath, 5);
 

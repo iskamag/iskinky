@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crate::engine::{BatchSample, Engine};
 use crate::json::{json_escape, parse_json};
-use crate::paged::{seq_page_demand, swa_pages, KV_BLK};
+use crate::paged::KV_BLK;
 use crate::specdec::SpecCfg;
 use crate::tokenizer::Tokenizer;
 use super::openai::*;
@@ -174,8 +174,8 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                             format!("{{\"status\":\"mounted\",\"path\":{},\"tokens\":{n},\"slice\":[{s},{e}]}}\n", json_escape(&path))
                         }),
                         (None, None) => engine.mount_ikv(Path::new(&path)).map(|h| {
-                            format!("{{\"status\":\"mounted\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"mode\":{}}}\n",
-                                json_escape(&path), json_escape(&h.label), h.n_tokens, h.n_pages, json_escape(h.mode.name()))
+                            format!("{{\"status\":\"mounted\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"swa_pages\":{},\"mode\":{}}}\n",
+                                json_escape(&path), json_escape(&h.label), h.n_tokens, h.n_pages, h.n_swa_pages, json_escape(h.mode.name()))
                         }),
                         _ => Err("both start_tok and end_tok are required for slice mount".into()),
                     };
@@ -184,10 +184,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                 IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx } => {
                     // Check slot + page budget (preserving active reservations!) before running pack_ikv_on.
                     let aligned_n = (tk_arc.encode(&text, false).len() / KV_BLK) * KV_BLK;
-                    let total_in = bos_sink.saturating_add(aligned_n);
-                    let total_src = total_in.div_ceil(KV_BLK);
-                    let need_full = total_src + if bos_sink > 0 { aligned_n / KV_BLK } else { 0 };
-                    let need_swa = seq_page_demand(total_in).0.max(swa_pages(eng.chunk).min(total_src));
+                    let (need_swa, need_full) = crate::ikv::pack_ikv_page_demand(aligned_n, bos_sink, eng.chunk, true);
                     let (res_swa, res_full) = engine.tracker.reserved_remaining(&engine.active_demands());
                     let can_fit = if engine.free_slots.is_empty() || engine.inflight_b1.is_some() {
                         false
@@ -215,8 +212,8 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                                 if mount {
                                     engine.mount_ikv(outp)?;
                                 }
-                                Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"bos_stripped\":{},\"mode\":{},\"mounted\":{}}}\n",
-                                    json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_pages, h.bos_stripped, json_escape(h.mode.name()), mount))
+                                Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"swa_pages\":{},\"bos_stripped\":{},\"mode\":{},\"mounted\":{}}}\n",
+                                    json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_pages, h.n_swa_pages, h.bos_stripped, json_escape(h.mode.name()), mount))
                             });
                         engine.free_slots.push_back(slot);
                         let _ = tx.send(res);

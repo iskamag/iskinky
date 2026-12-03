@@ -1,17 +1,23 @@
-//! Pre-processed `.ikv` KV cartridges for Inkling 2 Mini (NoPE full-attention pages).
+//! Pre-processed `.ikv` KV cartridges for Inkling 2 Mini (NoPE full-attention pages + optional
+//! trailing SWA window & 3-tap conv seam).
 //!
 //! Because Inkling 2 Mini has zero RoPE (`rope.dimension_count == 0`) on its 8 global full-attention
 //! slots, any file or document can be compiled ONCE into a 4 KiB-aligned `.ikv` cartridge:
-//!   - Prepends a throwaway `bos_sink` prefix (default 8 tokens) during prefill, then strips it via
-//!     `Engine::gpu_reloc_paged_rows` so token 0 of the file never absorbs the BOS attention sink.
+//!   - Prepends an optional throwaway `bos_sink` prefix (default 8 tokens; 0 for pos-0 exact prefix
+//!     cartridges) during prefill, then strips it via `Engine::gpu_reloc_paged_rows` so token 0 of
+//!     an arbitrary-offset file never absorbs the BOS attention sink.
 //!   - Stores raw full-attention pages (`fp16`, `kv8`, or `WHT-KV4`) alongside the exact token IDs.
+//!   - In v2 (default), also stores the trailing SWA window (up to 32 pages / 1024 tokens, `kv8`
+//!     under `--kv4`/`--kv8` or `fp16`) and the 48-slot 3-tap conv seam (`CS_SEQ * 4` bytes) at the
+//!     end of the file, enabling zero-replay paste for sub-1024-token files AND arbitrary-offset
+//!     end-of-prompt files alike!
 //!   - Mounts whole files OR arbitrary page-aligned slices (`sed`/ranged reads!) directly into
 //!     `PagedBatchEngine`'s `ChunkCache` (GPU VRAM or Host RAM spill tier) for cross-user &
 //!     multi-agent reuse at ANY offset with zero full-slot recomputation!
 
-use crate::engine::Engine;
+use crate::engine::{Engine, CS_SEQ, EXT};
 use crate::kvcache_disk::hash_tokens;
-use crate::paged::KV_BLK;
+use crate::paged::{KV_BLK, SWA_PAGES};
 use crate::scr::RowReloc;
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
@@ -21,7 +27,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const IKV_MAGIC: &[u8; 8] = b"INKIKV01";
-pub const IKV_VERSION: u32 = 1;
+pub const IKV_VERSION: u32 = 2;
 pub const IKV_ALIGN: usize = 4096;
 pub const DEFAULT_BOS_SINK: usize = 8;
 
@@ -75,6 +81,12 @@ pub struct IkvHeader {
     pub model_fp: u64,
     pub token_hash: u64,
     pub payload_off: u64,
+    /// Trailing SWA + 3-tap conv seam metadata (all 0 in v1 or `--no-swa-seam` cartridges).
+    pub n_swa_pages: u32,
+    pub n_swa_slots: u32,
+    pub swa_page_bytes: u32,
+    pub cs_bytes: u32,
+    pub seam_off: u64,
     pub label: String,
 }
 
@@ -92,11 +104,25 @@ impl IkvHeader {
         buf[40..48].copy_from_slice(&self.model_fp.to_le_bytes());
         buf[48..56].copy_from_slice(&self.token_hash.to_le_bytes());
         buf[56..64].copy_from_slice(&self.payload_off.to_le_bytes());
-        let lb = self.label.as_bytes();
-        let max_l = IKV_ALIGN - 68;
-        let llen = lb.len().min(max_l);
-        buf[64..68].copy_from_slice(&(llen as u32).to_le_bytes());
-        buf[68..68 + llen].copy_from_slice(&lb[..llen]);
+        if self.version == 1 {
+            let lb = self.label.as_bytes();
+            let max_l = IKV_ALIGN - 68;
+            let llen = lb.len().min(max_l);
+            buf[64..68].copy_from_slice(&(llen as u32).to_le_bytes());
+            buf[68..68 + llen].copy_from_slice(&lb[..llen]);
+        } else {
+            buf[64..68].copy_from_slice(&self.n_swa_pages.to_le_bytes());
+            buf[68..72].copy_from_slice(&self.n_swa_slots.to_le_bytes());
+            buf[72..76].copy_from_slice(&self.swa_page_bytes.to_le_bytes());
+            buf[76..80].copy_from_slice(&self.cs_bytes.to_le_bytes());
+            buf[80..88].copy_from_slice(&self.seam_off.to_le_bytes());
+            // 88..92 reserved (0)
+            let lb = self.label.as_bytes();
+            let max_l = IKV_ALIGN - 96;
+            let llen = lb.len().min(max_l);
+            buf[92..96].copy_from_slice(&(llen as u32).to_le_bytes());
+            buf[96..96 + llen].copy_from_slice(&lb[..llen]);
+        }
         buf
     }
 
@@ -107,7 +133,7 @@ impl IkvHeader {
         let rd_u32 = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
         let rd_u64 = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
         let version = rd_u32(8);
-        if version != IKV_VERSION {
+        if version != 1 && version != IKV_VERSION {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported ikv version {version}")));
         }
         let mode = IkvMode::from_u32(rd_u32(12))?;
@@ -119,8 +145,20 @@ impl IkvHeader {
         let model_fp = rd_u64(40);
         let token_hash = rd_u64(48);
         let payload_off = rd_u64(56);
-        let llen = (rd_u32(64) as usize).min(IKV_ALIGN - 68);
-        let label = String::from_utf8_lossy(&buf[68..68 + llen]).to_string();
+        let (n_swa_pages, n_swa_slots, swa_page_bytes, cs_bytes, seam_off, label) = if version == 1 {
+            let llen = (rd_u32(64) as usize).min(IKV_ALIGN - 68);
+            let label = String::from_utf8_lossy(&buf[68..68 + llen]).to_string();
+            (0, 0, 0, 0, 0, label)
+        } else {
+            let n_swa_pages = rd_u32(64);
+            let n_swa_slots = rd_u32(68);
+            let swa_page_bytes = rd_u32(72);
+            let cs_bytes = rd_u32(76);
+            let seam_off = rd_u64(80);
+            let llen = (rd_u32(92) as usize).min(IKV_ALIGN - 96);
+            let label = String::from_utf8_lossy(&buf[96..96 + llen]).to_string();
+            (n_swa_pages, n_swa_slots, swa_page_bytes, cs_bytes, seam_off, label)
+        };
         if n_tokens == 0 || n_tokens as usize % KV_BLK != 0 || n_pages as usize != n_tokens as usize / KV_BLK {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -137,6 +175,33 @@ impl IkvHeader {
                 format!("invalid ikv payload_off {payload_off} < {min_off}"),
             ));
         }
+        if n_swa_pages == 0 {
+            if n_swa_slots != 0 || swa_page_bytes != 0 || cs_bytes != 0 || seam_off != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ikv non-zero seam metadata with n_swa_pages=0",
+                ));
+            }
+        } else {
+            if n_swa_pages > n_pages || n_swa_pages as usize > SWA_PAGES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid ikv n_swa_pages={n_swa_pages} (n_pages={n_pages}, max={SWA_PAGES})"),
+                ));
+            }
+            if n_swa_slots == 0 || swa_page_bytes == 0 || cs_bytes == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ikv zero swa/cs seam size",
+                ));
+            }
+            if seam_off < payload_off {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid ikv seam_off {seam_off} < payload_off {payload_off}"),
+                ));
+            }
+        }
         Ok(Self {
             version,
             mode,
@@ -148,8 +213,17 @@ impl IkvHeader {
             model_fp,
             token_hash,
             payload_off,
+            n_swa_pages,
+            n_swa_slots,
+            swa_page_bytes,
+            cs_bytes,
+            seam_off,
             label,
         })
+    }
+
+    pub fn has_seam(&self) -> bool {
+        self.n_swa_pages > 0
     }
 
     pub fn page_stride_bytes(&self) -> usize {
@@ -159,19 +233,43 @@ impl IkvHeader {
     pub fn payload_bytes(&self) -> usize {
         self.n_pages as usize * self.page_stride_bytes()
     }
+
+    pub fn swa_page_stride_bytes(&self) -> usize {
+        self.n_swa_slots as usize * self.swa_page_bytes as usize
+    }
+
+    pub fn seam_bytes(&self) -> usize {
+        if self.n_swa_pages == 0 {
+            0
+        } else {
+            self.n_swa_pages as usize * (4 + self.swa_page_stride_bytes()) + self.cs_bytes as usize
+        }
+    }
 }
 
-/// Loaded `.ikv` cartridge in host RAM (tokens + raw full-attention pages).
+/// Optional trailing SWA window + 48-slot 3-tap conv state stored at the end of a v2 `.ikv` cartridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IkvTailSeam {
+    /// Trailing SWA pages `(logical_page_in_cartridge, raw_all_slots_bytes)`.
+    pub swa_pages: Vec<(usize, Vec<u8>)>,
+    /// 48-slot 3-tap conv state snapshot (`CS_SEQ * 4` bytes) at the exact end of the cartridge.
+    pub cs_seam: Vec<u8>,
+}
+
+/// Loaded `.ikv` cartridge in host RAM (tokens + raw full-attention pages + optional SWA/CS seam).
 #[derive(Clone)]
 pub struct IkvCartridge {
     pub header: IkvHeader,
     pub tokens: Vec<u32>,
     /// `n_pages` entries, each `[n_full * page_bytes]` raw GPU page bytes.
     pub pages: Vec<Vec<u8>>,
+    /// Optional trailing SWA window + 3-tap conv seam at the end of the cartridge.
+    pub seam: Option<IkvTailSeam>,
 }
 
 impl IkvCartridge {
-    /// Validate that this cartridge matches the loaded `Engine` (model fingerprint + KV encoding).
+    /// Validate that this cartridge matches the loaded `Engine` (model fingerprint + KV encoding,
+    /// including SWA & conv-state geometry when a trailing seam is present).
     pub fn validate_for_engine(&self, eng: &Engine) -> Result<(), String> {
         let want_mode = IkvMode::from_engine(eng);
         if self.header.mode != want_mode {
@@ -180,13 +278,30 @@ impl IkvCartridge {
                 self.header.mode, want_mode
             ));
         }
-        let (_, n_full) = eng.paged_slot_counts();
+        let (n_swa, n_full) = eng.paged_slot_counts();
         let pb = eng.kind_page_bytes(1);
         if self.header.n_full as usize != n_full || self.header.page_bytes as usize != pb {
             return Err(format!(
                 "ikv geometry mismatch: cartridge {}x{} B vs engine {}x{} B",
                 self.header.n_full, self.header.page_bytes, n_full, pb
             ));
+        }
+        if let Some(seam) = &self.seam {
+            let swa_pb = eng.kind_page_bytes(0);
+            let want_cs = CS_SEQ * 4;
+            if self.header.n_swa_slots as usize != n_swa
+                || self.header.swa_page_bytes as usize != swa_pb
+                || self.header.cs_bytes as usize != want_cs
+            {
+                return Err(format!(
+                    "ikv SWA seam geometry mismatch: cartridge {}x{} B + {} B cs vs engine {}x{} B + {} B cs",
+                    self.header.n_swa_slots, self.header.swa_page_bytes, self.header.cs_bytes,
+                    n_swa, swa_pb, want_cs
+                ));
+            }
+            if seam.swa_pages.len() != self.header.n_swa_pages as usize || seam.cs_seam.len() != want_cs {
+                return Err("ikv SWA seam payload length mismatch".into());
+            }
         }
         let fp = engine_fingerprint(eng);
         if self.header.model_fp != fp {
@@ -201,6 +316,17 @@ impl IkvCartridge {
     /// Extract a page-aligned slice `[start_page .. end_page)` (`(tokens, raw_full_pages)`).
     /// Useful for ranged `sed` / `read_file` slices with zero GPU recomputation!
     pub fn slice_pages(&self, start_page: usize, end_page: usize) -> Option<(Vec<u32>, Vec<Vec<u8>>)> {
+        let (toks, pages, _) = self.slice_pages_with_seam(start_page, end_page)?;
+        Some((toks, pages))
+    }
+
+    /// Like `slice_pages`, also preserving the rebased trailing SWA + CS seam whenever the slice
+    /// reaches the exact end of the cartridge (`end_page >= n_pages`).
+    pub fn slice_pages_with_seam(
+        &self,
+        start_page: usize,
+        end_page: usize,
+    ) -> Option<(Vec<u32>, Vec<Vec<u8>>, Option<IkvTailSeam>)> {
         let np = self.pages.len();
         let sp = start_page.min(np);
         let ep = end_page.min(np);
@@ -218,9 +344,27 @@ impl IkvCartridge {
             return None;
         }
         let n_take = aligned_len / KV_BLK;
+        let seam = if sp + n_take == np {
+            self.seam.as_ref().and_then(|s| {
+                let rebased: Vec<(usize, Vec<u8>)> = s
+                    .swa_pages
+                    .iter()
+                    .filter(|&&(lp, _)| lp >= sp)
+                    .map(|(lp, raw)| (lp - sp, raw.clone()))
+                    .collect();
+                if rebased.is_empty() {
+                    None
+                } else {
+                    Some(IkvTailSeam { swa_pages: rebased, cs_seam: s.cs_seam.clone() })
+                }
+            })
+        } else {
+            None
+        };
         Some((
             self.tokens[t0..t0 + aligned_len].to_vec(),
             self.pages[sp..sp + n_take].to_vec(),
+            seam,
         ))
     }
 
@@ -229,6 +373,17 @@ impl IkvCartridge {
         let sp = start_tok.div_ceil(KV_BLK);
         let ep = end_tok.min(self.tokens.len()) / KV_BLK;
         self.slice_pages(sp, ep)
+    }
+
+    /// Like `slice_tokens_aligned`, also preserving the trailing SWA + CS seam when the slice hits the end.
+    pub fn slice_tokens_aligned_with_seam(
+        &self,
+        start_tok: usize,
+        end_tok: usize,
+    ) -> Option<(Vec<u32>, Vec<Vec<u8>>, Option<IkvTailSeam>)> {
+        let sp = start_tok.div_ceil(KV_BLK);
+        let ep = end_tok.min(self.tokens.len()) / KV_BLK;
+        self.slice_pages_with_seam(sp, ep)
     }
 }
 
@@ -240,7 +395,26 @@ fn align_up(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
 
-/// Compile `text` into a BOS-stripped, 4 KiB-aligned `.ikv` cartridge on disk.
+/// Exact `(need_swa, need_full)` free page headroom required by `pack_ikv_on_with_seam`.
+pub fn pack_ikv_page_demand(aligned_n: usize, bos_sink: usize, chunk: usize, include_seam: bool) -> (usize, usize) {
+    let n_pages = aligned_n / KV_BLK;
+    let total_in = bos_sink.saturating_add(aligned_n);
+    let total_src = total_in.div_ceil(KV_BLK);
+    let need_full = total_src + if bos_sink > 0 { n_pages } else { 0 };
+    let prefill_swa = crate::paged::seq_page_demand(total_in)
+        .0
+        .max(crate::paged::swa_pages(chunk).min(total_src));
+    // Post-prefill SWA tail reloc streams 1 temp SWA page at a time after `paged_finish_prefill_on`
+    // has already retired the stream down to `<= SWA_PAGES` live pages.
+    let reloc_swa = if include_seam && bos_sink > 0 {
+        total_src.min(SWA_PAGES) + 1
+    } else {
+        0
+    };
+    (prefill_swa.max(reloc_swa), need_full)
+}
+
+/// Compile `text` into a 4 KiB-aligned v2 `.ikv` cartridge on disk (with trailing SWA + CS seam).
 /// Uses stream `0` of `eng` and resets stream `0` before returning (0 page leaks).
 pub fn pack_ikv(
     eng: &Engine,
@@ -250,7 +424,20 @@ pub fn pack_ikv(
     bos_sink: usize,
     out_path: &Path,
 ) -> io::Result<IkvHeader> {
-    pack_ikv_on(eng, 0, tk, text, label, bos_sink, out_path)
+    pack_ikv_on_with_seam(eng, 0, tk, text, label, bos_sink, true, out_path)
+}
+
+/// Like `pack_ikv`, with explicit control over whether to store the trailing SWA + CS seam.
+pub fn pack_ikv_with_seam(
+    eng: &Engine,
+    tk: &Tokenizer,
+    text: &str,
+    label: &str,
+    bos_sink: usize,
+    include_seam: bool,
+    out_path: &Path,
+) -> io::Result<IkvHeader> {
+    pack_ikv_on_with_seam(eng, 0, tk, text, label, bos_sink, include_seam, out_path)
 }
 
 /// Like `pack_ikv`, using a caller-specified free stream `slot` (resets `slot` before returning).
@@ -261,6 +448,20 @@ pub fn pack_ikv_on(
     text: &str,
     label: &str,
     bos_sink: usize,
+    out_path: &Path,
+) -> io::Result<IkvHeader> {
+    pack_ikv_on_with_seam(eng, slot, tk, text, label, bos_sink, true, out_path)
+}
+
+/// Like `pack_ikv_on`, with explicit control over whether to store the trailing SWA + CS seam.
+pub fn pack_ikv_on_with_seam(
+    eng: &Engine,
+    slot: usize,
+    tk: &Tokenizer,
+    text: &str,
+    label: &str,
+    bos_sink: usize,
+    include_seam: bool,
     out_path: &Path,
 ) -> io::Result<IkvHeader> {
     assert!(eng.paged_decode(), "pack_ikv requires paged KV");
@@ -293,11 +494,7 @@ pub fn pack_ikv_on(
     }
 
     // Check free page headroom before touching the pool so live servers never panic under load.
-    let total_src = total_in.div_ceil(KV_BLK);
-    let need_full = total_src + if bos_sink > 0 { n_pages } else { 0 };
-    let need_swa = crate::paged::seq_page_demand(total_in)
-        .0
-        .max(crate::paged::swa_pages(eng.chunk).min(total_src));
+    let (need_swa, need_full) = pack_ikv_page_demand(aligned_n, bos_sink, eng.chunk, include_seam);
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
@@ -330,8 +527,8 @@ pub fn pack_ikv_on(
         let _ = ses.prefill(&full_input);
     }
 
-    // Read the `n_pages` clean full-attention pages: if `bos_sink > 0`, relocate rows
-    // `[bos_sink .. bos_sink + aligned_n)` into freshly allocated clean pages `[0 .. n_pages)`!
+    // 1. Read the `n_pages` clean full-attention pages: if `bos_sink > 0`, relocate rows
+    //    `[bos_sink .. bos_sink + aligned_n)` into freshly allocated clean pages `[0 .. n_pages)`!
     let raw_pages: Vec<Vec<u8>> = if bos_sink == 0 {
         let pids: Vec<u32> = {
             let pg = eng.paged.borrow();
@@ -363,12 +560,93 @@ pub fn pack_ikv_on(
         }
         pages
     };
+
+    // 2. Optionally capture the trailing SWA window (`swa_lp0 .. n_pages`, up to 32 pages) +
+    //    48-slot 3-tap conv state snapshot so the file can be pasted with zero SWA replay!
+    let swa_lp0 = (aligned_n + 1).saturating_sub(EXT) / KV_BLK;
+    let n_swa_tail = n_pages - swa_lp0;
+    let seam: Option<IkvTailSeam> = if include_seam {
+        let cs_seam = eng.snapshot_stream_cs(slot);
+        let swa_pages: Vec<(usize, Vec<u8>)> = if bos_sink == 0 {
+            let pids: Vec<(usize, u32)> = {
+                let pg = eng.paged.borrow();
+                let p = pg.as_ref().unwrap();
+                (swa_lp0..n_pages)
+                    .map(|lp| {
+                        let idx = p.seqs[slot].swa.index_of(lp);
+                        assert_eq!(p.seqs[slot].swa.page_of[idx], lp as i64, "missing SWA tail page {lp}");
+                        (lp, p.seqs[slot].swa.entries[idx])
+                    })
+                    .collect()
+            };
+            pids.into_iter()
+                .map(|(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
+                .collect()
+        } else {
+            // Stream-relocate 1 output SWA page at a time using a single temp SWA page so `pack-ikv`
+            // never needs more SWA pages than normal single-stream prefill (works on tight 1-stream
+            // `--kv4` pools and busy live servers!).
+            let (src_swa_pt, src_swa_wrap, tmp_pid, keep_lp) = {
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                let keep = (p.seqs[slot].n_pos + 1).saturating_sub(EXT) / KV_BLK;
+                let sp = p.seqs[slot].swa.entries.clone();
+                let sw = p.seqs[slot].swa.wrap;
+                let tp = p.swa.alloc();
+                (sp, sw, tp, keep)
+            };
+            // Copy from `swa_lp0 * KV_BLK` whenever its source page is still live; otherwise
+            // start at `(aligned_n + 1).saturating_sub(EXT)` (the exact oldest key any subsequent
+            // token can attend to, guaranteed live even when `bos_sink % KV_BLK == KV_BLK - 1`).
+            let first_stripped = if (bos_sink + swa_lp0 * KV_BLK) / KV_BLK >= keep_lp {
+                swa_lp0 * KV_BLK
+            } else {
+                (aligned_n + 1).saturating_sub(EXT).max(swa_lp0 * KV_BLK)
+            };
+            let mut pages: Vec<(usize, Vec<u8>)> = Vec::with_capacity(n_swa_tail);
+            for i in 0..n_swa_tail {
+                let lp = swa_lp0 + i;
+                let seg_start = (lp * KV_BLK).max(first_stripped);
+                let seg_end = ((lp + 1) * KV_BLK).min(aligned_n);
+                let run = RowReloc {
+                    old_pos: bos_sink + seg_start,
+                    new_pos: seg_start - lp * KV_BLK,
+                    len: seg_end - seg_start,
+                };
+                eng.gpu_reloc_paged_rows(0, &src_swa_pt, &[tmp_pid], src_swa_wrap, 0, &[run]);
+                pages.push((lp, eng.read_page_all_slots_raw(0, tmp_pid)));
+            }
+            {
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().unwrap();
+                p.unpin_pid(0, tmp_pid);
+            }
+            pages
+        };
+        Some(IkvTailSeam { swa_pages, cs_seam })
+    } else {
+        None
+    };
+
     eng.reset_stream(slot);
 
-    let (_, n_full) = eng.paged_slot_counts();
+    let (n_swa, n_full) = eng.paged_slot_counts();
     let page_bytes = eng.kind_page_bytes(1);
+    let swa_page_bytes = eng.kind_page_bytes(0);
     let tok_bytes = aligned_n * 4;
     let payload_off = IKV_ALIGN + align_up(tok_bytes, IKV_ALIGN);
+    let payload_end = payload_off + n_pages * (n_full * page_bytes);
+    let (n_swa_pages, n_swa_slots, swa_pb_hdr, cs_bytes, seam_off) = if let Some(ref s) = seam {
+        (
+            s.swa_pages.len() as u32,
+            n_swa as u32,
+            swa_page_bytes as u32,
+            s.cs_seam.len() as u32,
+            align_up(payload_end, IKV_ALIGN) as u64,
+        )
+    } else {
+        (0, 0, 0, 0, 0)
+    };
     let hdr = IkvHeader {
         version: IKV_VERSION,
         mode: IkvMode::from_engine(eng),
@@ -380,14 +658,25 @@ pub fn pack_ikv_on(
         model_fp: engine_fingerprint(eng),
         token_hash: hash_tokens(content_toks),
         payload_off: payload_off as u64,
+        n_swa_pages,
+        n_swa_slots,
+        swa_page_bytes: swa_pb_hdr,
+        cs_bytes,
+        seam_off,
         label: label.to_string(),
     };
 
-    write_ikv_file(out_path, &hdr, content_toks, &raw_pages)?;
+    write_ikv_file(out_path, &hdr, content_toks, &raw_pages, seam.as_ref())?;
     Ok(hdr)
 }
 
-pub fn write_ikv_file(path: &Path, hdr: &IkvHeader, tokens: &[u32], pages: &[Vec<u8>]) -> io::Result<()> {
+pub fn write_ikv_file(
+    path: &Path,
+    hdr: &IkvHeader,
+    tokens: &[u32],
+    pages: &[Vec<u8>],
+    seam: Option<&IkvTailSeam>,
+) -> io::Result<()> {
     let mut f = File::create(path)?;
     f.write_all(&hdr.encode())?;
     let mut tok_buf = Vec::with_capacity(tokens.len() * 4);
@@ -402,6 +691,23 @@ pub fn write_ikv_file(path: &Path, hdr: &IkvHeader, tokens: &[u32], pages: &[Vec
     for p in pages {
         debug_assert_eq!(p.len(), hdr.page_stride_bytes());
         f.write_all(p)?;
+    }
+    if let Some(s) = seam {
+        debug_assert_eq!(s.swa_pages.len(), hdr.n_swa_pages as usize);
+        debug_assert_eq!(s.cs_seam.len(), hdr.cs_bytes as usize);
+        let payload_end = (hdr.payload_off as usize) + hdr.payload_bytes();
+        let seam_pad = (hdr.seam_off as usize).checked_sub(payload_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "ikv seam_off precedes payload_end")
+        })?;
+        if seam_pad > 0 {
+            f.write_all(&vec![0u8; seam_pad])?;
+        }
+        for (lp, raw) in &s.swa_pages {
+            debug_assert_eq!(raw.len(), hdr.swa_page_stride_bytes());
+            f.write_all(&(*lp as u32).to_le_bytes())?;
+            f.write_all(raw)?;
+        }
+        f.write_all(&s.cs_seam)?;
     }
     f.sync_all()?;
     Ok(())
@@ -451,6 +757,37 @@ pub fn load_ikv(path: &Path) -> io::Result<IkvCartridge> {
         ));
     }
 
+    let swa_stride_u64 = if hdr.n_swa_pages > 0 {
+        let ss = (hdr.n_swa_slots as u64)
+            .checked_mul(hdr.swa_page_bytes as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv swa stride overflow"))?;
+        let per_page = ss
+            .checked_add(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv swa entry size overflow"))?;
+        let swa_total = (hdr.n_swa_pages as u64)
+            .checked_mul(per_page)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv swa total overflow"))?;
+        let seam_total = swa_total
+            .checked_add(hdr.cs_bytes as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv seam size overflow"))?;
+        if hdr.seam_off < payload_end || hdr.seam_off > file_len {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "ikv seam_off out of bounds"));
+        }
+        let seam_end = hdr
+            .seam_off
+            .checked_add(seam_total)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ikv seam end overflow"))?;
+        if seam_end > file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("ikv seam exceeds file size ({seam_end} > {file_len})"),
+            ));
+        }
+        ss
+    } else {
+        0
+    };
+
     let mut tbuf = vec![0u8; tok_bytes as usize];
     f.read_exact(&mut tbuf)?;
     let tokens: Vec<u32> = tbuf
@@ -470,7 +807,33 @@ pub fn load_ikv(path: &Path) -> io::Result<IkvCartridge> {
         f.read_exact(&mut p)?;
         pages.push(p);
     }
-    Ok(IkvCartridge { header: hdr, tokens, pages })
+
+    let seam = if hdr.n_swa_pages > 0 {
+        f.seek(SeekFrom::Start(hdr.seam_off))?;
+        let swa_stride = swa_stride_u64 as usize;
+        let mut swa_pages = Vec::with_capacity(hdr.n_swa_pages as usize);
+        let mut lp_buf = [0u8; 4];
+        for _ in 0..hdr.n_swa_pages {
+            f.read_exact(&mut lp_buf)?;
+            let lp = u32::from_le_bytes(lp_buf);
+            if lp >= hdr.n_pages {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("ikv swa page logical index {lp} >= n_pages {}", hdr.n_pages),
+                ));
+            }
+            let mut raw = vec![0u8; swa_stride];
+            f.read_exact(&mut raw)?;
+            swa_pages.push((lp as usize, raw));
+        }
+        let mut cs_seam = vec![0u8; hdr.cs_bytes as usize];
+        f.read_exact(&mut cs_seam)?;
+        Some(IkvTailSeam { swa_pages, cs_seam })
+    } else {
+        None
+    };
+
+    Ok(IkvCartridge { header: hdr, tokens, pages, seam })
 }
 
 #[cfg(test)]
@@ -478,13 +841,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ikv_header_and_file_roundtrip_and_slice() {
+    fn ikv_v1_compat_and_v2_seam_roundtrip_and_slice() {
         let tokens: Vec<u32> = (0..128).map(|i| 100 + i).collect();
         let stride = 8 * 64;
         let pages: Vec<Vec<u8>> = (0..4).map(|p| vec![(p * 17 + 3) as u8; stride]).collect();
         let payload_off = IKV_ALIGN + align_up(tokens.len() * 4, IKV_ALIGN);
-        let hdr = IkvHeader {
-            version: IKV_VERSION,
+
+        // 1. v1 backward compatibility (seam = None)
+        let hdr_v1 = IkvHeader {
+            version: 1,
             mode: IkvMode::Kv4,
             bos_stripped: DEFAULT_BOS_SINK as u32,
             n_tokens: tokens.len() as u32,
@@ -494,39 +859,103 @@ mod tests {
             model_fp: 0x1234_5678_9abc_def0,
             token_hash: hash_tokens(&tokens),
             payload_off: payload_off as u64,
+            n_swa_pages: 0,
+            n_swa_slots: 0,
+            swa_page_bytes: 0,
+            cs_bytes: 0,
+            seam_off: 0,
             label: "src/engine.rs".into(),
         };
-        let tmp = std::env::temp_dir().join("inkling_test_roundtrip.ikv");
-        write_ikv_file(&tmp, &hdr, &tokens, &pages).unwrap();
-        let h2 = inspect_ikv(&tmp).unwrap();
-        assert_eq!(h2, hdr);
-        let loaded = load_ikv(&tmp).unwrap();
-        assert_eq!(loaded.tokens, tokens);
-        assert_eq!(loaded.pages, pages);
+        let tmp_v1 = std::env::temp_dir().join("inkling_test_roundtrip_v1.ikv");
+        write_ikv_file(&tmp_v1, &hdr_v1, &tokens, &pages, None).unwrap();
+        assert_eq!(inspect_ikv(&tmp_v1).unwrap(), hdr_v1);
+        let loaded_v1 = load_ikv(&tmp_v1).unwrap();
+        assert_eq!(loaded_v1.tokens, tokens);
+        assert_eq!(loaded_v1.pages, pages);
+        assert!(loaded_v1.seam.is_none());
+        let _ = std::fs::remove_file(&tmp_v1);
 
-        let (stoks, spages) = loaded.slice_pages(1, 3).unwrap();
+        // 2. v2 with trailing SWA + CS seam round-trip & slice
+        let swa_stride = 40 * 32;
+        let swa_pages: Vec<(usize, Vec<u8>)> = (0..4)
+            .map(|lp| (lp, vec![(lp * 29 + 7) as u8; swa_stride]))
+            .collect();
+        let cs_seam = vec![0xA5u8; 256];
+        let seam = IkvTailSeam { swa_pages: swa_pages.clone(), cs_seam: cs_seam.clone() };
+        let payload_end = payload_off + pages.len() * stride;
+        let seam_off = align_up(payload_end, IKV_ALIGN);
+        let hdr_v2 = IkvHeader {
+            version: IKV_VERSION,
+            mode: IkvMode::Kv4,
+            bos_stripped: 0,
+            n_tokens: tokens.len() as u32,
+            n_pages: 4,
+            n_full: 8,
+            page_bytes: 64,
+            model_fp: 0x1234_5678_9abc_def0,
+            token_hash: hash_tokens(&tokens),
+            payload_off: payload_off as u64,
+            n_swa_pages: 4,
+            n_swa_slots: 40,
+            swa_page_bytes: 32,
+            cs_bytes: cs_seam.len() as u32,
+            seam_off: seam_off as u64,
+            label: "src/kv4.rs".into(),
+        };
+        let tmp_v2 = std::env::temp_dir().join("inkling_test_roundtrip_v2.ikv");
+        write_ikv_file(&tmp_v2, &hdr_v2, &tokens, &pages, Some(&seam)).unwrap();
+        assert_eq!(inspect_ikv(&tmp_v2).unwrap(), hdr_v2);
+        let loaded_v2 = load_ikv(&tmp_v2).unwrap();
+        assert_eq!(loaded_v2.tokens, tokens);
+        assert_eq!(loaded_v2.pages, pages);
+        assert_eq!(loaded_v2.seam.as_ref(), Some(&seam));
+
+        // Mid-file slice drops seam; tail slice rebases seam!
+        let (stoks, spages, sseam) = loaded_v2.slice_pages_with_seam(1, 3).unwrap();
         assert_eq!(stoks, tokens[32..96]);
-        assert_eq!(spages.len(), 2);
-        assert_eq!(spages[0], pages[1]);
-        assert_eq!(spages[1], pages[2]);
+        assert_eq!(spages, pages[1..3]);
+        assert!(sseam.is_none());
 
-        let (atoks, apages) = loaded.slice_tokens_aligned(10, 120).unwrap();
+        let (ttoks, tpages, tseam) = loaded_v2.slice_pages_with_seam(2, 4).unwrap();
+        assert_eq!(ttoks, tokens[64..128]);
+        assert_eq!(tpages, pages[2..4]);
+        let tseam = tseam.expect("tail slice must keep rebased SWA+CS seam");
+        assert_eq!(tseam.swa_pages.len(), 2);
+        assert_eq!(tseam.swa_pages[0].0, 0);
+        assert_eq!(tseam.swa_pages[1].0, 1);
+        assert_eq!(tseam.swa_pages[0].1, swa_pages[2].1);
+        assert_eq!(tseam.cs_seam, cs_seam);
+
+        let (atoks, apages) = loaded_v2.slice_tokens_aligned(10, 120).unwrap();
         assert_eq!(atoks, tokens[32..96]);
         assert_eq!(apages.len(), 2);
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp_v2);
 
-        // Reject crafted header claiming huge payload on a 4 KiB file before allocating
+        // 3. Reject crafted header claiming huge full or seam payload BEFORE allocating
         let bad_hdr = IkvHeader {
             n_tokens: 32,
             n_pages: 1,
             n_full: u32::MAX,
             page_bytes: u32::MAX,
             payload_off: (IKV_ALIGN * 2) as u64,
+            n_swa_pages: 0,
+            n_swa_slots: 0,
+            swa_page_bytes: 0,
+            cs_bytes: 0,
+            seam_off: 0,
             label: "bad".into(),
-            ..hdr
+            ..hdr_v2.clone()
         };
         let bad_tmp = std::env::temp_dir().join("inkling_test_crafted.ikv");
         std::fs::write(&bad_tmp, bad_hdr.encode()).unwrap();
+        assert!(load_ikv(&bad_tmp).is_err());
+
+        let bad_seam_hdr = IkvHeader {
+            n_swa_slots: u32::MAX,
+            swa_page_bytes: u32::MAX,
+            ..hdr_v2
+        };
+        std::fs::write(&bad_tmp, bad_seam_hdr.encode()).unwrap();
         assert!(load_ikv(&bad_tmp).is_err());
         let _ = std::fs::remove_file(&bad_tmp);
     }
