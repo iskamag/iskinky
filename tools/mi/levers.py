@@ -194,6 +194,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
 
     p_b = with_out(sub.add_parser("loop_bold", help="row 15: outgoing steering on loop passes"))
     p_b.add_argument("--f", type=float, default=0.06)
+    p_b.add_argument("--passes", default="1,2",
+                     help="loop passes to steer (18-41 is 1,2); e.g. '2' or '1' for one pass")
 
     args = ap.parse_args(argv)
     art = W.Artifacts(args.artifacts)
@@ -211,7 +213,9 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         else:
             q = route(art, delta=args.delta, verbose=False)
     else:
-        q = loop_bold(art, f=args.f)
+        ex = [e for p in args.passes.split(",") for e in
+              range(18 + 12 * (int(p) - 1), 30 + 12 * (int(p) - 1))]
+        q = loop_bold(art, f=args.f, execs=sorted(ex))
     q.validate(strict=True)
     W.save_cartridge(q, args.out)
     print(f"wrote {args.out} ({len(q.to_bytes()):,} B): {len(q.ternary)} ternary, "

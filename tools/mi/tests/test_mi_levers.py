@@ -173,3 +173,15 @@ class RoutePushTest(unittest.TestCase):
         self.assertEqual(len(nz), 20)
         self.assertAlmostEqual(max(nz), -0.75)
         q.validate(strict=True)
+
+
+class LoopBoldPassesTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE_TENSORS, "needs the archive's gitignored tensors")
+    def test_one_pass_at_a_time(self):
+        art = W.Artifacts(ARCHIVE)
+        p1 = L.loop_bold(art, f=0.06, execs=range(18, 30))
+        p2 = L.loop_bold(art, f=0.06, execs=range(30, 42))
+        self.assertEqual(len(p1.biases), 12)
+        self.assertEqual({b.pass_mask for b in p1.biases}, {1 << 1})
+        self.assertEqual({b.pass_mask for b in p2.biases}, {1 << 2})
+        self.assertEqual(len(L.loop_bold(art, f=0.06).biases), 24)
