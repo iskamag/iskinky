@@ -73,3 +73,24 @@ class GpuqTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeadlockTest(unittest.TestCase):
+    def test_a_tool_that_locks_itself_is_deferred(self):
+        self.assertTrue(gpuq.takes_lock(["python3", "-m", "tools.mi.arm", "run"]))
+        self.assertTrue(gpuq.takes_lock(["/w/erisinky/target/release/inkling", "probe"]))
+        self.assertFalse(gpuq.takes_lock(["python3", "-m", "tools.mi.sauce", "--out", "x.md"]))
+
+    def test_deferred_run_does_not_hold_the_lock(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "lock"
+            lock.write_text("")
+            # a deferred job runs while another process holds the lock
+            import fcntl
+            with open(lock, "r") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                rc = gpuq.run([sys.executable, "-c", "pass"], eta=1, note="defer",
+                              lock=str(lock), hold=False)
+                self.assertEqual(rc, 0)

@@ -10,7 +10,12 @@ and publishes a one-line record while it holds it:
     owner, command, started, eta, note, progress
 
 `status` shows the holder (from the lock's own file plus the container's process table) and any
-published records, so waiting becomes a decision instead of a poll. Records live in
+published records, so waiting becomes a decision instead of a poll.
+
+The wrapped command may take the lock itself (`tools.mi.arm` and friends run `docker exec ink
+flock <lock> ...`). Holding it here as well deadlocks the job against itself, which is why
+`run` *defers* -- publishes the record but takes nothing -- whenever the command is one of those
+tools, and holds the lock itself otherwise. Records live in
 `.gpuq/` at the workspace root (outside the repo, shared by every worktree), and a stale record
 whose pid is gone is ignored.
 
@@ -105,13 +110,34 @@ def status() -> int:
     return 0
 
 
-def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None = None) -> int:
+LOCKING_TOOLS = ("tools.mi.arm", "tools.mi.kls", "tools.mi.eval_harness", "tools.mi.circuits",
+                 "tools.mi.influence", "tools.mi.diversity", "tools.mi.heads", "inkdev.sh",
+                 "inkling")
+
+
+def takes_lock(argv: Sequence[str]) -> bool:
+    """True when the command locks the GPU itself: holding it here would deadlock it."""
+    line = " ".join(argv)
+    return any(tool in line for tool in LOCKING_TOOLS)
+
+
+def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None = None,
+        hold: bool | None = None) -> int:
     import subprocess
     pid = os.getpid()
     owner = os.environ.get("GPUQ_OWNER") or os.environ.get("USER") or "?"
     cmd = " ".join(argv)
     started = time.time()
-    publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="waiting", started=started)
+    hold = (not takes_lock(argv)) if hold is None else hold
+    publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="waiting", started=started,
+            holds_lock=hold)
+    if not hold:
+        publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="running", started=started,
+                holds_lock=False)
+        try:
+            return subprocess.call(list(argv))
+        finally:
+            _record_path(pid).unlink(missing_ok=True)
     path = Path(lock) if lock else Path(REPO.parent) / LOCK_CONTAINER.removeprefix("/w/").lstrip("/")
     with open(path, "r") as f:                       # read-only is enough to flock, and the file is root's
         fcntl.flock(f, fcntl.LOCK_EX)
@@ -133,6 +159,10 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--eta", type=float, help="expected seconds, so a waiter can decide to return later")
     r.add_argument("--note", default="", help="what the job is, one line")
     r.add_argument("--lock", help="lock path (default: the workspace's .inkling-gpu.lock)")
+    r.add_argument("--hold-lock", dest="hold", action="store_true", default=None,
+                   help="hold the lock even for a tool that locks itself (deadlocks; do not)")
+    r.add_argument("--defer-lock", dest="hold", action="store_false",
+                   help="publish only, let the command take the lock")
     r.add_argument("cmd", nargs=argparse.REMAINDER)
     sub.add_parser("status", help="who holds the lock and what is queued")
     a = ap.parse_args(argv)
@@ -141,7 +171,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     cmd = [c for c in a.cmd if c != "--"]
     if not cmd:
         ap.error("run needs a command after --")
-    return run(cmd, eta=a.eta, note=a.note, lock=a.lock)
+    return run(cmd, eta=a.eta, note=a.note, lock=a.lock, hold=a.hold)
 
 
 if __name__ == "__main__":
