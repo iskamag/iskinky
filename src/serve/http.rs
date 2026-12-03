@@ -182,9 +182,10 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     let _ = tx.send(res);
                 }
                 IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx } => {
-                    // Check slot + page budget (preserving active reservations!) before running pack_ikv_on.
+                    // Check slot + page budget (preserving active reservations!) before running pack_ikv.
                     let aligned_n = (tk_arc.encode(&text, false).len() / KV_BLK) * KV_BLK;
-                    let (need_swa, need_full) = crate::ikv::pack_ikv_page_demand(aligned_n, bos_sink, eng.chunk, true);
+                    let opts = crate::ikv::PackOpts { bos_sink, ..Default::default() };
+                    let (need_swa, need_full) = opts.page_demand(aligned_n, eng.chunk);
                     let (res_swa, res_full) = engine.tracker.reserved_remaining(&engine.active_demands());
                     let can_fit = if engine.free_slots.is_empty() || engine.inflight_b1.is_some() {
                         false
@@ -206,7 +207,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     if can_fit {
                         let slot = engine.free_slots.pop_front().unwrap();
                         let outp = Path::new(&out_path);
-                        let res = crate::ikv::pack_ikv_on(eng, slot, &tk_arc, &text, &label, bos_sink, outp)
+                        let res = crate::ikv::pack_ikv(eng, &tk_arc, &text, &label, crate::ikv::PackOpts { slot, ..opts }, outp)
                             .map_err(|e| e.to_string())
                             .and_then(|h| {
                                 if mount {

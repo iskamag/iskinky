@@ -3,7 +3,7 @@
 //! stitching under a 12-agent swarm with a tight VRAM page budget (`--kv4`).
 
 use inkling::engine::{Engine, LoadOpts};
-use inkling::ikv::{inspect_ikv, pack_ikv, DEFAULT_BOS_SINK};
+use inkling::ikv::{inspect_ikv, pack_ikv, PackOpts, DEFAULT_BOS_SINK};
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::{PagedBatchEngine, SeqState, ServeReq};
 use inkling::specdec::SpecCfg;
@@ -60,7 +60,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     // Take a ~650-token chunk of real Rust code so it sits cleanly inside a ~1900-token prompt.
     let doc_text: String = src_file.chars().take(2400).collect();
     let ikv_path = std::env::temp_dir().join("inkling_test_kv4_cartridge.ikv");
-    let hdr = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs", DEFAULT_BOS_SINK, &ikv_path)
+    let hdr = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs", PackOpts::default(), &ikv_path)
         .expect("pack_ikv");
     let hdr2 = inspect_ikv(&ikv_path).expect("inspect_ikv");
     assert_eq!(hdr, hdr2);
@@ -186,7 +186,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     // Part 1c: Pos-0 `.ikv` (`bos_sink=0`, < 1024 tok) with SWA tail seam -> 100% BIT-EXACT reload=0!
     {
         let ikv0_path = std::env::temp_dir().join("inkling_test_kv4_pos0_seam.ikv");
-        let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs#pos0", 0, &ikv0_path).expect("pack_ikv bos_sink=0");
+        let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs#pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path).expect("pack_ikv bos_sink=0");
         assert_eq!(hdr0.bos_stripped, 0);
         assert!(hdr0.has_seam());
         let cart0 = inkling::ikv::load_ikv(&ikv0_path).expect("load pos0 ikv");
@@ -223,7 +223,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     {
         let big_text: String = src_file.chars().take(4200).collect();
         let ikv_big = std::env::temp_dir().join("inkling_test_kv4_big_seam.ikv");
-        let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kv4.rs#x2", DEFAULT_BOS_SINK, &ikv_big).expect("pack big ikv");
+        let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kv4.rs#x2", PackOpts::default(), &ikv_big).expect("pack big ikv");
         assert!(hdr_big.n_tokens > 1024, "expected >1024 tok big cartridge, got {}", hdr_big.n_tokens);
         assert_eq!(hdr_big.n_swa_pages, 32, "trailing SWA seam must cap at 32 pages (1024 tok)");
         let cart_big = inkling::ikv::load_ikv(&ikv_big).expect("load big ikv");

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use inkling::cpu_decode::{CpuDecoder, CpuModel};
 use inkling::engine::{BatchSample, Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
-use inkling::ikv::pack_ikv;
+use inkling::ikv::{pack_ikv, PackOpts};
 use inkling::paged::PageBudget;
 use inkling::serve::{PagedBatchEngine, ServeReq, ThinkingBudget};
 use inkling::session::Session;
@@ -167,14 +167,16 @@ fn production_stack_unified_e2e() {
     let doc_text = (0..18)
         .map(|i| format!("Section {i}: The heterogeneous ROCm paged inference engine combines hybrid WHT-KV4 full attention, 8-bit SWA pages, loop-wise contrastive decoding, and NoPE cross-user chunk reuse without losing numerical stability.\n"))
         .collect::<String>();
-    let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", 8, &ikv_path).expect("pack_ikv under kv4+qualia");
+    let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", PackOpts { bos_sink: 8, ..Default::default() }, &ikv_path)
+        .expect("pack_ikv under kv4+qualia");
     assert_eq!(hdr.model_fp, fp_qualia, ".ikv header must carry the .qualia fingerprint");
     assert!(hdr.has_seam(), "v2 .ikv under kv4+qualia must carry trailing SWA+CS seam");
 
     // Also pack a sub-1024-tok pos-0 `.ikv` (`bos_sink=0`) with SWA+CS seam under `--kv4 --loop-cd --qualia`
     // and verify 100% bit-exact zero-replay prefix reload!
     let ikv0_path = std::env::temp_dir().join(format!("inkling_prod_pos0_{}.ikv", std::process::id()));
-    let hdr0 = pack_ikv(&eng, &tk, &doc_text, "prod_doc_pos0", 0, &ikv0_path).expect("pack_ikv bos_sink=0 under kv4+qualia");
+    let hdr0 = pack_ikv(&eng, &tk, &doc_text, "prod_doc_pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path)
+        .expect("pack_ikv bos_sink=0 under kv4+qualia");
     assert_eq!(hdr0.bos_stripped, 0);
     assert!(hdr0.has_seam());
     {

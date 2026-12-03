@@ -987,12 +987,10 @@ impl ChunkCache {
                     matches!(hp.tier, CacheTier::Host { seam: Some(ref hs), .. } if hs.parent_prompt_len == Some(removed.tokens.len()))
                         && hp.tokens.starts_with(&removed.tokens)
                 });
-                let superseded_by_gpu = self.entries.values().any(|gp| {
-                    matches!(gp.tier, CacheTier::Gpu { seam: Some(_), .. })
-                        && gp.tokens.len() > removed.tokens.len()
-                        && gp.tokens.starts_with(&removed.tokens)
-                });
-                if self.host_budget_bytes > 0 && !superseded_by_own_decode && !superseded_by_gpu {
+                // A longer GPU entry that merely starts with this one does NOT supersede it: prefix
+                // reuse requires the whole entry to match, and a later turn can diverge after this
+                // prefix. Dropping it here loses a prefix that only this (shorter) entry can serve.
+                if self.host_budget_bytes > 0 && !superseded_by_own_decode {
                     let parent_id = seam.parent_prompt_len.and_then(|plen| {
                         self.find_exact_id(&removed.tokens[..plen], |e| {
                             !e.pinned && matches!(e.tier, CacheTier::Host { seam: Some(_), .. })

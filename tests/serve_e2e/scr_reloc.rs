@@ -85,6 +85,8 @@ fn assert_no_page_leaks(eng: &Engine, seq: usize, new_len: usize) {
 #[test]
 #[ignore]
 fn scr_same_length_length_change_and_nope_reorder() {
+    // K/V row and conv-seam bit-exactness checks below are reference-geometry comparisons.
+    let _strict = crate::StrictParity::on();
     std::env::set_var("INK_PAGED_KV", "1");
     KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
     let kv8 = kv8_env();

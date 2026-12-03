@@ -41,6 +41,8 @@ fn single_stream_greedy(eng: &Engine, tk: &Tokenizer, prompt: &[u32], steps: usi
 }
 
 pub fn check_kv4_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
+    // Single-vs-packed token equality is a bit-exactness check: pin the reference geometry.
+    let _strict = crate::StrictParity::on();
     // 1. Packed KV4 prefill must match single-stream KV4 paged prefill token-for-token!
     let p0 = synth_prompt(73, 1);
     let p1 = synth_prompt(109, 2);
