@@ -121,12 +121,12 @@ def _group(rows: Iterable[dict]) -> dict[str, list[str]]:
 
 
 def sample(backend, *, prompts: Sequence[str], samples: int, max_tokens: int, effort: str,
-           temp: float, system: str | None = None) -> list[dict]:
+           temp: float, system: str | None = None, seed_base: int = 1000) -> list[dict]:
     from tools.mi.eval_harness import _messages
     rows = []
     for k in range(samples):
         resps = backend.batch([_messages(system, p) for p in prompts], effort=effort,
-                              max_tokens=max_tokens, temp=temp, seed=1000 + k)
+                              max_tokens=max_tokens, temp=temp, seed=seed_base + k)
         rows += [{"prompt": p, "sample": k, "reply": r.text, "thinking": r.thinking}
                  for p, r in zip(prompts, resps)]
     return rows
@@ -143,6 +143,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     s.add_argument("--temp", type=float, default=1.0)
     s.add_argument("--qualia")
     s.add_argument("--system")
+    s.add_argument("--seed-base", type=int, default=1000,
+                   help="sample k uses seed_base+k; a different base measures sampling noise")
     s.add_argument("--out", required=True)
     c = sub.add_parser("compare", help="arm minus base, plus novelty against base")
     c.add_argument("base")
@@ -168,9 +170,9 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     prompts = SLOP_PROMPTS if a.prompts == "slop" else PSYCH
     with EH.LocalServe(qualia=a.qualia) as srv:
         rows = sample(srv, prompts=prompts, samples=a.samples, max_tokens=a.max_tokens,
-                      effort=a.effort, temp=a.temp, system=a.system)
+                      effort=a.effort, temp=a.temp, system=a.system, seed_base=a.seed_base)
     rec = {"tag": Path(a.out).stem, "qualia": a.qualia, "prompts": a.prompts,
-           "samples": a.samples, "temp": a.temp, "effort": a.effort,
+           "samples": a.samples, "temp": a.temp, "effort": a.effort, "seed_base": a.seed_base,
            "rows": rows, "summary": summarise(rows)}
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(rec, indent=1) + "\n")

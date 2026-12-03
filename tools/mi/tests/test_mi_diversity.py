@@ -83,6 +83,8 @@ class SampleTest(unittest.TestCase):
         rows = D.sample(b, prompts=["a", "b"], samples=3, max_tokens=10, effort="none", temp=1.0)
         self.assertEqual(len(rows), 6)
         self.assertEqual(b.seeds, [1000, 1001, 1002])
+        D.sample(b, prompts=["a"], samples=2, max_tokens=10, effort="none", temp=1.0, seed_base=2000)
+        self.assertEqual(b.seeds[-2:], [2000, 2001])
         self.assertEqual({r["sample"] for r in rows}, {0, 1, 2})
 
 

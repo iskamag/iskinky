@@ -119,6 +119,15 @@ impl<'a> Session<'a> {
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
         let dump = std::env::var("INK_DUMP_TOKENS").is_ok();
+        // `Engine::logits` is the single-stream slot: a batched (paged) session would record
+        // another stream's distribution, so only stream 0 of the single-stream path is dumped.
+        let ldump = crate::logit_dump::enabled() && self.stream == 0 && !eng.paged_decode();
+        if crate::logit_dump::enabled() && !ldump && !crate::logit_dump::warned() {
+            eprintln!("[logits-dump] disabled for this run: only the single-stream decode path dumps");
+        }
+        if ldump {
+            crate::logit_dump::record(self.n_past.saturating_sub(1), first, eng.logits(), eng.softcap);
+        }
         if std::env::var("INK_DUMP_LOGITS").is_ok() {
             let lg = eng.logits();
             let mut idx: Vec<usize> = (0..lg.len()).collect();
@@ -158,6 +167,9 @@ impl<'a> Session<'a> {
                     cb.waitUntilCompleted();
                     self.n_past = pos + 1;
                     tok = eng.token_at_on(self.stream, pos + 1);
+                    if ldump {
+                        crate::logit_dump::record(pos, tok, eng.logits(), eng.softcap);
+                    }
                     if dump { eprintln!("[tok] {}", tok); }     // the pipelined loop is the generation path for every token but the first
                     n += 1;
                     stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 3;
@@ -177,7 +189,11 @@ impl<'a> Session<'a> {
                 eng.gen_reserve(self.n_past);
                 eng.step_on(self.stream, self.n_past, true, false).waitUntilCompleted();
                 self.n_past += 1;
-                tok = sampler.sample(eng.logits());
+                let lg = eng.logits();
+                tok = sampler.sample(lg);
+                if ldump {
+                    crate::logit_dump::record(self.n_past.saturating_sub(1), tok, lg, eng.softcap);
+                }
                 if dump { eprintln!("[tok] {}", tok); }
                 n += 1;
                 stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;
