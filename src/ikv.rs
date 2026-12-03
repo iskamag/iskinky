@@ -395,7 +395,7 @@ fn align_up(n: usize, a: usize) -> usize {
     (n + a - 1) & !(a - 1)
 }
 
-/// Exact `(need_swa, need_full)` free page headroom required by `pack_ikv_on_with_seam`.
+/// Exact `(need_swa, need_full)` free page headroom required by `pack_ikv`.
 pub fn pack_ikv_page_demand(aligned_n: usize, bos_sink: usize, chunk: usize, include_seam: bool) -> (usize, usize) {
     let n_pages = aligned_n / KV_BLK;
     let total_in = bos_sink.saturating_add(aligned_n);
@@ -414,64 +414,56 @@ pub fn pack_ikv_page_demand(aligned_n: usize, bos_sink: usize, chunk: usize, inc
     (prefill_swa.max(reloc_swa), need_full)
 }
 
-/// Compile `text` into a 4 KiB-aligned v2 `.ikv` cartridge on disk (with trailing SWA + CS seam).
-/// Uses stream `0` of `eng` and resets stream `0` before returning (0 page leaks).
+/// `pack_ikv` options (defaults: stream `0`, 8-token BOS sink, trailing SWA + CS seam).
+#[derive(Clone, Copy, Debug)]
+pub struct PackOpts {
+    /// Free engine stream to pack on; reset before and after (0 page leaks).
+    pub slot: usize,
+    /// Throwaway BOS sink tokens prepended and stripped (`0` = position-exact cartridge).
+    pub bos_sink: usize,
+    /// Store the trailing SWA window + 3-tap conv seam.
+    pub include_seam: bool,
+}
+
+impl Default for PackOpts {
+    fn default() -> Self {
+        PackOpts { slot: 0, bos_sink: DEFAULT_BOS_SINK, include_seam: true }
+    }
+}
+
+impl PackOpts {
+    /// Free `(swa, full)` page headroom this pack needs for `aligned_n` content tokens.
+    pub fn page_demand(&self, aligned_n: usize, chunk: usize) -> (usize, usize) {
+        pack_ikv_page_demand(aligned_n, self.bos_sink, chunk, self.include_seam)
+    }
+}
+
+/// Compile `text` into a 4 KiB-aligned v2 `.ikv` cartridge on disk.
+/// Uses and resets `opts.slot`; every failure leaves the pool clean.
 pub fn pack_ikv(
     eng: &Engine,
     tk: &Tokenizer,
     text: &str,
     label: &str,
-    bos_sink: usize,
+    opts: PackOpts,
     out_path: &Path,
 ) -> io::Result<IkvHeader> {
-    pack_ikv_on_with_seam(eng, 0, tk, text, label, bos_sink, true, out_path)
-}
-
-/// Like `pack_ikv`, with explicit control over whether to store the trailing SWA + CS seam.
-pub fn pack_ikv_with_seam(
-    eng: &Engine,
-    tk: &Tokenizer,
-    text: &str,
-    label: &str,
-    bos_sink: usize,
-    include_seam: bool,
-    out_path: &Path,
-) -> io::Result<IkvHeader> {
-    pack_ikv_on_with_seam(eng, 0, tk, text, label, bos_sink, include_seam, out_path)
-}
-
-/// Like `pack_ikv`, using a caller-specified free stream `slot` (resets `slot` before returning).
-pub fn pack_ikv_on(
-    eng: &Engine,
-    slot: usize,
-    tk: &Tokenizer,
-    text: &str,
-    label: &str,
-    bos_sink: usize,
-    out_path: &Path,
-) -> io::Result<IkvHeader> {
-    pack_ikv_on_with_seam(eng, slot, tk, text, label, bos_sink, true, out_path)
-}
-
-/// Like `pack_ikv_on`, with explicit control over whether to store the trailing SWA + CS seam.
-pub fn pack_ikv_on_with_seam(
-    eng: &Engine,
-    slot: usize,
-    tk: &Tokenizer,
-    text: &str,
-    label: &str,
-    bos_sink: usize,
-    include_seam: bool,
-    out_path: &Path,
-) -> io::Result<IkvHeader> {
-    assert!(eng.paged_decode(), "pack_ikv requires paged KV");
+    let PackOpts { slot, bos_sink, include_seam } = opts;
+    if !eng.paged_decode() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "pack_ikv requires paged KV"));
+    }
     if eng.tier_on() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pack_ikv cannot combine with --kv-disk",
         ));
     }
-    eng.assert_nope("pack_ikv");
+    if eng.rope_dim != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pack_ikv requires a NoPE model (rope.dimension_count == 0), got {}", eng.rope_dim),
+        ));
+    }
 
     let content_toks = tk.encode(text, false);
     if content_toks.len() < KV_BLK {
@@ -494,7 +486,7 @@ pub fn pack_ikv_on_with_seam(
     }
 
     // Check free page headroom before touching the pool so live servers never panic under load.
-    let (need_swa, need_full) = pack_ikv_page_demand(aligned_n, bos_sink, eng.chunk, include_seam);
+    let (need_swa, need_full) = opts.page_demand(aligned_n, eng.chunk);
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
@@ -524,7 +516,7 @@ pub fn pack_ikv_on_with_seam(
     eng.reset_stream(slot);
     {
         let mut ses = Session::with_stream(eng, tk, slot);
-        let _ = ses.prefill(&full_input);
+        ses.prefill(&full_input);   // only the KV/CS state matters; the next-token id is not used
     }
 
     // 1. Read the `n_pages` clean full-attention pages: if `bos_sink > 0`, relocate rows
@@ -568,16 +560,33 @@ pub fn pack_ikv_on_with_seam(
     let seam: Option<IkvTailSeam> = if include_seam {
         let cs_seam = eng.snapshot_stream_cs(slot);
         let swa_pages: Vec<(usize, Vec<u8>)> = if bos_sink == 0 {
-            let pids: Vec<(usize, u32)> = {
+            let captured = {
                 let pg = eng.paged.borrow();
                 let p = pg.as_ref().unwrap();
-                (swa_lp0..n_pages)
-                    .map(|lp| {
-                        let idx = p.seqs[slot].swa.index_of(lp);
-                        assert_eq!(p.seqs[slot].swa.page_of[idx], lp as i64, "missing SWA tail page {lp}");
-                        (lp, p.seqs[slot].swa.entries[idx])
-                    })
-                    .collect()
+                let mut v = Vec::with_capacity(n_swa_tail);
+                let mut missing = None;
+                for lp in swa_lp0..n_pages {
+                    let idx = p.seqs[slot].swa.index_of(lp);
+                    if p.seqs[slot].swa.page_of[idx] != lp as i64 {
+                        missing = Some(lp);
+                        break;
+                    }
+                    v.push((lp, p.seqs[slot].swa.entries[idx]));
+                }
+                match missing {
+                    Some(lp) => Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("pack_ikv: SWA tail page {lp} was retired before capture"),
+                    )),
+                    None => Ok(v),
+                }
+            };
+            let pids: Vec<(usize, u32)> = match captured {
+                Ok(v) => v,
+                Err(e) => {
+                    eng.reset_stream(slot);
+                    return Err(e);
+                }
             };
             pids.into_iter()
                 .map(|(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))

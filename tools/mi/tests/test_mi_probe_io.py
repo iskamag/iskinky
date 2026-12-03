@@ -85,6 +85,37 @@ class ProbeDirTest(unittest.TestCase):
                                     execs=[0])
             self.assertEqual(d.tap("res_post_ffn").shape, (2, 1, 8))
             self.assertEqual(d.by_exec("res_post_ffn")[0].shape, (2, 8))
+            self.assertEqual(d.mode, "prefill")
+
+    def test_mode_round_trips_and_is_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            taps = {"res_post_ffn": np.zeros((2, 1, 4), dtype="f4")}
+            d = PIO.write_probe_dir(tmp, model="m", tokens=[1, 2], taps=taps, execs=[0], mode="both")
+            self.assertEqual(d.mode, "both")
+            with self.assertRaises(ValueError):
+                PIO.write_probe_dir(tmp, model="m", tokens=[1, 2], taps=taps, execs=[0], mode="full")
+
+    def test_samples_split_the_rows_and_must_cover_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            taps = {"res_post_ffn": np.arange(24, dtype="f4").reshape(6, 1, 4)}
+            d = PIO.write_probe_dir(tmp, model="m", tokens=list(range(6)), taps=taps, execs=[0],
+                                    samples=[[0, 2], [2, 1], [3, 3]])
+            self.assertEqual(d.samples, [(0, 2), (2, 1), (3, 3)])
+            rows = d.sample_rows("res_post_ffn")
+            self.assertEqual([r.shape[0] for r in rows], [2, 1, 3])
+            self.assertEqual(float(rows[1][0, 0, 0]), 8.0)
+            with self.assertRaises(ValueError):                     # rows do not add up
+                PIO.write_probe_dir(tmp, model="m", tokens=list(range(6)), taps=taps, execs=[0],
+                                    samples=[[0, 2], [2, 1]])
+            with self.assertRaises(ValueError):                     # gap between samples
+                PIO.write_probe_dir(tmp, model="m", tokens=list(range(6)), taps=taps, execs=[0],
+                                    samples=[[0, 2], [3, 3]])
+
+    def test_a_single_prompt_is_one_implicit_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = PIO.write_probe_dir(tmp, model="m", tokens=[1, 2, 3],
+                                    taps={"res_post_ffn": np.zeros((3, 1, 4), dtype="f4")}, execs=[0])
+            self.assertEqual(d.samples, [(0, 3)])
 
 
 class RouteTextTest(unittest.TestCase):

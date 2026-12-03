@@ -592,6 +592,8 @@ fn run_chunk_cache_nope_reuse_and_bounded_swa_replay(eng: &Engine, kv8: bool) {
 #[test]
 #[ignore]
 fn paged_serve_end_to_end() {
+    // Bit-exact single-vs-packed comparisons below are only valid in the reference geometry.
+    let _strict = crate::StrictParity::on();
     let kv8 = kv8_flag();
     let budget = PageBudget { total_mib: Some(640), swa_split: Some(0.55) };
     let eng = Engine::load_with_opts(

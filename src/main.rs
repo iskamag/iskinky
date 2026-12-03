@@ -27,7 +27,7 @@ commands:
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
-  kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia)
+  kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
   gate              run the 4-prompt quality gate against ref/ baselines
 
 options:
@@ -88,7 +88,10 @@ options:
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
   --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
-  --raw             do not apply the chat template; print special tokens";
+  --raw             do not apply the chat template; print special tokens
+  --special         kld: keep special tokens in a corpus line (chat-templated corpora)
+  --min-tokens N    kld: drop a corpus line shorter than N tokens (default 33)
+  --min-chars N     kld: drop a corpus line shorter than N chars (default 64)";
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
@@ -100,7 +103,8 @@ struct Opts {
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
     dspark_path: String, dspark_n: usize, qualia_path: String, mmproj: String, images: Vec<String>, cpu_offload: bool,
-    embd_override: String, scores: bool, probe_spec: String,
+    embd_override: String, scores: bool, probe_spec: String, special: bool,
+    min_tokens: usize, min_chars: usize,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
@@ -119,7 +123,8 @@ fn parse() -> (String, Opts) {
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
                        dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
-                       embd_override: String::new(), scores: false, probe_spec: String::new(),
+                       embd_override: String::new(), scores: false, probe_spec: String::new(), special: false,
+                       min_tokens: 33, min_chars: 64,
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
                        chunk_reuse: None, host_cache_mib: None, prefill_fast: false };
@@ -137,6 +142,9 @@ fn parse() -> (String, Opts) {
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
+            "--special" => o.special = true,
+            "--min-tokens" => o.min_tokens = v().parse().expect("--min-tokens N"),
+            "--min-chars" => o.min_chars = v().parse().expect("--min-chars N"),
             "--kv8" => {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -646,9 +654,9 @@ fn kld(o: &Opts) {
     for line in text.lines() {
         if total >= want { break; }
         let l = line.trim();
-        if l.len() < 64 { continue; }
-        let mut t = tk.encode(l, false);
-        if t.len() < 33 { continue; }
+        if l.len() < o.min_chars { continue; }
+        let mut t = tk.encode(l, o.special);
+        if t.len() < o.min_tokens { continue; }
         let cap = (o.ctx - 8).min(4096);
         if t.len() > cap { t.truncate(cap); }
         total += t.len();
@@ -949,33 +957,69 @@ fn probe(o: &Opts) {
     let execs: Vec<usize> = jv.get("execs").and_then(|v| v.as_arr())
         .expect("probe spec missing 'execs' array")
         .iter().map(|x| x.as_u64().expect("exec u64") as usize).collect();
+    // "mode": "prefill" (teacher-forced prompt rows), "decode" (generated rows, the default) or "both".
+    // An unknown tap name is rejected: the engine would otherwise write an all-zero array of the default
+    // width that `probe_io` cannot distinguish from a real capture.
+    let mode = jv.get("mode").and_then(|v| v.as_str()).unwrap_or("decode").to_string();
+    assert!(matches!(mode.as_str(), "prefill" | "decode" | "both"), "probe spec 'mode' must be prefill|decode|both");
+    let want_prefill = mode != "decode";
+    let want_decode = mode != "prefill";
+    for tap in &taps {
+        assert!(engine::probe_tap_known(tap), "unknown probe tap {tap:?}");
+    }
+    assert!(!execs.is_empty(), "probe spec 'execs' is empty");
 
-    let eng = Engine::load(&o.model, o.ctx);
+    let mut eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
+    // One flush holds `chunk` tokens x every (tap, exec) pair; keep that under INK_PROBE_STAGE_MB so the
+    // staging buffer does not crowd out weights (a corpus capture trades prefill chunk size for memory).
+    let budget = std::env::var("INK_PROBE_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+    let max_dim = taps.iter().map(|t| engine::probe_tap_dim(t)).max().unwrap();
+    let rows_max = (budget << 20) / (execs.len() * taps.len() * max_dim * 4).max(1);
+    // the prefill chunk must stay a multiple of 32 (`INK_CHUNK` asserts it)
+    let rows_cap = if want_prefill { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
+    if want_prefill {
+        assert!(rows_max >= 32, "probe stage budget too small for {} taps x {} execs x {max_dim}", taps.len(), execs.len());
+        eng.chunk = eng.chunk.min(rows_cap);
+        eprintln!("[probe] prefill capture: mode {mode}, {} rows/chunk (stage {} MiB)", rows_cap,
+                  rows_cap * execs.len() * taps.len() * max_dim * 4 >> 20);
+    }
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk);
     let tk = Tokenizer::load(&eng.g);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let prompt = tk.encode(&text, true);
-    let mut sess = Session::new(&eng, &tk);
-    let mut tok = sess.prefill(&prompt);
-
-    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone()));
-    let mut gen_toks = Vec::new();
+    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap));
+    // `--prompts FILE` captures a corpus in one model load: one row span per line, in file order
+    let prompts: Vec<String> = if o.prompts_file.is_empty() {
+        vec![o.prompt.clone()]
+    } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read --prompts")
+            .lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+    };
+    assert!(!prompts.is_empty(), "probe: no prompts");
     let max_n = if o.n_set { o.n } else { 32 };
-    for _ in 0..max_n {
-        eng.probe.borrow_mut().as_mut().unwrap().begin_step();
-        let pos = sess.n_past;
-        eng.set_tokens(pos, &[tok]);
-        let cb = eng.gpu.cmd();
-        eng.encode_step(&cb, pos, true, true);
-        cb.commit();
-        cb.waitUntilCompleted();
-        sess.n_past += 1;
-        eng.probe.borrow_mut().as_mut().unwrap().finish_step();
-        gen_toks.push(tok);
-        tok = eng.token_at(pos + 1);
-        if tok == tk.eos { break; }
+    for text in &prompts {
+        let text = if o.raw { text.clone() } else { first_turn(o, text) };
+        let prompt = tk.encode(&text, true);
+        let mut sess = Session::new(&eng, &tk);   // resets KV/conv state for the next sample
+        let start = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        let mut tok = sess.prefill(&prompt);      // `Session::prefill` flushes the probe per chunk
+        if want_decode {
+            for _ in 0..max_n {
+                eng.probe.borrow_mut().as_mut().unwrap().begin_step();
+                let pos = sess.n_past;
+                eng.set_tokens(pos, &[tok]);
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, true, true);
+                cb.commit();
+                cb.waitUntilCompleted();
+                sess.n_past += 1;
+                eng.probe.borrow_mut().as_mut().unwrap().finish_step(&[tok]);
+                tok = eng.token_at(pos + 1);
+                if tok == tk.eos { break; }
+            }
+        }
+        let end = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        eng.probe.borrow_mut().as_mut().unwrap().samples.push((start, end - start));
     }
 
     let out_dir = std::path::Path::new(&o.out_path);
@@ -988,13 +1032,15 @@ fn probe(o: &Opts) {
         inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
     }
     let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"tokens\":[{}]}}\n",
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"tokens\":[{}]}}\n",
         inkling::json::json_escape(&o.model),
         eng.model_fingerprint(),
+        inkling::json::json_escape(&mode),
         pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
         pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
         pc.n_tokens,
-        gen_toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
+        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
     );
     std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
     eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
@@ -1050,7 +1096,8 @@ fn steer(o: &Opts) {
         spec_loop_n: o.spec_loop_n, dspark_path: o.dspark_path.clone(), dspark_n: o.dspark_n,
         qualia_path: tmp.to_string_lossy().into_owned(), mmproj: o.mmproj.clone(),
         images: o.images.clone(), cpu_offload: o.cpu_offload, embd_override: o.embd_override.clone(),
-        scores: false, probe_spec: String::new(), steer_dir: String::new(),
+        scores: false, probe_spec: String::new(), special: o.special,
+        min_tokens: o.min_tokens, min_chars: o.min_chars, steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
         base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
         bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
@@ -1727,7 +1774,8 @@ fn run_pack_ikv(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let t0 = std::time::Instant::now();
     let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
-    let hdr = inkling::ikv::pack_ikv_with_seam(&eng, &tk, &o.prompt, label, o.bos_sink, !o.no_swa_seam, std::path::Path::new(&o.out_path))
+    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
+    let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, opts, std::path::Path::new(&o.out_path))
         .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
     let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);
     println!(

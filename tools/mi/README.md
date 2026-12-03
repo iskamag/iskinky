@@ -19,6 +19,7 @@ layer plus a pass mask.
 | `weightspace.py` | attribution, surgical selection, pass differentials, probes/gates, cartridge recipes |
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
+| `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -42,6 +43,11 @@ docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
     /w/erisinky/target/release/inkling routes -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
     --scores --ref /w/erisinky/target/mi/routes.jsonl -p "..." -n 32
 
+# 2b. a whole corpus in one model load (one prompt per line; prefill rows = the prompt)
+docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
+    /w/erisinky/target/release/inkling probe -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
+    --probe-spec spec.json --prompts prompts.txt -n 32 --out /w/erisinky/target/mi/corpus
+
 # 3. read them (no GPU)
 python3 - <<'PY'
 from tools.mi.probe_io import ProbeDump, RouteScores
@@ -57,9 +63,23 @@ python3 -m tools.mi.eval_harness compare target/mi/base.json target/mi/cal.json
 ```
 
 Tap names are engine names (`res_post_attn`, `res_post_ffn`, `mix_in`, `ctrl_g*`, `q`, `k`,
-`v`, `gate`, `sink`, `rlog`, `sel`); an unknown name is written as an all-zero array, so
-`ProbeDump.load` checks each array's rows against `meta["tokens"]` and its second axis
-against `meta["execs"]`. `sel` holds float-encoded expert ids followed by their weights.
+`v`, `gate`, `sink`, `rlog`, `sel`). The spec rejects an unknown name instead of capturing an
+all-zero array of the default width. `"mode"` picks the rows: `decode` (default, generated
+tokens), `prefill` (teacher-forced prompt rows, one per prompt token) or `both`. A prefill flush
+needs `rows * execs * taps * max_dim * 4` bytes; `INK_PROBE_STAGE_MB` (default 256) caps the
+staging buffer and lowers the chunk size (always a multiple of 32) when the requested taps do not
+fit. Arrays are `[tokens, execs, dim]` with `meta["tokens"]` the ids of exactly those rows in
+capture order (prompt rows first for `both`); a tap that did not fire at an exec (e.g. `ctrl_g`
+outside the loop passes) is zero-padded. `sel` holds float-encoded expert ids followed by their
+weights, and its 8 ids are `argtop8(sigmoid(rlog) + exp_probs_b)` for the same row. Asking for
+`rlog` splits the fused router matvec+top-k into two dispatches (same selection) so the logits
+can be read. `ProbeDump.load` checks every array's rows against `meta["tokens"]` and its second
+axis against `meta["execs"]`.
+
+`--prompts FILE` captures one prompt per line in a single model load (prompt 1 reads the line
+verbatim), so a corpus costs one load instead of one per sample; `meta["samples"]` gives the
+`[first_row, rows]` span of each line and `ProbeDump.sample_rows(tap)` splits them. Two runs of
+the same prompt agree bit-for-bit whether it was captured alone or as a line in a file.
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,
@@ -175,6 +195,21 @@ a directory of `blk.N.ffn_gate_inp.weight.f32` dumps (the neon cache under
 `MANIFEST.json`.
 
 ## Evaluation contract
+
+`kls.py` is the forward-only floor: one model load per corpus, no generation. It runs
+`inkling kld` over a tracked corpus (`ref/mi/corpus/`, one sample per line), dumps the base
+distributions once under `target/mi/kld/`, and reports `KL(base || arm)` plus argmax agreement at
+the last position of every chunk. `code_kl.txt` needs `--special` and its positions are the first
+*thinking* token; `general_kl.txt` is plain prose/code/math. The engine's default line floors
+(33 tokens / 64 chars) are for raw dumps, so `kls` passes `--min-tokens 0 --min-chars 0`: with the
+floors, 12 of the 16 templated code prompts are dropped silently.
+
+```sh
+python3 -m tools.mi.kls run --corpora code general --out ref/mi/kls/base.json
+python3 -m tools.mi.kls run --corpora code general \
+    --qualia ref/champions/inkling-calibrated.qualia --out ref/mi/kls/calibrated.json
+python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
+```
 
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.

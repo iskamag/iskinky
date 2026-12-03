@@ -366,6 +366,7 @@ impl Engine {
         let cs_slot = self.cs_off(seq, slot);
         let tt = t as u32;
         let es = E as u32;
+        let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
         let topk = self.pf_topk_now();
         let swin = self.pf_swa_now();
         // ---- attention inputs
@@ -383,6 +384,9 @@ impl Engine {
             self.mix_t(e, C_MIXA, &[ja, jm], t);
             let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3).map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32)).collect();
             self.ctrl_b(e, ip, slot, lw, &jobs, t, &[]);
+            for (c, name) in ["ctrl_g0", "ctrl_g1", "ctrl_g2"].iter().enumerate() {
+                self.record_probe_rows(e, name, exec, b.ctrlg[c], 64, 64, t);
+            }
             xin = b.cin;
         } else {
             let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
@@ -397,12 +401,18 @@ impl Engine {
                 self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::MixIn, xin[j], es, t, 0);
             }
         }
+        self.record_probe_rows(e, "mix_in", exec, xin[0], es, E, t);
         // ---- projections (one batched GEMM over all segments)
         let mut segs = vec![Self::gseg(&l.wq, xin[0], b.q), Self::gseg(&l.wgate, xin[0], b.gate), Self::gseg(&l.wrel, xin[0], b.rel),
                             Self::gseg(&l.wsink, xin[0], b.sink), Self::gseg(&l.wk, xin[1], b.k), Self::gseg(&l.wv, xin[2], b.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::gseg(kp, xin[1], b.kdyn)); segs.push(Self::gseg(vp, xin[2], b.vdyn)); }
         self.gemm(e, C_QKV, &segs, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, b.gate, (NH * HD) as u32, t, 0);
+        self.record_probe_rows(e, "q", exec, b.q, (NH * HD) as u32, NH * HD, t);
+        self.record_probe_rows(e, "k", exec, b.k, (NKV * HD) as u32, NKV * HD, t);
+        self.record_probe_rows(e, "v", exec, b.v, (NKV * HD) as u32, NKV * HD, t);
+        self.record_probe_rows(e, "gate", exec, b.gate, (NH * HD) as u32, NH * HD, t);
+        self.record_probe_rows(e, "sink", exec, b.sink, NH as u32, NH, t);
         // ---- K/V conv + cache write, Q/R prep
         // Paged mode writes every layer's K/V rows through its page table (both kinds). The dense path
         // keeps the sliding-window scratch: window history in the arena, the chunk's own keys after it,
@@ -493,6 +503,7 @@ impl Engine {
         self.eval_qualia_res_probe(e, ip, slot, false, vo(mid), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, vo(mid), es, t, 0);
         self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], vo(mid), es, t);
+        self.record_probe_rows(e, "res_post_attn", exec, vo(mid), es, E, t);
         if block_start { blocks.push(cur); }
         // ---- FFN input
         let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(mid));
@@ -501,6 +512,8 @@ impl Engine {
             jf.ncopy[0][0] = b.cat_u[3] as i32;
             self.mix_t(e, C_MIXF, &[jf], t);
             self.ctrl_b(e, ip, slot, lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t, &[]);
+            self.record_probe_rows(e, "ctrl_g", exec, b.ctrlg[3], 64, 64, t);
+            self.record_probe_rows(e, "ctrl_g3", exec, b.ctrlg[3], 64, 64, t);
             b.finc
         } else {
             let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
@@ -513,8 +526,10 @@ impl Engine {
         self.gemm(e, C_ROUTER, &[rs], t);
         self.eval_qualia_route_soft(e, ip, slot, b.rlog, NEXP as u32, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, b.rlog, NEXP as u32, t, 0);
+        self.record_probe_rows(e, "rlog", exec, b.rlog, NEXP as u32, NEXP, t);
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, topk: topk as u32, pad: [0; 2] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
+        self.record_probe_rows(e, "sel", exec, b.sel, (2 * TOPK) as u32, 2 * TOPK, t);
         let tile = 32usize;
         // gate+up / down: int8 consumer only for dq8_block-supported weight types (IQ4_XS/IQ4_NL/Q8_0);
         // Q4_K/Q5_0 models cleanly use the fp16 fdot2 consumers (k_moe_gemm_p / k_moe_down_p).
@@ -585,6 +600,7 @@ impl Engine {
         self.eval_qualia_res_probe(e, ip, slot, true, vo(out), es, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, vo(out), es, t, 0);
         self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostFfn, x, vo(out), es, t);
+        self.record_probe_rows(e, "res_post_ffn", exec, vo(out), es, E, t);
         out
     }
 

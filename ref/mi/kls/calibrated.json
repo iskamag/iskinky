@@ -1,0 +1,43 @@
+{
+ "qualia": "ref/champions/inkling-calibrated.qualia",
+ "corpora": {
+  "code": {
+   "raw": [
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 2.14\u00b5s",
+    "[qualia] loaded inkling-calibrated.qualia (v2): 2220 ternary (747 flip, 1473 zero), 0 gain, 30 bias, 0 pb, 0 gate, 0 ctrlscale, 0 lowrank, 0 logit in 54.3ms | {\"name\":\"calibrated-v1\",\"format\":\"QUALIA0",
+    "[kld] comparing against /w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all.kld"
+   ],
+   "positions": 16,
+   "base_ours": 0.001744,
+   "ours_base": 0.003113,
+   "agree": 16,
+   "agree_n": 16,
+   "worst_at": 12,
+   "worst": 0.007482,
+   "corpus": "code",
+   "special": true,
+   "n": 98304,
+   "qualia": "ref/champions/inkling-calibrated.qualia",
+   "ref": "/w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all"
+  },
+  "general": {
+   "raw": [
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 2.17\u00b5s",
+    "[qualia] loaded inkling-calibrated.qualia (v2): 2220 ternary (747 flip, 1473 zero), 0 gain, 30 bias, 0 pb, 0 gate, 0 ctrlscale, 0 lowrank, 0 logit in 51.8ms | {\"name\":\"calibrated-v1\",\"format\":\"QUALIA0",
+    "[kld] comparing against /w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all.kld"
+   ],
+   "positions": 32,
+   "base_ours": 0.040783,
+   "ours_base": 0.046371,
+   "agree": 30,
+   "agree_n": 32,
+   "worst_at": 22,
+   "worst": 0.146129,
+   "corpus": "general",
+   "special": false,
+   "n": 98304,
+   "qualia": "ref/champions/inkling-calibrated.qualia",
+   "ref": "/w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all"
+  }
+ }
+}

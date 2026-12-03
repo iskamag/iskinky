@@ -1,0 +1,43 @@
+{
+ "qualia": null,
+ "corpora": {
+  "code": {
+   "raw": [
+    "[inkling] CPU MoE: 0 of 24 layers with their expert FFN on the CPU (6 threads, mode HostTiered)",
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 2.08\u00b5s",
+    "[kld] comparing against /w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all.kld"
+   ],
+   "positions": 16,
+   "base_ours": 0.0,
+   "ours_base": 0.0,
+   "agree": 16,
+   "agree_n": 16,
+   "worst_at": 0,
+   "worst": 0.0,
+   "corpus": "code",
+   "special": true,
+   "n": 98304,
+   "qualia": null,
+   "ref": "/w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all"
+  },
+  "general": {
+   "raw": [
+    "[inkling] CPU MoE: 0 of 24 layers with their expert FFN on the CPU (6 threads, mode HostTiered)",
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 2.32\u00b5s",
+    "[kld] comparing against /w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all.kld"
+   ],
+   "positions": 32,
+   "base_ours": 0.0,
+   "ours_base": 0.0,
+   "agree": 32,
+   "agree_n": 32,
+   "worst_at": 0,
+   "worst": 0.0,
+   "corpus": "general",
+   "special": false,
+   "n": 98304,
+   "qualia": null,
+   "ref": "/w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all"
+  }
+ }
+}

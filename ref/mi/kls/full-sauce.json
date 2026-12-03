@@ -1,0 +1,43 @@
+{
+ "qualia": "ref/champions/inkling-full-sauce.qualia",
+ "corpora": {
+  "code": {
+   "raw": [
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 1.99\u00b5s",
+    "[qualia] loaded inkling-full-sauce.qualia (v2): 2220 ternary (747 flip, 1473 zero), 0 gain, 26 bias, 0 pb, 0 gate, 0 ctrlscale, 0 lowrank, 0 logit in 53.0ms | {\"name\":\"inkling-full-sauce-v2\",\"recipe\":",
+    "[kld] comparing against /w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all.kld"
+   ],
+   "positions": 16,
+   "base_ours": 0.00166,
+   "ours_base": 0.003196,
+   "agree": 16,
+   "agree_n": 16,
+   "worst_at": 12,
+   "worst": 0.005585,
+   "corpus": "code",
+   "special": true,
+   "n": 98304,
+   "qualia": "ref/champions/inkling-full-sauce.qualia",
+   "ref": "/w/erisinky/target/mi/kld/code-cb5ae130e383-n98304-special-all"
+  },
+  "general": {
+   "raw": [
+    "[inkling] ROCm weights resident (13.5 GiB device, 0.5 GiB host) in 2.00\u00b5s",
+    "[qualia] loaded inkling-full-sauce.qualia (v2): 2220 ternary (747 flip, 1473 zero), 0 gain, 26 bias, 0 pb, 0 gate, 0 ctrlscale, 0 lowrank, 0 logit in 51.6ms | {\"name\":\"inkling-full-sauce-v2\",\"recipe\":",
+    "[kld] comparing against /w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all.kld"
+   ],
+   "positions": 32,
+   "base_ours": 0.040572,
+   "ours_base": 0.042492,
+   "agree": 29,
+   "agree_n": 32,
+   "worst_at": 31,
+   "worst": 0.137833,
+   "corpus": "general",
+   "special": false,
+   "n": 98304,
+   "qualia": "ref/champions/inkling-full-sauce.qualia",
+   "ref": "/w/erisinky/target/mi/kld/general-8d7652b88094-n98304-all"
+  }
+ }
+}
