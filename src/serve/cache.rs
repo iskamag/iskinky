@@ -598,6 +598,24 @@ impl ChunkCache {
         best.map(|(id, on_host, _, exact)| (id, on_host, exact))
     }
 
+    /// Longest common prefix between `prompt` and any cached entry: `(id, lcp)`. A prefix match
+    /// (`lcp == entry.len()`) is handled by `find_prefix`; this is for the *edit* case, where the
+    /// prompt diverges inside an entry and SCR can relocate the surviving spans.
+    pub(super) fn find_ancestor(&self, prompt: &[u32]) -> Option<(CacheId, usize)> {
+        if prompt.len() < STITCH_ANCHOR { return None; }
+        let hh = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
+        let cands = self.head_index.get(&hh)?;
+        let mut best: Option<(CacheId, usize)> = None;
+        for &id in cands.iter().take(16) {
+            let Some(e) = self.entries.get(&id) else { continue };
+            let n = e.tokens.len().min(prompt.len());
+            let mut k = 0;
+            while k < n && e.tokens[k] == prompt[k] { k += 1; }
+            if k > 0 && best.map_or(true, |(_, b)| k > b) { best = Some((id, k)); }
+        }
+        best
+    }
+
     /// Exact-prefix seam match on GPU tier only (O(1) bucket lookup).
     pub(super) fn find_prefix(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(CacheId, bool)> {
         self.find_seam_match(prompt, cd_bits, cd_pass, true).map(|(id, _, exact)| (id, exact))

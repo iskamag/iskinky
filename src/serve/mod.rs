@@ -108,6 +108,10 @@ pub struct ServeStats {
     pub chunk_reused_tokens: usize,
     /// tokens mounted from a span computed under a different parent chain (an injection, not a hit)
     pub span_injected_tokens: usize,
+    /// context edits served by SCR (relocated survivor + computed difference)
+    pub scr_edits: u64,
+    /// tokens SCR re-ran to rebuild the conv seam and the sliding window after an edit
+    pub scr_replayed_tokens: usize,
     pub host_spills: usize,
     pub host_promotions: usize,
     pub host_prefix_entries: usize,

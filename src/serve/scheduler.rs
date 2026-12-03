@@ -206,6 +206,8 @@ pub struct PagedBatchEngine<'a> {
     pub(super) stats: ServeStats,
     /// published shared contexts; their pages stay pinned until `release`/`expire`
     pub(super) shared: SharedKv,
+    /// SCR (suffix cache reuse): reuse the surviving suffix of an edited context
+    pub(super) scr: Option<crate::scr::ScrConfig>,
 }
 
 impl<'a> Drop for PagedBatchEngine<'a> {
@@ -265,6 +267,7 @@ impl<'a> PagedBatchEngine<'a> {
             done: BTreeMap::new(),
             stats: ServeStats::default(),
             shared: SharedKv::new(),
+            scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig::default()),
         }
     }
 
@@ -313,6 +316,12 @@ impl<'a> PagedBatchEngine<'a> {
     /// position-free full-attention pages for chunks > 1024 tokens behind the frontier).
     pub fn with_chunk_reuse(mut self, enabled: bool) -> Self {
         self.chunk_reuse = enabled;
+        self
+    }
+
+    /// SCR (suffix cache reuse) for context edits. `None` disables it.
+    pub fn with_scr(mut self, cfg: Option<crate::scr::ScrConfig>) -> Self {
+        self.scr = cfg;
         self
     }
 
@@ -599,6 +608,93 @@ impl<'a> PagedBatchEngine<'a> {
         let mut n = 0;
         for c in ctxs { if let Some(e) = self.shared.get(c.id) { n += e.tokens.len() * c.gain; } }
         n
+    }
+
+    /// SCR edit path: if the prompt diverges *inside* a cached ancestor, materialise the ancestor's
+    /// pages in `slot`, then relocate its surviving suffix and compute only the difference. Returns
+    /// false (leaving `q` untouched) when this is not an edit we can serve.
+    fn try_scr_edit(&mut self, q: QueuedReq, slot: usize, ev: &mut StepEvent) -> Result<(), QueuedReq> {
+        let Some(cfg) = self.scr else { return Err(q) };
+        if !q.req.sample.is_greedy() || q.req.prompt.len() < KV_BLK { return Err(q); }
+        let Some((cid, lcp)) = self.chunk_cache.find_ancestor(q.cache_keys()) else { return Err(q) };
+        let Some(e) = self.chunk_cache.get(cid) else { return Err(q) };
+        let old_len = e.tokens.len();
+        // an edit means the prompt diverges *inside* the ancestor; a full-prefix match is the
+        // ordinary prefix path's job, and there must be at least one page of divergent text
+        if lcp < KV_BLK || lcp >= old_len || lcp >= q.req.prompt.len() { return Err(q); }
+        let on_host = !self.chunk_cache.get(cid).is_some_and(|e| e.is_gpu());
+        let cid = if on_host { self.chunk_cache.promote_host_prefix(self.eng, cid) } else { cid };
+        let (old_toks, full_pids, swa_pids, cs_seam) = {
+            let e = self.chunk_cache.get(cid).expect("ancestor entry missing");
+            let (fp, seam) = e.gpu_pids().expect("ancestor must be GPU-resident");
+            let s = seam.expect("ancestor must carry a seam");
+            (e.tokens.clone(), fp.to_vec(), s.swa_pids.clone(), s.cs_seam.clone())
+        };
+        self.chunk_cache.touch(cid);
+
+        // materialise the ancestor exactly as a prefix hit would: shared pages, no copies
+        {
+            let mut pg = self.eng.paged.borrow_mut();
+            let p = pg.as_mut().unwrap();
+            for (logical, &pid) in full_pids.iter().enumerate() { p.share_page(slot, 1, logical, pid); }
+            for &(logical, pid) in &swa_pids { p.share_page(slot, 0, logical, pid); }
+            p.seqs[slot].n_pos = old_len;
+        }
+        self.eng.restore_stream_cs(slot, &cs_seam);
+        self.eng.sync_stream_tables(slot);
+
+        let QueuedReq { id, req, thinking_budget, cache_keys, .. } = q;
+        let new_len = req.prompt.len();
+        let st = self.eng.scr_apply(slot, &old_toks, &req.prompt, cfg);
+        let first_tok = st.first_token;
+        let n_past = new_len;
+        // the prompt is charged once; the replay work SCR must do (conv seam + SWA window) is a
+        // separate counter, so `cached ⊆ prompt` stays true
+        self.stats.cached_prefix_tokens += st.plan.reused_tokens;
+        self.stats.prompt_tokens += new_len;
+        self.stats.scr_edits += 1;
+        self.stats.scr_replayed_tokens += st.prefilled_tokens;
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&req.prompt, &[first_tok]);
+        let mut seq = ActiveSeq {
+            id,
+            slot,
+            state: SeqState::Decoding,
+            prompt: req.prompt,
+            max_new: req.max_new,
+            sample: req.sample,
+            seed: req.seed,
+            eos: req.eos,
+            n_past,
+            cached_prefix_tokens: st.plan.reused_tokens,
+            needs_cow_tail: false,
+            output: Vec::new(),
+            cache_split_at: None,
+            swa_min_kpos: 0,
+            thinking_budget: ThinkingBudgetState::from_opt(thinking_budget),
+            cache_keys,
+            sam,
+            ikv_state,
+            ikv_ml,
+            mounts: Vec::new(),
+        };
+        self.stats.gen_tokens += 1;
+        let hit_eos = seq.eos == Some(first_tok);
+        seq.output.push(first_tok);
+        if let Some(tb) = seq.thinking_budget.as_mut() { let _ = tb.observe(first_tok); }
+        ev.emitted.push((seq.id, first_tok));
+        if hit_eos || seq.output.len() >= seq.max_new || seq.n_past + 1 >= self.eng.max_ctx {
+            self.eng.reset_stream(slot);
+            self.free_slots.push_back(slot);
+            ev.finished.push(seq.id);
+            self.done.insert(seq.id, SeqOutcome {
+                id: seq.id, state: SeqState::Done, tokens: seq.output,
+                prompt_tokens: seq.prompt.len(), cached_prefix_tokens: seq.cached_prefix_tokens,
+            });
+            self.stats.completed += 1;
+        } else {
+            self.active.push(seq);
+        }
+        Ok(())
     }
 
     /// Pages a request's contexts supply (full pages `x gain`, and the window pages a near mount
@@ -1405,7 +1501,7 @@ impl<'a> PagedBatchEngine<'a> {
                 self.queue[k].skips += 1;
             }
 
-            let q = self.queue.remove(q_idx).unwrap();
+            let mut q = self.queue.remove(q_idx).unwrap();
             let slot = self.free_slots.pop_front().unwrap();
             self.eng.reset_stream(slot);
             self.eng.set_stream_rng(slot, q.req.seed);
@@ -1416,6 +1512,18 @@ impl<'a> PagedBatchEngine<'a> {
                 self.admit_peer_bus(q, slot, cd_bits, cd_pass, ev);
                 self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
                 continue;
+            }
+
+            // SCR: an edit inside a cached ancestor -- relocate the surviving suffix, compute only the
+            // difference. Needs the ancestor materialised in the slot first, so it is decided here.
+            if self.scr.is_some() {
+                match self.try_scr_edit(q, slot, ev) {
+                    Ok(()) => {
+                        self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
+                        continue;
+                    }
+                    Err(back) => q = back,
+                }
             }
 
             // Re-check cache match across GPU + Host RAM right before attaching (content-addressed for vision!).
