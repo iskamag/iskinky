@@ -330,7 +330,21 @@ class Backend:
         raise NotImplementedError
 
     def batch(self, message_lists: Sequence[Sequence[dict]], **kw) -> list[ChatResult]:
-        return [self.chat(m, **kw) for m in message_lists]
+        """Ask up to `max_streams` prompts at once, so the paged scheduler can batch them.
+
+        A serial loop here wasted the server's `-b` streams: every battery decoded one prompt
+        at a time against a four-stream engine. Results stay in input order; each request is
+        independent, so greedy decoding is unchanged by concurrency.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        n = len(message_lists)
+        if n == 0:
+            return []
+        workers = max(1, min(n, int(getattr(self, "max_streams", 1) or 1)))
+        if workers == 1:
+            return [self.chat(m, **kw) for m in message_lists]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(lambda m: self.chat(m, **kw), message_lists))
 
     def __enter__(self) -> "Backend":
         return self

@@ -290,3 +290,42 @@ class MathBenchTest(unittest.TestCase):
         finally:
             subprocess.run = real
         self.assertNotIn("--temp", seen["argv"])   # agent_bench's default (1.0) is the intent
+
+
+class BatchDispatchTest(unittest.TestCase):
+    def test_batch_uses_the_servers_streams_and_keeps_input_order(self):
+        import threading
+        import time
+        from tools.mi.eval_harness import Backend, ChatResult
+
+        live = {"now": 0, "peak": 0}
+        lock = threading.Lock()
+
+        class Slow(Backend):
+            max_streams = 4
+
+            def chat(self, messages, **kw):
+                with lock:
+                    live["now"] += 1
+                    live["peak"] = max(live["peak"], live["now"])
+                time.sleep(0.05)
+                with lock:
+                    live["now"] -= 1
+                return ChatResult("", messages[0]["content"], {}, "stop")
+
+        out = Slow().batch([[{"content": str(i)}] for i in range(8)])
+        self.assertEqual([r.text for r in out], [str(i) for i in range(8)])   # order preserved
+        self.assertGreater(live["peak"], 1)                                   # actually concurrent
+        self.assertLessEqual(live["peak"], 4)                                 # capped at the streams
+
+    def test_a_single_stream_backend_stays_serial(self):
+        from tools.mi.eval_harness import Backend, ChatResult
+
+        class One(Backend):
+            max_streams = 1
+
+            def chat(self, messages, **kw):
+                return ChatResult("", messages[0]["content"], {}, "stop")
+
+        self.assertEqual([r.text for r in One().batch([[{"content": "a"}], [{"content": "b"}]])],
+                         ["a", "b"])
