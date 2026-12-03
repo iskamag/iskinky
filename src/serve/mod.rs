@@ -466,10 +466,10 @@ mod tests {
         let p0 = vec![10u32; 32];
         let p1 = vec![20u32; 32];
         let p_keep = vec![30u32; 32];
-        let _id0 = cc.insert_gpu_seam(p0, vec![0], vec![(0, 0)], Vec::new(), None, None);
-        let _id1 = cc.insert_gpu_seam(p1, vec![1], vec![(0, 1)], Vec::new(), None, None);
+        let _id0 = cc.insert_gpu_seam(p0, vec![0], vec![(0, 0)], Vec::new(), None);
+        let _id1 = cc.insert_gpu_seam(p1, vec![1], vec![(0, 1)], Vec::new(), None);
         let id_keep = cc.insert_gpu_seam(
-            p_keep.clone(), vec![2], vec![(0, 2)], Vec::new(), Some((vec![1.0, 2.0], 0, 0)), None,
+            p_keep.clone(), vec![2], vec![(0, 2)], Vec::new(), Some((vec![1.0, 2.0], 0, 0)),
         );
 
         let mut query = p_keep.clone();
@@ -595,7 +595,7 @@ mod tests {
         let mut user_a = (0..47).map(|i| 100 + i).collect::<Vec<u32>>();
         user_a.extend_from_slice(&file_x);
         user_a.extend((0..145).map(|i| 300 + i)); // total 448 = 14 * 32
-        let id_a = cc.insert_gpu_seam(user_a, (0..14).collect(), Vec::new(), Vec::new(), None, None);
+        let id_a = cc.insert_gpu_seam(user_a, (0..14).collect(), Vec::new(), Vec::new(), None);
         // Mounted `.ikv` cartridge in Host RAM for File Y (192 tok = 6 * 32).
         cc.insert_host_chunk(file_y.clone(), vec![vec![0u8; 64]; 6], "file_y.ikv".into(), true);
         let id_y = cc.entries.values().find(|e| e.tokens == file_y).unwrap().id;
@@ -719,7 +719,6 @@ mod tests {
             swa_pages: (0..4).map(|lp| (lp, vec![(lp + 10) as u8; 64])).collect(),
             cs_seam: vec![1u8; 32],
             first_logits: None,
-            parent_prompt_len: None,
             pos0_valid: false, // BOS-stripped arbitrary-offset .ikv
         };
         assert!(cc.insert_host_chunk_with_seam(doc_a.clone(), pages_a.clone(), Some(seam_a), "a.ikv".into(), true));
@@ -752,7 +751,6 @@ mod tests {
             swa_pages: (0..4).map(|lp| (lp, vec![(lp + 20) as u8; 64])).collect(),
             cs_seam: vec![2u8; 32],
             first_logits: None,
-            parent_prompt_len: None,
             pos0_valid: true,
         };
         assert!(cc.insert_host_chunk_with_seam(doc_a.clone(), pages_a, Some(seam_a_pos0), "a_pos0.ikv".into(), true));

@@ -356,7 +356,6 @@ impl<'a> PagedBatchEngine<'a> {
             swa_pages: s.swa_pages,
             cs_seam: s.cs_seam,
             first_logits: None,
-            parent_prompt_len: None,
             pos0_valid: cart.header.bos_stripped == 0,
         });
         if !self.chunk_cache.insert_host_chunk_with_seam(cart.tokens, cart.pages, seam, cart.header.label, true) {
@@ -382,7 +381,6 @@ impl<'a> PagedBatchEngine<'a> {
             swa_pages: s.swa_pages,
             cs_seam: s.cs_seam,
             first_logits: None,
-            parent_prompt_len: None,
             pos0_valid: pos0_ok,
         });
         let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
@@ -561,7 +559,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.loop_cd.get().to_bits(),
             self.eng.loop_cd_pass.get(),
         ));
-        self.capture_prefix_from_slot(slot, tokens, first_logits, None);
+        self.capture_prefix_from_slot(slot, tokens, first_logits);
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
         Ok(())
@@ -926,7 +924,7 @@ impl<'a> PagedBatchEngine<'a> {
                 let mut full_toks = Vec::with_capacity(a.n_past);
                 full_toks.extend_from_slice(a.cache_keys());
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
@@ -2017,7 +2015,6 @@ impl<'a> PagedBatchEngine<'a> {
         slot: usize,
         tokens: &[u32],
         first_logits: Option<(Vec<f32>, u32, usize)>,
-        parent_prompt_len: Option<usize>,
     ) {
         if tokens.is_empty() || self.chunk_cache.contains_exact_prefix(tokens) { return; }
         let plen = tokens.len();
@@ -2051,7 +2048,6 @@ impl<'a> PagedBatchEngine<'a> {
             swa_pids,
             cs_seam,
             first_logits,
-            parent_prompt_len,
         );
     }
 
@@ -2283,7 +2279,7 @@ impl<'a> PagedBatchEngine<'a> {
             }
         }
         for (slot, toks, fl) in cache_captures {
-            self.capture_prefix_from_slot(slot, &toks, fl, None);
+            self.capture_prefix_from_slot(slot, &toks, fl);
             if toks.len() % KV_BLK != 0 {
                 if let Some(a) = self.active.iter_mut().find(|a| a.slot == slot && a.state == SeqState::Decoding) {
                     a.needs_cow_tail = true;
@@ -2592,7 +2588,7 @@ impl<'a> PagedBatchEngine<'a> {
                                 let mut full_toks = Vec::with_capacity(a.n_past);
                                 full_toks.extend_from_slice(a.cache_keys());
                                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                                self.capture_prefix_from_slot(a.slot, &full_toks, None);
                             }
                             self.eng.reset_stream(a.slot);
                             self.free_slots.push_back(a.slot);
@@ -2711,13 +2707,13 @@ impl<'a> PagedBatchEngine<'a> {
                         let mut full_toks = Vec::with_capacity(a.n_past);
                         full_toks.extend_from_slice(a.cache_keys());
                         full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                        self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                        self.capture_prefix_from_slot(a.slot, &full_toks, None);
                     } else if consumed_final && !hit_eos && a.prompt.len() + a.output.len() >= KV_BLK {
                         // Lookahead step consumed the real non-EOS final token at `cur_pos + 1`!
                         let mut full_toks = Vec::with_capacity(a.prompt.len() + a.output.len());
                         full_toks.extend_from_slice(a.cache_keys());
                         full_toks.extend_from_slice(&a.output);
-                        self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                        self.capture_prefix_from_slot(a.slot, &full_toks, None);
                     }
                 }
                 self.eng.reset_stream(a.slot);
@@ -2801,7 +2797,7 @@ impl<'a> PagedBatchEngine<'a> {
                 let mut full_toks = Vec::with_capacity(a.n_past);
                 full_toks.extend_from_slice(a.cache_keys());
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
@@ -3120,7 +3116,7 @@ impl<'a> PagedBatchEngine<'a> {
                 let mut full_toks = Vec::with_capacity(a.n_past);
                 full_toks.extend_from_slice(a.cache_keys());
                 full_toks.extend_from_slice(&a.output[..a.n_past - a.prompt.len()]);
-                self.capture_prefix_from_slot(a.slot, &full_toks, None, Some(a.prompt.len()));
+                self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);

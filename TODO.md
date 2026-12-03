@@ -59,15 +59,6 @@ Options:
 - Or make `tools/inkdev.sh test <suite>` run each test in its own process (enumerate via `--list`),
   which matches the documented usage.
 
-## 3. `superseded_by_own_decode` can drop a reusable prefix too
-
-`src/serve/cache.rs` (`evict_one_lru`, seam spill branch). The `superseded_by_gpu` drop was removed
-because a longer entry that merely starts with a shorter one does not supersede it for prefix lookup
-(a later turn can diverge after the shared prefix). `superseded_by_own_decode` has the same logical
-flaw: the decode-end entry (`prompt + output`) is not a prefix of a *different* later turn, so
-dropping the prompt entry loses the match. It is kept for memory reasons; decide whether to drop it
-and spill both, or add a bounded "keep the shortest N prefixes" policy.
-
 ## 4. Audit remaining `--loop-cd 1e-30` identity assertions
 
 The blend is `y0 - alpha*y1`; with `alpha=1e-30` a logit that is exactly `0` becomes `~-7e-30`, so

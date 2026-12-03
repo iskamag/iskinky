@@ -46,9 +46,6 @@ pub(super) struct GpuSeam {
     pub(super) cs_seam: Vec<u8>,
     /// Cached final-token logits + (loop_cd_bits, loop_cd_pass) for exact full-prompt hits.
     pub(super) first_logits: Option<(Vec<f32>, u32, usize)>,
-    /// Set to `Some(prompt.len())` for decode-end captures (`prompt + output`) so Host-RAM spill
-    /// can safely replace only its own superseded `prompt` entry without touching shared system prompts.
-    pub(super) parent_prompt_len: Option<usize>,
     /// True when this entry was prefilled from pos 0 with no stripped BOS sink (eligible for
     /// bit-exact pos-0 `find_prefix` / `find_prefix_any_tier` hits). False for BOS-stripped `.ikv`
     /// cartridges or non-zero-start slices, which still paste their trailing SWA+CS seam via
@@ -73,7 +70,6 @@ pub(super) struct HostSeam {
     pub(super) swa_pages: Vec<(usize, Vec<u8>)>,
     pub(super) cs_seam: Vec<u8>,
     pub(super) first_logits: Option<(Vec<f32>, u32, usize)>,
-    pub(super) parent_prompt_len: Option<usize>,
     pub(super) pos0_valid: bool,
 }
 
@@ -357,9 +353,8 @@ impl ChunkCache {
         swa_pids: Vec<(usize, u32)>,
         cs_seam: Vec<u8>,
         first_logits: Option<(Vec<f32>, u32, usize)>,
-        parent_prompt_len: Option<usize>,
     ) -> CacheId {
-        self.insert_gpu_seam_ex(tokens, full_pids, swa_pids, cs_seam, first_logits, parent_prompt_len, true, false, String::new())
+        self.insert_gpu_seam_ex(tokens, full_pids, swa_pids, cs_seam, first_logits, true, false, String::new())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -370,7 +365,6 @@ impl ChunkCache {
         swa_pids: Vec<(usize, u32)>,
         cs_seam: Vec<u8>,
         first_logits: Option<(Vec<f32>, u32, usize)>,
-        parent_prompt_len: Option<usize>,
         pos0_valid: bool,
         pinned: bool,
         label: String,
@@ -381,7 +375,7 @@ impl ChunkCache {
             tokens,
             CacheTier::Gpu {
                 full_pids,
-                seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, parent_prompt_len, pos0_valid }),
+                seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, pos0_valid }),
             },
             pinned,
             label,
@@ -647,7 +641,6 @@ impl ChunkCache {
             swa_pids,
             seam.cs_seam,
             seam.first_logits,
-            seam.parent_prompt_len,
             seam.pos0_valid,
             removed.pinned,
             removed.label,
@@ -971,7 +964,6 @@ impl ChunkCache {
                             swa_pages,
                             cs_seam: seam.cs_seam,
                             first_logits: seam.first_logits,
-                            parent_prompt_len: seam.parent_prompt_len,
                             pos0_valid: seam.pos0_valid,
                         }),
                         bytes,
@@ -983,36 +975,12 @@ impl ChunkCache {
                 self.host_used_bytes += bytes;
                 self.host_spills += 1;
             } else {
-                let superseded_by_own_decode = self.entries.values().any(|hp| {
-                    matches!(hp.tier, CacheTier::Host { seam: Some(ref hs), .. } if hs.parent_prompt_len == Some(removed.tokens.len()))
-                        && hp.tokens.starts_with(&removed.tokens)
-                });
-                // A longer GPU entry that merely starts with this one does NOT supersede it: prefix
-                // reuse requires the whole entry to match, and a later turn can diverge after this
-                // prefix. Dropping it here loses a prefix that only this (shorter) entry can serve.
-                if self.host_budget_bytes > 0 && !superseded_by_own_decode {
-                    let parent_id = seam.parent_prompt_len.and_then(|plen| {
-                        self.find_exact_id(&removed.tokens[..plen], |e| {
-                            !e.pinned && matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
-                        })
-                    });
-                    let reclaim = parent_id.map_or(0, |pid| match self.entries.get(&pid) {
-                        Some(CacheEntry { tier: CacheTier::Host { bytes: b, .. }, .. }) => *b,
-                        _ => 0,
-                    });
-                    let net_need = bytes.saturating_sub(reclaim);
-                    if bytes <= self.host_budget_bytes && self.host_make_room(net_need, false) {
-                        if let Some(plen) = seam.parent_prompt_len {
-                            if let Some(pid) = self.find_exact_id(&removed.tokens[..plen], |e| {
-                                !e.pinned && matches!(e.tier, CacheTier::Host { seam: Some(_), .. })
-                            }) {
-                                if let Some(old) = self.remove_entry(pid) {
-                                    if let CacheTier::Host { bytes: ob, .. } = old.tier {
-                                        self.host_used_bytes = self.host_used_bytes.saturating_sub(ob);
-                                    }
-                                }
-                            }
-                        }
+                // A host entry that merely starts with this one (the decode end of a turn whose prompt
+                // this is, or vice versa) does NOT supersede it: prefix reuse matches the whole entry,
+                // and the prompt is the start of a retry or of a branch that diverges after it. Spill
+                // both and let the host budget's LRU decide.
+                if self.host_budget_bytes > 0 {
+                    if bytes <= self.host_budget_bytes && self.host_make_room(bytes, false) {
                         eng.gpu.sync();
                         let full_pages: Vec<Vec<u8>> = full_pids
                             .iter()
@@ -1031,7 +999,6 @@ impl ChunkCache {
                                     swa_pages,
                                     cs_seam: seam.cs_seam,
                                     first_logits: seam.first_logits,
-                                    parent_prompt_len: seam.parent_prompt_len,
                                     pos0_valid: seam.pos0_valid,
                                 }),
                                 bytes,
