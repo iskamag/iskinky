@@ -148,6 +148,6 @@ fn dev_tools_read_every_layout() {
         return;
     }
     let dir = std::env::temp_dir();
-    let tag = if std::env::var("INK_KV8").is_ok() { "kv8" } else { "fp16" };
+    let tag = format!("{}-{}", if std::env::var("INK_KV8").is_ok() { "kv8" } else { "fp16" }, std::process::id());
     case(2048, 200, 1100, 48, &format!("{}/devtools-{tag}.bin", dir.to_str().unwrap()));
 }

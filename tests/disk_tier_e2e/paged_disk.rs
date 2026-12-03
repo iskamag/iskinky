@@ -219,13 +219,15 @@ fn paged_disk_is_bit_identical() {
         return;
     }
     let dir = std::env::temp_dir();
+    // per-process names: two checkouts (or a rerun) must not share the parent's dump files
+    let tag = std::process::id();
     let dir = dir.to_str().unwrap().to_string();
-    case(1024, 700, 96, &format!("{dir}/paged-disk-1024.bin"));
+    case(1024, 700, 96, &format!("{dir}/paged-disk-1024-{tag}.bin"));
     // a pool that starts out holding the whole prompt: the first steps read every key from the pool and
     // only later from the file (the combine is the fused one until the first page leaves)
-    case(1088, 512, 96, &format!("{dir}/paged-disk-1088.bin"));
+    case(1088, 512, 96, &format!("{dir}/paged-disk-1088-{tag}.bin"));
     // a 2K context spills four times as many pages and divides the cold part into several rounds
-    if std::env::var("PAGED_DISK_FULL").is_ok() { case(2112, 1500, 128, &format!("{dir}/paged-disk-2112.bin")); }
+    if std::env::var("PAGED_DISK_FULL").is_ok() { case(2112, 1500, 128, &format!("{dir}/paged-disk-2112-{tag}.bin")); }
 }
 
 /// `--loop-cd` identity (`1e-30` and `1 --loop-cd-pass 2`) and default contrast (`DEFAULT_LOOP_CD`) on

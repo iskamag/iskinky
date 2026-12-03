@@ -188,7 +188,8 @@ fn kv8_quality_against_fp16() {
     let if_role = std::env::var("KV8Q_ROLE").is_ok();
     let steps: usize = std::env::var("KV8Q_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
     let paged = std::env::var("KV8Q_PAGED").is_ok_and(|v| v == "1");
-    let path = std::env::var("KV8Q_FILE").unwrap_or_else(|_| format!("{}/kv8q.bin", std::env::temp_dir().display()));
+    let path = std::env::var("KV8Q_FILE")
+        .unwrap_or_else(|_| format!("{}/kv8q-{}.bin", std::env::temp_dir().display(), std::process::id()));
     if if_role {
         pair(if paged { "paged" } else { "dense" }, steps, paged, &path);
         return;
