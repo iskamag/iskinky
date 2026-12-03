@@ -1092,11 +1092,11 @@ pub struct Engine {
     /// Shaping (`softcap`) stays where it was: it is monotone, so capping the contrasted logits is the
     /// same as capping both sides.
     pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
-    /// --loop-cd: verify a block of more than one token with the *packed* contrast tail, one tail pass
-    /// for the whole block instead of one per token. The packed tail reads the contrast K/V rows it just
-    /// wrote for the tokens below the one it logs, where decode reads the real rows, so this is a small
-    /// deviation (KLD) bought for speed; off, a verified block reads exactly what decode reads.
-    pub cd_verify_packed: std::cell::Cell<bool>,
+    /// --loop-cd: `--loop-cd-verify-exact` verifies a block of more than one token with the contrast tail
+    /// one token at a time, reading the real K/V rows and conv state below each token -- what sequential
+    /// decode reads. Off by default: the packed tail is one pass for the whole block, reading the contrast
+    /// rows it just wrote for the tokens below the one it logs (a small KLD, not decode-identical).
+    pub cd_verify_exact: std::cell::Cell<bool>,
     /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
     cs_bak: Buf,
     /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
@@ -1525,7 +1525,7 @@ impl Engine {
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
-            cd_verify_packed: std::cell::Cell::new(env_flag("INK_CD_VERIFY_PACKED")), cs_bak, kv_bak,
+            cd_verify_exact: std::cell::Cell::new(env_flag("INK_CD_VERIFY_EXACT")), cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab, rope_dim,
         };

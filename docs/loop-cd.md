@@ -57,6 +57,16 @@ and `tests/paged_disk_bitexact.rs` run alpha 0, `1e-30`, `1 --loop-cd-pass 2` an
   after conv state is restored. Prefill always leaves the disk tier first (`tier_leave`), so prefill
   contrast runs against the in-memory cache.
 
+## Verify of a multi-token block
+
+`verify_batch_multi` runs the real tail first and the contrast tail after it, so the block's K/V rows are
+the target's when the contrast runs. The contrast tail is then packed (one pass for the block): token
+`b` reads the contrast rows the pass wrote for the tokens below it, where a decode step reads the real
+ones. That is the default because a verify must stay one tail pass -- `--loop-cd-verify-exact` walks the
+block one token at a time with the real rows and the real conv state under each token (decode-identical,
+one tail pass per token). Spans of a single token (the batched serving shape) are unaffected either
+way: different streams cannot read each other's rows.
+
 ## Where it is applied
 
 Decode, every token, and the prefill's last token (the pass's last row is gathered out of the per-token arena

@@ -178,6 +178,75 @@ fn check_multi_stream_single_token_verify(eng: &Engine, tk: &Tokenizer, mode: &s
     }
 }
 
+/// Softmax KLD(ref || got) over the logits of one position, and whether the argmax agrees.
+fn kld_argmax(r: &[f32], g: &[f32], softcap: f32) -> (f64, bool) {
+    let cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
+    let mx = r.iter().chain(g).fold(f32::NEG_INFINITY, |m, &v| m.max(cap(v)));
+    let (mut sr, mut sg, mut kl) = (0f64, 0f64, 0f64);
+    for (&a, &b) in r.iter().zip(g) {
+        let (a, b) = ((cap(a) - mx) as f64, (cap(b) - mx) as f64);
+        sr += a.exp();
+        sg += b.exp();
+    }
+    let (mut ar, mut ag) = (0f32, f32::NEG_INFINITY);
+    for (&a, &b) in r.iter().zip(g) {
+        let p = ((cap(a) - mx) as f64).exp() / sr;
+        let q = ((cap(b) - mx) as f64).exp() / sg;
+        kl += p * (p.ln() - q.ln());
+        if cap(a) > ar { ar = cap(a); }
+        if cap(b) > ag { ag = cap(b); }
+    }
+    let amax = |v: &[f32]| v.iter().enumerate().max_by(|x, y| cap(*x.1).partial_cmp(&cap(*y.1)).unwrap()).unwrap().0;
+    (kl, amax(r) == amax(g))
+}
+
+/// The default (packed) contrast tail is not decode-identical: it reads the contrast rows it just wrote
+/// for the tokens below the one it logs. Pin how big that is against the *same* verify with the exact
+/// tail, so the number is the packed tail's own drift and not the batched-kernel geometry (a verify row
+/// is never bit-identical to a single decode step outside the reference geometry).
+fn check_packed_verify_deviation(eng: &Engine, tk: &Tokenizer, mode: &str) {
+    let p: Vec<u32> = (0..128).map(|i| (1000 + (i * 41 + 3) % 4000) as u32).collect();
+    let n = 4usize;
+    Session::with_stream(eng, tk, 0).prefill(&p);
+    let mut ref_lgs = Vec::new();
+    let mut fed = Vec::new();
+    let mut tok = eng.token_at_on(0, p.len());
+    for k in 0..n {
+        fed.push(tok);
+        eng.set_tokens_on(0, p.len() + k, &[tok]);
+        eng.step_on(0, p.len() + k, true, true).waitUntilCompleted();
+        ref_lgs.push(eng.logits().to_vec());
+        tok = eng.token_at_on(0, p.len() + k + 1);
+    }
+    eng.reset_stream(0);
+    let run = |exact: bool| -> (Vec<f64>, usize) {
+        Session::with_stream(eng, tk, 0).prefill(&p);
+        eng.cd_verify_exact.set(exact);
+        let _ = eng.verify_batch_multi(&[(0, p.len(), &fed)]);
+        let mut kls = Vec::new();
+        let mut agree = 0usize;
+        for k in 0..n {
+            let vl = eng.batch_logits(k);
+            let (kl, am) = kld_argmax(&ref_lgs[k], &vl, eng.softcap);
+            kls.push(kl);
+            if am { agree += 1; }
+        }
+        eng.commit_verify_multi(&[(0, p.len(), 0, n, n)]);
+        eng.reset_stream(0);
+        (kls, agree)
+    };
+    let (exact_kls, exactly_agree) = run(true);
+    let (packed_kls, packed_agree) = run(false);
+    eng.cd_verify_exact.set(true);
+    let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, &x| m.max(x));
+    let (we, wp) = (worst(&exact_kls), worst(&packed_kls));
+    eprintln!("[spec+{mode}] verify vs decode: exact tail worst KLD={we:.2e} (argmax {exactly_agree}/{n}) | \
+               packed tail worst KLD={wp:.2e} (argmax {packed_agree}/{n})");
+    // the default mode's price, pinned at the same bar as the kv4 quality gate (<0.05 KLD vs fp16)
+    assert!(wp < 0.05, "{mode}: packed contrast tail drifts {wp:.3e} KLD from decode (exact tail {we:.3e})");
+    assert!(packed_agree + 1 >= n, "{mode}: packed tail lost more than one argmax in {n}: {packed_agree}");
+}
+
 /// Two streams verified in one packed call with *different* block lengths (6 and 2 tokens): the shape
 /// the scheduler builds when some streams carry drafts and others do not. Every row must argmax like
 /// sequential decode of its own stream.
@@ -322,9 +391,13 @@ fn specdec_exact_suite() {
             LoadOpts { max_ctx: 1280, kv8: true, kv4: false, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
+        // decode-equality is the reference (`--loop-cd-verify-exact`) contract; the default packed tail
+        // is pinned separately, by how far it drifts
+        eng.cd_verify_exact.set(true);
         check_verify_batch_and_rollback(&eng, &tk, "kv8");
         check_multi_stream_single_token_verify(&eng, &tk, "kv8");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv8");
+        check_packed_verify_deviation(&eng, &tk, "kv8");
         check_session_generate_spec(&eng, &tk);
     }
 
@@ -335,6 +408,7 @@ fn specdec_exact_suite() {
             LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
+        eng.cd_verify_exact.set(true);
         check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv4-hybrid");
         check_spec_loop_all_modes(&eng, &tk);
