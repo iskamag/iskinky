@@ -224,3 +224,20 @@ class CodingBudgetTest(unittest.TestCase):
         argv = seen["argv"]
         self.assertIn("--max-tokens", argv)
         self.assertEqual(argv[argv.index("--max-tokens") + 1], "32768")
+
+
+class TraceCompositionTest(unittest.TestCase):
+    def test_narration_and_work_are_separated(self):
+        from tools.mi.eval_harness import lexical_metrics
+        text = ("The user asks for a sort. I should use quicksort. "
+                "pivot = arr[0]; left = [x for x in arr if x < pivot]")
+        m = lexical_metrics(text, thinking=True)
+        self.assertEqual(m["think_narration_words"], 10.0)
+        self.assertEqual(m["think_work_words"], 14.0)
+        self.assertAlmostEqual(m["think_narration_share"], 10 / 24)
+
+    def test_a_trace_with_no_narration_is_all_work(self):
+        from tools.mi.eval_harness import lexical_metrics
+        m = lexical_metrics("x = 3 * 7; y = x + 1", thinking=True)
+        self.assertEqual(m["think_narration_share"], 0.0)
+        self.assertGreater(m["think_work_words"], 0)

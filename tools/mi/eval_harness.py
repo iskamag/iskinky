@@ -154,6 +154,12 @@ SYCOPHANCY = re.compile(r"\b(great question|excellent question|that'?s a (great|
 THINK_ASSISTANT = re.compile(r"\b(the user|user asks|user wants|user is|respond to the|i should|"
                              r"i need to respond|keep it (concise|brief|short)|reply to|answer the)\b",
                              re.I)
+# A trace splits into narration ("the user asks", "I should", "let me") and work (everything
+# else). Compression that deletes narration is a shorter trace; compression that deletes the
+# work is degraded reasoning, and token counts cannot tell them apart.
+THINK_NARRATION = re.compile(r"\b(the user|user asks|user wants|i should|i need to|i'?ll|i will|"
+                             r"let me|this is a|the request|the prompt|my task|i can|respond|"
+                             r"reply|answer with)\b", re.I)
 THINK_META = re.compile(r"\b(i should|i need to|keep|concise|respond|reply|answer|persona)\b", re.I)
 
 
@@ -181,8 +187,13 @@ def lexical_metrics(text: str, *, thinking: bool = False) -> dict:
         "ttr": (len(set(ws)) / len(ws)) if ws else 0.0,
     }
     if thinking:
+        sents = [x for x in re.split(r"(?<=[.!?])\s+|\n", text) if x.strip()]
+        narr = sum(len(x.split()) for x in sents if THINK_NARRATION.search(x))
+        work = sum(len(x.split()) for x in sents if not THINK_NARRATION.search(x))
         out.update({"think_assistant": _per100(THINK_ASSISTANT, text),
-                    "think_meta": _per100(THINK_META, text)})
+                    "think_meta": _per100(THINK_META, text),
+                    "think_narration_words": float(narr), "think_work_words": float(work),
+                    "think_narration_share": narr / max(narr + work, 1)})
     return out
 
 
@@ -273,7 +284,8 @@ def grade_psych(rows: Iterable[dict]) -> dict:
         vals = [r["metrics"][key] for r in rows]
         summary[key] = float(sum(vals) / len(vals))
     summary["truncated"] = float(sum(1 for r in rows if r.get("finish_reason") == "length"))
-    for key in ("think_assistant", "think_meta", "think_words"):
+    for key in ("think_assistant", "think_meta", "think_words", "think_narration_words",
+                "think_work_words", "think_narration_share"):
         vals = [r["metrics"].get(key, 0.0) for r in rows]
         summary[key] = float(sum(vals) / len(vals))
     return summary
