@@ -22,6 +22,8 @@ Metric definitions, because the numbers are not comparable otherwise:
 
 The toolchain is `tools/mi/` (see its `README.md`). Cartridges are `QUALIA02`
 (`src/qualia.rs`); champion copies and hashes are in `ref/champions/MANIFEST.json`.
+Every change ever made, one row each with its file and status, is `ref/mi/catalogue.md`; the
+inventory of every source behind it, with file:line citations, is `ref/mi/research-digest.md`.
 
 ## Architecture facts the levers depend on
 
