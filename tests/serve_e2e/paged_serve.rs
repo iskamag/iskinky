@@ -81,6 +81,18 @@ fn assert_bits_eq(label: &str, a: &[u32], b: &[u32]) {
     }
 }
 
+/// Bit-exact when `eps` is `0`, otherwise every logit must match within `eps`.
+fn assert_bits_close(label: &str, a: &[u32], b: &[u32], eps: f32) {
+    if eps == 0.0 {
+        return assert_bits_eq(label, a, b);
+    }
+    assert_eq!(a.len(), b.len(), "{label}: length mismatch");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+        assert!((x - y).abs() <= eps, "{label}: differs at index {i}: {x} vs {y} (eps {eps:e})");
+    }
+}
+
 /// Run a single sequence with single-stream paged prefill + `steps` greedy decode steps.
 fn single_stream_greedy(eng: &Engine, tk: &Tokenizer, prompt: &[u32], steps: usize) -> (Vec<u32>, Vec<u32>) {
     let mut ses = Session::with_stream(eng, tk, 0);
@@ -242,21 +254,23 @@ fn run_packed_prefill_bit_exact(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         let dec0: Vec<Vec<u32>> = (0..4).map(|s| bits(&eng.batch_logits(s))).collect();
 
         if let Some(base_pf) = &plain_prefill_logits {
-            // 1e-30 underflows contrast delta to 0 even on prefill (GEMM tail vs decode tail).
+            // The 1e-30 fold is an fp32 no-op up to `CD_ALPHA_FLOOR_EPS`; pass 2 is exact (`2z - z = z`).
+            let ident_eps = if alpha < 1e-20 { crate::CD_ALPHA_FLOOR_EPS } else { 0.0 };
             if alpha < 1e-20 {
                 for s in 0..4 {
-                    assert_bits_eq(
+                    assert_bits_close(
                         &format!("{name} stream {s} prefill identity vs plain"),
                         &base_pf[s],
                         got_logits[s].as_ref().unwrap(),
+                        ident_eps,
                     );
                 }
             }
-            // On decode, BOTH real and contrast run the decode tail, so both no-op modes are bit-identical.
+            // On decode, BOTH real and contrast run the decode tail, so both no-op modes are identity.
             if alpha < 1e-20 || pass == 2 {
                 let base_d0 = plain_dec0_logits.as_ref().unwrap();
                 for s in 0..4 {
-                    assert_bits_eq(&format!("{name} stream {s} decode0 identity vs plain"), &base_d0[s], &dec0[s]);
+                    assert_bits_close(&format!("{name} stream {s} decode0 identity vs plain"), &base_d0[s], &dec0[s], ident_eps);
                 }
             }
         } else {

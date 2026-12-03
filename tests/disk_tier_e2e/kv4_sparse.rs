@@ -206,10 +206,12 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
     assert!(agree * 4 >= steps * 3, "decode argmax agreement too low: {agree}/{steps}");
 
     // --loop-cd identity check under --kv4:
-    //   - alpha=1e-30 must match alpha=0 bit-for-bit on BOTH prefill and decode (contrast term underflows to 0).
+    //   - alpha=1e-30 must match alpha=0 on BOTH prefill and decode, up to `CD_ALPHA_FLOOR_EPS` (the
+    //     fold is an fp32 no-op except for logits that are exactly 0).
     //   - alpha=1 --loop-cd-pass 2 must match alpha=0 bit-for-bit on decode (prefill uses int8 GEMMs while
     //     prefill_contrast runs the decode tail, so only decode is an exact identity for pass 2).
     for &(alpha, pass, tag, check_pf) in &[(1e-30f32, 0usize, "1e-30", true), (1.0f32, 2usize, "1-pass2", false)] {
+        let eps = if alpha < 1e-20 { crate::CD_ALPHA_FLOOR_EPS } else { 0.0 };
         eng.reset();
         eng.loop_cd.set(alpha);
         eng.loop_cd_pass.set(pass);
@@ -218,7 +220,7 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
         let lg_pf = eng.logits();
         let diff_pf = pf_kv4.iter().zip(lg_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         if check_pf {
-            assert_eq!(diff_pf, 0.0, "kv4 prefill loop-cd {tag} drift: {diff_pf:e}");
+            assert!(diff_pf <= eps, "kv4 prefill loop-cd {tag} drift: {diff_pf:e} (eps {eps:e})");
         }
         eng.set_tokens(toks.len(), &[ref_gen[0]]);
         eng.step(toks.len(), true, true).waitUntilCompleted();
@@ -231,8 +233,8 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
         eng.set_tokens(toks.len(), &[ref_gen[0]]);
         eng.step(toks.len(), true, true).waitUntilCompleted();
         let diff_d0 = eng.logits().iter().zip(&lg0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert_eq!(diff_d0, 0.0, "kv4 decode loop-cd {tag} drift: {diff_d0:e}");
-        eprintln!("[kv4] loop-cd {tag}: prefill diff={diff_pf:e}, decode diff=0e0");
+        assert!(diff_d0 <= eps, "kv4 decode loop-cd {tag} drift: {diff_d0:e} (eps {eps:e})");
+        eprintln!("[kv4] loop-cd {tag}: prefill diff={diff_pf:e}, decode diff={diff_d0:e} (eps {eps:e})");
     }
 }
 

@@ -36,3 +36,8 @@ impl Drop for StrictParity {
         inkling::engine::set_strict_parity(self.0);
     }
 }
+
+/// `--loop-cd 1e-30` folds `z0 - 1e-30 * z1`: an fp32 no-op for normal logits, but a logit that is
+/// exactly `0` comes back as `-1e-30 * z1`. Identity checks against alpha 0 therefore bound the
+/// difference by this epsilon instead of comparing bits.
+pub(crate) const CD_ALPHA_FLOOR_EPS: f32 = 1e-20;
