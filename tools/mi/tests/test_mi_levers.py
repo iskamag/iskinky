@@ -150,3 +150,26 @@ class BatteryWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoutePushTest(unittest.TestCase):
+    def test_neuralese_pushes_up_on_the_measured_execs(self):
+        q = L.route(delta=0.75, verbose=False)
+        meta = json.loads(q.meta)["lever"]
+        self.assertEqual(meta["kind"], "neuralese")
+        self.assertEqual(meta["execs"], sorted(L.W.exec_of(l, p) for l, p in L.NEURALESE_EXPERTS))
+        from tools.mi.qualia_io import BiasTarget
+        for b in q.biases:
+            self.assertEqual(b.target, BiasTarget.ROUTER_LOGIT)
+            self.assertEqual(len(b.data), 128)
+            nz = [i for i, v in enumerate(b.data) if v != 0.0]
+            self.assertTrue(nz)
+            self.assertAlmostEqual(min(b.data[i] for i in nz), 0.75)
+
+    def test_verbose_pushes_down_on_pass_two_only(self):
+        q = L.route(delta=0.75, verbose=True)
+        self.assertEqual(len(q.biases), 4)                       # layers 14-17, pass 2
+        nz = [v for b in q.biases for v in b.data if v != 0.0]
+        self.assertEqual(len(nz), 20)
+        self.assertAlmostEqual(max(nz), -0.75)
+        q.validate(strict=True)

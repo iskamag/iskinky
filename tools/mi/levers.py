@@ -14,6 +14,11 @@ One builder per row, each a `.q2` that can be measured alone on the engine for t
   loop_bold        row 15 -- `+f * res_norm[exec] * u_outgoing[exec]` at exec 18..41 (loop
                    passes 1+2), the steering the shipped L14 static bias was chosen over.
 
+Rows 9 and 8 have a second, positive form the archive never tried: it always *subtracted*
+(`down_proj` zeros, residual steering), but it also named the experts that carry each register,
+so the router can be pushed instead -- `route` below, with `neuralese` (toward the symbolic
+experts) and `verbose` (away from the prose experts) presets.
+
 Every record here is static (ternary) or a constant bias; nothing needs a new record type.
 Whole-expert kills are `MOE_UP` zeros on all 1,152 neurons: `up_n = 0` makes the neuron write
 nothing, which is the engine's exact form of zeroing a `down_proj` column.
@@ -116,6 +121,39 @@ def neuralese(art: W.Artifacts, *, alpha: float = 0.35, think_only: bool = False
     return QualiaFile(biases=biases, meta=_meta(name, recipe))
 
 
+# `ref/mechinterp-neuralese/REPORT.md` 3.2: experts with higher routing frequency on neuralese
+NEURALESE_EXPERTS = {(18, 0): (122,), (16, 0): (41,), (16, 1): (41,), (16, 2): (41,),
+                     (5, 0): (68,), (17, 2): (80,), (15, 2): (29,), (19, 0): (19,)}
+# the verbose-prose experts were all found on pass 2 of layers 14-17
+VERBOSE_PASSES = (2,)
+
+
+def route(art: W.Artifacts | None = None, *, delta: float, execs: dict | None = None,
+          passes: Sequence[int] = VERBOSE_PASSES, verbose: bool = True) -> QualiaFile:
+    """Push the router toward (neuralese) or away from (verbose) the register's experts.
+
+    `delta` is in native router-logit units, added before top-k (`sigmoid(logit) + exp_bias`),
+    so it reorders selection only near the boundary -- the same mechanism as the archive's
+    router-bias arm, aimed at a measured expert set instead of a mean direction.
+    """
+    np = W._np()
+    table = execs if execs is not None else (
+        {(l, p): exps for l, exps in VERBOSE_EXPERTS.items() for p in passes} if verbose
+        else NEURALESE_EXPERTS)
+    sign = -1.0 if verbose else 1.0
+    biases = []
+    for (layer, pass_idx), experts in sorted(table.items()):
+        v = np.zeros(128, "float32")
+        v[list(experts)] = sign * delta
+        biases.append(W.router_logit_bias(W.exec_of(layer, pass_idx), v))
+    kind = "verbose" if verbose else "neuralese"
+    n = sum(len(e) for e in table.values())
+    recipe = {"row": 9 if verbose else 8, "kind": kind, "delta": delta,
+              "experts": n, "execs": sorted({W.exec_of(l, p) for l, p in table})}
+    return QualiaFile(biases=biases, meta=_meta(f"route_{kind}_d{delta:+.2f}".replace("+", "p")
+                                               .replace("-", "m").replace(".", ""), recipe))
+
+
 def loop_bold(art: W.Artifacts, *, f: float = 0.06, execs: Sequence[int] = range(18, 42)) -> QualiaFile:
     """Row 15: `+f * res_norm[exec] * u_outgoing[exec]` after each exec of loop passes 1+2."""
     u = art.personality()["u_outgoing"]
@@ -150,6 +188,10 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_n.add_argument("--think-only", action="store_true")
     p_n.add_argument("--rare", action="store_true", help="calibrated only: router-row space removed")
 
+    p_r = with_out(sub.add_parser("route", help="rows 8/9: router push toward/away from experts"))
+    p_r.add_argument("--kind", default="neuralese", choices=("neuralese", "verbose"))
+    p_r.add_argument("--delta", type=float, default=0.75)
+
     p_b = with_out(sub.add_parser("loop_bold", help="row 15: outgoing steering on loop passes"))
     p_b.add_argument("--f", type=float, default=0.06)
 
@@ -163,6 +205,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     elif args.cmd == "neuralese":
         q = neuralese(art, alpha=args.alpha, think_only=args.think_only,
                       calibrated=args.calibrated, rare=args.rare)
+    elif args.cmd == "route":
+        if args.kind == "verbose":
+            q = route(art, delta=args.delta, verbose=True)
+        else:
+            q = route(art, delta=args.delta, verbose=False)
     else:
         q = loop_bold(art, f=args.f)
     q.validate(strict=True)
