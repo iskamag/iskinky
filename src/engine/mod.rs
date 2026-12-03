@@ -242,7 +242,7 @@ pub const KERNELS: &[&str] = &[
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
-    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_add_bias_f32",
+    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
     "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b",
     "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
@@ -358,6 +358,9 @@ struct VerifyAttnMultiArgs {
 /// Generic D2D float slice copy (`k_copy_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
+/// Strided row gather for the dev probe (`k_copy_rows_f32`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct CopyRowsF32Args { src_off: u32, src_stride: u32, dst_off: u32, dim: u32, rows: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 16], seq_id: [u32; 16], close_toks: [u32; 12] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -886,16 +889,24 @@ pub struct ProbeCollector {
     pub taps: Vec<String>,
     pub execs: Vec<usize>,
     pub stage: Buf,
-    pub step_records: Vec<(String, usize, usize, usize)>, // (tap, exec, stage_float_off, dim)
+    /// (tap, exec, stage_float_off, dim, rows); rows is the token count of the flush (1 for a decode step,
+    /// the prefill chunk size otherwise) and every record in one flush carries the same value
+    pub step_records: Vec<(String, usize, usize, usize, usize)>,
     pub cursor: usize,
     pub captured: std::collections::HashMap<String, Vec<f32>>,
+    /// token ids of the captured rows, in capture order (prompt rows first for a `both` capture)
+    pub tokens: Vec<u32>,
     pub n_tokens: usize,
+    /// rows (tokens) the stage was sized for: `execs * taps * max_dim` floats per row
+    pub rows_cap: usize,
 }
 
 impl ProbeCollector {
-    pub fn new(gpu: &Gpu, taps: Vec<String>, execs: Vec<usize>) -> Self {
-        // Max single-step staging: 48 execs * ~12 taps * 3072 floats ~= 7 MiB (dev-only).
-        let cap_floats = (execs.len().max(1) * taps.len().max(1) * (NH * HD + 256)).max(65536);
+    /// `rows_cap` is the number of tokens one flush may hold (1 for a decode-only capture, the prefill
+    /// chunk for a teacher-forced capture). Stage bytes = `rows_cap * execs * taps * max(dim) * 4`.
+    pub fn new(gpu: &Gpu, taps: Vec<String>, execs: Vec<usize>, rows_cap: usize) -> Self {
+        let max_dim = taps.iter().map(|t| probe_tap_dim(t)).max().unwrap_or(E);
+        let cap_floats = (rows_cap.max(1) * execs.len().max(1) * taps.len().max(1) * max_dim).max(65536);
         let mut captured = std::collections::HashMap::new();
         for t in &taps {
             captured.insert(t.clone(), Vec::new());
@@ -907,7 +918,9 @@ impl ProbeCollector {
             step_records: Vec::new(),
             cursor: 0,
             captured,
+            tokens: Vec::new(),
             n_tokens: 0,
+            rows_cap: rows_cap.max(1),
         }
     }
 
@@ -916,29 +929,70 @@ impl ProbeCollector {
         self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
     }
 
+    #[inline]
+    pub fn stage_floats(&self) -> usize { self.stage.length() / 4 }
+
     pub fn begin_step(&mut self) {
         self.step_records.clear();
         self.cursor = 0;
     }
 
-    /// Flush all tapped vectors from the completed GPU step into per-tap host arrays in `execs` order.
-    pub fn finish_step(&mut self) {
+    /// Flush all tapped rows from the completed GPU step/chunk into per-tap host arrays in `execs` order.
+    /// The arrays stay `[tokens, execs, dim]` across flushes, so decode steps and prefill chunks append.
+    pub fn finish_step(&mut self, ids: &[u32]) {
         if self.cursor == 0 { return; }
+        let rows = self.step_records[0].4;
+        assert!(self.step_records.iter().all(|r| r.4 == rows), "probe flush mixes row counts");
+        assert_eq!(ids.len(), rows, "probe flush ids/rows mismatch");
+        if std::env::var_os("INK_PROBE_DEBUG").is_some() {
+            eprintln!("[probe] flush rows {rows} cursor {} records {:?}", self.cursor,
+                      self.step_records.iter().map(|r| (&r.0, r.1, r.2, r.3, r.4)).collect::<Vec<_>>());
+        }
         let raw = self.stage.read_range::<f32>(0, self.cursor);
-        for tap in &self.taps {
+        // the stage is appended in record order (per exec), the host array is [row][exec][dim]:
+        // rebuild the transposition here, padding taps that did not fire (e.g. ctrl_g on non-loop execs)
+        let recs = std::mem::take(&mut self.step_records);
+        let execs = self.execs.clone();
+        let taps = self.taps.clone();
+        for tap in &taps {
+            let dim = probe_tap_dim(tap);
             let dst = self.captured.get_mut(tap).unwrap();
-            for &ex in &self.execs {
-                if let Some(&(_, _, off, dim)) = self.step_records.iter().find(|r| r.0 == *tap && r.1 == ex) {
-                    dst.extend_from_slice(&raw[off..off + dim]);
-                } else {
-                    // Pad missing tap (e.g. ctrl_g on non-loop exec) with zeros so shape is [n_tok, n_exec, dim].
-                    let dim = probe_tap_dim(tap);
-                    dst.resize(dst.len() + dim, 0.0);
+            dst.extend_from_slice(&probe_rows_for(&raw, &recs, tap, dim, &execs, rows));
+        }
+        self.n_tokens += rows;
+        self.tokens.extend_from_slice(ids);
+        self.step_records.clear();
+        self.cursor = 0;
+    }
+}
+
+/// `[rows][execs][dim]` for one tap from a staged flush, whose append order is `[exec][row][dim]`.
+/// A tap that did not fire at an exec (e.g. `ctrl_g` outside the loop passes) is padded with zeros.
+fn probe_rows_for(raw: &[f32], recs: &[(String, usize, usize, usize, usize)], tap: &str, dim: usize,
+                  execs: &[usize], rows: usize) -> Vec<f32> {
+    let at: std::collections::HashMap<(&str, usize), (usize, usize)> =
+        recs.iter().map(|r| ((r.0.as_str(), r.1), (r.2, r.3))).collect();
+    let mut out = Vec::with_capacity(rows * execs.len() * dim);
+    for r in 0..rows {
+        for &ex in execs {
+            match at.get(&(tap, ex)) {
+                Some(&(off, d)) => {
+                    assert_eq!(d, dim, "probe tap {tap} dim {d} != {dim}");
+                    let s = off + r * dim;
+                    out.extend_from_slice(&raw[s..s + dim]);
                 }
+                None => out.resize(out.len() + dim, 0.0),
             }
         }
-        self.n_tokens += 1;
     }
+    out
+}
+
+/// `probe_tap_dim` for a tap name the engine does not record: the spec parser rejects it instead of
+/// capturing an all-zero array that looks valid (`probe_io` cannot tell a missing tap from a real one).
+pub fn probe_tap_known(tap: &str) -> bool {
+    matches!(tap, "res_post_attn" | "res_post_ffn" | "mix_in" | "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2"
+                  | "ctrl_g3" | "rlog" | "sel" | "gate" | "q" | "k" | "v" | "sink")
 }
 
 pub fn probe_tap_dim(tap: &str) -> usize {
@@ -1799,6 +1853,22 @@ mod tests {
     #[test]
     fn default_loop_cd_is_in_recommended_range() {
         assert!(DEFAULT_LOOP_CD >= 0.25 && DEFAULT_LOOP_CD <= 0.5, "DEFAULT_LOOP_CD = {DEFAULT_LOOP_CD}");
+    }
+
+    /// The probe stage appends whole `[row][dim]` blocks in call order (one per exec), while the host
+    /// array is `[row][exec][dim]`. A regression here silently interleaves tokens between execs.
+    #[test]
+    fn probe_rows_transpose_stage_order() {
+        let recs = vec![
+            ("ctrl_g".to_string(), 5usize, 0usize, 2usize, 2usize),
+            ("ctrl_g".to_string(), 38usize, 4usize, 2usize, 2usize),   // 2 rows x dim 2 -> 4 floats
+        ];
+        let raw: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let out = probe_rows_for(&raw, &recs, "ctrl_g", 2, &[5, 38, 47], 2);
+        // row 0: exec 5 (0,1), exec 38 (4,5), exec 47 padded (0,0); row 1: (2,3), (6,7), (0,0)
+        assert_eq!(out, vec![0., 1., 4., 5., 0., 0., 2., 3., 6., 7., 0., 0.]);
+        // a tap that never fired is all zeros, not a shifted copy of another tap
+        assert_eq!(probe_rows_for(&raw, &recs, "rlog", 2, &[5, 38], 2), vec![0.0; 8]);
     }
 
     #[test]

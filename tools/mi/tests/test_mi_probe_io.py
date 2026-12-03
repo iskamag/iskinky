@@ -85,6 +85,15 @@ class ProbeDirTest(unittest.TestCase):
                                     execs=[0])
             self.assertEqual(d.tap("res_post_ffn").shape, (2, 1, 8))
             self.assertEqual(d.by_exec("res_post_ffn")[0].shape, (2, 8))
+            self.assertEqual(d.mode, "prefill")
+
+    def test_mode_round_trips_and_is_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            taps = {"res_post_ffn": np.zeros((2, 1, 4), dtype="f4")}
+            d = PIO.write_probe_dir(tmp, model="m", tokens=[1, 2], taps=taps, execs=[0], mode="both")
+            self.assertEqual(d.mode, "both")
+            with self.assertRaises(ValueError):
+                PIO.write_probe_dir(tmp, model="m", tokens=[1, 2], taps=taps, execs=[0], mode="full")
 
 
 class RouteTextTest(unittest.TestCase):

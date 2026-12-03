@@ -84,9 +84,15 @@ impl<'a> Session<'a> {
             self.eng.encode_prefill_on(self.stream, &cb, p0, t, p0 + t == end, true);
             self.eng.pf_cheat.set(false);
             cb.commit();
-            if dspark_on {
+            // dev probe: flush this chunk before the staging buffer is reused (one extra wait per chunk)
+            let probing = self.eng.probe.borrow().is_some();
+            if dspark_on || probing {
                 cb.waitUntilCompleted();
-                self.eng.dspark_inject_taps(self.stream, p0, t);
+                if dspark_on { self.eng.dspark_inject_taps(self.stream, p0, t); }
+                if probing {
+                    let ids = &all[p0 - self.n_past..p0 - self.n_past + t];
+                    self.eng.probe.borrow_mut().as_mut().unwrap().finish_step(ids);
+                }
             } else {
                 last = Some(cb);
             }

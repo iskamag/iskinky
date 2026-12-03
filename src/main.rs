@@ -949,33 +949,57 @@ fn probe(o: &Opts) {
     let execs: Vec<usize> = jv.get("execs").and_then(|v| v.as_arr())
         .expect("probe spec missing 'execs' array")
         .iter().map(|x| x.as_u64().expect("exec u64") as usize).collect();
+    // "mode": "prefill" (teacher-forced prompt rows), "decode" (generated rows, the default) or "both".
+    // An unknown tap name is rejected: the engine would otherwise write an all-zero array of the default
+    // width that `probe_io` cannot distinguish from a real capture.
+    let mode = jv.get("mode").and_then(|v| v.as_str()).unwrap_or("decode").to_string();
+    assert!(matches!(mode.as_str(), "prefill" | "decode" | "both"), "probe spec 'mode' must be prefill|decode|both");
+    let want_prefill = mode != "decode";
+    let want_decode = mode != "prefill";
+    for tap in &taps {
+        assert!(engine::probe_tap_known(tap), "unknown probe tap {tap:?}");
+    }
+    assert!(!execs.is_empty(), "probe spec 'execs' is empty");
 
-    let eng = Engine::load(&o.model, o.ctx);
+    let mut eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
+    // One flush holds `chunk` tokens x every (tap, exec) pair; keep that under INK_PROBE_STAGE_MB so the
+    // staging buffer does not crowd out weights (a corpus capture trades prefill chunk size for memory).
+    let budget = std::env::var("INK_PROBE_STAGE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+    let max_dim = taps.iter().map(|t| engine::probe_tap_dim(t)).max().unwrap();
+    let rows_max = (budget << 20) / (execs.len() * taps.len() * max_dim * 4).max(1);
+    // the prefill chunk must stay a multiple of 32 (`INK_CHUNK` asserts it)
+    let rows_cap = if want_prefill { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
+    if want_prefill {
+        assert!(rows_max >= 32, "probe stage budget too small for {} taps x {} execs x {max_dim}", taps.len(), execs.len());
+        eng.chunk = eng.chunk.min(rows_cap);
+        eprintln!("[probe] prefill capture: mode {mode}, {} rows/chunk (stage {} MiB)", rows_cap,
+                  rows_cap * execs.len() * taps.len() * max_dim * 4 >> 20);
+    }
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk);
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let prompt = tk.encode(&text, true);
     let mut sess = Session::new(&eng, &tk);
-    let mut tok = sess.prefill(&prompt);
+    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap));
+    let mut tok = sess.prefill(&prompt);   // `Session::prefill` flushes the probe per chunk
 
-    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone()));
-    let mut gen_toks = Vec::new();
-    let max_n = if o.n_set { o.n } else { 32 };
-    for _ in 0..max_n {
-        eng.probe.borrow_mut().as_mut().unwrap().begin_step();
-        let pos = sess.n_past;
-        eng.set_tokens(pos, &[tok]);
-        let cb = eng.gpu.cmd();
-        eng.encode_step(&cb, pos, true, true);
-        cb.commit();
-        cb.waitUntilCompleted();
-        sess.n_past += 1;
-        eng.probe.borrow_mut().as_mut().unwrap().finish_step();
-        gen_toks.push(tok);
-        tok = eng.token_at(pos + 1);
-        if tok == tk.eos { break; }
+    if want_decode {
+        let max_n = if o.n_set { o.n } else { 32 };
+        for _ in 0..max_n {
+            eng.probe.borrow_mut().as_mut().unwrap().begin_step();
+            let pos = sess.n_past;
+            eng.set_tokens(pos, &[tok]);
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, true);
+            cb.commit();
+            cb.waitUntilCompleted();
+            sess.n_past += 1;
+            eng.probe.borrow_mut().as_mut().unwrap().finish_step(&[tok]);
+            tok = eng.token_at(pos + 1);
+            if tok == tk.eos { break; }
+        }
     }
 
     let out_dir = std::path::Path::new(&o.out_path);
@@ -988,13 +1012,14 @@ fn probe(o: &Opts) {
         inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
     }
     let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"tokens\":[{}]}}\n",
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"tokens\":[{}]}}\n",
         inkling::json::json_escape(&o.model),
         eng.model_fingerprint(),
+        inkling::json::json_escape(&mode),
         pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
         pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
         pc.n_tokens,
-        gen_toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
     );
     std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
     eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
@@ -1727,7 +1752,8 @@ fn run_pack_ikv(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let t0 = std::time::Instant::now();
     let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
-    let hdr = inkling::ikv::pack_ikv_with_seam(&eng, &tk, &o.prompt, label, o.bos_sink, !o.no_swa_seam, std::path::Path::new(&o.out_path))
+    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
+    let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, opts, std::path::Path::new(&o.out_path))
         .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
     let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);
     println!(

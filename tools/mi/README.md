@@ -57,9 +57,18 @@ python3 -m tools.mi.eval_harness compare target/mi/base.json target/mi/cal.json
 ```
 
 Tap names are engine names (`res_post_attn`, `res_post_ffn`, `mix_in`, `ctrl_g*`, `q`, `k`,
-`v`, `gate`, `sink`, `rlog`, `sel`); an unknown name is written as an all-zero array, so
-`ProbeDump.load` checks each array's rows against `meta["tokens"]` and its second axis
-against `meta["execs"]`. `sel` holds float-encoded expert ids followed by their weights.
+`v`, `gate`, `sink`, `rlog`, `sel`). The spec rejects an unknown name instead of capturing an
+all-zero array of the default width. `"mode"` picks the rows: `decode` (default, generated
+tokens), `prefill` (teacher-forced prompt rows, one per prompt token) or `both`. A prefill flush
+needs `rows * execs * taps * max_dim * 4` bytes; `INK_PROBE_STAGE_MB` (default 256) caps the
+staging buffer and lowers the chunk size (always a multiple of 32) when the requested taps do not
+fit. Arrays are `[tokens, execs, dim]` with `meta["tokens"]` the ids of exactly those rows in
+capture order (prompt rows first for `both`); a tap that did not fire at an exec (e.g. `ctrl_g`
+outside the loop passes) is zero-padded. `sel` holds float-encoded expert ids followed by their
+weights, and its 8 ids are `argtop8(sigmoid(rlog) + exp_probs_b)` for the same row. Asking for
+`rlog` splits the fused router matvec+top-k into two dispatches (same selection) so the logits
+can be read. `ProbeDump.load` checks every array's rows against `meta["tokens"]` and its second
+axis against `meta["execs"]`.
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,

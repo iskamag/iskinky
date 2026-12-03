@@ -388,6 +388,11 @@ class ProbeDump:
     def qualia_fp(self) -> str:
         return str(self.meta.get("qualia_fp", ""))
 
+    @property
+    def mode(self) -> str:
+        """`prefill` (teacher-forced prompt rows), `decode` (generated rows) or `both`."""
+        return str(self.meta.get("mode", "decode"))
+
     @classmethod
     def load(cls, root: str | Path, taps: Sequence[str] | None = None) -> "ProbeDump":
         root = Path(root)
@@ -442,12 +447,14 @@ class ProbeDump:
 
 def write_probe_dir(root: str | Path, *, model: str, tokens: Iterable[int],
                     taps: dict[str, object], execs: Sequence[int],
-                    qualia_fp: str = "0000000000000000") -> ProbeDump:
+                    qualia_fp: str = "0000000000000000", mode: str = "prefill") -> ProbeDump:
     """Write a probe directory (cloud captures land in the same local layout)."""
     np = _np()
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     toks = [int(t) for t in tokens]
+    if mode not in ("prefill", "decode", "both"):
+        raise ValueError(f"mode must be prefill|decode|both, got {mode!r}")
     for name, arr in taps.items():
         data = np.asarray(arr, dtype="float32")
         if data.ndim != 3 or data.shape[1] != len(execs):
@@ -455,7 +462,7 @@ def write_probe_dir(root: str | Path, *, model: str, tokens: Iterable[int],
         if data.shape[0] != len(toks):
             raise ValueError(f"{name}: {data.shape[0]} token rows for {len(toks)} tokens")
         write_npy(root / f"{name}.npy", data)
-    meta = {"model": model, "qualia_fp": qualia_fp, "taps": list(taps),
+    meta = {"model": model, "qualia_fp": qualia_fp, "mode": mode, "taps": list(taps),
             "execs": [int(e) for e in execs], "n_tokens": len(toks), "tokens": toks}
     (root / "meta.json").write_text(json.dumps(meta) + "\n")
     return ProbeDump.load(root)

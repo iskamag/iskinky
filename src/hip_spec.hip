@@ -192,6 +192,24 @@ extern "C" __global__ void k_copy_f32(void * __b0, void * __b1, void * __b2, voi
     if (i < a.n) dst[a.dst_off + i] = src[a.src_off + i];
 }
 
+struct CopyRowsF32Args {
+    uint src_off, src_stride, dst_off, dim, rows, pad;
+};
+
+// Strided row gather for the dev probe: dst[dst_off + r*dim + i] = src[src_off + r*src_stride + i].
+// Rows land packed, so one contiguous host read flushes a whole tap. `src_stride = 0` broadcasts row 0
+// (single-token decode steps). Grid = ((dim + 255) / 256, rows, 1), block = 256. Slot 2 = dst,
+// 5 = CopyRowsF32Args, 8 = src.
+extern "C" __global__ void k_copy_rows_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                           void * __b6, void * __b7, void * __b8) {
+    float * dst = (float *) __b2;
+    const float * src = (const float *) __b8;
+    const CopyRowsF32Args & a = *(const CopyRowsF32Args *) __b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint r = blockIdx.y;
+    if (i < a.dim && r < a.rows) dst[a.dst_off + r * a.dim + i] = src[a.src_off + r * a.src_stride + i];
+}
+
 struct ThinkUpdArgs {
     uint ntok, tok_open, n_close, pad;
     uint tok_idx[16];

@@ -1581,18 +1581,38 @@ impl Engine {
         e.unbind(8);
     }
 
-    /// Dev-only activation probe copy during single-stream decode (`None` in production = 0 overhead).
+    /// Dev-only activation probe copy of `rows` rows of `dim` floats from the activation arena, packed
+    /// into the staging buffer (`None` in production = 0 overhead). `row_stride` is the arena stride
+    /// between rows: `E`/`NEXP`/... for a prefill chunk, 0 for a single-token decode step.
     #[inline]
-    pub(super) fn record_probe_tap(&self, e: &Enc, tap: &str, exec: usize, src_off: u32, dim: usize) {
+    pub(super) fn record_probe_rows(&self, e: &Enc, tap: &str, exec: usize, src_off: u32, row_stride: u32,
+                                    dim: usize, rows: usize) {
         let mut pb = self.probe.borrow_mut();
         let Some(ref mut p) = *pb else { return; };
         if !p.wants(tap, exec) { return; }
-        let dst_off = p.cursor as u32;
-        p.cursor += dim;
-        p.step_records.push((tap.to_string(), exec, dst_off as usize, dim));
+        let dst = p.cursor;
+        assert!(dst + rows * dim <= p.stage_floats(),
+                "probe stage overflow: {tap} needs {} > {} floats (raise INK_PROBE_STAGE_MB or lower the chunk)",
+                dst + rows * dim, p.stage_floats());
+        p.cursor += rows * dim;
+        p.step_records.push((tap.to_string(), exec, dst, dim, rows));
+        if std::env::var_os("INK_PROBE_DEBUG").is_some() {
+            eprintln!("[probe] record {tap} exec {exec} off {dst} dim {dim} rows {rows} cursor {}", p.cursor);
+        }
         let act = self.act.borrow();
-        self.copy_f32(e, &act, src_off, &p.stage, dst_off, dim as u32);
+        e.buf(&p.stage, 0, 2);
+        e.buf(&act, 0, 8);
+        let a = CopyRowsF32Args { src_off, src_stride: row_stride, dst_off: dst as u32, dim: dim as u32,
+                                  rows: rows as u32, pad: 0 };
+        self.go(e, C_LOOPCD, "k_copy_rows_f32", &a, (dim.div_ceil(256), rows, 1), 256);
+        e.unbind(8);
         e.buf(&act, 0, 2); // restore slot 2 to `self.act`!
+    }
+
+    /// Dev-only activation probe copy during single-stream decode (`None` in production = 0 overhead).
+    #[inline]
+    pub(super) fn record_probe_tap(&self, e: &Enc, tap: &str, exec: usize, src_off: u32, dim: usize) {
+        self.record_probe_rows(e, tap, exec, src_off, 0, dim, 1);
     }
 
     /// Enable dev-only 48-exec router logit capture for `routes --scores`.
