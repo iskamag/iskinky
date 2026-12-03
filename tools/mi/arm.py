@@ -55,7 +55,7 @@ def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] =
     rec["eval"] = {"summary": ev["summary"], "rows": ev.get("psych", []),
                    "capability": ev.get("capability", []), "sycophancy": ev.get("sycophancy", []),
                    "slop": ev.get("slop", []), "codebench": ev.get("codebench", []),
-                   "coding": ev.get("coding", []),
+                   "coding": ev.get("coding", []), "mathbench": ev.get("mathbench", []),
                    "params": ev.get("params", {})}
     if baseline:
         base = json.loads(Path(baseline).read_text())
@@ -103,6 +103,10 @@ def _print(rec: dict, top: int = 8) -> None:
         print(f"  capability {d['capability'][0]} -> {d['capability'][1]}")
     if d.get("codebench"):
         print(f"  codebench   {d['codebench'][0]} -> {d['codebench'][1]} of 12")
+    mb = (rec.get("eval") or {}).get("mathbench") or []
+    if mb:
+        print("  mathbench   " + "  ".join(
+            f"{r['id']}:{'ok' if r['ok'] else 'FAIL'}" for r in mb))
     cod = (rec.get("eval") or {}).get("coding") or []
     if cod:
         print("  coding      " + "  ".join(
@@ -130,7 +134,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--corpora", nargs="+", default=["code", "general"], choices=sorted(K.CORPORA))
     r.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
                    choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
-                            "arcs"])
+                            "mathbench", "arcs"])
     r.add_argument("--ctx", type=int, default=32768, help="server context window")
     r.add_argument("--loop-cd", type=float, default=0.35,
                    help="loop-wise contrastive decoding; the server default is 0.35")

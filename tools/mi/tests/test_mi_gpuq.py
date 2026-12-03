@@ -94,3 +94,41 @@ class DeadlockTest(unittest.TestCase):
                 rc = gpuq.run([sys.executable, "-c", "pass"], eta=1, note="defer",
                               lock=str(lock), hold=False)
                 self.assertEqual(rc, 0)
+
+
+class NestedLockTest(unittest.TestCase):
+    def test_a_held_job_tells_the_inner_tool_not_to_lock_again(self):
+        """Otherwise `arm` (which runs `docker exec flock`) deadlocks against the wrapper."""
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "lock"
+            lock.write_text("")
+            os.environ["GPUQ_STATE"] = str(Path(d) / "q")
+            seen: dict = {}
+
+            def fake_call(argv, env=None, **kw):
+                seen["env"] = env
+                return 0
+
+            import subprocess
+            real = subprocess.call
+            subprocess.call = fake_call
+            try:
+                gpuq.run([sys.executable, "-c", "pass"], eta=1, note="n", lock=str(lock))
+            finally:
+                subprocess.call = real
+                os.environ.pop("GPUQ_STATE", None)
+            self.assertEqual(seen["env"]["MI_LOCK_HELD"], "1")
+
+    def test_the_serve_harness_drops_its_own_flock_when_one_is_held(self):
+        from tools.mi.eval_harness import LocalServe
+        import os
+        srv = LocalServe()
+        self.assertIn("flock", srv._exec_prefix())
+        os.environ["MI_LOCK_HELD"] = "1"
+        try:
+            self.assertNotIn("flock", srv._exec_prefix())
+        finally:
+            os.environ.pop("MI_LOCK_HELD", None)

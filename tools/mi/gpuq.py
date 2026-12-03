@@ -128,7 +128,7 @@ def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None =
     owner = os.environ.get("GPUQ_OWNER") or os.environ.get("USER") or "?"
     cmd = " ".join(argv)
     started = time.time()
-    hold = (not takes_lock(argv)) if hold is None else hold
+    hold = True if hold is None else hold
     publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="waiting", started=started,
             holds_lock=hold)
     if not hold:
@@ -142,8 +142,9 @@ def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None =
     with open(path, "r") as f:                       # read-only is enough to flock, and the file is root's
         fcntl.flock(f, fcntl.LOCK_EX)
         publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="running", started=time.time())
+        env = dict(os.environ, MI_LOCK_HELD="1")   # the inner `docker flock` must not re-take it
         try:
-            return subprocess.call(list(argv))
+            return subprocess.call(list(argv), env=env)
         finally:
             try:
                 _record_path(pid).unlink()

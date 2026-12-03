@@ -223,7 +223,7 @@ class CodingBudgetTest(unittest.TestCase):
             subprocess.run = real
         argv = seen["argv"]
         self.assertIn("--max-tokens", argv)
-        self.assertEqual(argv[argv.index("--max-tokens") + 1], "32768")
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "8192")   # per turn, not the window
 
 
 class TraceCompositionTest(unittest.TestCase):

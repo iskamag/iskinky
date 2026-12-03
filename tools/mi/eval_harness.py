@@ -408,10 +408,20 @@ class LocalServe(Backend):
             argv += ["--dspark", self._container_path(self.dspark), "--dspark-n", str(self.dspark_n)]
         return argv + self.extra
 
+    def _exec_prefix(self) -> list[str]:
+        """`docker exec` prefix, taking the GPU lock unless a wrapper already holds it.
+
+        `tools/mi/gpuq.py` holds the workspace lock across a whole arm and exports
+        `MI_LOCK_HELD=1`; the inner `docker exec flock` would then wait on the lock its own
+        parent holds (a deadlock), and two ladders could each `_kill()` the other's server.
+        """
+        holder = [] if os.environ.get("MI_LOCK_HELD") else ["flock", self.lock]
+        return ["docker", "exec", "-i", self.container] + holder + [
+            "env", f"INK_VRAM_RESERVE={self.vram_reserve}", self.bin_path]
+
     def __enter__(self) -> "LocalServe":
         self._kill()
-        argv = ["docker", "exec", "-i", self.container, "flock", self.lock,
-                "env", f"INK_VRAM_RESERVE={self.vram_reserve}", self.bin_path] + self._argv()
+        argv = self._exec_prefix() + self._argv()
         tag = Path(self.qualia).stem if self.qualia else "base"
         self.log_path = Path(tempfile.gettempdir()) / f"mi_serve_{self.port}_{tag}.log"
         self._log = open(self.log_path, "w")
@@ -576,6 +586,9 @@ def run_mathbench(backend: Backend, *, system: str | None, effort: str = "high",
     return rows
 
 
+CODING_TURN_TOKENS = 8192
+
+
 def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
                seeds: Sequence[int] = (1,), max_tokens: int = 0) -> list[dict]:
     """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
@@ -589,9 +602,10 @@ def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turn
     port = getattr(backend, "port", None)
     if port is None:
         raise ValueError("coding needs the local backend (an OpenAI-compatible port to drive)")
-    # `agent_bench` puts its `--max-tokens` straight into the request body, so it does not know
-    # the "0 = whole window" convention: resolve it here (the server clamps per turn).
-    per_turn = max_tokens or getattr(backend, "ctx", 0) or 32768
+    # `agent_bench` puts its `--max-tokens` straight into the request body and stops when
+    # `prompt + max_tokens > 32768`, so it needs a per-turn output budget, not the window: 0
+    # resolves to its own default.
+    per_turn = max_tokens or CODING_TURN_TOKENS
     rows = []
     for seed in seeds:
         out = Path(tempfile.mkdtemp(prefix="coding-")) / f"coding_{seed}.json"
