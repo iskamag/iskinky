@@ -330,8 +330,15 @@ Do not re-litigate these without a new measurement.
 
 ## How to measure
 
-* Freeze `--temp 0`, one condition per process, and compare with `eval_harness compare`,
-  which pairs rows on `(prompt, sample)` and reports a Student-t 95% interval. A single
+* Temperature is 1, the serving configuration; greedy hides the variance a register lever acts
+  on and made every early measurement a different experiment (see "How to measure" below).
+* Concurrency is part of the condition: at temperature 1 the same prompt with the same seed
+  gives *different* text at `batch=1` and `batch=4` (prefill shapes and the per-stream sampler
+  differ), so two arms are only comparable when both are measured at the same stream count.
+  `eval_harness` sends up to `max_streams` requests at once; keep it fixed across a comparison.
+* Records made before 2026-12-04 were greedy (`temp 0`); they are a different measurement and
+  are labelled as such, not mixed into a temperature-1 table. Compare with `eval_harness
+  compare`, which pairs rows on `(prompt, sample)` and reports a Student-t 95% interval. A single
   greedy sample is not evidence: exact repacks of the same records can move visible text by
   tens of percent.
 * Psych counters are reply-only; `think_words` / `think_assistant` / `think_meta` are the
