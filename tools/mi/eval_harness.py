@@ -326,7 +326,7 @@ class Backend:
     def chat(self, messages: Sequence[dict], *, effort: str = "low", max_tokens: int = 256,
              temp: float = 1.0, seed: int = 0, top_p: float = 1.0,
              stop: Sequence[str] | None = None, tools: Sequence[dict] | None = None,
-             timeout: float = 900.0) -> ChatResult:
+             timeout: float = 300.0) -> ChatResult:
         raise NotImplementedError
 
     def batch(self, message_lists: Sequence[Sequence[dict]], **kw) -> list[ChatResult]:
@@ -341,10 +341,20 @@ class Backend:
         if n == 0:
             return []
         workers = max(1, min(n, int(getattr(self, "max_streams", 1) or 1)))
+        def one(messages):
+            # One pathological request must cost its own row, not the whole battery: a
+            # generation that runs to the window can exceed the read timeout, and an
+            # exception here would discard every other prompt's result with it.
+            try:
+                return self.chat(messages, **kw)
+            except Exception as e:                      # noqa: BLE001
+                kind = "timeout" if "timed out" in str(e).lower() else f"error: {type(e).__name__}"
+                return ChatResult("", "", {}, kind)
+
         if workers == 1:
-            return [self.chat(m, **kw) for m in message_lists]
+            return [one(m) for m in message_lists]
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(lambda m: self.chat(m, **kw), message_lists))
+            return list(pool.map(one, message_lists))
 
     def __enter__(self) -> "Backend":
         return self
@@ -367,7 +377,7 @@ class OpenAIBackend(Backend):
         self.max_streams = max_streams
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=900.0) -> ChatResult:
+             stop=None, tools=None, timeout=300.0) -> ChatResult:
         max_tokens = max_tokens or getattr(self, "ctx", 0) or 32768
         body = {"model": self.model, "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
@@ -484,7 +494,7 @@ class LocalServe(Backend):
             self._log = None
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=900.0) -> ChatResult:
+             stop=None, tools=None, timeout=300.0) -> ChatResult:
         max_tokens = max_tokens or 32768
         body = {"model": "inkling", "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
@@ -666,7 +676,9 @@ def summarize(record: dict) -> dict:
         summary["codebench"] = {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
                                 "failed": [r["id"] for r in rows if not r["ok"]],
                                 "truncated": sum(1 for r in rows
-                                                 if r.get("finish_reason") == "length")}
+                                                 if r.get("finish_reason") == "length"),
+                                "timeouts": sum(1 for r in rows
+                                                if r.get("finish_reason") == "timeout")}
     if record.get("mathbench"):
         from tools.mi.mathbench import score as score_math
         summary["mathbench"] = score_math(record["mathbench"])

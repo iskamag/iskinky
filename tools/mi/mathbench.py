@@ -85,4 +85,6 @@ def score(rows: Sequence[dict]) -> dict:
         return {}
     return {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
             "failed": [r["id"] for r in rows if not r["ok"]],
-            "truncated": sum(1 for r in rows if r.get("finish_reason") == "length")}
+            "truncated": sum(1 for r in rows if r.get("finish_reason") == "length"),
+            "timeouts": sum(1 for r in rows if r.get("finish_reason") == "timeout"),
+            "errors": [r["id"] for r in rows if (r.get("finish_reason") or "").startswith("error")]}

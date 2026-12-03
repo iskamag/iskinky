@@ -329,3 +329,20 @@ class BatchDispatchTest(unittest.TestCase):
 
         self.assertEqual([r.text for r in One().batch([[{"content": "a"}], [{"content": "b"}]])],
                          ["a", "b"])
+
+
+class PathologicalRowTest(unittest.TestCase):
+    def test_a_timed_out_request_costs_its_row_not_the_battery(self):
+        from tools.mi.eval_harness import Backend, ChatResult
+
+        class Flaky(Backend):
+            max_streams = 2
+
+            def chat(self, messages, **kw):
+                if messages[0]["content"] == "bad":
+                    raise TimeoutError("timed out")
+                return ChatResult("", "fine", {}, "stop")
+
+        out = Flaky().batch([[{"content": "a"}], [{"content": "bad"}], [{"content": "c"}]])
+        self.assertEqual([r.text for r in out], ["fine", "", "fine"])
+        self.assertEqual(out[1].finish_reason, "timeout")
