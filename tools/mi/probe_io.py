@@ -580,3 +580,29 @@ def save_direction(path: str | Path, vec, *, shape: Sequence[int] | None = None)
 
 def load_direction(path: str | Path):
     return read_npy(path)
+
+
+# ================================================================ CLI
+def _cli(argv=None) -> int:
+    import argparse
+    import sys
+    ap = argparse.ArgumentParser(prog="tools.mi.probe_io", description="inspect a probe capture dir")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("inspect", help="meta, taps, shapes, samples and think balance")
+    i.add_argument("dir")
+    a = ap.parse_args(argv)
+    d = ProbeDump.load(a.dir)
+    print(f"{a.dir}: mode {d.mode}, model {d.model}, qualia {d.qualia_fp}")
+    print(f"  taps {d.taps}")
+    print(f"  execs {d.execs}")
+    for t in d.taps:
+        arr = d.tap(t)
+        print(f"  {t:14s} {arr.shape} finite={bool(_np().isfinite(arr).all())} "
+              f"rms={float(_np().sqrt((arr ** 2).mean())):.4f}")
+    print(f"  samples {len(d.samples)} rows {d.samples}")
+    th = d.think
+    if th is None:
+        print("  think: not captured")
+    else:
+        print(f"  think: {int(th.sum())}/{len(th)} rows inside <|content_thinking|>")
+    return 0

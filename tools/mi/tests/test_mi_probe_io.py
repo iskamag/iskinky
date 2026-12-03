@@ -154,3 +154,20 @@ class SafetensorsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CliTest(unittest.TestCase):
+    def test_inspect_prints_the_capture_contract(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as tmp:
+            PIO.write_probe_dir(tmp, model="m", tokens=[1, 2, 3],
+                                taps={"res_post_ffn": np.zeros((3, 1, 4), dtype="f4")}, execs=[0],
+                                samples=[[0, 3]], think="011")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(PIO._cli(["inspect", tmp]), 0)
+        out = buf.getvalue()
+        self.assertIn("mode prefill", out)
+        self.assertIn("think: 2/3", out)
+        self.assertIn("(3, 1, 4)", out)
