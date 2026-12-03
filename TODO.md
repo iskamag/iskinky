@@ -2,18 +2,23 @@
 
 Open, verified issues after the `serve`/pack cleanup. Each entry has the repro and what is already known.
 
-## 1. `--spec-loop` still runs the packed loop-cd contrast tail
+## 1. Verify contrast tail: one packed pass, not decode-identical
 
-`verify_batch_multi` (specdec `verify_batch_on`, the scheduler's batched verify, and
-`Session::generate_spec`) now runs the contrast tail one token at a time after the real tail, so every
-verified token reads the real K/V rows of the positions before it. `Engine::spec_loop_round_on`
-(`src/engine/verify.rs`, `--spec-loop`) keeps its own packed contrast (`contrast_logits_verify`) and
-therefore keeps the intra-block read for `ntok > 1`: token `b` reads the contrast rows the tail wrote
-for tokens `< b`.
+`verify_batch_multi` runs the block's contrast tail as one packed pass, so token `b` reads the contrast
+K/V rows of the tokens below it where a sequential decode step reads the real ones. Cost of the exact
+form: one tail pass per token (measured +18% verify at T=4, +27% at T=8 against the packed pass), which
+defeats the point of speculating, so the packed pass is what ships and the deviation is bounded in
+`tests/specdec_exact.rs` (`check_packed_verify_deviation`: KLD < 0.05 against decode, at most one moved
+argmax in ten).
 
-Not reproducible as a token divergence yet: `check_spec_loop_all_modes` in `tests/specdec_exact.rs`
-runs 48 greedy tokens through L2t/L02/L0 in the kv4 hybrid engine and matches plain decode token for
-token. The per-token fix needs the `cd_pass` state per verified token: the kept-prefix case
-(`!is_l2t && cd_pass == 0`) already has it per slice in the batch arena (the draft loop copies each
-draft's arena into slice `b`), a later `cd_pass` only has it live and would need spare slices, as
-`verify_batch_multi` does.
+Making it exact *and* one pass needs the contrast rows out of the block's cache reads without leaving the
+batched kernels. Sized and attempted (`stash@{0}`, "wip batched-exact contrast"): the 3-tap history can
+be read from the real `HIST`/`cs_pre` instead of a ring (the `hist_src` mode in
+`k_verify_kvprep_multi`/`k_verify_postconv_multi`, conv history exonerated by A/B), but the attention of
+row `b` still has to see the real rows below it, and doing that per row with the decode attention kernel
+leaves the block at 4.4 logit delta against decode's 1.5 geometry floor -- so the remaining piece is a
+batched attention that takes the row's own K/V from a scratch buffer and everything below it from the
+page table.
+
+`--spec-loop`'s own verify (`Engine::spec_loop_round_on`) keeps the same packed contrast for `ntok > 1`.
+

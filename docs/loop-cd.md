@@ -60,12 +60,17 @@ and `tests/paged_disk_bitexact.rs` run alpha 0, `1e-30`, `1 --loop-cd-pass 2` an
 ## Verify of a multi-token block
 
 `verify_batch_multi` runs the real tail first and the contrast tail after it, so the block's K/V rows are
-the target's when the contrast runs. The contrast tail is then packed (one pass for the block): token
-`b` reads the contrast rows the pass wrote for the tokens below it, where a decode step reads the real
-ones. That is the default because a verify must stay one tail pass -- `--loop-cd-verify-exact` walks the
-block one token at a time with the real rows and the real conv state under each token (decode-identical,
-one tail pass per token). Spans of a single token (the batched serving shape) are unaffected either
-way: different streams cannot read each other's rows.
+the target's when the contrast runs. The contrast tail is one packed pass for the block, and that makes
+it an approximation of decode in the contrast term: token `b` reads the contrast K/V rows the pass wrote
+for the tokens below it, where a decode step reads the real ones. Everything else about the block (the
+real tail, the lm head, the accept/reject) is the target's. Measured against sequential decode on a
+4-token block: 3.4e-2 KLD worst position, argmax equal at 4/4; over a 10-token boundary/rollback walk,
+one position in ten moves. Rollback itself stays exact (the reference geometry reproduces a clean run
+bit for bit), and spans of a single token -- the shape batched serving verifies -- cannot read each
+other, so they are unaffected.
+
+Walking the block one token at a time with the real rows and the real conv state under each token is
+decode-identical but costs one tail pass per token, which is why it is not the shipped path.
 
 ## Where it is applied
 

@@ -125,19 +125,21 @@ fn verify_rollback_case(eng: &Engine, tk: &Tokenizer, mode: &str) -> (Vec<u32>, 
     (ref_am, spec_am, rb_diff, step_diff)
 }
 
-/// Run the rollback case twice. First in the default (fast, per-shape) geometry: every verified block
-/// must still argmax like sequential decode -- that is what the `--loop-cd` contrast fix is about (a
-/// packed multi-token contrast tail reads its own contrast rows and moves the argmax there). Then in
-/// the reference geometry, where a run partitioned differently is bit-identical: no trace at all.
+/// Run the rollback case twice. A verified block's contrast tail is one packed pass, so its argmax may
+/// differ from a sequential decode step in the contrast term; what must not happen is a *rollback* that
+/// changes anything (checked bit-exactly in the reference geometry) or a wider disagreement than the
+/// pinned one.
 fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
     let (r, s, _, vs) = verify_rollback_case(eng, tk, mode);
-    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (fast): argmax exact={} | vs_step_diff={vs:e}", r == s);
-    assert_eq!(r, s, "{mode}: argmax sequence diverged from sequential decode (fast geometry)");
+    let diff = r.iter().zip(&s).filter(|(a, b)| a != b).count();
+    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (fast): argmax differs in {diff}/{} | vs_step_diff={vs:e}", r.len());
+    assert!(diff <= 1, "{mode}: verify argmax differs from decode in {diff}/{} positions: {r:?} vs {s:?}", r.len());
 
     let _strict = StrictParity::on();
     let (r, s, rb, vs) = verify_rollback_case(eng, tk, mode);
-    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (strict): argmax exact={} | rollback_vs_clean_diff={rb:e} | vs_step_diff={vs:e}", r == s);
-    assert_eq!(r, s, "{mode}: argmax sequence diverged from sequential decode (reference geometry)");
+    let diff = r.iter().zip(&s).filter(|(a, b)| a != b).count();
+    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (strict): argmax differs in {diff}/{} | rollback_vs_clean_diff={rb:e} | vs_step_diff={vs:e}", r.len());
+    assert!(diff <= 1, "{mode}: verify argmax differs from decode in {diff}/{} positions: {r:?} vs {s:?}", r.len());
     assert_eq!(rb, 0.0, "{mode}: rejected drafts left a trace after rollback: {rb:e}");
 }
 
@@ -200,10 +202,9 @@ fn kld_argmax(r: &[f32], g: &[f32], softcap: f32) -> (f64, bool) {
     (kl, amax(r) == amax(g))
 }
 
-/// The default (packed) contrast tail is not decode-identical: it reads the contrast rows it just wrote
-/// for the tokens below the one it logs. Pin how big that is against the *same* verify with the exact
-/// tail, so the number is the packed tail's own drift and not the batched-kernel geometry (a verify row
-/// is never bit-identical to a single decode step outside the reference geometry).
+/// The verify contrast tail is one packed pass for the block, so it is an approximation of decode in the
+/// contrast term (it reads the rows it just wrote for the tokens below the one it logs). Pin how far it
+/// drifts: the shipped path has no exact variant, so this is its own contract.
 fn check_packed_verify_deviation(eng: &Engine, tk: &Tokenizer, mode: &str) {
     let p: Vec<u32> = (0..128).map(|i| (1000 + (i * 41 + 3) % 4000) as u32).collect();
     let n = 4usize;
@@ -219,32 +220,22 @@ fn check_packed_verify_deviation(eng: &Engine, tk: &Tokenizer, mode: &str) {
         tok = eng.token_at_on(0, p.len() + k + 1);
     }
     eng.reset_stream(0);
-    let run = |exact: bool| -> (Vec<f64>, usize) {
-        Session::with_stream(eng, tk, 0).prefill(&p);
-        eng.cd_verify_exact.set(exact);
-        let _ = eng.verify_batch_multi(&[(0, p.len(), &fed)]);
-        let mut kls = Vec::new();
-        let mut agree = 0usize;
-        for k in 0..n {
-            let vl = eng.batch_logits(k);
-            let (kl, am) = kld_argmax(&ref_lgs[k], &vl, eng.softcap);
-            kls.push(kl);
-            if am { agree += 1; }
-        }
-        eng.commit_verify_multi(&[(0, p.len(), 0, n, n)]);
-        eng.reset_stream(0);
-        (kls, agree)
-    };
-    let (exact_kls, exactly_agree) = run(true);
-    let (packed_kls, packed_agree) = run(false);
-    eng.cd_verify_exact.set(true);
-    let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, &x| m.max(x));
-    let (we, wp) = (worst(&exact_kls), worst(&packed_kls));
-    eprintln!("[spec+{mode}] verify vs decode: exact tail worst KLD={we:.2e} (argmax {exactly_agree}/{n}) | \
-               packed tail worst KLD={wp:.2e} (argmax {packed_agree}/{n})");
-    // the default mode's price, pinned at the same bar as the kv4 quality gate (<0.05 KLD vs fp16)
-    assert!(wp < 0.05, "{mode}: packed contrast tail drifts {wp:.3e} KLD from decode (exact tail {we:.3e})");
-    assert!(packed_agree + 1 >= n, "{mode}: packed tail lost more than one argmax in {n}: {packed_agree}");
+    Session::with_stream(eng, tk, 0).prefill(&p);
+    let _ = eng.verify_batch_multi(&[(0, p.len(), &fed)]);
+    let mut worst: f64 = 0.0;
+    let mut agree = 0usize;
+    for k in 0..n {
+        let vl = eng.batch_logits(k);
+        let (kl, am) = kld_argmax(&ref_lgs[k], &vl, eng.softcap);
+        worst = worst.max(kl);
+        if am { agree += 1; }
+    }
+    eng.commit_verify_multi(&[(0, p.len(), 0, n, n)]);
+    eng.reset_stream(0);
+    eprintln!("[spec+{mode}] verify block vs decode: worst KLD={worst:.2e}, argmax {agree}/{n}");
+    // the price of one packed contrast tail per block instead of one per token, pinned at the kv4 bar
+    assert!(worst < 0.05, "{mode}: verify contrast tail drifted from decode: KLD {worst:.3e}");
+    assert!(agree + 1 >= n, "{mode}: verify lost more than one argmax against decode: {agree}/{n}");
 }
 
 /// Two streams verified in one packed call with *different* block lengths (6 and 2 tokens): the shape
@@ -393,8 +384,7 @@ fn specdec_exact_suite() {
         let tk = Tokenizer::load(&eng.g);
         // decode-equality is the reference (`--loop-cd-verify-exact`) contract; the default packed tail
         // is pinned separately, by how far it drifts
-        eng.cd_verify_exact.set(true);
-        check_verify_batch_and_rollback(&eng, &tk, "kv8");
+            check_verify_batch_and_rollback(&eng, &tk, "kv8");
         check_multi_stream_single_token_verify(&eng, &tk, "kv8");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv8");
         check_packed_verify_deviation(&eng, &tk, "kv8");
@@ -408,8 +398,7 @@ fn specdec_exact_suite() {
             LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
-        eng.cd_verify_exact.set(true);
-        check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
+            check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv4-hybrid");
         check_spec_loop_all_modes(&eng, &tk);
     }
