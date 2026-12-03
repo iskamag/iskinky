@@ -247,13 +247,15 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             match cmd {
                 BusCmd::Publish { text, sender, summary, ttl, mode, tx } => {
                     let toks = tk_arc.encode(&text, true);
-                    let res = engine.publish_context(&toks, &sender, &summary, ttl, &mode);
-                    let body = match res {
-                        Ok((id, notice)) => match engine.shared_list().into_iter().find(|c| c.id == id) {
-                            Some(c) => format!("{{\"status\":\"published\",\"id\":{id},\"tokens\":{},\"pages\":{},\"notice\":{}}}\n",
-                                               c.tokens, c.pages, json_escape(&notice)),
-                            None => Ok(format!("{{\"status\":\"published\",\"id\":{id},\"notice\":{}}}\n", json_escape(&notice))),
-                        }.map_err(|e: String| e),
+                    let body = match engine.publish_context(&toks, &sender, &summary, ttl, &mode) {
+                        Ok((id, notice)) => {
+                            let info = engine.shared_list().into_iter().find(|c| c.id == id);
+                            Ok(match info {
+                                Some(c) => format!("{{\"status\":\"published\",\"id\":{id},\"tokens\":{},\"pages\":{},\"notice\":{}}}\n",
+                                                   c.tokens, c.pages, json_escape(&notice)),
+                                None => format!("{{\"status\":\"published\",\"id\":{id},\"notice\":{}}}\n", json_escape(&notice)),
+                            })
+                        }
                         Err(e) => Err(e),
                     };
                     let _ = tx.send(body);
@@ -457,6 +459,22 @@ pub(super) fn handle_http_conn(
         return;
     }
 
+    if method == "GET" && path == "/context" {
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.bus_cmds.push_back(BusCmd::List { tx });
+            cvar.notify_one();
+        }
+        match rx.recv() {
+            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
+            Ok(Err(e)) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
+            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
+        }
+        return;
+    }
+
     if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/ikv/mount" | "/v1/ikv/pack" | "/context/publish" | "/context/release") {
         write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}\n");
         return;
@@ -580,12 +598,12 @@ pub(super) fn handle_http_conn(
     }
 
     if path == "/context/release" {
-        let needle = json.get("needle").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as u64).unwrap_or(0);
+        let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
         let (tx, rx) = mpsc::channel();
         {
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
-            g.bus_cmds.push_back(BusCmd::Release { needle, tx });
+            g.bus_cmds.push_back(BusCmd::Release { id, tx });
             cvar.notify_one();
         }
         match rx.recv() {
@@ -617,7 +635,7 @@ pub(super) fn handle_http_conn(
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
-    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_array()).map(|a| {
+    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_arr()).map(|a| {
         a.iter().filter_map(|c| {
             let id = c.get("id").and_then(|x| x.as_u64())?;
             let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
@@ -1023,6 +1041,14 @@ pub(super) fn handle_http_conn(
                     msg_fields.push(format!("\"tool_calls\":[{}]", tcs_json.join(",")));
                 }
                 let finish_reason = if hit_stop { "stop" } else if !tool_calls.is_empty() { "tool_calls" } else if outcome.tokens.len() >= max_new && outcome.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
+                // One line per request at the only place that sees every path's outcome.
+                // Without it the serve log says nothing about a generation, so a slow or
+                // runaway request can only be guessed at.
+                if std::env::var_os("INK_SERVE_LOG").is_some() {
+                    eprintln!("[serve] req done: prompt {} tok ({} cached), gen {} tok (max {}), why {}, {} tool call(s)",
+                              outcome.prompt_tokens, outcome.cached_prefix_tokens,
+                              outcome.tokens.len(), max_new, finish_reason, tool_calls.len());
+                }
                 total_completion += outcome.tokens.len();
                 choices_json.push(format!(
                     "{{\"index\":{ci},\"message\":{{{}}},\"finish_reason\":{}}}",

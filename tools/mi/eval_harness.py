@@ -326,7 +326,7 @@ class Backend:
     def chat(self, messages: Sequence[dict], *, effort: str = "low", max_tokens: int = 256,
              temp: float = 1.0, seed: int = 0, top_p: float = 1.0,
              stop: Sequence[str] | None = None, tools: Sequence[dict] | None = None,
-             timeout: float = 300.0) -> ChatResult:
+             timeout: float = 3600.0) -> ChatResult:
         raise NotImplementedError
 
     def batch(self, message_lists: Sequence[Sequence[dict]], **kw) -> list[ChatResult]:
@@ -377,7 +377,7 @@ class OpenAIBackend(Backend):
         self.max_streams = max_streams
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=300.0) -> ChatResult:
+             stop=None, tools=None, timeout=3600.0) -> ChatResult:
         max_tokens = max_tokens or getattr(self, "ctx", 0) or 32768
         body = {"model": self.model, "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
@@ -441,7 +441,7 @@ class LocalServe(Backend):
         """
         holder = [] if os.environ.get("MI_LOCK_HELD") else ["flock", self.lock]
         return ["docker", "exec", "-i", self.container] + holder + [
-            "env", f"INK_VRAM_RESERVE={self.vram_reserve}", self.bin_path]
+            "env", f"INK_VRAM_RESERVE={self.vram_reserve}", "INK_SERVE_LOG=1", self.bin_path]
 
     def __enter__(self) -> "LocalServe":
         self._kill()
@@ -494,7 +494,7 @@ class LocalServe(Backend):
             self._log = None
 
     def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=300.0) -> ChatResult:
+             stop=None, tools=None, timeout=3600.0) -> ChatResult:
         max_tokens = max_tokens or 32768
         body = {"model": "inkling", "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,

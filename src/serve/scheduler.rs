@@ -907,6 +907,9 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
+            let gen = a.output.len().saturating_sub(a.prompt.len());
+            let why = if gen >= a.max_new { "length" } else { "stop" };
+            super::serve_log_end(a.id, a.prompt.len(), gen, a.max_new, why, 0.0);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
                 prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
@@ -1047,6 +1050,9 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.reset_stream(a.slot);
             self.free_slots.push_back(a.slot);
             ev.finished.push(a.id);
+            let gen = a.output.len().saturating_sub(a.prompt.len());
+            let why = if gen >= a.max_new { "length" } else { "stop" };
+            super::serve_log_end(a.id, a.prompt.len(), gen, a.max_new, why, 0.0);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
                 prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,

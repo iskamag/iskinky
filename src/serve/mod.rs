@@ -63,6 +63,16 @@ impl ServeReq {
     }
 }
 
+/// One line per finished request when `INK_SERVE_LOG` is set: without it the serve log says
+/// nothing about a generation (stop vs window vs cancel), which is unworkable for debugging a
+/// slow or runaway request.
+pub fn serve_log_end(id: u64, prompt: usize, gen: usize, max_new: usize, why: &str, secs: f64) {
+    if std::env::var_os("INK_SERVE_LOG").is_some() {
+        eprintln!("[serve] req {id} done: prompt {prompt} tok, gen {gen} tok (max {max_new}), why {why},                    {:.1}s, {:.1} tok/s", secs,
+                  if secs > 0.0 { gen as f64 / secs } else { 0.0 });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SeqOutcome {
     pub id: u64,
