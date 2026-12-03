@@ -1,0 +1,216 @@
+//! Shared-K/V context gates: publish a producer's page-aligned K/V, mount it in a second session at
+//! a turn boundary, and check the pin/refcount/TTL lifecycle.
+//!
+//!   INK_PAGED_KV=1 ./tools/inkdev.sh test shared_kv --paged
+//!
+//! These are the properties the protocol promises:
+//! - a mounted context moves the reader's distribution (it is content, not a marker);
+//! - mounting shares the publisher's pages and never recomputes them (page identity, no copies);
+//! - the context carries its own tokens, so a reader keys on what it actually reads;
+//! - the sliding-window tail follows the aperture, and a `Zero`/`Header` control owns zero rows of
+//!   its own (it cannot leak the real content through the window);
+//! - release/expire are refcount balanced and a refused release does not poison the context.
+
+use inkling::engine::{Engine, LoadOpts};
+use inkling::paged::{PageBudget, KV_BLK};
+use inkling::shared_kv::{self, Aperture, KvError, Publish, SharedKv};
+use inkling::tokenizer::Tokenizer;
+
+fn model() -> String {
+    std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
+}
+
+fn engine(streams: usize, ctx: usize) -> Engine {
+    Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: ctx, streams, page_budget: Some(PageBudget::from_env()), ..Default::default()
+    })
+}
+
+fn logits(eng: &Engine) -> Vec<f32> { eng.logits().to_vec() }
+
+fn kld(p: &[f32], q: &[f32]) -> f32 {
+    let sm = |v: &[f32]| {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let e: Vec<f64> = v.iter().map(|&x| ((x - m) as f64).exp()).collect();
+        let s: f64 = e.iter().sum();
+        e.into_iter().map(|x| (x / s) as f32).collect::<Vec<_>>()
+    };
+    let (p, q) = (sm(p), sm(q));
+    p.iter().zip(&q).map(|(&a, &b)| if a > 0.0 { (a as f64) * ((a as f64) / (b.max(1e-30) as f64)).ln() } else { 0.0 })
+        .sum::<f64>() as f32
+}
+
+fn live_pages(eng: &Engine) -> (usize, usize) {
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().unwrap();
+    (p.full.pages.live(), p.swa.pages.live())
+}
+
+#[test]
+#[ignore]
+fn mount_and_lifecycle() {
+    let eng = engine(3, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let pad = eng.pad_token();
+
+    let raw = tk.encode(
+        "The lighthouse keeper counted the boats every morning: four fishing boats, two ferries, \
+         and on Thursdays a grey supply ship that never sounded its horn. He logged the weather, \
+         the tide and the number of crates on the pier, and he wrote the same three lines in the \
+         same order every day, because the harbour office in the capital read them in that order.", true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    let passage = &raw[..aligned];
+    assert!(passage.len() >= 2 * KV_BLK, "passage must span two pages");
+
+    // producer: the rows the context is made of
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+    let (live0, _) = live_pages(&eng);
+
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "keeper", "the daily boat count", 0, Publish::Share)
+        .expect("publish");
+    let ctx = kv.get(id).unwrap().clone();
+    assert_eq!(ctx.tokens, passage, "the context carries the tokens its rows were computed from");
+    assert_eq!(ctx.pages(), aligned / KV_BLK);
+    assert!(ctx.notice().contains("keeper"));
+    assert!(!ctx.cs.is_empty(), "a published context carries its conv seam");
+
+    // reader: its own notification text, then the context, then its instruction
+    let mut notify = tk.encode(&ctx.notice(), true);
+    while notify.len() % KV_BLK != 0 { notify.push(pad); }
+    let at = notify.len();
+    let instr = tk.encode("How many boats did the keeper count on a normal day? Answer with a number.", true);
+
+    // `(logits, mount, full pages before the mount, full pages after it)`
+    let run = |kv: &mut SharedKv, reader: usize, aperture: Aperture, with_ctx: bool|
+        -> (Vec<f32>, Option<shared_kv::Mount>, (usize, usize)) {
+        eng.reset_stream(reader);
+        shared_kv::prefill_stream(&eng, reader, &notify, 0, 0);
+        let live_before = live_pages(&eng).0;
+        let m = if with_ctx {
+            let m = kv.attach(&eng, reader, id, at, 1, aperture).expect("attach");
+            assert_eq!(m.at, at);
+            shared_kv::assert_mounted_dense(&eng, &m).unwrap_or_else(|e| panic!("admission: {e}"));
+            Some(m)
+        } else { None };
+        let live_after = live_pages(&eng).0;
+        let start = if with_ctx { at + aligned } else { at };
+        shared_kv::prefill_stream(&eng, reader, &instr, start, 0);
+        let lg = logits(&eng);
+        let pos = start + instr.len() - 1;
+        shared_kv::assert_dense(&eng, reader, pos, 0).unwrap_or_else(|e| panic!("density: {e}"));
+        (lg, m, (live_before, live_after))
+    };
+
+    let (lg_ctrl, _, _) = run(&mut kv, 1, Aperture::Near, false);
+    let (lg_near, m, live) = run(&mut kv, 1, Aperture::Near, true);
+    assert_eq!(live.0, live.1, "mounting allocated full pages: {} -> {}", live.0, live.1);
+    let d_near = kld(&lg_ctrl, &lg_near);
+    assert!(d_near > 0.01, "mounting the context must move the next-token distribution, KLD {d_near}");
+
+    // sharing, not recomputing: the reader's pages ARE the publisher's pages
+    {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        for (k, &pid) in ctx.full.iter().enumerate() {
+            let mapped = p.seqs[1].full.entries[p.seqs[1].full.index_of(at / KV_BLK + k)];
+            assert_eq!(mapped, pid, "reader page {k} is not the publisher's page");
+        }
+    }
+
+    // the near aperture maps the context's own window; the far one maps full pages only
+    let (lg_far, far_m, far_live) = run(&mut kv, 2, Aperture::Far, true);
+    let far_m = far_m.unwrap();
+    assert_eq!(far_live.0, far_live.1, "far mount allocated full pages");
+    assert_eq!(far_m.refs.iter().filter(|r| r.0 == 0).count(), 0,
+               "far aperture must not map sliding-window pages");
+    let near_swa = m.as_ref().unwrap().refs.iter().filter(|r| r.0 == 0).count();
+    assert!(near_swa > 0 && near_swa <= 32, "near mount must expose {near_swa} window pages");
+    println!("[shared_kv] mount: {} tok / {} pages at p0={at}, {near_swa} window pages, KLD vs no-mount near {d_near:.4} far {:.4}",
+             ctx.tokens.len(), ctx.pages(), kld(&lg_ctrl, &lg_far));
+
+    // lifecycle: an attached context cannot be released, and the refusal does not poison it
+    match kv.release(&eng, id) {
+        Err(KvError::StillAttached(n, r)) => { assert_eq!((n, r), (id, 2)); }
+        other => panic!("release while attached should fail, got {other:?}"),
+    }
+    assert!(matches!(kv.attach(&eng, 1, id, 0, 1, Aperture::Near), Err(KvError::Closed(n)) if n == id));
+    assert!(matches!(kv.attach(&eng, 1, 9999, 0, 1, Aperture::Near), Err(KvError::UnknownCtx(9999))));
+    kv.detach(&eng, &far_m);
+    assert_eq!(kv.live(), 1, "a context with one live mount must survive the first detach");
+    kv.detach(&eng, m.as_ref().unwrap());
+    // the closed context is freed by its last detach
+    assert_eq!(kv.live(), 0, "a closed context must be freed by the last detach");
+    eng.reset_stream(1);
+    eng.reset_stream(2);
+    let live = live_pages(&eng).0;
+    assert_eq!(live, live0, "pin leak: {live0} live full pages before, {live} after");
+    println!("[shared_kv] lifecycle: still-attached refused, unknown id refused, release balanced ({live0} -> {live})");
+}
+
+#[test]
+#[ignore]
+fn zero_control_owns_zero_rows() {
+    let eng = engine(2, 1024);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        "The harbour master logs every arrival: the ferry at six, the trawler fleet at seven, \
+         and the mail boat whenever the weather allows. He notes the tide, the wind and the state \
+         of the outer buoy, and he files the sheet with the customs office before the last ferry \
+         leaves, because a missing sheet costs the harbour a fine and an argument.", true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    let passage = &raw[..aligned];
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+
+    let mut kv = SharedKv::new();
+    let real = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Share).expect("publish real");
+    let zero = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Zero).expect("publish zero");
+    let (r, z) = (kv.get(real).unwrap().clone(), kv.get(zero).unwrap().clone());
+
+    assert_eq!(z.tokens, r.tokens, "a control keeps the same token vector and page layout");
+    assert_eq!(z.pages(), r.pages());
+    assert!(z.cs.iter().all(|&b| b == 0), "the content-free arm has a zero conv seam");
+    assert_eq!(z.swa.len(), r.swa.len(), "the content-free arm still owns a window");
+    for &(_, zpid) in &z.swa {
+        assert!(!r.swa.iter().any(|&(_, rpid)| rpid == zpid), "zero arm shares a real window page");
+    }
+    for &zpid in &z.full {
+        assert!(!r.full.contains(&zpid), "zero arm shares a real full page");
+    }
+    println!("[shared_kv] zero control: {} pages, {} window pages, all private", z.pages(), z.swa.len());
+
+    kv.release(&eng, zero).expect("release zero");
+    kv.release(&eng, real).expect("release real");
+}
+
+#[test]
+#[ignore]
+fn ttl_frees_only_unattached() {
+    let eng = engine(2, 1024);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        "Two pumps ran all night and by morning the lower field was dry again. The water had come \
+         up through the old drain, under the hedge and across the lane, and it had taken the seed \
+         with it, so the men walked the boundary at first light and marked every place the drain \
+         had given way, one stake at each break.", true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    let passage = &raw[..aligned];
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+
+    let mut kv = SharedKv::new();
+    let a = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share).expect("publish a");
+    let b = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share).expect("publish b");
+    let m = kv.attach(&eng, 1, b, 0, 1, Aperture::Far).expect("attach b");
+
+    let now = u64::MAX;
+    let freed = kv.expire(&eng, now);
+    assert_eq!(freed, vec![a], "only the unattached context may expire");
+    assert!(kv.get(a).is_none() && kv.get(b).is_some());
+    kv.detach(&eng, &m);
+    assert_eq!(kv.expire(&eng, now), vec![b], "the detached context expires next tick");
+    assert_eq!(kv.live(), 0);
+    println!("[shared_kv] ttl: unattached expired, attached spared, then freed after detach");
+}

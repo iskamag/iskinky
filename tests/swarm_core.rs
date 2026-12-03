@@ -5,15 +5,15 @@
 //!   allocated, at the same logical page and the same `p0`. This validates the table write against
 //!   the copy path and needs no reference model.
 //! - `aperture_translation_invariance`: the same prompt prefilled at `p0 = 0` and at `p0 = 32R`,
-//!   with the bus being a faithful copy of the stream's own first `32R` rows and the conv state
-//!   restored, must be bit-identical (NoPE: `d = pos - p` is unchanged, and `tau(pos) == 1` below
-//!   the log-scale floor of 8192). A difference means the placement model leaks somewhere.
+//!   with the bus being the stream's own first `32R` rows and the seam the context carries, must be
+//!   bit-identical (NoPE: `d = pos - p` is unchanged, and `tau(pos) == 1` below the log-scale floor
+//!   of 8192). A difference means the placement model leaks somewhere.
 //!
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test swarm_core
 
 use inkling::engine::{Engine, LoadOpts, HD, NKV, N_SLOT};
 use inkling::paged::{row_elems, PageBudget, KV_BLK};
-use inkling::swarm::{Aperture, Publish};
+use inkling::swarm::{Aperture, Publish, Source};
 
 fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
@@ -94,7 +94,7 @@ fn share_equals_copy() {
     let live0 = eng.paged.borrow().as_ref().unwrap().full.pages.live();
 
     let p0 = 64;
-    let agents = [(0usize, 64usize)];
+    let agents = [Source::new(0, 64, &p)];
 
     // reader A: refcounted page sharing
     eng.reset_stream(1);
@@ -150,7 +150,6 @@ fn aperture_translation_invariance() {
     // producer: the first R tokens, exactly as the baseline will compute them
     eng.reset_stream(0);
     prefill(&eng, 0, &p[..r], 0, 0);
-    let cs = eng.snapshot_stream_cs(0);
     let live0 = eng.paged.borrow().as_ref().unwrap().full.pages.live();
 
     // baseline: 0..R then R..2R as two chunks of the same size the shifted run uses
@@ -160,10 +159,10 @@ fn aperture_translation_invariance() {
     let l_base = bits(eng.logits());
     let rows_base: Vec<Vec<Vec<u8>>> = [r, r + 1, r + 33, 2 * r - 1].iter().map(|&pos| rows(&eng, 1, pos)).collect();
 
-    // shifted: the bus is the producer's R rows (page sharing), conv state restored, own tokens at p0 = R
+    // shifted: the bus is the producer's R rows (page sharing) with the seam the context carries —
+    // no manual conv-state restore, so this also proves the seam travels with the context
     eng.reset_stream(2);
-    let mounted = inkling::swarm::bus::publish(&eng, &[(0, r)], 2, 1, Aperture::Near, Publish::Share);
-    eng.restore_stream_cs(2, &cs);
+    let mounted = inkling::swarm::bus::publish(&eng, &[Source::new(0, r, &p[..r])], 2, 1, Aperture::Near, Publish::Share);
     inkling::swarm::bus::assert_bus_dense(&eng, 2, mounted.pages, Aperture::Near).expect("shifted reader admission");
     let tok_shift = prefill(&eng, 2, &p[r..], r, 0);
     let l_shift = bits(eng.logits());
@@ -198,7 +197,7 @@ fn near_bus_maps_only_the_visible_window() {
     let p = prompt(36 * KV_BLK, 3);
     eng.reset_stream(0);
     prefill(&eng, 0, &p, 0, 0);
-    let agents = [(0usize, 36 * KV_BLK)];
+    let agents = [Source::new(0, 36 * KV_BLK, &p)];
     eng.reset_stream(1);
     let bus = inkling::swarm::bus::publish(&eng, &agents, 1, 1, Aperture::Near, Publish::Share);
     assert_eq!(bus.pages, 36);

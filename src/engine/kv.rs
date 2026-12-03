@@ -504,6 +504,14 @@ impl Engine {
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
+    /// The checkpoint's padding token (`0` if it declares none): what a page-aligned latent step or
+    /// a published context pads its tail page with. Read from the model so no caller has to know it.
+    pub fn pad_token(&self) -> u32 {
+        self.g.kv.get("tokenizer.ggml.padding_token_id")
+            .map(|v| match v { crate::gguf::Value::U(u) => *u as u32, _ => 0 })
+            .unwrap_or(0)
+    }
+
     /// Assert the loaded model has no RoPE (`rope.dimension_count == 0`) before any page sharing or
     /// NoPE full-slot relocation/assembly.
     pub fn assert_nope(&self, what: &str) {

@@ -33,17 +33,17 @@ pub enum SeqState {
     Cancelled,
 }
 
-/// Attach a published peer context at the start of this request's turn. The request prompt must
-/// begin with the peer's notification text; the scheduler inserts the bus pages before it.
+/// Mount a published shared context at the start of this request's turn. Each context contributes
+/// its own tokens, `gain` copies, to the logical prefix the scheduler maps; the request prompt
+/// follows them, so nothing is re-prefilled and the cache key equals the page table's content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeerAttach {
-    pub needle: u64,
+pub struct CtxAttach {
+    pub id: u64,
     pub gain: usize,
-    pub marker: u64,
 }
 
-impl PeerAttach {
-    pub fn new(needle: u64, gain: usize, marker: u64) -> PeerAttach { PeerAttach { needle, gain: gain.max(1), marker } }
+impl CtxAttach {
+    pub fn new(id: u64, gain: usize) -> CtxAttach { CtxAttach { id, gain: gain.max(1) } }
 }
 
 #[derive(Clone, Debug)]
@@ -53,13 +53,13 @@ pub struct ServeReq {
     pub sample: BatchSample,
     pub seed: u64,
     pub eos: Option<u32>,
-    /// optional peer context attached at position 0 (v0: the reader's turn boundary)
-    pub bus: Option<PeerAttach>,
+    /// shared contexts mounted before the prompt, in order (the reader's turn boundary)
+    pub contexts: Vec<CtxAttach>,
 }
 
 impl ServeReq {
     pub fn greedy(prompt: Vec<u32>, max_new: usize, eos: Option<u32>) -> ServeReq {
-        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, bus: None }
+        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, contexts: Vec::new() }
     }
 }
 

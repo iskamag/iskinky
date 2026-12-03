@@ -7,7 +7,7 @@ Protocol: the model replies with one JSON object per turn:
 The hidden tests are never in the workspace; they are copied in only at scoring time.
 
   python3 tools/bus_task/agent_bench.py --task builds/nyx --turns 8 --seed 1 \
-      --base-url http://127.0.0.1:8091 --needle 3 --notice-file /tmp/notice.txt --out out.json
+      --base-url http://127.0.0.1:8091 --context 3 --notice-file /tmp/notice.txt --out out.json
 """
 import argparse
 import json
@@ -88,9 +88,8 @@ def main():
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--temp", type=float, default=1.0)
-    ap.add_argument("--needle", type=int, default=0)
+    ap.add_argument("--context", type=int, default=0)
     ap.add_argument("--gain", type=int, default=1)
-    ap.add_argument("--marker", type=int, default=1)
     ap.add_argument("--notice-file", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--cmd-timeout", type=int, default=90)
@@ -123,7 +122,7 @@ def main():
             "tools": TOOLS,
         }
         if args.needle:
-            body.update({"peer_needle": args.needle, "peer_gain": args.gain, "peer_marker": args.marker})
+            body["contexts"] = [{"id": args.context, "gain": args.gain}]
         try:
             resp = http_json(f"{args.base_url}/v1/chat/completions", body)
         except Exception as e:

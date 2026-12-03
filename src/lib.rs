@@ -1,4 +1,3 @@
-pub mod context_bus;
 pub mod cpu_decode;
 pub mod cpu_moe;
 pub mod dspark;
@@ -20,6 +19,7 @@ pub mod sampler;
 pub mod scr;
 pub mod serve;
 pub mod session;
+pub mod shared_kv;
 pub mod sparse;
 pub mod specdec;
 pub mod swarm;

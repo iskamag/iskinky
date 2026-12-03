@@ -41,24 +41,24 @@ def pub(t, mode, name):
         f"http://127.0.0.1:{port}/context/publish", data=body,
         headers={"Content-Type": "application/json"}), timeout=300).read())
     open(f"{out}/notice_{name}.txt", "w").write(d["notice"])
-    return d["needle"]
+    return d["id"]
 ids = {"peer": pub(text, "real", "peer"), "zero": pub(text, "zero", "zero"),
        "header": pub(text, "header", "header")}
 ids["shuffled"] = pub("\n".join(__import__("random").Random(3).sample(text.splitlines(), len(text.splitlines()))), "real", "shuffled")
-json.dump(ids, open(f"{out}/needles.json", "w"))
+json.dump(ids, open(f"{out}/contexts.json", "w"))
 print(ids)
 PY
 
 for seed in $SEEDS; do
   for arm in nobus notice peer zero header shuffled; do
-    needle=0; extra=()
+    ctx=0; extra=()
     case $arm in
       notice) extra=(--notice-file "$OUT/notice_peer.txt");;
-      peer|zero|header|shuffled) needle=$(python3 -c "import json;print(json.load(open('$OUT/needles.json'))['$arm'])"); extra=(--notice-file "$OUT/notice_$([ $arm = peer ] && echo peer || echo $arm).txt");;
+      peer|zero|header|shuffled) ctx=$(python3 -c "import json;print(json.load(open('$OUT/contexts.json'))['$arm'])"); extra=(--notice-file "$OUT/notice_$([ $arm = peer ] && echo peer || echo $arm).txt");;
     esac
     python3 tools/bus_task/agent_bench.py --task tools/bus_task/rust_task \
       --turns "$TURNS" --max-tokens "$MAXTOK" --seed "$seed" --temp 1.0 \
-      --needle "$needle" "${extra[@]}" \
+      --context "$ctx" "${extra[@]}" \
       --compare-ref tools/bus_task/rust_task/reference.rs tools/bus_task/peer_code.rs \
       --out "$OUT/${arm}_s${seed}.json" >/dev/null
     python3 -c "import json;d=json.load(open('$OUT/${arm}_s${seed}.json'));print('$arm seed=$seed',d['passed'],'/',d['passed']+d['failed'],'turns',len(d['turns']),'tok',d['total_tokens'],'wall',d['wall_s'],'sim',d['similarity'].get('peer_code.rs'))"
