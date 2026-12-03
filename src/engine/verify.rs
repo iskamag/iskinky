@@ -194,11 +194,18 @@ impl Engine {
                 cur = self.layer_verify_multi(&e, &spans, None, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
             }
             if cd_per_token {
-                // The real rows are in the cache now: one contrast tail per token reads exactly what a
-                // sequential decode step would have read. Back on the batch arena for the head.
+                // The real rows are in the cache now. Spans of one token cannot read each other (their own
+                // page tables), so they stay one packed tail; only a span with more than one token needs
+                // its tail one token at a time, and that is what a sequential decode step would read.
+                let singles: Vec<VerifySpan> = spans.iter().filter(|s| s.ntok == 1).copied().collect();
+                let multi: Vec<VerifySpan> = spans.iter().filter(|s| s.ntok > 1).copied().collect();
+                if !singles.is_empty() {
+                    // rows are only addressed by span, the dense ops cover the whole arena width
+                    self.contrast_logits_verify_multi(&e, &singles, total_ntok, seq_map, d, cur, &cur_blocks, prelude);
+                }
                 let mut cx = Cx { e, cb: None };
                 self.bind(&cx.e);
-                self.contrast_logits_verify_per_token(&mut cx, &spans, total_ntok, d, saved_nvec);
+                self.contrast_logits_verify_per_token(&mut cx, &multi, total_ntok, d, saved_nvec);
                 e = cx.e;
                 self.bind_batch(&e, d);
             }

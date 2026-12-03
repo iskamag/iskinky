@@ -40,9 +40,8 @@ impl Drop for StrictParity {
     }
 }
 
-fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
-    // Rollback must leave no trace against a clean run of a different block partition: bit-exact.
-    let _strict = StrictParity::on();
+/// One pass of the boundary/rollback case: `(ref_argmax, spec_argmax, rollback_trace, vs_step)`.
+fn verify_rollback_case(eng: &Engine, tk: &Tokenizer, mode: &str) -> (Vec<u32>, Vec<u32>, f32, f32) {
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
 
     // Prompt of 1054 tokens -> pos=1054 crosses page 32->33 AND SWA retirement (page 33 - 33 = 0)!
@@ -123,12 +122,104 @@ fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
 
     let rb_diff = clean_last_lg.iter().zip(&spec_last_lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     let step_diff = ref_last_lg.iter().zip(&spec_last_lg).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    eprintln!(
-        "[spec+{mode}] boundary+rollback+SWA-wrap: argmax exact={} | rollback_vs_clean_diff={rb_diff:e} | vs_step_diff={step_diff:e}",
-        ref_am == spec_am
-    );
-    assert_eq!(ref_am, spec_am, "{mode}: argmax sequence diverged after speculative rollbacks");
-    assert_eq!(rb_diff, 0.0, "{mode}: rejected drafts left a trace after rollback: {rb_diff:e}");
+    (ref_am, spec_am, rb_diff, step_diff)
+}
+
+/// Run the rollback case twice. First in the default (fast, per-shape) geometry: every verified block
+/// must still argmax like sequential decode -- that is what the `--loop-cd` contrast fix is about (a
+/// packed multi-token contrast tail reads its own contrast rows and moves the argmax there). Then in
+/// the reference geometry, where a run partitioned differently is bit-identical: no trace at all.
+fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
+    let (r, s, _, vs) = verify_rollback_case(eng, tk, mode);
+    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (fast): argmax exact={} | vs_step_diff={vs:e}", r == s);
+    assert_eq!(r, s, "{mode}: argmax sequence diverged from sequential decode (fast geometry)");
+
+    let _strict = StrictParity::on();
+    let (r, s, rb, vs) = verify_rollback_case(eng, tk, mode);
+    eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (strict): argmax exact={} | rollback_vs_clean_diff={rb:e} | vs_step_diff={vs:e}", r == s);
+    assert_eq!(r, s, "{mode}: argmax sequence diverged from sequential decode (reference geometry)");
+    assert_eq!(rb, 0.0, "{mode}: rejected drafts left a trace after rollback: {rb:e}");
+}
+
+/// Spans of one token are the shape the scheduler verifies when a batch carries drafts: the packed tail
+/// and the dual-row tail run rows of different streams, which cannot read each other, so every argmax
+/// must equal single-token decode. Fast geometry on purpose -- the reference geometry does not take the
+/// dual-row tail.
+fn check_multi_stream_single_token_verify(eng: &Engine, tk: &Tokenizer, mode: &str) {
+    let prompts = [(0usize, 96usize, 37usize), (1usize, 71usize, 11usize)];
+    let mut want = Vec::new();
+    for (s, n, salt) in prompts {
+        let p: Vec<u32> = (0..n).map(|i| (1000 + (i * salt + 5) % 4000) as u32).collect();
+        Session::with_stream(eng, tk, s).prefill(&p);
+        let t = eng.token_at_on(s, p.len());
+        eng.set_tokens_on(s, p.len(), &[t]);
+        eng.step_on(s, p.len(), true, true).waitUntilCompleted();
+        want.push((t, eng.token_at_on(s, p.len() + 1), p));
+        eng.reset_stream(s);
+    }
+    let rows: Vec<(usize, usize, &[u32])> = want.iter().enumerate()
+        .map(|(s, (t, _, p))| (s, p.len(), std::slice::from_ref(t)))
+        .collect();
+    for (s, _) in want.iter().enumerate() {
+        Session::with_stream(eng, tk, s).prefill(&want[s].2);
+    }
+    let got = eng.verify_batch_multi(&rows);
+    // the rows must be different streams' work, not one row read twice
+    let (l0, l1) = (eng.batch_logits(0), eng.batch_logits(1));
+    let row_diff = l0.iter().zip(&l1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(row_diff > 1e-3, "{mode}: the two verify rows produced the same logits ({row_diff:e})");
+    let commits: Vec<(usize, usize, usize, usize, usize)> =
+        (0..2).map(|s| (s, want[s].2.len(), s, 1, 1)).collect();
+    eng.commit_verify_multi(&commits);
+    for s in 0..2 {
+        eprintln!("[spec+{mode}] 1-token verify stream {s}: {} vs decode {}", got[s][0], want[s].1);
+        assert_eq!(got[s][0], want[s].1, "{mode}: stream {s} single-token verify diverged from decode");
+        eng.reset_stream(s);
+    }
+}
+
+/// Two streams verified in one packed call with *different* block lengths (6 and 2 tokens): the shape
+/// the scheduler builds when some streams carry drafts and others do not. Every row must argmax like
+/// sequential decode of its own stream.
+fn check_multi_stream_mixed_blocks(eng: &Engine, tk: &Tokenizer, mode: &str) {
+    let prompts = [(0usize, 96usize, 37usize), (1usize, 71usize, 11usize)];
+    let blocks = [6usize, 2];
+    let mut want: Vec<(Vec<u32>, Vec<u32>, Vec<u32>)> = Vec::new();
+    for (s, n, salt) in prompts {
+        let p: Vec<u32> = (0..n).map(|i| (1000 + (i * salt + 5) % 4000) as u32).collect();
+        Session::with_stream(eng, tk, s).prefill(&p);
+        let mut fed = Vec::new();
+        let mut am = Vec::new();
+        let mut tok = eng.token_at_on(s, p.len());
+        for k in 0..blocks[s] {
+            fed.push(tok);
+            eng.set_tokens_on(s, p.len() + k, &[tok]);
+            eng.step_on(s, p.len() + k, true, true).waitUntilCompleted();
+            tok = eng.token_at_on(s, p.len() + k + 1);
+            am.push(tok);
+        }
+        want.push((fed, am, p));
+        eng.reset_stream(s);
+    }
+    for s in 0..2 {
+        Session::with_stream(eng, tk, s).prefill(&want[s].2);
+    }
+    let rows: Vec<(usize, usize, &[u32])> = (0..2)
+        .map(|s| (s, prompts[s].1, want[s].0.as_slice()))
+        .collect();
+    let got = eng.verify_batch_multi(&rows);
+    let mut commits = Vec::new();
+    let mut slice0 = 0usize;
+    for s in 0..2 {
+        commits.push((s, prompts[s].1, slice0, blocks[s], blocks[s]));
+        slice0 += blocks[s];
+    }
+    eng.commit_verify_multi(&commits);
+    for s in 0..2 {
+        eprintln!("[spec+{mode}] mixed blocks stream {s}: {:?} vs decode {:?}", got[s], want[s].1);
+        assert_eq!(got[s], want[s].1, "{mode}: stream {s} mixed-block verify diverged from decode");
+        eng.reset_stream(s);
+    }
 }
 
 fn check_session_generate_spec(eng: &Engine, tk: &Tokenizer) {
@@ -228,10 +319,12 @@ fn specdec_exact_suite() {
     {
         let eng = Engine::load_with_opts(
             &model(),
-            LoadOpts { max_ctx: 1280, kv8: true, kv4: false, streams: 1, ..Default::default() },
+            LoadOpts { max_ctx: 1280, kv8: true, kv4: false, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
         check_verify_batch_and_rollback(&eng, &tk, "kv8");
+        check_multi_stream_single_token_verify(&eng, &tk, "kv8");
+        check_multi_stream_mixed_blocks(&eng, &tk, "kv8");
         check_session_generate_spec(&eng, &tk);
     }
 
@@ -239,10 +332,11 @@ fn specdec_exact_suite() {
     {
         let eng = Engine::load_with_opts(
             &model(),
-            LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 1, ..Default::default() },
+            LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
         check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
+        check_multi_stream_mixed_blocks(&eng, &tk, "kv4-hybrid");
         check_spec_loop_all_modes(&eng, &tk);
     }
 }
