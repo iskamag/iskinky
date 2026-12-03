@@ -1,11 +1,14 @@
 # Multi-stream serving -- Phase 3 design
 
-Status: Phases 3a–3d merged (`src/serve.rs`, `src/ikv.rs`, `src/hip_serve.hip`, `ChunkCache` with two-tier
-GPU↔Host-RAM LRU spilling/promotion, multi-turn decode-end caching, cross-user arbitrary-offset NoPE chunk
-& `.ikv` cartridge stitching, packed prefill including packed WHT-KV4 via `src/hip_kv4.hip`, GPU
-argmax/top-k/top-p sampling, OpenAI `/v1/models` + `/v1/chat/completions` with Inkling-2-Mini GGUF
-`tools`/`tool_calls`/`reasoning_content` SSE + `/v1/ikv/{mount,pack}`, auto single-stream `--spec-lookup`,
-and `--cpu-offload` dynamic CPU↔GPU demotion/promotion). Builds on [paged-kv.md](paged-kv.md).
+Status: Phases 3a–3d merged (`src/serve/`, `src/ikv.rs`, `src/hip_serve.hip`, `B=1..=8` plain batched decode via
+`MVB_MAX_NT=8`, `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail + ROI-gated multi-stream Priority DualSAM/DSpark
+speculation, `ChunkCache` with two-tier GPU↔Host-RAM LRU spilling/promotion, multi-turn decode-end caching,
+cross-user arbitrary-offset NoPE chunk & `.ikv` v2 cartridge stitching with optional trailing SWA + 3-tap conv seam
+for zero-replay paste of sub-1024 and >1024-token files, packed prefill including packed WHT-KV4 via `src/hip_kv4.hip`
+and opt-in `--prefill-fast` / `--swa-replay`, GPU argmax/top-k/top-p sampling, OpenAI `/v1/models` +
+`/v1/chat/completions` with Inkling-2-Mini GGUF `tools`/`tool_calls`/`reasoning_content` SSE + `/v1/ikv/{mount,pack}`,
+auto single-stream `--spec-lookup`, and `--cpu-offload` dynamic CPU↔GPU demotion/promotion). Builds on
+[paged-kv.md](paged-kv.md).
 
 ## Goal
 

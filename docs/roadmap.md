@@ -7,10 +7,10 @@ with the concrete code paths; this file is the dependency/status map.
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
 | 2 | paged KV foundation | phase 0+1+2+3a+3a'+3b merged (opt-in) | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | phase 3a–3d + OpenAI agent/tool-calling SSE + packed `--kv4` + auto `--spec-lookup` merged (`src/serve.rs`, `src/hip_serve.hip`, `ChunkCache`) | 2 | [multi-stream.md](multi-stream.md) |
+| 3 | multi-stream serving | phase 3a–3d + `B=8` decode + `.ikv` v2 trailing SWA+CS seam + `--prefill-fast`/`--swa-replay` + OpenAI agent/tool-calling SSE + packed `--kv4` + auto `--spec-lookup` merged (`src/serve/`, `src/ikv.rs`, `src/hip_serve.hip`, `ChunkCache`) | 2 | [multi-stream.md](multi-stream.md) |
 | 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | merged (`src/scr.rs`, `src/kvcache_disk.rs`, `O_DIRECT`/`fadvise`, SWA bounded replay) | 2 | [parallelism.md](parallelism.md) |
-| 6 | loop-based speculative decoding + prompt lookup | phase 1–2+4+5 + serving integration merged (`src/specdec.rs`, `src/hip_spec.hip`, `--spec-lookup`, `specprobe`) | 2 (verify path) | [specdec.md](specdec.md) |
+| 6 | loop-based speculative decoding + prompt lookup + DSpark | phase 1–2+4+5 + `T=1..=8` Dual-Row Loop-CD Tail (`verify_splits=16`) + ROI-gated multi-stream DualSAM/DSpark serving merged (`src/specdec.rs`, `src/dspark.rs`, `src/hip_spec.hip`, `--spec-lookup`, `--dspark`, `specprobe`) | 2 (verify path) | [specdec.md](specdec.md) |
 | 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + paged sparse (`ikv` disk-tier aware) | merged (`src/kv4.rs`, `src/sparse.rs`, `src/hip_kv4.hip`, packed KV4 prefill, `--kv4`, `--sparse-topk`) | 2, 5 | [research.md](research.md) |
 | 8 | CPU↔GPU decode offload & scheduling | merged (`src/cpu_decode.rs`, `src/cpu_moe.rs`, zero-copy mmap, batched expert-grouped `HostMoeWorker`, `--cpu-offload` demote/promote) | 2, 3 | [research.md](research.md) |
 | 9 | loop-core/pass-exclusive offload tiering | merged (`src/tier.rs` execution-count priority pinning `6..18` ahead of stem/tail) | - | [research.md](research.md) |

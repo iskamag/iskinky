@@ -46,24 +46,31 @@ Both are mounted as `/models` in the commands below.
 ```sh
 python3 hip/gen.py src/kernels.hip src/kernels_meta.txt src/kernels.metal src/prefill.metal   # regenerate
 cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+ hip_gemm/hip_attn/hip_iq4)
-./target/release/inkling run -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
+./target/release/inkling run -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
     -p "The capital of France is" -n 16 -c 1024 --greedy --effort none
 ./target/release/inkling bench -m ... -p "..." -n 32 -c 2048 --effort none
 ./target/release/inkling info -m ...        # type census + weight placement, no step
-./target/release/inkling serve-paged -m /models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
-    --kv4 --spec-lookup --cpu-offload -c 16384 -b 4 --port 8090 --effort low
+./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
+    --kv4 --loop-cd 0.35 --qualia ref/champions/inkling-full-sauce.qualia \
+    --spec-lookup --cpu-offload -c 16384 -b 8 --port 8090 --effort low
 ```
 
 `serve-paged` exposes `GET /health`, `GET /stats`, `GET /v1/models` (with context/output limits, reasoning-effort
 capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loaded), `OPTIONS` CORS preflight, `POST /generate`, `POST /v1/completions`, OpenAI `POST /v1/chat/completions`
 (Inkling-2-Mini's GGUF chat/tool/vision template, `image_url`/`input_image` multimodal inputs, `tools`/`tool_calls`, `reasoning_content`, `reasoning_effort` / `reasoning` /
 `thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
-SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `ChunkCache` combines GPU refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling &
-auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`), multi-turn decode-end context caching, and
-cross-user arbitrary-offset NoPE chunk / `.ikv` cartridge stitching (`--chunk-reuse`, `--ikv`, `pack-ikv`,
-`inspect-ikv`).
+SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=8`
+plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
+`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation. `ChunkCache` combines GPU
+refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling & auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`),
+multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching
+(`--chunk-reuse`, `--swa-replay`, `--ikv`, `pack-ikv`, `inspect-ikv`). By default (`--no-swa-seam` opts out), `.ikv` v2
+stores the trailing SWA window (up to 32 pages / 1024 tokens, KV8 under `--kv4`/`--kv8` or fp16) and 48-slot 3-tap conv
+seam (`CS_SEQ * 4`): `--bos-sink 0` cartridges hit exact pos-0 prefix reuse with zero replay for any length ≥ 32 tokens,
+and arbitrary-offset BOS-stripped cartridges paste both full pages and the trailing SWA+CS seam (sub-1024 and >1024
+tokens alike) without 1024-token SWA replay.
 
-`tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`).
+`tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`). `tools/mi/` hosts the unified mechanistic-interpretability toolkit (`qualia_io`, `vocab`, `probe_io`, `weightspace`, `heads`, `eval_harness`; see `tools/mi/README.md` and `docs/mi-ledger.md`).
 
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
 `src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
@@ -72,8 +79,12 @@ cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libi
 engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
 
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
-`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--dspark <path>` /
-`--dspark-n <1..3>` (native GPU Inkling-2-Mini DSpark 3-layer block-8 drafter with lossless greedy/stochastic
+`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--prefill-fast`
+(opt-in MoE top-6 + 256-token SWA outside the trailing 512-token exact window across single-stream and packed
+multi-stream prefill; trailing 512 tokens, logit chunks, and decode stay exact), `--swa-replay <W>` (bounded SWA
+replay window after seam-less NoPE chunk stitches in `batch-paged`/`serve-paged`, default `EXT=1024`),
+`--no-swa-seam` (omit trailing SWA+CS seam in `pack-ikv` for compact NoPE-only cartridges), `--dspark <path>` /
+`--dspark-n <1..7>` (native GPU Inkling-2-Mini DSpark 3-layer block-8 drafter with lossless greedy/stochastic
 verification, sharing the target model's embedding and LM head), `--mmproj <path>` / `--image <path>` (CPU /
 Host-RAM `inkling2v` ViT vision encoder using multi-threaded AVX2+F16C, zero VRAM overhead, zero GPU decode
 stalls, supporting PNG/JPEG/BMP/GIF via data URLs, files, or HTTP URLs), `--spec-lookup`
@@ -85,6 +96,7 @@ Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefi
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, with `--kv-disk` for the paged disk
 tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+`INK_VSPLITS` (single-span verify attention split count, default `16`), `INK_SPECPROBE_T` (CSV verify widths for `specprobe`),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
 (the consumers `inkling kmoepfq` measures), and `INK_FUSE_MIX` (the neutral FFN-mix fusion, kept for reference).
@@ -229,6 +241,9 @@ Two things learned the hard way and worth keeping:
   `B=2` shared in 3-pair interleaved A/B. Pushing verify width from 8 to 16 tokens fans out unique active MoE experts
   and multiplies sequential DSpark draft steps faster than geometric acceptance grows accepted tokens per round, while
   also consuming extra verify-arena VRAM. Rejected; `SPEC_MAX_VERIFY=8` stays optimal for this 128-expert top-8 MoE.
+* **Naive small-corpus Adam fine-tuning or rank-256 linear ridge distillation on DSpark for `--loop-cd 0.35`**:
+  both failed to improve target acceptance on held-out prompts (overfitting / linear under-capacity for the non-linear
+  loop-CD logit delta). Rejected; keep the stock DSpark checkpoint (`dspark-Inkling-2-Mini-Q8_0.gguf`).
 
 ## Metal assumptions that HIP does not share (all were real bugs)
 
