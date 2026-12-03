@@ -6,12 +6,14 @@ TERNIARY -> GAIN -> BIAS -> PB -> GATE -> CTRLSCALE -> LOWRANK -> LOGIT_BIAS -> 
 `decode(encode(q)) == q` and `encode(decode(b)) == b` for canonical files. The decoder
 enforces the same structural limits as the Rust loader (dims, bounds, gate references),
 so a cartridge that validates here cannot fail at engine load for a structural reason.
+`validate --strict` adds the checks the engine only `assert!`s at load (`Engine::patch_qualia_row`,
+`Engine::apply_qualia`): row-edit ranges per target and the logit-bias token bound.
 
 CLI:
   python3 -m tools.mi.qualia_io inspect  PATH [--json] [--meta] [--gguf M]
   python3 -m tools.mi.qualia_io compose  OUT PART [PART ...] [--ternary-policy dedupe|all]
   python3 -m tools.mi.qualia_io diff     A B [--json]
-  python3 -m tools.mi.qualia_io validate PATH [--strict]
+  python3 -m tools.mi.qualia_io validate PATH [--strict] [--gguf M]
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ N_LAYERS = 24            # physical layers
 N_EXEC = 48              # 6 prelude + 3*12 loop + 6 coda
 N_EXPERTS = 128
 D_FF = 1152
+N_VOCAB = 200058          # `inkling2_loop.vocab_size_unpadded`; LogitBias.tok is asserted below it
 NO_GATE = 0xFFFF
 MAX_LOWRANK_R = 64
 
@@ -195,6 +198,60 @@ def pb_elem_count(kind: PbKind, layer: int) -> int:
 
 def pb_is_f16(kind: PbKind) -> bool:
     return kind in (PbKind.CTRL_DOWN, PbKind.CTRL_GAIN, PbKind.CTRL_FORGET)
+
+
+# Rows of every row-addressed target, as `Engine::patch_qualia_row` indexes them (`l.gu` holds the
+# gate half then the up half, so MOE_UP is `FF + index`). MOE_GATE keeps the tighter `D_FF` bound:
+# the engine would accept an index into the up half for it, but that is not a gate row.
+ROW_TARGET_ROWS = {
+    TernaryTarget.MOE_UP: D_FF, TernaryTarget.MOE_GATE: D_FF, TernaryTarget.MOE_DOWN: QUALIA_E,
+    TernaryTarget.ATTN_Q: 3072, TernaryTarget.ATTN_O: QUALIA_E, TernaryTarget.ATTN_GATE: 3072,
+    TernaryTarget.ATTN_K: 1024, TernaryTarget.ATTN_V: 1024, TernaryTarget.ATTN_SINK: 24,
+    TernaryTarget.ATTN_REL: 384, TernaryTarget.KCONV: 32, TernaryTarget.VCONV: 32,
+}
+# `expert` is the controller index 0..3 for these; all live on the loop layers only.
+CTRL_TARGET_ROWS = {
+    TernaryTarget.CTRL_DOWN: 64, TernaryTarget.CTRL_GAIN: QUALIA_E,
+    TernaryTarget.CTRL_FORGET: QUALIA_E, TernaryTarget.MSG_QUERY: 4,
+}
+FULL_ATTN_LAYERS = (5, 11, 17, 23)   # the only layers with `attn_{k,v}_conv_proj` (KCONV/VCONV rows)
+
+
+def row_edit_error(rec: TernaryEdit | GainEdit) -> str | None:
+    """Why the engine would panic applying this row edit, or None (`src/engine/batch.rs`).
+
+    The engine `assert!`s these at load instead of rejecting the file, so a record that gets past
+    here cannot be loaded at all.
+    """
+    if rec.layer >= N_LAYERS:
+        return f"layer {rec.layer} >= {N_LAYERS}"
+    t = rec.target
+    if t in CTRL_TARGET_ROWS:
+        if not 6 <= rec.layer < 18:
+            return f"{t.name} needs a loop layer 6..17, got L{rec.layer}"
+        if rec.expert >= 4:
+            return f"{t.name} ctrl index {rec.expert} >= 4"
+        limit = CTRL_TARGET_ROWS[t]
+    else:
+        if t in (TernaryTarget.MOE_UP, TernaryTarget.MOE_GATE, TernaryTarget.MOE_DOWN) and rec.expert >= N_EXPERTS:
+            return f"{t.name} expert {rec.expert} >= {N_EXPERTS}"
+        if t in (TernaryTarget.KCONV, TernaryTarget.VCONV) and rec.layer not in FULL_ATTN_LAYERS:
+            return f"{t.name} L{rec.layer} has no conv projection (full-attention layers only)"
+        limit = ROW_TARGET_ROWS[t]
+    if not 0 <= rec.index < limit:
+        return f"{t.name} L{rec.layer} index {rec.index} >= {limit} rows"
+    return None
+
+
+def n_vocab_from_gguf(path: str | Path) -> int:
+    """`<arch>.vocab_size_unpadded` (the engine's `n_vocab`) from a checkpoint's metadata header."""
+    from tools.mi.probe_io import GgufFile
+    with GgufFile(path) as g:
+        arch = str(g.kv["general.architecture"])
+        for key in (f"{arch}.vocab_size_unpadded", f"{arch}.vocab_size"):
+            if key in g.kv:
+                return int(g.kv[key])
+    raise QualiaError(f"{path}: no vocab_size in the GGUF metadata")
 
 
 def f16_bits(value: float) -> int:
@@ -559,8 +616,11 @@ class QualiaFile:
         p.write_bytes(self.to_bytes())
 
     # ------------------------------------------------------------ checks
-    def validate(self, *, strict: bool = False) -> None:
-        """Raise `QualiaError` on structural problems; `strict` adds consistency checks."""
+    def validate(self, *, strict: bool = False, n_vocab: int | None = N_VOCAB) -> None:
+        """Raise `QualiaError` on structural problems; `strict` adds consistency checks.
+
+        `n_vocab` bounds the strict logit-bias token check (None skips it).
+        """
         gate_count = len(self.gates)
         for b in self.biases:
             if b.layer >= N_LAYERS:
@@ -598,9 +658,9 @@ class QualiaFile:
             if err is not None:
                 raise QualiaError(err)
         if strict:
-            self._validate_strict()
+            self._validate_strict(n_vocab)
 
-    def _validate_strict(self) -> None:
+    def _validate_strict(self, n_vocab: int | None) -> None:
         def dupes(records: Sequence, label: str) -> None:
             seen = {}
             for rec in records:
@@ -615,19 +675,20 @@ class QualiaFile:
         dupes(self.pbs, "PB edit")
         dupes(self.ctrlscales, "ctrlscale")
         for t in self.ternary:
-            if t.target in (TernaryTarget.MOE_UP, TernaryTarget.MOE_GATE,
-                            TernaryTarget.MOE_DOWN) and not (t.expert < N_EXPERTS and t.index < D_FF):
-                raise QualiaError(f"MoE ternary ({t.layer},{t.expert},{t.index}) out of range")
-            if t.layer >= N_LAYERS:
-                raise QualiaError(f"ternary layer {t.layer} >= {N_LAYERS}")
+            err = row_edit_error(t)
+            if err is not None:
+                raise QualiaError(f"ternary edit: {err}")
         for g in self.gains:
-            if g.layer >= N_LAYERS:
-                raise QualiaError(f"gain layer {g.layer} >= {N_LAYERS}")
+            err = row_edit_error(g)
+            if err is not None:
+                raise QualiaError(f"gain edit: {err}")
             if g.scale_f16 == 0x3C00:
                 raise QualiaError("gain scale 1.0 is a no-op (drop the record)")
         for lg in self.logits:
             if lg.delta == 0.0:
                 raise QualiaError(f"logit bias for token {lg.tok} is 0.0 (no-op)")
+            if n_vocab is not None and lg.tok >= n_vocab:
+                raise QualiaError(f"logit bias token {lg.tok} >= vocab size {n_vocab}")
         if not _valid_meta(self.meta):
             raise QualiaError("META is not valid UTF-8 JSON")
 
@@ -964,6 +1025,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_val = sub.add_parser("validate", help="structural (and optionally strict) checks")
     p_val.add_argument("path")
     p_val.add_argument("--strict", action="store_true")
+    p_val.add_argument("--gguf", help="checkpoint GGUF: bound logit-bias tokens by its vocab size")
     p_val.add_argument("--quiet", action="store_true")
 
     args = ap.parse_args(argv)
@@ -1017,7 +1079,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "validate":
         try:
             q = QualiaFile.load(args.path, validate=False)
-            q.validate(strict=args.strict)
+            n_vocab = n_vocab_from_gguf(args.gguf) if args.gguf else N_VOCAB
+            q.validate(strict=args.strict, n_vocab=n_vocab)
         except QualiaError as exc:
             print(f"{args.path}: INVALID: {exc}", file=sys.stderr)
             return 1

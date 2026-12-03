@@ -13,8 +13,8 @@
    "phys": 6,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.7043422733077905,
-   "tpr_heldout": 0.8275862068965517,
-   "fpr_heldout": 0.5370370370370371,
+   "tpr_heldout": 0.896551724137931,
+   "fpr_heldout": 0.6111111111111112,
    "terms": {
     "theta": 0.5509596209483805,
     "gamma": 3.2290167808532715
@@ -25,8 +25,8 @@
    "phys": 7,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.6890166028097062,
-   "tpr_heldout": 0.7068965517241379,
-   "fpr_heldout": 0.4444444444444444,
+   "tpr_heldout": 0.6896551724137931,
+   "fpr_heldout": 0.42592592592592593,
    "terms": {
     "theta": -0.09984973004860097,
     "gamma": 1.5813060998916626
@@ -37,8 +37,8 @@
    "phys": 8,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.6992337164750958,
-   "tpr_heldout": 0.6206896551724138,
-   "fpr_heldout": 0.3148148148148148,
+   "tpr_heldout": 0.3448275862068966,
+   "fpr_heldout": 0.12962962962962962,
    "terms": {
     "theta": -0.00601135640503947,
     "gamma": 1.8017234802246094
@@ -49,8 +49,8 @@
    "phys": 9,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.6516602809706258,
-   "tpr_heldout": 0.5172413793103449,
-   "fpr_heldout": 0.3148148148148148,
+   "tpr_heldout": 0.39655172413793105,
+   "fpr_heldout": 0.2037037037037037,
    "terms": {
     "theta": -1.174483634727742,
     "gamma": 2.242048978805542
@@ -61,8 +61,8 @@
    "phys": 10,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.6590038314176245,
-   "tpr_heldout": 0.7931034482758621,
-   "fpr_heldout": 0.5370370370370371,
+   "tpr_heldout": 0.7586206896551724,
+   "fpr_heldout": 0.5,
    "terms": {
     "theta": -0.17143872704975718,
     "gamma": 2.0957555770874023
@@ -73,8 +73,8 @@
    "phys": 11,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.6848659003831418,
-   "tpr_heldout": 0.6551724137931034,
-   "fpr_heldout": 0.4074074074074074,
+   "tpr_heldout": 0.5,
+   "fpr_heldout": 0.2037037037037037,
    "terms": {
     "theta": -1.1246309897943823,
     "gamma": 1.7682393789291382
@@ -85,8 +85,8 @@
    "phys": 12,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.7014687100893997,
-   "tpr_heldout": 0.7758620689655172,
-   "fpr_heldout": 0.4444444444444444,
+   "tpr_heldout": 0.5862068965517241,
+   "fpr_heldout": 0.24074074074074073,
    "terms": {
     "theta": 0.3103973756994692,
     "gamma": 2.083021640777588
@@ -97,8 +97,8 @@
    "phys": 13,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.7819284802043422,
-   "tpr_heldout": 0.8275862068965517,
-   "fpr_heldout": 0.42592592592592593,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.48148148148148145,
    "terms": {
     "theta": -1.4490887783016024,
     "gamma": 1.6429970264434814
@@ -109,8 +109,8 @@
    "phys": 14,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8336526181353767,
-   "tpr_heldout": 0.7413793103448276,
-   "fpr_heldout": 0.2962962962962963,
+   "tpr_heldout": 0.6896551724137931,
+   "fpr_heldout": 0.25925925925925924,
    "terms": {
     "theta": -0.822609769966913,
     "gamma": 2.0293514728546143
@@ -133,8 +133,8 @@
    "phys": 16,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.853448275862069,
-   "tpr_heldout": 0.7931034482758621,
-   "fpr_heldout": 0.2777777777777778,
+   "tpr_heldout": 0.5,
+   "fpr_heldout": 0.037037037037037035,
    "terms": {
     "theta": 0.39522716041584793,
     "gamma": 2.6430954933166504
@@ -145,8 +145,8 @@
    "phys": 17,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8764367816091954,
-   "tpr_heldout": 0.7413793103448276,
-   "fpr_heldout": 0.2222222222222222,
+   "tpr_heldout": 0.6724137931034483,
+   "fpr_heldout": 0.12962962962962962,
    "terms": {
     "theta": 0.4439063107541338,
     "gamma": 2.91923189163208
@@ -169,8 +169,8 @@
    "phys": 7,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8256704980842912,
-   "tpr_heldout": 0.6724137931034483,
-   "fpr_heldout": 0.25925925925925924,
+   "tpr_heldout": 0.7413793103448276,
+   "fpr_heldout": 0.3333333333333333,
    "terms": {
     "theta": -1.0411555817788969,
     "gamma": 1.9267784357070923
@@ -193,8 +193,8 @@
    "phys": 9,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.7675606641123882,
-   "tpr_heldout": 0.6551724137931034,
-   "fpr_heldout": 0.2777777777777778,
+   "tpr_heldout": 0.5344827586206896,
+   "fpr_heldout": 0.16666666666666666,
    "terms": {
     "theta": -1.5557661739806352,
     "gamma": 2.6536202430725098
@@ -217,8 +217,8 @@
    "phys": 11,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8694125159642401,
-   "tpr_heldout": 0.7931034482758621,
-   "fpr_heldout": 0.2777777777777778,
+   "tpr_heldout": 0.8620689655172413,
+   "fpr_heldout": 0.35185185185185186,
    "terms": {
     "theta": -0.5505701474646025,
     "gamma": 1.821675181388855
@@ -230,7 +230,7 @@
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8505747126436781,
    "tpr_heldout": 0.8620689655172413,
-   "fpr_heldout": 0.3888888888888889,
+   "fpr_heldout": 0.37037037037037035,
    "terms": {
     "theta": 1.4241069122218057,
     "gamma": 1.7115002870559692
@@ -253,8 +253,8 @@
    "phys": 14,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8812260536398467,
-   "tpr_heldout": 0.6896551724137931,
-   "fpr_heldout": 0.18518518518518517,
+   "tpr_heldout": 0.4482758620689655,
+   "fpr_heldout": 0.0,
    "terms": {
     "theta": 0.5898461400033502,
     "gamma": 1.6963260173797607
@@ -265,8 +265,8 @@
    "phys": 15,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.9303959131545338,
-   "tpr_heldout": 0.7931034482758621,
-   "fpr_heldout": 0.16666666666666666,
+   "tpr_heldout": 0.7413793103448276,
+   "fpr_heldout": 0.1111111111111111,
    "terms": {
     "theta": -0.42376880741786294,
     "gamma": 1.874876856803894
@@ -277,8 +277,8 @@
    "phys": 16,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.8981481481481481,
-   "tpr_heldout": 0.8448275862068966,
-   "fpr_heldout": 0.2777777777777778,
+   "tpr_heldout": 0.603448275862069,
+   "fpr_heldout": 0.05555555555555555,
    "terms": {
     "theta": 0.7355299218550218,
     "gamma": 2.2207870483398438
@@ -289,8 +289,8 @@
    "phys": 17,
    "kind": "CTRL_PROBE",
    "auroc_heldout": 0.9450830140485313,
-   "tpr_heldout": 0.9310344827586207,
-   "fpr_heldout": 0.25925925925925924,
+   "tpr_heldout": 0.8275862068965517,
+   "fpr_heldout": 0.14814814814814814,
    "terms": {
     "theta": 1.2572364244816443,
     "gamma": 1.6796414852142334

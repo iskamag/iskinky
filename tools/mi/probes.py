@@ -214,7 +214,8 @@ def fit(pos_dir, neg_dir, tap: str, *, heldout: int = 2, top: int = 4, min_auroc
             theta = youden_threshold(xd.astype("float64") @ probe.w, yd) if calibrate else probe.theta
             params = ProbeParams(tuple(float(v) for v in probe.w), float(theta), probe.gamma)
             flags = ctrl_index(tap) if kind == GateKind.CTRL_PROBE else (1 if tap == "res_post_ffn" else 0)
-            score = lambda x: 1.0 / (1.0 + np.exp(-probe.gamma * (x @ probe.w - probe.theta)))  # noqa: E731
+            # score at the gate's own theta, so tpr/fpr describe the record that is written
+            score = lambda x: 1.0 / (1.0 + np.exp(-probe.gamma * (x @ probe.w - theta)))  # noqa: E731
             extra = None
         ho = W.auroc(score(xh), yh) if yh.size and 0 < yh.sum() < yh.size else float("nan")
         fire = score(xh) > 0.5

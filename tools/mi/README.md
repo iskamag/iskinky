@@ -18,11 +18,13 @@ layer plus a pass mask.
 | `probe_io.py` | activation dumps, route dumps, GGUF/safetensors/npy readers, cloud<->local layout bridge |
 | `weightspace.py` | attribution, surgical selection, pass differentials, probes/gates, cartridge recipes |
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
+| `circuits.py` | head-level circuits on the engine: causal induction score + downstream influence per head |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
+| `paths.py` | host path -> `ink` container path (`/w/<checkout>/...`, worktree-safe) and the default engine binary |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -86,7 +88,10 @@ the same prompt agree bit-for-bit whether it was captured alone or as a line in 
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,
-`MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`.
+`MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`. Relative paths (cartridges, corpora, dump dirs) are
+mapped into the container under the checkout's own name (`/w/erisinky/...`, or `/w/<worktree>/...`
+from a worktree; `tools/mi/paths.py`), and `MI_BIN` defaults to the checkout's own
+`target/release/inkling` when it has one, else the main checkout's.
 
 ## Cloud (Colab / GCP) quickstart
 
@@ -166,6 +171,42 @@ Both `heads.py` and `weightspace.save_cartridge` refuse a cartridge that touches
 NoPE induction heads -- row edits or `ATTN_GATE_PRE` biases -- because zeroing them costs
 coding `11/12 -> 10/12`.
 
+## Circuits
+
+`circuits.py` turns a head into a causal measurement with one `inkling probe` load per arm. Both
+interventions are `heads.head_gate_bias` (the output gate closed at `-60`); the induction heads are
+suppressed on purpose here, so the records are built directly and the guard is not consulted --
+nothing here is a cartridge to serve.
+
+**Induction.** A random sequence of word tokens `S` (a digit opener, because `probe --prompts`
+trims lines) is written twice. A trial line ends at the second `S[j]`, where an induction head
+attends back to the first `S[j]` and copies `S[j+1]`; the engine's greedy next token (`-n 1`,
+`--raw`) is scored against `S[j+1]`. The same prefix in the first copy is the control. The
+stimuli and their expectations are tracked (`ref/mi/circuits/induction_{prompts.txt,trials.json}`,
+reproducible from the seed and the tokenizer; the tests re-encode them when `MI_GGUF_HOST` is set).
+The score is the second-copy rate the base loses under suppression.
+
+**Influence.** The same cartridge captured in prefill mode on `--influence-prompts`
+(`res_post_ffn`, all 48 execs): per execution `rms(arm - base) / rms(base)`, optionally the cosine
+of the mean change with a `[48, E]` direction bank (`--dirs`). The head's own exec is its direct
+write; later execs show where the signal reaches (into later passes and the coda).
+
+```sh
+python3 -m tools.mi.circuits induction make --gguf /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
+    --out-prefix ref/mi/circuits/induction
+python3 -m tools.mi.circuits run --trials ref/mi/circuits/induction_trials.json \
+    --influence-prompts ref/mi/corpus/effort_contrast.txt --heads 23:0:4,17:2:21,9:2:17 \
+    --out target/mi/circuits/run1
+python3 -m tools.mi.circuits score target/mi/circuits/run1 --out ref/mi/circuits/induction_heads.json
+```
+
+`run` is one GPU job: the driver holds `/w/.inkling-gpu.lock` from the host side for the whole
+run (`circuits.gpu_lock`; `MI_BIN`/`MI_MODEL`/... as for `kls`) and the probes take no lock of their
+own. One hold per capture would be one `flock` race per capture, since `flock` hands the lock to
+whoever asks first after a release, not to the longest waiter. A finished capture (`meta.json`
+present) is kept and `runs.json` is rewritten after every arm, so a killed run (another agent's
+`clean-gpu` matches a probe's command line) resumes with the same command.
+
 ## Cartridges
 
 `--qualia PATH` is applied at load; the file is never rewritten. Validate before shipping:
@@ -176,6 +217,11 @@ python3 -m tools.mi.qualia_io inspect  ref/champions/inkling-full-sauce.qualia -
 python3 -m tools.mi.qualia_io diff     a.q2 b.q2
 python3 -m tools.mi.qualia_io compose  out.q2 voice.q2 gate.q2 --name stack
 ```
+
+`validate --strict` also applies the ranges the engine only `assert!`s at load
+(`Engine::patch_qualia_row`: row count per target, controller edits on the loop layers with
+`expert < 4`, conv-projection rows on the full-attention layers only) and bounds logit-bias
+tokens by the vocab (`N_VOCAB`, or the `vocab_size_unpadded` of `--gguf`).
 
 `compose` renumbers gates, sums logit deltas per token and dedupes ternary edits by
 `(layer, target, expert, index)`; a conflicting op is an error. `--ternary-policy all` keeps

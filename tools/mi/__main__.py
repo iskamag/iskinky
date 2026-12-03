@@ -15,6 +15,7 @@ COMMANDS = {
     "qualia": ("qualia_io", "QUALIA02 validate/inspect/diff/compose/merge"),
     "weightspace": ("weightspace", "attribution, cartridges, champion recipes, lever helpers"),
     "heads": ("heads", "head-level interventions + induction-head guard"),
+    "circuits": ("circuits", "causal induction score + downstream influence per head (GPU)"),
     "kls": ("kls", "teacher-forced KL per corpus (codeKL / general-KL floor)"),
     "directions": ("directions", "per-exec contrast directions: DoM -> CCS -> RARE -> held-out"),
     "probes": ("probes", "fit engine gates (RouteSoft/CtrlProbe/ResProbe) from captures"),

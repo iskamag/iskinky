@@ -151,8 +151,11 @@ class V2LeverTest(unittest.TestCase):
 
     def test_pb_edit_round_trips_through_the_codec(self):
         from tools.mi import weightspace as W
-        from tools.mi.qualia_io import PbKind, PbOp, QualiaFile
+        from tools.mi.qualia_io import PbKind, PbOp, QualiaError, QualiaFile, describe
         p = W.pb_edit(PbKind.EXP_BIAS, 14, PbOp.ADD, 7, -0.25)
+        self.assertIsInstance(p.kind, PbKind)                   # not the raw int
+        self.assertIsInstance(p.op, PbOp)
+        self.assertIn("EXP_BIAS@L14/ADDx1", describe(QualiaFile(pbs=[p], meta="{}")))
         q = QualiaFile(pbs=[p], meta="{}")
         import tempfile
         from pathlib import Path
@@ -161,3 +164,6 @@ class V2LeverTest(unittest.TestCase):
             back = QualiaFile.load(Path(tmp) / "g.q2")
         self.assertEqual((back.pbs[0].kind, back.pbs[0].op, back.pbs[0].idx), (PbKind.EXP_BIAS, PbOp.ADD, 7))
         self.assertAlmostEqual(back.pbs[0].value, -0.25)
+        bad = QualiaFile(pbs=[W.pb_edit(PbKind.EXP_BIAS, 14, PbOp.ADD, 999, -0.25)], meta="{}")
+        with self.assertRaises(QualiaError):                    # reported, not an AttributeError
+            bad.validate()
