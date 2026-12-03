@@ -64,8 +64,13 @@ fn ikv_and_swarm_cache_end_to_end() {
         .expect("pack_ikv");
     let hdr2 = inspect_ikv(&ikv_path).expect("inspect_ikv");
     assert_eq!(hdr, hdr2);
+    assert_eq!(hdr.version, inkling::ikv::IKV_VERSION);
     assert!(hdr.n_tokens >= 256 && hdr.n_tokens as usize % KV_BLK == 0);
     assert_eq!(hdr.bos_stripped, DEFAULT_BOS_SINK as u32);
+    assert!(hdr.has_seam(), "v2 .ikv must include trailing SWA + CS seam by default");
+    assert_eq!(hdr.n_swa_pages, hdr.n_pages.min(32));
+    assert_eq!(hdr.n_swa_slots, 40);
+    assert_eq!(hdr.swa_page_bytes, 65536, "kv4 mode stores KV8 SWA tail pages");
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
@@ -144,6 +149,106 @@ fn ikv_and_swarm_cache_end_to_end() {
             exact_match >= 1 || !st_txt.trim().is_empty(),
             "stitched output should be valid and coherent"
         );
+    }
+
+    // Part 1b: Sub-1024-tok `.ikv` WITH trailing SWA + CS seam at unaligned `dst_off > 0`
+    //          followed by a SHORT question (< 100 tok, NOT > 1024 tok!): zero SWA replay!
+    {
+        let short_q = tk.encode(
+            "\nQuestion: What constant defines the byte size of one WHT-KV4 page? Answer in one short sentence.<|end_message|>",
+            true,
+        );
+        assert!(short_q.len() < 100);
+        let mut short_prompt = Vec::with_capacity(priv_sys.len() + cart_loaded.tokens.len() + short_q.len());
+        short_prompt.extend_from_slice(&priv_sys);
+        short_prompt.extend_from_slice(&cart_loaded.tokens);
+        short_prompt.extend_from_slice(&short_q);
+
+        let mut srv = PagedBatchEngine::new(&eng, 4)
+            .with_prefix_sharing(true)
+            .with_chunk_reuse(true)
+            .with_host_cache_mib(512);
+        srv.mount_ikv(&ikv_path).expect("mount_ikv v2 seam");
+        srv.admit(ServeReq::greedy(short_prompt, 16, Some(tk.eos))).unwrap();
+        let out = srv.run().pop().unwrap();
+        let st = srv.stats();
+        assert_eq!(st.chunk_hits, 1, "sub-1024-tok .ikv with SWA tail seam must hit even with short suffix!");
+        assert_eq!(st.chunk_reused_tokens, cart_loaded.tokens.len());
+        assert_eq!(out.cached_prefix_tokens, cart_loaded.tokens.len());
+        let txt = String::from_utf8_lossy(&out.tokens.iter().flat_map(|&t| tk.decode_bytes(t)).collect::<Vec<u8>>()).to_string();
+        assert!(!txt.trim().is_empty(), "SWA-tail-pasted output must be coherent");
+        eprintln!(
+            "[ikv_swarm] Part 1b sub-1024 SWA tail paste (unaligned dst_off={}): reused={} tok (suffix={} tok), out={:?}",
+            priv_sys.len(), st.chunk_reused_tokens, short_q.len(), txt
+        );
+    }
+
+    // Part 1c: Pos-0 `.ikv` (`bos_sink=0`, < 1024 tok) with SWA tail seam -> 100% BIT-EXACT reload=0!
+    {
+        let ikv0_path = std::env::temp_dir().join("inkling_test_kv4_pos0_seam.ikv");
+        let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs#pos0", 0, &ikv0_path).expect("pack_ikv bos_sink=0");
+        assert_eq!(hdr0.bos_stripped, 0);
+        assert!(hdr0.has_seam());
+        let cart0 = inkling::ikv::load_ikv(&ikv0_path).expect("load pos0 ikv");
+        let short_q = tk.encode("\n// Summary of constants above:\n", false);
+        let mut p0 = Vec::with_capacity(cart0.tokens.len() + short_q.len());
+        p0.extend_from_slice(&cart0.tokens);
+        p0.extend_from_slice(&short_q);
+
+        let ref_out = {
+            let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false).with_chunk_reuse(false);
+            srv.admit(ServeReq::greedy(p0.clone(), 16, Some(tk.eos))).unwrap();
+            srv.run().pop().unwrap()
+        };
+        let seam_out = {
+            let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(true).with_chunk_reuse(true);
+            srv.mount_ikv(&ikv0_path).expect("mount pos0 ikv");
+            srv.admit(ServeReq::greedy(p0, 16, Some(tk.eos))).unwrap();
+            let o = srv.run().pop().unwrap();
+            let st = srv.stats();
+            assert_eq!(st.prefix_hits, 1, "bos_sink=0 .ikv must hit exact prefix cache");
+            assert_eq!(o.cached_prefix_tokens, cart0.tokens.len());
+            o
+        };
+        assert_eq!(seam_out.tokens, ref_out.tokens, "bos_sink=0 .ikv SWA+CS seam must be 100% bit-exact!");
+        eprintln!(
+            "[ikv_swarm] Part 1c pos-0 .ikv SWA+CS seam BIT-EXACT ({}/{} tok, reused={} tok, 0 replay)",
+            seam_out.tokens.len(), ref_out.tokens.len(), cart0.tokens.len()
+        );
+        let _ = std::fs::remove_file(&ikv0_path);
+    }
+
+    // Part 1d: Large (>1024 tok) `.ikv` with 32-page trailing SWA seam at unaligned `dst_off > 0`
+    //          + short question -> skips ALL >1024 tokens (zero 1024-tok SWA replay)!
+    {
+        let big_text: String = src_file.chars().take(4200).collect();
+        let ikv_big = std::env::temp_dir().join("inkling_test_kv4_big_seam.ikv");
+        let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kv4.rs#x2", DEFAULT_BOS_SINK, &ikv_big).expect("pack big ikv");
+        assert!(hdr_big.n_tokens > 1024, "expected >1024 tok big cartridge, got {}", hdr_big.n_tokens);
+        assert_eq!(hdr_big.n_swa_pages, 32, "trailing SWA seam must cap at 32 pages (1024 tok)");
+        let cart_big = inkling::ikv::load_ikv(&ikv_big).expect("load big ikv");
+        let short_q = tk.encode("\nSummarize KV4_PAGE_BYTES in 5 words.<|end_message|>", true);
+        let mut big_prompt = Vec::with_capacity(priv_sys.len() + cart_big.tokens.len() + short_q.len());
+        big_prompt.extend_from_slice(&priv_sys);
+        big_prompt.extend_from_slice(&cart_big.tokens);
+        big_prompt.extend_from_slice(&short_q);
+
+        let mut srv = PagedBatchEngine::new(&eng, 4)
+            .with_prefix_sharing(true)
+            .with_chunk_reuse(true)
+            .with_host_cache_mib(512);
+        srv.mount_ikv(&ikv_big).expect("mount big ikv");
+        srv.admit(ServeReq::greedy(big_prompt, 12, Some(tk.eos))).unwrap();
+        let out = srv.run().pop().unwrap();
+        let st = srv.stats();
+        assert_eq!(st.chunk_hits, 1);
+        assert_eq!(st.chunk_reused_tokens, cart_big.tokens.len(), "entire >1024-tok .ikv must skip SWA replay!");
+        assert_eq!(out.state, SeqState::Done);
+        eprintln!(
+            "[ikv_swarm] Part 1d >1024-tok .ikv SWA tail paste: reused={} tok ({} swa seam pages), suffix={} tok",
+            st.chunk_reused_tokens, hdr_big.n_swa_pages, short_q.len()
+        );
+        let _ = std::fs::remove_file(&ikv_big);
     }
 
     // Ranged mid-file slice mount (`mount_ikv_slice`)

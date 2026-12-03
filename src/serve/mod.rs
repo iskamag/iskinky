@@ -617,8 +617,8 @@ mod tests {
 
         let spans = cc.match_nope_spans(&user_b, 0, EXT);
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
-        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256 });
-        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192 });
+        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false });
+        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false });
     }
 
     #[test]
@@ -708,5 +708,56 @@ mod tests {
         }"#).unwrap();
         let p = render_openai_chat_prompt(&dis_req, "", "high").unwrap();
         assert!(p.contains("Thinking effort level: 0<|end_message|>"));
+    }
+
+    #[test]
+    fn chunk_cache_tail_seam_matching_and_pos0_separation() {
+        let mut cc = ChunkCache::new();
+        let doc_a: Vec<u32> = (1000..1128).collect(); // 128 tok (4 pages, < 1024!)
+        let pages_a: Vec<Vec<u8>> = (0..4).map(|i| vec![i as u8; 64]).collect();
+        let seam_a = HostSeam {
+            swa_pages: (0..4).map(|lp| (lp, vec![(lp + 10) as u8; 64])).collect(),
+            cs_seam: vec![1u8; 32],
+            first_logits: None,
+            parent_prompt_len: None,
+            pos0_valid: false, // BOS-stripped arbitrary-offset .ikv
+        };
+        assert!(cc.insert_host_chunk_with_seam(doc_a.clone(), pages_a.clone(), Some(seam_a), "a.ikv".into(), true));
+
+        // 1. BOS-stripped entry must NOT match pos-0 exact prefix lookup!
+        let mut p_pos0 = doc_a.clone();
+        p_pos0.extend_from_slice(&[9000, 9001, 9002]);
+        assert!(cc.find_prefix_any_tier(&p_pos0, 0, 0).is_none());
+
+        // 2. Sub-1024-tok prompt with short suffix (< 1024) MUST match `doc_a` with `use_tail_seam = true`!
+        let mut p_short = vec![50u32; 73]; // unaligned prefix
+        p_short.extend_from_slice(&doc_a);
+        p_short.extend_from_slice(&[8000, 8001, 8002, 8003, 8004]);
+        let spans = cc.match_nope_spans(&p_short, 0, EXT);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].dst_off, 73);
+        assert_eq!(spans[0].src_off, 0);
+        assert_eq!(spans[0].len, 128);
+        assert!(spans[0].use_tail_seam);
+
+        // 3. Partial match that diverges BEFORE the cartridge's end must NOT set `use_tail_seam`
+        //    and must stay clamped behind `swa_replay`!
+        let mut p_partial = vec![50u32; 73];
+        p_partial.extend_from_slice(&doc_a[..96]); // diverges before token 128!
+        p_partial.extend_from_slice(&[8000; 20]);
+        assert!(cc.match_nope_spans(&p_partial, 0, EXT).is_empty());
+
+        // 4. `pos0_valid = true` (.ikv packed with `bos_sink == 0`) upgrades and hits `find_prefix_any_tier`!
+        let seam_a_pos0 = HostSeam {
+            swa_pages: (0..4).map(|lp| (lp, vec![(lp + 20) as u8; 64])).collect(),
+            cs_seam: vec![2u8; 32],
+            first_logits: None,
+            parent_prompt_len: None,
+            pos0_valid: true,
+        };
+        assert!(cc.insert_host_chunk_with_seam(doc_a.clone(), pages_a, Some(seam_a_pos0), "a_pos0.ikv".into(), true));
+        let hit = cc.find_prefix_any_tier(&p_pos0, 0, 0).expect("pos0_valid .ikv must hit prefix cache");
+        assert!(hit.0, "should hit Host tier");
+        assert!(!hit.2, "strict prefix (not exact full prompt)");
     }
 }

@@ -81,7 +81,8 @@ options:
   --cpu-offload     dynamic CPU<->GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
   --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
   --out PATH        output path for pack-ikv
-  --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8)
+  --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8; 0 = pos-0 exact)
+  --no-swa-seam     omit trailing SWA + 3-tap conv seam in pack-ikv (tiny NoPE-only cartridge)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
   --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
@@ -100,7 +101,7 @@ struct Opts {
     dspark_path: String, dspark_n: usize, qualia_path: String, mmproj: String, images: Vec<String>, cpu_offload: bool,
     embd_override: String, scores: bool, probe_spec: String,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
-    ikv_paths: Vec<String>, out_path: String, bos_sink: usize,
+    ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
 }
 
@@ -119,7 +120,7 @@ fn parse() -> (String, Opts) {
                        dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
                        embd_override: String::new(), scores: false, probe_spec: String::new(),
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
-                       ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK,
+                       ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
                        chunk_reuse: None, host_cache_mib: None, prefill_fast: false };
     let mut kv_explicit = false;
     while let Some(a) = args.next() {
@@ -182,6 +183,7 @@ fn parse() -> (String, Opts) {
             "--ikv" => o.ikv_paths.push(v()),
             "--out" => o.out_path = v(),
             "--bos-sink" => o.bos_sink = v().parse().expect("bos-sink"),
+            "--no-swa-seam" => o.no_swa_seam = true,
             "--chunk-reuse" => o.chunk_reuse = Some(true),
             "--no-chunk-reuse" => o.chunk_reuse = Some(false),
             "--prefill-fast" => o.prefill_fast = true,
@@ -1047,7 +1049,7 @@ fn steer(o: &Opts) {
         scores: false, probe_spec: String::new(), steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
         base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
-        bos_sink: o.bos_sink, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
+        bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
     };
     if !o2.temp_set { o2.temp = 0.0; }
     run(&o2);
@@ -1721,12 +1723,12 @@ fn run_pack_ikv(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
     let t0 = std::time::Instant::now();
     let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
-    let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, o.bos_sink, std::path::Path::new(&o.out_path))
+    let hdr = inkling::ikv::pack_ikv_with_seam(&eng, &tk, &o.prompt, label, o.bos_sink, !o.no_swa_seam, std::path::Path::new(&o.out_path))
         .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
     let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);
     println!(
-        "[inkling pack-ikv] wrote {} ({:.2} MiB, {} tok, {} full pages, bos_stripped={}, mode={}, {:.2?})",
-        o.out_path, bytes as f64 / 1048576.0, hdr.n_tokens, hdr.n_pages, hdr.bos_stripped, hdr.mode.name(), t0.elapsed()
+        "[inkling pack-ikv] wrote {} ({:.2} MiB, v{}, {} tok, {} full pages, {} swa seam pages, bos_stripped={}, mode={}, {:.2?})",
+        o.out_path, bytes as f64 / 1048576.0, hdr.version, hdr.n_tokens, hdr.n_pages, hdr.n_swa_pages, hdr.bos_stripped, hdr.mode.name(), t0.elapsed()
     );
 }
 
@@ -1739,8 +1741,9 @@ fn run_inspect_ikv(o: &Opts) {
     let h = inkling::ikv::inspect_ikv(std::path::Path::new(target))
         .unwrap_or_else(|e| { eprintln!("inspect-ikv failed: {e}"); std::process::exit(1); });
     println!(
-        "path={} version={} mode={} label={:?} tokens={} pages={} slots={} page_bytes={} bos_stripped={} model_fp=0x{:016x} token_hash=0x{:016x} payload_bytes={}",
+        "path={} version={} mode={} label={:?} tokens={} pages={} slots={} page_bytes={} bos_stripped={} swa_pages={} swa_slots={} swa_page_bytes={} cs_bytes={} seam_bytes={} model_fp=0x{:016x} token_hash=0x{:016x} payload_bytes={}",
         target, h.version, h.mode.name(), h.label, h.n_tokens, h.n_pages, h.n_full, h.page_bytes,
-        h.bos_stripped, h.model_fp, h.token_hash, h.payload_bytes()
+        h.bos_stripped, h.n_swa_pages, h.n_swa_slots, h.swa_page_bytes, h.cs_bytes, h.seam_bytes(),
+        h.model_fp, h.token_hash, h.payload_bytes()
     );
 }

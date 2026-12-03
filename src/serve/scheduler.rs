@@ -346,11 +346,20 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// Mount an already-loaded `IkvCartridge` into the Host-RAM NoPE chunk cache (0 GPU VRAM until hit!).
+    /// If the cartridge carries a v2 trailing SWA + 3-tap conv seam, attaches it as a `HostSeam` so
+    /// sub-1024-token files and arbitrary-offset end-of-prompt files paste with zero SWA replay!
     pub fn mount_ikv_cartridge(&mut self, cart: IkvCartridge) -> Result<(), String> {
         self.eng.assert_nope("mount_ikv_cartridge");
         cart.validate_for_engine(self.eng)?;
         self.ikv_sam.add_document(&cart.tokens);
-        if !self.chunk_cache.insert_host_chunk(cart.tokens, cart.pages, cart.header.label, true) {
+        let seam = cart.seam.map(|s| HostSeam {
+            swa_pages: s.swa_pages,
+            cs_seam: s.cs_seam,
+            first_logits: None,
+            parent_prompt_len: None,
+            pos0_valid: cart.header.bos_stripped == 0,
+        });
+        if !self.chunk_cache.insert_host_chunk_with_seam(cart.tokens, cart.pages, seam, cart.header.label, true) {
             return Err("invalid or unaligned .ikv cartridge".into());
         }
         self.chunk_reuse = true;
@@ -359,16 +368,25 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Mount a token-range slice `[start_tok .. end_tok)` (snapped inward to 32-token pages) of an
     /// `.ikv` cartridge from disk for ranged file reads (`sed`/line-range) with zero recomputation!
+    /// Trailing slices that reach the cartridge's end also preserve its rebased SWA + CS seam.
     pub fn mount_ikv_slice(&mut self, path: &Path, start_tok: usize, end_tok: usize) -> Result<usize, String> {
         self.eng.assert_nope("mount_ikv_slice");
         let cart = crate::ikv::load_ikv(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         cart.validate_for_engine(self.eng)?;
-        let (toks, pages) = cart.slice_tokens_aligned(start_tok, end_tok)
+        let (toks, pages, seam) = cart.slice_tokens_aligned_with_seam(start_tok, end_tok)
             .ok_or_else(|| format!("empty aligned slice [{start_tok}..{end_tok}) in {}", path.display()))?;
         let n = toks.len();
         self.ikv_sam.add_document(&toks);
+        let pos0_ok = start_tok == 0 && cart.header.bos_stripped == 0;
+        let host_seam = seam.map(|s| HostSeam {
+            swa_pages: s.swa_pages,
+            cs_seam: s.cs_seam,
+            first_logits: None,
+            parent_prompt_len: None,
+            pos0_valid: pos0_ok,
+        });
         let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
-        if !self.chunk_cache.insert_host_chunk(toks, pages, label, true) {
+        if !self.chunk_cache.insert_host_chunk_with_seam(toks, pages, host_seam, label, true) {
             return Err(format!("failed to insert .ikv slice [{start_tok}..{end_tok})"));
         }
         self.chunk_reuse = true;
@@ -1101,13 +1119,15 @@ impl<'a> PagedBatchEngine<'a> {
             // Extra transient headroom:
             // - Host seam + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
             //   `ChunkCache` BEFORE `attach_stitched_prompt` allocates a fresh SWA window.
+            // - Host tail-seam paste: streaming SWA reloc needs up to 2 temporary SWA pages.
             // - Unaligned Host span: streaming `gpu_reloc_paged_rows` needs 2 temporary full pages.
+            let need_host_swa_reloc_tmp = spans.iter().any(|sp| !sp.src_is_gpu && sp.use_tail_seam);
             let extra_swa = match pm_any {
                 Some((true, hid, _)) if !spans.is_empty() => {
                     self.chunk_cache.get(hid).and_then(|e| e.host_pages()).and_then(|(_, s)| s).map_or(0, |s| s.swa_pages.len())
                 }
                 _ => 0,
-            };
+            } + if need_host_swa_reloc_tmp { 2 } else { 0 };
             let need_host_reloc_tmp = spans.iter().any(|sp| {
                 !sp.src_is_gpu && !(sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0)
             });
@@ -1299,8 +1319,27 @@ impl<'a> PagedBatchEngine<'a> {
             GpuPids(Vec<u32>),
             HostPages(Vec<Vec<u8>>),
         }
+        enum ResolvedTailSeam {
+            Gpu { swa_lp0: usize, swa_pids: Vec<u32>, cs_seam: Vec<u8> },
+            Host { swa_lp0: usize, swa_pages: Vec<Vec<u8>>, cs_seam: Vec<u8> },
+        }
+        impl ResolvedTailSeam {
+            fn swa_lp0(&self) -> usize {
+                match self {
+                    Self::Gpu { swa_lp0, .. } | Self::Host { swa_lp0, .. } => *swa_lp0,
+                }
+            }
+            fn cs_seam(&self) -> &[u8] {
+                match self {
+                    Self::Gpu { cs_seam, .. } | Self::Host { cs_seam, .. } => cs_seam,
+                }
+            }
+        }
         struct ResolvedSpan {
             src: ResolvedSrc,
+            tail_seam: Option<ResolvedTailSeam>,
+            entry_len: usize,
+            src_off: usize,
             src_off_in_slice: usize,
             dst_off: usize,
             len: usize,
@@ -1308,35 +1347,62 @@ impl<'a> PagedBatchEngine<'a> {
         }
         let mut resolved: Vec<ResolvedSpan> = Vec::with_capacity(spans.len());
         let mut pinned_gpu_pids: Vec<u32> = Vec::new();
+        let mut pinned_gpu_swa_pids: Vec<u32> = Vec::new();
         for sp in &spans {
             let src_p0 = sp.src_off / KV_BLK;
             let src_p1 = (sp.src_off + sp.len).div_ceil(KV_BLK);
             let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
             self.chunk_cache.touch(sp.src_id);
             let e = self.chunk_cache.get(sp.src_id).expect("stitched span source missing");
-            let src = match &e.tier {
-                CacheTier::Gpu { full_pids, .. } => {
+            let entry_len = e.tokens.len();
+            let (src, tail_seam) = match &e.tier {
+                CacheTier::Gpu { full_pids, seam } => {
                     let pids = full_pids[src_p0..src_p1].to_vec();
                     pinned_gpu_pids.extend_from_slice(&pids);
-                    ResolvedSrc::GpuPids(pids)
+                    let ts = if sp.use_tail_seam {
+                        seam.as_ref().and_then(|s| {
+                            let swa_lp0 = s.swa_pages_lp0_check_gpu()?;
+                            let spids: Vec<u32> = s.swa_pids.iter().map(|&(_, pid)| pid).collect();
+                            pinned_gpu_swa_pids.extend_from_slice(&spids);
+                            Some(ResolvedTailSeam::Gpu { swa_lp0, swa_pids: spids, cs_seam: s.cs_seam.clone() })
+                        })
+                    } else {
+                        None
+                    };
+                    (ResolvedSrc::GpuPids(pids), ts)
                 }
-                CacheTier::Host { full_pages, .. } => {
-                    ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec())
+                CacheTier::Host { full_pages, seam, .. } => {
+                    let ts = if sp.use_tail_seam {
+                        seam.as_ref().and_then(|s| {
+                            let swa_lp0 = s.swa_pages_lp0_check_host()?;
+                            let spages: Vec<Vec<u8>> = s.swa_pages.iter().map(|(_, raw)| raw.clone()).collect();
+                            Some(ResolvedTailSeam::Host { swa_lp0, swa_pages: spages, cs_seam: s.cs_seam.clone() })
+                        })
+                    } else {
+                        None
+                    };
+                    (ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec()), ts)
                 }
             };
             resolved.push(ResolvedSpan {
                 src,
+                tail_seam,
+                entry_len,
+                src_off: sp.src_off,
                 src_off_in_slice: sp.src_off % KV_BLK,
                 dst_off: sp.dst_off,
                 len: sp.len,
                 aligned,
             });
         }
-        if !pinned_gpu_pids.is_empty() {
+        if !pinned_gpu_pids.is_empty() || !pinned_gpu_swa_pids.is_empty() {
             let mut pg = self.eng.paged.borrow_mut();
             let p = pg.as_mut().unwrap();
             for &pid in &pinned_gpu_pids {
                 p.pin_pid(1, pid);
+            }
+            for &pid in &pinned_gpu_swa_pids {
+                p.pin_pid(0, pid);
             }
         }
 
@@ -1556,34 +1622,196 @@ impl<'a> PagedBatchEngine<'a> {
                 let p = pg.as_mut().unwrap();
                 p.seqs[slot].n_pos = p.seqs[slot].n_pos.max(sp.dst_off + sp.len);
             }
-            self.eng.sync_stream_tables(slot);
-            swa_valid_from = None;
+
+            // 2b. If this span carries a trailing SWA + CS seam (e.g. `.ikv` v2), paste its
+            //     trailing SWA window & conv state right now to eliminate 1024-tok SWA replay!
+            if let Some(tail_seam) = &sp.tail_seam {
+                let dst_end = sp.dst_off + sp.len;
+                let swa_lp0 = tail_seam.swa_lp0();
+                let seam_src_start = (sp.entry_len + 1).saturating_sub(EXT).max(swa_lp0 * KV_BLK);
+                let paste_src_start = seam_src_start.max(sp.src_off);
+                let paste_len = sp.entry_len - paste_src_start;
+                let paste_dst_start = dst_end - paste_len;
+                let dst_swa_p0 = paste_dst_start / KV_BLK;
+                let dst_swa_p1 = dst_end.div_ceil(KV_BLK);
+                let keep_swa_lp = (dst_end + 1).saturating_sub(EXT) / KV_BLK;
+                let covers_full_window = paste_dst_start <= (dst_end + 1).saturating_sub(EXT);
+
+                if swa_valid_from.is_none() || covers_full_window {
+                    clear_swa(self.eng);
+                } else {
+                    let mut pg = self.eng.paged.borrow_mut();
+                    let p = pg.as_mut().unwrap();
+                    p.retire_before(slot, 0, keep_swa_lp);
+                }
+
+                let swa_aligned = paste_dst_start % KV_BLK == 0
+                    && paste_src_start % KV_BLK == 0
+                    && paste_len % KV_BLK == 0;
+                if swa_aligned {
+                    let src_rel_p0 = paste_src_start / KV_BLK - swa_lp0;
+                    let n_pg = paste_len / KV_BLK;
+                    match tail_seam {
+                        ResolvedTailSeam::Gpu { swa_pids, .. } => {
+                            let mut pg = self.eng.paged.borrow_mut();
+                            let p = pg.as_mut().unwrap();
+                            for k in 0..n_pg {
+                                p.share_page(slot, 0, dst_swa_p0 + k, swa_pids[src_rel_p0 + k]);
+                            }
+                        }
+                        ResolvedTailSeam::Host { swa_pages, .. } => {
+                            let new_pids: Vec<u32> = {
+                                let mut pg = self.eng.paged.borrow_mut();
+                                let p = pg.as_mut().unwrap();
+                                let mut v = Vec::with_capacity(n_pg);
+                                for k in 0..n_pg {
+                                    let lp = dst_swa_p0 + k;
+                                    let idx = p.seqs[slot].swa.index_of(lp);
+                                    let old = p.seqs[slot].swa.entries[idx];
+                                    if old != INVALID {
+                                        p.swa.release(old);
+                                        p.freed += 1;
+                                    }
+                                    let pid = p.swa.alloc();
+                                    p.seqs[slot].swa.set(lp, pid);
+                                    v.push(pid);
+                                }
+                                if (dst_swa_p1 as i64 - 1) > p.seqs[slot].last_page[0] {
+                                    p.seqs[slot].last_page[0] = dst_swa_p1 as i64 - 1;
+                                }
+                                v
+                            };
+                            self.eng.gpu.sync();
+                            for (k, &pid) in new_pids.iter().enumerate() {
+                                self.eng.write_page_all_slots_raw(0, pid, &swa_pages[src_rel_p0 + k]);
+                            }
+                        }
+                    }
+                } else {
+                    // Unaligned or 1023-row SWA tail paste via COW + `gpu_reloc_paged_rows(0, ...)`.
+                    let mut cows: Vec<(u32, u32)> = Vec::new();
+                    let (dst_swa_pt, dst_swa_wrap) = {
+                        let mut pg = self.eng.paged.borrow_mut();
+                        let p = pg.as_mut().unwrap();
+                        for lp in dst_swa_p0..dst_swa_p1 {
+                            let idx = p.seqs[slot].swa.index_of(lp);
+                            if p.seqs[slot].swa.page_of[idx] == lp as i64 {
+                                if let Some(pair) = p.cow(slot, 0, lp) {
+                                    cows.push(pair);
+                                }
+                            } else {
+                                let old = p.seqs[slot].swa.entries[idx];
+                                if old != INVALID {
+                                    p.swa.release(old);
+                                    p.freed += 1;
+                                }
+                                let pid = p.swa.alloc();
+                                p.seqs[slot].swa.set(lp, pid);
+                            }
+                        }
+                        if (dst_swa_p1 as i64 - 1) > p.seqs[slot].last_page[0] {
+                            p.seqs[slot].last_page[0] = dst_swa_p1 as i64 - 1;
+                        }
+                        (p.seqs[slot].swa.entries.clone(), p.seqs[slot].swa.wrap)
+                    };
+                    for (src_pid, dst_pid) in cows {
+                        self.eng.gpu_page_copy(0, src_pid, dst_pid);
+                    }
+                    let src_rel_off = paste_src_start - swa_lp0 * KV_BLK;
+                    match tail_seam {
+                        ResolvedTailSeam::Gpu { swa_pids, .. } => {
+                            let run = RowReloc {
+                                old_pos: src_rel_off,
+                                new_pos: paste_dst_start,
+                                len: paste_len,
+                            };
+                            self.eng.gpu_reloc_paged_rows(0, swa_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run]);
+                        }
+                        ResolvedTailSeam::Host { swa_pages, .. } => {
+                            // Stream-relocate Host SWA pages in strips using at most `2` temporary SWA pages
+                            // (guaranteed available by `try_fit_queued`'s `extra_swa` headroom!).
+                            let mut done = 0usize;
+                            while done < paste_len {
+                                let s_pos = src_rel_off + done;
+                                let strip_len = (paste_len - done).min(KV_BLK);
+                                let sp0 = s_pos / KV_BLK;
+                                let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
+                                let n_tmp = sp1 - sp0; // guaranteed <= 2!
+                                let tmp_pids: Vec<u32> = {
+                                    let mut pg = self.eng.paged.borrow_mut();
+                                    let p = pg.as_mut().unwrap();
+                                    (0..n_tmp).map(|_| p.swa.alloc()).collect()
+                                };
+                                self.eng.gpu.sync();
+                                for (k, &pid) in tmp_pids.iter().enumerate() {
+                                    self.eng.write_page_all_slots_raw(0, pid, &swa_pages[sp0 + k]);
+                                }
+                                let run = RowReloc {
+                                    old_pos: s_pos % KV_BLK,
+                                    new_pos: paste_dst_start + done,
+                                    len: strip_len,
+                                };
+                                self.eng.gpu_reloc_paged_rows(0, &tmp_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run]);
+                                {
+                                    let mut pg = self.eng.paged.borrow_mut();
+                                    let p = pg.as_mut().unwrap();
+                                    for pid in tmp_pids {
+                                        p.unpin_pid(0, pid);
+                                    }
+                                }
+                                done += strip_len;
+                            }
+                        }
+                    }
+                }
+
+                self.eng.restore_stream_cs(slot, tail_seam.cs_seam());
+                self.eng.sync_stream_tables(slot);
+                swa_valid_from = match swa_valid_from {
+                    Some(prev) if !covers_full_window => Some(prev.max(keep_swa_lp * KV_BLK)),
+                    _ => Some(paste_dst_start),
+                };
+            } else {
+                self.eng.sync_stream_tables(slot);
+                swa_valid_from = None;
+            }
             cur = sp.dst_off + sp.len;
             total_stitched += sp.len;
         }
 
         // Release temporary span source pins.
-        if !pinned_gpu_pids.is_empty() {
+        if !pinned_gpu_pids.is_empty() || !pinned_gpu_swa_pids.is_empty() {
             let mut pg = self.eng.paged.borrow_mut();
             let p = pg.as_mut().unwrap();
             for pid in pinned_gpu_pids {
                 p.unpin_pid(1, pid);
             }
+            for pid in pinned_gpu_swa_pids {
+                p.unpin_pid(0, pid);
+            }
         }
 
         // 3. Prepare SWA/conv seam right before resuming normal chunked prefill on `[cur .. prompt.len())`.
-        clear_swa(self.eng);
-        let warm0 = cur.saturating_sub(3);
-        if warm0 < cur {
-            run_range(
-                self.eng,
-                warm0,
-                cur,
-                PrefillOpts { skip_full_kv_write: true, skip_swa_kv_write: false, swa_min_kpos: warm0 },
-                &mut prefilled_gap_toks,
-            );
-        }
-        self.eng.set_swa_min_kpos(slot, warm0);
+        //    When the final span already pasted a trailing SWA + CS seam, reuse it directly (0 replay)!
+        let final_swa_min_kpos = if let Some(v) = swa_valid_from {
+            let win_lo = (cur + 1).saturating_sub(EXT);
+            if v <= win_lo { 0 } else { v }
+        } else {
+            clear_swa(self.eng);
+            let warm0 = cur.saturating_sub(3);
+            if warm0 < cur {
+                run_range(
+                    self.eng,
+                    warm0,
+                    cur,
+                    PrefillOpts { skip_full_kv_write: true, skip_swa_kv_write: false, swa_min_kpos: warm0 },
+                    &mut prefilled_gap_toks,
+                );
+            }
+            warm0
+        };
+        self.eng.set_swa_min_kpos(slot, final_swa_min_kpos);
+        self.eng.sync_qualia_think_on(slot, cur);
 
         self.stats.prompt_tokens += prefilled_gap_toks;
         self.stats.prompt_time += t0.elapsed();
@@ -1606,7 +1834,7 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: warm0,
+            swa_min_kpos: final_swa_min_kpos,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
