@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""`tools.mi.probes`: fitting must skip surfaces that cannot carry the condition, and the emitted
+gate must round-trip through the QUALIA02 codec.
+
+Synthetic captures only; the real fits run against `inkling probe` output.
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from tools.mi import probes as PR  # noqa: E402
+from tools.mi.probe_io import write_probe_dir  # noqa: E402
+from tools.mi.qualia_io import GateKind, ProbeParams, QualiaFile, RouteSoftParams  # noqa: E402
+
+
+def _cap(root: Path, arr: np.ndarray, execs=(0, 1), samples=None) -> None:
+    n = arr.shape[0]
+    write_probe_dir(root, model="m", tokens=list(range(n)),
+                    taps={"res_post_ffn": arr}, execs=list(execs),
+                    samples=samples or [[i, 2] for i in range(0, n, 2)])
+
+
+class FitTest(unittest.TestCase):
+    def test_separable_surface_fits_and_a_constant_one_is_skipped(self):
+        rng = np.random.default_rng(0)
+        dim = 6
+        pos = np.zeros((6, 2, dim), dtype="f4")
+        neg = np.zeros((6, 2, dim), dtype="f4")
+        pos[:, 0, 0], neg[:, 0, 0] = 1.0, -1.0                # exec 0 carries the condition
+        pos[:, 0, 1:] += rng.normal(0, 0.01, (6, dim - 1))
+        neg[:, 0, 1:] += rng.normal(0, 0.01, (6, dim - 1))
+        # exec 1 stays all-zero in both captures (a tap that cannot fire, e.g. ctrl outside the loop)
+        with tempfile.TemporaryDirectory() as tmp:
+            p, n = Path(tmp) / "pos", Path(tmp) / "neg"
+            _cap(p, pos)
+            _cap(n, neg)
+            arrays, gates, summary = PR.fit(p, n, "res_post_ffn", heldout=1)
+        self.assertEqual([g.exec for g in gates], [0])
+        self.assertEqual(gates[0].kind, GateKind.RES_PROBE)
+        self.assertIsInstance(gates[0].params, ProbeParams)
+        self.assertEqual(summary[0]["auroc_heldout"], 1.0)
+
+    def test_emitted_gate_round_trips_through_the_codec(self):
+        dim = 2304
+        pos = np.zeros((4, 1, dim), dtype="f4")
+        neg = np.zeros((4, 1, dim), dtype="f4")
+        pos[:, 0, 2], neg[:, 0, 2] = 2.0, -2.0
+        with tempfile.TemporaryDirectory() as tmp:
+            p, n = Path(tmp) / "pos", Path(tmp) / "neg"
+            _cap(p, pos, execs=(7,))
+            _cap(n, neg, execs=(7,))
+            _arrays, gates, _s = PR.fit(p, n, "res_post_ffn", heldout=1)
+            q = Path(tmp) / "g.q2"
+            QualiaFile(gates=gates, meta="{}").save(q, validate=True)
+            back = QualiaFile.load(q, validate=True)
+        self.assertEqual(len(back.gates), 1)
+        self.assertEqual(back.gates[0].exec, 7)
+        self.assertEqual(back.gates[0].kind, GateKind.RES_PROBE)
+        self.assertEqual(back.gates[0].flags, 1)               # post-FFN residual
+
+    def test_route_soft_terms_are_experts_not_features(self):
+        dim, n_exp = 128, 128
+        pos = np.zeros((4, 1, dim), dtype="f4")
+        neg = np.zeros((4, 1, dim), dtype="f4")
+        pos[:, 0, 17], neg[:, 0, 17] = 3.0, -3.0               # expert 17 separates the classes
+        pos[:, 0, 40], neg[:, 0, 40] = 1.0, -1.0
+        with tempfile.TemporaryDirectory() as tmp:
+            p, n = Path(tmp) / "pos", Path(tmp) / "neg"
+            spans = [[0, 1], [1, 1], [2, 1], [3, 1]]
+            write_probe_dir(p, model="m", tokens=[0, 1, 2, 3], taps={"rlog": pos}, execs=[5],
+                            samples=spans)
+            write_probe_dir(n, model="m", tokens=[0, 1, 2, 3], taps={"rlog": neg}, execs=[5],
+                            samples=spans)
+            _a, gates, _s = PR.fit(p, n, "rlog", heldout=1, top=2, min_auroc=0.5)
+        self.assertEqual(gates[0].kind, GateKind.ROUTE_SOFT)
+        self.assertIsInstance(gates[0].params, RouteSoftParams)
+        experts = [e for e, _t, _g in gates[0].params.exps]
+        self.assertIn(17, experts)
+        self.assertTrue(all(0 <= e < n_exp for e in experts))
+
+    def test_tap_without_a_gate_kind_is_rejected(self):
+        with self.assertRaises(KeyError):
+            PR.kind_of("q")
+
+
+if __name__ == "__main__":
+    unittest.main()

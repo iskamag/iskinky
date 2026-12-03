@@ -1,0 +1,490 @@
+{
+ "pos": "ref/research/mi-probe/effort_high",
+ "neg": "ref/research/mi-probe/effort_none",
+ "tap": "res_post_ffn",
+ "heldout": 2,
+ "top": 4,
+ "min_auroc": 0.9,
+ "gates": [
+  {
+   "exec": 0,
+   "phys": 0,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6845466155810983,
+   "terms": {
+    "theta": -0.10790674124187609,
+    "gamma": 6.760190486907959
+   }
+  },
+  {
+   "exec": 1,
+   "phys": 1,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7289272030651341,
+   "terms": {
+    "theta": -2.058036487196797,
+    "gamma": 1.6173179149627686
+   }
+  },
+  {
+   "exec": 2,
+   "phys": 2,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6960408684546615,
+   "terms": {
+    "theta": -3.8951177034672115,
+    "gamma": 0.8516137003898621
+   }
+  },
+  {
+   "exec": 3,
+   "phys": 3,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7327586206896551,
+   "terms": {
+    "theta": -3.619548146313205,
+    "gamma": 0.6002340912818909
+   }
+  },
+  {
+   "exec": 4,
+   "phys": 4,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6618773946360154,
+   "terms": {
+    "theta": -0.37491331004683237,
+    "gamma": 0.4176288843154907
+   }
+  },
+  {
+   "exec": 5,
+   "phys": 5,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.684227330779055,
+   "terms": {
+    "theta": 6.390596659665417,
+    "gamma": 0.342378705739975
+   }
+  },
+  {
+   "exec": 6,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6673052362707536,
+   "terms": {
+    "theta": -0.33429889930478374,
+    "gamma": 9.956085205078125
+   }
+  },
+  {
+   "exec": 7,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6794380587484036,
+   "terms": {
+    "theta": -0.34087273257045164,
+    "gamma": 4.4431891441345215
+   }
+  },
+  {
+   "exec": 8,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6819923371647509,
+   "terms": {
+    "theta": -1.2232373631303672,
+    "gamma": 2.448047399520874
+   }
+  },
+  {
+   "exec": 9,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6931673052362708,
+   "terms": {
+    "theta": -2.620841615926573,
+    "gamma": 1.6744288206100464
+   }
+  },
+  {
+   "exec": 10,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6973180076628352,
+   "terms": {
+    "theta": -2.6453799539128546,
+    "gamma": 0.9622555375099182
+   }
+  },
+  {
+   "exec": 11,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.6724137931034483,
+   "terms": {
+    "theta": -2.9011700685953508,
+    "gamma": 0.6192377805709839
+   }
+  },
+  {
+   "exec": 12,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7148786717752235,
+   "terms": {
+    "theta": -0.005813847195975352,
+    "gamma": 6.010047912597656
+   }
+  },
+  {
+   "exec": 13,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7784163473818646,
+   "terms": {
+    "theta": 0.08588042589336739,
+    "gamma": 2.7141149044036865
+   }
+  },
+  {
+   "exec": 14,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7956577266922095,
+   "terms": {
+    "theta": -0.07304239834423111,
+    "gamma": 1.3809930086135864
+   }
+  },
+  {
+   "exec": 15,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8045977011494253,
+   "terms": {
+    "theta": -0.6559728124127747,
+    "gamma": 0.8254940509796143
+   }
+  },
+  {
+   "exec": 16,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9141123882503193,
+   "terms": {
+    "theta": 0.009360101367543052,
+    "gamma": 0.38321173191070557
+   }
+  },
+  {
+   "exec": 17,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8952745849297573,
+   "terms": {
+    "theta": 0.21551832934740245,
+    "gamma": 0.317391961812973
+   }
+  },
+  {
+   "exec": 18,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7736270753512133,
+   "terms": {
+    "theta": -0.13600774763744333,
+    "gamma": 2.4778788089752197
+   }
+  },
+  {
+   "exec": 19,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.770434227330779,
+   "terms": {
+    "theta": 0.36151301198899716,
+    "gamma": 1.3988797664642334
+   }
+  },
+  {
+   "exec": 20,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7816091954022989,
+   "terms": {
+    "theta": -0.04504492273591652,
+    "gamma": 0.8991653323173523
+   }
+  },
+  {
+   "exec": 21,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.7873563218390804,
+   "terms": {
+    "theta": 0.2400389241139366,
+    "gamma": 0.665637731552124
+   }
+  },
+  {
+   "exec": 22,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8425925925925926,
+   "terms": {
+    "theta": 1.3126303470479754,
+    "gamma": 0.3141762614250183
+   }
+  },
+  {
+   "exec": 23,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8087484035759898,
+   "terms": {
+    "theta": -3.3780158530028954,
+    "gamma": 0.23181548714637756
+   }
+  },
+  {
+   "exec": 24,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8502554278416348,
+   "terms": {
+    "theta": 0.31733107644365327,
+    "gamma": 1.8935375213623047
+   }
+  },
+  {
+   "exec": 25,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8815453384418902,
+   "terms": {
+    "theta": -0.3001709464585265,
+    "gamma": 0.8593886494636536
+   }
+  },
+  {
+   "exec": 26,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9310344827586207,
+   "terms": {
+    "theta": -0.037949254221627815,
+    "gamma": 0.42664432525634766
+   }
+  },
+  {
+   "exec": 27,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": 0.12016321468800253,
+    "gamma": 0.26073503494262695
+   }
+  },
+  {
+   "exec": 28,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": 0.23920791832931756,
+    "gamma": 0.12481582164764404
+   }
+  },
+  {
+   "exec": 29,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": -1.8544505740376662,
+    "gamma": 0.09682893007993698
+   }
+  },
+  {
+   "exec": 30,
+   "phys": 6,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9307151979565773,
+   "terms": {
+    "theta": 0.5739841379340715,
+    "gamma": 0.6570629477500916
+   }
+  },
+  {
+   "exec": 31,
+   "phys": 7,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9054916985951469,
+   "terms": {
+    "theta": -0.16694132951661073,
+    "gamma": 0.3930041491985321
+   }
+  },
+  {
+   "exec": 32,
+   "phys": 8,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9013409961685823,
+   "terms": {
+    "theta": -0.35505490322569294,
+    "gamma": 0.26365020871162415
+   }
+  },
+  {
+   "exec": 33,
+   "phys": 9,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9118773946360154,
+   "terms": {
+    "theta": 1.1276039161954234,
+    "gamma": 0.20615127682685852
+   }
+  },
+  {
+   "exec": 34,
+   "phys": 10,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.935823754789272,
+   "terms": {
+    "theta": 5.543202957150779,
+    "gamma": 0.11672601103782654
+   }
+  },
+  {
+   "exec": 35,
+   "phys": 11,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9425287356321839,
+   "terms": {
+    "theta": 9.417666199942532,
+    "gamma": 0.08681266754865646
+   }
+  },
+  {
+   "exec": 36,
+   "phys": 12,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": -0.07645438674507862,
+    "gamma": 1.0215036869049072
+   }
+  },
+  {
+   "exec": 37,
+   "phys": 13,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": -0.5434424141300477,
+    "gamma": 0.510154128074646
+   }
+  },
+  {
+   "exec": 38,
+   "phys": 14,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": -1.1198788365469898,
+    "gamma": 0.23640675842761993
+   }
+  },
+  {
+   "exec": 39,
+   "phys": 15,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": 0.38687787200753965,
+    "gamma": 0.14987502992153168
+   }
+  },
+  {
+   "exec": 40,
+   "phys": 16,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": 5.787096291036927,
+    "gamma": 0.07495737075805664
+   }
+  },
+  {
+   "exec": 41,
+   "phys": 17,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9482758620689655,
+   "terms": {
+    "theta": 19.94370320771555,
+    "gamma": 0.03925291821360588
+   }
+  },
+  {
+   "exec": 42,
+   "phys": 18,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.921455938697318,
+   "terms": {
+    "theta": 0.11077985852332237,
+    "gamma": 0.9885312914848328
+   }
+  },
+  {
+   "exec": 43,
+   "phys": 19,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8393997445721584,
+   "terms": {
+    "theta": -0.5703393080547496,
+    "gamma": 0.6543542146682739
+   }
+  },
+  {
+   "exec": 44,
+   "phys": 20,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.8809067688378033,
+   "terms": {
+    "theta": -0.8830456017229955,
+    "gamma": 0.43635672330856323
+   }
+  },
+  {
+   "exec": 45,
+   "phys": 21,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9252873563218391,
+   "terms": {
+    "theta": -0.2788976126957068,
+    "gamma": 0.2502029836177826
+   }
+  },
+  {
+   "exec": 46,
+   "phys": 22,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9310344827586207,
+   "terms": {
+    "theta": 1.0694415356812565,
+    "gamma": 0.13049830496311188
+   }
+  },
+  {
+   "exec": 47,
+   "phys": 23,
+   "kind": "RES_PROBE",
+   "auroc_heldout": 0.9406130268199234,
+   "terms": {
+    "theta": 1.3117235736061779,
+    "gamma": 0.09630841761827469
+   }
+  }
+ ]
+}

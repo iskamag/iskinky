@@ -21,6 +21,7 @@ layer plus a pass mask.
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
+| `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -231,6 +232,35 @@ The `.json` profile is tracked and the `.npy` bank is not (`*.npy` is gitignored
 measurement is reproducible from the two captures and `MI_ROUTERS`. Read the profile per pass,
 not per layer: the same physical layer's direction rotates across loop passes, so a vector mined
 at one pass is not the vector at another.
+
+## Gates
+
+`probes.py` fits the three gate kinds the engine evaluates and reports them on **held-out
+samples** (whole `--prompts` lines, not tokens -- tokens of one reply are correlated):
+
+| tap | gate | what the model computes |
+|---|---|---|
+| `rlog` | `ROUTE_SOFT` | `max_e sigmoid(gamma_e * (logit_e - theta_e))` after the router matvec |
+| `ctrl_g*` | `CTRL_PROBE` | `sigmoid(gamma * (w . g - theta))` on the 64-d controller latent (loop passes only) |
+| `res_post_*` | `RES_PROBE` | the same on the residual; `flags` bit 0 = post-FFN |
+
+```sh
+python3 -m tools.mi.probes fit --pos D/high --neg D/none --tap res_post_ffn \
+    --heldout 2 --out ref/mi/gates/effort_res.npz --qualia-out ref/mi/gates/effort_res.q2
+```
+
+The `.q2` carries only `GATE` records; a `BiasEdit` with `gate_id` makes it inject `s_t * scale *
+direction` instead of a constant bias. `qualia_io inspect` prints the fitted `(w, theta, gamma)`,
+and `probe` on the same rows verifies the injection exactly: with a fitted `RES_PROBE` at exec 38
+and scale 0.5, `arm - base` is along the direction (cos 1.0000000) with `||delta|| = 0.5 * s_t`
+to 7.6e-7, where `s_t` is recomputed from the *base* residual.
+
+Two things the fits already show on the effort contrast: a residual probe separates the condition
+at held-out AUC 0.948 and the 64-d controller latent at 0.945 (loop passes only), while
+single-token router logits peak at 0.746 -- do not fit a `RouteSoft` gate for a condition that
+only lives in the prompt unless a capture says it transfers. Fitted probes saturate: the exec-38
+gate only spans `s in [0.50, 0.62]` on prompt rows, so it is a switch, not a dial, until it is
+calibrated on the boundary rows it will actually see.
 
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.
