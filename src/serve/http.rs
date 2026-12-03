@@ -975,8 +975,10 @@ pub(super) fn handle_http_conn(
                         for cf in &cancel_flags {
                             cf.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let body = format!("{{\"error\":{{\"message\":{}}}}}\n", json_escape(&e));
-                        write_http_response(&mut stream, "429 Too Many Requests", "application/json", &body);
+                        // admission errors are permanent (bad id, over-long prompt): 429 would tell an
+                        // agent to retry forever
+                        let body = format!("{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}\n", json_escape(&e));
+                        write_http_response(&mut stream, "400 Bad Request", "application/json", &body);
                         return;
                     }
                 }

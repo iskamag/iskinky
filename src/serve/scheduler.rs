@@ -640,7 +640,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: q.req.seed,
             eos: q.req.eos,
             n_past: bus_len,
-            cached_prefix_tokens: 0,
+            cached_prefix_tokens: bus_len,
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
