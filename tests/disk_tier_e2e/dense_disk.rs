@@ -255,12 +255,12 @@ fn dense_disk_loop_cd_identity() {
     for (label, n_prompt, steps, expect_tier) in [("dense-resident", 128usize, 16usize, false), ("dense-disk", 700, 32, true)] {
         let pr = prompt(n_prompt);
         let (base_l, fed, base_r) = run_one(&pr, steps, None, 0.0, 0, expect_tier);
-        for (alpha, pass, name, check_from) in [
-            (1e-30f32, 0usize, "--loop-cd 1e-30", Some(0usize)),
+        for (alpha, pass, name, check_from, ident_eps) in [
+            (1e-30f32, 0usize, "--loop-cd 1e-30", Some(0usize), crate::CD_ALPHA_FLOOR_EPS),
             // decode steps re-run the exact same decode tail with the same conv state (2z - z = z);
             // prefill step 0 contrasts prefill int8 GEMM against decode tail + post-tail conv state
-            (1.0, 2, "--loop-cd 1 --loop-cd-pass 2", Some(1usize)),
-            (DEFAULT_LOOP_CD, 0, "default --loop-cd", None),
+            (1.0, 2, "--loop-cd 1 --loop-cd-pass 2", Some(1usize), 0.0),
+            (DEFAULT_LOOP_CD, 0, "default --loop-cd", None, 0.0),
         ] {
             let (l, _, r) = run_one(&pr, steps, Some(&fed), alpha, pass, expect_tier);
             assert_eq!(base_r, r, "{label} {name}: K/V rows differ from plain run");
@@ -268,7 +268,7 @@ fn dense_disk_loop_cd_identity() {
             let worst = compare(&base_l[from..], &l[from..]);
             println!("{label} ({}) {name}: {} compared steps max abs diff {worst:e}", if kv8 { "kv8" } else { "fp16" }, l.len() - from);
             if check_from.is_some() {
-                assert!(worst == 0.0, "{label} {name}: identity logits differ (max {worst:e})");
+                assert!(worst <= ident_eps, "{label} {name}: identity logits differ (max {worst:e}, eps {ident_eps:e})");
             } else {
                 assert!(worst > 0.0, "{label} {name}: default loop-cd had no effect on logits");
             }

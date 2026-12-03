@@ -68,9 +68,3 @@ flaw: the decode-end entry (`prompt + output`) is not a prefix of a *different* 
 dropping the prompt entry loses the match. It is kept for memory reasons; decide whether to drop it
 and spill both, or add a bounded "keep the shortest N prefixes" policy.
 
-## 4. Audit remaining `--loop-cd 1e-30` identity assertions
-
-The blend is `y0 - alpha*y1`; with `alpha=1e-30` a logit that is exactly `0` becomes `~-7e-30`, so
-bit-exact identity is wrong. `tests/paged_core/streams_snap_batch.rs` now compares with `1e-20`
-tolerance for that case. Audit other tests that assert `0e0` for `--loop-cd 1e-30`
-(`tests/disk_tier_e2e/kv4_sparse.rs`, `tests/serve_e2e/paged_serve.rs`) and use the same tolerance.
