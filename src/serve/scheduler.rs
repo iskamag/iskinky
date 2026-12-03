@@ -467,6 +467,11 @@ impl<'a> PagedBatchEngine<'a> {
         thinking_budget: Option<ThinkingBudget>,
         embd_overrides: Vec<(usize, Vec<f32>)>,
     ) -> Result<u64, String> {
+        if !req.contexts.is_empty() && req.prompt.is_empty() {
+            // the mount ends exactly at the frontier: nothing would be computed, so the first token
+            // would be sampled from whatever logits the slot last held
+            return Err("a request that mounts contexts needs at least one prompt token".into());
+        }
         if !req.contexts.is_empty() {
             let pairs: Vec<(shared_kv::CtxId, usize)> = req.contexts.iter().map(|c| (c.id, c.gain)).collect();
             let mut pre = shared_kv::mount_tokens(&self.shared, &pairs).map_err(|e| e.to_string())?;
@@ -589,8 +594,6 @@ impl<'a> PagedBatchEngine<'a> {
         Ok((id, text))
     }
 
-    /// Pages a request's contexts will supply (full pages x gain, and the window pages a near
-    /// mount maps), so admission charges the request only for what it will actually compute.
     /// Token length of everything the request mounts (its contexts' own tokens, `gain` copies).
     fn mounted_len(&self, ctxs: &[crate::serve::CtxAttach]) -> usize {
         let mut n = 0;
@@ -598,6 +601,8 @@ impl<'a> PagedBatchEngine<'a> {
         n
     }
 
+    /// Pages a request's contexts supply (full pages `x gain`, and the window pages a near mount
+    /// maps), so admission charges the request only for what it will actually compute.
     fn context_demand(&self, ctxs: &[crate::serve::CtxAttach]) -> (usize, usize) {
         let (mut swa, mut full) = (0usize, 0usize);
         for c in ctxs {
