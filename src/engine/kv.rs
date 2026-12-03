@@ -1887,6 +1887,17 @@ impl Engine {
     /// The `token_embd_norm` weight (the RMSNorm the layers see on an embedding row), `E` floats.
     pub fn tok_norm_weights(&self) -> Vec<f32> { self.pb.read_range::<f32>(self.tok_norm as usize, E) }
 
+    /// Zero every layer's learned relative-position bias table. NoPE means `B[|d|]` is the only
+    /// positional signal a short-`d` bus can use; this is the no-positional-bias measurement arm.
+    /// One-way (the table is restored by a fresh load), which is all a per-configuration arm needs.
+    pub fn zero_rel_bias(&self) {
+        let n = crate::engine::EXT * crate::engine::NREL;
+        let zeros = vec![0.0f32; n];
+        for l in &self.layers {
+            self.pb.write_range::<f32>(l.rel_bias as usize * 4, &zeros);
+        }
+    }
+
     /// Allocate a private page in `dst_seq`'s table of `kind` at logical page `dst_page` and return
     /// its pid (replacing whatever was mapped there). Part of `crate::swarm::bus`'s copy mode.
     pub fn alloc_page_at(&self, dst_seq: usize, kind: usize, dst_page: usize) -> u32 {

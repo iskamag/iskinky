@@ -1,21 +1,13 @@
-//! The swarm bus: publish agent K/V pages into a reader's page table as a logical concatenation.
+//! The swarm's view of the shared [`ContextBus`]: publish every kept agent's cache and attach the
+//! concatenation to one reader, with the near/far aperture.
 //!
-//! NoPE makes the bus a page-table edit: the agent's rows carry no position, and the reader's
-//! attention derives `d = pos - p` from the logical page they land on. Agents must be page
-//! aligned: a partial last page cannot be masked and would be attended as real keys, so
-//! [`publish`] rejects an agent cache that is not a whole number of pages.
-//!
-//! The aperture decides which tables receive the bus:
-//! - `Near` maps the 8 full-attention slots and the part of the 40-slot sliding-window table the
-//!   reader's first query can see (the last `SWA_PAGES - 1` bus pages), so every one of the 48
-//!   layer executions sees the bus while it is inside the reader's first 1024 logical positions.
-//! - `Far` maps the 8 full-attention slots only; the reader prefills with `swa_min_kpos = 32 *
-//!   pages`, so the sliding-window slots never read it (content-only bus at all real distances).
-//!
-//! Every logical page in the reader's read range must be mapped: an `INVALID` entry is an
-//! out-of-bounds GPU address, not a wrong answer. [`assert_bus_dense`] is the admission check and
-//! must run *before* the reader's first forward.
+//! `Near` also maps the last `SWA_PAGES-1` bus pages into the reader's sliding-window table, so all
+//! 48 layer executions see the bus while it is inside the reader's first 1024 logical positions.
+//! `Far` leaves it to the 8 full-attention slots (content-only: the sliding-window slots never read
+//! it), which is what a peer attaches at a turn boundary. `Copy` maps the same rows through a private
+//! copy instead of a shared page (the `share ≡ copy` gate).
 
+use crate::context_bus::{Attachment, BusError, ContextBus, Needle, PublishMode};
 use crate::engine::Engine;
 use crate::paged::{KV_BLK, SWA_PAGES};
 
@@ -34,124 +26,149 @@ impl Aperture {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Publish {
-    /// refcounted page sharing: one table entry per (page, reader), no copy (`PageTable::share_page`)
+    /// refcounted page sharing: one table entry per (page, reader), no copy
     Share,
-    /// copy the rows into a page the reader allocated itself (the `share ≡ copy` gate)
+    /// copy the rows into private pages (the `share ≡ copy` gate)
     Copy,
 }
 
-/// One published logical page: (kind, logical page in the reader, pid mapped there). `release` undoes it.
-pub type PageRef = (usize, usize, u32);
+/// One published agent: `(stream, n_past)` in bus order, `n_past` a whole number of pages.
+pub type Source = (usize, usize);
 
-/// Which agent (and which of its logical pages) supplies a bus logical page.
-#[derive(Clone, Copy, Debug)]
-pub struct Source { pub stream: usize, pub local_page: usize, pub n_pages: usize }
+/// What the reader actually sees on the bus. `Real` is the measured channel; the rest are controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusLayout {
+    /// the agents' own K/V rows
+    Real,
+    /// zero-filled pages of the same length (content-free, same page count and layout)
+    Zero,
+    /// real rows, logical pages reversed within every entry (a permutation with no new content)
+    Shuffle,
+    /// only the first page of the first agent is real; the rest are zero (notification-only hint)
+    Header,
+}
 
+impl BusLayout {
+    pub fn parse(s: &str) -> Option<BusLayout> {
+        match s.to_ascii_lowercase().as_str() {
+            "real" => Some(BusLayout::Real),
+            "zero" => Some(BusLayout::Zero),
+            "shuffle" => Some(BusLayout::Shuffle),
+            "header" => Some(BusLayout::Header),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self { BusLayout::Real => "real", BusLayout::Zero => "zero", BusLayout::Shuffle => "shuffle", BusLayout::Header => "header" }
+    }
+}
+
+/// An attached bus. Dropping it without [`Mounted::release`] leaks pins (the test harness asserts
+/// the live-page count, which is the point).
 pub struct Mounted {
     pub reader: usize,
     pub pages: usize,
-    pub sources: Vec<Source>,
-    pub refs: Vec<PageRef>,
     pub aperture: Aperture,
+    pub bus: ContextBus,
+    pub needles: Vec<Needle>,
+    pub atts: Vec<Attachment>,
 }
 
 impl Mounted {
-    pub fn release(self, eng: &Engine) { release(eng, self.reader, &self.refs); }
-}
-
-fn table(p: &crate::paged::PagedKv, seq: usize, kind: usize) -> &crate::paged::PageTable {
-    if kind == 0 { &p.seqs[seq].swa } else { &p.seqs[seq].full }
-}
-
-/// The source pid for logical page `page` of `src`, asserting it is exactly that page.
-fn src_pid(eng: &Engine, src: usize, kind: usize, page: usize, what: &str) -> u32 {
-    let pg = eng.paged.borrow();
-    let p = pg.as_ref().expect("swarm bus requires paged KV");
-    let tab = table(p, src, kind);
-    let idx = tab.index_of(page);
-    assert_eq!(tab.page_of[idx], page as i64,
-        "swarm {what}: stream {src} kind {kind} page {page} is not mapped (agent cache not page aligned?)");
-    tab.entries[idx]
-}
-
-/// Map one logical page of `src` at logical page `dst_page` of `dst` and return the pid.
-fn map_one(eng: &Engine, src: usize, dst: usize, kind: usize, src_page: usize, dst_page: usize, mode: Publish) -> u32 {
-    let pid = src_pid(eng, src, kind, src_page, "publish");
-    match mode {
-        Publish::Share => {
-            eng.paged.borrow_mut().as_mut().unwrap().share_page(dst, kind, dst_page, pid);
-            pid
-        }
-        Publish::Copy => {
-            let dpid = eng.alloc_page_at(dst, kind, dst_page);
-            eng.copy_page_rows(kind, pid, dpid);
-            dpid
-        }
+    pub fn release(mut self, eng: &Engine) {
+        for att in &self.atts { self.bus.detach(eng, att); }
+        for &n in &self.needles { let _ = self.bus.release(eng, n); }
+        self.atts.clear();
+        self.needles.clear();
     }
 }
 
 /// Publish `agents` (in bus order, with `gain` copies each) into `reader` at logical pages starting
-/// at 0. `agents` is `(stream, n_past)`; every cache must be a whole number of pages.
-pub fn publish(eng: &Engine, agents: &[(usize, usize)], reader: usize, gain: usize, aperture: Aperture, mode: Publish) -> Mounted {
+/// at 0. Every cache must be a whole number of pages and dense.
+pub fn publish(eng: &Engine, agents: &[Source], reader: usize, gain: usize, aperture: Aperture, mode: Publish) -> Mounted {
+    publish_layout(eng, agents, reader, gain, aperture, mode, BusLayout::Real)
+}
+
+pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usize, aperture: Aperture,
+                      mode: Publish, layout: BusLayout) -> Mounted {
     eng.assert_nope("swarm bus");
     assert!(gain >= 1, "bus gain must be >= 1");
-    let mut sources = Vec::new();
-    let mut bases: Vec<usize> = Vec::new();
-    let mut full_refs: Vec<PageRef> = Vec::new();
+    let mut bus = ContextBus::new();
+    let mut needles = Vec::new();
+    let mut atts = Vec::new();
     let mut page = 0usize;
-    for &(src, n_past) in agents {
+    let pmode = match mode { Publish::Share => PublishMode::Pin, Publish::Copy => PublishMode::Copy };
+    for (i, &(src, n_past)) in agents.iter().enumerate() {
         assert_eq!(n_past % KV_BLK, 0, "agent cache of {n_past} tokens is not page aligned");
         let np = n_past / KV_BLK;
-        // the source's whole cache must be dense before anything is mapped
-        {
-            let pg = eng.paged.borrow();
-            let p = pg.as_ref().expect("swarm bus requires paged KV");
-            for lp in 0..np {
-                let idx = p.seqs[src].full.index_of(lp);
-                assert_eq!(p.seqs[src].full.page_of[idx], lp as i64,
-                    "agent {src} has a full-attention hole at page {lp}");
+        let real = bus.publish_mode(eng, src, 0..n_past, &format!("agent-{i}"), "", 0, pmode)
+            .unwrap_or_else(|e| panic!("swarm bus publish: {e}"));
+        needles.push(real);
+        let at = page * KV_BLK;
+        let att = match layout {
+            BusLayout::Real => bus.attach(eng, reader, real, at, gain, i as u64),
+            BusLayout::Shuffle => {
+                let order: Vec<usize> = (0..np).rev().collect();
+                bus.attach_ordered(eng, reader, real, at, gain, i as u64, Some(&order))
             }
-        }
-        for _ in 0..gain {
-            for lp in 0..np {
-                let pid = map_one(eng, src, reader, 1, lp, page + lp, mode);
-                full_refs.push((1, page + lp, pid));
+            BusLayout::Zero | BusLayout::Header => {
+                let z = bus.publish_mode(eng, src, 0..n_past, &format!("agent-{i}-zero"), "", 0, PublishMode::Zero)
+                    .unwrap_or_else(|e| panic!("swarm bus zero publish: {e}"));
+                needles.push(z);
+                let mut a = bus.attach(eng, reader, z, at, gain, i as u64)
+                    .unwrap_or_else(|e| panic!("swarm bus zero attach: {e}"));
+                if layout == BusLayout::Header && i == 0 {
+                    // overlay only the real first page; every other page stays zero
+                    let pid = bus.get(real).unwrap().header_page;
+                    map_over(eng, &mut a, 0, pid);
+                }
+                Ok(a)
             }
-            bases.push(page);
-            sources.push(Source { stream: src, local_page: 0, n_pages: np });
-            page += np;
-        }
+        }.unwrap_or_else(|e| panic!("swarm bus attach: {e}"));
+        page += np * gain;
+        atts.push(att);
     }
-    let mut refs = full_refs;
     if aperture == Aperture::Near {
         // Only the bus pages the reader's first query can see: the window at pos = 32*pages starts
-        // at page `pages - 32` (SWA_PAGES - 1 = 32). Mapping the older ones would only collide with
-        // the reader's own first page in the 33-entry wrapping table.
+        // at page `pages - 32` (SWA_PAGES - 1 = 32). Mapping older ones would collide with the
+        // reader's own first page in the 33-entry wrapping table.
         let start = page.saturating_sub(SWA_PAGES - 1);
         for lp in start..page {
-            let (s, base) = sources.iter().zip(&bases)
-                .find(|(s, b)| lp >= **b && lp < **b + s.n_pages)
+            let (ai, pid) = atts.iter().enumerate()
+                .find_map(|(ai, a)| {
+                    let base = a.at / KV_BLK;
+                    let g = a.pages / a.gain;
+                    (0..a.gain).find_map(|k| {
+                        let off = lp.checked_sub(base + k * g)?;
+                        (off < g).then(|| {
+                            let pid = a.refs.iter()
+                                .find(|&&(kind, p, _)| kind == 1 && p == base + k * g + off)
+                                .map(|&(_, _, pid)| pid).unwrap();
+                            (ai, pid)
+                        })
+                    })
+                })
                 .expect("bus page has no source");
-            let pid = map_one(eng, s.stream, reader, 0, lp - base, lp, mode);
-            refs.push((0, lp, pid));
+            map_swa(eng, &mut atts[ai], lp, pid);
         }
     }
     eng.sync_stream_tables(reader);
-    Mounted { reader, pages: page, sources, refs, aperture }
+    Mounted { reader, pages: page, aperture, bus, needles, atts }
 }
 
-/// Undo `publish`. A logical page the reader has since reused or retired no longer holds the
-/// published pid (and its reference was already dropped by `prepare`), so it is skipped.
-pub fn release(eng: &Engine, dst: usize, refs: &[PageRef]) {
-    for &(kind, page, pid) in refs {
-        let mut pg = eng.paged.borrow_mut();
-        let p = pg.as_mut().expect("release of a swarm bus without a pool");
-        let tab = if kind == 0 { &mut p.seqs[dst].swa } else { &mut p.seqs[dst].full };
-        if tab.unset(page) == Some(pid) {
-            if kind == 0 { p.swa.pages.release(pid); } else { p.full.pages.release(pid); }
-        }
-    }
-    eng.sync_stream_tables(dst);
+/// Replace the mapping at one logical page with `pid` (header-only control).
+fn map_over(eng: &Engine, att: &mut Attachment, logical: usize, pid: u32) {
+    let mut pg = eng.paged.borrow_mut();
+    let p = pg.as_mut().expect("swarm bus requires paged KV");
+    p.share_page(att.reader, 1, logical, pid);
+    att.refs.push((1usize, logical, pid));
+}
+
+fn map_swa(eng: &Engine, att: &mut Attachment, logical: usize, pid: u32) {
+    let mut pg = eng.paged.borrow_mut();
+    let p = pg.as_mut().expect("swarm bus requires paged KV");
+    p.share_page(att.reader, 0, logical, pid);
+    att.refs.push((0usize, logical, pid));
 }
 
 /// Admission check, before the reader's first forward: every bus full page is dense, and (near)
@@ -199,3 +216,6 @@ pub fn assert_dense(eng: &Engine, seq: usize, pos: usize, min_kpos: usize) -> Re
     }
     Ok(())
 }
+
+/// A readable error for a failed publication, used by the CLI.
+pub fn publish_error(e: BusError) -> String { e.to_string() }

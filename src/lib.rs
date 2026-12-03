@@ -1,3 +1,4 @@
+pub mod context_bus;
 pub mod cpu_decode;
 pub mod cpu_moe;
 pub mod dspark;

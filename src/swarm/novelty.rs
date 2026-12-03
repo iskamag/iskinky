@@ -77,6 +77,114 @@ pub fn select(means: &[Vec<f32>], k: usize) -> Vec<usize> {
     kept
 }
 
+/// How the swarm picks which agents reach the bus. `Fps` is the paper's novelty filter; the rest are
+/// controls for "does novelty predict anything, or only diversity?".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Select { Fps, Random, Last, Mean, Kmeans }
+
+impl Select {
+    pub fn parse(s: &str) -> Option<Select> {
+        match s.to_ascii_lowercase().as_str() {
+            "fps" | "novelty" => Some(Select::Fps),
+            "random" => Some(Select::Random),
+            "last" => Some(Select::Last),
+            "mean" => Some(Select::Mean),
+            "kmeans" => Some(Select::Kmeans),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self { Select::Fps => "fps", Select::Random => "random", Select::Last => "last",
+                     Select::Mean => "mean", Select::Kmeans => "kmeans" }
+    }
+}
+
+fn xorshift(mut x: u64) -> u64 { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x }
+
+/// `select` with an explicit strategy. `last[j]` is agent `j`'s final latent hidden (for `Last`).
+pub fn select_by(means: &[Vec<f32>], last: &[Vec<f32>], k: usize, method: Select, seed: u64) -> Vec<usize> {
+    let n = means.len();
+    assert!(n > 0);
+    if k == 0 || k >= n { return (0..n).collect(); }
+    match method {
+        Select::Fps => select(means, k),
+        Select::Last => {
+            let last: Vec<Vec<f32>> = if last.len() == n { last.to_vec() } else { means.to_vec() };
+            select(&last, k)
+        }
+        Select::Random => {
+            let mut idx: Vec<usize> = (0..n).collect();
+            let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for i in (1..n).rev() {
+                st = xorshift(st);
+                idx.swap(i, (st % (i as u64 + 1)) as usize);
+            }
+            idx.truncate(k);
+            idx.sort_unstable();
+            idx
+        }
+        Select::Mean => {
+            let mu = centroid(means);
+            let mut order: Vec<(usize, f32)> = (0..n)
+                .map(|j| (j, 1.0 - dot(&unitise(&means[j]), &unitise(&mu))))
+                .collect();
+            order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)));
+            order.into_iter().take(k).map(|x| x.0).collect()
+        }
+        Select::Kmeans => kmeans_agents(means, k),
+    }
+}
+
+/// k-means++ seeding on the mean hiddens, one Lloyd round, then the agent closest to each centre.
+pub fn kmeans_agents(means: &[Vec<f32>], k: usize) -> Vec<usize> {
+    let n = means.len();
+    let z: Vec<Vec<f32>> = means.iter().map(|v| unitise(v)).collect();
+    let mut centres: Vec<Vec<f32>> = vec![z[0].clone()];
+    let mut st = 0x1234_5678_9abc_def0u64;
+    while centres.len() < k {
+        st = xorshift(st);
+        let d: Vec<f32> = z.iter().map(|v| 1.0 - centres.iter().map(|c| dot(v, c)).fold(f32::NEG_INFINITY, f32::max)).collect();
+        let sum: f64 = d.iter().map(|&x| x.max(0.0) as f64).sum();
+        let mut pick = 0usize;
+        if sum <= 0.0 {
+            pick = (0..n).find(|&j| !centres.iter().any(|c| *c == z[j])).unwrap_or(0);
+        } else {
+            let mut r = (st >> 11) as f64 / (1u64 << 53) as f64 * sum;
+            for (j, &dj) in d.iter().enumerate() {
+                r -= dj.max(0.0) as f64;
+                if r <= 0.0 { pick = j; break; }
+            }
+        }
+        centres.push(z[pick].clone());
+    }
+    for _ in 0..4 {
+        let mut sums = vec![vec![0f64; z[0].len()]; k];
+        let mut counts = vec![0usize; k];
+        for v in &z {
+            let mut best = (0usize, f32::NEG_INFINITY);
+            for (ci, c) in centres.iter().enumerate() {
+                let d = dot(v, c);
+                if d > best.1 { best = (ci, d); }
+            }
+            counts[best.0] += 1;
+            for (a, &b) in sums[best.0].iter_mut().zip(v) { *a += b as f64; }
+        }
+        for ci in 0..k {
+            if counts[ci] > 0 {
+                centres[ci] = sums[ci].iter().map(|&x| (x / counts[ci] as f64) as f32).collect();
+            }
+        }
+    }
+    let mut kept: Vec<usize> = Vec::with_capacity(k);
+    for c in &centres {
+        let j = (0..n).filter(|j| !kept.contains(j))
+            .max_by(|&a, &b| dot(&z[a], c).partial_cmp(&dot(&z[b], c)).unwrap())
+            .unwrap_or(0);
+        kept.push(j);
+    }
+    kept
+}
+
 /// Mean pairwise cosine distance over `idx` (E4's diversity statistic).
 pub fn diversity(means: &[Vec<f32>], idx: &[usize]) -> f32 {
     if idx.len() < 2 { return 0.0; }
@@ -160,6 +268,23 @@ mod tests {
         let m = pts();
         assert_eq!(select(&m, 0), (0..m.len()).collect::<Vec<_>>());
         assert_eq!(select(&m, 99), (0..m.len()).collect::<Vec<_>>());
+    }
+
+
+    #[test]
+    fn strategies_are_valid_and_deterministic() {
+        let m = pts();
+        let last = m.iter().map(|v| vec![v[1], v[0]]).collect::<Vec<_>>();
+        for method in [Select::Fps, Select::Random, Select::Last, Select::Mean, Select::Kmeans] {
+            let a = select_by(&m, &last, 3, method, 7);
+            let b = select_by(&m, &last, 3, method, 7);
+            assert_eq!(a, b, "{method:?} not deterministic");
+            assert_eq!(a.len(), 3);
+            let mut u = a.clone(); u.sort_unstable(); u.dedup();
+            assert_eq!(u.len(), 3, "{method:?} repeated an agent");
+        }
+        assert_eq!(select_by(&m, &last, 1, Select::Mean, 0).len(), 1);
+        assert_ne!(select_by(&m, &last, 3, Select::Random, 1), select_by(&m, &last, 3, Select::Random, 2));
     }
 
     #[test]

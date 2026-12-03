@@ -118,6 +118,18 @@ impl Engine {
     /// optional per-stream GPU sampling (greedy argmax or GPU top-k/top-p; never pulls full logits
     /// to host). Emitted tokens are written to `TOKS[tok_base(seq) + pos + 1]` and to the compact
     /// trailing slice `read_compact_tokens(items.len())`.
+    /// Batched greedy step that also writes every stream's `fout` (`batch_hidden_slot` after the
+    /// wait). Used by text-mode swarm agents: sampled token + hidden in one dispatch.
+    pub fn step_batch_argmax_hidden(&self, items: &[(usize, usize)]) -> CmdBuf {
+        let greedy = vec![BatchSample::greedy(); items.len()];
+        let cb = self.gpu.cmd();
+        self.encode_step_batch_opts(&cb, items, BatchStepCfg {
+            logits: false, sampling: Some(&greedy), hidden: true, inject: None,
+        });
+        cb.commit();
+        cb
+    }
+
     pub fn step_batch_seqs(&self, items: &[(usize, usize)], logits: bool, sampling: Option<&[BatchSample]>) -> CmdBuf {
         let cb = self.gpu.cmd();
         self.encode_step_batch_seqs(&cb, items, logits, sampling);

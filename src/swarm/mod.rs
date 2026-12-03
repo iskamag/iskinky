@@ -16,11 +16,11 @@ pub mod fit;
 pub mod latent;
 pub mod novelty;
 
-pub use bus::{Aperture, Mounted, Publish};
+pub use bus::{Aperture, BusLayout, Mounted, Publish};
 pub use fit::Wa;
 pub use latent::Inject;
 
-use crate::engine::{Engine, PackedSeg, PrefillOpts};
+use crate::engine::{Engine, PackedSeg};
 use crate::paged::KV_BLK;
 
 /// Everything that parameterizes a swarm, so no shape is baked into the driver.
@@ -36,6 +36,7 @@ pub struct SwarmCfg {
     pub pad_token: u32,
     pub aperture: Aperture,
     pub inject: Inject,
+    pub agent_mode: AgentMode,
     /// novelty keep count, `0` = keep every agent
     pub novelty_k: usize,
     /// page duplication (softmax-mass gain): map each agent's pages `gain` times
@@ -46,7 +47,8 @@ pub struct SwarmCfg {
 impl Default for SwarmCfg {
     fn default() -> Self {
         SwarmCfg { agents: 4, steps: 32, page_align: true, pad_token: 0, aperture: Aperture::Near,
-                   inject: Inject::NormTok, novelty_k: 0, gain: 1, publish: Publish::Share }
+                   inject: Inject::NormTok, agent_mode: AgentMode::Latent, novelty_k: 0, gain: 1,
+                   publish: Publish::Share }
     }
 }
 
@@ -58,8 +60,28 @@ impl SwarmCfg {
     }
 }
 
-/// One agent's latent trajectory: `hidden[t]` is the LM-head input after step `t` (`hidden[0]` is
-/// the prompt's last token), and the per-step next-token diagnostics when `probe` was on.
+/// How agents produce their published context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentMode {
+    /// the paper's latent step (text-mode is the primary arm on this checkpoint)
+    Latent,
+    /// ordinary greedy text CoT: the agent's decoded tokens are part of its published cache
+    Text,
+}
+
+impl AgentMode {
+    pub fn parse(s: &str) -> Option<AgentMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "latent" => Some(AgentMode::Latent),
+            "text" => Some(AgentMode::Text),
+            _ => None,
+        }
+    }
+    pub fn label(&self) -> &'static str { match self { AgentMode::Latent => "latent", AgentMode::Text => "text" } }
+}
+
+/// One agent's trajectory: `hidden[t]` is the LM-head input after step `t` (`hidden[0]` is the
+/// prompt's last token), and the per-step next-token diagnostics when `probe` was on.
 pub struct AgentTrace {
     pub stream: usize,
     pub prompt_len: usize,
@@ -68,6 +90,8 @@ pub struct AgentTrace {
     pub argmax: Vec<u32>,
     pub entropy: Vec<f32>,
     pub probs: Vec<Vec<f32>>,
+    /// decoded text tokens for `AgentMode::Text` (empty for latent agents)
+    pub text: Vec<u32>,
 }
 
 impl AgentTrace {
@@ -184,36 +208,33 @@ pub fn run_latent(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize], wa: 
 
 /// Prefill the reader's own text after the bus and return the next-token argmax.
 pub fn reader_prefill(eng: &Engine, reader: usize, toks: &[u32], p0: usize, min_kpos: usize) -> u32 {
-    eng.reserve(p0 + toks.len() + 2, true);
-    eng.ensure_batch(toks.len().min(eng.chunk));
-    eng.set_tokens_on(reader, p0, toks);
-    let opts = PrefillOpts { skip_full_kv_write: false, skip_swa_kv_write: false, swa_min_kpos: min_kpos };
-    let mut at = 0usize;
-    let mut last = None;
-    while at < toks.len() {
-        let t = (toks.len() - at).min(eng.chunk);
-        let cb = eng.gpu.cmd();
-        eng.encode_prefill_ex(reader, &cb, p0 + at, t, at + t == toks.len(), true, opts);
-        cb.commit();
-        last = Some(cb);
-        at += t;
-    }
-    if let Some(cb) = last { cb.waitUntilCompleted(); }
-    eng.paged_finish_prefill_on(reader);
+    crate::context_bus::prefill_tokens(eng, reader, toks, p0, min_kpos);
     eng.token_at_on(reader, p0 + toks.len())
 }
 
 /// Greedy-decode `n` tokens from `pos`; the returned vector starts with the prefill's own argmax.
 pub fn reader_decode(eng: &Engine, reader: usize, pos: usize, n: usize) -> Vec<u32> {
-    let mut pos = pos;
-    let mut out = vec![eng.token_at_on(reader, pos)];
-    for _ in 1..n {
-        if pos + 1 >= eng.max_ctx { break; }
-        let tok = *out.last().unwrap();
-        eng.set_tokens_on(reader, pos, &[tok]);
-        eng.step_on(reader, pos, true, true).waitUntilCompleted();
-        pos += 1;
-        out.push(eng.token_at_on(reader, pos));
+    crate::context_bus::decode_tokens(eng, reader, pos, n)
+}
+
+/// Run the text-mode swarm: each agent appends ordinary greedy tokens after its prompt, one batched
+/// decode per step, and records its LM-head input for the selection arms. Nothing is injected and
+/// nothing is decoded through the bus: the agent caches ARE the communication.
+pub fn run_text_agents(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize], steps: usize) {
+    let n = traces.len();
+    assert_eq!(n, plens.len());
+    assert!(steps >= 1);
+    // the prefill's own argmax is the first generated token
+    for i in 0..n { traces[i].text.push(eng.token_at_on(i, plens[i])); }
+    for t in 0..steps {
+        for i in 0..n { eng.set_tokens_on(i, plens[i] + t, &[traces[i].text[t]]); }
+        let items: Vec<(usize, usize)> = (0..n).map(|i| (i, plens[i] + t)).collect();
+        eng.step_batch_argmax_hidden(&items).waitUntilCompleted();
+        for i in 0..n {
+            traces[i].hidden.push(eng.batch_hidden_slot(i));
+            if t + 1 < steps {
+                traces[i].text.push(eng.token_at_on(i, plens[i] + t + 1));
+            }
+        }
     }
-    out
 }

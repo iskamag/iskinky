@@ -33,6 +33,19 @@ pub enum SeqState {
     Cancelled,
 }
 
+/// Attach a published peer context at the start of this request's turn. The request prompt must
+/// begin with the peer's notification text; the scheduler inserts the bus pages before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerAttach {
+    pub needle: u64,
+    pub gain: usize,
+    pub marker: u64,
+}
+
+impl PeerAttach {
+    pub fn new(needle: u64, gain: usize, marker: u64) -> PeerAttach { PeerAttach { needle, gain: gain.max(1), marker } }
+}
+
 #[derive(Clone, Debug)]
 pub struct ServeReq {
     pub prompt: Vec<u32>,
@@ -40,11 +53,13 @@ pub struct ServeReq {
     pub sample: BatchSample,
     pub seed: u64,
     pub eos: Option<u32>,
+    /// optional peer context attached at position 0 (v0: the reader's turn boundary)
+    pub bus: Option<PeerAttach>,
 }
 
 impl ServeReq {
     pub fn greedy(prompt: Vec<u32>, max_new: usize, eos: Option<u32>) -> ServeReq {
-        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos }
+        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, bus: None }
     }
 }
 
