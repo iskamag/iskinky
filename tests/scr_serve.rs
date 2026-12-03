@@ -12,6 +12,24 @@ fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
+/// one full-attention K/V row of `seq` at `pos`, as raw bytes
+fn row_bytes(eng: &Engine, seq: usize, slot: usize, pos: usize) -> Vec<u8> {
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().expect("paged pool");
+    let (swa, i) = eng.slot_kind[slot];
+    assert!(!swa, "row_bytes is for full-attention slots");
+    let pid = p.seqs[seq].full.entry(pos / inkling::paged::KV_BLK);
+    assert_ne!(pid, u32::MAX, "stream {seq} has no page for {pos}");
+    let mut v = Vec::new();
+    for which in 0..2 {
+        for g in 0..inkling::engine::NKV {
+            let e = inkling::paged::row_elems(p.full.n_pages, pid, i, which, g, pos % inkling::paged::KV_BLK);
+            v.extend(p.full.buf.read_range::<u8>(e * p.full.kvb, inkling::engine::HD * p.full.kvb));
+        }
+    }
+    v
+}
+
 fn engine(streams: usize, ctx: usize) -> Engine {
     Engine::load_with_opts(&model(), LoadOpts {
         max_ctx: ctx, streams, page_budget: Some(PageBudget::from_env()), ..Default::default()
@@ -131,9 +149,72 @@ fn repair_width_sweep() {
         let agree = out.tokens.iter().zip(&base[i]).take_while(|(a, b)| a == b).count();
         println!("[scr_serve] {edit:4} {w:4} {reused:6} {replayed:8}  {agree}/{}", out.tokens.len());
         assert!(reused >= 32, "arm {i}: nothing reused");
-        // a 3-token repair only fixes the conv seam; an unaligned edit needs the wider window
-        if w >= 16 {
+        // a 3-token repair only fixes the conv seam; the page-granular seam needs 2 pages
+        if w >= 2 * inkling::paged::KV_BLK {
             assert_eq!(agree, out.tokens.len(), "arm {i} (edit {edit}, W {w}): continuation diverged");
         }
     }
+}
+
+/// The rows SCR *recomputes* for a mid-context edit, compared against a full prefill of the same
+/// tokens. This is the check `scr_reloc` does not do: it only compares rows outside the edit.
+#[test]
+#[ignore]
+fn mid_context_recompute_matches_a_full_prefill() {
+    use inkling::scr::ScrConfig;
+    let eng = engine(2, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    // a long head puts the edit deep in the context: the 3-token warm-up cannot cover its window
+    let head: Vec<u32> = (0..200).map(|i| 40_000 + i).collect();
+    // raw ids so the two middles are the same length whatever the tokenizer does
+    let old_mid: Vec<u32> = (0..64).map(|i| 20_000 + i).collect();
+    let new_mid: Vec<u32> = (0..64).map(|i| 30_000 + i).collect();
+    let mut suffix = Vec::new();
+    let para = tk.encode("classical symphony orchestration and counterpoint in four movements ", true);
+    while suffix.len() < 1600 { suffix.extend_from_slice(&para); }
+    // same total length on both sides, whatever the tokenizers made of the middles
+    assert_eq!(old_mid.len(), new_mid.len(), "pick middles of equal token length");
+    let target = 1400usize;
+    let tail_len = target - head.len() - old_mid.len();
+    let mut old_toks = head.clone();
+    old_toks.extend_from_slice(&old_mid);
+    old_toks.extend_from_slice(&suffix[..tail_len]);
+    let mut new_toks = head.clone();
+    new_toks.extend_from_slice(&new_mid);
+    new_toks.extend_from_slice(&suffix[..tail_len]);
+    let edit_lo = head.len();
+    let edit_hi = edit_lo + new_mid.len();
+    assert_eq!(old_toks.len(), new_toks.len());
+    assert!(edit_hi + inkling::engine::EXT < new_toks.len(), "the edit must sit outside the trailing window");
+    println!("[scr_serve] mid edit: {} tok, edit [{edit_lo}..{edit_hi}), window {}, trailing window starts at {}",
+             new_toks.len(), inkling::engine::EXT, new_toks.len() - inkling::engine::EXT);
+
+    // reference: the same tokens, prefilled from scratch on another stream
+    inkling::shared_kv::prefill_stream(&eng, 1, &new_toks, 0, 0);
+    let ref_lg = eng.logits().to_vec();
+
+    // SCR: prefill the old sequence, then apply the edit
+    inkling::shared_kv::prefill_stream(&eng, 0, &old_toks, 0, 0);
+    let st = eng.scr_apply(0, &old_toks, &new_toks, ScrConfig { repair_w: 2 * inkling::paged::KV_BLK, ..Default::default() });
+    let scr_lg = eng.logits().to_vec();
+
+    // compare every full-attention row inside the recomputed range against the reference stream
+    let full_slots: Vec<usize> = (0..eng.slot_kind.len()).filter(|&s| !eng.slot_kind[s].0).collect();
+    let mut differ = 0usize;
+    let mut total = 0usize;
+    let mut first_diff = None;
+    for pos in edit_lo..edit_hi {
+        for &slot in &full_slots {
+            total += 1;
+            if row_bytes(&eng, 0, slot, pos) != row_bytes(&eng, 1, slot, pos) {
+                differ += 1;
+                if first_diff.is_none() { first_diff = Some((slot, pos)); }
+            }
+        }
+    }
+    let max_abs = ref_lg.iter().zip(&scr_lg).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    println!("[scr_serve] recomputed rows differing from a full prefill: {differ}/{total} (first at {first_diff:?}); end logits max |d| {max_abs:e}; prefilled {}/{}",
+             st.prefilled_tokens, new_toks.len());
+    assert!(st.prefilled_tokens < 400, "SCR recomputed the whole sequence ({} tok), not an edit", st.prefilled_tokens);
+    assert!(differ == 0, "SCR's recomputed mid-context rows do not match a full prefill: {differ}/{total}");
 }

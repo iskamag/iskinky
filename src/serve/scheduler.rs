@@ -268,9 +268,12 @@ impl<'a> PagedBatchEngine<'a> {
             stats: ServeStats::default(),
             shared: SharedKv::new(),
             scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig {
-                // placements are page-granular, so a 3-token conv repair is not enough after an
-                // unaligned edit: 16 tokens keeps the continuation identical to a re-prefill
-                repair_w: 16,
+                // Placement and relocation are page-granular: the seam can land anywhere inside a
+                // 32-token page, so repair the rest of that page plus the next one (2 pages).
+                repair_w: 2 * KV_BLK,
+                // a mid-context edit replays its prefix so the recomputed rows are exact; the
+                // trailing window still uses the bounded `EXT` replay
+                swa_replay: usize::MAX,
                 ..Default::default()
             }),
         }
