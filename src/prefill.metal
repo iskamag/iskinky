@@ -248,7 +248,7 @@ kernel void k_moe_gemm(device const uchar * W [[buffer(0)]], device float * A [[
 }
 
 // ---- top-k per token (grid T, 32 threads) -> sel[t][16] = ids (as float) + weights
-struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };
+struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint topk, pad1, pad2; };
 kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], constant TopkBArgs & a [[buffer(5)]],
                      uint t [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
     device const float * lg = A + a.logits_off + t * NEXP;
@@ -256,7 +256,8 @@ kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[b
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
     float wsum = 0, myw = 0; int myid = 0;
-    for (int k = 0; k < TOPK; k++) {
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+    for (uint k = 0; k < nk; k++) {
         float bv = sel[0]; int bi = 0;
         for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
         const float mv = simd_max(bv);
@@ -266,23 +267,24 @@ kernel void k_topk_b(device const uchar * PB [[buffer(1)]], device float * A [[b
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
-    if (lane < TOPK) {
+    if (lane < nk) {
         A[a.sel_off + t * 16 + lane] = (float) myid;
         A[a.sel_off + t * 16 + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
     }
 }
 
 // ---- routing: counting sort of (token, slot) assignments by expert + 32-row tile list. 1 TG x 1024 threads.
-struct RouteArgs { uint sel_off, T, perm_off, inv_off, tiles_off, ntiles_off, tile, pad1; };
+struct RouteArgs { uint sel_off, T, perm_off, inv_off, tiles_off, ntiles_off, tile, topk; };
 kernel void k_moe_route(device float * A [[buffer(2)]], constant RouteArgs & a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint cnt[NEXP];
     threadgroup uint off[NEXP], toff[NEXP];
     threadgroup atomic_uint fill[NEXP];
     if (tid < NEXP) { atomic_store_explicit(&cnt[tid], 0, memory_order_relaxed); atomic_store_explicit(&fill[tid], 0, memory_order_relaxed); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = a.T * TOPK;
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+    const uint n = a.T * nk;
     for (uint i = tid; i < n; i += 1024) {
-        const uint e = (uint) A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
+        const uint e = (uint) A[a.sel_off + (i / nk) * 16 + (i % nk)];
         atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -299,7 +301,7 @@ kernel void k_moe_route(device float * A [[buffer(2)]], constant RouteArgs & a [
     device uint * inv = (device uint *) (A + a.inv_off);
     device uint * tiles = (device uint *) (A + a.tiles_off);
     for (uint i = tid; i < n; i += 1024) {
-        const uint t = i / TOPK, k = i % TOPK;
+        const uint t = i / nk, k = i % nk;
         const uint e = (uint) A[a.sel_off + t * 16 + k];
         const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, memory_order_relaxed);
         perm[slot] = t;
@@ -314,7 +316,7 @@ kernel void k_moe_route(device float * A [[buffer(2)]], constant RouteArgs & a [
     }
 }
 
-struct MoeCombArgs { uint yd_off, inv_off, sel_off, out_off; };
+struct MoeCombArgs { uint yd_off, inv_off, sel_off, out_off, topk; };
 // ---- routing for the fp16 path: counting sort of (token, slot) assignments by expert, per-assignment routing weights,
 // and tile lists in two classes: class 0 = 8-simdgroup tiles (65..128 tokens), class 1 = 4-simdgroup tiles (1..64 tokens).
 // An expert with c tokens gets c/128 full tiles and one tile for the remainder (simdgroups without tokens idle in the kernel).
@@ -371,25 +373,27 @@ kernel void k_moe_route3(device float * A [[buffer(2)]], constant Route3Args & a
 }
 
 // ---- expert sum per token for the fp16 path (routing weights are already folded into the activations):
-// y[t][c] = sum_k ydh[inv[t*8+k]][c], ydh half. grid (T, ceil(E/1024)), 256 threads x 4 columns
+// y[t][c] = sum_k ydh[inv[t*nk+k]][c], ydh half. grid (T, ceil(E/1024)), 256 threads x 4 columns
 kernel void k_moe_comb_h(device float * A [[buffer(2)]], constant MoeCombArgs & a [[buffer(5)]],
                          uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint t = tgp.x, c = (tgp.y * 256 + tid) * 4;
     if (c >= E) return;
-    device const uint * inv = (device const uint *) (A + a.inv_off) + t * TOPK;
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+    device const uint * inv = (device const uint *) (A + a.inv_off) + t * nk;
     device const half * yd = (device const half *) (A + a.yd_off);
     float4 y = 0;
-    for (int k = 0; k < TOPK; k++) y += float4(*(device const half4 *) (yd + (ulong) inv[k] * E + c));
+    for (uint k = 0; k < nk; k++) y += float4(*(device const half4 *) (yd + (ulong) inv[k] * E + c));
     *(device float4 *) (A + a.out_off + t * E + c) = y;
 }
 
-// ---- weighted expert sum per token: y[t][c] = sum_k w[t][k] * yd[inv[t*8+k]][c]. grid (E/256, T), 256 threads
+// ---- weighted expert sum per token: y[t][c] = sum_k w[t][k] * yd[inv[t*nk+k]][c]. grid (E/256, T), 256 threads
 kernel void k_moe_comb_b(device float * A [[buffer(2)]], constant MoeCombArgs & a [[buffer(5)]],
                          uint2 tgp [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
     const uint t = tgp.y, c = tgp.x * 256 + tid;
     device const uint * inv = (device const uint *) (A + a.inv_off);
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
     float y = 0;
-    for (int k = 0; k < TOPK; k++) y += A[a.sel_off + t * 16 + TOPK + k] * A[a.yd_off + inv[t * TOPK + k] * E + c];
+    for (uint k = 0; k < nk; k++) y += A[a.sel_off + t * 16 + TOPK + k] * A[a.yd_off + inv[t * nk + k] * E + c];
     A[a.out_off + t * E + c] = y;
 }
 

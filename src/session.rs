@@ -75,10 +75,14 @@ impl<'a> Session<'a> {
         let mut p0 = self.n_past;
         let mut last: Option<CmdBuf> = None;
         let dspark_on = self.eng.dspark_enabled();
+        let tail = self.eng.pf_tail_tokens();
         while p0 < end {
             let t = (end - p0).min(self.eng.chunk);
             let cb = self.eng.gpu.cmd();
+            let cheap = self.eng.pf_fast.get() && (end - (p0 + t)) >= tail;
+            self.eng.pf_cheat.set(cheap);
             self.eng.encode_prefill_on(self.stream, &cb, p0, t, p0 + t == end, true);
+            self.eng.pf_cheat.set(false);
             cb.commit();
             if dspark_on {
                 cb.waitUntilCompleted();

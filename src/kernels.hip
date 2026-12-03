@@ -519,14 +519,14 @@ struct MoeGemmArgs {
 
 
 
-struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint pad0, pad1, pad2; };
+struct TopkBArgs { uint logits_off, bias_off, sel_off, T; float wscale; uint topk, pad1, pad2; };
 
 
 
-struct RouteArgs { uint sel_off, T, perm_off, inv_off, tiles_off, ntiles_off, tile, pad1; };
+struct RouteArgs { uint sel_off, T, perm_off, inv_off, tiles_off, ntiles_off, tile, topk; };
 
 
-struct MoeCombArgs { uint yd_off, inv_off, sel_off, out_off; };
+struct MoeCombArgs { uint yd_off, inv_off, sel_off, out_off, topk; };
 
 
 
@@ -1114,7 +1114,8 @@ __device__ __forceinline__ void k_topk_b_impl(const uchar * PB, float * A, TopkB
     float pr[4], sel[4];
     for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
     float wsum = 0, myw = 0; int myid = 0;
-    for (int k = 0; k < TOPK; k++) {
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+    for (uint k = 0; k < nk; k++) {
         float bv = sel[0]; int bi = 0;
         for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
         const float mv = simd_max(bv);
@@ -1124,7 +1125,7 @@ __device__ __forceinline__ void k_topk_b_impl(const uchar * PB, float * A, TopkB
         if (lane == (ushort) k) { myid = win; myw = pw; }
         wsum += pw;
     }
-    if (lane < TOPK) {
+    if (lane < nk) {
         A[a.sel_off + t * 16 + lane] = (float) myid;
         A[a.sel_off + t * 16 + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
     }
@@ -1135,9 +1136,10 @@ __device__ __forceinline__ void k_moe_route_impl(float * A, RouteArgs & a, ushor
     __shared__ atomic_uint fill[NEXP];
     if (tid < NEXP) { atomic_store_explicit(&cnt[tid], 0, 0); atomic_store_explicit(&fill[tid], 0, 0); }
     threadgroup_barrier(0);
-    const uint n = a.T * TOPK;
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+    const uint n = a.T * nk;
     for (uint i = tid; i < n; i += 1024) {
-        const uint e = (uint) A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
+        const uint e = (uint) A[a.sel_off + (i / nk) * 16 + (i % nk)];
         atomic_fetch_add_explicit(&cnt[e], 1, 0);
     }
     threadgroup_barrier(0);
@@ -1154,7 +1156,7 @@ __device__ __forceinline__ void k_moe_route_impl(float * A, RouteArgs & a, ushor
      uint * inv = ( uint *) (A + a.inv_off);
      uint * tiles = ( uint *) (A + a.tiles_off);
     for (uint i = tid; i < n; i += 1024) {
-        const uint t = i / TOPK, k = i % TOPK;
+        const uint t = i / nk, k = i % nk;
         const uint e = (uint) A[a.sel_off + t * 16 + k];
         const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, 0);
         perm[slot] = t;
@@ -1219,17 +1221,19 @@ __device__ __forceinline__ void k_moe_route3_impl(float * A, Route3Args & a, ush
 __device__ __forceinline__ void k_moe_comb_h_impl(float * A, MoeCombArgs & a, v2u tgp, ushort tid) {
     const uint t = tgp.x, c = (tgp.y * 256 + tid) * 4;
     if (c >= E) return;
-     const uint * inv = ( const uint *) (A + a.inv_off) + t * TOPK;
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
+     const uint * inv = ( const uint *) (A + a.inv_off) + t * nk;
      const h16 * yd = ( const h16 *) (A + a.yd_off);
     v4f y = 0;
-    for (int k = 0; k < TOPK; k++) y += mk_v4f(*( const v4h *) (yd + (ulong) inv[k] * E + c));
+    for (uint k = 0; k < nk; k++) y += mk_v4f(*( const v4h *) (yd + (ulong) inv[k] * E + c));
     *( v4f *) (A + a.out_off + t * E + c) = y;
 }
 __device__ __forceinline__ void k_moe_comb_b_impl(float * A, MoeCombArgs & a, v2u tgp, ushort tid) {
     const uint t = tgp.y, c = tgp.x * 256 + tid;
      const uint * inv = ( const uint *) (A + a.inv_off);
+    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
     float y = 0;
-    for (int k = 0; k < TOPK; k++) y += A[a.sel_off + t * 16 + TOPK + k] * A[a.yd_off + inv[t * TOPK + k] * E + c];
+    for (uint k = 0; k < nk; k++) y += A[a.sel_off + t * 16 + TOPK + k] * A[a.yd_off + inv[t * nk + k] * E + c];
     A[a.out_off + t * E + c] = y;
 }
 __device__ __forceinline__ void k_postconv_b_impl(const uchar * PB, float * A, float * CS, ConvBArgs & a, v2u tgp, ushort tid) {

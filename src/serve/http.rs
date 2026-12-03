@@ -29,6 +29,7 @@ pub struct ServeHttpCfg {
     pub base_seed: u64,
     pub prefix_sharing: bool,
     pub chunk_reuse: bool,
+    pub chunk_swa_replay: usize,
     pub host_cache_mib: usize,
     pub ikv_paths: Vec<String>,
     pub cpu_offload: bool,
@@ -93,9 +94,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         pg.as_ref().map(|p| p.full.n_pages * KV_BLK).unwrap_or(eng.max_ctx)
     };
     eprintln!(
-        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv8={}, kv4={}, loop_cd={}, prefix_sharing={}, chunk_reuse={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
-        cfg.model_id, cfg.max_batch, eng.max_ctx, eng.kv8, eng.kv4, eng.loop_cd.get(),
-        cfg.prefix_sharing, cfg.chunk_reuse, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
+        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv8={}, kv4={}, loop_cd={}, prefill_fast={}, prefix_sharing={}, chunk_reuse={}, swa_replay={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
+        cfg.model_id, cfg.max_batch, eng.max_ctx, eng.kv8, eng.kv4, eng.loop_cd.get(), eng.prefill_fast(),
+        cfg.prefix_sharing, cfg.chunk_reuse, cfg.chunk_swa_replay, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
     );
 
     let shared = Arc::new((
@@ -134,6 +135,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
         .with_prefix_sharing(cfg.prefix_sharing)
         .with_chunk_reuse(cfg.chunk_reuse)
+        .with_chunk_swa_replay(cfg.chunk_swa_replay)
         .with_host_cache_mib(cfg.host_cache_mib)
         .with_cpu_offload(cfg.cpu_offload, 256)
         .with_spec(cfg.spec);
