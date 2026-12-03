@@ -45,19 +45,6 @@ Files: `src/engine/verify.rs` (`verify_batch_multi` tail block, `contrast_logits
 `src/engine/decode.rs` (`contrast_logits`, `kv_row_bak`), `src/engine/prefill.rs`
 (`prefill_contrast`, as the copy-in/out reference).
 
-## 2. Whole-suite runs die with `HIP error in k_embed: invalid device function (98)`
-
-Running a full suite binary (e.g. plain `tools/inkdev.sh test serve_e2e` or `disk_tier_e2e`) loads
-several 14 GiB engines in one process; the 2nd or 3rd engine fails on its first kernel launch.
-Every test passes in its own process (the suite headers already say "1 engine per test").
-
-Options:
-- Find the lifetime bug (the `dlopen` handle in `src/hip.rs::Gpu` is never closed; the fp16 and kv8
-  `.so`s export identical symbols and `dlsym` may resolve across the `RTLD_GLOBAL` scope; function
-  handles are cached per `Gpu`). Reproduce with two engines in one process, second using the other
-  `.so`.
-- Or make `tools/inkdev.sh test <suite>` run each test in its own process (enumerate via `--list`),
-  which matches the documented usage.
 
 ## 4. Audit remaining `--loop-cd 1e-30` identity assertions
 

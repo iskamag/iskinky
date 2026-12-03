@@ -24,9 +24,11 @@ fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
+/// Defaults to the `.qualia` of *this* checkout (not the one at `/w/erisinky`), so a worktree
+/// build reads its own `ref/` and two checkouts do not share a cartridge file.
 fn qualia_path() -> String {
     std::env::var("INK_QUALIA")
-        .unwrap_or_else(|_| "/w/erisinky/ref/mechinterp-weightspace/inkling-full-sauce.qualia".into())
+        .unwrap_or_else(|_| format!("{}/ref/mechinterp-weightspace/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR")))
 }
 
 fn dspark_path() -> String {

@@ -328,7 +328,6 @@ extern "C" {
     fn dlerror() -> *const c_char;
 }
 const RTLD_NOW: c_int = 2;
-const RTLD_GLOBAL: c_int = 0x100;
 
 impl Gpu {
     /// `src` (the Metal library text) is ignored on ROCm: kernels come pre-compiled from build.rs,
@@ -355,7 +354,11 @@ impl Gpu {
                         `cargo build` (build.rs produces both .so's) or point INK_KERNELS at a kv8 build");
             }
             let c = CString::new(path.clone()).unwrap();
-            let lib = dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL);
+            // RTLD_LOCAL (the default): the fp16 and -DKV8 libraries export the same kernel names and
+            // HIP's fatbin registration symbols are global, so a RTLD_GLOBAL second load binds its
+            // static constructors to the first library's segments and its own code objects stay
+            // unregistered ("invalid device function"). Every lookup goes through the handle.
+            let lib = dlopen(c.as_ptr(), RTLD_NOW);
             if lib.is_null() {
                 let e = dlerror();
                 let msg = if e.is_null() { "unknown".into() } else { std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() };

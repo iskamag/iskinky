@@ -201,7 +201,8 @@ fn dense_disk_is_bit_identical() {
         return;
     }
     let dir = std::env::temp_dir();
-    let tag = if std::env::var("INK_KV8").is_ok() { "kv8" } else { "fp16" };
+    // per-process names: two checkouts (or a rerun) must not share the parent's dump files
+    let tag = format!("{}-{}", if std::env::var("INK_KV8").is_ok() { "kv8" } else { "fp16" }, std::process::id());
     case(1024, 700, 96, &format!("{}/dense-disk-1024-{tag}.bin", dir.to_str().unwrap()));
     // a prompt that fits entirely before the tier is entered: everything is spilled at `TIER_MIN`
     case(1088, 512, 96, &format!("{}/dense-disk-1088-{tag}.bin", dir.to_str().unwrap()));

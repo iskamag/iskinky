@@ -59,7 +59,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     let src_file = std::fs::read_to_string("src/kv4.rs").expect("read src/kv4.rs");
     // Take a ~650-token chunk of real Rust code so it sits cleanly inside a ~1900-token prompt.
     let doc_text: String = src_file.chars().take(2400).collect();
-    let ikv_path = std::env::temp_dir().join("inkling_test_kv4_cartridge.ikv");
+    let ikv_path = std::env::temp_dir().join(format!("inkling_test_kv4_cartridge_{}.ikv", std::process::id()));
     let hdr = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs", PackOpts::default(), &ikv_path)
         .expect("pack_ikv");
     let hdr2 = inspect_ikv(&ikv_path).expect("inspect_ikv");
@@ -185,7 +185,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Part 1c: Pos-0 `.ikv` (`bos_sink=0`, < 1024 tok) with SWA tail seam -> 100% BIT-EXACT reload=0!
     {
-        let ikv0_path = std::env::temp_dir().join("inkling_test_kv4_pos0_seam.ikv");
+        let ikv0_path = std::env::temp_dir().join(format!("inkling_test_kv4_pos0_seam_{}.ikv", std::process::id()));
         let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs#pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path).expect("pack_ikv bos_sink=0");
         assert_eq!(hdr0.bos_stripped, 0);
         assert!(hdr0.has_seam());
@@ -222,7 +222,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     //          + short question -> skips ALL >1024 tokens (zero 1024-tok SWA replay)!
     {
         let big_text: String = src_file.chars().take(4200).collect();
-        let ikv_big = std::env::temp_dir().join("inkling_test_kv4_big_seam.ikv");
+        let ikv_big = std::env::temp_dir().join(format!("inkling_test_kv4_big_seam_{}.ikv", std::process::id()));
         let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kv4.rs#x2", PackOpts::default(), &ikv_big).expect("pack big ikv");
         assert!(hdr_big.n_tokens > 1024, "expected >1024 tok big cartridge, got {}", hdr_big.n_tokens);
         assert_eq!(hdr_big.n_swa_pages, 32, "trailing SWA seam must cap at 32 pages (1024 tok)");
