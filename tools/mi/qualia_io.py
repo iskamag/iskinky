@@ -528,6 +528,9 @@ class QualiaFile:
         for p in self.pbs:
             out += struct.pack("<BBBBIf", int(p.kind), p.layer, int(p.op), 0, p.idx, p.value)
         for g in self.gates:
+            err = gate_params_error(g)
+            if err is not None:
+                raise QualiaError(f"cannot encode GATE record: {err}")
             n = len(g.params.exps) if isinstance(g.params, RouteSoftParams) else 0
             out += struct.pack("<BBBBIHH", int(g.kind), int(g.combine), g.exec, 0, n, g.flags, 0)
             if isinstance(g.params, RouteSoftParams):
@@ -591,13 +594,9 @@ class QualiaFile:
         for g in self.gates:
             if g.exec >= N_EXEC:
                 raise QualiaError(f"gate exec {g.exec} >= {N_EXEC}")
-            if isinstance(g.params, RouteSoftParams):
-                if any(e >= N_EXPERTS for e, _, _ in g.params.exps):
-                    raise QualiaError(f"RouteSoft expert id >= {N_EXPERTS}")
-            if isinstance(g.params, ProbeParams):
-                expect = 64 if g.kind == GateKind.CTRL_PROBE else QUALIA_E
-                if len(g.params.w) != expect:
-                    raise QualiaError(f"{g.kind.name} dim {len(g.params.w)} != {expect}")
+            err = gate_params_error(g)
+            if err is not None:
+                raise QualiaError(err)
         if strict:
             self._validate_strict()
 
@@ -686,6 +685,27 @@ def _valid_meta(meta: str) -> bool:
         return False
 
 
+def gate_params_error(g: Gate) -> str | None:
+    """Payload/kind mismatch in a `GATE` record (the format keys the payload on `kind`)."""
+    kind, params = g.kind, g.params
+    if kind in (GateKind.THINK, GateKind.MIX_WEIGHT):
+        if not isinstance(params, NoParams):
+            return f"{kind.name} gate carries {type(params).__name__} (the format has no payload)"
+        return None
+    if kind == GateKind.ROUTE_SOFT:
+        if not isinstance(params, RouteSoftParams):
+            return f"ROUTE_SOFT gate needs RouteSoftParams, got {type(params).__name__}"
+        if any(e >= N_EXPERTS for e, _, _ in params.exps):
+            return f"ROUTE_SOFT expert id >= {N_EXPERTS}"
+        return None
+    if not isinstance(params, ProbeParams):
+        return f"{kind.name} gate needs ProbeParams, got {type(params).__name__}"
+    expect = 64 if kind == GateKind.CTRL_PROBE else QUALIA_E
+    if len(params.w) != expect:
+        return f"{kind.name} dim {len(params.w)} != {expect}"
+    return None
+
+
 # ---------------------------------------------------------------- compose
 def merge(parts: Iterable[QualiaFile], *, meta: str | None = None,
           ternary_policy: str = "dedupe") -> QualiaFile:
@@ -740,23 +760,35 @@ def merge_paths(paths: Sequence[str | Path], *, meta: str | None = None,
 
 # ---------------------------------------------------------------- diff
 def diff(a: QualiaFile, b: QualiaFile, *, max_items: int = 8) -> dict:
-    """Sectional diff: counts plus the first `max_items` element differences."""
+    """Sectional diff: counts plus the first `max_items` element differences.
+
+    Records that share a `key()` (the engine's merge key: two `PostAttn` biases on the same
+    layer/pass differ only by `scale`/payload) are grouped and paired in a deterministic
+    order, so a diff cannot silently collapse or cross-pair them.
+    """
     rec = {}
     for name in ("ternary", "gains", "biases", "pbs", "gates", "ctrlscales", "lowranks", "logits"):
         left, right = getattr(a, name), getattr(b, name)
-        left_by = {_diff_key(x): x for x in left}
-        right_by = {_diff_key(x): x for x in right}
-        only_a = [k for k in left_by if k not in right_by]
-        only_b = [k for k in right_by if k not in left_by]
-        changed = [k for k in left_by if k in right_by and left_by[k] != right_by[k]]
+        left_by, right_by = _diff_groups(left), _diff_groups(right)
+        only_a, only_b, changed = [], [], []
+        for key in sorted(set(left_by) | set(right_by), key=repr):
+            la, lb = list(left_by.get(key, [])), list(right_by.get(key, []))
+            # exact matches first: a dropped/added record is not a "change" of another one
+            for x in list(la):
+                for i, y in enumerate(lb):
+                    if x == y:
+                        la.remove(x)
+                        lb.pop(i)
+                        break
+            for x, y in zip(la, lb):
+                changed.append({"key": key, "a": _rec_dict(x), "b": _rec_dict(y)})
+            only_a.extend([key] * (len(la) - len(lb)))
+            only_b.extend([key] * (len(lb) - len(la)))
         rec[name] = {
             "n_a": len(left), "n_b": len(right),
             "only_a": only_a[:max_items], "n_only_a": len(only_a),
             "only_b": only_b[:max_items], "n_only_b": len(only_b),
-            "changed": [
-                {"key": k, "a": _rec_dict(left_by[k]), "b": _rec_dict(right_by[k])}
-                for k in changed[:max_items]
-            ],
+            "changed": changed[:max_items],
             "n_changed": len(changed),
         }
     rec["meta"] = {"equal": a.meta == b.meta,
@@ -764,6 +796,17 @@ def diff(a: QualiaFile, b: QualiaFile, *, max_items: int = 8) -> dict:
                    "b": _meta_dict(b.meta) if a.meta != b.meta else None}
     rec["identical"] = a.to_bytes() == b.to_bytes()
     return rec
+
+
+def _diff_groups(records: Sequence) -> dict[tuple, list]:
+    """`{key: [records]}` with each group in `(scale, payload)` order for stable pairing."""
+    groups: dict[tuple, list] = {}
+    for rec in records:
+        groups.setdefault(_diff_key(rec), []).append(rec)
+    for group in groups.values():
+        group.sort(key=lambda r: (float(getattr(r, "scale", 0.0)),
+                                  repr(getattr(r, "data", None))))
+    return groups
 
 
 def _diff_key(rec) -> tuple:
@@ -785,7 +828,9 @@ def _rec_dict(rec) -> dict:
     if isinstance(rec, (BiasEdit,)):
         return {"layer": rec.layer, "pass_mask": rec.pass_mask, "target": int(rec.target),
                 "flags": rec.flags, "gate_id": rec.gate_id, "scale": rec.scale,
-                "dim": len(rec.data), "norm": _norm(rec.data)}
+                "dim": len(rec.data), "norm": _norm(rec.data),
+                "data_sha": hashlib.sha256(
+                    struct.pack(f"<{len(rec.data)}f", *rec.data)).hexdigest()[:12]}
     if isinstance(rec, LowRank):
         return {"layer": rec.layer, "pass_mask": rec.pass_mask, "target": int(rec.target),
                 "gate_id": rec.gate_id, "r": rec.r, "norm_a": _norm(rec.a), "norm_b": _norm(rec.b)}

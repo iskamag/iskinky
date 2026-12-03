@@ -437,7 +437,10 @@ class TestGgufAndVocab(unittest.TestCase):
         self.assertEqual(v.encode("ab"), [2])
         self.assertEqual(v.decode([0, 1, 2]), "abab")
         self.assertEqual(v.special["end"], 3)
-        self.assertEqual(v.describe().split()[0], "vocab=3")
+        self.assertEqual(v.describe().split()[0], "vocab=4")   # added tokens own their id
+        self.assertEqual(v.token(3), "<|end|>")
+        self.assertEqual(v.decode([0, 3]), "a<|end|>")
+        self.assertEqual(v.encode("<|end|>", parse_special=True), [3])
 
 
 # ==================================================================== npy/probe/route
@@ -705,7 +708,10 @@ class TestWeightspaceMath(unittest.TestCase):
         ctrl = W.fit_linear_probe(np.random.default_rng(2).normal(size=(8, 64)).astype("float32"),
                                   np.array([0, 1] * 4)).gate(30, "ctrl", ctrl=3)
         self.assertEqual(ctrl.kind, Q.GateKind.CTRL_PROBE)
-        self.assertEqual((ctrl.flags >> 2) & 3, 3)
+        self.assertEqual(ctrl.flags & 3, 3)          # engine reads bits 0..1 for CtrlProbe
+        post_ffn = res_probe.gate(38, "res", post_ffn=True)
+        self.assertEqual(post_ffn.flags & 1, 1)      # ResProbe bit 0 selects post-FFN
+        self.assertEqual(gate.flags & 1, 0)          # ... and post-attention by default
 
     def test_auroc(self):
         self.assertEqual(W.auroc([0.1, 0.2, 0.9, 1.0], [0, 0, 1, 1]), 1.0)

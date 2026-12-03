@@ -1,7 +1,15 @@
-# Mechanistic Interpretability of Neuralese & English-Prose Compression in Inkling 2 Mini
+# Neuralese vs English-prose compression in Inkling-2-Mini -- research log
+
+
+> **Provenance (added 2026-12-03).** Unedited research log from the A100/HF run. Numbers are
+> as measured then; `docs/mi-ledger.md` is the maintained summary and corrects several of them
+> (shipped hedge budget, outgoing bias scale, which capability battery a `/12` or `/7` number
+> came from, timid-deletion status, and the head-edit path). Artifact links were rewritten from
+> sandbox-local `file:///...` paths to repo-relative paths; `*.npz`/`*.npy`/`*.pt` blobs stay
+> gitignored.
 
 **Model:** [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (`inkling2_loop`, 26.4B total / ~3.4B single-pass / ~5.4B 3-pass active MoE; 24 physical layers -> 48 logical executions: prelude `0–5`, 3× looped core `6–17`, coda `18–23`; 128 routed experts top-8, `d_model = 2304`, `d_ff = 1152`, 4 rank-64 `MessageGate` loop controllers per loop layer)  
-**Hardware:** Colab `NVIDIA A100-SXM4-40GB` (`27.75 GB` VRAM via per-row INT8 MoE experts + native BF16/FP32 non-expert weights, zero CPU offload; session terminated cleanly after validation)  
+**Hardware:** Colab `NVIDIA A100-SXM4-40GB` (`27.75 GB` VRAM via per-row INT8 MoE experts + native BF16/FP32 non-expert weights, zero CPU offload)  
 **Protocol:** Fixed `reasoning_effort = 0.7`, greedy deterministic decoding (`do_sample = False`), strict discovery vs. held-out split (`12` contrast pairs = `8` discovery / `4` held-out; `10` discovery problems; `12` unseen held-out problems across math, number theory, combinatorics, logic, and code tracing + `4` non-reasoning controls).
 
 ---
@@ -15,7 +23,7 @@
      - **`alpha = 0.35` (12 held-out problems): `11/12 (91.7%, +8.3 pp over baseline 10/12)`**, thinking tokens cut **`2,882 -> 1,319` (`-54.2%`)**, hedges cut `2.17 -> 1.33/problem`, symbol density rises `0.292 -> 0.308`.
      - `alpha = 0.55` (12 held-out problems): `9/12 (75.0%, -8.3 pp)`, thinking tokens cut **`2,882 -> 827` (`-71.3%`)**, symbol density `0.386` (over-compression regime; causes drafting bleed into creative `<|content_text|>` if applied outside thinking!).
      - **Target sweet spot for ~33%–50% reduction:** `alpha = 0.25–0.35` on Loop Pass 1+2 (`exec 18..41`), ideally gated to `<|content_thinking|>` tokens so creative `<|content_text|>` is untouched.
-   - **Coda-only steering (`exec 42..47`) fails** (`3/4`, `+10.4%` longer) — proving the prose-compression circuit lives in the **looped core (Pass 1–2, layers `6..17`)**, not the coda (`18..23`).
+   - **Coda-only steering (`exec 42..47`) fails** (`3/4`, `+10.4%` longer), which places the prose-compression circuit in the **looped core (Pass 1–2, layers `6..17`)**, not the coda (`18..23`) -- one condition, not proof.
 3. **Why two-sided projection ablation (`h <- h - (h·u)u` / `W <- W - u(u^T W)`) backfired:**
    - Inkling 2 Mini's unablated baseline `<|content_thinking|>` *already* uses clipped pidgin English (`"We need answer math. Need compute carefully."`) and sits on the **negative (telegraphic)** side of `u_prose_pair`.
    - Two-sided projection erases BOTH positive prose AND negative neuralese projections, dragging the residual stream *back toward zero* and making reasoning **longer and less accurate**: `ABL1_pair_r1_all48` (`0/6`, `+82.8%` longer) and static weight orthogonalization `W1_stat_ortho_pair_14_23` (`8/12`, `+8.4%` longer).
@@ -28,7 +36,7 @@
 
 ## 1. Held-Out Validation Results (`N = 12` Unseen Problems, Fixed `effort = 0.7`)
 
-All conditions evaluated in a single deterministic `B = 12` batch (`max_new_tokens = 384`, `do_sample = False`) across 3 math word problems, 3 number theory, 3 combinatorics, 2 logic deduction, and 1 Python code-tracing problem ([exp4_final_results.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp4_final_results.json)):
+All conditions evaluated in a single deterministic `B = 12` batch (`max_new_tokens = 384`, `do_sample = False`) across 3 math word problems, 3 number theory, 3 combinatorics, 2 logic deduction, and 1 Python code-tracing problem (`ref/mechinterp-neuralese/exp4_final_results.json`):
 
 | Condition | Mechanism | Accuracy | Δ Acc | Total Think Toks | Mean / Med | Token Reduction | Symbol Ratio | Filler Ratio | Hedges / Prob |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -57,7 +65,7 @@ All conditions evaluated in a single deterministic `B = 12` batch (`max_new_toke
 | `ho_logic_2` | logic | `1` | OK `1` (324t) | OK `1` (138t) | `-57.4%` | OK `1` (289t) |
 | `ho_code_1` | code trace | `141` | XX `131` (345t) | **OK `141` (173t)** | `-49.9%` | **OK `141` (302t)** |
 
-### Canary Localization Summary (`N = 4`, Fixed `effort = 0.7`, [exp3_canary_results.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp3_canary_results.json))
+### Canary Localization Summary (`N = 4`, Fixed `effort = 0.7`, `ref/mechinterp-neuralese/exp3_canary_results.json`)
 - `BASE_07` canary: `4/4`, `1,157` think tokens.
 - `S2_neg_pair_p1p2_a015` (Pass 1+2, `a=0.15`): **`4/4`**, `983` tokens (**`-15.0%`**).
 - `S1_neg_pair_p2_a025` (Pass 2 only, `a=0.25`): **`4/4`**, `1,049` tokens (**`-9.3%`**; `disc_math_1`: `-36.5%`, `disc_nt_2`: `-32.1%`).
@@ -99,9 +107,9 @@ Tested even at the extreme over-steered `alpha = 0.55` applied unconditionally t
 
 ---
 
-## 3. Circuit & Component Atlas (No-Backprop Deletion / Steering Targets)
+## 3. Deletion / steering targets (no backprop)
 
-Full JSON map saved in [exp2_prose_map.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp2_prose_map.json).
+Full JSON map saved in `ref/mechinterp-neuralese/exp2_prose_map.json`.
 
 ### 3.1 Residual-Stream Geometry (`exp2c_prose_subspaces.npz`)
 | Metric | Prelude (`0–5`) | Loop Pass 0 (`6–17`) | Loop Pass 1 (`18–29`) | Loop Pass 2 (`30–41`) | Coda (`42–47`) |
@@ -127,7 +135,7 @@ Full JSON map saved in [exp2_prose_map.json](file:///home/iskam/src/vibe/newinky
 
 ### 3.3 Top Individual SwiGLU FFN Neurons (Active Signed-Write + 3.54M Weight-Space Scan)
 - **Active signed prose-write neurons:**
-  - **`L18/E17/N352`**: Routed on **100% (`192/192`)** of tokens; `signed_write_prose = +1.524` (`mean_verb_act = -7.43` vs `mean_neur_act = -2.10`, `col_cos_prose = -0.203`). Universal Layer-18 prose/neuralese switch!
+  - **`L18/E17/N352`**: Routed on **100% (`192/192`)** of tokens; `signed_write_prose = +1.524` (`mean_verb_act = -7.43` vs `mean_neur_act = -2.10`, `col_cos_prose = -0.203`). Universal Layer-18 prose/neuralese switch.
   - **`L17/P2/E84/N200`**: `signed_write_prose = +1.060` (`mean_neur_act = +6.21` vs `mean_verb_act = +0.45` — **14× stronger activation on neuralese**!).
   - **`L17/P0/E111/N399`**: Always-on stereotyped Pass-0 expert (`192/192`), `signed_write_prose = +0.459`, `col_cos_prose = +0.304`.
   - `L17/P2/E127/N1099` (`+0.412`), `L17/P2/E40/N881` (`+0.401`), `L5/E106/N17` (`+0.384`), `L17/P2/E80/N202` (`+0.367`), `L2/E33/N223` (`+0.361`).
@@ -148,10 +156,10 @@ Full JSON map saved in [exp2_prose_map.json](file:///home/iskam/src/vibe/newinky
 
 | File | Description |
 |---|---|
-| [neuralese_prose_directions.pt](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/neuralese_prose_directions.pt) | PyTorch bundle of `d_prose_pair [48,2304]`, `u_prose_pair`, `u_prose_nat`, `u_prose_comb_ortho`, `u_prose_phys [24,2304]`, `drlog_prose_disc [48,128]`, `dh64_prose_disc [2,12,4,64]` |
-| [d_prose_pair.npy](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/d_prose_pair.npy) / [u_prose_phys.npy](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/u_prose_phys.npy) | Standalone NumPy arrays ready for GGUF control-vector export (`alpha = 0.25–0.35` on `exec 18..41`) |
-| [exp2c_prose_subspaces.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp2c_prose_subspaces.npz) | Full rank-3 SVD subspaces, close-thinking vector, and baseline norms across all 48 executions |
-| [exp2_prose_map.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp2_prose_map.json) | Complete ranked atlas of experts, SwiGLU neurons (active + 3.54M weight scan), and MessageGate channels |
-| [exp4_final_results.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp4_final_results.json) | Full held-out evaluation (`N=12` × 7 conditions + controls) with complete thinking/answer transcripts |
-| [exp3_canary_results.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp3_canary_results.json) / [exp1_baselines.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp1_baselines.json) | Canary sweep + native effort baselines |
-| [loader.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/loader.py), [mech_harness.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/mech_harness.py), [param_ablate.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/param_ablate.py), [exp2_prose_all.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp2_prose_all.py), [exp4_final_batched.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/exp4_final_batched.py), [benchmarks.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/benchmarks.py), [trace_metrics.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-neuralese/trace_metrics.py) | Clean, reproducible A100-40GB loader, hook/ablation harness, and experiment scripts |
+| `ref/mechinterp-neuralese/neuralese_prose_directions.pt` | PyTorch bundle of `d_prose_pair [48,2304]`, `u_prose_pair`, `u_prose_nat`, `u_prose_comb_ortho`, `u_prose_phys [24,2304]`, `drlog_prose_disc [48,128]`, `dh64_prose_disc [2,12,4,64]` |
+| `ref/mechinterp-neuralese/d_prose_pair.npy` / `ref/mechinterp-neuralese/u_prose_phys.npy` | Standalone NumPy arrays ready for GGUF control-vector export (`alpha = 0.25–0.35` on `exec 18..41`) |
+| `ref/mechinterp-neuralese/exp2c_prose_subspaces.npz` | Full rank-3 SVD subspaces, close-thinking vector, and baseline norms across all 48 executions |
+| `ref/mechinterp-neuralese/exp2_prose_map.json` | Complete ranked atlas of experts, SwiGLU neurons (active + 3.54M weight scan), and MessageGate channels |
+| `ref/mechinterp-neuralese/exp4_final_results.json` | Full held-out evaluation (`N=12` × 7 conditions + controls) with complete thinking/answer transcripts |
+| `ref/mechinterp-neuralese/exp3_canary_results.json` / `ref/mechinterp-neuralese/exp1_baselines.json` | Canary sweep + native effort baselines |
+| `ref/mechinterp-neuralese/loader.py`, `ref/mechinterp-neuralese/mech_harness.py`, `ref/mechinterp-neuralese/param_ablate.py`, `ref/mechinterp-neuralese/exp2_prose_all.py`, `ref/mechinterp-neuralese/exp4_final_batched.py`, `ref/mechinterp-neuralese/benchmarks.py`, `ref/mechinterp-neuralese/trace_metrics.py` | Clean, reproducible A100-40GB loader, hook/ablation harness, and experiment scripts |
