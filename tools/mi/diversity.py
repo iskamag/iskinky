@@ -64,6 +64,7 @@ def _jaccard(a: set, b: set) -> float:
 
 def summarise(rows: Iterable[dict], *, n: int = 4) -> dict:
     """`rows` are `{prompt, sample, reply}`: one distribution summary per prompt, then the mean."""
+    rows = list(rows)
     by_prompt: dict[str, list[str]] = {}
     for r in rows:
         by_prompt.setdefault(r["prompt"], []).append(r.get("reply") or "")
@@ -81,13 +82,44 @@ def summarise(rows: Iterable[dict], *, n: int = 4) -> dict:
     keys = ("distinct2", "distinct3", "sim4", "ttr", "words")
     mean = {k: sum(p[k] for p in per_prompt.values()) / len(per_prompt) for k in keys} if per_prompt else {}
     return {"n_samples": max((p["n"] for p in per_prompt.values()), default=0),
-            "mean": mean, "per_prompt": per_prompt}
+            "mean": mean, "per_prompt": per_prompt, "cross": cross_prompt(rows)}
+
+
+def cross_prompt(rows: Iterable[dict], *, n: int = 4) -> dict:
+    """Reuse across prompts: the template part of a reply, which is what "slop" mostly is.
+
+    `boilerplate` is the share of every reply's n-grams that also occur in a reply to a
+    *different* prompt -- an answer that would work for any question scores high. Weighted by
+    n-gram count, so long replies count for more. `sim4_cross` is the mean pairwise Jaccard
+    between replies to different prompts. Within-prompt repetition (`sim4`) is a different
+    thing: a model can be varied per prompt and still say the same thing to everyone.
+    """
+    by_prompt = _group(rows)
+    texts = {p: [t for t in ts if t.strip()] for p, ts in by_prompt.items()}
+    per_prompt = {p: list(ts) for p, ts in texts.items()}
+    sets = {p: set(g for t in ts for g in ngrams(t, n)) for p, ts in per_prompt.items()}
+    shares, total = 0.0, 0
+    for p, grams in sets.items():
+        if not grams:
+            continue
+        others = set().union(*[v for q, v in sets.items() if q != p]) if len(sets) > 1 else set()
+        share = len(grams & others) / len(grams)
+        shares += share * len(grams)
+        total += len(grams)
+    pairs = [(sets[a], sets[b]) for i, a in enumerate(sets) for b in list(sets)[i + 1:]]
+    sims = [_jaccard(x, y) for x, y in pairs if x and y]
+    return {"boilerplate": shares / total if total else 0.0,
+            "sim4_cross": sum(sims) / len(sims) if sims else 0.0}
 
 
 def compare(base_summary: dict, arm_summary: dict, base_rows: Sequence[dict] = (),
             arm_rows: Sequence[dict] = ()) -> dict:
     """Arm minus base on the diversity numbers, plus how much of the arm is new to base."""
     out = {k: arm_summary["mean"][k] - base_summary["mean"][k] for k in base_summary.get("mean", {})}
+    for k, v in (arm_summary.get("cross") or {}).items():
+        b = (base_summary.get("cross") or {}).get(k)
+        if b is not None:
+            out[k] = v - b
     base_by: dict[str, list[str]] = {}
     for r in base_rows:
         base_by.setdefault(r["prompt"], []).append(r.get("reply") or "")
@@ -160,7 +192,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(got, indent=1))
             return 0
         print(f"base={base.get('tag')} arm={arm.get('tag')} samples={arm['summary']['n_samples']}")
-        for k in ("distinct2", "distinct3", "sim4", "ttr", "words", "novelty2", "novelty3", "new_texts"):
+        for k in ("distinct2", "distinct3", "sim4", "ttr", "words", "boilerplate", "sim4_cross",
+                  "novelty2", "novelty3", "new_texts"):
             if k in got:
                 print(f"  d {k:10s} {got[k]:+.4f}")
         return 0

@@ -46,6 +46,28 @@ class SummariseTest(unittest.TestCase):
         self.assertAlmostEqual(s["per_prompt"]["a"]["distinct2"], 1 / 3)
 
 
+class CrossPromptTest(unittest.TestCase):
+    def test_a_shared_template_is_boilerplate_and_a_bespoke_answer_is_not(self):
+        boiler = [{"prompt": f"q{i}", "sample": 0,
+                   "reply": "It is important to note that this is a nuanced topic worth exploring."}
+                  for i in range(4)]
+        bespoke = [{"prompt": "q0", "sample": 0, "reply": "Corner shops anchor a block at seven."},
+                   {"prompt": "q1", "sample": 0, "reply": "Frost crusts the porch railings by October."},
+                   {"prompt": "q2", "sample": 0, "reply": "Three engineers share one whiteboard."},
+                   {"prompt": "q3", "sample": 0, "reply": "The kettle hisses two cars back."}]
+        self.assertGreater(D.cross_prompt(boiler)["boilerplate"], 0.9)
+        self.assertEqual(D.cross_prompt(bespoke)["boilerplate"], 0.0)
+        self.assertGreater(D.cross_prompt(boiler)["sim4_cross"], D.cross_prompt(bespoke)["sim4_cross"])
+
+    def test_summary_carries_it_and_compare_deltas_it(self):
+        rows = [{"prompt": f"q{i}", "sample": 0, "reply": "same words every single time here"}
+                for i in range(3)]
+        s = D.summarise(rows)
+        self.assertIn("boilerplate", s["cross"])
+        got = D.compare(s, s)
+        self.assertAlmostEqual(got["boilerplate"], 0.0)
+
+
 class CompareTest(unittest.TestCase):
     def test_identical_arm_has_no_novelty(self):
         base = [{"prompt": "p", "sample": k, "reply": SAME} for k in range(3)]
