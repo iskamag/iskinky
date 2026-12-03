@@ -43,6 +43,11 @@ docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
     /w/erisinky/target/release/inkling routes -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
     --scores --ref /w/erisinky/target/mi/routes.jsonl -p "..." -n 32
 
+# 2b. a whole corpus in one model load (one prompt per line; prefill rows = the prompt)
+docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
+    /w/erisinky/target/release/inkling probe -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
+    --probe-spec spec.json --prompts prompts.txt -n 32 --out /w/erisinky/target/mi/corpus
+
 # 3. read them (no GPU)
 python3 - <<'PY'
 from tools.mi.probe_io import ProbeDump, RouteScores
@@ -70,6 +75,11 @@ weights, and its 8 ids are `argtop8(sigmoid(rlog) + exp_probs_b)` for the same r
 `rlog` splits the fused router matvec+top-k into two dispatches (same selection) so the logits
 can be read. `ProbeDump.load` checks every array's rows against `meta["tokens"]` and its second
 axis against `meta["execs"]`.
+
+`--prompts FILE` captures one prompt per line in a single model load (prompt 1 reads the line
+verbatim), so a corpus costs one load instead of one per sample; `meta["samples"]` gives the
+`[first_row, rows]` span of each line and `ProbeDump.sample_rows(tap)` splits them. Two runs of
+the same prompt agree bit-for-bit whether it was captured alone or as a line in a file.
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,

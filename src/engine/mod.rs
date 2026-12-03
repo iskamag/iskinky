@@ -896,6 +896,8 @@ pub struct ProbeCollector {
     pub captured: std::collections::HashMap<String, Vec<f32>>,
     /// token ids of the captured rows, in capture order (prompt rows first for a `both` capture)
     pub tokens: Vec<u32>,
+    /// `(first_row, rows)` per captured sample; a single `-p` run is `[(0, n_tokens)]`
+    pub samples: Vec<(usize, usize)>,
     pub n_tokens: usize,
     /// rows (tokens) the stage was sized for: `execs * taps * max_dim` floats per row
     pub rows_cap: usize,
@@ -919,6 +921,7 @@ impl ProbeCollector {
             cursor: 0,
             captured,
             tokens: Vec::new(),
+            samples: Vec::new(),
             n_tokens: 0,
             rows_cap: rows_cap.max(1),
         }

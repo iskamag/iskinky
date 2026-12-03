@@ -987,27 +987,39 @@ fn probe(o: &Opts) {
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk);
     let tk = Tokenizer::load(&eng.g);
-    let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
-    let prompt = tk.encode(&text, true);
-    let mut sess = Session::new(&eng, &tk);
     *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap));
-    let mut tok = sess.prefill(&prompt);   // `Session::prefill` flushes the probe per chunk
-
-    if want_decode {
-        let max_n = if o.n_set { o.n } else { 32 };
-        for _ in 0..max_n {
-            eng.probe.borrow_mut().as_mut().unwrap().begin_step();
-            let pos = sess.n_past;
-            eng.set_tokens(pos, &[tok]);
-            let cb = eng.gpu.cmd();
-            eng.encode_step(&cb, pos, true, true);
-            cb.commit();
-            cb.waitUntilCompleted();
-            sess.n_past += 1;
-            eng.probe.borrow_mut().as_mut().unwrap().finish_step(&[tok]);
-            tok = eng.token_at(pos + 1);
-            if tok == tk.eos { break; }
+    // `--prompts FILE` captures a corpus in one model load: one row span per line, in file order
+    let prompts: Vec<String> = if o.prompts_file.is_empty() {
+        vec![o.prompt.clone()]
+    } else {
+        std::fs::read_to_string(&o.prompts_file).expect("read --prompts")
+            .lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()
+    };
+    assert!(!prompts.is_empty(), "probe: no prompts");
+    let max_n = if o.n_set { o.n } else { 32 };
+    for text in &prompts {
+        let text = if o.raw { text.clone() } else { first_turn(o, text) };
+        let prompt = tk.encode(&text, true);
+        let mut sess = Session::new(&eng, &tk);   // resets KV/conv state for the next sample
+        let start = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        let mut tok = sess.prefill(&prompt);      // `Session::prefill` flushes the probe per chunk
+        if want_decode {
+            for _ in 0..max_n {
+                eng.probe.borrow_mut().as_mut().unwrap().begin_step();
+                let pos = sess.n_past;
+                eng.set_tokens(pos, &[tok]);
+                let cb = eng.gpu.cmd();
+                eng.encode_step(&cb, pos, true, true);
+                cb.commit();
+                cb.waitUntilCompleted();
+                sess.n_past += 1;
+                eng.probe.borrow_mut().as_mut().unwrap().finish_step(&[tok]);
+                tok = eng.token_at(pos + 1);
+                if tok == tk.eos { break; }
+            }
         }
+        let end = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        eng.probe.borrow_mut().as_mut().unwrap().samples.push((start, end - start));
     }
 
     let out_dir = std::path::Path::new(&o.out_path);
@@ -1020,13 +1032,14 @@ fn probe(o: &Opts) {
         inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
     }
     let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"tokens\":[{}]}}\n",
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"tokens\":[{}]}}\n",
         inkling::json::json_escape(&o.model),
         eng.model_fingerprint(),
         inkling::json::json_escape(&mode),
         pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
         pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
         pc.n_tokens,
+        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
         pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
     );
     std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
