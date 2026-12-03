@@ -78,16 +78,35 @@ Capability parity is one greedy sample on the 7-task battery: full-sauce `7/7`, 
 `6/7` (`revert` failed), base `6/7`. Treat that as parity within one item, not a benchmark.
 On the 12-problem battery the base is `11/12`.
 
-## Ported, not yet measured on the engine
+## Head-level suppression (ported, mechanism measured on the engine)
 
-* **Head-level suppression** (`tools/mi/heads.py`). One-hot `ATTN_GATE_PRE` bias at `-60`
-  gives `sigm(gate_pre - 60)`, i.e. one head off before `o_proj`. This is the edit path the
-  `L9/H17` finding needs; the `12/12` / `codeKL 0.0126` figures were measured by zeroing
-  that head's `o_proj` columns in PyTorch and have not been re-run through this record.
-* **NoPE induction-head guard** (`heads.guard_induction_heads`, also called by
-  `weightspace.save_cartridge`). Rejects any cartridge that addresses `L23/H4,H1,H20,H13`,
-  `L17/P2/H10,H21`, `L22/H17` or `L19/H8` on that pass, because zeroing them costs coding
-  `11/12 -> 10/12`.
+`tools/mi/heads.py` switches a head off with a one-hot `ATTN_GATE_PRE` bias at `-60`. The
+engine applies `sigm(gate_pre)` per `(head, head_dim)` before `o_proj`, so this is the
+head-level edit the `L9/H17` finding needs; `attn_o` rows are output dimensions and are not
+head-addressed.
+
+Measured on the RX 6800 with `kld --qualia` and `eval_harness` (base vs `--head 9:2:17`):
+
+* **Mechanism** (`gate` probe tap, execs 33 and 47, 2 tokens): at exec 33 only head 17's
+  3072-wide gate vector changes, by exactly `-60.000` per element, `sigmoid <= 2.4e-26`. No
+  other head at that exec changes. At exec 47 the change is downstream only (`<=0.25` on
+  the gate pre-activations of every head).
+* **Coding preservation**: engine prefill KL over 14 raw code prompts
+  (`KLD(base || cartridge) = 0.001963`, reverse `0.001920`, argmax agreement `14/14`);
+  base against its own dump is `0.000000`, `14/14`. The 16-prompt set is the archive's,
+  but two prompts fall under `kld`'s 33-token minimum, the text is not chat-templated, and
+  this is not the archive's `codeKL` -- do not compare it to `0.0126`.
+* **Behaviour**: `7/7` on the 7-task battery (base `7/7`), psych deltas inside the 95%
+  interval (`words +2.75 ±3.83`, everything else `0.00` within interval).
+
+Not measured through this record: the refusal/consciousness effect that makes `L9/H17`
+interesting (the archive's `pRef` / `dSelf` numbers came from zeroing the head's `o_proj`
+columns in PyTorch on the 12-problem setup).
+
+The NoPE induction-head guard (`heads.guard_induction_heads`, also called by
+`weightspace.save_cartridge`) rejects any cartridge that addresses `L23/H4,H1,H20,H13`,
+`L17/P2/H10,H21`, `L22/H17` or `L19/H8` on that pass, because zeroing them costs coding
+`11/12 -> 10/12`.
 
 ## Backlog (measured, not ported)
 
@@ -106,7 +125,8 @@ On the 12-problem battery the base is `11/12`.
 4. **`L9/H17` single-head bridge** -- `#1` over-refusal head (`score 0.950`, `rel_shift
    99.1%`) and `#1` consciousness head (`score 2.765`, `cons 0.847`); zeroing it gave
    `12/12` at `codeKL 0.0126`, while the untouched coding heads cost `codeKL 0.1569`
-   (`12.5x`). Edit path exists (see above); the engine measurement is the open item.
+   (`12.5x`). The edit path and its coding preservation are measured through the engine
+   (above); what is left is re-running the refusal/consciousness battery through it.
 5. **`THINK_ONLY` as a `GateKind::THINK` record** -- the flag exists and both champions use
    it, but a THINK *gate* is declared and parsed in `src/qualia.rs` and never evaluated:
    there is no mask bit and no `eval_qualia_*` path, so such a record is inert. Composition

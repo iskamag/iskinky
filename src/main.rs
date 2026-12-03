@@ -27,6 +27,7 @@ commands:
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia)
   gate              run the 4-prompt quality gate against ref/ baselines
 
 options:
@@ -631,6 +632,9 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 /// n_vocab values per compared position, in order.
 fn kld(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    if !o.qualia_path.is_empty() {
+        eng.apply_qualia(&o.qualia_path);   // zero-decode KL of a cartridge against the base dump
+    }
     eng.loop_cd.set(0.0);        // prefill GEMM KLD compares prefill paths without decode contrast tail
     let tk = Tokenizer::load(&eng.g);
     let text = if o.prompt.len() > 1 && std::path::Path::new(&o.prompt).is_file() {
