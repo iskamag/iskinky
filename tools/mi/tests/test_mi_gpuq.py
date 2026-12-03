@@ -33,6 +33,12 @@ class GpuqTest(unittest.TestCase):
         self.assertEqual(rc, 7)
         self.assertEqual(gpuq.records(), [])
 
+    def test_a_read_only_lock_file_still_flocks(self):
+        import stat
+        self.lock.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)   # root-owned 0444, like /w
+        rc = gpuq.run([sys.executable, "-c", "pass"], eta=10, note="ro", lock=str(self.lock))
+        self.assertEqual(rc, 0)
+
     def test_a_dead_pid_record_is_pruned(self):
         gpuq.publish(999_999, owner="ghost", cmd="x", eta=1, note="", state="running")
         self.assertEqual(gpuq.records(), [])

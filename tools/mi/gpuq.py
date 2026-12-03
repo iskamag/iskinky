@@ -113,7 +113,7 @@ def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None =
     started = time.time()
     publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="waiting", started=started)
     path = Path(lock) if lock else Path(REPO.parent) / LOCK_CONTAINER.removeprefix("/w/").lstrip("/")
-    with open(path, "a") as f:                       # the same file `flock(1)` uses in the container
+    with open(path, "r") as f:                       # read-only is enough to flock, and the file is root's
         fcntl.flock(f, fcntl.LOCK_EX)
         publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="running", started=time.time())
         try:
