@@ -1,28 +1,30 @@
 # `tools/mi` -- mechanistic interpretability for Inkling-2-Mini
 
-One toolchain for the same MI work on both backends:
+Tools for the MI work measured in `docs/mi-ledger.md`, against either backend:
 
 * **local** -- `erisinky` on the RX 6800 (`docker exec ink`, `flock /w/.inkling-gpu.lock`)
 * **cloud** -- PyTorch/JAX on Colab or GCP, following `ref/mechinterp-weightspace/fast_loader.py`
 
-Model facts the code assumes (see `docs/mi-ledger.md`): 24 physical layers, 48 logical
-executions (`0-5` prelude, `6-17` looped core x3 passes, `42-47` coda), `d_model = 2304`,
-`d_ff = 1152`, 128 routed experts top-8, rank-64 `MessageGate` controllers. Execution index
-is the only addressing scheme: `exec_of(layer, pass)` in `qualia_io.py` mirrors
-`src/qualia.rs`.
+Model facts the code assumes: 24 physical layers, 48 logical executions (`0-5` prelude,
+`6-17` looped core x3 passes, `42-47` coda), `d_model = 2304`, `d_ff = 1152`, 128 routed
+experts top-8, rank-64 `MessageGate` controllers. Execution index is the only addressing
+scheme: `exec_of(layer, pass)` mirrors `src/qualia.rs`. Every edit record carries a physical
+layer plus a pass mask.
 
 | file | role |
 |---|---|
 | `qualia_io.py` | QUALIA02 reader/writer/validator/composer/diff (byte-compatible with `src/qualia.rs`) |
-| `vocab.py` | token id <-> token string from GGUF metadata or `tokenizer.json`, byte-level BPE decode/encode |
-| `probe_io.py` | activations, routes, GGUF/safetensors/npy weights, cloud<->local layout bridge |
-| `weightspace.py` | attribution, surgical selection, loop-pass differentials, probes/gates, cartridge recipes |
-| `heads.py` | head-level attention interventions through the output gate + NoPE induction-head guard |
+| `vocab.py` | token ids <-> text from GGUF metadata or `tokenizer.json`; GPT-4o pre-tokenizer + byte-level BPE |
+| `probe_io.py` | activation dumps, route dumps, GGUF/safetensors/npy readers, cloud<->local layout bridge |
+| `weightspace.py` | attribution, surgical selection, pass differentials, probes/gates, cartridge recipes |
+| `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
-Everything is plain Python + numpy; `torch`/`jax` are never imported. No model, GPU or
-network is needed for the tests.
+Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
+network -- the champion-reproduction tests read the archive's gitignored tensors and skip
+when they are absent. There is no `codeKL` implementation here; the `codeKL` numbers in the
+ledger come from the archive's PyTorch scripts.
 
 ## Local (RX 6800) quickstart
 
@@ -30,7 +32,7 @@ The container mounts the repo at `/w/erisinky` and the checkpoint at
 `/models/Inkling-2-Mini-AD-IQ4_XS.gguf`. One GPU job at a time, always under the lock:
 
 ```sh
-# 1. activations: taps x execs -> DIR/<tap>.npy + DIR/meta.json
+# 1. activations: taps x execs -> DIR/<tap>.npy + meta.json
 docker exec ink flock /w/.inkling-gpu.lock env INK_VRAM_RESERVE=536870912 \
     /w/erisinky/target/release/inkling probe -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
     --probe-spec spec.json -p "..." -n 32 --out /w/erisinky/target/mi/probe1
@@ -54,17 +56,21 @@ python3 -m tools.mi.eval_harness run --backend local \
 python3 -m tools.mi.eval_harness compare target/mi/base.json target/mi/cal.json
 ```
 
+Tap names are engine names (`res_post_attn`, `res_post_ffn`, `mix_in`, `ctrl_g*`, `q`, `k`,
+`v`, `gate`, `sink`, `rlog`, `sel`); an unknown name is written as an all-zero array, so
+`ProbeDump.load` checks each array's rows against `meta["tokens"]` and its second axis
+against `meta["execs"]`. `sel` holds float-encoded expert ids followed by their weights.
+
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
-`INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`,
-`MI_BIN`, `MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`.
+`INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,
+`MI_LOCK`, `MI_MODEL`, `INK_VRAM_RESERVE`.
 
 ## Cloud (Colab / GCP) quickstart
 
-`fast_loader.py` gives you `[N, 48, P, E]` per capture (samples x executions x the
-`rel_positions` selected, `(-1,)` by default) plus the routed expert ids. Its decoder hook
-output is the engine's `res_post_ffn` tap, and tap names are engine names -- `resid` is not
-one, and an unknown name is written as an all-zero array by the collector. Land the
-transposed capture in the local probe layout so one library reads both:
+`fast_loader.py` returns `[N, 48, P, E]` per capture (samples x executions x the
+`rel_positions` selected, `(-1,)` by default) plus routed expert ids. Its decoder hook output
+is the engine's `res_post_ffn` tap. Land the capture transposed into the local probe layout
+so one library reads both:
 
 ```python
 from tools.mi.probe_io import write_probe_dir
@@ -81,18 +87,14 @@ python3 -m tools.mi.eval_harness run --backend openai \
     --out cloud.json --prompts psych capability sycophancy
 ```
 
-Weight artifacts: `SafetensorsFile` reads `model.safetensors` without torch; `GgufFile`
-dequantizes IQ4_XS / IQ4_NL / Q8_0 / F16 / BF16 / F32 locally. Both return `[..., d_ff]`
-neuron-major arrays for `weightspace.expert_neuron_scores`.
-
 ## Weight-space attribution
 
-`weightspace` is the distilled, paper-grounded path from `ref/mechinterp-weightspace`:
+`weightspace` is the distilled form of the rules measured in `ref/mechinterp-weightspace`:
 
 ```python
 from tools.mi import weightspace as W
 scores = W.expert_neuron_scores(act_pos, act_neg, w_down, u,   # [N,E,d_ff], [E,d_model,d_ff]
-                                rms_code=0.4, rms_safe=0.2)
+                                rms_code=0.4, rms_safe=0.2, router_weight=w)  # w: [N,E]
 neurons = W.select_neurons(scores, layer=14, k=250)            # signed, coding-guarded
 cartridge = W.full_sauce(W.Artifacts())                        # champion recipe -> QUALIA02
 
@@ -104,24 +106,31 @@ scores = W.weighted_write_scores([(harm, safe, u_safety, 1.0),
 reads = W.input_scores(w_gate_up, u, half="up")                # read-side, not a ranking
 ```
 
-Rules that are not negotiable (measured, see the ledger):
+The rules the measurements impose:
 
 * rank by the **signed residual write** with the coding/safety guard denominator -- not by
-  activation magnitude and not by a single direction,
-* flip (`op=-1`) rather than zero when the goal is to move a trait; zero (`op=0`) only
-  dampens,
+  activation magnitude and not by a single direction;
+* pass `router_weight` when comparing against the archive: its scores use `a*w`, and the
+  guard RMS uses the same weighted activations;
+* flip (`op=-1`) rather than zero when the goal is to move a trait; zero (`op=0`) dampens;
 * `up_proj`/`down_proj` sign flips beat `gate_proj` (`silu(-g)*u` clamps instead of
-  reversing),
+  reversing);
 * cross-pass shared (`>=2` passes) neurons carry the looped-core lever; pass-2-only or
-  coda-only subsets do not,
+  coda-only subsets do not;
 * no symmetric two-sided ablations (`W - u u^T W`) and no unguarded bulk deletion.
+
+`direction_from_pairs` scores held-out accuracy against the discovery class midpoint (the
+archive's definition), and `u_consc` is affirmative-minus-deny, so the archived cden score is
+`expert_neuron_scores(deny, affirm, w_down, -u_consc, ...)`.
 
 ## Head-level interventions
 
-A head is switched off through its output gate, not through `attn_o`: `sigm(gate_pre)` is
-applied per `(head, head_dim)` before `o_proj`, and a 24-float `ATTN_GATE_PRE` bias is
-expanded head-major, so one one-hot bias at `-60` zeroes exactly one head. `attn_output`
-rows are *output* dimensions, so a row edit there is not head-addressed.
+A head is switched off through its output gate. `sigm(gate_pre)` is applied per
+`(head, head_dim)` before `o_proj`, and a 24-float `ATTN_GATE_PRE` bias is expanded
+head-major, so one one-hot bias at `-60` zeroes exactly one head. `attn_output` rows are
+*output* dimensions, so a row edit there is not head-addressed; `ATTN_Q`/`ATTN_GATE` rows are
+`head * 128 + d`, `ATTN_K`/`ATTN_V` rows are `kv_head * 128 + d` (8 KV heads, 3 query heads
+each), `ATTN_SINK` has 24 rows and `ATTN_REL` 384.
 
 ```sh
 python3 -m tools.mi.heads suppress --head 9:2:17 --out target/mi/l9h17.q2
@@ -131,8 +140,7 @@ python3 -m tools.mi.heads protected
 
 `--head L:P:H` is a physical layer, loop pass and query head (prelude/coda take pass 0).
 Both `heads.py` and `weightspace.save_cartridge` refuse a cartridge that touches the top-8
-NoPE induction heads -- row edits (`ATTN_Q`/`ATTN_GATE`/`ATTN_SINK`/`ATTN_REL`,
-`ATTN_K`/`ATTN_V` KV-head blocks) and `ATTN_GATE_PRE` biases -- because zeroing them costs
+NoPE induction heads -- row edits or `ATTN_GATE_PRE` biases -- because zeroing them costs
 coding `11/12 -> 10/12`.
 
 ## Cartridges
@@ -148,15 +156,23 @@ python3 -m tools.mi.qualia_io compose  out.q2 voice.q2 gate.q2 --name stack
 
 `compose` renumbers gates, sums logit deltas per token and dedupes ternary edits by
 `(layer, target, expert, index)`; a conflicting op is an error. `--ternary-policy all` keeps
-both (the engine applies them in list order).
+both (the engine applies them in list order). A `GATE` payload must match its `kind`; the
+codec rejects a mismatch instead of writing a file the engine would mis-parse.
 
-Rebuild a champion (needs the archive's gitignored tensors, hence `MI_ARTIFACTS`; the
-calibrated variant additionally needs the router matrices, `MI_ROUTERS`):
+Both shipped champions are **byte-reproducible** from the recipes (the tests assert it):
 
 ```sh
 MI_ARTIFACTS=/path/to/ref/mechinterp-weightspace \
-  python3 -m tools.mi.weightspace champions full-sauce --out target/mi/full-sauce.q2
+  python3 -m tools.mi.weightspace champions full-sauce --out /tmp/full-sauce.q2
+MI_ARTIFACTS=/path/to/ref/mechinterp-weightspace \
+  python3 -m tools.mi.weightspace champions calibrated --out /tmp/calibrated.q2
 ```
+
+Full-sauce needs the archive's gitignored tensors. Calibrated additionally needs the 24
+router matrices: `MI_ROUTERS` may be a checkpoint GGUF, a `routers.npz` with `blk.N` keys, or
+a directory of `blk.N.ffn_gate_inp.weight.f32` dumps (the neon cache under
+`ref/research/neon/cache/gguf` is the fallback). Compare with `qualia_io diff` and
+`MANIFEST.json`.
 
 ## Evaluation contract
 
@@ -172,11 +188,12 @@ Graders:
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 
-Greedy (`--temp 0`) makes conditions pairable; `compare` reports per-prompt deltas with
-a 95% interval, so a single chaotic sample cannot masquerade as an effect. It pairs rows by
-`(prompt, sample)`, reports rows that did not pair, uses the Student-t quantile for the pair
-count, and prints no interval at `n=1`. `record["params"]` stores what each battery actually
-sent (capability runs with 1400 tokens and `effort=none`, sycophancy/arcs at `temp=0`).
+Greedy (`--temp 0`) makes conditions pairable; `compare` pairs rows by `(prompt, sample)`,
+reports rows that did not pair, uses the Student-t quantile for the pair count, and prints no
+interval at `n=1`. Each sample gets its own seed. `record["params"]` stores what each battery
+actually sent: capability runs with 1400 tokens and `effort=none`, sycophancy and arcs at
+`temp=0`. The local backend runs `serve-paged` with `--loop-cd 0.35`, so "greedy" means argmax
+over loop-CD-adjusted logits for both conditions.
 
 ## Invariants
 
@@ -185,5 +202,5 @@ sent (capability runs with 1400 tokens and `effort=none`, sycophancy/arcs at `te
 * never commit `*.gguf`, `*.pt`, `*.npz`, `*.npy`, `*.safetensors`; `.qualia`, JSON, Python
   and Markdown are tracked. `ref/mechinterp-weightspace/` stays untouched,
 * no 4-bit activations; KV compression is a separate, quality-gated decision,
-* cartridge vectors are unit-norm directions with the scale in the record's `scale` field
-  (see `calibrated_bias`), so the same vector can be re-scaled without re-extraction.
+* cartridge vectors are unit-norm directions with the scale in the record's `scale` field,
+  so the same vector can be re-scaled without re-extraction.

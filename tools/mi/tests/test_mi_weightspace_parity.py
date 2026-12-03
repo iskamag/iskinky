@@ -79,6 +79,30 @@ class RouterWeightTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_ARCHIVE, "needs the archive's gitignored npz tensors")
+class ChampionRebuildTest(unittest.TestCase):
+    def test_full_sauce_rebuild_is_byte_identical(self):
+        champ = (REPO / "ref/champions/inkling-full-sauce.qualia").read_bytes()
+        self.assertEqual(W.full_sauce(W.Artifacts()).to_bytes(), champ)
+
+    def test_calibrated_rebuild_is_byte_identical(self):
+        art = W.Artifacts()
+        try:
+            routers = art.routers()
+        except FileNotFoundError:
+            self.skipTest("needs the 24 router matrices (MI_ROUTERS or the neon cache)")
+        champ = (REPO / "ref/champions/inkling-calibrated.qualia").read_bytes()
+        self.assertEqual(W.calibrated(art, routers=routers).to_bytes(), champ)
+
+    def test_manifest_hashes_match_the_shipped_files(self):
+        import hashlib
+        manifest = json.loads((REPO / "ref/champions/MANIFEST.json").read_text())
+        for entry in manifest["cartridges"]:
+            blob = (REPO / "ref/champions" / entry["file"]).read_bytes()
+            self.assertEqual(hashlib.sha256(blob).hexdigest(), entry["sha256"])
+            self.assertEqual(len(blob), entry["bytes"])
+
+
+@unittest.skipUnless(HAVE_ARCHIVE, "needs the archive's gitignored npz tensors")
 class CalibratedMetaTest(unittest.TestCase):
     def test_meta_counts_are_the_deduped_records(self):
         q = W.calibrated(W.Artifacts(), rare=False)

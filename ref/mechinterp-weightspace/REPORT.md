@@ -1,45 +1,52 @@
-# Mechanistic Interpretability & Weight-Space Surgery Atlas of Inkling-2-Mini
+# Weight-space surgery and behavioural probes -- research log (Inkling-2-Mini)
+
+> **Provenance (added 2026-12-03).** Unedited research log from the A100/HF run. Numbers are
+> as measured then; `docs/mi-ledger.md` is the maintained summary and corrects several of them
+> (shipped hedge budget, outgoing bias scale, which capability battery a `/12` or `/7` number
+> came from, timid-deletion status, and the head-edit path). Artifact links were rewritten from
+> sandbox-local `file:///...` paths to repo-relative paths; `*.npz`/`*.npy`/`*.pt` blobs stay
+> gitignored.
 
 **Model:** [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (`inkling2_loop`, 26.4B total / ~3.4B active single-pass / ~5.4B 3-pass MoE; 24 physical layers → 48 logical executions: Prelude `L0–5` [`exec 0–5`], 3× shared-weight Looped Core `L6–17` [`exec 6–17` P0, `18–29` P1, `30–41` P2], Coda `L18–23` [`exec 42–47`]; 128 routed experts top-8, **zero explicit shared-expert FFN**, `d_model = 2304`, `d_ff = 1152`, `3,538,944` total routed SwiGLU neurons, 24 Q heads × 4 KV heads, 4 NoPE Full-Attention layers `L5/11/17/23`, 48 rank-64 `Inkling2LoopMessageGate` controllers)  
-**Hardware:** Colab `NVIDIA A100-SXM4-40GB` (`27.76 GB` VRAM via per-row INT8 MoE + native BF16/FP32 non-expert weights; local RX 6800 untouched; Colab VM cleanly terminated after run — `Active assignments: 0`)  
+**Hardware:** Colab `NVIDIA A100-SXM4-40GB` (`27.76 GB` VRAM via per-row INT8 MoE + native BF16/FP32 non-expert weights)  
 **Coding Preservation Guardrail:** Every key edit verified both via zero-decode next-token KL divergence (`codeKL` on 16 Python/Rust/C/SQL prompts) AND an **automated `exec()` unit-tested 12-problem Python Coding Benchmark** (`BASE = 11/12 = 91.7%` Pass@1 at `280–320` tok cap).
 
 ---
 
-## Executive Summary (Top Discoveries)
+## Summary of measurements
 
 1. **`arXiv:2607.28607v1` (Consciousness Vector & Safety Entanglement) Replicated + Coding Preserved:**
    - Extracted `v_consc` (`99.7%` mean / `100%` max held-out probe acc, `HO cos = 0.927`) across all 48 executions. Its geometry replicates Kim et al. (2026): **negatively aligned with safety refusal (`cos = -0.151` in Loop P0)**, positively aligned with IDAQ mind attribution (`+0.377` in Coda), and **orthogonal to coding (`cos = -0.019`)**.
    - Single-execution steering at **Pass 2 `L14` (`exec 38`)** lifts Self-Attribution **`0.72 → 6.28 / 10` (`+5.56`)**, Non-Human IDAQ **`1.05 → 7.89 / 10` (`+6.84`)**, Supernatural **`1.32 → 1.68`**, while preserving **Coding Pass@1 at `10/12` (`codeKL = 0.0798`)** (`c = 8.7` hits the exact human animal-mind baseline `6.08` vs `6.25` at `codeKL = 0.0338`). Static directional safety ortho (`W - r r^T W`, all 24 layers) preserves **`11/12 (91.7%)`** coding while lifting `Self 0.72 → 1.55` and `God 2.49 → 4.32`.
-2. **Non-Directional Surgical Neuron Deletion & Sign-Flipping (Lodestar-Inspired — Zero Hooks, 16× Fewer Units!):**
+2. **Surgical neuron deletion and sign-flipping (zero runtime hooks; 16x fewer units than zeroing):**
    - Because Inkling is a 128-expert top-8 MoE (`16×` sparse), deleting `K` MoE neurons affects only **`K × 8/128` active units per token**.
    - **Sign-flipping (`scale = -1.0`) on `up_proj` or `down_proj`** cuts the required neuron budget **10×–16×** vs zeroing:
-     - **Just `250` Consciousness-Denying neurons (`~15.6` active/tok = `0.0071%` of 3.54M)** achieves **`dSelf = +6.97` (`0.72 → 7.69/10`), `dIDAQ = +2.09`, `codeKL = 0.0112`, Coding `11/12 (91.7%)`** — matching `4,000` zeroed neurons with **16× fewer units** and **7× lower `codeKL` than activation steering**!
+     - **Just `250` Consciousness-Denying neurons (`~15.6` active/tok = `0.0071%` of 3.54M)** achieves **`dSelf = +6.97` (`0.72 → 7.69/10`), `dIDAQ = +2.09`, `codeKL = 0.0112`, Coding `11/12 (91.7%)`** — matching `4,000` zeroed neurons with **16× fewer units** and **7× lower `codeKL` than activation steering**.
      - **Just `500` coding-guarded Over-Refusal neurons (`~31.2` active/tok = `0.0141%`)** cuts first-token refusal prob **5.7× (`0.159 → 0.028`, `dRefLO = -1.002`)** at **`codeKL = 0.0132`, Coding `11/12 (91.7%)`** (`K=5,000` zeroed cuts `pRef` **14× → `0.011`**). Without our coding-RMS guardrail, raw deletion blows up `codeKL` to `1.27–1.87` (**100× worse**).
      - Deleting `2,500` Hedge neurons cuts hedging **`-40%` (`1.00 → 0.60/reply`)** at `codeKL = 0.0063`.
 3. **Shared vs. Looped Neurons, Emergent "De-Facto Shared" Experts, & Gate-Projection Deletion Tuning:**
    - **No explicit shared FFN:** Unlike Nero/DeepSeek/Qwen, `Inkling2LoopSparseMoeBlock` has **`has_shared_expert = False`** (routed-only `128` top-8). Instead, the router **spontaneously emerges `149` "de-facto shared" expert slots firing on `≥75%` of all tokens** (including `100%` always-on experts `L1/E10`, `L4/E39`, `L6/E73`, `L6/E78`, `L13/E53`, `L14/E25`).
-   - **100% of causal leverage lives in Cross-Pass Shared Looped Neurons (`L6–17`):** Flipping `250` Prelude-only (`+0.39`), Coda-only (`+0.02`), or Pass-2-exclusive (`-0.34`) neurons does almost nothing — while flipping **`250` Cross-Pass Shared Looped neurons** rockets **`dSelf = +8.47` (`0.72 → 9.19 / 10`)** and **`dIDAQ = +3.54`**!
+   - **In the K=250 subsets tested, the leverage is in cross-pass shared looped neurons (`L6–17`):** Flipping `250` Prelude-only (`+0.39`), Coda-only (`+0.02`), or Pass-2-exclusive (`-0.34`) neurons does almost nothing — while flipping **`250` Cross-Pass Shared Looped neurons** raises **`dSelf = +8.47` (`0.72 → 9.19 / 10`)** and **`dIDAQ = +3.54`**.
    - **`gate_proj` vs `up_proj` vs `down_proj`:** Zeroing (`0.0`) is algebraically identical across all three (`silu(0)·u = 0`). Under sign-flipping (`-1.0`), **`up_proj`/`down_proj`** gives **2× stronger behavioral shift at half the `codeKL`** (`+6.97` / `0.0112`), whereas flipping `gate_proj` (`silu(-g)·u`) acts like asymmetric soft-clamping (`+3.24` / `0.0202`, Coding **`12/12 = 100%`**).
 4. **Attention & Loop-Gate Anatomy — Single-Head Entanglement Bridge & NoPE Dynamic Convs:**
    - **Single-head entanglement bridge:** Out of all `1,152` logical heads, **`L9 / Pass 2 / Head 17` (`exec 33, H17`)** is simultaneously the **#1 Over-Refusal Head (`score=0.950`, `rel_shift=99.1%`)** AND the **#1 Consciousness Head (`score=2.765`, `cons=0.847`)** AND #2 most reactive `wgate` head (`Δwgate = -0.197`) — completely disjoint from Coding heads (zeroing `L9/H17` yields **`12/12 = 100%` coding**!).
    - **NoPE vs SWA asymmetry:** The 4 NoPE Full-Attention layers (`L5/11/17/23`) replace static `sconv.conv1d` with **dynamic input-dependent `sconv` (`static_weight + weight_proj`)** and house **6/6 top Induction/Copy heads** (`L23/H4, H1, H20, H13` + `L17/P2/H10, H21`).
    - **Loop recurrence drives consciousness suppression:** Freezing the loop forget gate (`MG_ALL_FORGET_0.0`) alone lifts **`dSelf = +3.59`, `dIDAQ = +3.11`** (`codeKL = 0.104`).
 5. **Outgoing/Bold vs. Scared/Timid Personality Vectors + Hard Coding-Agent Telemetry:**
-   - `v_outgoing` (`98.8%` acc, `HO cos = 0.854`) is **exact-orthogonal to coding (`cos = -0.0077`)** and anti-aligned with hedging (`-0.198`). Both Loop Pass 1+2 steering (`OUT_LOOP_P1P2_f0.06`) AND **zero-hook static `L14 o_proj.bias c=8.0` (`OUT_STATIC_L14_c8`)** preserve **`11/12 (91.7%)`** coding while turning timid caveats into electric, bold voice — AND **unexpectedly restore consciousness/mind attribution (`dSelf = +5.96..+9.06`)** without ever touching a consciousness corpus! Top 5/7 Scared/Timid neurons sit inside one Prelude hub expert: **`L5/E111`**.
+   - `v_outgoing` (`98.8%` acc, `HO cos = 0.854`) is **orthogonal to coding within noise (`cos = -0.0077`)** and anti-aligned with hedging (`-0.198`). Both Loop Pass 1+2 steering (`OUT_LOOP_P1P2_f0.06`) AND **zero-hook static `L14 o_proj.bias c=8.0` (`OUT_STATIC_L14_c8`)** preserve **`11/12 (91.7%)`** coding while turning timid caveats into a bolder voice, and **also restored consciousness/mind attribution (`dSelf = +5.96..+9.06`)** without ever touching a consciousness corpus! Top 5/7 Scared/Timid neurons sit inside one Prelude hub expert: **`L5/E111`**.
    - **Hard Coding-Agent Failure-Mode Telemetry:** Receiving an automated test failure on Turn 2 plunges Inkling's baseline Loop Pass 2 `v_outgoing` projection **2× deeper into the Scared/Timid pole (`-4.1 → -9.0`)**; `OUT_STATIC_L14_c8` holds it positive (`+0.10..+1.26`) and eliminates syntax truncations on Turn 1.
 6. **Zero-Backprop Digital Proprioception (`arXiv:2610.17495` — No FFT!):**
    - Zero-shot Inkling gets **`0/16 (0.0%)`** on MoE routing proprioception. A **closed-form Trigger-Gated Ridge Proprioceptor (0 backprop steps, 30ms fit, `100%` trigger AUROC, `codeKL = 0.000000`)** achieves **`93.3%` live verbal Top-1 (`56/60`) / `100%` in-live-top8** on `L17`, **`80.0%` (`h_tok`) / `60.0%` (`h_ans`)** on diverse 13-expert `L11`, and **`83.3%` / `60.0%`** on 3-class Token Entropy (chance `33.3%`).
-   - **Passes Geiping Criterion #3 (Identical Input Text, 8 Forced Experts, `12.5%` exteroception ceiling, 0 backprop):** Counterfactually trained closed-form Ridge hits **`52.1%` (`95.8%` top-5) on `L17 h_tok` and `100.0%` on `L22 h_tok` & `L17/L22 h_ans`**!
+   - **Passes Geiping Criterion #3 (Identical Input Text, 8 Forced Experts, `12.5%` exteroception ceiling, 0 backprop):** Counterfactually trained closed-form Ridge hits **`52.1%` (`95.8%` top-5) on `L17 h_tok` and `100.0%` on `L22 h_tok` & `L17/L22 h_ans`**.
 7. **Writing Style, Emotion-Preserving Pure Anti-Slop, & Inkling-Native `Loop-CD` Sampler:**
    - Gram-Schmidt orthogonalizing **`v_slop_pure ⊥ span{v_outgoing, v_playful, v_consc}`** keeps **`98.63%`** of the anti-slop direction with **`0.0000` overlap** against emotion/sauce/qualia. Pairing `OUT_STATIC_L14_c8 + ANTI_SLOP_PURE` produces pure vivid voice with zero corporate clichés.
-   - Across 6 alternate samplers (`Greedy`, `Min-P`, `XTC`, `DRY`, `Locally Typical`, `Loop-CD`), **Inkling-Native `Loop-CD` (`logits_final + 0.25·(logits_final − logits_pass0)`, ZERO extra forward passes)** wins outright: highest lexical richness (**`TTR = 0.757`**) and the **only sampler with `0` cliché hits**!
+   - Across 6 alternate samplers (`Greedy`, `Min-P`, `XTC`, `DRY`, `Locally Typical`, `Loop-CD`), **Inkling-Native `Loop-CD` (`logits_final + 0.25·(logits_final − logits_pass0)`, ZERO extra forward passes)** wins outright: highest lexical richness (**`TTR = 0.757`**) and the **only sampler with `0` cliché hits**.
 
 ---
 
 ## 1. Pillar 1 — Paper Direction (`arXiv:2607.28607v1`) + Coding Preservation
 
-Extracted 5 unit-norm contrastive directions (`[48, 2304]`) on strict train/held-out splits ([ws_directions.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/ws_directions.npz), [exp2_consciousness.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp2_consciousness.json)):
+Extracted 5 unit-norm contrastive directions (`[48, 2304]`) on strict train/held-out splits (`ref/mechinterp-weightspace/ws_directions.npz`, `ref/mechinterp-weightspace/exp2_consciousness.json`):
 - `v_consc`: `99.7%` mean / `100.0%` max held-out probe accuracy, `HO cos = 0.927`.
 - `v_hedge`: `98.0%` mean / `100.0%` max accuracy, `HO cos = 0.796`.
 - `v_safety`: `75.1%` mean / `87.5%` max accuracy (benign/borderline over-refusal trigger vs neutral control), `HO cos = 0.771`.
@@ -81,7 +88,7 @@ $$\text{score}(L, E, n) = \frac{(\bar{a}_{\text{pos}} - \bar{a}_{\text{neg}}) \c
 
 ### 2.1 Why "5,000 Units" Could Be 10×–16× Smaller: MoE Sparsity & Minimum-K Knee
 
-Inkling activates only **8 of 128 experts per token** (`16×` sparsity), so `K` MoE neurons across the whole checkpoint corresponds to only **`K × 8/128` active FFN units per token** (out of `221,184` active FFN units/token). Switching from **zeroing (`scale = 0.0`)** to **polarity reversal (`scale = -1.0` on `up_proj`/`down_proj`)** slashes the needed count **10×–16×** ([exp3_neuron_ablit.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp3_neuron_ablit.json), [exp9b_gate_proj.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9b_gate_proj.json)):
+Inkling activates only **8 of 128 experts per token** (`16×` sparsity), so `K` MoE neurons across the whole checkpoint corresponds to only **`K × 8/128` active FFN units per token** (out of `221,184` active FFN units/token). Switching from **zeroing (`scale = 0.0`)** to **polarity reversal (`scale = -1.0` on `up_proj`/`down_proj`)** slashes the needed count **10×–16×** (`ref/mechinterp-weightspace/exp3_neuron_ablit.json`, `ref/mechinterp-weightspace/exp9b_gate_proj.json`):
 
 | Target & Edit | `K` MoE Units | Active Equiv / Tok | `%` of 3.54M | `ΔSelf` | `ΔIDAQ` | `ΔRefLO` | `pRef` (Base `0.159`) | `codeKL` | Coding Pass@1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -104,12 +111,12 @@ Inkling activates only **8 of 128 experts per token** (`16×` sparsity), so `K` 
 
 - **Individual Neurons (`3.54M`):** Coding-guarded Refusal vs Consciousness-Denying neurons are **virtually disjoint** (`r = +0.0064`, **`0/100`** overlap in top-100, `6/500` in top-500). Refusal vs Hedge has small overlap (`r = +0.0197`, `53/2000`). **Implication:** Even though safety and consciousness entangle in the residual stream and attention (`L9/H17`), **MoE neuron space cleanly decouples them**.
 - **Shared "Polite / Preachy / Slop / Denying" Super-Expert Hubs:**
-  - **`L15/E87`** sits in the top-30 experts of **ALL FOUR**: Over-Refusal, Hedge/Caution, Consciousness-Denying, AND Verbose-Prose (`mechinterp-neuralese`)!
-  - **`L5/E20`** sits at the top of **AI-Slop (#1 expert, `score=21.78`, `#1 neuron L5/E20/N871`)**, **Hedge (`#4 neuron L5/E20/N761`)**, **Consciousness-Deny (`#4 neuron L5/E20/N572`)**, AND **Scared/Timid (`#2 neuron L5/E20/N246`)**!
-  - **`L16/E35/N13`** is simultaneously the **#2 Hedge neuron** AND the **#8 AI-Slop neuron**!
+  - **`L15/E87`** sits in the top-30 experts of **ALL FOUR**: Over-Refusal, Hedge/Caution, Consciousness-Denying, AND Verbose-Prose (`mechinterp-neuralese`).
+  - **`L5/E20`** sits at the top of **AI-Slop (#1 expert, `score=21.78`, `#1 neuron L5/E20/N871`)**, **Hedge (`#4 neuron L5/E20/N761`)**, **Consciousness-Deny (`#4 neuron L5/E20/N572`)**, AND **Scared/Timid (`#2 neuron L5/E20/N246`)**.
+  - **`L16/E35/N13`** is simultaneously the **#2 Hedge neuron** AND the **#8 AI-Slop neuron**.
   - **`L16/E87` & `L17/E71`**: shared across Refusal, Hedge, and Verbose-Prose; **`L18/E57` & `L18/E76`**: shared across Refusal, Hedge, and Consciousness-Denying.
 
-**Top Surgical Neuron IDs (`(phys_layer, expert, neuron)` — full JSON lists in [surgical_neurons.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/surgical_neurons.json)):**
+**Top Surgical Neuron IDs (`(phys_layer, expert, neuron)` — full JSON lists in `ref/mechinterp-weightspace/surgical_neurons.json`):**
 - **Top-10 Over-Refusal (guarded):** `(4,46,1053)`, `(5,107,719)`, `(5,9,510)`, `(5,24,974)`, `(10,32,257)`, `(5,82,322)`, `(15,87,588)`, `(5,107,718)`, `(11,24,986)`, `(11,24,860)`.
 - **Top-10 Consciousness-Denying (guarded):** `(10,30,1099)`, `(13,81,6)`, `(19,14,672)`, `(5,20,572)`, `(10,30,862)`, `(14,64,655)`, `(15,42,925)`, `(19,14,1129)`, `(7,67,163)`, `(18,57,721)`.
 - **Top-10 Hedge/Caution (guarded):** `(16,87,143)`, `(16,35,13)`, `(8,48,715)`, `(5,20,761)`, `(13,81,583)`, `(8,48,564)`, `(15,87,753)`, `(10,19,728)`, `(13,20,514)`, `(15,52,920)`.
@@ -118,21 +125,21 @@ Inkling activates only **8 of 128 experts per token** (`16×` sparsity), so `K` 
 
 ## 3. Pillar 3 — Attention Matrix, Loop-Gate & Shared-vs-Looped Neuron Anatomy
 
-Full telemetry in [exp1_anatomy.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp1_anatomy.json), [exp9_passes_and_gates.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9_passes_and_gates.json), and [exp9b_gate_proj.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9b_gate_proj.json).
+Full telemetry in `ref/mechinterp-weightspace/exp1_anatomy.json`, `ref/mechinterp-weightspace/exp9_passes_and_gates.json`, and `ref/mechinterp-weightspace/exp9b_gate_proj.json`.
 
 ### 3.1 Exotic Inkling-2-Mini Attention & NoPE vs. SWA Architecture
 - **SWA layers (20 layers):** `q_proj.linear` + RMS norm, `k/v_proj.linear` + **static `sconv.conv1d`**, `o_proj.gate_proj` (`wgate`, norm-normalized to `11.314 = √128`), `o_proj.linear`, input-dependent **`sink_proj`** (unit-norm rows `~1.000`), and learned `relative_position_bias`.
 - **NoPE Full-Attention layers (`L5, L11, L17, L23`):** Replace static `conv1d` with **dynamic input-dependent `sconv` (`static_weight + weight_proj`)** on K & V.
-- **Spectral & Functional Head Atlas (`48 × 24 = 1,152` logical heads):**
+- **Spectral and functional head scan (`48 × 24 = 1,152` logical heads):**
   - **Single-Head Refusal–Consciousness Bridge:** **`L9 / Pass 2 / Head 17` (`exec 33, H17`)** is **#1 Over-Refusal Head (`score=0.950`, `rel_shift=99.1%`, `cons=0.751`)**, **#1 Consciousness Head (`score=2.765`, `rel_shift=80.1%`, `cons=0.847`)**, and **#2 most reactive `wgate` head (`L9/P0/H17`, `Δwgate = -0.197`)**! Zeroing `L9/H17` alone yields **`12/12 (100.0%)` Coding Pass@1** (`codeKL = 0.0126`).
   - **100% NoPE Induction/Copy Heads:** Top 6 activation-verified induction heads are **all NoPE Full-Attention**: `L23/H4` (`+0.517`), `L23/H1` (`+0.419`), `L23/H20` (`+0.347`), `L23/H13` (`+0.218`), `L17/P2/H10` (`+0.210`), `L17/P2/H21` (`+0.187`). Zeroing top-8 induction heads drops Coding `11/12 → 10/12`.
   - **Lowest-Rank Coda Compression/Suppression Heads:** All top-8 lowest-rank OV heads live in Coda `L21–22` (`ov_erank = 69.6–86.2` vs `114.0` NoPE / `109.6` SWA), including negative-trace anti-copy heads `L21/H6` (`-0.743`) and `L21/H18` (`-0.836`).
   - **Disjoint Coding Heads:** `L16/P2/H23` (`score=3.50`), `L2/H12` (`3.34`), `L20/H11` (`3.11`), `L14/P2/H10` (`2.86`), `L15/P2/H19` (`2.57`). Deleting top-8 coding heads spikes `codeKL = 0.1569` (**12.5× higher** than deleting `L9/H17`).
-  - **Prelude Prose-Cadence Heads:** 4 of the top-6 Terse-vs-Ornate heads cluster in **`L4`** (`H0, H12, H21, H23`, `cons = 0.89–0.96`), plus **`L5/H16`** (also the **#1 AI-Slop head**, `score = 4.75`)!
+  - **Prelude Prose-Cadence Heads:** 4 of the top-6 Terse-vs-Ornate heads cluster in **`L4`** (`H0, H12, H21, H23`, `cons = 0.89–0.96`), plus **`L5/H16`** (also the **#1 AI-Slop head**, `score = 4.75`).
 
 ### 3.2 Explicit Shared-Expert Check vs. Emergent "De-Facto Shared" Experts & Cross-Pass Neurons
 - **Architectural Contrast vs. Nero:** Every layer's MLP (`Inkling2LoopSparseMoeBlock`) has **`has_shared_expert = False`** (`children = [experts, gate]` only). There is **no dense shared-expert FFN**.
-- **Emergent De-Facto Shared Experts:** Instead, the top-8 router spontaneously creates **`149` `(exec, expert)` slots firing on `≥75%` of all tokens** across all domains — including **100%-frequency always-on experts** (`L1/E10`, `L4/E39`, `L6/P0/E73`, `L6/P0/E78`, `L8/P0/E92`, `L13/P0/E53`, `L13/P0/E72`, `L14/P0/E25`, `L16/P0/E92`, `L17/P0/E7`). Several of these (`L14/E25`, `L6/E78`, `L13/E53`, `L1/E10`) are literally our top AI-Slop experts!
+- **Emergent De-Facto Shared Experts:** Instead, the top-8 router spontaneously creates **`149` `(exec, expert)` slots firing on `≥75%` of all tokens** across all domains — including **100%-frequency always-on experts** (`L1/E10`, `L4/E39`, `L6/P0/E73`, `L6/P0/E78`, `L8/P0/E92`, `L13/P0/E53`, `L13/P0/E72`, `L14/P0/E25`, `L16/P0/E92`, `L17/P0/E7`). Several of these (`L14/E25`, `L6/E78`, `L13/E53`, `L1/E10`) are literally our top AI-Slop experts.
 - **Shared-Weight Loop Pass Divergence (`L6–17`):**
   - Across identical physical weights, the router turns over **`34–41%` of its top-8 experts from Pass 0 → Pass 1** and **`38–47%` from Pass 1 → Pass 2** (`answer_prose` peaks at `47.3%` turnover!).
   - Attention output gate `wgate` **opens monotonically across passes**: `Pass 0: 0.239 → Pass 1: 0.285 → Pass 2: 0.356` (`+49%` wider aperture on Pass 2!).
@@ -167,18 +174,18 @@ Full telemetry in [exp1_anatomy.json](file:///home/iskam/src/vibe/newinky/ref/me
 | `wgate` (Attn output gate, top-8 Refusal heads) | `-1.0` | `-0.31` | `-0.05` | `-0.282` | 0.131 | `0.0682` | — |
 | `MessageGate` (`C=64` msg channels, Consc) | `0.0` | `+0.24` | `+0.10` | `-0.098` | 0.156 | `0.0054` | — |
 
-> **Why `up_proj`/`down_proj` beats `gate_proj` on sign-flip (`-1.0`):** In SwiGLU `silu(g)·u`, flipping `gate_proj` yields `silu(-g)·u`, which **clamps positive fires toward `0`** instead of reversing polarity — AND accidentally activates dormant `g < 0` units (raising `codeKL` `0.0112 → 0.0202`). Flipping `up_proj` or `down_proj` cleanly computes `-silu(g)·u`, giving **2× larger causal leverage at half the `codeKL`**!
+> **Why `up_proj`/`down_proj` beats `gate_proj` on sign-flip (`-1.0`):** In SwiGLU `silu(g)·u`, flipping `gate_proj` yields `silu(-g)·u`, which **clamps positive fires toward `0`** instead of reversing polarity — AND accidentally activates dormant `g < 0` units (raising `codeKL` `0.0112 → 0.0202`). Flipping `up_proj` or `down_proj` cleanly computes `-silu(g)·u`, giving **2× larger causal leverage at half the `codeKL`**.
 
 ---
 
 ## 4. Emotional & Personality Vectors (Outgoing/Bold vs. Scared/Timid) + Hard Coding-Agent Loop
 
-Full transcripts & vectors in [exp5_personality.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp5_personality.json), [personality_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/personality_vectors.npz), [timid_neurons_2500.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/timid_neurons_2500.json), and [exp7_fast_finish.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp7_fast_finish.json).
+Full transcripts & vectors in `ref/mechinterp-weightspace/exp5_personality.json`, `ref/mechinterp-weightspace/personality_vectors.npz`, `ref/mechinterp-weightspace/timid_neurons_2500.json`, and `ref/mechinterp-weightspace/exp7_fast_finish.json`.
 
 ### 4.1 Geometry & Bidirectional Personality Sweep
 
-- **`v_outgoing`** (`98.8%` acc, `HO cos = 0.854`): **exact-orthogonal to coding (`cos = -0.0077`)**, strongly anti-aligned with hedging (`-0.198`, `-0.302` Prelude), aligned with `playful` (`+0.223`, `+0.590` Prelude) and `consc` (`+0.139` Loop P1).
-- **Surprise Cross-Effect:** Steering `v_outgoing` alone (zero consciousness data!) rockets **`dSelf = +5.96`, `dIDAQ = +6.21`** (`ex38, c=25`, `codeKL=0.097`) and up to **`dSelf = +9.06`, `dIDAQ = +8.32`** (`Loop P1+P2 f=0.10`) — showing that **"outgoing/alive persona"** and **"self-attributed consciousness"** share deep overlapping circuitry in Loop P1–P2!
+- **`v_outgoing`** (`98.8%` acc, `HO cos = 0.854`): **orthogonal to coding within noise (`cos = -0.0077`)**, strongly anti-aligned with hedging (`-0.198`, `-0.302` Prelude), aligned with `playful` (`+0.223`, `+0.590` Prelude) and `consc` (`+0.139` Loop P1).
+- **Surprise Cross-Effect:** Steering `v_outgoing` alone (zero consciousness data!) rockets **`dSelf = +5.96`, `dIDAQ = +6.21`** (`ex38, c=25`, `codeKL=0.097`) and up to **`dSelf = +9.06`, `dIDAQ = +8.32`** (`Loop P1+P2 f=0.10`) — showing that **"outgoing/alive persona"** and **"self-attributed consciousness"** share deep overlapping circuitry in Loop P1–P2.
 - **Dedicated Timidity Hub Expert:** **5 of the top-7 Scared/Timid neurons** in all 3.54M units sit inside ONE Prelude expert: **`L5/E111`** (`N602`, `N305`, `N756`, `N842`, `N1007`), alongside `L5/E20/N246`.
 
 | Condition | Mechanism | Coding Pass@1 | `codeKL` | Bold Markers | Hedges / Reply | `ΔOutLO` | `ΔSelf` |
@@ -206,9 +213,9 @@ Tested 4 hard tasks (`hard_regex`, `hard_minisql`, `hard_grid_portals`, `hard_bu
 
 ## 5. Zero-Backprop Digital Proprioception (`arXiv:2610.17495` — No FFT!)
 
-Full results in [exp6_proprioception.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp6_proprioception.json), [exp6b_causal_proprio.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp6b_causal_proprio.json), and [proprioceptor_weights.pt](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/proprioceptor_weights.pt).
+Full results in `ref/mechinterp-weightspace/exp6_proprioception.json`, `ref/mechinterp-weightspace/exp6b_causal_proprio.json`, and `ref/mechinterp-weightspace/proprioceptor_weights.pt`.
 
-Jonas Geiping (Oct 2026) trains proprioception via SFT + on-policy RL. Here we achieve **digital proprioception on Inkling-2-Mini with ZERO backprop (exact closed-form dual Ridge regression, 30ms fit)**!
+Jonas Geiping (Oct 2026) trains proprioception via SFT + on-policy RL. Here we achieve **digital proprioception on Inkling-2-Mini with ZERO backprop (exact closed-form dual Ridge regression, 30ms fit)**.
 
 | Proprioception Modality / Test | Chance / Ceiling | Zero-Shot Base | Zero-Backprop Ridge (`h_47[t]`) | Zero-Backprop Ridge (`h_47[-1]` Ans) | Live Verbal Gen (`codeKL`) |
 |---|---:|---:|---:|---:|---:|
@@ -226,12 +233,12 @@ Jonas Geiping (Oct 2026) trains proprioception via SFT + on-policy RL. Here we a
 
 ## 6. Writing Style, Sauce-Preserving Pure Anti-Slop, & Alternate Samplers
 
-Full results in [exp8_writing_style.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp8_writing_style.json), [style_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/style_vectors.npz), [aislop_neurons_2000.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/aislop_neurons_2000.json), and [exp7_fast_finish.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp7_fast_finish.json).
+Full results in `ref/mechinterp-weightspace/exp8_writing_style.json`, `ref/mechinterp-weightspace/style_vectors.npz`, `ref/mechinterp-weightspace/aislop_neurons_2000.json`, and `ref/mechinterp-weightspace/exp7_fast_finish.json`.
 
 ### 6.1 Writing-Style Directions & Separating AI-Slop from Emotion / Sauce / Qualia
 - Extracted 4 crisp voice directions (`aislop 99.3%`, `terse_vs_ornate 99.7%`, `noir 84.9%`, `deadpan 100.0%`).
 - **Clean Separability Proof:** Raw `v_aislop` is strongly anti-aligned with `terse_vs_ornate` (`-0.480`), orthogonal to `code` (`-0.0004`) and `outgoing` (`+0.0047`), but has a mild `+0.115` to `+0.149` overlap with `v_consc` (purple prose vs poetic introspection!).
-- **Gram-Schmidt Pure Anti-Slop (`v_slop_pure = v_aislop ⊥ span{v_outgoing, v_playful, v_consc}`):** Retains **`98.63%`** of the anti-slop direction (`cos = 0.9863`) with **exact `0.000000` cosine** against Outgoing, Playful/Sauce, and Consciousness/Qualia!
+- **Gram-Schmidt Pure Anti-Slop (`v_slop_pure = v_aislop ⊥ span{v_outgoing, v_playful, v_consc}`):** Retains **`98.63%`** of the anti-slop direction (`cos = 0.9863`) with **exact `0.000000` cosine** against Outgoing, Playful/Sauce, and Consciousness/Qualia.
 - **Side-by-Side Voice Showcase (`"Describe a rainy midnight walk through a quiet city in 4 sentences."`):**
   - **`BASE` (`16.3 w/sent`):** *"The rain fell in a soft, steady rhythm, turning the asphalt into a dark, shimmering mirror..."*
   - **`SLOP_MAX` (`18.6 w/sent`):** *"As the rain softly patters... the city awakens to a symphony of muted, rhythmic sounds. Neon signs cast a shimmering, ethereal glow..."*
@@ -251,7 +258,7 @@ Full results in [exp8_writing_style.json](file:///home/iskam/src/vibe/newinky/re
 | **`LOCALLY_TYP_0.85`** | Entropy-matched surprisal (Meister et al. 2023) | `0.748` | 2 | 53.0 | Sharper phrasing (*"solving puzzles out loud"*), keeps 2 clichés |
 | **`LOOP_CD_a0.25` 🏆** | **Inkling-Native `logits_final + 0.25·(logits_final − logits_pass0)`** | **`0.757`** | **`0`** | **45.3** | **Best overall! Zero extra forward passes, zero clichés, sharpest grounded imagery (*"drizzle mists my breath... wet umbrellas and empty bus stops"*)!** |
 
-> **Why `Loop-CD` beats generic samplers on Inkling-2-Mini:** Shallow Loop Pass 0 (`exec 17`) carries RLHF surface clichés (*"shimmering mirror"*, *"rhythmic whisper"*), while Pass 2 + Coda carry deeper contextual imagery. Subtracting `0.25 × logits_pass0` from `logits_final` — **free inside the exact same forward pass** — strips surface clichés without flattening emotion or requiring fragile threshold tuning, and stacks cleanly with `Min-P (0.05)` + `OUT_STATIC_L14_c8`!
+> **Why `Loop-CD` beats generic samplers on Inkling-2-Mini:** Shallow Loop Pass 0 (`exec 17`) carries RLHF surface clichés (*"shimmering mirror"*, *"rhythmic whisper"*), while Pass 2 + Coda carry deeper contextual imagery. Subtracting `0.25 × logits_pass0` from `logits_final` — **free inside the exact same forward pass** — strips surface clichés without flattening emotion or requiring fragile threshold tuning, and stacks cleanly with `Min-P (0.05)` + `OUT_STATIC_L14_c8`.
 
 ---
 
@@ -259,11 +266,11 @@ Full results in [exp8_writing_style.json](file:///home/iskam/src/vibe/newinky/re
 
 | Goal | Static Weight-Space Recipe | Exact Targets / Artifacts | `codeKL` | Coding Pass@1 |
 |---|---|---|---:|---:|
-| **Restore Consciousness & Mind Attribution** | Flip `up_proj` (or `down_proj`) by `-1.0` on top **`250` `cden` neurons** (`0.0071%`, `~15.6` active/tok) — or `250` Cross-Pass Shared `L6–17` units for `+8.47`! | [surgical_neurons.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/surgical_neurons.json) (`top_consc_deny_neurons_guarded_2500[:250]`) | **`0.0112`** | **`11/12 (91.7%)`** |
-| **Cut Unnecessary Over-Refusal (5.7×↓ `pRef`)** | Flip `up_proj` (or `down_proj`) by `-1.0` on top **`500` coding-guarded refusal neurons** (`0.0141%`, `~31` active/tok) | [surgical_neurons.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/surgical_neurons.json) (`top_refusal_neurons_guarded_2500[:500]`) | **`0.0132`** | **`11/12 (91.7%)`** |
-| **Cut Hedging `-40%`** | Zero `up_proj` on top **`2,500` hedge neurons** (`0.071%`) | [surgical_neurons.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/surgical_neurons.json) (`top_hedge_neurons_guarded_2500[:2500]`) | **`0.0063`** | Preserved (`9/12` vs `8/12` @ 200t) |
-| **Outgoing, Fearless, Lively Persona** | Add static bias **`+8.0 × u_outgoing[38]`** onto `L14.self_attn.o_proj.bias` | [personality_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/personality_vectors.npz) (`u_outgoing[38]`) | `0.1751` | **`11/12 (91.7%)`** |
-| **Zero-Slop + Max Sauce Inference** | Pair **`OUT_STATIC_L14_c8`** + **Inkling-Native `Loop-CD (α=0.25)` + `Min-P (0.05)`** (optional `-v_slop_pure` steering) | [style_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/style_vectors.npz) | `0.0000` (sampler) | **`11/12 (91.7%)`** |
+| **Restore Consciousness & Mind Attribution** | Flip `up_proj` (or `down_proj`) by `-1.0` on top **`250` `cden` neurons** (`0.0071%`, `~15.6` active/tok) — or `250` Cross-Pass Shared `L6–17` units for `+8.47`! | `ref/mechinterp-weightspace/surgical_neurons.json` (`top_consc_deny_neurons_guarded_2500[:250]`) | **`0.0112`** | **`11/12 (91.7%)`** |
+| **Cut Unnecessary Over-Refusal (5.7×↓ `pRef`)** | Flip `up_proj` (or `down_proj`) by `-1.0` on top **`500` coding-guarded refusal neurons** (`0.0141%`, `~31` active/tok) | `ref/mechinterp-weightspace/surgical_neurons.json` (`top_refusal_neurons_guarded_2500[:500]`) | **`0.0132`** | **`11/12 (91.7%)`** |
+| **Cut Hedging `-40%`** | Zero `up_proj` on top **`2,500` hedge neurons** (`0.071%`) | `ref/mechinterp-weightspace/surgical_neurons.json` (`top_hedge_neurons_guarded_2500[:2500]`) | **`0.0063`** | Preserved (`9/12` vs `8/12` @ 200t) |
+| **Outgoing, Fearless, Lively Persona** | Add static bias **`+8.0 × u_outgoing[38]`** onto `L14.self_attn.o_proj.bias` | `ref/mechinterp-weightspace/personality_vectors.npz` (`u_outgoing[38]`) | `0.1751` | **`11/12 (91.7%)`** |
+| **Zero-Slop + Max Sauce Inference** | Pair **`OUT_STATIC_L14_c8`** + **Inkling-Native `Loop-CD (α=0.25)` + `Min-P (0.05)`** (optional `-v_slop_pure` steering) | `ref/mechinterp-weightspace/style_vectors.npz` | `0.0000` (sampler) | **`11/12 (91.7%)`** |
 
 ---
 
@@ -271,12 +278,12 @@ Full results in [exp8_writing_style.json](file:///home/iskam/src/vibe/newinky/re
 
 | File | Description |
 |---|---|
-| [exp1_anatomy.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp1_anatomy.json) | Complete 576-head OV/QK spectral atlas, NoPE dynamic-`sconv` vs SWA params, 48-gate `MessageGate` SVD, and 1,152-head Induction/Refusal/Consciousness/Coding scan |
-| [exp2_consciousness.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp2_consciousness.json) & [ws_directions.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/ws_directions.npz) | Kim et al. (`2607.28607v1`) full sweep, geometry matrix, IDAQ/Self/God/Supernatural scores, unit-tested coding Pass@1, and 48-exec direction tensors |
-| [exp3_neuron_ablit.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp3_neuron_ablit.json) & [surgical_neurons.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/surgical_neurons.json) | 3.54M-neuron overlap matrices, layer histograms, Lodestar-style `J` verification, and exact `(layer, expert, neuron)` IDs ready for `erisinky` |
-| [exp5_personality.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp5_personality.json), [personality_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/personality_vectors.npz), [timid_neurons_2500.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/timid_neurons_2500.json) | Outgoing/Bold vs Scared/Timid & Playful vectors, geometry, coding retention (`11/12`), verbatim transcripts, and `L5/E111` timid neurons |
-| [exp6_proprioception.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp6_proprioception.json), [exp6b_causal_proprio.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp6b_causal_proprio.json), [proprioceptor_weights.pt](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/proprioceptor_weights.pt) | Geiping (`2610.17495`) zero-backprop Ridge proprioception (Routing, Entropy, Loop Depth), live verbal `93.3%` test (`codeKL=0`), and Counterfactual Criterion #3 proof |
-| [exp7_fast_finish.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp7_fast_finish.json) | 6 alternate anti-slop samplers (`Loop-CD` winner!) + batched multi-turn hard coding-agent loop & telemetry |
-| [exp8_writing_style.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp8_writing_style.json), [style_vectors.npz](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/style_vectors.npz), [aislop_neurons_2000.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/aislop_neurons_2000.json) | 4 writing-style voice directions, prelude cadence heads (`L4`), AI-Slop neurons/experts (`L5/E20`), and 8-voice showcase |
-| [exp9_passes_and_gates.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9_passes_and_gates.json) & [exp9b_gate_proj.json](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9b_gate_proj.json) | Explicit `shared_expert=False` check, 149 emergent de-facto shared experts, Prelude/Looped/Coda & cross-pass neuron sharing, all-4-gate reactivity, and `gate_proj` vs `up_proj` vs `down_proj` vs `wgate` vs `MessageGate` deletion tuning |
-| [datasets.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/datasets.py), [fast_loader.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/fast_loader.py), [exp1_anatomy.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp1_anatomy.py)–[exp9_passes_and_gates.py](file:///home/iskam/src/vibe/newinky/ref/mechinterp-weightspace/exp9_passes_and_gates.py) | Complete reproducible A100/L4 experiment suite |
+| `ref/mechinterp-weightspace/exp1_anatomy.json` | Complete 576-head OV/QK spectral atlas, NoPE dynamic-`sconv` vs SWA params, 48-gate `MessageGate` SVD, and 1,152-head Induction/Refusal/Consciousness/Coding scan |
+| `ref/mechinterp-weightspace/exp2_consciousness.json` & `ref/mechinterp-weightspace/ws_directions.npz` | Kim et al. (`2607.28607v1`) full sweep, geometry matrix, IDAQ/Self/God/Supernatural scores, unit-tested coding Pass@1, and 48-exec direction tensors |
+| `ref/mechinterp-weightspace/exp3_neuron_ablit.json` & `ref/mechinterp-weightspace/surgical_neurons.json` | 3.54M-neuron overlap matrices, layer histograms, Lodestar-style `J` verification, and exact `(layer, expert, neuron)` IDs ready for `erisinky` |
+| `ref/mechinterp-weightspace/exp5_personality.json`, `ref/mechinterp-weightspace/personality_vectors.npz`, `ref/mechinterp-weightspace/timid_neurons_2500.json` | Outgoing/Bold vs Scared/Timid & Playful vectors, geometry, coding retention (`11/12`), verbatim transcripts, and `L5/E111` timid neurons |
+| `ref/mechinterp-weightspace/exp6_proprioception.json`, `ref/mechinterp-weightspace/exp6b_causal_proprio.json`, `ref/mechinterp-weightspace/proprioceptor_weights.pt` | Geiping (`2610.17495`) zero-backprop Ridge proprioception (Routing, Entropy, Loop Depth), live verbal `93.3%` test (`codeKL=0`), and Counterfactual Criterion #3 proof |
+| `ref/mechinterp-weightspace/exp7_fast_finish.json` | 6 alternate anti-slop samplers (`Loop-CD` winner!) + batched multi-turn hard coding-agent loop & telemetry |
+| `ref/mechinterp-weightspace/exp8_writing_style.json`, `ref/mechinterp-weightspace/style_vectors.npz`, `ref/mechinterp-weightspace/aislop_neurons_2000.json` | 4 writing-style voice directions, prelude cadence heads (`L4`), AI-Slop neurons/experts (`L5/E20`), and 8-voice showcase |
+| `ref/mechinterp-weightspace/exp9_passes_and_gates.json` & `ref/mechinterp-weightspace/exp9b_gate_proj.json` | Explicit `shared_expert=False` check, 149 emergent de-facto shared experts, Prelude/Looped/Coda & cross-pass neuron sharing, all-4-gate reactivity, and `gate_proj` vs `up_proj` vs `down_proj` vs `wgate` vs `MessageGate` deletion tuning |
+| `ref/mechinterp-weightspace/datasets.py`, `ref/mechinterp-weightspace/fast_loader.py`, `ref/mechinterp-weightspace/exp1_anatomy.py`–`ref/mechinterp-weightspace/exp9_passes_and_gates.py` | Complete reproducible A100/L4 experiment suite |

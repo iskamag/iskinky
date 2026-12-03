@@ -27,14 +27,16 @@ from typing import Iterable, Mapping, Sequence
 
 try:
     from tools.mi.qualia_io import (
-        BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, NO_GATE, QUALIA_E, BiasEdit, BiasTarget,
+        BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, N_LAYERS, NO_GATE, QUALIA_E, BiasEdit,
+        BiasTarget,
         Gate, GateCombine, GateKind, LowRank, ProbeParams, QualiaFile, TernaryEdit, TernaryOp,
         TernaryTarget, exec_of, exec_to_layer_pass,
     )
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from tools.mi.qualia_io import (
-        BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, NO_GATE, QUALIA_E, BiasEdit, BiasTarget,
+        BIAS_FLAG_THINK_ONLY, N_EXEC, N_EXPERTS, N_LAYERS, NO_GATE, QUALIA_E, BiasEdit,
+        BiasTarget,
         Gate, GateCombine, GateKind, LowRank, ProbeParams, QualiaFile, TernaryEdit, TernaryOp,
         TernaryTarget, exec_of, exec_to_layer_pass,
     )
@@ -69,8 +71,13 @@ def project(x, u):
     return np.asarray(x, "float32") @ unit(u).astype("float32")
 
 
-def gram_schmidt_perp(v, basis: Sequence):
-    """`v` with every `basis` span direction removed, renormalized (pure anti-slop recipe)."""
+def gram_schmidt_perp(v, basis: Sequence, *, normalize: bool = True):
+    """`v` with every `basis` span direction removed.
+
+    `normalize=False` returns the raw projection, which is what the calibrated archive's
+    `gram_schmidt_perp` does -- it normalizes once afterwards with `unit()`. Normalizing
+    here as well is a second float32 rounding and moves the vector by 1 ULP.
+    """
     np = _np()
     u = np.asarray(v, "float64").copy()
     ortho: list = []
@@ -83,6 +90,8 @@ def gram_schmidt_perp(v, basis: Sequence):
             ortho.append(w / n)
     for q in ortho:
         u -= float(u @ q) * q
+    if not normalize:
+        return u.astype("float32")
     n = float(np.linalg.norm(u))
     if n <= 1e-12:
         raise ValueError("vector lies inside the basis span")
@@ -109,7 +118,8 @@ def rare_project(v, router, *, renorm: bool = True):
     if n <= 1e-12:
         raise ValueError("direction lies entirely in the router row space")
     if renorm:
-        p = p / n * float(np.linalg.norm(x))
+        # archive parity: renormalize to the float32 input's norm (float32 reduction)
+        p = p / n * float(np.linalg.norm(np.asarray(v, "float32")))
     vis_before = float(np.linalg.norm(w @ x) / (np.linalg.norm(x) * s[0]))
     vis_after = float(np.linalg.norm(w @ p) / (np.linalg.norm(p) * s[0]))
     stats = {"retained": n / max(float(np.linalg.norm(x)), 1e-12), "rank": rank,
@@ -629,7 +639,7 @@ def lowrank_adapter(exec_idx: int, a, b, *, target: BiasTarget = BiasTarget.POST
 
 
 def anti_slop_pure(aislop, outgoing, playful, consc, *, exec_idx: int | None = None,
-                   return_cos: bool = False):
+                   return_cos: bool = False, normalize: bool = True):
     """`u_aislop` with the span{outgoing, playful, consc} removed (98.63% retained @ ex38)."""
     np = _np()
     a = np.asarray(aislop, "float32")
@@ -639,7 +649,8 @@ def anti_slop_pure(aislop, outgoing, playful, consc, *, exec_idx: int | None = N
         a = a[exec_idx]
     pick = (lambda v: np.asarray(v, "float32")[exec_idx] if np.asarray(v).ndim == 2
             else np.asarray(v, "float32"))
-    pure = gram_schmidt_perp(a, [pick(outgoing), pick(playful), pick(consc)])
+    pure = gram_schmidt_perp(a, [pick(outgoing), pick(playful), pick(consc)],
+                             normalize=normalize)
     if not return_cos:
         return pure
     return pure, {"retained": cos(pure, a),
@@ -714,23 +725,42 @@ class Artifacts:
         raise FileNotFoundError("no base_res_norm table; pass res_norm_ref explicitly")
 
     def routers(self) -> dict[int, object]:
-        """`{phys_layer: [128, d_model]}` router matrices, from `MI_ROUTERS` or a GGUF."""
+        """`{phys_layer: [128, d_model]}` router matrices.
+
+        Sources, in order: `MI_ROUTERS` (a `routers.npz` with `blk.N` keys, a checkpoint
+        GGUF, or a directory of `blk.N.ffn_gate_inp.weight.f32` dumps), then
+        `routers.npz`/`cache/routers.npz` in the archive, then the neon cache directory.
+        """
         import os
         from tools.mi.probe_io import GgufFile
+
+        def from_f32_dir(d: Path) -> dict[int, object] | None:
+            files = [d / f"blk.{l}.ffn_gate_inp.weight.f32" for l in range(N_LAYERS)]
+            if not all(f.exists() for f in files):
+                return None
+            return {l: _np().fromfile(f, dtype="<f4").reshape(N_EXPERTS, QUALIA_E)
+                    for l, f in enumerate(files)}
+
         spec = os.environ.get("MI_ROUTERS")
         candidates = [Path(spec)] if spec else []
-        candidates += [self.root / "routers.npz", self.root / "cache/routers.npz"]
+        candidates += [self.root / "routers.npz", self.root / "cache/routers.npz",
+                       self.root.parent / "research/neon/cache/gguf"]
         for p in candidates:
-            if p.suffix == ".npz" and p.exists():
+            if p.is_dir():
+                got = from_f32_dir(p)
+                if got is not None:
+                    return got
+            elif p.suffix == ".npz" and p.exists():
                 z = _np().load(p)
                 return {l: z[f"blk.{l}"] if f"blk.{l}" in z.files else z[str(l)]
                         for l in range(N_LAYERS)}
-            if p.suffix == ".gguf" and p.exists():
+            elif p.suffix == ".gguf" and p.exists():
                 with GgufFile(p) as g:
                     return {l: g.read(f"blk.{l}.ffn_gate_inp.weight") for l in range(N_LAYERS)}
         raise FileNotFoundError(
             "RARE needs the 24 router matrices: set MI_ROUTERS to a routers.npz "
-            "(keys 'blk.N') or to the checkpoint GGUF")
+            "(keys 'blk.N'), a checkpoint GGUF, or a directory of "
+            "blk.N.ffn_gate_inp.weight.f32 dumps")
 
 
 # ================================================================ recipes
@@ -793,6 +823,13 @@ def full_sauce(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: in
                       meta=json.dumps(meta, separators=(",", ":")))
 
 
+def _profile_entry(phys: int, bias: BiasEdit, pct_norm: float, vec) -> dict:
+    """One `profile` block entry, byte-compatible with the archive's builder."""
+    return {"phys": phys, "pass_mask": bias.pass_mask, "scale": bias.scale,
+            "pct_norm": pct_norm,
+            "norm": float(_np().linalg.norm(_np().asarray(vec, "float32")))}
+
+
 def calibrated(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: int = 1500,
                neuralese_alpha: float = 0.06, outgoing_pct: float = 9.86,
                slop_pct: float = 4.93, rare: bool = True,
@@ -810,33 +847,62 @@ def calibrated(art: Artifacts, *, cden: int = 250, refusal: int = 500, hedge: in
     pv, sv, ws = art.personality(), art.style(), art.directions()
     if rare and routers is None:
         routers = art.routers()
-    biases = []
+    biases: list = []
+    profile = {"neuralese": [], "outgoing": {}, "slop": {}}
     for ex in (14, 26, 38):
         layer = exec_to_layer_pass(ex)[0]
         v = unit(pv["u_outgoing"][ex])
         if rare:
             v, _stats = rare_project(v, routers[layer])
-        biases.append(calibrated_bias(ex, v, outgoing_pct, rn))
+        bias = calibrated_bias(ex, v, outgoing_pct, rn)
+        biases.append(bias)
+        profile["outgoing"][str(ex)] = _profile_entry(layer, bias, float(outgoing_pct), v)
         u_pure = anti_slop_pure(sv["u_aislop"], pv["u_outgoing"], pv["u_playful"],
-                                ws["u_consc"], exec_idx=ex)
+                                ws["u_consc"], exec_idx=ex, normalize=False)
         v_pure = unit(u_pure)
         if rare:
             v_pure, _stats = rare_project(v_pure, routers[layer])
-        biases.append(calibrated_bias(ex, v_pure, slop_pct, rn, sign=-1.0))
-    biases += neuralese_biases(art.prose_pair(), rn, alpha=neuralese_alpha,
-                               routers=routers, rare=rare)
+        bias = calibrated_bias(ex, v_pure, slop_pct, rn, sign=-1.0)
+        biases.append(bias)
+        profile["slop"][str(ex)] = _profile_entry(layer, bias, float(slop_pct), v_pure)
+    nb = neuralese_biases(art.prose_pair(), rn, alpha=neuralese_alpha,
+                          routers=routers, rare=rare)
+    biases += nb
+    for b in sorted(nb, key=lambda b: exec_of(b.layer, b.pass_mask.bit_length() - 1)):
+        ent = _profile_entry(b.layer, b, 100.0 * neuralese_alpha, b.data)
+        profile["neuralese"].append({
+            "exec": exec_of(b.layer, b.pass_mask.bit_length() - 1), "phys": ent["phys"],
+            "pass_mask": ent["pass_mask"], "scale": ent["scale"],
+            "pct_norm": ent["pct_norm"], "scale_unit": "rms", "norm": ent["norm"]})
     # engine add order: PostAttn (target 0) then PostFfn, (layer, pass, scale desc)
     biases.sort(key=lambda b: (int(b.target), b.layer, b.pass_mask, -b.scale))
-    m = {"name": "calibrated-v1", "format": "QUALIA02",
-         "units": "bias vectors unit-norm; scale = fraction of res_norm_ref[exec] "
-                  "(HF mean residual L2 norm)",
-         "recipe": {"ternary": {**counts,
-                                "dedup_skipped": cden + refusal + hedge - len(ternary)},
-                    "neuralese": {"alpha": neuralese_alpha, "records": 24},
-                    "outgoing": {"execs": "14,26,38", "rel_pct_norm": outgoing_pct},
-                    "slop_pure": {"execs": "14,26,38", "rel_pct_norm": slop_pct}},
-         "res_norm_ref": list(rn)}
-    q = QualiaFile(ternary=ternary, biases=biases, meta=json.dumps(meta or m, sort_keys=True))
+    m = {
+        "name": "calibrated-v1",
+        "format": "QUALIA02",
+        "units": "bias vectors unit-norm; scale = fraction of res_norm_ref[exec] "
+                 "(HF mean residual L2 norm)",
+        "recipe": {
+            "ternary": {**counts, "dedup_skipped": cden + refusal + hedge - len(ternary)},
+            "neuralese": {"execs": list(range(18, 42)), "alpha": neuralese_alpha,
+                          "scale_unit": "rms", "rare": "renorm" if rare else "off",
+                          "records": 24},
+            "outgoing": {"execs": "14,26,38", "rel_pct_norm": float(outgoing_pct),
+                         "rare": "renorm" if rare else "off"},
+            "slop_pure": {"execs": "14,26,38", "rel_pct_norm": float(slop_pct),
+                          "rare": "renorm" if rare else "off"},
+            "slop_pure_cos_to_aislop": {
+                str(ex): float(_np().dot(unit(anti_slop_pure(
+                    sv["u_aislop"], pv["u_outgoing"], pv["u_playful"], ws["u_consc"],
+                    exec_idx=ex, normalize=False)), unit(sv["u_aislop"][ex])))
+                for ex in (14, 26, 38)},
+        },
+        "res_norm_ref": [round(float(x), 3) for x in rn],
+        "profile": profile,
+        "note": "24 unit-norm neuralese @6% res_norm_ref; per-pass outgoing 9.86% / "
+                "anti-slop 4.93%; RARE renorm; v1 ternary set",
+    }
+    q = QualiaFile(ternary=ternary, biases=biases,
+                   meta=json.dumps(meta or m, separators=(",", ":")))
     q.validate()
     return q
 
