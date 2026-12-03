@@ -378,6 +378,8 @@ over loop-CD-adjusted logits for both conditions.
 ## Invariants
 
 * one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring,
+  `tools/mi/gpuq.py` wraps that same lock and publishes owner/eta/note so a waiter can decide
+  whether to return later instead of polling, and `gpuq status` names the current holder,
 * `INK_VRAM_RESERVE=536870912` on the dev card,
 * never commit `*.gguf`, `*.pt`, `*.npz`, `*.npy`, `*.safetensors`; `.qualia`, JSON, Python
   and Markdown are tracked. `ref/mechinterp-weightspace/` stays untouched,

@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""`tools.mi.gpuq`: the lock record's lifecycle, staleness, and exit-code passthrough."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO))
+
+from tools.mi import gpuq  # noqa: E402
+
+
+class GpuqTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.lock = self.dir / "lock"
+        self.lock.write_text("")
+        os.environ["GPUQ_STATE"] = str(self.dir / "q")
+
+    def tearDown(self):
+        os.environ.pop("GPUQ_STATE", None)
+
+    def test_exit_code_passes_and_the_record_is_removed(self):
+        rc = gpuq.run([sys.executable, "-c", "import sys; sys.exit(7)"], eta=60, note="unit",
+                      lock=str(self.lock))
+        self.assertEqual(rc, 7)
+        self.assertEqual(gpuq.records(), [])
+
+    def test_a_dead_pid_record_is_pruned(self):
+        gpuq.publish(999_999, owner="ghost", cmd="x", eta=1, note="", state="running")
+        self.assertEqual(gpuq.records(), [])
+        self.assertEqual(list((self.dir / "q").glob("*.json")), [])
+
+    def test_jobs_serialize_on_the_same_flock(self):
+        env = {**os.environ, "GPUQ_STATE": str(self.dir / "q")}
+        argv = [sys.executable, "-m", "tools.mi.gpuq", "run", "--lock", str(self.lock), "--eta", "5",
+                "--", sys.executable, "-c", "import time; time.sleep(0.3)"]
+        import time
+        t0 = time.time()
+        procs = [subprocess.Popen(argv, env=env, cwd=str(REPO)) for _ in range(2)]
+        self.assertEqual([p.wait() for p in procs], [0, 0])
+        self.assertGreater(time.time() - t0, 0.55)     # 2 x 0.3s cannot overlap
+
+    def test_status_names_the_running_job(self):
+        env = {**os.environ, "GPUQ_STATE": str(self.dir / "q")}
+        p = subprocess.Popen([sys.executable, "-m", "tools.mi.gpuq", "run", "--lock", str(self.lock),
+                              "--eta", "5", "--note", "unit-job", "--",
+                              sys.executable, "-c", "import time; time.sleep(0.6)"],
+                             env=env, cwd=str(REPO))
+        try:
+            import time
+            for _ in range(40):                        # wait until it holds the lock
+                if any("unit-job" in str(r) for r in gpuq.records()):
+                    break
+                time.sleep(0.05)
+            self.assertTrue(any(r.get("note") == "unit-job" for r in gpuq.records()))
+        finally:
+            p.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()
