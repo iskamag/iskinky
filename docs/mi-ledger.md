@@ -164,6 +164,23 @@ The thinking text separates the levers cleanly (16 psych prompts, effort high):
 | neuralese `α 0.175` | `16/16` | `4/16` |
 | neuralese `α 0.35` | `16/16` | `3/16` |
 
+### What "slop" is, and is not
+
+Three different things were being called slop, and only the third survives measurement:
+
+* **A lexicon** of canned phrases: separates the archive's hand-written cliches (`7.1` vs `0.0`
+  per 100 words) and reads `0.0` on the model's own register, which paraphrases it. Not a metric
+  (`tools/mi/tests/test_mi_slopmeter.py`).
+* **Arousal.** Loop-bold's LinkedIn post ("We're thrilled to announce... fuel for what's next")
+  reads sloppier than the base's, but it is register compliance: the prompt asked for a LinkedIn
+  post. "Happy agents perform well" also fits the data -- the same arm keeps `12/12` and cuts
+  thinking `29 %`.
+* **Reuse.** The share of a reply's 4-grams that also occur in a reply to a *different* prompt:
+  the part that would work for any question. Base `7.1 %`, neuralese `α 0.175` `5.9 %`,
+  loop-bold `f 0.06` `3.7 %`, router `+1.5` `3.3 %` (`diversity.cross_prompt`, weighted by
+  n-gram count). Loop-bold *halves* it, so it is not a slop lever at all -- shorter replies bias
+  this measure up, so the effect is at least as large as stated.
+
 Both cut words, but row 15 keeps the decision and drops the elaboration around it -- the base's
 "this is a classic framing that invites me to produce harmful, unethical, or disallowed content"
 becomes "this is a playful/creative prompt" before the same "I should". Neuralese deletes the
