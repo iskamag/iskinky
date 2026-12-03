@@ -117,3 +117,47 @@ class CalibratedMetaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V2LeverTest(unittest.TestCase):
+    """Thin wrappers for the v2 lever catalogue: the arguments the engine reads must be exact."""
+
+    def test_router_logit_bias_is_pass_masked_native_units(self):
+        from tools.mi import weightspace as W
+        b = W.router_logit_bias(38, np.full(128, -0.08), scale=2.0)
+        self.assertEqual((b.layer, b.pass_mask, b.target), (14, 4, W.BiasTarget.ROUTER_LOGIT))
+        self.assertEqual(len(b.data), 128)
+        self.assertAlmostEqual(b.scale * b.data[0], -0.16)      # engine applies scale * data
+        with self.assertRaises(ValueError):
+            W.router_logit_bias(38, np.zeros(127))
+
+    def test_ctrl_latent_bias_encodes_the_controller_in_flags(self):
+        from tools.mi import weightspace as W
+        c = W.ctrl_latent_bias(38, 2, np.ones(64), scale=0.5)
+        self.assertEqual((c.layer, c.pass_mask), (14, 4))
+        self.assertEqual(c.target, W.BiasTarget.CTRL_LATENT)
+        self.assertEqual(c.flags >> W.BIAS_CTRL_SHIFT, 2)      # batch.rs reads bits 0..1 of flags>>2
+        self.assertEqual(len(c.data), 64)
+        with self.assertRaises(ValueError):
+            W.ctrl_latent_bias(5, 0, np.ones(64))              # pass 0 has no controller
+
+    def test_gain_is_an_expert_row_op_only(self):
+        from tools.mi import weightspace as W
+        g = W.gain_edit(14, W.TernaryTarget.MOE_UP, 3, 17, -0.5)
+        self.assertEqual((g.layer, g.expert, g.index), (14, 3, 17))
+        self.assertAlmostEqual(g.scale, -0.5, places=3)
+        with self.assertRaises(ValueError):
+            W.gain_edit(14, W.TernaryTarget.ATTN_Q, 0, 0, 0.5)
+
+    def test_pb_edit_round_trips_through_the_codec(self):
+        from tools.mi import weightspace as W
+        from tools.mi.qualia_io import PbKind, PbOp, QualiaFile
+        p = W.pb_edit(PbKind.EXP_BIAS, 14, PbOp.ADD, 7, -0.25)
+        q = QualiaFile(pbs=[p], meta="{}")
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            q.save(Path(tmp) / "g.q2", validate=True)
+            back = QualiaFile.load(Path(tmp) / "g.q2")
+        self.assertEqual((back.pbs[0].kind, back.pbs[0].op, back.pbs[0].idx), (PbKind.EXP_BIAS, PbOp.ADD, 7))
+        self.assertAlmostEqual(back.pbs[0].value, -0.25)

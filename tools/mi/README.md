@@ -22,6 +22,7 @@ layer plus a pass mask.
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
+| `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -195,6 +196,22 @@ router matrices: `MI_ROUTERS` may be a checkpoint GGUF, a `routers.npz` with `bl
 a directory of `blk.N.ffn_gate_inp.weight.f32` dumps (the neon cache under
 `ref/research/neon/cache/gguf` is the fallback). Compare with `qualia_io diff` and
 `MANIFEST.json`.
+
+## Arms
+
+`arm.py` is the one command that produces a comparable record for a cartridge: teacher-forced KL
+per corpus, then the OpenAI batteries (`psych`/`capability`/`sycophancy`), then the deltas against a
+stored baseline. It hashes the cartridge, so a record names the exact file it measured.
+
+```sh
+python3 -m tools.mi.arm run --name base --out ref/mi/arms/base.json
+python3 -m tools.mi.arm run --name effort_gate --qualia X.q2 \
+    --baseline ref/mi/arms/base.json --out ref/mi/arms/effort_gate.json
+```
+
+Cost is one load per corpus plus one `serve-paged` load. Fix the effort level across arms: the
+psych battery runs at `--effort low` (short thinking), so an arm that changes deliberation has
+little room to show it there -- run the same arm at `--effort high` when that is the question.
 
 ## Evaluation contract
 
