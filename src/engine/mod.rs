@@ -1519,7 +1519,8 @@ impl Engine {
             pf_fast: std::cell::Cell::new(false),
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
-            loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0), cs_bak, kv_bak,
+            loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
+            cs_bak, kv_bak,
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab, rope_dim,
         };
