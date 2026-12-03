@@ -56,9 +56,17 @@ impl Engine {
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = alpha != 0.0;
-        let dual_tail = cd && self.dual_tail_enabled(total_ntok);
+        // A *packed* contrast tail writes the contrast K/V row of every token of the block before any
+        // query runs, so the contrast at token `b` reads the contrast rows of the tokens before it.
+        // Sequential decode always reads the real rows of positions `< pos`, so a block of more than
+        // one token needs the tail one token at a time (after the real tail has written the rows);
+        // `dual_tail` (real+early rows through the tail in one pass) has the same intra-block read.
+        let dual_tail = cd && total_ntok == 1 && self.dual_tail_enabled(total_ntok);
+        let cd_per_token = cd && total_ntok > 1;
 
-        self.batch_arena(if dual_tail { total_ntok * 2 } else { total_ntok });
+        // The spare slices `total_ntok..2*total_ntok` hold the `cd_pass` state vectors until the tail
+        // has run: `dual_tail` reads them as the extra rows, the per-token walk as its input states.
+        self.batch_arena(if dual_tail || cd_per_token { total_ntok * 2 } else { total_ntok });
         for &(seq, pos0, tokens) in blocks {
             self.set_tokens_on(seq, pos0, tokens);
             if self.sparse_on() {
@@ -75,7 +83,7 @@ impl Engine {
         let d = bd.as_ref().unwrap();
 
         let cb = self.gpu.cmd();
-        let e = Enc::new(&cb);
+        let mut e = Enc::new(&cb);
         self.bind_batch(&e, d);
 
         // 1. Snapshot all 48 slots' CS for every participating stream into its `spec.cs_pre` slot.
@@ -129,7 +137,7 @@ impl Engine {
         let prelude = cur;
         let prelude_blocks = cur_blocks.clone();
         let mut bank = (0usize, 0usize);
-        let mut saved_early_nvec = 0usize;
+        let mut saved_nvec = 0usize;
         for pass in 0..N_PASS {
             if pass > 0 { cur = prelude; cur_blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
@@ -141,13 +149,13 @@ impl Engine {
             }
             bank = (*cur_blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if cd && pass == cd_pass {
-                if dual_tail {
+                if dual_tail || cd_per_token {
                     // Save Pass-`cd_pass` hidden states [cur_blocks.., cur] into `ar.msg[0..4]` of
                     // free slices `total_ntok..2*total_ntok` (completely disjoint from `Arena::vec(0..16)`
                     // and untouched by Pass 1/2!).
                     let nvec = cur_blocks.len() + 1;
                     assert!(nvec <= 4, "dual_tail expected <= 4 state vectors, got {nvec}");
-                    saved_early_nvec = nvec;
+                    saved_nvec = nvec;
                     for b in 0..total_ntok {
                         let s_src = (b * d.stride) as u32;
                         let s_dst = ((total_ntok + b) * d.stride) as u32;
@@ -157,6 +165,7 @@ impl Engine {
                         self.copy_f32(&e, &d.buf, s_src + Arena::vec(cur), &d.buf, s_dst + self.ar.msg[cur_blocks.len()], E as u32);
                     }
                 } else {
+                    // One token, nothing else in the block to read: the packed tail is exact and cheap
                     self.contrast_logits_verify_multi(&e, &spans, total_ntok, seq_map, d, cur, &cur_blocks, prelude);
                 }
             }
@@ -164,7 +173,7 @@ impl Engine {
         if dual_tail {
             // Align saved Pass-`cd_pass` state vectors from `ar.msg[0..4]` into Pass 2's exact
             // arena vector slots `[cur_blocks.., cur]` so layers 18..23 batch both rows 1x!
-            assert_eq!(saved_early_nvec, cur_blocks.len() + 1);
+            assert_eq!(saved_nvec, cur_blocks.len() + 1);
             for b in 0..total_ntok {
                 let s_dst = ((total_ntok + b) * d.stride) as u32;
                 for (vi, &v) in cur_blocks.iter().enumerate() {
@@ -182,6 +191,15 @@ impl Engine {
         } else {
             for ip in LOOP_END..N_PHYS {
                 cur = self.layer_verify_multi(&e, &spans, None, total_ntok, seq_map, d, ip, ip, cur, &mut cur_blocks, None, &mut va, &[], true);
+            }
+            if cd_per_token {
+                // The real rows are in the cache now: one contrast tail per token reads exactly what a
+                // sequential decode step would have read. Back on the batch arena for the head.
+                let mut cx = Cx { e, cb: None };
+                self.bind(&cx.e);
+                self.contrast_logits_verify_per_token(&mut cx, &spans, total_ntok, d, saved_nvec);
+                e = cx.e;
+                self.bind_batch(&e, d);
             }
         }
 
@@ -229,6 +247,24 @@ impl Engine {
         self.commit_verify_multi(&[(seq, pos, 0, acc, ntok)]);
     }
 
+    /// Restore all 48 slots' 3-tap conv state of `seq` to the state after `acc` tokens of the verify
+    /// block that starts at slice `slice0`, from `spec.cs_pre` + the real tail's `spec.hist`.
+    fn spec_cs_restore(&self, e: &Enc, seq: usize, acc: usize, slice0: usize) {
+        let sp = self.spec.borrow();
+        let s = sp.as_ref().expect("spec scratch");
+        e.buf(&s.hist, 0, 9);
+        e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
+        let a = SpecCsRestoreArgs {
+            cs_base: self.cs_off(seq, 0),
+            acc: acc as u32,
+            n_total: (N_SLOT * NCH) as u32,
+            slice0: slice0 as u32,
+        };
+        self.go(e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
+        e.unbind(8);
+        e.unbind(9);
+    }
+
     /// Commit accepted prefixes for all streams verified in `verify_batch_multi`:
     /// each tuple is `(seq, pos0, slice0, acc, ntok)`.
     pub fn commit_verify_multi(&self, commits: &[(usize, usize, usize, usize, usize)]) {
@@ -252,27 +288,13 @@ impl Engine {
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
             self.bind(&e);
-            {
-                let sp = self.spec.borrow();
-                let s = sp.as_ref().unwrap();
-                e.buf(&s.hist, 0, 9);
-                for &(seq, _pos, slice0, acc, ntok) in commits {
-                    if acc < ntok {
-                        self.paged_write_dirty(&e, seq, 0);
-                        self.paged_write_dirty(&e, seq, 1);
-                        let a = SpecCsRestoreArgs {
-                            cs_base: self.cs_off(seq, 0),
-                            acc: acc as u32,
-                            n_total: (N_SLOT * NCH) as u32,
-                            slice0: slice0 as u32,
-                        };
-                        e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
-                        self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
-                    }
+            for &(seq, _pos, slice0, acc, ntok) in commits {
+                if acc < ntok {
+                    self.paged_write_dirty(&e, seq, 0);
+                    self.paged_write_dirty(&e, seq, 1);
+                    self.spec_cs_restore(&e, seq, acc, slice0);
                 }
             }
-            e.unbind(8);
-            e.unbind(9);
             e.end();
             cb.commit();
             // Same FIFO HIP stream: no host sync needed before `dspark_inject_taps_slice` / next GPU step!
@@ -751,6 +773,65 @@ impl Engine {
         self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, total_ntok);
         for sp in spans { self.cs_bak(e, sp.seq, 1); }
+    }
+
+    /// The tail of one verify token on `dv` (`[blocks.., cur]` in the single arena), into `ar.fout2`.
+    /// `dv` is pinned: every tail layer reads those vectors, and the allocator is a ring.
+    pub(super) fn contrast_tail_state(&self, cx: &mut Cx, seq: usize, pos: usize, dv: &[usize]) {
+        let (blocks, cur) = dv.split_at(dv.len() - 1);
+        self.cs_bak(&cx.e, seq, 0);
+        let (mut early, mut st) = (cur[0], blocks.to_vec());
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        self.in_cd_tail.set(true);
+        for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, dv); }
+        self.in_cd_tail.set(false);
+        self.output_mix(&cx.e, early, &st, self.ar.fout2);
+        self.cs_bak(&cx.e, seq, 1);
+    }
+
+    /// `--loop-cd` for a verify block of more than one token: the contrast tail one token at a time,
+    /// ascending, after the real tail has written the block's K/V rows.
+    ///
+    /// Each token's contrast reads the *real* rows of the positions before it (a packed contrast tail
+    /// would read the contrast rows it wrote itself, which a sequential decode step never sees), so
+    /// the tail slots' row at the token's own position is saved and put back, and the conv state is
+    /// taken from the real `cd_pass` prefix (`spec.cs_pre` + `hist`) before it. The real tail's final
+    /// state goes back afterwards. `saved_nvec` state vectors per token sit in the spare batch slices
+    /// `total_ntok..2*total_ntok`; the result lands in `ar.fout2` of that token's slice, where
+    /// `mv_loopcd_batch` reads it.
+    pub(super) fn contrast_logits_verify_per_token(
+        &self, cx: &mut Cx, spans: &[VerifySpan], total_ntok: usize, d: &BatchDec, saved_nvec: usize,
+    ) {
+        assert!(saved_nvec >= 1, "no saved cd_pass state vectors");
+        let saved_tmode = self.qualia_think_mode.get();
+        let saved_tmask = self.qualia_think_mask.get();
+        let saved_done = self.done.replace(0);
+        for sp in spans {
+            for b in 0..sp.ntok {
+                let (pos, slice) = (sp.pos0 + b, sp.slice0 + b);
+                // the per-token contrast must see the think state of its own position
+                self.prepare_qualia_think_span(sp.seq, pos, 1);
+                self.spec_cs_restore(&cx.e, sp.seq, b, sp.slice0);
+                self.kv_row_bak(&cx.e, sp.seq, pos, 0);
+                let mut va = VecAlloc { next: 1, n: N_VEC };
+                let mut dv = Vec::with_capacity(saved_nvec);
+                for vi in 0..saved_nvec {
+                    let slot = va.alloc(&dv);
+                    dv.push(slot);
+                    let src = ((total_ntok + slice) * d.stride) as u32 + self.ar.msg[vi];
+                    self.copy_f32(&cx.e, &d.buf, src, &self.act.borrow(), Arena::vec(slot), E as u32);
+                }
+                self.contrast_tail_state(cx, sp.seq, pos, &dv);
+                let dst = (slice * d.stride) as u32 + self.ar.fout2;
+                self.copy_f32(&cx.e, &self.act.borrow(), self.ar.fout2, &d.buf, dst, E as u32);
+                self.kv_row_bak(&cx.e, sp.seq, pos, 1);
+            }
+        }
+        // the real tail's final conv state, which the last per-token restore left one token short
+        for sp in spans { self.spec_cs_restore(&cx.e, sp.seq, sp.ntok, sp.slice0); }
+        self.done.set(saved_done);
+        self.qualia_think_mode.set(saved_tmode);
+        self.qualia_think_mask.set(saved_tmask);
     }
 
     /// Single-stream wrapper around `layer_verify_multi` (used by `--spec-loop`).

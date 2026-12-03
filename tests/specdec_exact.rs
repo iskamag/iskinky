@@ -20,7 +20,29 @@ fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
+/// Pin the reference kernel geometry for a bit-exact cross-run comparison, restoring the previous
+/// mode on drop. The rolled-back and the clean run verify different block shapes, and the default
+/// batched kernels are faster per-shape variants, so only the reference geometry is shape-invariant
+/// (as in `tests/paged_core`). Run the suite with `--test-threads=1` (as `tools/inkdev.sh` does).
+struct StrictParity(bool);
+
+impl StrictParity {
+    fn on() -> Self {
+        let prev = inkling::engine::strict_parity();
+        inkling::engine::set_strict_parity(true);
+        StrictParity(prev)
+    }
+}
+
+impl Drop for StrictParity {
+    fn drop(&mut self) {
+        inkling::engine::set_strict_parity(self.0);
+    }
+}
+
 fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
+    // Rollback must leave no trace against a clean run of a different block partition: bit-exact.
+    let _strict = StrictParity::on();
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
 
     // Prompt of 1054 tokens -> pos=1054 crosses page 32->33 AND SWA retirement (page 33 - 33 = 0)!

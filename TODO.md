@@ -2,48 +2,21 @@
 
 Open, verified issues after the `serve`/pack cleanup. Each entry has the repro and what is already known.
 
-## 1. `specdec_exact` kv8: loop-cd verify diverges from sequential decode
+## 1. `--spec-loop` still runs the packed loop-cd contrast tail
 
-Repro:
+`verify_batch_multi` (specdec `verify_batch_on`, the scheduler's batched verify, and
+`Session::generate_spec`) now runs the contrast tail one token at a time after the real tail, so every
+verified token reads the real K/V rows of the positions before it. `Engine::spec_loop_round_on`
+(`src/engine/verify.rs`, `--spec-loop`) keeps its own packed contrast (`contrast_logits_verify`) and
+therefore keeps the intra-block read for `ntok > 1`: token `b` reads the contrast rows the tail wrote
+for tokens `< b`.
 
-```
-tools/inkdev.sh test specdec_exact
-```
-
-Observed (`--kv8`, default `loop_cd=0.35`):
-- `argmax exact=false` and `rollback_vs_clean_diff=2.46e-1`.
-- With `loop_cd=0`: `argmax exact=true`, rollback trace still `2.05e-1`.
-- With `INK_STRICT_PARITY=1`: rollback trace `0`, argmax still diverges (`vs_step_diff=6.4e-1`).
-
-Root cause (confirmed by diagnostics):
-- The **rollback trace is a default-geometry artifact**, not a rollback bug: the clean and
-  rolled-back runs use different verify block shapes, so the non-strict batched kernels differ.
-  Strict makes it exactly `0`.
-- The **argmax divergence is a real loop-cd verify bug**: the contrast tail in `verify_batch_multi`
-  runs over the whole packed block (`contrast_logits_verify_multi`), so the contrast at token `b`
-  reads the *contrast* K/V rows written for tokens `< b` in the same block, instead of the target's
-  real K/V rows. Sequential `step_on` always reads real rows. Splitting a verify block into
-  single-token verifies makes the argmax exact, which confirms this.
-
-Exact fix sketch (not implemented):
-- Run the real tail packed first (already done; `save_hist=true` records real `HIST`).
-- For each verified token `b` (ascending):
-  - `k_spec_cs_restore(acc=b_local, slice0=span.slice0)` to put the 48-slot CS at the real state
-    for `pos0+b`.
-  - `kv_row_bak(seq, pos, 0)` to save the real K/V row at that position (tail slots).
-  - copy the cd-pass `cur`/`blocks` vectors from batch slice `b` into the single arena and run
-    `contrast_logits` (single-token contrast, writes `ar.fout2`), then copy `fout2` back to slice
-    `b`; `kv_row_bak(seq, pos, 1)` to make the contrast row invisible to later tokens.
-  - Save/restore `done` and the qualia think mode/mask around `contrast_logits`, as
-    `prefill_contrast` does.
-- Restore the final real CS (`k_spec_cs_restore(acc=ntok)` per span) after the loop.
-- Disable `dual_tail` for `total_ntok > 1` in this mode (it has the same intra-block read).
-- Cost: the tail contrast becomes per token (up to 8x the 6 tail layers); prelude/loop passes stay
-  packed. Keep the existing packed contrast path for `total_ntok == 1`.
-
-Files: `src/engine/verify.rs` (`verify_batch_multi` tail block, `contrast_logits_verify_multi`),
-`src/engine/decode.rs` (`contrast_logits`, `kv_row_bak`), `src/engine/prefill.rs`
-(`prefill_contrast`, as the copy-in/out reference).
+Not reproducible as a token divergence yet: `check_spec_loop_all_modes` in `tests/specdec_exact.rs`
+runs 48 greedy tokens through L2t/L02/L0 in the kv4 hybrid engine and matches plain decode token for
+token. The per-token fix needs the `cd_pass` state per verified token: the kept-prefix case
+(`!is_l2t && cd_pass == 0`) already has it per slice in the batch arena (the draft loop copies each
+draft's arena into slice `b`), a later `cd_pass` only has it live and would need spare slices, as
+`verify_batch_multi` does.
 
 ## 2. Whole-suite runs die with `HIP error in k_embed: invalid device function (98)`
 
