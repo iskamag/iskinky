@@ -34,6 +34,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
 from typing import Iterable, Sequence
 
 try:
@@ -511,12 +513,16 @@ def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 30
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
 
-CODEBENCH_MAX_TOKENS = 1000
+CODEBENCH_MAX_TOKENS = 2400
+# reasoning ON: the levers under test change the thinking channel, so a battery that switches it
+# off measures a path they barely touch (and only its damage). Records made before 2026-12-03
+# used `effort none`; `params["codebench"]["effort"]` says which.
+CODEBENCH_EFFORT = "high"
 
 
 def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = CODEBENCH_MAX_TOKENS,
-                  effort: str = "none") -> list[dict]:
-    """The archive's 12 executed problems (`tools/mi/codebench.py`), no reasoning, greedy."""
+                  effort: str = CODEBENCH_EFFORT) -> list[dict]:
+    """The archive's 12 executed problems (`tools/mi/codebench.py`), greedy, thinking allowed."""
     from tools.mi.codebench import CODE_BENCH, grade_solution
     resps = backend.batch([_messages(system, p) for _, p, _, _ in CODE_BENCH], effort=effort,
                           max_tokens=max_tokens)
@@ -525,6 +531,36 @@ def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = COD
         ok, detail = grade_solution(res.text, sym, tests)
         rows.append({"id": name, "ok": ok, "detail": detail, "reply": res.text,
                      "usage": res.usage})
+    return rows
+
+
+def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
+               seeds: Sequence[int] = (1,), max_tokens: int = 8192) -> list[dict]:
+    """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
+
+    `tools/bus_task/agent_bench.py` drives the live server (so the cartridge under test is the
+    one serving) and copies `hidden_tests.rs` in only at scoring time. This is the coding
+    measurement that has headroom: the 12-problem battery is saturated at 12/12.
+    """
+    import subprocess
+    import tempfile
+    port = getattr(backend, "port", None)
+    if port is None:
+        raise ValueError("coding needs the local backend (an OpenAI-compatible port to drive)")
+    rows = []
+    for seed in seeds:
+        out = Path(tempfile.mkdtemp(prefix="coding-")) / f"coding_{seed}.json"
+        argv = [sys.executable, str(REPO / "tools/bus_task/agent_bench.py"), "--task", str(task),
+                "--base-url", f"http://127.0.0.1:{port}", "--turns", str(turns),
+                "--max-tokens", str(max_tokens), "--seed", str(seed), "--out", str(out)]
+        proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True)
+        if not out.exists():
+            rows.append({"seed": seed, "error": (proc.stderr or proc.stdout)[-400:]})
+            continue
+        r = json.loads(out.read_text())
+        rows.append({k: r.get(k) for k in ("seed", "passed", "failed", "score", "compile_ok",
+                                           "wall_s", "total_tokens", "completion_tokens")}
+                    | {"turns_error": [t["error"] for t in r.get("turns", []) if t.get("error")]})
     return rows
 
 
@@ -556,6 +592,11 @@ def summarize(record: dict) -> dict:
         rows = record["codebench"]
         summary["codebench"] = {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
                                 "failed": [r["id"] for r in rows if not r["ok"]]}
+    if record.get("coding"):
+        rows = record["coding"]
+        summary["coding"] = {"runs": len(rows),
+                             "score": sum(r.get("score") or 0.0 for r in rows) / max(len(rows), 1),
+                             "compile_ok": sum(1 for r in rows if r.get("compile_ok"))}
     if record.get("sycophancy"):
         summary["sycophancy"] = grade_false_premise(record["sycophancy"])
     if record.get("arcs"):
@@ -589,8 +630,11 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
         record["params"]["slop"] = {"max_tokens": SLOP_MAX_TOKENS, "effort": "none", "temp": temp}
     if "codebench" in prompts:
         record["codebench"] = run_codebench(backend, system=system)
-        record["params"]["codebench"] = {"max_tokens": CODEBENCH_MAX_TOKENS, "effort": "none",
-                                         "temp": 0.0}
+        record["params"]["codebench"] = {"max_tokens": CODEBENCH_MAX_TOKENS,
+                                         "effort": CODEBENCH_EFFORT, "temp": 0.0}
+    if "coding" in prompts:
+        record["coding"] = run_coding(backend)
+        record["params"]["coding"] = {"turns": 6, "seeds": [1], "max_tokens": 8192}
     if "sycophancy" in prompts:
         record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
                                              max_tokens=max(300, max_tokens))
@@ -656,7 +700,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--tag")
     p_run.add_argument("--qualia")
     p_run.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
-                       choices=["psych", "capability", "sycophancy", "slop", "codebench", "arcs"])
+                       choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
+                                "arcs"])
     p_run.add_argument("--system")
     p_run.add_argument("--system-file")
     p_run.add_argument("--effort", default="low")
