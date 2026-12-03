@@ -16,7 +16,7 @@ pub mod fit;
 pub mod latent;
 pub mod novelty;
 
-pub use bus::{Aperture, BusLayout, Mounted, Publish};
+pub use bus::{Aperture, BusLayout, Mounted, Publish, Source};
 pub use fit::Wa;
 pub use latent::Inject;
 
@@ -86,6 +86,8 @@ pub struct AgentTrace {
     pub stream: usize,
     pub prompt_len: usize,
     pub n_past: usize,
+    /// the exact token sequence its cache holds (`prompt ++ steps`), so the bus publishes by content
+    pub tokens: Vec<u32>,
     pub hidden: Vec<Vec<f32>>,
     pub argmax: Vec<u32>,
     pub entropy: Vec<f32>,
@@ -95,9 +97,19 @@ pub struct AgentTrace {
 }
 
 impl AgentTrace {
+    /// `h0` is the prompt's last hidden state (`prefill_agents`); the step tokens start as `pad`.
+    pub fn new(stream: usize, prompt: &[u32], steps: usize, h0: Vec<f32>, pad: u32) -> AgentTrace {
+        let mut tokens = prompt.to_vec();
+        tokens.resize(prompt.len() + steps, pad);
+        AgentTrace { stream, prompt_len: prompt.len(), n_past: prompt.len() + steps, tokens,
+                     hidden: vec![h0], argmax: Vec::new(), entropy: Vec::new(), probs: Vec::new(), text: Vec::new() }
+    }
+
     pub fn mean_hidden(&self) -> Vec<f32> {
         novelty::mean_hidden(&self.hidden[1..])
     }
+
+    pub fn source(&self) -> Source<'_> { Source::new(self.stream, self.n_past, &self.tokens) }
 }
 
 /// softmax over the softcapped logits, the way the sampler reads them
@@ -196,7 +208,10 @@ pub fn run_latent(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize], wa: 
     let n = traces.len();
     assert_eq!(n, plens.len());
     for i in 0..n {
-        eng.set_tokens_on(i, plens[i], &vec![cfg.pad_token; cfg.steps]);
+        assert_eq!(traces[i].stream, i, "agent traces must be in stream order");
+        assert_eq!(traces[i].prompt_len, plens[i], "agent {i} prompt length disagrees with its trace");
+        assert_eq!(traces[i].tokens.len(), plens[i] + cfg.steps, "agent {i} token vector must be prompt + steps");
+        eng.set_tokens_on(i, plens[i], &traces[i].tokens[plens[i]..]);
     }
     for t in 0..cfg.steps {
         let vecs: Vec<Vec<f32>> = (0..n)
@@ -227,7 +242,12 @@ pub fn run_latent_soft(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize],
     assert_eq!(n, plens.len());
     assert_eq!(n, seed_logits.len());
     assert!(cfg.steps >= 1);
-    for i in 0..n { eng.set_tokens_on(i, plens[i], &vec![cfg.pad_token; cfg.steps]); }
+    for i in 0..n {
+        assert_eq!(traces[i].stream, i, "agent traces must be in stream order");
+        assert_eq!(traces[i].prompt_len, plens[i], "agent {i} prompt length disagrees with its trace");
+        assert_eq!(traces[i].tokens.len(), plens[i] + cfg.steps, "agent {i} token vector must be prompt + steps");
+        eng.set_tokens_on(i, plens[i], &traces[i].tokens[plens[i]..]);
+    }
     let mut prev: Vec<Vec<(u32, f32)>> = seed_logits.iter()
         .map(|l| latent::topk_soft(l, eng.softcap, scfg.temp, scfg.top_k)).collect();
     for t in 0..cfg.steps {
@@ -252,13 +272,13 @@ pub fn run_latent_soft(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize],
 
 /// Prefill the reader's own text after the bus and return the next-token argmax.
 pub fn reader_prefill(eng: &Engine, reader: usize, toks: &[u32], p0: usize, min_kpos: usize) -> u32 {
-    crate::context_bus::prefill_tokens(eng, reader, toks, p0, min_kpos);
+    crate::shared_kv::prefill_stream(eng, reader, toks, p0, min_kpos);
     eng.token_at_on(reader, p0 + toks.len())
 }
 
 /// Greedy-decode `n` tokens from `pos`; the returned vector starts with the prefill's own argmax.
 pub fn reader_decode(eng: &Engine, reader: usize, pos: usize, n: usize) -> Vec<u32> {
-    crate::context_bus::decode_tokens(eng, reader, pos, n)
+    crate::shared_kv::decode_stream(eng, reader, pos, n)
 }
 
 /// Run the text-mode swarm: each agent appends ordinary greedy tokens after its prompt, one batched
@@ -269,7 +289,12 @@ pub fn run_text_agents(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize],
     assert_eq!(n, plens.len());
     assert!(steps >= 1);
     // the prefill's own argmax is the first generated token
-    for i in 0..n { traces[i].text.push(eng.token_at_on(i, plens[i])); }
+    for i in 0..n {
+        assert_eq!(traces[i].stream, i, "agent traces must be in stream order");
+        assert_eq!(traces[i].tokens.len(), plens[i] + steps, "agent {i} token vector must be prompt + steps");
+        traces[i].text.push(eng.token_at_on(i, plens[i]));
+        traces[i].tokens[plens[i]] = traces[i].text[0];
+    }
     for t in 0..steps {
         for i in 0..n { eng.set_tokens_on(i, plens[i] + t, &[traces[i].text[t]]); }
         let items: Vec<(usize, usize)> = (0..n).map(|i| (i, plens[i] + t)).collect();
@@ -277,7 +302,9 @@ pub fn run_text_agents(eng: &Engine, traces: &mut [AgentTrace], plens: &[usize],
         for i in 0..n {
             traces[i].hidden.push(eng.batch_hidden_slot(i));
             if t + 1 < steps {
-                traces[i].text.push(eng.token_at_on(i, plens[i] + t + 1));
+                let next = eng.token_at_on(i, plens[i] + t + 1);
+                traces[i].text.push(next);
+                traces[i].tokens[plens[i] + t + 1] = next;
             }
         }
     }

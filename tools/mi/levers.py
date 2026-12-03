@@ -136,7 +136,7 @@ def route(art: W.Artifacts | None = None, *, delta: float, execs: dict | None = 
     so it reorders selection only near the boundary -- the same mechanism as the archive's
     router-bias arm, aimed at a measured expert set instead of a mean direction.
     """
-    np = W._np()
+    import numpy as np
     table = execs if execs is not None else (
         {(l, p): exps for l, exps in VERBOSE_EXPERTS.items() for p in passes} if verbose
         else NEURALESE_EXPERTS)
