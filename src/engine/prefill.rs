@@ -236,6 +236,15 @@ impl Engine {
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
                 let (lo, _) = crate::paged::prefill_range_from(0, p0, t, opts.swa_min_kpos);
                 p.retire_before(seq, 0, lo);
+                // other streams may hold prefill-wide SWA tables; their pages below the current
+                // window floor can never be read again, so drop them before failing the pool check
+                for s in 0..p.seqs.len() {
+                    let npos = p.seqs[s].n_pos;
+                    if npos == 0 { continue; }
+                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    if p.seqs[s].swa_min_kpos > 0 { lo = lo.max(p.seqs[s].swa_min_kpos / crate::paged::KV_BLK); }
+                    p.retire_before(s, 0, lo);
+                }
                 assert!(p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos) <= p.free_pages(0),
                     "sliding-window page pool too small for a {t}-token prefill chunk");
             }
@@ -716,6 +725,17 @@ impl Engine {
                     let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
+                }
+                // Idle streams keep their prefill-sized SWA table (window + the chunk that mapped
+                // it) until someone retires it. A packed batch that touches only some streams must
+                // still drop every stream's pages below its current window floor, otherwise a full
+                // pool is reported even though those pages can never be read again.
+                for seq in 0..p.seqs.len() {
+                    let npos = p.seqs[seq].n_pos;
+                    if npos == 0 { continue; }
+                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    if p.seqs[seq].swa_min_kpos > 0 { lo = lo.max(p.seqs[seq].swa_min_kpos / crate::paged::KV_BLK); }
+                    p.retire_before(seq, 0, lo);
                 }
                 let need2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
                 assert!(need2 <= p.free_pages(0),

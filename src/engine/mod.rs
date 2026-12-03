@@ -1565,7 +1565,10 @@ impl Engine {
                     }
                     None => avail,
                 };
-                let swa_min = swa_tbl;
+                // every stream can hold its 33-page window at once; packed prefill adds at most
+                // one chunk of pages in total. Under-provisioning below this floor used to fail
+                // mid-prefill ("page pool too small"); fail at load instead.
+                let swa_min = swa_tbl.max(crate::paged::SWA_PAGES * streams + chunk.div_ceil(crate::paged::KV_BLK));
                 let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
                 let (swa_max, swa_split) = crate::paged::dynamic_swa_plan(
                     budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, pb.swa_split,

@@ -114,7 +114,7 @@ struct Opts {
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
     swarm_agents: usize, swarm_steps: usize, swarm_inject: String, swarm_aperture: String,
     swarm_k: usize, swarm_gain: usize, wa_path: String, swarm_control: bool,
-    swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize,
+    swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize, swarm_no_bus: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -137,7 +137,7 @@ fn parse() -> (String, Opts) {
                        chunk_reuse: None, host_cache_mib: None, prefill_fast: false,
                        swarm_agents: 4, swarm_steps: 32, swarm_inject: String::new(), swarm_aperture: "near".into(),
                        swarm_k: 0, swarm_gain: 1, wa_path: String::new(), swarm_control: false,
-                       swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0 };
+                       swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0, swarm_no_bus: false };
     let mut kv_explicit = false;
     while let Some(a) = args.next() {
         let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
@@ -239,6 +239,7 @@ fn parse() -> (String, Opts) {
             "--rho" => o.swarm_rho = v().parse().expect("rho"),
             "--vocab" => o.swarm_vocab = v().parse().expect("vocab"),
             "--holdout" => o.swarm_holdout = v().parse().expect("holdout"),
+            "--no-bus" => o.swarm_no_bus = true,
             "-h" | "--help" => { println!("{USAGE}"); std::process::exit(0) }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
@@ -1133,7 +1134,7 @@ fn steer(o: &Opts) {
         swarm_agents: o.swarm_agents, swarm_steps: o.swarm_steps, swarm_inject: o.swarm_inject.clone(),
         swarm_aperture: o.swarm_aperture.clone(), swarm_k: o.swarm_k, swarm_gain: o.swarm_gain,
         wa_path: o.wa_path.clone(), swarm_control: o.swarm_control, swarm_threads: o.swarm_threads,
-        swarm_rho: o.swarm_rho, swarm_vocab: o.swarm_vocab, swarm_holdout: o.swarm_holdout,
+        swarm_rho: o.swarm_rho, swarm_vocab: o.swarm_vocab, swarm_holdout: o.swarm_holdout, swarm_no_bus: o.swarm_no_bus,
     };
     if !o2.temp_set { o2.temp = 0.0; }
     run(&o2);
@@ -1873,6 +1874,10 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
              ctrl.tokens.len() as f64 / (ctrl.decode_ms / 1e3).max(1e-9), ctrl.text.trim());
     eng.reset_stream(reader);
 
+    if o.swarm_no_bus {
+        println!("[swarm] --no-bus: agent phase only (control answer above)");
+        return outs;
+    }
     let gains: Vec<usize> = if gain_sweep { vec![1, 2, 4] } else { vec![cfg.gain] };
     let mut reference: Option<Vec<f32>> = None;
     for &g in &gains {
