@@ -155,6 +155,54 @@ What that establishes:
 Not measured here: the coding cost of these suppressions on the engine (the `11/12 -> 10/12` above
 came from zeroing `o_proj` columns in PyTorch).
 
+## Catalogue levers, first engine runs
+
+The levers that `ref/mi/catalogue.md` carried as "measured in PyTorch, no file" and "idea only"
+now exist as stand-alone cartridges (`tools/mi/levers.py`) and were measured through
+`tools/mi/arm.py` on the base checkpoint. `codebench` is the archive's own 12 executed problems
+(`tools/mi/codebench.py`), so `x/12` here is the score the PyTorch rows quote; base is `12/12`.
+Every arm is one greedy sample, `--effort high` for the thinking columns, and the `±` is the
+paired Student-t interval over the 16 psych prompts.
+
+| lever | codebench | KL(code) | KL(general) | think tokens (base 103.9) |
+|---|---|---|---|---|
+| 20 verbose experts off (`MOE_UP` zeros) | `12/12` | `0.00015` | `0.0174` | `+18.0 %` (`±19.5`) |
+| ungated neuralese `α 0.35` | `7/12` | `0.0120` | `0.6212` | `-52.0 %` (`±21.5`) |
+| ungated neuralese `α 0.175` | `10/12` | `0.0042` | `0.1603` | `-22.4 %` (`±19.7`) |
+| loop-pass outgoing `f 0.06` | `12/12` | `0.0017` | `0.3157` | `-29.3 %` (`±20.6`) |
+
+What that establishes:
+
+* **Ungated neuralese compresses and is unusable.** `α 0.35` reproduces the archive's `-54 %`
+  thinking, and fails five algorithmic problems (`toposort`, `lru_cache`, `lis`, `eval_rpn`,
+  `json_flatten`); `α 0.175` still fails two. The archive never ran the 12-problem battery at
+  `effort none`, which is why the damage it saw only at `α 0.55` looked like a threshold. Every
+  shipped neuralese record is think-gated for this reason.
+* **Verbose-expert deletion does not compress.** `+18 %` is inside the one-sample band and of
+  the opposite sign to the PyTorch `-11.6 %`; the arm costs almost nothing (`KL(general) 0.017`,
+  coding intact) and buys nothing.
+* **Loop-pass outgoing steering is the surprise.** It compresses thinking by `29 %` with the
+  full coding battery intact, at `KL(code) 0.0017` -- a seventh of ungated neuralese's coding
+  distortion. Its `KL(general) 0.316` is a voice change (bold/outgoing), not damage. This is the
+  best starting point for a compression lever that does not need a thinking gate.
+* **`L5/E20` is not a slop lever.** Five ablations of the catalogued "hub" (whole expert, its 49
+  slop neurons zeroed and flipped, its single top neuron, and a 49-neuron control elsewhere in
+  the list) all read `Δslop +0.04..+0.15` with no prompt improving, `KL(code) <= 1.9e-4`, and
+  `7/7`. The residual-level check is the one that matters: the `u_aislop` projection separates
+  independently written sloppy from crisp text by about ten units per region, and every arm moves
+  it by `<= 0.5` -- with the control moving it further on loop 2 than the hub. A hub by ranking
+  overlap is not a hub causally.
+
+Two instrument facts, both needed to read the above:
+
+* **The slop lexicon counts canned phrases, not slop.** It separates the archive's hand-written
+  cliche/crisp pairs (`7.1` vs `0.0` per 100 words) and reads `0.0` on the model's own register,
+  which paraphrases it ("a new era", "vote of confidence", "compass and spark") and uses none of
+  the archive's cliche content words. `ref/mi/corpus/aislop_pairs.json` plus
+  `tests/test_mi_slopmeter.py` pin that; use the `u_aislop` projection instead.
+* **`codeKL` is still not implemented here.** The engine number remains `kld`; `codebench` above
+  is the 12-problem battery, which is a capability score, not a distributional distance.
+
 ## Backlog (measured, not ported)
 
 1. **`exp6b` causal proprioception** -- counterfactual ridge on identical text with forced
@@ -166,9 +214,6 @@ came from zeroing `o_proj` columns in PyTorch).
    `codeKL 0.0064`, `11/12`, but `dSelf` only `+0.34`; the self-gate (ResProbe + `PostFfn`
    bias on the timid direction) is not built. Only the static deletion was measured, and it
    is in no champion.
-3. **`L5/E20` slop hub** -- `#1` AI-slop expert (`score 21.78`, `#1` neuron `N871`) and also
-   hedge `#4`, cden `#4`, timid `#2`. No slop-targeted neuron set exists;
-   `aislop_neurons_2000.json` is tracked.
 4. **`L9/H17` single-head bridge** -- `#1` over-refusal head (`score 0.950`, `rel_shift
    99.1%`) and `#1` consciousness head (`score 2.765`, `cons 0.847`); zeroing it gave
    `12/12` at `codeKL 0.0126`, while the untouched coding heads cost `codeKL 0.1569`
@@ -188,6 +233,12 @@ came from zeroing `o_proj` columns in PyTorch).
    (`PB ExpBias`, `RouterLogit`); neither has a cartridge.
 
 ## Measured and rejected
+
+* **`L5/E20` as a slop hub** -- five ablations (whole expert, its 49 slop neurons zeroed and
+  flipped, its top neuron `N871`, a 49-neuron control) move no output measure and `<= 0.5` of the
+  `u_aislop` projection, which separates sloppy from crisp text by about ten (section above).
+* **Ungated neuralese** -- compresses thinking (`-52 %`) and costs five of twelve coding problems.
+* **Verbose-expert deletion** -- inert on the engine: `+18 %` thinking, no capability change.
 
 Do not re-litigate these without a new measurement.
 

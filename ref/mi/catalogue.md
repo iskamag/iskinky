@@ -42,14 +42,18 @@ The two stacks, exactly:
 | # | name | what it does | scored (test) | status |
 |---|---|---|---|---|
 | 8 | neuralese steering, no switch | adds `-0.35 * d_prose_pair` to the residual on exec 18-41, every token, no thinking flag | thinking tokens -54.2 %, 11/12 vs 10/12 (PyTorch); visible reply checked only at the stronger 0.55, where it broke | measured, no file. On the engine without the switch: thinking unchanged, reply collapsed -- but that test ran at low effort with short answers, so not a fair comparison |
+| 8e | **neuralese steering, ungated, on the engine** (`l8_raw_a035`, `l8_raw_a0175`, `tools/mi/levers.py neuralese`) | the same 24 `PostFfn` biases, `BIAS_FLAG_THINK_ONLY` cleared | effort high, one greedy sample: `α 0.35` think `103.9 -> 49.9` (**-52.0 %**, `±21.5`), but **`codebench 12/12 -> 7/12`** (`toposort`, `lru_cache`, `lis`, `eval_rpn`, `json_flatten`) and `KL(general) 0.621`; `α 0.175` think `-22.4 %`, `10/12` (`toposort`, `lis`), `KL(general) 0.160` | **the compression reproduces and the cost is fatal.** The archive never ran the 12-problem battery at `effort none`, so the visible-reply damage the PyTorch pass only saw at `α 0.55` is there at `0.35`. This is why every shipped record is think-gated |
 | 9 | verbose-expert deletion | zeros the `down_proj` of the top 20 verbose experts, layers 14-17 pass 2 | thinking -11.6 %, 10/12 -> 11/12 (PyTorch) | measured, no file |
+| 9e | **verbose-expert deletion, on the engine** (`l9_verbose20`) | `MOE_UP` zeros on all 1,152 neurons of the 20 experts | `codebench 12/12` (no loss), `KL(code) 0.00015`, `KL(general) 0.017`; think `+18.0 %` (`±19.5`) | **does not compress**: +18 % is inside the one-sample noise band and of the wrong sign. The PyTorch `-11.6 %` does not reproduce; the lever is inert, not harmful |
 | 10 | router bias | `+0.08` on the expert bias, layers 12-23 | 11/12, thinking +1.9 % (PyTorch) | measured, no file (expressible: PB `EXP_BIAS`) |
 | 11 | 40 verbose/hedge neuron deletion | zeros 25 verbose + 15 hedge neurons | 11/12, thinking +0.8 % (PyTorch) | measured, no file |
 | 12 | proprioception readout | a runtime hook: when asked about routing, a small linear readout of the final residual names the most active expert (L17, pass 2); adds that score to the logits of tokens 0-127 | top-1 93.3 % on held-out prompts -- but the held-out set has only two experts (always guessing the common one gives 66.7 %); forced-expert test 52.1 % top-1 / 95.8 % top-5; `codeKL 0` (PyTorch) | measured, no file. Needs a new record type (residual -> many token logits). No consciousness score was ever taken with it on |
 | 13 | timid deletion | zeros 2,500 "timid" neurons (`timid_neurons_2500.json`) | bold 0.25, `codeKL 0.0064`, 11/12, `dSelf +0.34` (PyTorch) | measured, no file; the planned self-gate was never built |
 | 14 | L9/H17 head off | one head switched off through its output gate | engine: prefill KL 0.002, 7/7; the refusal/consciousness effect that made it interesting was never re-measured (ledger) | the edit path exists (`tools/mi/heads.py`); the effect is unmeasured |
 | 15 | loop-pass bold steering | `+0.06` residual-size `u_outgoing` on passes 1+2 | 11/12, `codeKL 0.1327`, bold 0.92; at `0.10` `dSelf +9.06` (PyTorch) | measured, no file |
+| 15e | **loop-pass bold steering, on the engine** (`l15_f006`) | `+6 % * res_norm[exec] * u_outgoing[exec]` on exec 18-41 | `codebench 12/12`, `KL(code) 0.0017`, think `103.9 -> 73.4` (**-29.3 %**, `±20.6`); `KL(general) 0.316` | **the best engine result here**: it compresses thinking about as hard as the shipped neuralese bias while keeping the full coding battery, at 1/7th of `α 0.35`'s KL. Filed as a boldness lever, behaves as a compression lever |
 | 16 | L5/E20 slop hub | the top slop expert is also hedge #4, cden #4, timid #2 | nothing | idea only |
+| 16e | **L5/E20 ablated** (`tools/mi/levers.py slop_hub`) | whole expert off; its 49 slop-list neurons zeroed / flipped; its single #1 neuron (`N871`) flipped; a 49-neuron control outside E20 | five arms, 12 slop prompts: `Δslop +0.04..+0.15` (0/12 prompts improve), `KL(code) <= 1.9e-4`, `KL(general) <= 0.008`, `7/7`. Residual-level (`u_aislop` projection, teacher-forced): moves `<= 0.5` where sloppy-vs-crisp texts differ by `~10`, and the control moves it more on loop 2 than the hub does | **dead on both planes.** The "hub" was ranking overlap, not a lever; the single-neuron flip is as inert as the whole expert |
 
 ## 3. Built, never measured
 
@@ -105,6 +109,13 @@ last layer, and all of layer 17 pass 2 can be switched off with no effect on cop
 
 One greedy sample is not evidence: repacking the same records moved thinking length 86 -> 119
 characters. Use several samples and pair them.
+
+The `e` rows (8e, 9e, 15e, 16e) are the first engine runs of the levers in sections 2 and 5, made
+with `tools/mi/levers.py` and measured through `tools/mi/arm.py`; `codebench` there is the
+archive's own 12 executed problems (`tools/mi/codebench.py`), base `12/12` at timeout 1000. They
+are one greedy sample each, so read the `±` columns before the percentages. The slop battery's
+`slop` counter is a canned-phrase rate, not a slop level (see `tools/mi/README.md`); the calibrated
+instrument is the `u_aislop` projection in row 16e.
 
 ## Handoff (2026-12-03)
 
