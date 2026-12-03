@@ -1025,6 +1025,12 @@ fn probe(o: &Opts) {
     let out_dir = std::path::Path::new(&o.out_path);
     std::fs::create_dir_all(out_dir).expect("create probe out dir");
     let pc = eng.probe.borrow_mut().take().unwrap();
+    // the engine's own `<|content_thinking|>` state per captured row: ground truth for a clean
+    // think-vs-visible contrast, without a vocab on the consumer side
+    let mut think = String::with_capacity(pc.tokens.len());
+    for &(a, n) in &pc.samples {
+        for b in eng.think_labels(&pc.tokens[a..a + n], false) { think.push(if b { '1' } else { '0' }); }
+    }
     for tap in &pc.taps {
         let dim = engine::probe_tap_dim(tap);
         let data = &pc.captured[tap];
@@ -1032,7 +1038,7 @@ fn probe(o: &Opts) {
         inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
     }
     let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"tokens\":[{}]}}\n",
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]}}\n",
         inkling::json::json_escape(&o.model),
         eng.model_fingerprint(),
         inkling::json::json_escape(&mode),
@@ -1040,6 +1046,7 @@ fn probe(o: &Opts) {
         pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
         pc.n_tokens,
         pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
+        inkling::json::json_escape(&think),
         pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
     );
     std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");

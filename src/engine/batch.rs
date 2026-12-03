@@ -1123,6 +1123,14 @@ impl Engine {
         }
     }
 
+    /// `<|content_thinking|>` state after each token of `toks`, starting from `start`.
+    /// This is the exact state `BIAS_FLAG_THINK_ONLY` gates on (`advance_think_tok`), exposed so a
+    /// probe capture can label its own rows instead of re-deriving the marker table.
+    pub fn think_labels(&self, toks: &[u32], start: bool) -> Vec<bool> {
+        let mut cur = start;
+        toks.iter().map(|&t| { cur = self.advance_think_tok(cur, t); cur }).collect()
+    }
+
     #[inline]
     pub(super) fn has_think_only_qualia(&self) -> bool {
         self.qualia_biases.borrow().as_ref().is_some_and(|b| b.has_think_only)

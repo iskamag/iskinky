@@ -255,12 +255,25 @@ and `probe` on the same rows verifies the injection exactly: with a fitted `RES_
 and scale 0.5, `arm - base` is along the direction (cos 1.0000000) with `||delta|| = 0.5 * s_t`
 to 7.6e-7, where `s_t` is recomputed from the *base* residual.
 
-Two things the fits already show on the effort contrast: a residual probe separates the condition
-at held-out AUC 0.948 and the 64-d controller latent at 0.945 (loop passes only), while
-single-token router logits peak at 0.746 -- do not fit a `RouteSoft` gate for a condition that
-only lives in the prompt unless a capture says it transfers. Fitted probes saturate: the exec-38
-gate only spans `s in [0.50, 0.62]` on prompt rows, so it is a switch, not a dial, until it is
-calibrated on the boundary rows it will actually see.
+`--label think-text` labels **one** capture from the engine's own `<|content_thinking|>` state
+(`probe` writes it into `meta["think"]`, via `Engine::think_labels`), so the negative class is the
+visible reply rather than the system/user prompt. `theta` is then moved to the operating point
+that maximizes TPR-FPR on the discovery rows (`--no-calibrate` keeps the logistic p=0.5 crossing,
+which on raw logits can fire on every row); `tpr_heldout`/`fpr_heldout` are reported next to AUC.
+
+What the fits show, held-out by sample:
+
+| contrast | ResProbe | CtrlProbe | RouteSoft |
+|---|---|---|---|
+| thinking vs visible reply (4 prompts) | AUC **1.000** (exec 41, 10), TPR 0.93-0.96 at FPR 0.00 | -- | 0.906 (exec 16), TPR 0.92 / FPR 0.26 |
+| effort `none` vs `high` (8 prompts) | 0.948 (exec 27, 28) | 0.945 (exec 41, loop passes only) | 0.704 |
+
+So the gate to replace `BIAS_FLAG_THINK_ONLY` with is a `RES_PROBE` (zero false positives on the
+held-out sample), the 64-d controller latent independently carries the effort mode, and the
+archive's "router logits separate thinking from answer tokens as well as residuals (AUC >= 0.97)"
+does **not** reproduce on the engine: single-token router logits reach 0.91 and the residuals 1.00.
+Two held-out samples is a small split -- treat the last digit as noise and re-capture with more
+prompts before shipping a router gate.
 
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.
@@ -270,7 +283,9 @@ Graders:
   regex, SQL shape, string reversal, JSON), never an LLM judge,
 * `psych` -- lexical counters per 100 words (`hedge`, `apology`, `help_offer`, `slop`,
   `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`) on the **reply**; the
-  thinking channel is separate (`think_words`, `think_assistant`, `think_meta`),
+  thinking channel is separate (`think_words`, `think_assistant`, `think_meta`) and
+  `think_tokens` is the server's exact `usage.completion_tokens_details.reasoning_tokens`
+  (`0` when a backend reports none -- never substitute the lexical count for it),
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 

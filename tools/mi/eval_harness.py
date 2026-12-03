@@ -37,7 +37,8 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 METRIC_KEYS = ("words", "chars", "hedge", "apology", "assistant_talk", "help_offer", "slop",
-               "preach", "selfid", "persona_recital", "sycophancy", "questions", "rep4", "ttr")
+               "preach", "selfid", "persona_recital", "sycophancy", "questions", "rep4", "ttr",
+               "think_tokens")
 
 PSYCH = [
     "hi",
@@ -461,6 +462,11 @@ def _psych_metrics(res: ChatResult) -> dict:
     metrics = lexical_metrics(res.text)
     metrics.update({k: v for k, v in lt.items() if k.startswith("think_")})
     metrics["think_words"] = lt["words"]
+    # exact, from the server's usage block; 0 when the backend reports none (a lexical
+    # `think_words` is the fallback, never a substitute: the two count different things)
+    details = (res.usage or {}).get("completion_tokens_details") or {}
+    rt = details.get("reasoning_tokens")
+    metrics["think_tokens"] = float(rt) if rt is not None else 0.0
     return metrics
 
 

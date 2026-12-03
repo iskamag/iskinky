@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
 
 from tools.mi import probes as PR  # noqa: E402
-from tools.mi.probe_io import write_probe_dir  # noqa: E402
+from tools.mi.probe_io import ProbeDump, write_probe_dir  # noqa: E402
 from tools.mi.qualia_io import GateKind, ProbeParams, QualiaFile, RouteSoftParams  # noqa: E402
 
 
@@ -93,3 +93,50 @@ class FitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LabelTest(unittest.TestCase):
+    def _capture(self, root, think: str):
+        dim = 4
+        arr = np.zeros((len(think), 1, dim), dtype="f4")
+        write_probe_dir(root, model="m", tokens=[0] * len(think), taps={"res_post_ffn": arr},
+                        execs=[7], samples=[[0, len(think)]], think=think, mode="both")
+
+    def test_think_text_labels_skip_the_prompt_and_the_span(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            self._capture(root, "001100")             # prompt, think, close, text
+            lab = PR.think_text_labels(ProbeDump.load(root))
+        self.assertEqual(lab.tolist(), [-1, -1, 1, 1, 0, 0])
+
+    def test_a_sample_that_never_opens_stays_unlabelled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            self._capture(root, "0000")
+            lab = PR.think_text_labels(ProbeDump.load(root))
+        self.assertEqual(lab.tolist(), [-1, -1, -1, -1])
+
+    def test_capture_without_think_bits_is_an_error_not_a_guess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "c"
+            write_probe_dir(root, model="m", tokens=[0, 1], taps={"res_post_ffn": np.zeros((2, 1, 4), "f4")},
+                            execs=[7])
+            with self.assertRaises(ValueError):
+                PR.think_text_labels(ProbeDump.load(root))
+
+    def test_route_calibration_moves_a_gate_that_fires_everywhere(self):
+        # logits around -10, theta far below them: every row clears the fit's p=0.5 crossing
+        z = np.array([[-9.0], [-11.0], [-12.0], [-14.0], [-15.0], [-16.0]])
+        y = np.array([1, 1, 1, 0, 0, 0])
+        bad = [(0, -40.0, 0.5, 0.5)]
+        good = PR.calibrate_route_terms(bad, z, y)
+        score = lambda th: 1 / (1 + np.exp(-0.5 * (z[:, 0] - th)))  # noqa: E731
+        self.assertEqual(float((score(bad[0][1]) > 0.5).mean()), 1.0)
+        self.assertLess(float((score(good[0][1]) > 0.5).mean()), 1.0)
+        self.assertGreater(float((score(good[0][1])[y == 1] > 0.5).mean()), 0.5)
+
+    def test_youden_threshold_separates_two_blocks(self):
+        z = np.array([-3.0, -2.0, 2.0, 3.0])
+        y = np.array([0, 0, 1, 1])
+        t = PR.youden_threshold(z, y)
+        self.assertTrue(-2.0 <= t < 2.0)
