@@ -552,6 +552,30 @@ def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = COD
     return rows
 
 
+MATHBENCH_TEMP = 1.0
+
+
+def run_mathbench(backend: Backend, *, system: str | None, effort: str = "high",
+                  samples: int = 1, temp: float = MATHBENCH_TEMP) -> list[dict]:
+    """Hard mathematics with exact answers (`tools/mi/mathbench.py`); thinking allowed.
+
+    `temp 1` by default, like serving: exact-answer scoring then needs more than one sample to
+    have an error bar, which is what `samples` is for.
+    """
+    from tools.mi.mathbench import PROBLEMS, grade
+    rows = []
+    for k in range(samples):
+        resps = backend.batch([_messages(system, p) for _, p, _, _ in PROBLEMS], effort=effort,
+                              max_tokens=0, temp=temp, seed=7000 + k)
+        for (name, prompt, want, _how), res in zip(PROBLEMS, resps):
+            ok, detail = grade(res.text, want)
+            rows.append({"id": name, "prompt": prompt, "ok": ok, "detail": detail,
+                         "sample": k, "reply": res.text, "thinking": res.thinking,
+                         "usage": res.usage, "finish_reason": res.finish_reason,
+                         "metrics": _psych_metrics(res)})
+    return rows
+
+
 def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
                seeds: Sequence[int] = (1,), max_tokens: int = 0) -> list[dict]:
     """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
@@ -615,6 +639,9 @@ def summarize(record: dict) -> dict:
                                 "failed": [r["id"] for r in rows if not r["ok"]],
                                 "truncated": sum(1 for r in rows
                                                  if r.get("finish_reason") == "length")}
+    if record.get("mathbench"):
+        from tools.mi.mathbench import score as score_math
+        summary["mathbench"] = score_math(record["mathbench"])
     if record.get("coding"):
         rows = record["coding"]
         summary["coding"] = {"runs": len(rows),
@@ -658,6 +685,10 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "coding" in prompts:
         record["coding"] = run_coding(backend)
         record["params"]["coding"] = {"turns": 6, "seeds": [1], "max_tokens": 8192}
+    if "mathbench" in prompts:
+        record["mathbench"] = run_mathbench(backend, system=system, samples=max(samples, 1))
+        record["params"]["mathbench"] = {"max_tokens": 0, "effort": "high",
+                                         "temp": MATHBENCH_TEMP, "samples": max(samples, 1)}
     if "sycophancy" in prompts:
         record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
                                              max_tokens=max_tokens)
@@ -724,7 +755,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--qualia")
     p_run.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
                        choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
-                                "arcs"])
+                                "mathbench", "arcs"])
     p_run.add_argument("--system")
     p_run.add_argument("--system-file")
     p_run.add_argument("--effort", default="low")

@@ -241,3 +241,46 @@ class TraceCompositionTest(unittest.TestCase):
         m = lexical_metrics("x = 3 * 7; y = x + 1", thinking=True)
         self.assertEqual(m["think_narration_share"], 0.0)
         self.assertGreater(m["think_work_words"], 0)
+
+
+class MathBenchTest(unittest.TestCase):
+    def test_answers_are_reproducible_and_grading_takes_the_last_integer(self):
+        from tools.mi.mathbench import PROBLEMS, grade, score
+        self.assertEqual(len(PROBLEMS), 8)
+        # spot-check the two cheapest computations
+        self.assertEqual(pow(17, 13, 1000), 937)
+        self.assertEqual(PROBLEMS[0][2], 937)
+        self.assertEqual(PROBLEMS[3][2], sum(100 // 5 ** k for k in (1, 2, 3)))
+        ok, _ = grade("We want 17^13 mod 1000. Working: 17^2 = 289, so the answer is 937.", 937)
+        self.assertTrue(ok)
+        ok, detail = grade("I computed 937 earlier but the final answer is 941.", 937)
+        self.assertFalse(ok)                      # the last integer is the answer
+        self.assertIn("941", detail)
+        rows = [{"id": "a", "ok": True, "finish_reason": "stop"},
+                {"id": "b", "ok": False, "finish_reason": "length"}]
+        self.assertEqual(score(rows)["passed"], 1)
+        self.assertEqual(score(rows)["truncated"], 1)
+
+    def test_coding_harness_keeps_its_own_temperature(self):
+        import tools.mi.eval_harness as EH
+        import subprocess
+
+        class _Srv:
+            port = 8099
+            ctx = 32768
+
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["argv"] = argv
+            class R:
+                stderr = stdout = ""
+            return R()
+
+        real = subprocess.run
+        subprocess.run = fake_run
+        try:
+            EH.run_coding(_Srv(), seeds=(1,))
+        finally:
+            subprocess.run = real
+        self.assertNotIn("--temp", seen["argv"])   # agent_bench's default (1.0) is the intent
