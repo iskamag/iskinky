@@ -26,6 +26,7 @@ layer plus a pass mask.
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
 | `levers.py` | one stand-alone cartridge per catalogue row that has no file yet (slop hub, verbose experts, ungated neuralese, loop-pass bold) |
+| `diversity.py` | sample-set diversity and base-relative novelty at `temp>0` (the distributional reading of slop) |
 | `influence.py` | where a cartridge moves the residual: per-execution `rel`/`cos`/projection, teacher-forced, one probe load per arm |
 | `codebench.py` | the archive's 12 executed coding problems (`datasets.CODE_BENCH`), so `x/12` is the same score the ledger quotes |
 | `ptfile.py` | a plain-tensor `torch.save` file as numpy, without torch (the archive's `.pt` was otherwise unreadable here) |
