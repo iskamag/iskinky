@@ -38,8 +38,9 @@ class ContainerPathTest(unittest.TestCase):
         self.assertEqual(paths.container_path("/w/already/there.q2"), "/w/already/there.q2")
 
     def test_a_relative_path_cannot_escape_the_checkout(self):
-        with self.assertRaises(ValueError):
-            paths.container_path("../erisinky/x.q2")
+        with self.assertRaises(ValueError):                 # whatever the checkout is named
+            paths.container_path("../x.q2")
+        self.assertEqual(paths.container_path("ref/../ref/x.q2"), f"/w/{paths.REPO.name}/ref/x.q2")
 
 
 class EngineBinaryTest(unittest.TestCase):
