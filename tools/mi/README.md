@@ -28,6 +28,7 @@ layer plus a pass mask.
 | `levers.py` | one stand-alone cartridge per catalogue row that has no file yet (slop hub, verbose experts, ungated neuralese, loop-pass bold) |
 | `influence.py` | where a cartridge moves the residual: per-execution `rel`/`cos`/projection, teacher-forced, one probe load per arm |
 | `codebench.py` | the archive's 12 executed coding problems (`datasets.CODE_BENCH`), so `x/12` is the same score the ledger quotes |
+| `ptfile.py` | a plain-tensor `torch.save` file as numpy, without torch (the archive's `.pt` was otherwise unreadable here) |
 | `paths.py` | host path -> `ink` container path (`/w/<checkout>/...`, worktree-safe) and the default engine binary |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
