@@ -492,6 +492,13 @@ struct ArgmaxBatchArgs {
     tstride: u32, ntok: u32, compact_off: u32, pad: u32,
     out_idx: [u32; 8],
 }
+/// `k_logit_stats` (src/hip_stats.hip): `[lse, h, chosen, k, (logp, id) * k]` per stream row
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct LogitStatsArgs {
+    logits_off: u32, n: u32, tstride: u32, out_off: u32,
+    ntok: u32, k: u32, chosen_off: u32, cap_bits: u32,
+    pad: [u32; 2],
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct TopkLogitsBArgs {
     logits_off: u32, n: u32, topk_off: u32, tstride: u32,
@@ -1065,6 +1072,8 @@ pub struct Engine {
     pub probe: RefCell<Option<ProbeCollector>>,
     /// Dev-only router logit capture for `routes --scores` (`None` in production = 0 overhead)
     pub route_logits_buf: RefCell<Option<Buf>>,
+    /// `--logits-dump`: per-stream `k_logit_stats` rows of one batched step (`None` in production)
+    logit_stats: RefCell<Option<Buf>>,
     /// special token IDs for `<|content_thinking|>` gating of `BIAS_FLAG_THINK_ONLY` biases
     pub(crate) tok_think_open: Option<u32>,
     pub(crate) tok_think_close: Vec<u32>,
@@ -1506,7 +1515,7 @@ impl Engine {
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
             qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
             qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
-            probe: RefCell::new(None), route_logits_buf: RefCell::new(None),
+            probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),

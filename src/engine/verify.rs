@@ -82,7 +82,7 @@ impl Engine {
         let d = bd.as_ref().unwrap();
 
         let cb = self.gpu.cmd();
-        let mut e = Enc::new(&cb);
+        let e = Enc::new(&cb);
         self.bind_batch(&e, d);
 
         // 1. Snapshot all 48 slots' CS for every participating stream into its `spec.cs_pre` slot.
@@ -222,6 +222,10 @@ impl Engine {
         for b in 0..total_ntok { am.out_idx[b] = co + b as u32; }
         self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, total_ntok, 1), 1024);
         self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (total_ntok, 1, 1), 32);
+        // `--logits-dump`: per-row summaries after the argmax, read by `logit_stats_rows`
+        if crate::logit_dump::enabled() {
+            self.encode_logit_stats(&e, &d.buf, total_ntok, d.stride as u32, self.ar.logits, false);
+        }
 
         e.end();
         cb.commit();

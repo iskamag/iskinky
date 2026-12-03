@@ -13,7 +13,7 @@ use crate::paged::{INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;
 use crate::specdec::{
-    verify_greedy, verify_rejection_deterministic_lazy, verify_rejection_stochastic_lazy,
+    verify_greedy, verify_rejection_deterministic_rows, verify_rejection_stochastic_rows,
     DualSamDrafter, SpecCfg, TokenSam,
 };
 use super::cache::*;
@@ -177,6 +177,8 @@ pub(super) struct InflightB1 {
     pub(super) slot: usize,
     pub(super) pos: usize,
     pub(super) cb: CmdBuf,
+    /// `--logits-dump`: the step also reduced its logits on the device
+    pub(super) dumped: bool,
 }
 
 /// Multi-stream paged serving engine with FCFS no-overcommit scheduler, packed prefill,
@@ -1010,6 +1012,8 @@ impl<'a> PagedBatchEngine<'a> {
         let t0 = Instant::now();
         inf.cb.waitUntilCompleted();
         let tok = self.eng.read_token_dev_on(inf.slot, inf.pos + 1);
+        // `--logits-dump`: the step's own rows, read now (before any later step reuses the scratch)
+        if inf.dumped { self.eng.logit_dump_row(0, inf.pos, inf.slot, tok); }
         let Some(ai) = self.active.iter().position(|a| a.id == inf.req_id) else { return };
         let mut budget_hit = false;
         let mut finished = {
@@ -2601,7 +2605,7 @@ impl<'a> PagedBatchEngine<'a> {
                         let p = pg.as_ref().unwrap();
                         (p.free_pages(0), p.free_pages(1))
                     };
-                    let mut spec_res: Option<(Vec<u32>, usize, usize, usize, bool)> = None;
+                    let mut spec_res: Option<(Vec<u32>, usize, usize, usize, bool, Option<(usize, u32)>)> = None;
                     if free_swa >= 2 && free_full >= 2 {
                         let s = self.active[ai].sample;
                         let seed = self.active[ai].seed.wrapping_add(
@@ -2617,13 +2621,16 @@ impl<'a> PagedBatchEngine<'a> {
                             let (drafts, draft_dists, am) = self.eng.spec_loop_round_on(
                                 slot, pos, last_tok, k_draft, self.spec.loop_mode, draft_smp.as_mut(),
                             );
+                            let mut row = None;
                             let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
                                 verify_greedy(&drafts, &am)
                             } else {
                                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
-                                verify_rejection_stochastic_lazy(&drafts, draft_dists.as_ref().unwrap(), |b| self.eng.batch_logits(b), &mut smp)
+                                let (r, f) = self.verify_rows(&drafts, draft_dists.as_deref(), 0, &mut smp);
+                                row = f;
+                                r
                             };
-                            spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true));
+                            spec_res = Some((emitted, drafts.len(), n_acc, n_commit, true, row));
                         } else {
                             let sam_verbatim = self.propose_sam(ai, 8, max_d).map(|(_, toks)| toks);
                             let (drafts, draft_dists) = if let Some(toks) = sam_verbatim {
@@ -2641,22 +2648,25 @@ impl<'a> PagedBatchEngine<'a> {
                                 vtoks.push(last_tok);
                                 vtoks.extend_from_slice(&drafts);
                                 let am = self.eng.verify_batch_on(slot, pos, &vtoks);
+                                let mut row = None;
                                 let (emitted, n_acc, n_commit) = if s.temp <= 0.0 {
                                     verify_greedy(&drafts, &am)
                                 } else {
                                     let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, seed);
-                                    if let Some(ref dists) = draft_dists {
-                                        verify_rejection_stochastic_lazy(&drafts, dists, |b| self.eng.batch_logits(b), &mut smp)
-                                    } else {
-                                        verify_rejection_deterministic_lazy(&drafts, |b| self.eng.batch_logits(b), &mut smp)
-                                    }
+                                    let (r, f) = self.verify_rows(&drafts, draft_dists.as_deref(), 0, &mut smp);
+                                    row = f;
+                                    r
                                 };
-                                spec_res = Some((emitted, drafts.len(), n_acc, n_commit, false));
+                                spec_res = Some((emitted, drafts.len(), n_acc, n_commit, false, row));
                             }
                         }
                     }
-                    if let Some((emitted, n_prop, n_acc, n_commit, is_loop)) = spec_res {
+                    if let Some((emitted, n_prop, n_acc, n_commit, is_loop, dump_row)) = spec_res {
                         let ntok = n_prop + 1;
+                        // `--logits-dump`: the round's own row logits, read after the round's wait
+                        if let Some((slice, tok)) = dump_row {
+                            self.eng.logit_dump_row(slice, pos + 1 + slice, slot, tok);
+                        }
                         let mut ev = StepEvent {
                             did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
                             emitted: Vec::with_capacity(emitted.len()), finished: Vec::new(),
@@ -2748,16 +2758,20 @@ impl<'a> PagedBatchEngine<'a> {
             let req_id = self.active[ai].id;
             let slot = self.active[ai].slot;
             let sample = self.active[ai].sample;
+            // `--logits-dump` needs this step's own rows: the pipelined path emits the device
+            // argmax, whose distribution is never read, so each step also reduces it on the device
+            // (`2k+3` floats) and `drain_inflight_b1` records it. Steps are not overlapped while dumping.
+            let ldump = crate::logit_dump::enabled();
             let (cur_pos, cur_cb) = match self.inflight_b1.take() {
                 Some(inf) if inf.req_id == req_id => (inf.pos, inf.cb),
                 Some(other) => {
                     other.cb.waitUntilCompleted();
                     let p = self.active[ai].n_past;
-                    (p, self.eng.step_single_sampled(slot, p, sample))
+                    (p, self.eng.step_single_sampled_opts(slot, p, sample, ldump))
                 }
                 None => {
                     let p = self.active[ai].n_past;
-                    (p, self.eng.step_single_sampled(slot, p, sample))
+                    (p, self.eng.step_single_sampled_opts(slot, p, sample, ldump))
                 }
             };
 
@@ -2779,7 +2793,8 @@ impl<'a> PagedBatchEngine<'a> {
                 let need_f = usize::from(sq.last_page[1] < next_page as i64);
                 p.free_pages(0) >= need_s && p.free_pages(1) >= need_f
             };
-            let can_pipe = self.queue.is_empty()
+            let can_pipe = !ldump
+                && self.queue.is_empty()
                 && self.active.len() == 1
                 && self.cpu_worker.is_none()
                 && self.pending_promote.is_none()
@@ -2796,6 +2811,9 @@ impl<'a> PagedBatchEngine<'a> {
 
             cur_cb.waitUntilCompleted();
             let tok = self.eng.read_token_dev_on(slot, cur_pos + 1);
+            // `--logits-dump`: the step's own rows, read here (`can_pipe` is off while dumping, so
+            // no later step has reused the scratch; the record below needs the row's `tok`)
+            let cur_row = if ldump { self.eng.logit_stats_row(0) } else { None };
 
             let mut ev = StepEvent {
                 did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: 1,
@@ -2809,6 +2827,9 @@ impl<'a> PagedBatchEngine<'a> {
                 a.needs_cow_tail = false;
                 a.output.push(tok);
                 a.observe_sam(tok, &self.ikv_sam);
+                if let Some(ref r) = cur_row {
+                    if let Some(f) = crate::logit_dump::read_row(r, cur_pos, slot, tok) { crate::logit_dump::write(&f); }
+                }
                 if let Some(tb) = a.thinking_budget.as_mut() {
                     budget_hit = tb.observe(tok);
                 }
@@ -2860,7 +2881,7 @@ impl<'a> PagedBatchEngine<'a> {
                 });
                 self.stats.completed += 1;
             } else if let Some(ncb) = next_cb {
-                self.inflight_b1 = Some(InflightB1 { req_id, slot, pos: cur_pos + 1, cb: ncb });
+                self.inflight_b1 = Some(InflightB1 { req_id, slot, pos: cur_pos + 1, cb: ncb, dumped: false });
             }
             self.stats.gen_tokens += 1;
             self.stats.decode_steps += 1;
@@ -2879,7 +2900,13 @@ impl<'a> PagedBatchEngine<'a> {
 
         let items: Vec<(usize, usize)> = dec_idx.iter().map(|&i| (self.active[i].slot, self.active[i].n_past)).collect();
         let samps: Vec<BatchSample> = dec_idx.iter().map(|&i| self.active[i].sample).collect();
-        self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
+        // `--logits-dump` reduces each stream's distribution in the step's own command buffer
+        if crate::logit_dump::enabled() {
+            self.eng.step_batch_seqs_dumped(&items, &samps).waitUntilCompleted();
+            self.eng.logit_dump_batch(&items);
+        } else {
+            self.eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
+        }
         let toks = self.eng.read_compact_tokens(items.len());
         if self.eng.dspark_enabled() {
             for (b, &(slot, prev_pos)) in items.iter().enumerate() {
@@ -2950,6 +2977,53 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.peak_batch = self.stats.peak_batch.max(items.len());
         self.stats.gen_time += t0.elapsed();
         ev
+    }
+
+    /// The verify round's emitted tokens, and for `--logits-dump` the row whose logits produced
+    /// the first emitted token: the row a stochastic round rejected the draft on (replayed with
+    /// that row's own acceptance draw, so the token is exactly the one emitted) or, when no row
+    /// sampled it (an accepted draft, a greedy round), the first row's own grader-temperature
+    /// sample if that is the emitted token. `None` when no row scored the token.
+    fn verify_rows(
+        &self,
+        drafts: &[u32],
+        dists: Option<&[crate::specdec::DraftDist]>,
+        s0: usize,
+        smp: &mut Sampler,
+    ) -> ((Vec<u32>, usize, usize), Option<(usize, u32)>) {
+        // row `k` of the round is arena slice `s0 + k`
+        let at = |k: usize| self.eng.batch_logits(s0 + k);
+        let (dump, temp) = (crate::logit_dump::enabled(), smp.temp);
+        // `probe` shares the round's draws without consuming them (seed + temperature), so a row's
+        // token is re-derived once the round is over
+        let mut probe = smp.fork();
+        probe.at_temp(temp);
+        let mut seen: Vec<usize> = Vec::new();
+        let mut replayed: Option<(usize, u32)> = None;
+        let res = match dists {
+            Some(dq) => verify_rejection_stochastic_rows(drafts, dq, |k| {
+                if dump { seen.push(s0 + k); }
+                at(k)
+            }, |i, u| {
+                if !dump { return; }
+                // the residual pick on row `i` is exactly the token a forced draw `u` produces
+                let mut r = probe.fork();
+                r.force_u(u);
+                let lg = at(i as usize);
+                replayed = Some((s0 + i as usize, r.sample(&lg)));
+            }, smp),
+            None => verify_rejection_deterministic_rows(drafts, |k| {
+                if dump { seen.push(s0 + k); }
+                at(k)
+            }, smp),
+        };
+        let row = if replayed.is_some() {
+            None
+        } else {
+            seen.first().map(|&slice| (slice, probe.sample(&at(slice - s0))))
+                .filter(|&(_, t)| t == res.0[0])
+        };
+        (res, replayed.or(row))
     }
 
     /// True multi-stream packed speculative decode for `B = 2..=4` swarms:
@@ -3166,8 +3240,14 @@ impl<'a> PagedBatchEngine<'a> {
         let mut total_emitted = 0usize;
         let mut total_acc = 0usize;
 
+        let ldump = crate::logit_dump::enabled();
+        // the round's rows are batch arena slices `0..total`; only they can be read back
+        let dump_rows = ldump && self.eng.batch_info().0 == slice0;
         for (p, am) in plans.iter().zip(ams.iter()) {
             let s = self.active[p.ai].sample;
+            // The round row that produced this stream's token: `(arena slice, token)`, the row's
+            // logits score the prefill position `p.pos + slice - p.slice0`.
+            let mut first_row: Option<(usize, u32)> = None;
             let (emitted, n_acc, n_commit) = if p.drafts.is_empty() {
                 let tok = if s.temp <= 0.0 {
                     am[0]
@@ -3175,19 +3255,20 @@ impl<'a> PagedBatchEngine<'a> {
                     let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
                     smp.sample(&self.eng.batch_logits(p.slice0))
                 };
+                first_row = Some((p.slice0, tok));
                 (vec![tok], 0usize, 1usize)
             } else if s.temp <= 0.0 {
                 verify_greedy(&p.drafts, am)
             } else {
                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
-                let s0 = p.slice0;
-                if let Some(ref dists) = p.draft_dists {
-                    verify_rejection_stochastic_lazy(&p.drafts, dists, |k| self.eng.batch_logits(s0 + k), &mut smp)
-                } else {
-                    verify_rejection_deterministic_lazy(&p.drafts, |k| self.eng.batch_logits(s0 + k), &mut smp)
-                }
+                let (rr, fr) = self.verify_rows(p.drafts.as_slice(), p.draft_dists.as_deref(), p.slice0, &mut smp);
+                first_row = fr;
+                rr
             };
-
+            if let (Some((slice, tok)), true) = (first_row, dump_rows) {
+                // the rows are this round's batch arena slices, still untouched
+                self.eng.logit_dump_row(slice - slice0, p.pos + slice - p.slice0, p.slot, tok);
+            }
             let mut pushed = 0usize;
             let mut finished = false;
             let mut budget_hit = false;

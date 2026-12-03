@@ -11,6 +11,8 @@ pub struct BatchStepCfg<'a> {
     pub hidden: bool,
     /// per-item latent input; replaces the token embedding at `(seq, pos)` verbatim
     pub inject: Option<&'a [Vec<f32>]>,
+    /// `--logits-dump`: reduce every stream's logits to a `2k+3`-float summary in this dispatch
+    pub stats: bool,
 }
 
 impl Engine {
@@ -92,6 +94,13 @@ impl Engine {
     /// overhead) with GPU argmax or GPU top-k/top-p sampling writing directly into
     /// `TOKS[tok_base(seq) + pos + 1]`. Safe for 2-step GPU pipelining.
     pub fn step_single_sampled(&self, seq: usize, pos: usize, sample: BatchSample) -> CmdBuf {
+        self.step_single_sampled_opts(seq, pos, sample, false)
+    }
+
+    /// `step_single_sampled`, plus with `stats` the `--logits-dump` summary of the step's logits
+    /// (`logit_stats_row(0)` once the step's command buffer completed: read it before any later
+    /// step reuses the scratch).
+    pub fn step_single_sampled_opts(&self, seq: usize, pos: usize, sample: BatchSample, stats: bool) -> CmdBuf {
         if self.sparse_on() && pos > 0 && pos % crate::paged::KV_BLK == 0 {
             self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
         }
@@ -109,6 +118,7 @@ impl Engine {
                 None,
             );
         }
+        if stats { self.encode_logit_stats(&cx.e, &self.act.borrow(), 1, 0, self.ar.logits, false); }
         cx.e.end();
         cb.commit();
         cb
@@ -123,9 +133,8 @@ impl Engine {
     pub fn step_batch_argmax_hidden(&self, items: &[(usize, usize)]) -> CmdBuf {
         let greedy = vec![BatchSample::greedy(); items.len()];
         let cb = self.gpu.cmd();
-        self.encode_step_batch_opts(&cb, items, BatchStepCfg {
-            logits: false, sampling: Some(&greedy), hidden: true, inject: None,
-        });
+        let mut cfg = BatchStepCfg { logits: false, sampling: Some(&greedy), hidden: true, inject: None, stats: false };
+        self.encode_step_batch_opts(&cb, items, &mut cfg);
         cb.commit();
         cb
     }
@@ -137,8 +146,23 @@ impl Engine {
         cb
     }
 
+    /// `step_batch_seqs` + `--logits-dump`: the per-stream summary of each step is reduced on the
+    /// device in the same command buffer and read back by `logit_dump_batch` (no n_vocab D2H).
+    pub fn step_batch_seqs_dumped(&self, items: &[(usize, usize)], sampling: &[BatchSample]) -> CmdBuf {
+        let cb = self.gpu.cmd();
+        self.encode_step_batch_seqs_dumped(&cb, items, sampling);
+        cb.commit();
+        cb
+    }
+
+    pub fn encode_step_batch_seqs_dumped(&self, cb: &CmdBuf, items: &[(usize, usize)], sampling: &[BatchSample]) {
+        let mut cfg = BatchStepCfg { logits: true, sampling: Some(sampling), hidden: false, inject: None, stats: true };
+        self.encode_step_batch_opts(cb, items, &mut cfg);
+    }
+
     pub fn encode_step_batch_seqs(&self, cb: &CmdBuf, items: &[(usize, usize)], logits: bool, sampling: Option<&[BatchSample]>) {
-        self.encode_step_batch_opts(cb, items, BatchStepCfg { logits, sampling, hidden: false, inject: None });
+        let mut cfg = BatchStepCfg { logits, sampling, hidden: false, inject: None, stats: false };
+        self.encode_step_batch_opts(cb, items, &mut cfg);
     }
 
     /// Batched latent step: one decode forward per active stream, the token embedding at `(seq, pos)`
@@ -150,12 +174,13 @@ impl Engine {
     pub fn step_batch_latent(&self, items: &[(usize, usize)], vecs: &[Vec<f32>], logits: bool) -> CmdBuf {
         assert_eq!(items.len(), vecs.len(), "one latent vector per batch item");
         let cb = self.gpu.cmd();
-        self.encode_step_batch_opts(&cb, items, BatchStepCfg { logits, sampling: None, hidden: !logits, inject: Some(vecs) });
+        let mut cfg = BatchStepCfg { logits, sampling: None, hidden: !logits, inject: Some(vecs), stats: false };
+        self.encode_step_batch_opts(&cb, items, &mut cfg);
         cb.commit();
         cb
     }
 
-    fn encode_step_batch_opts(&self, cb: &CmdBuf, items: &[(usize, usize)], cfg: BatchStepCfg<'_>) {
+    fn encode_step_batch_opts(&self, cb: &CmdBuf, items: &[(usize, usize)], cfg: &mut BatchStepCfg<'_>) {
         let (logits, sampling) = (cfg.logits, cfg.sampling);
         assert!(self.paged_decode(), "the batched decode path is the paged path (INK_PAGED_KV=1)");
         assert!(items.len() >= 1 && items.len() <= self.streams,
@@ -297,6 +322,9 @@ impl Engine {
                 self.encode_batch_sample(&e, items, samps, d.stride as u32, self.ar.logits, self.ar.amax, Some(self.compact_tok_off() as u32));
             }
         }
+        // after the sampler: the chosen token is the stats row's `chosen` entry
+        cfg.stats &= logits && sampling.is_some();
+        if cfg.stats { self.encode_logit_stats(&e, &d.buf, ntok, d.stride as u32, self.ar.logits, true); }
         e.end();
     }
 
@@ -350,6 +378,61 @@ impl Engine {
             e.buf(&self.rng, 0, 8);
             self.go(e, C_ARGMAX, "k_sample_topk_b", &sa, (ntok, 1, 1), 128);
             e.unbind(8);
+        }
+    }
+
+    /// Reduce per-stream logits (softcap, lse, entropy, top-k) into rows `0..ntok` of the stats
+    /// scratch, in this command buffer right after sampling. `logit_stats_row` / `logit_dump_batch`
+    /// read it back as `2k+3` floats per stream instead of n_vocab. `arena` holds the logits at
+    /// `logits_off + b * tstride` (the batched arena or the single-stream arena); slot 6 (TOKS) is
+    /// already bound by `bind` / `bind_batch`.
+    pub(super) fn encode_logit_stats(&self, e: &Enc, arena: &Buf, ntok: usize, tstride: u32,
+                                     logits_off: u32, with_chosen: bool) {
+        self.ensure_logit_stats(ntok);
+        let a = LogitStatsArgs {
+            logits_off, n: self.n_vocab as u32, tstride, out_off: 0,
+            ntok: ntok as u32, k: crate::logit_dump::top_k() as u32,
+            chosen_off: if with_chosen { self.compact_tok_off() as u32 } else { u32::MAX },
+            cap_bits: self.softcap.to_bits(), pad: [0; 2],
+        };
+        let s = self.logit_stats.borrow();
+        e.buf(arena, 0, 2);
+        e.buf(s.as_ref().expect("logit stats scratch"), 0, 8);
+        self.go(e, C_ARGMAX, "k_logit_stats", &a, (ntok, 1, 1), 256);
+        e.unbind(8);
+    }
+
+    fn ensure_logit_stats(&self, ntok: usize) {
+        let row = crate::logit_dump::row_floats(crate::logit_dump::top_k());
+        let need = ntok * row * 4;
+        let mut s = self.logit_stats.borrow_mut();
+        match *s {
+            Some(ref b) if b.length() >= need => {}
+            _ => *s = Some(self.gpu.buffer(need.max(MVB_MAX_NT * row * 4))),
+        }
+    }
+
+    /// Row `b` of the last `k_logit_stats` dispatch (`encode_logit_stats`), read after its wait.
+    pub fn logit_stats_row(&self, b: usize) -> Option<Vec<f32>> {
+        let nf = crate::logit_dump::row_floats(crate::logit_dump::top_k());
+        let s = self.logit_stats.borrow();
+        let buf = s.as_ref()?;
+        Some(buf.read_range::<f32>(b * nf * 4, nf))
+    }
+
+    /// Write the `--logits-dump` line of one stats row: `pos` is the prefill position the row's
+    /// logits score, `tok` the token the sampler picked from them, `seq` the engine stream slot.
+    pub fn logit_dump_row(&self, b: usize, pos: usize, seq: usize, tok: u32) {
+        if let Some(f) = self.logit_stats_row(b).and_then(|r| crate::logit_dump::read_row(&r, pos, seq, tok)) {
+            crate::logit_dump::write(&f);
+        }
+    }
+
+    /// Write one dump line per stream of the step just run by `step_batch_seqs_dumped`.
+    pub fn logit_dump_batch(&self, items: &[(usize, usize)]) {
+        let toks = self.read_compact_tokens(items.len());
+        for (b, &(seq, pos)) in items.iter().enumerate() {
+            self.logit_dump_row(b, pos, seq, toks[b]);
         }
     }
 

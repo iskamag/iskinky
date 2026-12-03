@@ -172,6 +172,17 @@ pub fn verify_rejection_deterministic(
 /// slots actually tested (stops immediately on first rejection instead of pulling all `K + 1` rows).
 pub fn verify_rejection_deterministic_lazy<F: FnMut(usize) -> Vec<f32>>(
     drafts: &[u32],
+    get_logits: F,
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
+    verify_rejection_deterministic_rows(drafts, get_logits, sampler)
+}
+
+/// `verify_rejection_deterministic_lazy`, named for the one-row-per-slice arena it usually reads
+/// (`get_logits(k)` is row `k` of the round); the closure may be shared with a caller that needs a
+/// row's logits again (e.g. `--logits-dump`).
+pub fn verify_rejection_deterministic_rows<F: FnMut(usize) -> Vec<f32>>(
+    drafts: &[u32],
     mut get_logits: F,
     sampler: &mut Sampler,
 ) -> (Vec<u32>, usize, usize) {
@@ -239,9 +250,26 @@ pub fn verify_rejection_stochastic(
 pub fn verify_rejection_stochastic_lazy<F: FnMut(usize) -> Vec<f32>>(
     drafts: &[u32],
     draft_q: &[DraftDist],
-    mut get_logits: F,
+    get_logits: F,
     sampler: &mut Sampler,
 ) -> (Vec<u32>, usize, usize) {
+    verify_rejection_stochastic_rows(drafts, draft_q, get_logits, |_, _| {}, sampler)
+}
+
+/// `verify_rejection_stochastic_lazy` with the failed draft's own acceptance draw handed to
+/// `replay` as `(draft index, u)` (before the sampler's residual pick): a replay sampler
+/// `force_u`'d with it and given row `i`'s logits reproduces the token that was emitted.
+pub fn verify_rejection_stochastic_rows<F, R>(
+    drafts: &[u32],
+    draft_q: &[DraftDist],
+    mut get_logits: F,
+    mut replay: R,
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize)
+where
+    F: FnMut(usize) -> Vec<f32>,
+    R: FnMut(usize, f32),
+{
     assert_eq!(drafts.len(), draft_q.len(), "drafts/draft_q length mismatch");
     if sampler.greedy() {
         let am: Vec<u32> = (0..=drafts.len()).map(|i| {
@@ -266,6 +294,7 @@ pub fn verify_rejection_stochastic_lazy<F: FnMut(usize) -> Vec<f32>>(
             emitted.push(d);
             accepted += 1;
         } else {
+            replay(i, u);
             // Exact residual sampling: norm(max(0, p(x) - q(x))).
             let mut resid: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
             let mut sum = 0.0f64;
@@ -690,5 +719,40 @@ mod tests {
             let emp = counts[i] as f32 / trials as f32;
             assert!((emp - p_dense[i]).abs() < 0.015, "token {i}: empirical {emp:.4} vs target {:.4}", p_dense[i]);
         }
+    }
+
+    /// The dump's replay: a forced draw plus the failed row's logits reproduces the residual pick
+    /// the verifier made, and the forced draw is consumed once.
+    #[test]
+    fn a_rejected_round_row_replays_its_own_draw() {
+        let mut lg: Vec<f32> = (0..32).map(|i| (i as f32) * 0.1).collect();
+        lg[5] = 3.0;
+        let drafts = [31u32];
+        let q = [DraftDist { probs: vec![(31, 1.0)] }];
+        let mut smp = Sampler::new(1.0, 8, 1.0, 0.0, 7);
+        let mut seen: Option<(usize, f32)> = None;
+        let (emitted, acc, _) = verify_rejection_stochastic_rows(&drafts, &q, |_| lg.clone(),
+                                                                  |i, u| seen = Some((i, u)), &mut smp);
+        let (i, u) = seen.expect("a one-hot draft against a peaked target is rejected");
+        assert_eq!(i, 0);
+        let mut replay = Sampler::new(1.0, 8, 1.0, 0.0, 7);
+        replay.force_u(u);
+        assert_eq!(replay.sample(&lg), emitted[0]);
+        assert_eq!(acc, 0);
+    }
+
+    #[test]
+    fn the_lazy_verifiers_are_unchanged() {
+        let lg = vec![0.1f32, 0.2, 5.0, 0.3];
+        let mut a = Sampler::new(1.0, 4, 0.95, 0.0, 3);
+        let mut b = a.fork();
+        let x = verify_rejection_deterministic_lazy(&[2], |_| lg.clone(), &mut a);
+        let y = verify_rejection_deterministic_rows(&[2], |_| lg.clone(), &mut b);
+        assert_eq!(x, y);
+        // draft and bonus are both the argmax
+        assert_eq!(x.0, vec![2, 2]);
+        // greedy mode samples nothing and follows the drafts
+        let mut g = Sampler::new(0.0, 4, 1.0, 0.0, 1);
+        assert_eq!(verify_rejection_deterministic_rows(&[2], |_| lg.clone(), &mut g), ([2, 2].to_vec(), 1, 2));
     }
 }
