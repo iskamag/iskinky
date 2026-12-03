@@ -8,7 +8,10 @@ they disagree with this file, this file is the corrected reading.
 Metric definitions, because the numbers are not comparable otherwise:
 
 * `codeKL` -- zero-decode next-token KL against the base model on 16 Python/Rust/C/SQL
-  prompts. Produced by the archive's PyTorch scripts; `tools/mi` has no `codeKL` harness.
+  prompts (the archive's `CODE_KL_PROMPTS`, chat-templated at effort 0). The numbers quoted
+  below come from the archive's PyTorch scripts. `tools/mi/kls.py` measures the same prompts
+  through `inkling kld` over `ref/mi/corpus/code_kl.txt`, plus a `general-KL` floor over
+  `general_kl.txt`; different weights/positions, so the two are never quoted as one number.
 * **12-problem battery** -- executed Python Pass@1 on 12 unseen problems, `280-320` token
   cap. Base is `11/12`; the per-lever numbers below use it.
 * **7-task battery** -- one greedy sample per task on the 48-prompt battery, as recorded in

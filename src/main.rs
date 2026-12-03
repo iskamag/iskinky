@@ -27,7 +27,7 @@ commands:
   info              load the model and print the type census + weight placement plan (no step)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
-  kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia)
+  kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
   gate              run the 4-prompt quality gate against ref/ baselines
 
 options:
@@ -88,7 +88,10 @@ options:
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
   --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
-  --raw             do not apply the chat template; print special tokens";
+  --raw             do not apply the chat template; print special tokens
+  --special         kld: keep special tokens in a corpus line (chat-templated corpora)
+  --min-tokens N    kld: drop a corpus line shorter than N tokens (default 33)
+  --min-chars N     kld: drop a corpus line shorter than N chars (default 64)";
 
 struct Opts {
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
@@ -100,7 +103,8 @@ struct Opts {
     scr_repair: usize, scr_max_spans: usize,
     spec_draft: usize, spec_loop: inkling::specdec::SpecLoopMode, spec_loop_n: usize,
     dspark_path: String, dspark_n: usize, qualia_path: String, mmproj: String, images: Vec<String>, cpu_offload: bool,
-    embd_override: String, scores: bool, probe_spec: String,
+    embd_override: String, scores: bool, probe_spec: String, special: bool,
+    min_tokens: usize, min_chars: usize,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
     ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
     chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
@@ -119,7 +123,8 @@ fn parse() -> (String, Opts) {
                        kv_cache_exact: false, scr_repair: inkling::scr::DEFAULT_REPAIR_W, scr_max_spans: inkling::scr::DEFAULT_MAX_SPANS,
                        spec_draft: 0, spec_loop: inkling::specdec::SpecLoopMode::Off, spec_loop_n: 3,
                        dspark_path: String::new(), dspark_n: 5, qualia_path: String::new(), mmproj: String::new(), images: Vec::new(), cpu_offload: false,
-                       embd_override: String::new(), scores: false, probe_spec: String::new(),
+                       embd_override: String::new(), scores: false, probe_spec: String::new(), special: false,
+                       min_tokens: 33, min_chars: 64,
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
                        ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
                        chunk_reuse: None, host_cache_mib: None, prefill_fast: false };
@@ -137,6 +142,9 @@ fn parse() -> (String, Opts) {
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
+            "--special" => o.special = true,
+            "--min-tokens" => o.min_tokens = v().parse().expect("--min-tokens N"),
+            "--min-chars" => o.min_chars = v().parse().expect("--min-chars N"),
             "--kv8" => {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -646,9 +654,9 @@ fn kld(o: &Opts) {
     for line in text.lines() {
         if total >= want { break; }
         let l = line.trim();
-        if l.len() < 64 { continue; }
-        let mut t = tk.encode(l, false);
-        if t.len() < 33 { continue; }
+        if l.len() < o.min_chars { continue; }
+        let mut t = tk.encode(l, o.special);
+        if t.len() < o.min_tokens { continue; }
         let cap = (o.ctx - 8).min(4096);
         if t.len() > cap { t.truncate(cap); }
         total += t.len();
@@ -1075,7 +1083,8 @@ fn steer(o: &Opts) {
         spec_loop_n: o.spec_loop_n, dspark_path: o.dspark_path.clone(), dspark_n: o.dspark_n,
         qualia_path: tmp.to_string_lossy().into_owned(), mmproj: o.mmproj.clone(),
         images: o.images.clone(), cpu_offload: o.cpu_offload, embd_override: o.embd_override.clone(),
-        scores: false, probe_spec: String::new(), steer_dir: String::new(),
+        scores: false, probe_spec: String::new(), special: o.special,
+        min_tokens: o.min_tokens, min_chars: o.min_chars, steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
         base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
         bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,

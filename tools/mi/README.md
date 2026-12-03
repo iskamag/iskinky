@@ -19,6 +19,7 @@ layer plus a pass mask.
 | `weightspace.py` | attribution, surgical selection, pass differentials, probes/gates, cartridge recipes |
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
+| `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
 Plain Python + numpy; `torch`/`jax` are never imported. The tests need no model, GPU or
@@ -184,6 +185,21 @@ a directory of `blk.N.ffn_gate_inp.weight.f32` dumps (the neon cache under
 `MANIFEST.json`.
 
 ## Evaluation contract
+
+`kls.py` is the forward-only floor: one model load per corpus, no generation. It runs
+`inkling kld` over a tracked corpus (`ref/mi/corpus/`, one sample per line), dumps the base
+distributions once under `target/mi/kld/`, and reports `KL(base || arm)` plus argmax agreement at
+the last position of every chunk. `code_kl.txt` needs `--special` and its positions are the first
+*thinking* token; `general_kl.txt` is plain prose/code/math. The engine's default line floors
+(33 tokens / 64 chars) are for raw dumps, so `kls` passes `--min-tokens 0 --min-chars 0`: with the
+floors, 12 of the 16 templated code prompts are dropped silently.
+
+```sh
+python3 -m tools.mi.kls run --corpora code general --out ref/mi/kls/base.json
+python3 -m tools.mi.kls run --corpora code general \
+    --qualia ref/champions/inkling-calibrated.qualia --out ref/mi/kls/calibrated.json
+python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
+```
 
 `eval_harness` has **no persona prompts**. The system message defaults to none; pass
 `--system-file`/`--system` explicitly and keep the file out of the repo if it is a persona.
