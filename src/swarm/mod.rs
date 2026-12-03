@@ -119,6 +119,7 @@ pub fn prefill_agents(eng: &Engine, prompts: &[Vec<u32>], chunk: usize) -> Vec<V
     assert!(n >= 1);
     for (i, p) in prompts.iter().enumerate() { assert!(!p.is_empty(), "agent {i} has an empty prompt"); }
     let chunk = chunk.max(1).min(eng.chunk);
+    for i in 0..n { eng.set_tokens_on(i, 0, &prompts[i]); }
     let mut off = vec![0usize; n];
     let mut h0: Vec<Option<Vec<f32>>> = vec![None; n];
     while h0.iter().any(|x| x.is_none()) {
@@ -138,7 +139,12 @@ pub fn prefill_agents(eng: &Engine, prompts: &[Vec<u32>], chunk: usize) -> Vec<V
         }
         assert!(used > 0, "packed prefill made no progress");
         eng.ensure_batch(used);
-        let hs = eng.prefill_packed_hidden(&segs);
+        let hs = if segs.iter().any(|s| s.want_logits) {
+            eng.prefill_packed_hidden(&segs)
+        } else {
+            eng.prefill_packed(&segs).waitUntilCompleted();
+            vec![None; segs.len()]
+        };
         for (si, s) in segs.iter().enumerate() {
             off[s.seq] += s.len;
             if let Some(h) = &hs[si] { h0[s.seq] = Some(h.clone()); }

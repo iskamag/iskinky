@@ -19,9 +19,11 @@ fn model() -> String {
     std::env::var("INK_MODEL").unwrap_or_else(|_| "/models/Inkling-2-Mini-AD-IQ4_XS.gguf".into())
 }
 
-fn engine(streams: usize) -> Engine {
+fn engine(streams: usize) -> Engine { engine_ctx(streams, 1024) }
+
+fn engine_ctx(streams: usize, ctx: usize) -> Engine {
     Engine::load_with_opts(&model(), LoadOpts {
-        max_ctx: 1024,
+        max_ctx: ctx,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
@@ -59,10 +61,17 @@ fn prefill(eng: &Engine, seq: usize, toks: &[u32], p0: usize, min_kpos: usize) -
     eng.ensure_batch(toks.len().min(eng.chunk));
     eng.set_tokens_on(seq, p0, toks);
     let opts = inkling::engine::PrefillOpts { skip_full_kv_write: false, skip_swa_kv_write: false, swa_min_kpos: min_kpos };
-    let cb = eng.gpu.cmd();
-    eng.encode_prefill_ex(seq, &cb, p0, toks.len(), true, true, opts);
-    cb.commit();
-    cb.waitUntilCompleted();
+    let mut at = 0usize;
+    let mut last = None;
+    while at < toks.len() {
+        let t = (toks.len() - at).min(eng.chunk);
+        let cb = eng.gpu.cmd();
+        eng.encode_prefill_ex(seq, &cb, p0 + at, t, at + t == toks.len(), at + t == toks.len(), opts);
+        cb.commit();
+        last = Some(cb);
+        at += t;
+    }
+    if let Some(cb) = last { cb.waitUntilCompleted(); }
     eng.paged_finish_prefill_on(seq);
     eng.token_at_on(seq, p0 + toks.len())
 }
@@ -173,6 +182,7 @@ fn aperture_translation_invariance() {
 
     mounted.release(&eng);
     eng.reset_stream(2);
+    eng.reset_stream(1);
     let live = eng.paged.borrow().as_ref().unwrap().full.pages.live();
     assert_eq!(live, live0, "page leak after release");
     println!("[swarm_core] release: live full pages {live0} -> {live}");
@@ -183,7 +193,7 @@ fn aperture_translation_invariance() {
 #[test]
 #[ignore]
 fn near_bus_maps_only_the_visible_window() {
-    let eng = engine(3);
+    let eng = engine_ctx(3, 2048);
     // producer cache: 36 pages (1152 tokens), page aligned
     let p = prompt(36 * KV_BLK, 3);
     eng.reset_stream(0);
