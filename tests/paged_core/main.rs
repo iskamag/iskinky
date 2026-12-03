@@ -11,3 +11,23 @@
 mod bitexact;
 mod prefill_bitexact;
 mod streams_snap_batch;
+
+/// Pin the reference kernel geometry for a bit-exact single-vs-batched comparison, restoring the
+/// previous mode on drop. The default batched kernels are faster per-shape variants, so they are
+/// not bit-identical to the single-stream path (the repo validates bit-exactness under
+/// `INK_STRICT_PARITY=1`). Run the suite with `--test-threads=1` (as `tools/inkdev.sh` does).
+pub(crate) struct StrictParity(bool);
+
+impl StrictParity {
+    pub(crate) fn on() -> Self {
+        let prev = inkling::engine::strict_parity();
+        inkling::engine::set_strict_parity(true);
+        StrictParity(prev)
+    }
+}
+
+impl Drop for StrictParity {
+    fn drop(&mut self) {
+        inkling::engine::set_strict_parity(self.0);
+    }
+}

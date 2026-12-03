@@ -107,6 +107,14 @@ fn compare_step(what: &str, a: &[u32], b: &[u32], step: usize) {
     }
 }
 
+fn compare_step_eps(what: &str, a: &[u32], b: &[u32], step: usize, eps: f32) {
+    assert_eq!(a.len(), b.len(), "{what}: step {step} vocab");
+    for (p, q) in a.iter().zip(b) {
+        let (x, y) = (f32::from_bits(*p), f32::from_bits(*q));
+        assert!((x - y).abs() <= eps, "{what}: step {step} differs: {x} vs {y} (eps {eps})");
+    }
+}
+
 fn compare_all(what: &str, a: &[Vec<u32>], b: &[Vec<u32>]) {
     assert_eq!(a.len(), b.len(), "{what}: step count");
     for (i, (x, y)) in a.iter().zip(b).enumerate() {
@@ -165,6 +173,8 @@ fn check_two_streams_interleaved(eng: &Engine, tk: &Tokenizer) {
 }
 
 fn check_four_streams_batched(eng: &Engine, tk: &Tokenizer, streams: usize) {
+    // Single-stream vs batched decode bit-exactness is only valid in the reference geometry.
+    let _strict = crate::StrictParity::on();
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must enable --loop-cd by default");
     let all = [(96usize, 0usize), (71, 1), (53, 2), (40, 3)];
     let prompts: Vec<Vec<u32>> = all[..streams].iter().map(|&(n, s)| prompt(n, s)).collect();
@@ -172,13 +182,14 @@ fn check_four_streams_batched(eng: &Engine, tk: &Tokenizer, streams: usize) {
     assert_eq!(eng.batch_info(), (0, 0), "no batched arena before the first batched step");
 
     let cases = [
-        (0.0f32, 0usize, "plain", false),
-        (1e-30, 0, "--loop-cd 1e-30", true),
-        (1.0, 2, "--loop-cd 1 --loop-cd-pass 2", true),
-        (DEFAULT_LOOP_CD, 0, "default --loop-cd", false),
+        (0.0f32, 0usize, "plain", false, 0.0f32),
+        // alpha -> 0 leaves `z0 - alpha*z1`; a logit that is exactly 0 becomes ~-1e-28.
+        (1e-30, 0, "--loop-cd 1e-30", true, 1e-20),
+        (1.0, 2, "--loop-cd 1 --loop-cd-pass 2", true, 0.0),
+        (DEFAULT_LOOP_CD, 0, "default --loop-cd", false, 0.0),
     ];
     let mut base: Option<Vec<Run>> = None;
-    for (alpha, pass, name, is_identity) in cases {
+    for (alpha, pass, name, is_identity, ident_eps) in cases {
         eng.loop_cd.set(alpha);
         eng.loop_cd_pass.set(pass);
         let rs = serial(eng, tk, &prompts, steps);
@@ -220,7 +231,11 @@ fn check_four_streams_batched(eng: &Engine, tk: &Tokenizer, streams: usize) {
                 if is_identity {
                     for (s, (a, b)) in b0.iter().zip(&rb).enumerate() {
                         assert_eq!(a.feed, b.feed, "{name}: stream {s}: identity tokens");
-                        for i in 0..a.logits.len() { compare_step(&format!("{name} identity stream {s}"), &a.logits[i], &b.logits[i], i); }
+                        for i in 0..a.logits.len() {
+                            let what = format!("{name} identity stream {s}");
+                            if ident_eps > 0.0 { compare_step_eps(&what, &a.logits[i], &b.logits[i], i, ident_eps); }
+                            else { compare_step(&what, &a.logits[i], &b.logits[i], i); }
+                        }
                         for (slot, (x, y)) in a.last_rows.iter().zip(&b.last_rows).enumerate() {
                             assert_eq!(x, y, "{name}: stream {s}: identity K/V row of slot {slot}");
                         }
