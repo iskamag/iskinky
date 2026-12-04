@@ -1453,7 +1453,8 @@ impl Engine {
         e.buf(&st.sum_buf, 0, 8);
         e.buf(&st.scores_buf, 0, 9);
         if st.key_by_pid { e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10); }
-        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+        let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
+        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
         if st.key_by_pid { e.unbind(10); }
         let sel_off = (sel_slot * st.max_pages) as u32;
         let sa = QuestSelectArgs {
@@ -1525,7 +1526,8 @@ impl Engine {
                 let p = pg.as_ref().expect("paged pool");
                 e.buf(&p.tables[parity], p.seqs[seq].full.off * 4, 10);
             }
-            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+            let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
+            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
             if key_by_pid { e.unbind(10); }
             e.unbind(8);
             e.unbind(9);

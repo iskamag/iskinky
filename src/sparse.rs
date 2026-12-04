@@ -32,6 +32,10 @@ use crate::paged::KV_BLK;
 
 /// Bytes of one `(slot_i, page, g)` Quest summary (`PageQuestSum` in `src/hip_kv4.hip`)
 pub const QUEST_SUM_BYTES: usize = 264;
+/// Candidate pages scored per `k_score_pages_quest` block (`QS_CHUNK` in the kernel): the query
+/// scale/norm/WHT is prepared once per block and reused, so this only trades occupancy for less
+/// redundant query work.
+pub const QUEST_SCORE_CHUNK: usize = 32;
 /// Default number of always-kept initial sink pages (page 0 = tokens 0..31)
 pub const DEFAULT_SINK_PAGES: usize = 1;
 /// Default number of always-kept trailing recent pages (4 pages = 128 tokens)

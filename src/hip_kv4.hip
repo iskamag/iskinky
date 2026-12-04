@@ -868,7 +868,10 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
 
 // Score candidate pages [cand_start, cand_start + n_cand) using Quest upper bounds.
 // Slot 1 = PB, 2 = A, 5 = QuestScoreArgs, 8 = SUM, 9 = SCORES[n_cand * NKV] (float), 10 = ptab.
-// Grid = (n_cand, NKV, 1), block = 128.
+// Grid = (ceil(n_cand / QS_CHUNK), NKV, 1), block = 128. The query scale/norm/WHT is independent of
+// the candidate, so a block prepares it once and scores QS_CHUNK pages with it (at 64K the old
+// per-candidate grid repeated that prep ~2000x per group).
+#define QS_CHUNK 32
 extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
     const uchar * PB = (const uchar *) __b1;
     const float * A = (const float *) __b2;
@@ -876,11 +879,10 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     const PageQuestSum * SUM = (const PageQuestSum *) __b8;
     float * SCORES = (float *) __b9;
     const uint * ptab = (const uint *) __b10;
-    const uint ci = blockIdx.x, g = blockIdx.y;
+    const uint ci0 = blockIdx.x * QS_CHUNK, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
-    if (ci >= a.n_cand) return;
-    const uint page = a.cand_start + ci;
-    const uint pid = a.key_by_pid ? ptab[pg_index(page, a.pt_wrap)] : 0u;
+    if (ci0 >= a.n_cand) return;
+    const uint ci1 = min(a.n_cand, ci0 + QS_CHUNK);
 
     __shared__ float red[4][3];
     __shared__ float wsh[HD];
@@ -906,21 +908,26 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     // (kv4_wht128_tg has internal barriers, but the fp16/--kv8 path has none).
     threadgroup_barrier(0);
 
-    const uint key = a.key_by_pid ? pid : page;
-    const PageQuestSum * s = SUM + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
-    const float kmin = float((int) s->kmin[tid]) * s->sc_min;
-    const float kmax = float((int) s->kmax[tid]) * s->sc_max;
-    for (int h = 0; h < 3; h++) {
-        const float term = fmaxf(q[h] * kmin, q[h] * kmax);
-        const float sum_w = simd_sum(term);
-        if (lane == 0) red[sg][h] = sum_w;
-    }
-    threadgroup_barrier(0);
-    if (tid == 0) {
-        const float s0 = red[0][0] + red[1][0] + red[2][0] + red[3][0];
-        const float s1 = red[0][1] + red[1][1] + red[2][1] + red[3][1];
-        const float s2 = red[0][2] + red[1][2] + red[2][2] + red[3][2];
-        SCORES[ci * NKV + g] = fmaxf(fmaxf(s0, s1), s2);
+    for (uint ci = ci0; ci < ci1; ci++) {
+        const uint page = a.cand_start + ci;
+        const uint pid = a.key_by_pid ? ptab[pg_index(page, a.pt_wrap)] : 0u;
+        const uint key = a.key_by_pid ? pid : page;
+        const PageQuestSum * s = SUM + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+        const float kmin = float((int) s->kmin[tid]) * s->sc_min;
+        const float kmax = float((int) s->kmax[tid]) * s->sc_max;
+        for (int h = 0; h < 3; h++) {
+            const float term = fmaxf(q[h] * kmin, q[h] * kmax);
+            const float sum_w = simd_sum(term);
+            if (lane == 0) red[sg][h] = sum_w;
+        }
+        threadgroup_barrier(0);
+        if (tid == 0) {
+            const float s0 = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+            const float s1 = red[0][1] + red[1][1] + red[2][1] + red[3][1];
+            const float s2 = red[0][2] + red[1][2] + red[2][2] + red[3][2];
+            SCORES[ci * NKV + g] = fmaxf(fmaxf(s0, s1), s2);
+        }
+        threadgroup_barrier(0);          // red[][] is reused by the next candidate
     }
 }
 
