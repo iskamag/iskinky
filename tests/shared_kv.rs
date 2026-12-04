@@ -99,7 +99,10 @@ fn mount_and_lifecycle() {
         shared_kv::prefill_stream(&eng, reader, &instr, start, 0);
         let lg = logits(&eng);
         let pos = start + instr.len() - 1;
-        shared_kv::assert_dense(&eng, reader, pos, 0).unwrap_or_else(|e| panic!("density: {e}"));
+        // a far mount leaves the context's window rows to the reader: the 40 sliding-window layers
+        // read only what the stream wrote, so the window is dense from the instruction on
+        let min_kpos = if aperture == Aperture::Far { start } else { 0 };
+        shared_kv::assert_dense(&eng, reader, pos, min_kpos).unwrap_or_else(|e| panic!("density: {e}"));
         (lg, m, (live_before, live_after))
     };
 
