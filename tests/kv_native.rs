@@ -42,7 +42,7 @@ fn kv_demand_charges_the_gap_not_the_prompt() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
 
     // mount 2K and compute 32 tokens: one full page, not the whole prompt's footprint.
     let mut p = Placement::new();
@@ -70,7 +70,7 @@ fn kv_lookup_prefix_sees_a_published_context() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
 
     // FORCING: publish lives in SharedKv, lookup in ChunkCache. One store must answer both.
     let hit = srv.kv_lookup_prefix(&ctx);
@@ -87,7 +87,7 @@ fn kv_serve_runs_a_context_plus_prompt() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
 
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
@@ -113,8 +113,8 @@ fn a_written_page_range_between_shares_is_served() {
     eng.reset_stream(1);
     shared_kv::prefill_stream(&eng, 1, &b, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 3);
-    let ia = srv.kv_publish(0, &a, Lane::Real, false).expect("publish a");
-    let ib = srv.kv_publish(1, &b, Lane::Real, true).expect("publish b");
+    let ia = srv.kv_publish(0, 0, &a, Lane::Real, false).expect("publish a");
+    let ib = srv.kv_publish(1, 0, &b, Lane::Real, true).expect("publish b");
 
     // A page table: shared A | written 32 | shared B | written prompt. The middle is not a "hole",
     // it is a written page range between two shares; the materializer must walk the table.

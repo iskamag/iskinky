@@ -3665,15 +3665,16 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
     fn kv_publish(
         &mut self,
         stream: usize,
+        start: usize,
         tokens: &[u32],
         lane: crate::kv_native::Lane,
         seam: bool,
     ) -> Result<crate::kv_native::SpanId, crate::kv_native::ApiError> {
         use crate::kv_native::{ApiError, Lane};
-        if tokens.is_empty() || tokens.len() % KV_BLK != 0 {
+        if tokens.is_empty() || start % KV_BLK != 0 || tokens.len() % KV_BLK != 0 {
             return Err(ApiError::Message(format!(
-                "publish: {} tokens is not a non-empty page-aligned range",
-                tokens.len()
+                "publish: {start}+{} is not a non-empty page-aligned range",
+                tokens.len(),
             )));
         }
         let kind = match lane {
@@ -3682,7 +3683,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
             Lane::Header => shared_kv::Publish::Header,
         };
         self.chunk_cache
-            .publish(self.eng, stream, tokens, 0, tokens.len(), "", "", 0, kind, seam)
+            .publish(self.eng, stream, tokens, start, start + tokens.len(), "", "", 0, kind, seam)
             .map_err(|e| ApiError::Message(e.to_string()))
     }
 
@@ -3722,13 +3723,9 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
     ) -> Result<u64, crate::kv_native::ApiError> {
         use crate::kv_native::ApiError;
         let resolved = placement.resolve(self)?;
-        if !resolved.holes.is_empty() {
-            return Err(ApiError::Unsupported("serving a placement with holes (attention skip)"));
-        }
         let len = resolved.len;
         // The first sampled token needs logits, so the stream must end on a page this stream writes.
-        let last = placement.page(((len.saturating_sub(1)) / KV_BLK) as u32);
-        if !matches!(last, Some(crate::kv_native::Page::Write(_))) {
+        if !placement.ends_with_write() {
             return Err(ApiError::Message(
                 "a placement must end with written pages: the first token needs logits".into(),
             ));

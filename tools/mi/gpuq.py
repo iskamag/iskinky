@@ -128,7 +128,7 @@ def run(argv: Sequence[str], *, eta: float | None, note: str, lock: str | None =
     owner = os.environ.get("GPUQ_OWNER") or os.environ.get("USER") or "?"
     cmd = " ".join(argv)
     started = time.time()
-    hold = True if hold is None else hold
+    hold = (not takes_lock(argv)) if hold is None else hold
     publish(pid, owner=owner, cmd=cmd, eta=eta, note=note, state="waiting", started=started,
             holds_lock=hold)
     if not hold:

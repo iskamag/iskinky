@@ -316,10 +316,10 @@ struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u
 struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
 /// Quest per-page summary builder (`k_summarize_full_pages`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestSumArgs { n_pages: u32, max_pages: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, is_kv4: u32 }
+struct QuestSumArgs { n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32, is_kv4: u32 }
 /// Quest candidate page scorer (`k_score_pages_quest`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestScoreArgs { slot: u32, max_pages: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, pad: u32, tau: f32, pad1: [u32; 3] }
+struct QuestScoreArgs { slot: u32, n_slots: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, key_by_pid: u32, pt_wrap: u32, tau: f32, pad1: [u32; 2] }
 /// Zero-sync GPU top-K page selector (`k_select_sparse_pages_gpu`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestSelectArgs { total_pages: u32, sink_pages: u32, cand_start: u32, n_cand: u32, top_k: u32, sel_off: u32, pad0: u32, pad1: u32 }
@@ -391,13 +391,18 @@ struct SpecScratch {
     cs_l0: Option<Buf>,
 }
 
-/// Always-resident per-stream Quest page summaries & GPU selection scratch for paged sparse full-attention.
+/// Always-resident Quest page summaries & GPU selection scratch for paged sparse full-attention.
+///
+/// A summary belongs to the page, not to a reader: keyed by pid while the page is pool-resident,
+/// by logical page in the single-stream disk tier, where pids are transient (spill releases them).
 struct SparseState {
     cfg: crate::sparse::SparseCfg,
+    /// one stream's logical pages: the selector's index space and `sel_buf` stride
     max_pages: usize,
     n_slots: usize,
-    sum_seq_bytes: usize,
-    /// `[streams][n_slots][max_pages][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
+    /// `true`: the summary is keyed by pid; `false`: by logical page (disk tier)
+    key_by_pid: bool,
+    /// `[n_pages][n_slots][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM
     sum_buf: Buf,
     /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
     scores_buf: Buf,
@@ -1458,24 +1463,6 @@ impl Engine {
                 boundary: Cell::new((0, 0)), read_bytes: Cell::new(0), read_time: Cell::new(Default::default()),
             })
         } else { None };
-        let sparse_state = if sparse.enabled() {
-            let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
-            let n_str = streams.max(1);
-            let sum_seq_bytes = crate::sparse::summary_table_bytes(n_full, max_pages);
-            let sel_slots = n_str.max(8);
-            Some(SparseState {
-                cfg: sparse,
-                max_pages,
-                n_slots: n_full,
-                sum_seq_bytes,
-                sum_buf: gpu.buffer(n_str * sum_seq_bytes),
-                scores_buf: gpu.buffer_host(max_pages * NKV * 4),
-                sel_buf: gpu.buffer_host(sel_slots * max_pages * 4),
-                summarized_to: (0..n_str).map(|_| Cell::new(0)).collect(),
-                disk_pages_read: Cell::new(0),
-                disk_pages_skipped: Cell::new(0),
-            })
-        } else { None };
         let mut tok_think_open = None;
         let mut tok_think_close = Vec::new();
         if let Some(crate::gguf::Value::AS(vocab)) = g.kv.get("tokenizer.ggml.tokens") {
@@ -1519,7 +1506,7 @@ impl Engine {
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(sparse_state), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
             embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
             embd_ovr_buf: RefCell::new(None),
@@ -1584,11 +1571,15 @@ impl Engine {
                     budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, pb.swa_split,
                 );
                 let full_max = (full_tbl * streams).max(full_min) * 2;
+                // the Quest summary is part of a full page's cost: charge it before sizing the pool
+                let full_unit = full_pb + if sparse.enabled() {
+                    n_full * NKV * crate::sparse::QUEST_SUM_BYTES
+                } else { 0 };
                 let (n_swa_pages, n_full_pages) = crate::paged::budget_pages_hybrid(
-                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_pb, swa_split,
+                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_unit, swa_split,
                 ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
                 let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
-                let full_mib = (n_full * n_full_pages * full_pb) as f64 / 1048576.0;
+                let full_mib = (n_full * n_full_pages * full_unit) as f64 / 1048576.0;
                 eprintln!(
                     "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
                     budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
@@ -1598,11 +1589,38 @@ impl Engine {
                     &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4,
                 ));
             } else {
-                let pool = crate::paged::pool_bytes_hybrid(max_ctx, n_swa, n_full, streams, swa_tbl, swa_pb, full_pb);
+                let full_unit = full_pb + if sparse.enabled() {
+                    n_full * NKV * crate::sparse::QUEST_SUM_BYTES
+                } else { 0 };
+                let pool = crate::paged::pool_bytes_hybrid(max_ctx, n_swa, n_full, streams, swa_tbl, swa_pb, full_unit);
                 assert!(pool + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
                     pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
                 *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4));
+            }
+            // The summary table is sized by the pool (resident) or by one context (disk tier).
+            if sparse.enabled() {
+                let (n_pages, key_by_pid) = {
+                    let d = eng.pgd();
+                    match d.as_ref() {
+                        Some(d) => (d.n_pages_max, false),
+                        None => (eng.paged.borrow().as_ref().expect("paged pool").full.n_pages, true),
+                    }
+                };
+                let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+                let sel_slots = streams.max(8);
+                *eng.sparse.borrow_mut() = Some(SparseState {
+                    cfg: sparse,
+                    max_pages,
+                    n_slots: n_full,
+                    key_by_pid,
+                    sum_buf: eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::QUEST_SUM_BYTES),
+                    scores_buf: eng.gpu.buffer_host(max_pages * NKV * 4),
+                    sel_buf: eng.gpu.buffer_host(sel_slots * max_pages * 4),
+                    summarized_to: (0..streams.max(1)).map(|_| Cell::new(0)).collect(),
+                    disk_pages_read: Cell::new(0),
+                    disk_pages_skipped: Cell::new(0),
+                });
             }
         }
         eng.warm();

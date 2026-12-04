@@ -514,8 +514,8 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + tok * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core(PB, A + tok * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
-                          CS + seq * B.cs_stride, pa, 0u, 0u, 0u, false, CTR,
+    k_attn_paged_kv4_core<false>(PB, A + tok * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
+                          CS + seq * B.cs_stride, pa, 0u, 0u, 0u, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 

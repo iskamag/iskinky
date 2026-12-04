@@ -1240,7 +1240,7 @@ impl ChunkCache {
             for lp in base..base + np {
                 let idx = p.seqs[src].full.index_of(lp);
                 if p.seqs[src].full.page_of[idx] != lp as i64 || p.seqs[src].full.entries[idx] == INVALID {
-                    return Err(KvError::Hole { stream: src, page: lp });
+                    return Err(KvError::Unmapped { stream: src, page: lp });
                 }
                 full.push(p.seqs[src].full.entries[idx]);
             }

@@ -569,8 +569,10 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
         if self.sparse_on() {
+            // A pid-keyed summary can be invalidated by a table edit below the high-water mark; the
+            // page-keyed disk summary is invariant across edits and residency, so it is kept.
             if let Some(st) = self.sparse.borrow().as_ref() {
-                if seq < st.summarized_to.len() {
+                if st.key_by_pid && seq < st.summarized_to.len() {
                     st.summarized_to[seq].set(0);
                 }
             }
@@ -1351,17 +1353,21 @@ impl Engine {
         self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
     }
 
-    /// Build always-resident per-stream Quest min/max summaries for complete full-attention pages `[summarized_to[seq] .. upto_pages)`.
-    /// Called after prefill, at decode page boundaries, on prefix/chunk attach, and before `pg_spill` moves cold pages to disk.
+    /// Build always-resident Quest min/max summaries for the mapped complete full-attention pages
+    /// `[summarized_to[seq] .. upto_pages)` of `seq`. A summary belongs to the page: keyed by pid
+    /// (resident pool) or by logical page (disk tier, where pids are transient). Called after
+    /// prefill, at decode page boundaries, on mount, and before a spill.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (page0, n_todo, max_pages, n_slots, sum_byte_off) = {
+        let (page0, n_todo, n_slots, key_by_pid, pt_wrap) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             if seq >= st.summarized_to.len() { return; }
             let prev = st.summarized_to[seq].get();
             let end = upto_pages.min(st.max_pages);
             if end <= prev { return; }
-            (prev, end - prev, st.max_pages, st.n_slots, seq * st.sum_seq_bytes)
+            let pg = self.paged.borrow();
+            let Some(p) = pg.as_ref() else { return };
+            (prev, end - prev, st.n_slots, st.key_by_pid, p.seqs[seq].full.wrap)
         };
         self.gpu.sync();
         let cb = self.gpu.cmd();
@@ -1374,17 +1380,18 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             e.buf(&p.full.buf, 0, 3);
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
-            e.buf(&st.sum_buf, sum_byte_off, 9);
+            e.buf(&st.sum_buf, 0, 9);
             e.pso(&self.gpu.pso("k_summarize_full_pages"));
             for slot_i in 0..n_slots {
                 let a = QuestSumArgs {
                     n_pages: p.full.n_pages as u32,
-                    max_pages: max_pages as u32,
+                    n_slots: n_slots as u32,
                     slot: slot_i as u32,
-                    pt_wrap: p.seqs[seq].full.wrap,
+                    pt_wrap,
                     page0: page0 as u32,
                     n_todo: n_todo as u32,
                     n_pos: n_pos as u32,
+                    key_by_pid: key_by_pid as u32,
                     is_kv4: self.kv4 as u32,
                 };
                 e.bytes(&a, 5);
@@ -1412,32 +1419,42 @@ impl Engine {
         })
     }
 
-    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into `sparse.sel_buf[sel_slot * max_pages]`.
-    /// Assumes slot 2 (`A`) is already bound to the query token's arena slice. Returns `n_sel` (statically known).
+    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into
+    /// `sparse.sel_buf[sel_slot * max_pages]`. Assumes slot 2 (`A`) is already bound to the query
+    /// token's arena slice. `parity` selects the device page table. Returns the size of `sel`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
-        &self, e: &Enc, seq: usize, sel_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32,
+        &self, e: &Enc, seq: usize, sel_slot: usize, slot_i: usize, total_pages: usize,
+        q_off: u32, qclip_w: u32, tau: f32, parity: usize,
     ) -> usize {
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_select_gpu without SparseState");
         let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
         let n_cand = c1 - c0;
         assert!(n_cand <= 4096, "k_select_sparse_pages_gpu supports <= 4096 candidate pages (128K ctx)");
+        let (pt_wrap, pt_off) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            (p.seqs[seq].full.wrap, p.seqs[seq].full.off)
+        };
         let qa = QuestScoreArgs {
             slot: slot_i as u32,
-            max_pages: st.max_pages as u32,
+            n_slots: st.n_slots as u32,
             cand_start: c0 as u32,
             n_cand: n_cand as u32,
             q_off,
             qclip_w,
             is_kv4: self.kv4 as u32,
-            pad: 0,
+            key_by_pid: st.key_by_pid as u32,
+            pt_wrap,
             tau,
-            pad1: [0; 3],
+            pad1: [0; 2],
         };
-        e.buf(&st.sum_buf, seq * st.sum_seq_bytes, 8);
+        e.buf(&st.sum_buf, 0, 8);
         e.buf(&st.scores_buf, 0, 9);
+        if st.key_by_pid { e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10); }
         self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+        if st.key_by_pid { e.unbind(10); }
         let sel_off = (sel_slot * st.max_pages) as u32;
         let sa = QuestSelectArgs {
             total_pages: total_pages as u32,
@@ -1474,12 +1491,14 @@ impl Engine {
 
     /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K on CPU
     /// (used for `--kv-disk` cold-page staging or >128K contexts), and write sorted logical pages into `sel_buf`.
-    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
-        let (cfg, max_pages, c0, c1, sum_byte_off) = {
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
+        let (cfg, n_slots, key_by_pid, c0, c1, pt_wrap) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
-            (st.cfg, st.max_pages, c0, c1, seq * st.sum_seq_bytes)
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            (st.cfg, st.n_slots, st.key_by_pid, c0, c1, p.seqs[seq].full.wrap)
         };
         let n_cand = c1 - c0;
         {
@@ -1488,19 +1507,26 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             let qa = QuestScoreArgs {
                 slot: slot_i as u32,
-                max_pages: max_pages as u32,
+                n_slots: n_slots as u32,
                 cand_start: c0 as u32,
                 n_cand: n_cand as u32,
                 q_off,
                 qclip_w,
                 is_kv4: self.kv4 as u32,
-                pad: 0,
+                key_by_pid: key_by_pid as u32,
+                pt_wrap,
                 tau,
-                pad1: [0; 3],
+                pad1: [0; 2],
             };
-            e.buf(&st.sum_buf, sum_byte_off, 8);
+            e.buf(&st.sum_buf, 0, 8);
             e.buf(&st.scores_buf, 0, 9);
+            if key_by_pid {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                e.buf(&p.tables[parity], p.seqs[seq].full.off * 4, 10);
+            }
             self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+            if key_by_pid { e.unbind(10); }
             e.unbind(8);
             e.unbind(9);
         }

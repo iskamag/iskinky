@@ -905,7 +905,7 @@ impl Engine {
                     let sb_abs_last = sp.slice0 + sp.ntok - 1;
                     let tau_last = vam.tau[rel_s0 + sp.ntok - 1];
                     e.buf(&d.buf, sb_abs_last * d.stride * 4, 2);
-                    let n_sel = self.sparse_select_gpu(e, sp.seq, i, slot_i as usize, total_pages, ar.q, l.q_clip, tau_last);
+                    let n_sel = self.sparse_select_gpu(e, sp.seq, i, slot_i as usize, total_pages, ar.q, l.q_clip, tau_last, 0);
                     e.buf(&d.buf, 0, 2);
                     vam.n_sel[i] = n_sel as u32;
                     (0usize, n_sel * crate::paged::KV_BLK)

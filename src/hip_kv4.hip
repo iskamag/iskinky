@@ -537,9 +537,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_kv4_packed16(
 struct CombineKv4Args { CombineArgs c; uint slot, pad0, pad1, pad2; };
 struct SparseAttnArgs { PagedAttnArgs pa; uint n_sel, pps, sel_off, pad0; };
 
+// One KV4 decode implementation for both page sets: LISTED reads `sel_pages[sel_off + i/32]` as
+// the page of key index `i`; otherwise the key position is `first_pos + i`.
+template <bool LISTED>
 __device__ __forceinline__ void k_attn_paged_kv4_core(
     const uchar * PB, float * A, uchar * KV4, const uint * ptab, const uint * sel_pages,
-    float * CS, PagedAttnArgs & pa, uint n_sel, uint pps, uint sel_off, bool is_sparse,
+    float * CS, PagedAttnArgs & pa, uint n_sel, uint pps, uint sel_off,
     atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane)
 {
     AttnArgs & a = pa.a;
@@ -550,9 +553,9 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
     __shared__ float wsh[HD];
     const uint sp = tgp.x, g = tgp.y;
 
-    const uint j0 = is_sparse ? (sp * pps * KV_PAGE) : (sp * a.kps);
-    const uint total_j = is_sparse ? (n_sel * KV_PAGE) : a.nkeys;
-    const uint j1 = min(total_j, j0 + (is_sparse ? (pps * KV_PAGE) : a.kps));
+    const uint j0 = LISTED ? (sp * pps * KV_PAGE) : (sp * a.kps);
+    const uint total_j = LISTED ? (n_sel * KV_PAGE) : a.nkeys;
+    const uint j1 = min(total_j, j0 + (LISTED ? (pps * KV_PAGE) : a.kps));
     const bool owns = (j1 == total_j) && a.noown == 0;
     const float * qclip = (const float *) (PB + a.qclip_w);
 
@@ -623,8 +626,8 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
     for (uint jb = j0 + sg * 8; jb < j1; jb += 32) {
         const uint j = jb + kk;
         const uint jc = min(j, j1 - 1);
-        const uint page = is_sparse ? sel_pages[sel_off + (jc / KV_PAGE)] : ((a.first_pos + jc) / KV_PAGE);
-        const uint off = is_sparse ? (jc % KV_PAGE) : ((a.first_pos + jc) % KV_PAGE);
+        const uint page = LISTED ? sel_pages[sel_off + (jc / KV_PAGE)] : ((a.first_pos + jc) / KV_PAGE);
+        const uint off = LISTED ? (jc % KV_PAGE) : ((a.first_pos + jc) % KV_PAGE);
         const uint p = page * KV_PAGE + off;
         const bool valid = (j < j1) && (p <= a.pos);
 
@@ -668,8 +671,8 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
         for (ushort q = 0; q < 8; q++) {
             const uint jq = jb + q;
             if (jq >= j1) break;
-            const uint pq_page = is_sparse ? sel_pages[sel_off + (jq / KV_PAGE)] : ((a.first_pos + jq) / KV_PAGE);
-            const uint pq_off = is_sparse ? (jq % KV_PAGE) : ((a.first_pos + jq) % KV_PAGE);
+            const uint pq_page = LISTED ? sel_pages[sel_off + (jq / KV_PAGE)] : ((a.first_pos + jq) / KV_PAGE);
+            const uint pq_off = LISTED ? (jq % KV_PAGE) : ((a.first_pos + jq) % KV_PAGE);
             const uint pq = pq_page * KV_PAGE + pq_off;
             if (pq > a.pos) continue;
             v4f v;
@@ -731,15 +734,15 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
 
 extern "C" __global__ void k_attn_paged_kv4_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
     PagedAttnArgs & pa = *(PagedAttnArgs *) __b5;
-    k_attn_paged_kv4_core((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, nullptr,
-                          (float *) __b4, pa, 0u, 0u, 0u, false, (atomic_uint *) __b7,
+    k_attn_paged_kv4_core<false>((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, nullptr,
+                          (float *) __b4, pa, 0u, 0u, 0u, (atomic_uint *) __b7,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
 extern "C" __global__ void k_attn_paged_kv4_sparse_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     SparseAttnArgs & sa = *(SparseAttnArgs *) __b5;
-    k_attn_paged_kv4_core((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, (const uint *) __b9,
-                          (float *) __b4, sa.pa, sa.n_sel, sa.pps, sa.sel_off, true, (atomic_uint *) __b7,
+    k_attn_paged_kv4_core<true>((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, (const uint *) __b9,
+                          (float *) __b4, sa.pa, sa.n_sel, sa.pps, sa.sel_off, (atomic_uint *) __b7,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -769,9 +772,8 @@ extern "C" __global__ void k_attn_combine_kv4(void * __b0, void * __b1, void * _
 }
 
 // ================================================================================================
-// 4. Sparse paged decode attention for fp16 and --kv8 full-attention pools (resident & --kv-disk):
-//    Same split-K / softmax / load math as k_attn_paged_d, iterating over selected logical pages
-//    sel_pages[sel_off .. sel_off + n_sel).
+// 4. Sparse paged decode attention for fp16 and --kv8 full-attention pools: the listed instantiation
+//    of `k_attn_paged_d_impl`. `sel_pages[sel_off .. sel_off + n_sel)` is the ascending page set.
 extern "C" __global__ void k_attn_paged_sparse_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
@@ -781,223 +783,11 @@ extern "C" __global__ void k_attn_paged_sparse_d(void * __b0, void * __b1, void 
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint * ptab = (const uint *) __b8;
     const uint * sel_pages = (const uint *) __b9;
-    PagedAttnArgs & pa = sa.pa;
-    AttnArgs & a = pa.a;
-
-    __shared__ v4f qs4[3][HD / 4];
-    __shared__ float rs[3][NREL];
-    __shared__ float kc[HD], vc[HD];
-    __shared__ float red[4][8];
-    const uint sp = blockIdx.x, g = blockIdx.y;
-    const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
-    const uint total_j = sa.n_sel * KV_PAGE;
-    const uint j0 = sp * sa.pps * KV_PAGE, j1 = min(total_j, j0 + sa.pps * KV_PAGE);
-    const bool owns = (j1 == total_j) && a.noown == 0;
-    const float * qclip = (const float *) (PB + a.qclip_w);
-
-    float q[3];
-    for (int h = 0; h < 3; h++) { const uint H = g * 3 + h; q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid]; }
-    float kx = 0, vx = 0;
-    if (owns) {
-        const uint c = g * HD + tid;
-        const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
-        for (int which = 0; which < 2; which++) {
-            const uint ch = which * (NKV * HD) + c;
-            const float * w = (const float *) (PB + (which == 0 ? a.kconv_w : a.vconv_w)) + c * 4;
-            float * hh = CS + a.cs_off + ch * 3;
-            const float x = A[(which == 0 ? a.k_off : a.v_off) + c], h0 = hh[0], h1 = hh[1], h2 = hh[2];
-            float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
-            const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
-            if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
-            hh[0] = h1; hh[1] = h2; hh[2] = x;
-            if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
-        }
-    }
-    float r = 0;
-    if (tid < 48) {
-        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
-        r = A[a.r_off + H * NREL + i] * ((const float *) (PB + a.relclip_w))[H * NREL + i];
-    }
-    float rn = r * r;
-    rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
-    {
-        const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
-        const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
-        const float s5 = simd_max(fabs(kx)), s6 = simd_max(fabs(vx));
-        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
-    }
-    threadgroup_barrier(0);
-    float tot[5];
-    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
-    for (int h = 0; h < 3; h++) {
-        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
-        ((float *) qs4[h])[tid] = q[h] * f;
-    }
-    if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
-    if (owns) {
-        const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
-        const float k = kx * kf, v = vx * vf;
-        const ulong kb = pg_row(pa, ptab, 0, g, a.pos);
-        const ulong vb = pg_row(pa, ptab, 1, g, a.pos);
-#ifdef KV8
-        const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
-        const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
-        const float sk = kv_scale(ck), sv = kv_scale(cv);
-        const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
-        kc[tid] = qk * sk; vc[tid] = qv * sv;
-        KV[kb + tid] = (kv_t) (int) qk;
-        KV[vb + tid] = (kv_t) (int) qv;
-#else
-        kc[tid] = k; vc[tid] = v;
-        KV[kb + tid] = (h16) ((double) kx * (double) kf);
-        KV[vb + tid] = (h16) ((double) vx * (double) vf);
-#endif
-    }
-    float sink[3];
-    for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
-    threadgroup_barrier(0);
-    const float * relb = (const float *) (PB + a.relbias_w);
-
-    const ushort kk = lane / 4, pp = lane % 4;
-    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
-    v4f o[3] = {0, 0, 0};
-    v4f rl[3];
-    for (int h = 0; h < 3; h++) rl[h] = *(const v4f *) (&rs[h][pp * 4]);
-
-    for (uint jb = j0 + sg * 8; jb < j1; jb += 32) {
-        const uint j = jb + kk;
-        const uint jc = min(j, j1 - 1);
-        const uint page = sel_pages[sa.sel_off + (jc / KV_PAGE)];
-        const uint off = jc % KV_PAGE;
-        const uint p = page * KV_PAGE + off;
-        const bool valid = (j < j1) && (p <= a.pos);
-
-        float acc[3] = {0, 0, 0};
-        if (valid) {
-            if (p == a.pos && owns) {
-                for (int c = 0; c < 8; c++) {
-                    const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
-                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
-                }
-            } else {
-                const uint pid = ptab[pg_index(page, pa.pt_wrap)];
-                const ulong kbase = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
-#ifdef KV8
-                const kv_t * krow = KV + kbase;
-                const p_c4 * kr = (const p_c4 *) (krow + pp * 32);
-                for (int c = 0; c < 8; c++) {
-                    const v4f kf = mk_v4f(mk_v4c(kr[c]));
-                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
-                }
-                const float ks = kv_vscale(krow);
-                for (int h = 0; h < 3; h++) acc[h] *= ks;
-#else
-                const v4h * kr = (const v4h *) (KV + kbase + pp * 32);
-                for (int c = 0; c < 8; c++) {
-                    const v4f kf = mk_v4f(kr[c]);
-                    for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
-                }
-#endif
-            }
-            const uint d = a.pos - p;
-            if (d < EXT) {
-                const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
-                for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
-            }
-            if (a.lastbias != 0.0f && p == a.pos) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
-        }
-        float pr[3], sc_[3];
-        for (int h = 0; h < 3; h++) {
-            float t = acc[h];
-            t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-            t = valid ? t - sink[h] : -INFINITY;
-            const float mx = max(m[h], simd_max(t));
-            if (mx == -INFINITY) {
-                sc_[h] = 0.0f;
-                pr[h] = 0.0f;
-            } else {
-                sc_[h] = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
-                pr[h] = valid ? exp(t - mx) : 0.0f;
-                l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
-                m[h] = mx;
-                o[h] *= sc_[h];
-            }
-        }
-#ifdef KV8
-        {
-            float vsc = 1.0f;
-            if (valid && !(p == a.pos && owns)) {
-                const uint pid = ptab[pg_index(page, pa.pt_wrap)];
-                const ulong vbase = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
-                vsc = kv_vscale(KV + vbase);
-            }
-            for (int h = 0; h < 3; h++) pr[h] *= vsc;
-        }
-#endif
-        for (ushort q = 0; q < 8; q++) {
-            const uint jq = jb + q;
-            if (jq >= j1) break;
-            const uint pq_page = sel_pages[sa.sel_off + (jq / KV_PAGE)];
-            const uint pq_off = jq % KV_PAGE;
-            const uint pq = pq_page * KV_PAGE + pq_off;
-            if (pq > a.pos) continue;
-            v4f v;
-            if (pq == a.pos && owns) {
-                v = *(const v4f *) (&vc[lane * 4]);
-            } else {
-                const uint pid = ptab[pg_index(pq_page, pa.pt_wrap)];
-                const ulong vr = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) pq_off * HD + lane * 4;
-#ifdef KV8
-                v = mk_v4f(mk_v4c(*(const p_c4 *) (KV + vr)));
-#else
-                v = mk_v4f(*(const v4h *) (KV + vr));
-#endif
-            }
-            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
-        }
-    }
-
-    __shared__ float ms_[4][3], ls_[4][3];
-    __shared__ v4f os_[4][3][32];
-    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
-    for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
-    threadgroup_barrier(0);
-    for (int h = 0; h < 3; h++) {
-        float M = -INFINITY;
-        for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
-        float L = 0, O = 0;
-        for (int s2 = 0; s2 < 4; s2++) {
-            if (ms_[s2][h] != -INFINITY) {
-                const float w = exp(ms_[s2][h] - M);
-                L += w * ls_[s2][h];
-                O += w * ((const float *) os_[s2][h])[tid];
-            }
-        }
-        float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
-        if (tid == 0) { P[0] = M; P[1] = L; }
-        P[2 + tid] = O;
-    }
-
-    __shared__ uint flag;
-    if (a.pad == 0 && last_tg(CTR + a.ctr + g, a.nsplit, tid, &flag)) {
-        for (int h = 0; h < 3; h++) {
-            const uint H = g * 3 + h;
-            const float * P = A + a.part_off + H * a.nsplit * (HD + 2);
-            float M = 0.0f;
-            for (uint s2 = 0; s2 < a.nsplit; s2++) M = max(M, P[s2 * (HD + 2)]);
-            float L = exp(-M), O = 0;
-            for (uint s2 = 0; s2 < a.nsplit; s2++) {
-                const float ms = P[s2 * (HD + 2)];
-                if (ms != -INFINITY) {
-                    const float w = exp(ms - M);
-                    L += w * P[s2 * (HD + 2) + 1];
-                    O += w * P[s2 * (HD + 2) + 2 + tid];
-                }
-            }
-            const uint i = H * HD + tid;
-            A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);
-        }
-    }
+    PagedAttnArgs pa = sa.pa;
+    pa.a.nkeys = sa.n_sel * KV_PAGE;
+    pa.a.kps = sa.pps * KV_PAGE;
+    k_attn_paged_d_impl<true>(PB, A, KV, ptab, sel_pages, sa.sel_off, CS, pa, CTR,
+                              mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
 // ================================================================================================
@@ -1011,11 +801,13 @@ struct PageQuestSum {
     float sc_max;
 };
 
-struct QuestSumArgs { uint n_pages, max_pages, slot, pt_wrap, page0, n_todo, n_pos, is_kv4; };
-struct QuestScoreArgs { uint slot, max_pages, cand_start, n_cand, q_off, qclip_w, is_kv4, pad; float tau; uint pad1[3]; };
+struct QuestSumArgs { uint n_pages, n_slots, slot, pt_wrap, page0, n_todo, n_pos, key_by_pid, is_kv4; };
+struct QuestScoreArgs { uint slot, n_slots, cand_start, n_cand, q_off, qclip_w, is_kv4, key_by_pid, pt_wrap; float tau; uint pad1[2]; };
 
 // Build Quest summaries for logical pages [page0, page0 + n_todo) of one full-attention slot.
-// Slot 3 = KV pool (fp16/kv8 or kv4), slot 8 = ptab, slot 9 = PageQuestSum[n_full][max_pages][NKV].
+// A summary belongs to the page: keyed by pid (key_by_pid) or by logical page (disk tier). An
+// unmapped page has no rows and is skipped.
+// Slot 3 = KV pool (fp16/kv8 or kv4), slot 8 = ptab, slot 9 = PageQuestSum[n_pages][n_slots][NKV].
 // Grid = (n_todo, NKV, 1), block = 128.
 extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     const QuestSumArgs & a = *(const QuestSumArgs *) __b5;
@@ -1028,6 +820,7 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
     const uint p0 = page * KV_PAGE;
     const uint cnt = (a.n_pos > p0) ? min((uint) KV_PAGE, a.n_pos - p0) : 0u;
     const uint pid = ptab[pg_index(page, a.pt_wrap)];
+    const uint key = a.key_by_pid ? pid : page;
 
     float kmin = 1e30f, kmax = -1e30f;
     if (a.is_kv4) {
@@ -1064,7 +857,7 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
     const float sc_min = fmaxf(fmaxf(fmaxf(rmin[0], rmin[1]), fmaxf(rmin[2], rmin[3])) / 127.0f, 1e-7f);
     const float sc_max = fmaxf(fmaxf(fmaxf(rmax[0], rmax[1]), fmaxf(rmax[2], rmax[3])) / 127.0f, 1e-7f);
 
-    PageQuestSum * dst = SUM + ((ulong) a.slot * (ulong) a.max_pages + (ulong) page) * NKV + g;
+    PageQuestSum * dst = SUM + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
     dst->kmin[tid] = (signed char) clamp((int) floorf(kmin / sc_min), -127, 127);
     dst->kmax[tid] = (signed char) clamp((int) ceilf(kmax / sc_max), -127, 127);
     if (tid == 0) {
@@ -1074,17 +867,20 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
 }
 
 // Score candidate pages [cand_start, cand_start + n_cand) using Quest upper bounds.
-// Slot 1 = PB, 2 = A, 5 = QuestScoreArgs, 8 = SUM, 9 = SCORES[n_cand * NKV] (float).
+// Slot 1 = PB, 2 = A, 5 = QuestScoreArgs, 8 = SUM, 9 = SCORES[n_cand * NKV] (float), 10 = ptab.
 // Grid = (n_cand, NKV, 1), block = 128.
-extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
+extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
     const uchar * PB = (const uchar *) __b1;
     const float * A = (const float *) __b2;
     const QuestScoreArgs & a = *(const QuestScoreArgs *) __b5;
     const PageQuestSum * SUM = (const PageQuestSum *) __b8;
     float * SCORES = (float *) __b9;
+    const uint * ptab = (const uint *) __b10;
     const uint ci = blockIdx.x, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
     if (ci >= a.n_cand) return;
+    const uint page = a.cand_start + ci;
+    const uint pid = a.key_by_pid ? ptab[pg_index(page, a.pt_wrap)] : 0u;
 
     __shared__ float red[4][3];
     __shared__ float wsh[HD];
@@ -1110,8 +906,8 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     // (kv4_wht128_tg has internal barriers, but the fp16/--kv8 path has none).
     threadgroup_barrier(0);
 
-    const uint page = a.cand_start + ci;
-    const PageQuestSum * s = SUM + ((ulong) a.slot * (ulong) a.max_pages + (ulong) page) * NKV + g;
+    const uint key = a.key_by_pid ? pid : page;
+    const PageQuestSum * s = SUM + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
     const float kmin = float((int) s->kmin[tid]) * s->sc_min;
     const float kmax = float((int) s->kmax[tid]) * s->sc_max;
     for (int h = 0; h < 3; h++) {

@@ -599,7 +599,7 @@ impl Engine {
                     // `--kv-disk` mode falls back to `sparse_score_and_select` to stage only selected cold pages.
                     let kname = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
                     if tiered {
-                        let sel = self.sparse_score_and_select(cx, seq, slot_i, total_pages, ar.q, l.q_clip, tau);
+                        let sel = self.sparse_score_and_select(cx, seq, slot_i, total_pages, ar.q, l.q_clip, tau, parity);
                         let (cold_sel, hot_sel) = crate::sparse::partition_disk_pages(&sel, res_page);
                         assert!(!hot_sel.is_empty(), "current position page must be resident");
                         if let Some(st) = self.sparse.borrow().as_ref() {
@@ -662,7 +662,7 @@ impl Engine {
                         e.unbind(9);
                     } else {
                         // Resident sparse full-attention: zero-sync GPU Quest scoring + top-K selection!
-                        let n_sel = self.sparse_select_gpu(&cx.e, seq, 0, slot_i, total_pages, ar.q, l.q_clip, tau);
+                        let n_sel = self.sparse_select_gpu(&cx.e, seq, 0, slot_i, total_pages, ar.q, l.q_clip, tau, parity);
                         let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
                         nsplit_local = nsp;
                         let e = &cx.e;

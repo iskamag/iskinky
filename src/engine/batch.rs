@@ -810,7 +810,7 @@ impl Engine {
                     pg.as_ref().unwrap().seqs[seq].full.wrap
                 };
                 if self.sparse_can_select(seq, total_pages) {
-                    let n_sel = self.sparse_select_gpu(e, seq, b, slot_i, total_pages, ar.q, l.q_clip, tau);
+                    let n_sel = self.sparse_select_gpu(e, seq, b, slot_i, total_pages, ar.q, l.q_clip, tau, parity);
                     let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
                     self.bind_paged(e, seq, false, parity);
                     { let st = self.sparse.borrow(); e.buf(&st.as_ref().unwrap().sel_buf, 0, 9); }

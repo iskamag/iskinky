@@ -64,7 +64,7 @@ pub enum KvError {
     EmptyRange,
     TokenCount { got: usize, want: usize },
     BeyondStream { end: usize, n_pos: usize },
-    Hole { stream: usize, page: usize },
+    Unmapped { stream: usize, page: usize },
     OutOfRange { what: &'static str, value: usize, max: usize },
     NoPagedKv,
 }
@@ -78,7 +78,7 @@ impl std::fmt::Display for KvError {
             KvError::EmptyRange => write!(f, "empty context range"),
             KvError::TokenCount { got, want } => write!(f, "context has {got} tokens for a {want}-token range"),
             KvError::BeyondStream { end, n_pos } => write!(f, "context end {end} beyond stream n_pos {n_pos}"),
-            KvError::Hole { stream, page } => write!(f, "stream {stream} has a hole at page {page}"),
+            KvError::Unmapped { stream, page } => write!(f, "stream {stream} has no page at {page}"),
             KvError::OutOfRange { what, value, max } => write!(f, "{what} {value} exceeds {max}"),
             KvError::NoPagedKv => write!(f, "sharing requires paged K/V"),
         }
@@ -142,7 +142,7 @@ pub fn assert_mounted_dense(eng: &Engine, m: &Mount) -> Result<(), KvError> {
         let tab = if kind == 0 { &p.seqs[m.reader].swa } else { &p.seqs[m.reader].full };
         let idx = tab.index_of(page);
         if tab.page_of[idx] != page as i64 || tab.entries[idx] == INVALID {
-            return Err(KvError::Hole { stream: m.reader, page });
+            return Err(KvError::Unmapped { stream: m.reader, page });
         }
     }
     Ok(())
@@ -158,14 +158,14 @@ pub fn assert_dense(eng: &Engine, seq: usize, pos: usize, min_kpos: usize) -> Re
     for page in 0..=last {
         let idx = p.seqs[seq].full.index_of(page);
         if p.seqs[seq].full.page_of[idx] != page as i64 {
-            return Err(KvError::Hole { stream: seq, page });
+            return Err(KvError::Unmapped { stream: seq, page });
         }
     }
     let first_pos = (pos + 1).saturating_sub(EXT).max(min_kpos);
     for page in first_pos / KV_BLK..=last {
         let idx = p.seqs[seq].swa.index_of(page);
         if p.seqs[seq].swa.page_of[idx] != page as i64 {
-            return Err(KvError::Hole { stream: seq, page });
+            return Err(KvError::Unmapped { stream: seq, page });
         }
     }
     Ok(())
