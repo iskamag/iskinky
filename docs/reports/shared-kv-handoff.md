@@ -127,16 +127,17 @@ Not needed for correctness today.
   the pool is bound whole and `sel_stride` is `list_stride`, never the slot byte offset.
 - `page_sets` is host-pinned and shared by slot: a decode inside a prefill's command buffer must not
   clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
-- A list slot is keyed by **reader** (stream+kind, or span), not by layer or step. Encoding enqueues
-  launches, so a host write to a slot can overlap a kernel already reading it: what that kernel reads
-  must not change under it. A list is a function of `(seq, range, table)` only — the range is per
-  step, the list holds *logical pages* (not pids, so COW does not move it) and pages are appended in
-  ascending order, so a later step's longer list leaves the earlier step's `nkeys` prefix intact.
-  Unmapping (forget) is an engine operation on a stream whose steps are not in flight, so it cannot
-  change a list under a reader. The Quest selection's list is a device write, ordered on the queue,
-  so per-layer selections are safe as they are. The batch recomputes `maps_range` per layer today;
-  the read *kind* is a property of the step's reader, so computing it once per step belongs with the
-  step's plan (item 2).
+- A list slot is keyed by **reader** (stream+kind, or span), not by layer or step, and is rewritten
+  in place. Encoding enqueues launches, so a later step's host write can overlap an earlier step's
+  kernel: the bytes the earlier reader takes must not change under it. It takes `nkeys` entries from
+  the slot, and the lists that occur in serving are append-only (a full-attention range grows at the
+  end) or device-written (the Quest selection, ordered on the queue). A sliding-window list would
+  also *lose* pages at the front as the window slides, but a SWA read lists pages only when the
+  context does not cover its range, which serving does not produce (`INK_PF_LISTED` is the one knob
+  that forces it, and it is a differential). `forget` is a turn-boundary operation on a quiesced
+  stream, so it never edits a table under an in-flight step. The batch recomputes `maps_range` per
+  layer today; the read *kind* is a property of the step's reader, so computing it once per step
+  belongs with the step's plan (item 2).
 - The batch wrapper still defaults a token's stream to its grid index when `AttnTok.par`'s high byte
   is 0, while `AttnTok.slice` is the arena slice: a caller that packs tokens must set `par`
   (`(seq + 1) << 8`). The engine always does; the harness cases are unpacked.
