@@ -33,17 +33,17 @@ pub enum SeqState {
     Cancelled,
 }
 
-/// Mount a published shared context at the start of this request's turn. Each context contributes
-/// its own tokens, `gain` copies, to the logical prefix the scheduler maps; the request prompt
-/// follows them, so nothing is re-prefilled and the cache key equals the page table's content.
+/// Attach a published peer context at the start of this request's turn. The request prompt must
+/// begin with the peer's notification text; the scheduler inserts the bus pages before it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CtxAttach {
-    pub id: u64,
+pub struct PeerAttach {
+    pub needle: u64,
     pub gain: usize,
+    pub marker: u64,
 }
 
-impl CtxAttach {
-    pub fn new(id: u64, gain: usize) -> CtxAttach { CtxAttach { id, gain: gain.max(1) } }
+impl PeerAttach {
+    pub fn new(needle: u64, gain: usize, marker: u64) -> PeerAttach { PeerAttach { needle, gain: gain.max(1), marker } }
 }
 
 #[derive(Clone, Debug)]
@@ -53,13 +53,13 @@ pub struct ServeReq {
     pub sample: BatchSample,
     pub seed: u64,
     pub eos: Option<u32>,
-    /// shared contexts mounted before the prompt, in order (the reader's turn boundary)
-    pub contexts: Vec<CtxAttach>,
+    /// optional peer context attached at position 0 (v0: the reader's turn boundary)
+    pub bus: Option<PeerAttach>,
 }
 
 impl ServeReq {
     pub fn greedy(prompt: Vec<u32>, max_new: usize, eos: Option<u32>) -> ServeReq {
-        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, contexts: Vec::new() }
+        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, bus: None }
     }
 }
 
@@ -68,8 +68,9 @@ impl ServeReq {
 /// slow or runaway request.
 pub fn serve_log_end(id: u64, prompt: usize, gen: usize, max_new: usize, why: &str, secs: f64) {
     if std::env::var_os("INK_SERVE_LOG").is_some() {
-        eprintln!("[serve] req {id} done: prompt {prompt} tok, gen {gen} tok (max {max_new}), why {why},                    {:.1}s, {:.1} tok/s", secs,
-                  if secs > 0.0 { gen as f64 / secs } else { 0.0 });
+        eprintln!("[serve] req {id} done: prompt {prompt} tok, gen {gen} tok (max {max_new}), \
+                   why {why}, {secs:.1}s, {tok_s:.1} tok/s",
+                  tok_s = if secs > 0.0 { gen as f64 / secs } else { 0.0 });
     }
 }
 
@@ -167,13 +168,13 @@ impl AdmissionTracker {
         AdmissionTracker { max_batch, max_ctx, chunk, swa_cap, full_cap, last_was_prefill: false }
     }
 
+    /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
     /// The output room this request has left: a caller asking for the whole window gets what
     /// fits rather than an error, so "output limit = context window" is expressible.
     pub fn clamp_max_new(&self, prompt_len: usize, max_new: usize) -> usize {
         clamp_max_new(self.max_ctx, prompt_len, max_new)
     }
 
-    /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
     pub fn validate_request(&self, prompt_len: usize, max_new: usize) -> Result<(), String> {
         if prompt_len == 0 {
             return Err("empty prompt".into());

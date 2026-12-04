@@ -54,8 +54,7 @@ pub(super) struct IncomingReq {
 
 pub(super) enum BusCmd {
     Publish { text: String, sender: String, summary: String, ttl: u64, mode: String, tx: mpsc::Sender<Result<String, String>> },
-    Release { id: u64, tx: mpsc::Sender<Result<String, String>> },
-    List { tx: mpsc::Sender<Result<String, String>> },
+    Release { needle: u64, tx: mpsc::Sender<Result<String, String>> },
 }
 
 pub(super) enum IkvCmd {
@@ -80,7 +79,7 @@ pub(super) struct HttpShared {
     pub(super) ikv_cmds: VecDeque<IkvCmd>,
     pub(super) bus_cmds: VecDeque<BusCmd>,
     pub(super) stats: ServeStats,
-    pub(super) bus_stats: crate::shared_kv::KvStats,
+    pub(super) bus_stats: crate::context_bus::BusStats,
     pub(super) max_ctx: usize,
     pub(super) max_full_toks: usize,
     pub(super) streams: usize,
@@ -113,7 +112,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             ikv_cmds: VecDeque::new(),
             bus_cmds: VecDeque::new(),
             stats: ServeStats::default(),
-            bus_stats: crate::shared_kv::KvStats::default(),
+            bus_stats: crate::context_bus::BusStats::default(),
             max_ctx: eng.max_ctx,
             max_full_toks,
             streams: cfg.max_batch,
@@ -247,35 +246,16 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             match cmd {
                 BusCmd::Publish { text, sender, summary, ttl, mode, tx } => {
                     let toks = tk_arc.encode(&text, true);
-                    let body = match engine.publish_context(&toks, &sender, &summary, ttl, &mode) {
-                        Ok((id, notice)) => {
-                            let info = engine.shared_list().into_iter().find(|c| c.id == id);
-                            Ok(match info {
-                                Some(c) => format!("{{\"status\":\"published\",\"id\":{id},\"tokens\":{},\"pages\":{},\"notice\":{}}}\n",
-                                                   c.tokens, c.pages, json_escape(&notice)),
-                                None => format!("{{\"status\":\"published\",\"id\":{id},\"notice\":{}}}\n", json_escape(&notice)),
-                            })
-                        }
-                        Err(e) => Err(e),
-                    };
-                    let _ = tx.send(body);
-                }
-                BusCmd::Release { id, tx } => {
-                    let res = engine.release_peer(id)
-                        .map(|_| format!("{{\"status\":\"released\",\"id\":{id}}}\n"));
+                    let pad = engine.eng.g.kv.get("tokenizer.ggml.padding_token_id")
+                        .map(|v| match v { crate::gguf::Value::U(u) => *u as u32, _ => 0 }).unwrap_or(0);
+                    let res = engine.publish_context(&toks, &sender, &summary, pad, ttl, &mode)
+                        .map(|(n, notice)| format!("{{\"status\":\"published\",\"needle\":{n},\"notice\":{}}}\n", json_escape(&notice)));
                     let _ = tx.send(res);
                 }
-                BusCmd::List { tx } => {
-                    let mut body = String::from("[");
-                    for (i, c) in engine.shared_list().into_iter().enumerate() {
-                        if i > 0 { body.push(','); }
-                        body.push_str(&format!(
-                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"closed\":{},\"ttl\":{},\"kind\":\"{}\"}}",
-                            c.id, json_escape(&c.sender), json_escape(&c.summary), c.tokens, c.pages,
-                            c.refcount, c.closed, c.ttl, c.kind.label()));
-                    }
-                    body.push(']');
-                    let _ = tx.send(Ok(body + "\n"));
+                BusCmd::Release { needle, tx } => {
+                    let res = engine.release_peer(needle)
+                        .map(|_| format!("{{\"status\":\"released\",\"needle\":{needle}}}\n"));
+                    let _ = tx.send(res);
                 }
             }
         }
@@ -430,9 +410,9 @@ pub(super) fn handle_http_conn(
         let mut g = lock.lock().unwrap();
         let st = g.bus_stats.clone();
         let body = format!(
-            "{{\"published\":{},\"copied\":{},\"zeroed\":{},\"released\":{},\"attached\":{},\"detached\":{},\"expired\":{},\"denied\":{},\"live\":{},\"live_pages\":{},\"live_cs_bytes\":{},\"attached_contexts\":{}}}\n",
+            "{{\"published\":{},\"copied\":{},\"zeroed\":{},\"released\":{},\"attached\":{},\"detached\":{},\"expired\":{},\"denied\":{},\"live\":{},\"live_pages\":{},\"attached_entries\":{}}}\n",
             st.published, st.copied, st.zeroed, st.released, st.attached, st.detached, st.expired,
-            st.denied, st.live, st.live_pages, st.live_cs_bytes, st.attached_ctx
+            st.denied, st.live, st.live_pages, st.attached_entries
         );
         let _ = &mut g;
         drop(g);
@@ -456,22 +436,6 @@ pub(super) fn handle_http_conn(
             s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted
         );
         write_http_response(&mut stream, "200 OK", "application/json", &body);
-        return;
-    }
-
-    if method == "GET" && path == "/context" {
-        let (tx, rx) = mpsc::channel();
-        {
-            let (lock, cvar) = &*shared;
-            let mut g = lock.lock().unwrap();
-            g.bus_cmds.push_back(BusCmd::List { tx });
-            cvar.notify_one();
-        }
-        match rx.recv() {
-            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
-            Ok(Err(e)) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
-            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
-        }
         return;
     }
 
@@ -598,12 +562,12 @@ pub(super) fn handle_http_conn(
     }
 
     if path == "/context/release" {
-        let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let needle = json.get("needle").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as u64).unwrap_or(0);
         let (tx, rx) = mpsc::channel();
         {
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
-            g.bus_cmds.push_back(BusCmd::Release { id, tx });
+            g.bus_cmds.push_back(BusCmd::Release { needle, tx });
             cvar.notify_one();
         }
         match rx.recv() {
@@ -635,13 +599,11 @@ pub(super) fn handle_http_conn(
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
-    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_arr()).map(|a| {
-        a.iter().filter_map(|c| {
-            let id = c.get("id").and_then(|x| x.as_u64())?;
-            let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
-            Some(CtxAttach::new(id, gain))
-        }).collect()
-    }).unwrap_or_default();
+    let peer_attach = json.get("peer_needle").and_then(|v| v.as_f64()).map(|n| {
+        let gain = json.get("peer_gain").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(1);
+        let marker = json.get("peer_marker").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(0);
+        PeerAttach::new(n as u64, gain, marker)
+    });
 
     let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
         match render_openai_chat_tokens(
@@ -709,7 +671,7 @@ pub(super) fn handle_http_conn(
                 sample: BatchSample { temp, top_k, top_p },
                 seed: seed.wrapping_add(ci as u64 * 0x9E37_79B9_7F4A_7C15),
                 eos: Some(tk.eos),
-                contexts: contexts.clone(),
+                bus: peer_attach,
             };
             let (tx, rx) = mpsc::channel();
             let cf = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1041,9 +1003,9 @@ pub(super) fn handle_http_conn(
                     msg_fields.push(format!("\"tool_calls\":[{}]", tcs_json.join(",")));
                 }
                 let finish_reason = if hit_stop { "stop" } else if !tool_calls.is_empty() { "tool_calls" } else if outcome.tokens.len() >= max_new && outcome.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
-                // One line per request at the only place that sees every path's outcome.
-                // Without it the serve log says nothing about a generation, so a slow or
-                // runaway request can only be guessed at.
+                // One line per request, at the only place that sees every path's outcome: without
+                // it the serve log says nothing about a generation, so a slow or runaway request
+                // can only be guessed at. Set INK_SERVE_LOG=1.
                 if std::env::var_os("INK_SERVE_LOG").is_some() {
                     eprintln!("[serve] req done: prompt {} tok ({} cached), gen {} tok (max {}), why {}, {} tool call(s)",
                               outcome.prompt_tokens, outcome.cached_prefix_tokens,
