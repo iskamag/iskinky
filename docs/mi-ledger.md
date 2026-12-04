@@ -209,6 +209,41 @@ What that establishes:
 Not measured here: the coding cost of these suppressions on the engine (the `11/12 -> 10/12` above
 came from zeroing `o_proj` columns in PyTorch).
 
+## Circuit reading of the arousal + neuralese pair
+
+`tools/mi/circuit_probe.py` captures routed-expert activations on teacher-forced thinking traces
+(one forward per trace per arm; `sum(router_weight * SwiGLU_act)` per execution and expert).
+`tools/mi/circuit_score.py` turns that into the signed residual write of every routed neuron
+towards a cartridge direction, using the engine's own `blk.N.ffn_down_exps` (`IQ4_NL`): the
+CircuitLens `W_dec @ grad` term becomes `W_down @ activation`, because Inkling ships no
+transcoders. Record: `ref/mi/circuits/arousal_neuralese.json` (4 traces x 2 arms, 1,127 tokens,
+execs 18-41, thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json` at effort 0.7).
+
+- **The two directions read opposite token classes.** `u_neuralese` projects highest on symbolic
+  rows (`17.5`) and lowest on self-monitoring ones (`9.2`; order symbol > prose > monitor);
+  `u_arousal` is the mirror (monitor `4.4` > prose `3.1` > symbol `2.2`). Per (execution, trace)
+  cell, symbol > monitor holds in `130/144` cells for neuralese and `12/144` for arousal, in both
+  arms.
+- **Neuralese writes one-sided, arousal writes balanced.** Net signed share of the write is
+  `+0.052` for neuralese (up to `+0.30`) and `0.005` for arousal (range `+-0.18`): the handoff's
+  "arousal tracks magnitude, not sign" shows up in the neuron writes themselves.
+- **Each direction has its own execution profile.** Arousal's base projection is negative through
+  the first loop layers (`-16.8` at `L7 p1`) and large positive at `L17 p1` (`61.8`); neuralese
+  peaks at `L11 p1` (`83.6`) and again at `L17 p2` (`48.8`). The composed bias moves the residual
+  most at `L11 p2` (arousal `+22.9`) and `L17 p2` (neuralese `+24.1`), so a constant per-exec dose
+  is not a constant effect.
+- **No evidence that the two levers recruit different neurons, and none that the circuit is
+  pass-specific.** Cross-lever top-256 overlap is `0.178` and pass-2-vs-pass-1 is `0.168`/`0.186`,
+  both at or below the trace-to-trace null at the same execution (`0.215`/`0.220`, p10-p90
+  `0.14-0.33`). With 147k units and 1.1k tokens these sets are ranking noise, so the `summary`
+  stage reports every overlap next to its null. What is stable is the *sign* of a neuron's write
+  (`98-99%` same-sign across traces), and the write is spread thin: the top 256 carry `4-14%` of
+  total `|write|`.
+
+Caveat: activations are a bf16 dequant of the NVFP4 checkpoint while the projection is the
+engine's `IQ4_NL` down matrix, so the record supports rankings, not magnitudes; and 4 traces is a
+weak null.
+
 ## Catalogue levers, first engine runs
 
 The levers that `ref/mi/catalogue.md` carried as "measured in PyTorch, no file" and "idea only"
