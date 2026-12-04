@@ -36,32 +36,35 @@
    "note": "code KL is an order of magnitude below the shipped flips (0.0112-0.0132); the general KL is the largest measured for a single lever here, so it is the number to watch"
   },
   "counting_battery": {
-   "cells": 18,
-   "right": 13,
-   "per_item": {
-    "triples sum40 (11)": "3/6",
-    "triples sum36 (15)": "4/6",
-    "pairs a+b=120 (5)": "6/6"
+   "items": {
+    "triples sum40 (11)": 11,
+    "triples sum36 (15)": 15
    },
-   "base": {
-    "cells": 6,
-    "right": 3,
-    "per_item": {
-     "11": "1/2",
-     "15": "0/2",
-     "5": "2/2"
+   "cap_6000": {
+    "alpha_0.13": "13/18 over 6 seeds",
+    "base": "3/6",
+    "alpha_0.35": "1/6",
+    "note": "base failures are cap truncation mid-derivation, not wrong answers"
+   },
+   "cap_16000": {
+    "alpha_0.13": "4/4, median 2875 tok",
+    "base": "4/4, median 7722 tok",
+    "per_cell_tokens": {
+     "a013": [
+      2570,
+      2577,
+      3173,
+      4357
+     ],
+     "base": [
+      5633,
+      7418,
+      8027,
+      14670
+     ]
     }
    },
-   "doses": {
-    "1.47%": "4/6",
-    "2.12%": "13/18",
-    "2.61%": "4/6",
-    "5.71%": "1/6"
-   },
-   "failure_modes": {
-    "base": "cap truncation, mid-derivation",
-    "compressed": "wrong boxed answer"
-   }
+   "reading": "equal correctness, 2.7x fewer tokens at the same answers"
   }
  },
  "dose_response": {
@@ -71,5 +74,5 @@
   "5.71pct": "1/6",
   "note": "same 3-item battery, 2 seeds per item; the shipped champion's neuralese sits at ~6% of res_norm, past this peak"
  },
- "method": "temp 1, effort high, 6000-token cap, 6 seeds over 3 items; codebench 12 executed problems"
+ "method": "temp 1, effort high; counting items at 6000 and 16000 caps, 2-6 seeds; codebench 12 executed problems"
 }
