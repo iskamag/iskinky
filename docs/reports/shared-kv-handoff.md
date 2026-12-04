@@ -1,16 +1,15 @@
 # Shared K/V: handoff
 
-Branch `feat/kv-native-store` (based on `rocm` @ `eb0ee53`), not merged. Four commits:
+Branch `feat/kv-native-store` (based on `rocm` @ `eb0ee53`), not merged. Code state:
 
 | commit | what |
 |---|---|
 | `5863b2d` | one page map, one reader; page-keyed Quest summaries |
 | `1071124` | the listed value pass reads the owned row at its listed position |
 | `c720b2f` | `gpuq` keeps a nested `--` |
-| `caea145` | score Quest candidates in chunks, preparing the query once |
+| `caea145` | chunked Quest candidate scoring (one-off perf, not a workstream) |
 
-The design is `docs/shared-kv.md`; this file is the state and the open design work. Measurements
-live in the commit messages, never here.
+The design is `docs/shared-kv.md`; this file is the state and the open design work.
 
 Read this together with:
 
@@ -101,17 +100,11 @@ an ancestor whose *prefix* matches. `anchor_index` already gives the general for
 counted, or excluded by a second reader. A `Step::Pad` (or a per-token mask) is the general form.
 Keep the pad's token vector so positions and sampling stay right; report it separately.
 
-**7. Long-context dense attention (new).** At 64K the dense full read is the heavy decode path; the
-page lookup is not the cost. Page-base staging was measured at 4K and rejected (numbers in
-`1071124`), and at 64K a dense split exceeds `PG_STAGE` and falls back to the per-key lookup anyway.
-Before changing the kernel, profile `k_attn_paged_kv4_d` at 64K with `rocprof`; the likely levers are
-larger key tiles/register blocking and fewer nibble decodes per byte, not the address path.
-
-**8. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
+**7. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
 page's summary at write/mount time (and deleting the mark) is the clean end state; it also removes
 the O(context) re-sweep that `sync_stream_tables` does on an edit. Not required for correctness today.
 
-**9. Residency demotion (§10 of the design) is specified, not implemented.**
+**8. Residency demotion (§10 of the design) is specified, not implemented.**
 
 ## 4. Known traps
 
@@ -120,13 +113,8 @@ the O(context) re-sweep that `sync_stream_tables` does on an edit. Not required 
 - `Placement::map` fails unless the plan ends on a page boundary — append the boundary tokens first.
 - `sel_buf` is sized `sel_slots * max_pages`; with pid keying the summary buffer is sized by the pool,
   but the selector's index space is still logical pages.
-- `PG_STAGE = 72` in `src/hip_paged.hip`: a dense split past ~18K falls back to the per-key page
-  lookup. Any staging work must account for that.
-- `QS_CHUNK` in `src/hip_kv4.hip` and `sparse::QUEST_SCORE_CHUNK` must stay equal.
 - `apply_scr` / `scr_serve` rely on `swa_min_kpos`; it is a transient window floor for a replay, not
   a row of the page table.
-- End-to-end decode after a long prefill varies run to run; use the interleaved A/B
-  (`tools/inkdev.sh ab ... --pairs 3`), not a single run, for any perf claim.
 
 ## 5. Validation
 
@@ -138,18 +126,6 @@ GPU, paged: `tools/inkdev.sh test kv_native --paged`, `shared_kv`, `serve_e2e` (
 
 Kernel edits: `tools/inkdev.sh harness paged` + `tools/inkdev.sh gate` (+ `--kv8` where the change
 touches both layouts).
-
-Long-context bench (in the container): build a ~62K-token prompt from `ref/long_prompt.txt` repeated
-26 times, then
-
-```
-tools/inkdev.sh bench -f /tmp/prompt64k.txt -n 64 -c 65536 --effort none --kv4 --sparse-topk 8
-```
-
-Use the same file with `tools/inkdev.sh ab <before> <after> --pairs 3 -- ...` for a perf change.
-
-GPU locking: `python3 -m tools.mi.gpuq run --eta <s> --note <what> -- tools/inkdev.sh …` now defers
-when the command locks itself, and a nested `--` (for `ab`/`test` bench args) is preserved.
 
 Final gate: `tools/inkdev.sh nobs-e2e` — live agent tool-calling against `serve-paged --kv4`.
 

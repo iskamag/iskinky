@@ -201,9 +201,7 @@ With `--sparse-topk K` the full-attention read is not `[0, pos]`; it is a select
 pages are `[sink_pages, total_pages - recent_pages)`, the first `sink_pages` and the last `recent_pages`
 are kept unscored, and each candidate is ranked by the exact Quest bound
 `Σ_d max(q_d·kmin_d, q_d·kmax_d)` built from that page's per-group key bounds (`PageQuestSum`, 264 B).
-Top-K ∪ sinks ∪ recent is `sel`; attention reads exactly those pages. The scorer prepares the query
-once per block and scores a chunk of candidates with it; the candidate count is what a long context
-costs, not the pages read.
+Top-K ∪ sinks ∪ recent is `sel`; attention reads exactly those pages.
 
 Because the model is NoPE, a Quest summary depends only on the page's stored keys. It is therefore a
 property of the **page**, not of the stream that wrote it. The table is keyed by the page's stable
