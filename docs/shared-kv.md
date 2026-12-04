@@ -1,7 +1,8 @@
 # Shared K/V: one protocol
 
-Status: `src/shared_kv.rs` implements spans, mounts, publishing and the attach rule; serving and the
-swarm use it. Splice, snapshots and the persistence layer are specified here, not implemented (§10).
+Status: `src/shared_kv.rs` implements spans, mounts, publishing, context edits and refcount lifetime;
+serving and the swarm use it. Splice/unplace, demotion and persistence are specified here, not
+implemented — §3 marks each operation, §10 lists the rest.
 
 ## 1. Law
 
