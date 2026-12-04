@@ -32,8 +32,11 @@ A stream is an assembly: `[span][span]…[own tokens]`.
 
 ```
 resolve(stream_tokens)      -> spans it can map, and the gaps it must compute
-mount(stream, span, at)     -> page-table write + refcount; zero pages allocated
-publish(stream, range)      -> a span; the pages are pinned (or copied) and outlive the stream
+mount(stream, span, at)     -> page-table write + refcount; zero pages allocated   [implemented]
+publish(stream, range)      -> a span; pages pinned or copied, outlive the stream   [implemented]
+edit(ctx, at, remove, insert) -> a new span; survivors reused, the rest recomputed  [implemented]
+splice(ctx, at, parts)      -> the general form of `edit` (inline tokens or spans)  [spec]
+unplace(ctx, at, len)       -> stop mapping a range; no shift, no reflow            [spec]
 ```
 
 `resolve` has one answer per existing mechanism:
@@ -114,13 +117,21 @@ API must not pretend otherwise.
 An edit is page-granular: the page containing `at` is copied on write, everything after it is
 discarded, and the new parts are computed. Content addressing makes a converging edit free.
 
-## 8. Ownership: identity and residency are separate
+## 8. Lifetime: one count
 
-**Identity (lease).** `create` returns a lease. While it lives the id is valid and `splice/append/
-generate` succeed. Refcount = leases + attachments + children. A child does not keep a parent handle
-alive: handles form a provenance DAG, lifetime is per snapshot.
+There is no owner and no permission check; there is a reference count.
 
-**Residency (tier).** Under pool pressure the pages demote and the lease is unchanged:
+`refcount` = the publisher's lease (1 until released) + every live mount. `release` drops the lease,
+`detach` drops a mount, and whoever reaches zero frees the pages. A context released while mounted
+stays usable and mountable until its last mount ends. `attach` fails only for an unknown id, so there
+is no close/release race to handle. `expire` retires a lease past its deadline only while no mount
+holds it: a ttl retires an abandoned context, it never cuts a reader off.
+
+Implemented in `src/shared_kv.rs`; `tests/shared_kv.rs` covers lease-with-live-mount, double release,
+and the last detach freeing.
+
+**Residency (tier) — specified, not implemented.** Under pool pressure the pages should demote and
+the lease stay unchanged:
 
 | pressure | pages | next mount pays |
 |---|---|---|
@@ -128,8 +139,9 @@ alive: handles form a provenance DAG, lifetime is per snapshot.
 | VRAM tight | host RAM (`CacheTier::Host`) | ~1-2 ms promotion |
 | host tight | `.ikv` chunk on disk | disk read |
 
-The failure mode of pressure is latency, never silent recompute. `GET /kv/{id}` reports residency,
-leases, attached and children so a harness can see pressure without inferring it from latency.
+The failure mode of pressure must be latency, never silent recompute, and `GET /kv/{id}` must report
+residency, leases and mounts so a harness can see pressure without inferring it from latency. Today
+`SharedKv` pins; there is no demotion path for a context, only the `ChunkCache` holds host/disk tiers.
 
 Implicit pins alone are not enough: the base prompt would compete with every other tenant for VRAM and
 "a turn costs only the delta" would become load-dependent. Fully pinned leases are not enough either:
@@ -169,13 +181,14 @@ different start-of-stream convention, a non-token input (vision), a sequence lon
 
 1. Contexts are always prepended (`at = 0`). `mount` takes any page-aligned `at`; the serving path
    does not use it.
-2. There is no snapshot layer: `SharedKv` holds published spans and the `ChunkCache` holds its own
-   LRU. Both can supply a span, but no single object owns "this sequence, this lifetime".
+2. There is no placement object: `SharedKv` holds published spans and the `ChunkCache` holds its own
+   LRU. Both can supply a span, but nothing holds "these positions, these spans, this lifetime".
 3. The seam is captured per span, not per frontier policy (see §4).
-4. `splice` does not exist as an API; the serving request declares contexts, not parts. Context
-   *edits* are served by SCR (`INK_SCR=1`, `src/scr.rs`), which reuses the surviving suffix of an
-   edited ancestor inside one request; there is no context object that could hold an edit across
-   requests.
+4. `splice`/`unplace` do not exist as endpoints. Context edits exist at two levels: `SharedKv::edit`
+   produces a new context from an edited one (measured: 1280/1408 tokens reused, recomputed rows
+   equal to a from-scratch prefill), and serving serves an edit inside one request via SCR
+   (`INK_SCR=1`). Neither keeps a placement list, so a context cannot hold *holes*; and there is no
+   HTTP surface for either yet.
 
 ## 11. Validation
 
@@ -183,8 +196,11 @@ What the GPU suites actually exercise. Anything not listed here is unverified.
 
 `tests/shared_kv.rs`: a mount maps the publisher's pages and allocates none; the mapped page id
 equals the publisher's; near maps the window, far does not; a `Zero` span owns no real row; TTL frees
-only unattached spans; a refused release does not poison a span. `mid_prompt_mount_is_an_injection_not_a_recompute`
-prints the divergence of a 96-token mid-prompt span from the same tokens computed in place.
+only unattached spans. `mount_and_lifecycle` covers the lease: release with a live mount succeeds,
+the mount still attaches, and the last detach frees. `edit_a_context_and_keep_the_survivors` edits a
+1408-token context and compares every recomputed row against a from-scratch prefill, then checks the
+pool returns to baseline. `mid_prompt_mount_is_an_injection_not_a_recompute` prints how far a
+mid-prompt span moves the distribution from the same tokens computed in place.
 
 `tests/shared_kv_serve.rs` (GPU): 32 tokens mounted + 29 prefilled = 61 prompt tokens, 32 cached; two
 contexts on one turn; live full pages unchanged. Second turn of a session: 111 prompt tokens, 99
@@ -196,8 +212,11 @@ over 200058 logits; translation invariance at `p0 = 64` without a manual conv-st
 near span maps 32 window pages.
 
 `tests/scr_serve.rs`: a prompt that diverges inside a cached ancestor reuses its surviving suffix
-(`INK_SCR=1`); a sweep of edit size against `repair_w` prints reuse, replay and agreement with a
-from-scratch run.
+(`INK_SCR=1`); `mid_context_recompute_matches_a_full_prefill` is the gate that a recomputed
+mid-context span must match a full prefill row for row (it caught the 3-token warm-up, see the
+`fix(scr)` commit); a sweep of edit size against `repair_w` prints reuse, replay and agreement. A
+mid-context recompute replays the prefix it needs, bounded by `ScrConfig::swa_replay` (`EXT` by
+default, exact when set to `usize::MAX`, which serving does).
 
 `tools/shared_kv_http_smoke.sh`: publish, list, mount on a chat turn, `gain = 2`, release, stats, and a
 clean 400 for an unknown span.
