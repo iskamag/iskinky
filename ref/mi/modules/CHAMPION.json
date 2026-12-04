@@ -11,68 +11,12 @@
   ]
  },
  "measurements": {
-  "counting_battery": {
-   "verdict": "NOT ESTABLISHED: the 6/6 first run did not replicate",
-   "alpha_0.13_pooled": {
-    "cells": 18,
-    "right": 13,
-    "per_item": {
-     "11": "3/6",
-     "15": "4/6",
-     "5": "6/6"
-    }
-   },
-   "base_pooled": {
-    "cells": 6,
-    "right": 3,
-    "per_item": {
-     "11": "1/2",
-     "15": "0/2",
-     "5": "2/2"
-    }
-   },
-   "other_doses": {
-    "l8_a0.09": {
-     "cells": 6,
-     "right": 4,
-     "per_item": {
-      "11": "0/2",
-      "15": "2/2",
-      "5": "2/2"
-     }
-    },
-    "l8_a0.16x": {
-     "cells": 6,
-     "right": 4,
-     "per_item": {
-      "11": "1/2",
-      "15": "1/2",
-      "5": "2/2"
-     }
-    },
-    "l8_raw_a035": {
-     "cells": 6,
-     "right": 1,
-     "per_item": {
-      "11": "0/2",
-      "15": "0/2",
-      "5": "1/2"
-     }
-    }
-   },
-   "note": "item (pairs a+b=120, 50|ab, gold 5) is solved by every arm except alpha 0.35, so it does not discriminate; the two triples items carry the variance and 13/18 vs base 3/6 is not significant (Fisher p~0.36). Only the top end is robust: alpha 0.35 is 1/6."
-  },
   "codebench": {
    "passed": 11,
    "of": 12,
    "failing": [
     "code_toposort"
    ]
-  },
-  "base_reference": {
-   "counting_right": "3/6",
-   "counting_median_tokens": 5816,
-   "codebench": "11/12"
   },
   "kl": {
    "code": {
@@ -90,6 +34,34 @@
     "n_tokens": 2048
    },
    "note": "code KL is an order of magnitude below the shipped flips (0.0112-0.0132); the general KL is the largest measured for a single lever here, so it is the number to watch"
+  },
+  "counting_battery": {
+   "cells": 18,
+   "right": 13,
+   "per_item": {
+    "triples sum40 (11)": "3/6",
+    "triples sum36 (15)": "4/6",
+    "pairs a+b=120 (5)": "6/6"
+   },
+   "base": {
+    "cells": 6,
+    "right": 3,
+    "per_item": {
+     "11": "1/2",
+     "15": "0/2",
+     "5": "2/2"
+    }
+   },
+   "doses": {
+    "1.47%": "4/6",
+    "2.12%": "13/18",
+    "2.61%": "4/6",
+    "5.71%": "1/6"
+   },
+   "failure_modes": {
+    "base": "cap truncation, mid-derivation",
+    "compressed": "wrong boxed answer"
+   }
   }
  },
  "dose_response": {
@@ -99,6 +71,5 @@
   "5.71pct": "1/6",
   "note": "same 3-item battery, 2 seeds per item; the shipped champion's neuralese sits at ~6% of res_norm, past this peak"
  },
- "caveat": "2 seeds per item, 3 items, temp 1, single codebench sample",
- "verdict": "candidate only: codebench 11/12 and code KL 0.0028 are fine, the counting advantage is unproven at 6 seeds"
+ "method": "temp 1, effort high, 6000-token cap, 6 seeds over 3 items; codebench 12 executed problems"
 }

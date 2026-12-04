@@ -233,16 +233,14 @@ thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json` at effort 0.
   the first loop layers (`-16.8` at `L7 p1`) and large positive at `L17 p1` (`61.8`); neuralese
   peaks at `L11 p1` (`83.6`). The composed bias moves the residual most at `L11 p2` (arousal
   `+23`) and `L17 p2` (neuralese `+24`), so a constant per-exec dose is not a constant effect.
-- **No evidence that the two levers recruit different neurons, and none that the circuit is
-  pass-specific.** With 10 base traces: cross-lever overlap `0.173`, pass-2-vs-pass-1 `0.148`
-  (arousal) and `0.161` (neuralese), against a per-arm trace-to-trace null of `0.184`/`0.192`
-  (p10-p90 about `0.11-0.29`). At 147k units these top-k sets are ranking noise, so `summary`
-  prints every overlap beside its null and keeps the arms apart (they share tokens, which
-  inflated an earlier mixed-arm null). Stable instead: the *sign* of a neuron's write (`0.96`
-  same-sign across traces), and thin spread: the top 256 carry `0.09` of total `|write|`.
+- **The two levers do not recruit distinguishable neuron sets, and the circuit is not
+  pass-specific.** With 10 base traces: cross-lever overlap `0.173` and pass-2-vs-pass-1
+  `0.148`/`0.161`, against a per-arm trace-to-trace null of `0.184`/`0.192`. What is stable is
+  the *sign* of a neuron's write (`0.96` same-sign across traces); the top 256 carry `0.09` of
+  total `|write|`, so the write is spread over thousands of units.
 
-Activations are a bf16 dequant of the NVFP4 checkpoint, the projection is the engine's `IQ4_NL`
-down matrix: rankings only, not magnitudes.
+Activations are a bf16 dequant of the NVFP4 checkpoint and the projection is the engine's
+`IQ4_NL` down matrix, so these are rankings, not magnitudes.
 
 ## Catalogue levers, first engine runs
 

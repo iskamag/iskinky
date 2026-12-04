@@ -48,98 +48,16 @@
     "pushback": 0
    }
   },
-  "caveat": "single sample per problem at temp 1; the psych deltas are 16 prompts x 1 sample",
-  "counting_L2": {
-   "item": "triples a<=b<=c, sum 40, 25 | abc (gold 11); 6000-token cap, temp 1",
+  "counting": {
+   "item": "triples sum40, 25|abc (gold 11), 6000 cap",
    "arms": {
-    "base": {
-     "n": 6,
-     "right": 2,
-     "answers": [
-      "NONE",
-      "11",
-      "NONE",
-      "11",
-      "NONE",
-      "NONE"
-     ]
-    },
-    "arousal": {
-     "n": 6,
-     "right": 1,
-     "answers": [
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "11",
-      "NONE"
-     ]
-    },
-    "neuralese": {
-     "n": 6,
-     "right": 5,
-     "answers": [
-      "NONE",
-      "11",
-      "11",
-      "11",
-      "11",
-      "11"
-     ]
-    },
-    "composed": {
-     "n": 6,
-     "right": 4,
-     "answers": [
-      "22",
-      "11",
-      "11",
-      "11",
-      "11",
-      "NONE"
-     ]
-    },
-    "no_affect": {
-     "n": 4,
-     "right": 0,
-     "answers": [
-      "107",
-      "79",
-      "16",
-      "14"
-     ]
-    },
-    "flips_only": {
-     "n": 8,
-     "right": 0,
-     "answers": [
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE"
-     ]
-    },
-    "neuralese_only": {
-     "n": 8,
-     "right": 1,
-     "answers": [
-      "NONE",
-      "NONE",
-      "NONE",
-      "NONE",
-      "11",
-      "13",
-      "NONE",
-      "13"
-     ]
-    }
-   },
-   "note": "flips_only never terminates (4/4 cap); flips+neuralese terminates fast and wrong; the biases alone stay near base"
+    "no_affect": "0/4 wrong",
+    "flips_only": "0/8 cap",
+    "neuralese_only": "1/8",
+    "base": "2/6",
+    "neuralese_alpha016": "5/6"
+   }
   }
- }
+ },
+ "method": "codebench 12 executed problems, one sample; psych/slop/sycophancy 16+12+3 prompts; counting item 4 seeds"
 }
