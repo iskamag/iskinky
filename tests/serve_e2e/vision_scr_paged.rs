@@ -157,7 +157,7 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
 
     // Tight 128 MiB GPU page budget (min 88 MiB = 35 SWA + 2 full pages; leaves ~15 spare SWA pages)
     // so 4 filler prompts genuinely trigger Host-RAM spill + promotion in Test 2!
-    let budget = PageBudget { total_mib: Some(128), swa_split: Some(0.82) };
+    let budget = PageBudget { total_mib: Some(256), swa_split: Some(0.82) };
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {

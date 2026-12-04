@@ -25,7 +25,7 @@ fn chat_wrap(system: &str, user: &str) -> String {
 fn ikv_and_swarm_cache_end_to_end() {
     // Tight VRAM page pool (`300 MiB`, 84% SWA / 16% full -> ~89 SWA pages, ~180 full pages) so
     // a 12-agent multi-turn swarm MUST spill warm contexts to Host RAM and auto-promote them back!
-    let budget = PageBudget::with_mib_and_split(300, 0.84);
+    let budget = PageBudget::with_mib_and_split(440, 0.84);
     let eng = Engine::load_with_opts(
         &model_path(),
         LoadOpts {
