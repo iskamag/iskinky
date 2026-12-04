@@ -66,6 +66,8 @@ pub enum KvError {
     BeyondStream { end: usize, n_pos: usize },
     Unmapped { stream: usize, page: usize },
     OutOfRange { what: &'static str, value: usize, max: usize },
+    /// A control span has no seam and no rows a mid-range mount could replay.
+    MidRangeControl(CtxId),
     NoPagedKv,
 }
 
@@ -80,6 +82,7 @@ impl std::fmt::Display for KvError {
             KvError::BeyondStream { end, n_pos } => write!(f, "context end {end} beyond stream n_pos {n_pos}"),
             KvError::Unmapped { stream, page } => write!(f, "stream {stream} has no page at {page}"),
             KvError::OutOfRange { what, value, max } => write!(f, "{what} {value} exceeds {max}"),
+            KvError::MidRangeControl(id) => write!(f, "control context {id} cannot be mounted mid-range: it has no seam and no rows to replay"),
             KvError::NoPagedKv => write!(f, "sharing requires paged K/V"),
         }
     }
@@ -98,8 +101,13 @@ pub struct Mount {
     /// full-attention pages mapped, including `gain` copies
     pub pages: usize,
     pub aperture: Aperture,
+    /// the range reaches the span's tail: its seam and `first_logits` apply at the reader's frontier
+    pub tail: bool,
     /// whether the conv seam was installed at the reader's frontier
     pub seam: bool,
+    /// tokens re-run through the prefill after the mount to rebuild the sliding window and conv
+    /// seam a range that stops short of the span's tail has none of (at most `EXT`)
+    pub replay: usize,
     /// `(kind, logical page, pid)` written by this mount; detach undoes exactly these
     pub refs: Vec<(usize, usize, u32)>,
 }

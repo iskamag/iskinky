@@ -262,6 +262,110 @@ fn mid_prompt_mount_is_an_injection_not_a_recompute() {
     assert_eq!(kv.live(), 0);
 }
 
+/// A mount that stops short of its span's tail has no seam: the store replays the range's last
+/// tokens with the full-attention writes skipped, so the reader continues with the window and conv
+/// state those tokens produce. Where the mounted rows were computed under the reader's own prefix,
+/// the continuation is a from-scratch prefill bit for bit; a range longer than the window is the
+/// bounded replay (its floor rises), a `Far` mount carries no window, and a control has no rows
+/// to replay.
+#[test]
+#[ignore]
+fn a_mid_range_mount_replays_its_window() {
+    let eng = engine(3, 4096);
+    let tk = Tokenizer::load(&eng.g);
+    let text = "The lighthouse keeper counted the boats every morning: four fishing boats, two \
+                ferries, and on Thursdays a grey supply ship that never sounded its horn. He logged \
+                the weather, the tide and the number of crates on the pier, and he wrote the same \
+                three lines in the same order every day, because the harbour office in the capital \
+                read them in that order. ";
+    let mut raw = Vec::new();
+    while raw.len() < 36 * KV_BLK { raw.extend(tk.encode(text, true)); }
+    let passage = &raw[..(raw.len() / KV_BLK) * KV_BLK];
+    assert!(passage.len() >= 36 * KV_BLK, "fixture must outlast a window: {} tokens", passage.len());
+    let chat: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
+    let instr = tk.encode("How many boats did the keeper count on a normal day? Answer with a number.", true);
+    let base_pages = live_pages(&eng);
+
+    // producer: the passage behind the chat, so pages 2.. of the span were computed under the
+    // reader's own prefix
+    let mut src = chat.clone();
+    src.extend_from_slice(passage);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &src, 0, 0);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, &src, 0, src.len(), "keeper", "the daily boat count", 0, Publish::Share, true)
+        .expect("publish");
+
+    // reference: every token computed in place
+    eng.reset_stream(2);
+    shared_kv::prefill_stream(&eng, 2, &chat, 0, 0);
+    shared_kv::prefill_stream(&eng, 2, &passage[..2 * KV_BLK], chat.len(), 0);
+    shared_kv::prefill_stream(&eng, 2, &instr, chat.len() + 2 * KV_BLK, 0);
+    let l_ref = logits(&eng);
+
+    // reader: the chat, then pages 2..4 of the span (not its tail), then the instruction
+    eng.reset_stream(1);
+    shared_kv::prefill_stream(&eng, 1, &chat, 0, 0);
+    let live_before = live_pages(&eng);
+    let m = kv.attach_range(&eng, 1, id, 2, 2, chat.len(), 1, Aperture::Near).expect("mid-range attach");
+    assert!(!m.tail && !m.seam, "a mid-range mount carries no seam");
+    assert_eq!(m.replay, 2 * KV_BLK, "the whole range is replayed when it fits a window");
+    let live_after = live_pages(&eng);
+    assert_eq!(live_after.0, live_before.0, "the replay writes sliding-window pages only");
+    let replay_swa = live_after.1 - live_before.1;
+    assert!(replay_swa > 0 && replay_swa <= 2, "a 64-token replay writes its own pages, got {replay_swa}");
+    shared_kv::prefill_stream(&eng, 1, &instr, chat.len() + 2 * KV_BLK, 0);
+    let l_mid = logits(&eng);
+    shared_kv::assert_dense(&eng, 1, chat.len() + 2 * KV_BLK + instr.len() - 1, 0).expect("density");
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&l_ref), bits(&l_mid), "a mid-range mount under the same prefix must continue exactly");
+    assert_eq!(eng.swa_min_kpos(1), 0, "a replay that covers its range leaves the floor alone");
+    kv.detach(&eng, &m);
+
+    // a range longer than a window: the replay is bounded, the floor rises to its start, and the
+    // continuation is the bounded replay (close to, not equal to, a from-scratch prefill)
+    eng.reset_stream(1);
+    let m = kv.attach_range(&eng, 1, id, 0, 33, 0, 1, Aperture::Near).expect("long mid-range attach");
+    assert_eq!(m.replay, inkling::engine::EXT);
+    assert_eq!(eng.swa_min_kpos(1), 33 * KV_BLK - inkling::engine::EXT);
+    shared_kv::prefill_stream(&eng, 1, &instr, 33 * KV_BLK, eng.swa_min_kpos(1));
+    let l_long = logits(&eng);
+    eng.reset_stream(2);
+    shared_kv::prefill_stream(&eng, 2, &src[..33 * KV_BLK], 0, 0);
+    shared_kv::prefill_stream(&eng, 2, &instr, 33 * KV_BLK, 0);
+    let d = kld(&logits(&eng), &l_long);
+    println!("[shared_kv] mid-range mount: 64 tok under the same prefix bit-exact; 1056 tok bounded replay KLD {d:.4}, replayed {} SWA pages for 64 tok", replay_swa);
+    // a sanity bound, not a precision claim: without the window the instruction attends nothing
+    assert!(d < 0.05, "a bounded replay must stay close to a from-scratch prefill, KLD {d}");
+    kv.detach(&eng, &m);
+
+    // the far aperture carries no window and replays nothing; a control has no rows to replay
+    let far = kv.attach_range(&eng, 1, id, 2, 2, 0, 1, Aperture::Far).expect("far mid-range attach");
+    assert_eq!((far.tail, far.replay), (false, 0));
+    assert_eq!(far.refs.iter().filter(|r| r.0 == 0).count(), 0, "a far mount maps no sliding-window page");
+    kv.detach(&eng, &far);
+    let zero = kv.publish(&eng, 0, &src, 0, src.len(), "keeper", "", 0, Publish::Zero, true).expect("publish zero");
+    assert!(matches!(kv.attach_range(&eng, 1, zero, 2, 2, 0, 1, Aperture::Near), Err(KvError::MidRangeControl(z)) if z == zero));
+    kv.release(&eng, zero).expect("release zero");
+
+    // the range twice over: the replay covers the second copy, and the stream's tokens are the
+    // range's (the span's, from `from_page`), where a later think state or decode reads them
+    eng.reset_stream(1);
+    let twice = kv.attach_range(&eng, 1, id, 2, 2, 0, 2, Aperture::Near).expect("gain-2 mid-range attach");
+    assert_eq!(twice.replay, 4 * KV_BLK);
+    assert_eq!((eng.token_at_on(1, 0), eng.token_at_on(1, 2 * KV_BLK)), (src[2 * KV_BLK], src[2 * KV_BLK]));
+    assert_eq!(eng.token_at_on(1, KV_BLK), src[3 * KV_BLK], "the second page of the range, not of the span");
+    shared_kv::prefill_stream(&eng, 1, &instr, 4 * KV_BLK, 0);
+    shared_kv::assert_dense(&eng, 1, 4 * KV_BLK + instr.len() - 1, 0).expect("density after a gain-2 mount");
+    kv.detach(&eng, &twice);
+
+    kv.release(&eng, id).expect("release");
+    eng.reset_stream(0);
+    eng.reset_stream(1);
+    eng.reset_stream(2);
+    assert_eq!(live_pages(&eng), base_pages, "a replayed mount leaked pages");
+}
+
 /// A context can be edited: replace a span, keep everything that survived, publish the result as a
 /// new context, and the edited rows must match what a full prefill of the new tokens produces.
 #[test]

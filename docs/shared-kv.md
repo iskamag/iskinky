@@ -56,7 +56,9 @@ Placement::append(tokens)                  -> plan'                             
 Placement::map(span, from_page, pages, n)  -> plan' (page-aligned end)               [implemented]
 resolve(plan)                              -> mounts, written runs                  [implemented]
 publish(producer, range)                   -> span {tokens, pages, seam, logits}    [implemented]
-map(stream, span, at)                      -> table write + refcount, no alloc      [implemented]
+map(stream, span, at[, from_page, pages])  -> table write + refcount, no alloc; a
+                                             range short of the tail also replays
+                                             its last ≤ EXT tokens (§4)              [implemented]
 serve(plan, max_new)                       -> mount + fill gaps + decode            [implemented]
 forget(stream, at, remove)                 -> unmap whole pages, length unchanged   [implemented]
 ```
@@ -81,7 +83,14 @@ forget(stream, at, remove)                 -> unmap whole pages, length unchange
 - A mount is never refused for its provenance, and nothing downstream of one is recomputed.
 - The real boundary is content-local: the 3-tap conv needs the two tokens before a row, so continuing
   after a mount requires the span's seam or a bounded replay (`warm0 = cur - 3`). A mount that does
-  not reach the span's tail has no seam.
+  not reach the span's tail has no seam, so it replays: the range's last ≤ `EXT` tokens run through
+  the prefill with the full-attention writes skipped (`skip_full_kv_write`), which leaves the mounted
+  rows and writes the sliding window and conv state those tokens produce. At the frontier the replay
+  continues the stream's conv state; inside the range there is none, so it starts cold (the seam is
+  three taps deep). A range longer than a window leaves its head without rows, which is what the
+  stream's `swa_min_kpos` then says (`r0`). Under the reader's own prefix the replay is a from-scratch
+  prefill bit for bit; past a window it is the bounded replay of `.ikv` v2. A `Far` mount carries no
+  window and replays nothing; a control span has no rows to replay and is refused mid-range.
 - `.ikv` v2 is the proof: window pages with their logical pages, pasted at a rebased offset, seam
   carried, replay bounded — pages more than `EXT` behind the frontier are never read again.
 
@@ -138,7 +147,10 @@ A request is charged for the pages it writes, never for its length: `prompt.len(
 mapped page costs a refcount and a table write, a page not in the set costs nothing. A seam supplies
 its window pages; the rest of the final footprint is reserved even when the plan writes none. Metrics
 describe what the request did — `prefilled_tokens`, `mounted_pages`, `padded_tokens`; "cached" is at
-most a display derivation.
+most a display derivation. A range short of the tail supplies no window, so the final footprint is
+charged whole; the pages its replay writes are inside it, or inside the first written chunk's window
+after the mount, which the prefill peak already counts. `mount_replayed_tokens` is what the replay
+re-ran: neither prompt nor cached.
 
 ## 6. Identity, and the control lane
 
@@ -246,7 +258,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 ## 12. Not generalized yet
 
 1. The request surface renders prompts and splices explicit context mounts at their page-aligned
-   `at`; arbitrary placements beyond that are in-process only.
+   `at`; `CtxAttach` mounts whole contexts, a page range of one is in-process only (`kv_serve`).
 2. `swa_min_kpos` is a per-stream scalar for SCR's bounded replay, not a row of the page table; the
    prefill allocator still needs it.
 3. The seam is captured per span, not per frontier policy (§4).
@@ -257,13 +269,13 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 
 | suite | what it pins |
 |---|---|
-| `kv_native_stress` (CPU) | plan tiling; `demand` against an independent page-table replay across chunk sizes (the final-footprint transient and a seam-less mount included); unaligned mount refusal; control spans map without a token vector |
-| `shared_kv` | a mount maps the publisher's pages and allocates none; near maps the window, far does not; TTL frees only unattached; the lease survives a live mount; an edit's recomputed rows equal a from-scratch prefill |
-| `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits; a written page range between two shares |
+| `kv_native_stress` (CPU) | plan tiling; `demand` against an independent page-table replay across chunk sizes (the final-footprint transient, a seam-less mount and random page ranges of a span included); a mid-range mount is charged for the window it replays; unaligned mount refusal; control spans map without a token vector |
+| `shared_kv` | a mount maps the publisher's pages and allocates none; near maps the window, far does not; TTL frees only unattached; the lease survives a live mount; an edit's recomputed rows equal a from-scratch prefill; a mid-range mount replays its window (bit-exact against a from-scratch prefill under the same prefix, bounded with its floor raised past a window, `Far` replays nothing, a control is refused) |
+| `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits, and one ending on a range short of the tail is refused; a written page range between two shares; a plan serves a mid-range mount, after a written run too |
 | `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous) and with `--sparse-topk` (one selected, one short) |
 | `serve_e2e` | `production_stack`: `--sparse-topk` end to end, pid-keyed summaries and mapped-page geometry. `cpu_offload_promote`: a context-mounted stream demotes, keeps decoding on the CPU copy, detaches its mount, and promotes back without leaks |
 | `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets in fp16/KV8 and WHT-KV4); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
 
 Not covered: the seam path only through `swarm_core`'s translation-invariance gate; cross-request
 concurrency of `SharedKv`; any restore path; a mount served from a host/disk tier (demand counted,
-promotion only through the `.ikv` suites).
+promotion only through the `.ikv` suites); a context range through the HTTP surface (in-process only).

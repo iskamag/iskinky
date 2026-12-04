@@ -465,11 +465,11 @@ pub(super) fn handle_http_conn(
     if method == "GET" && path == "/stats" {
         let s = shared.0.lock().unwrap().stats;
         let body = format!(
-            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
             s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
             s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
             s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
-            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens,
+            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens, s.mount_replayed_tokens,
             s.host_spills, s.host_promotions, s.host_prefix_entries, s.host_chunk_entries,
             s.host_cache_bytes, s.mounted_ikv,
             s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,

@@ -157,3 +157,60 @@ fn kv_serve_samples_from_a_mount_at_the_frontier() {
     assert_eq!(a.cached_tokens, ctx.len(), "the mounted context is cached");
     println!("[kv_native] frontier mount: {} tok, {} cached", a.tokens.len(), a.cached_tokens);
 }
+
+/// A mount of a span's middle pages has no seam: the plan replays the range's tail and the written
+/// run after it continues from that window. The plan is charged for the window it rebuilds, and a
+/// plan that ends on such a range has no logits to sample, so it is refused, never hung.
+#[test]
+#[ignore]
+fn a_mid_range_mount_is_served_in_a_plan() {
+    let eng = engine(2, 4096);
+    let tk = Tokenizer::load(&eng.g);
+    let ctx = passage(&tk);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
+    let mut srv = PagedBatchEngine::new(&eng, 2);
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, None).expect("publish the context");
+    let np = ctx.len() / KV_BLK;
+    let prompt = tk.encode("The tide at dawn was", true);
+
+    // pages 1..3 of the span at its own position, then a written prompt
+    let mut p = Placement::new();
+    p.map(&srv, id, 1, 2, 1).expect("a mid-range mount");
+    p.append(&prompt).expect("a written prompt");
+    let d = srv.kv_demand(&p).expect("demand");
+    let mut tail = Placement::new();
+    tail.map(&srv, id, (np - 2) as u32, 2, 1).expect("a range that reaches the tail");
+    tail.append(&prompt).expect("a written prompt");
+    let d_tail = srv.kv_demand(&tail).expect("demand of the tail range");
+    assert_eq!(d.full, d_tail.full, "both plans write the prompt's pages only");
+    assert_eq!(d_tail.swa, 1, "a range reaching the tail supplies its window: {d_tail:?}");
+    assert_eq!(d.swa, 3, "a mid-range mount is charged for the window it replays: {d:?}");
+    let before = srv.stats();
+    let req = srv.kv_serve(&p, 4, 7).expect("serve the mid-range placement");
+    let out = srv.run();
+    let a = out.into_iter().find(|o| o.id == req).expect("placement result");
+    assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
+    assert!(!a.tokens.is_empty());
+    assert_eq!(a.cached_tokens, 2 * KV_BLK, "the mounted range is credited as cached");
+    let st = srv.stats();
+    assert_eq!(st.mount_replayed_tokens - before.mount_replayed_tokens, 2 * KV_BLK,
+               "the range's tail is re-run, not computed as prompt");
+    println!("[kv_native] mid-range mount: 2 of {np} pages, demand {d:?} (tail range {d_tail:?}), {} tok, {:?}",
+             a.tokens.len(), a.tokens);
+
+    // the same range after a written run: the replay continues the run's conv state
+    let mut q = Placement::new();
+    q.append(&ctx[..KV_BLK]).expect("a written run");
+    q.map(&srv, id, 1, 2, 1).expect("a mid-range mount after a run");
+    q.append(&prompt).expect("a written prompt");
+    let req = srv.kv_serve(&q, 4, 7).expect("serve the mid-range placement after a run");
+    let out = srv.run();
+    assert_eq!(out.into_iter().find(|o| o.id == req).map(|o| o.state), Some(inkling::serve::SeqState::Done));
+
+    // a plan that ends on a range short of the span's tail has no first logits
+    let mut e = Placement::new();
+    e.map(&srv, id, 1, 2, 1).expect("a mid-range mount");
+    assert!(srv.kv_serve(&e, 4, 7).is_err(), "a plan ending on a mid-range mount must be refused");
+    assert_eq!(srv.peer_stats().attached_ctx, 0, "the refused plan left no mount behind");
+}

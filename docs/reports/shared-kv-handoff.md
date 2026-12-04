@@ -55,6 +55,10 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
   (`kv_publish`/`publish_context` fill them; `.ikv` does not persist them).
 - **A demoted stream** copies its rows into the CPU state and detaches its mounts; promotion
   continues from the copy, not from a re-mount.
+- **A mount that stops short of its span's tail replays**: `attach_impl` re-runs the range's last
+  ≤ `EXT` tokens with `skip_full_kv_write` (the mounted rows stay, the window and conv state are
+  rebuilt), so every `attach_*` leaves a stream that can continue. `Mount { tail, seam, replay }`
+  says what happened; a control span is refused mid-range, `Far` replays nothing.
 - **Editing** is `ChunkCache::edit` → `eng.scr_apply` on the engine table (row relocation, tested).
   The placement edit algebra and its shadow map are deleted; `kv_native` is only the plan.
 
@@ -97,12 +101,28 @@ same per span in both of its paths, and `sel_buf` is gone: a selection writes th
 - A plan may end on a mount: `kv_publish` carries the publisher's `first_logits` (and
   `publish_context` fills them), so `kv_serve` and `admit_peer_bus` sample the first token from the
   mount. `capture_prefix_from_slot` still captures only `0..n_pos`.
-- A mount at `at` whose span tail is not at `at + len` needs item 3 first.
+- A page range of a context (item 3) is serveable in-process (`kv_serve`); `CtxAttach` still mounts
+  whole contexts, so the HTTP surface has no `pages`/`from_page` yet. That is the next slice of D.
 
-**3. Mid-span window replay (H).** `attach_range` installs SWA rows only when the range reaches the
-span's tail (`from_page + pages == np`); a mid-span slice has no seam, so the next token's conv history
-and window are wrong. Prerequisite for D: replay up to `EXT` tokens after a mid-span mount
-(`skip_full_kv_write`), as `.ikv` v2 does.
+**3. Mid-span window replay (H). Done.** `attach_impl` maps the range's full pages as before and,
+when the range does not reach the span's tail (`Aperture::Near`), replays its last `min(len, EXT)`
+tokens through `encode_prefill_ex` with `skip_full_kv_write: true`: the mounted rows stay, the
+sliding window pages of `[r0, end)` are allocated (checked against the pool before anything is
+mapped) and written, and the conv state is rebuilt. At the frontier (`r0 == n_pos`) the replay
+continues the stream's conv state; inside the range it starts cold. The replay reads down to the
+stream's `swa_min_kpos` (so a written run before the mount supplies the early window rows), and a
+replay longer than a window raises the floor to `r0`, which keeps the capture gate
+(`swa_min_kpos == 0`) from publishing an approximate window. The stream's token buffer gets the
+range's tokens (so the think state scans real tokens). `kv_serve` threads the floor through its
+written runs and refuses a plan ending on a range short of the tail (no `first_logits`);
+`start_after_mount` requires `tail`. `mount_replayed_tokens` counts the replay (neither prompt nor
+cached). Control spans are refused mid-range (`KvError::MidRangeControl`).
+Validated with `tools/inkdev.sh unit` (random plans now mount random page ranges against the
+page-table oracle; a mid-range mount is charged for the window it replays), `shared_kv` (a 64-token
+mid-range mount under the reader's own prefix continues bit-exactly; 33 pages → `EXT` replay, floor
+32, KLD vs from-scratch in the bounded-replay range; `Far` and control arms), `kv_native`
+(`kv_serve` with a mid-range mount at 0 and after a written run; demand 3 vs the tail range's 1; a
+plan ending on a mid-range mount refused with no mount left behind), `shared_kv_serve`, `swarm_core`.
 
 **4. SCR ancestor lookup (E). Done.** `find_ancestor` scans `anchor_index` for the longest run at
 any offset (the opening is one alignment; `head_index` still covers entries shorter than the stride
@@ -137,6 +157,9 @@ Not needed for correctness today.
 - A Quest selection runs only over a range the table maps whole; its sink and recent pages are
   emitted by logical index.
 - `swa_min_kpos` is a transient window floor for a replay, not a row of the page table.
+- A mount leaves a continuable stream: `Mount.tail` (the range reaches the span's tail, so its seam
+  and `first_logits` apply), `Mount.seam` (installed), `Mount.replay` (tokens re-run; the range's
+  tokens are on the stream's token buffer). A replay past a window sets the floor to `r0`.
 - `demand.swa` is the prefill peak; `seq_page_demand(len).0` is the decode footprint.
 - `page_sets` holds `4*streams + 2*MVB_MAX_NT` lists of `list_stride = max_ctx.div_ceil(KV_BLK)`
   pages. The summary buffer is sized by the pool; a selector indexes one stream's logical pages.
@@ -145,7 +168,7 @@ Not needed for correctness today.
 
 ## 5. Validation
 
-- CPU: `tools/inkdev.sh unit` (lib + `kv_native_stress`).
+- CPU: `tools/inkdev.sh unit` (lib + `kv_native_stress`, random page-range mounts against the oracle).
 - GPU, paged: `paged_core prefill_page_set`, `batch_page_set` and `prefill_bitexact`; `kv_native`,
   `shared_kv`, `shared_kv_serve` (contexts at offsets), `serve_e2e` (`--sparse-topk`, `.ikv`/host
   spill), `swarm_core`.

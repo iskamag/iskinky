@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::engine::{Engine, EXT};
+use crate::engine::{Engine, PrefillOpts, EXT};
 use crate::paged::{KV_BLK, INVALID};
 use crate::shared_kv::{Aperture, CtxId, CtxInfo, KvError, KvStats, Mount, Publish};
 
@@ -1459,6 +1459,45 @@ impl ChunkCache {
         let full: Vec<u32> = full_all[from..from + np].to_vec();
         let swa: Vec<(usize, u32)> = seam.map(|s| s.swa_pids.clone()).unwrap_or_default();
         let cs: Vec<u8> = seam.map(|s| s.cs_seam.clone()).unwrap_or_default();
+        // the range's tokens in the order its pages are mapped, so the stream's token buffer and
+        // think state describe what it reads
+        let mut range_toks = Vec::with_capacity(len * gain);
+        if e.tokens.len() < (from + np) * KV_BLK {
+            return Err(KvError::TokenCount { got: e.tokens.len(), want: (from + np) * KV_BLK });
+        }
+        for _ in 0..gain {
+            for &src_page in &perm {
+                // `perm` indexes the range's pages; the tokens are the span's, from `from_page` on
+                let lo = (from + src_page) * KV_BLK;
+                range_toks.extend_from_slice(&e.tokens[lo..lo + KV_BLK]);
+            }
+        }
+        // A range that stops short of the span's tail has no seam (§4): its last `EXT` tokens are
+        // re-run with the full-attention writes skipped, which rebuilds the sliding window and the
+        // conv state at the mount's end from the mounted tokens. A control span has no rows to replay.
+        let replay = if aperture == Aperture::Near && !reaches_tail { (len * gain).min(EXT) } else { 0 };
+        if replay > 0 && !matches!(e.kind, Publish::Share | Publish::Copy) {
+            return Err(KvError::MidRangeControl(id));
+        }
+        let (frontier, floor) = {
+            let pg = eng.paged.borrow();
+            let p = pg.as_ref().ok_or(KvError::NoPagedKv)?;
+            (p.seqs[reader].n_pos, p.seqs[reader].swa_min_kpos)
+        };
+        // a replay longer than the window leaves the range's head without rows: nothing below `r0`
+        // is populated from here on, which is what the stream's floor says
+        let r0 = end - replay;
+        if replay > 0 {
+            let need = {
+                let pg = eng.paged.borrow();
+                let p = pg.as_ref().ok_or(KvError::NoPagedKv)?;
+                let tab = &p.seqs[reader].swa;
+                (r0 / KV_BLK..(end - 1) / KV_BLK + 1)
+                    .filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64)
+                    .count()
+            };
+            kv_reserve_pages(eng, 0, need)?;
+        }
         let mut refs = Vec::with_capacity(np * gain + swa.len());
         {
             let mut pg = eng.paged.borrow_mut();
@@ -1484,11 +1523,42 @@ impl ChunkCache {
             }
             if end > p.seqs[reader].n_pos { p.seqs[reader].n_pos = end; }
         }
+        eng.set_tokens_on(reader, at, &range_toks);
+        if replay > 0 {
+            self.replay_window(eng, reader, &range_toks[len * gain - replay..], r0, frontier, floor);
+            if replay < len * gain { eng.set_swa_min_kpos(reader, r0); }
+        }
         let seam_installed = aperture == Aperture::Near && reaches_tail && !cs.is_empty();
         if seam_installed { eng.restore_stream_cs(reader, &cs); }
         eng.sync_stream_tables(reader);
         if let Some(e) = self.entries.get_mut(&id) { e.refs += 1; }
-        Ok(Mount { id, reader, at, len: len * gain, pages: np * gain, aperture, seam: seam_installed, refs })
+        Ok(Mount { id, reader, at, len: len * gain, pages: np * gain, aperture, tail: reaches_tail,
+                   seam: seam_installed, replay, refs })
+    }
+
+    /// Rebuild what a mount that stops short of its span's tail cannot carry: the sliding window and
+    /// the conv state at the mount's end. `toks` is the tail of the mounted range (≤ `EXT` tokens,
+    /// ending at `r0 + toks.len()`); it runs through the prefill with the full-attention writes
+    /// skipped, so the mounted rows stay and only the window is written. `floor` is the stream's
+    /// oldest populated window row, which the replay may read and never goes below. At the frontier
+    /// (`r0 == frontier`) the replay continues the stream's conv state; inside the range there is
+    /// none, so it starts cold (the seam is three taps deep).
+    fn replay_window(&self, eng: &Engine, reader: usize, toks: &[u32], r0: usize, frontier: usize, floor: usize) {
+        let end = r0 + toks.len();
+        if r0 != frontier { eng.zero_cs_stream(reader); }
+        eng.ensure_batch(toks.len().min(eng.chunk));
+        let opts = PrefillOpts { skip_full_kv_write: true, skip_swa_kv_write: false, swa_min_kpos: floor };
+        let mut p0 = r0;
+        let mut last = None;
+        while p0 < end {
+            let t = (end - p0).min(eng.chunk);
+            let cb = eng.gpu.cmd();
+            eng.encode_prefill_ex(reader, &cb, p0, t, false, false, opts);
+            cb.commit();
+            last = Some(cb);
+            p0 += t;
+        }
+        if let Some(cb) = last { cb.waitUntilCompleted(); }
     }
 
     pub fn detach(&mut self, eng: &Engine, m: &Mount) {

@@ -153,7 +153,8 @@ fn check(spans: &Fake, p: &Placement) -> Vec<String> {
 }
 
 /// A random plan: alternating page-aligned mounts and written runs. `control` mixes in a control
-/// lane, whose rows are synthetic (so the stream has no token vector).
+/// lane, whose rows are synthetic (so the stream has no token vector). A mount takes a random page
+/// range of its span: whole, from its start, or a middle slice that reaches no tail and no seam.
 fn random_stream(rng: &mut Rng, spans: &mut Fake, control: bool) -> Placement {
     let mut p = Placement::new();
     let mut n = 0usize;
@@ -164,7 +165,10 @@ fn random_stream(rng: &mut Rng, spans: &mut Fake, control: bool) -> Placement {
             let id = if control && rng.below(8) == 0 {
                 spans.control(1 + rng.below(3), Lane::Zero)
             } else { spans.real(1 + rng.below(6)) };
-            p.map(spans, id, 0, 0, 1 + rng.below(2) as u32).unwrap();
+            let np = spans.span_pages(id).unwrap();
+            let from = rng.below(np);
+            let pages = 1 + rng.below(np - from);
+            p.map(spans, id, from as u32, pages as u32, 1 + rng.below(2) as u32).unwrap();
         }
         n += 1;
     }
@@ -285,4 +289,23 @@ fn a_span_without_a_seam_supplies_no_window() {
     assert_eq!(no_seam.full, with_seam.full);
     assert!(no_seam.swa > with_seam.swa, "chunk {no_seam:?} vs context {with_seam:?}");
     assert!(check(&spans, &p).is_empty());
+}
+
+#[test]
+fn a_mid_range_mount_is_charged_for_the_window_it_replays() {
+    // A range that reaches no tail supplies no window: the plan pays for every page of the final
+    // window, which holds the pages its bounded replay (at most EXT tokens) writes, plus the
+    // written run's own.
+    for pages in [2usize, 33, 64, 130] {
+        let mut spans = Fake::new();
+        let id = spans.real(pages + 2);
+        let mut p = Placement::new();
+        p.map(&spans, id, 1, pages as u32, 1).unwrap();
+        p.append(&toks(KV_BLK)).unwrap();
+        let d = p.resolve(&spans).unwrap().demand(&spans, 512);
+        let replay_pages = (pages * KV_BLK).min(inkling::engine::EXT) / KV_BLK;
+        assert_eq!(d.full, 1, "{pages} pages: {d:?}");
+        assert!(d.swa >= replay_pages + 1, "{pages} pages: {d:?} does not cover a {replay_pages}-page replay");
+        assert!(check(&spans, &p).is_empty(), "{pages} pages");
+    }
 }

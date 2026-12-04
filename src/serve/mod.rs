@@ -131,6 +131,9 @@ pub struct ServeStats {
     pub scr_edits: u64,
     /// tokens SCR re-ran to rebuild the conv seam and the sliding window after an edit
     pub scr_replayed_tokens: usize,
+    /// tokens re-run after a context range that stops short of its tail, rebuilding the sliding
+    /// window and conv seam the range carries no seam for
+    pub mount_replayed_tokens: usize,
     pub host_spills: usize,
     pub host_promotions: usize,
     pub host_prefix_entries: usize,

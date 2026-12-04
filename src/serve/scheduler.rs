@@ -772,7 +772,11 @@ impl<'a> PagedBatchEngine<'a> {
     /// continue as a decoding sequence.
     fn start_after_mount(&mut self, q: QueuedReq, slot: usize, mounts: Vec<Mount>,
                          pending: VecDeque<PendingMount>, cached_tokens: usize, ev: &mut StepEvent) {
-        let Some(last_id) = mounts.last().map(|m| m.id) else {
+        let Some(last_id) = mounts.last().filter(|m| m.tail).map(|m| m.id) else {
+            if !mounts.is_empty() {
+                return self.retire_unmountable(q, slot, mounts,
+                    "a context range that stops short of its tail has no first logits".into(), ev);
+            }
             return self.retire_unmountable(q, slot, mounts, "a plan cannot end on an empty mount list".into(), ev);
         };
         let fl = self.chunk_cache.get(last_id)
@@ -787,6 +791,7 @@ impl<'a> PagedBatchEngine<'a> {
         let plen = q.req.prompt.len();
         self.eng.set_tokens_on(slot, plen, &[first_tok]);
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[first_tok]);
+        let floor = self.eng.swa_min_kpos(slot);
         let mut seq = ActiveSeq {
             id: q.id,
             slot,
@@ -802,7 +807,7 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: 0,
+            swa_min_kpos: floor,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -864,6 +869,7 @@ impl<'a> PagedBatchEngine<'a> {
                 return self.retire_unmountable(q, slot, ms, e.to_string(), ev);
             }
             n_past = p.at + m.len;
+            self.stats.mount_replayed_tokens += m.replay;
             mounts.push(m);
         }
         self.eng.set_tokens_on(slot, 0, &q.req.prompt);
@@ -871,6 +877,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.prompt_tokens += n_past;
         self.stats.cached_tokens += n_past;
         self.stats.prefix_hits += 1;
+        let floor = self.eng.swa_min_kpos(slot);
         if pending.is_empty() && n_past == q.req.prompt.len() {
             return self.start_after_mount(q, slot, mounts, pending, n_past, ev);
         }
@@ -890,7 +897,7 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: 0,
+            swa_min_kpos: floor,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -2700,6 +2707,9 @@ impl<'a> PagedBatchEngine<'a> {
                         let a = &mut self.active[i];
                         a.n_past += n;
                         a.cached_tokens += n;
+                        // a replay longer than a window leaves the stream a floor nothing reads below
+                        a.swa_min_kpos = self.eng.swa_min_kpos(a.slot);
+                        self.stats.mount_replayed_tokens += m.replay;
                         a.mounts.push(m);
                         a.pending.pop_front();
                         self.stats.cached_tokens += n;
@@ -3955,6 +3965,17 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         let flat = placement.tokens_opt(self).ok_or_else(|| ApiError::Message(
             "a control span has no tokens to sample from".into()))?;
         let max_new = max_new.max(1);
+        // A plan may end on a mount only when the mount reaches its span's tail: the publisher's
+        // `first_logits` follow the whole span, not a range of it.
+        let ends_on_mount = resolved.mounts.last().is_some_and(|m| m.at + m.pages * KV_BLK == len);
+        if ends_on_mount {
+            let m = resolved.mounts.last().unwrap();
+            let whole = crate::kv_native::SpanLookup::span_pages(self, m.id).unwrap_or(0);
+            if m.from_page + m.pages != whole {
+                return Err(ApiError::Message(format!(
+                    "the placement ends on a range of span {} that stops short of its tail: no first logits to sample", m.id)));
+            }
+        }
 
         // Page budget: the written pages plus the generation's share of the final footprint. A
         // mounted span is a refcount, so the pool must only hold what this stream *writes*.
@@ -3996,6 +4017,9 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         let mut mi = 0usize;
         let mut gi = 0usize;
         let last_gap = resolved.gaps.len().saturating_sub(1);
+        // the stream's oldest populated window row: a mount that replays less than its range
+        // leaves one, and nothing after it may read below it
+        let mut floor = 0usize;
         while mi < resolved.mounts.len() || gi < resolved.gaps.len() {
             let take_mount = gi >= resolved.gaps.len()
                 || (mi < resolved.mounts.len() && resolved.mounts[mi].at <= resolved.gaps[gi].at);
@@ -4013,7 +4037,9 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                     }
                 };
                 mounted_tokens += mount.len;
+                self.stats.mount_replayed_tokens += mount.replay;
                 mounts.push(mount);
+                floor = self.eng.swa_min_kpos(slot);
             } else {
                 let g = &resolved.gaps[gi];
                 gi += 1;
@@ -4030,7 +4056,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                         len: n,
                         want_logits: want_logits && p0 + n == end,
                         sample: BatchSample::greedy(),
-                        swa_min_kpos: 0,
+                        swa_min_kpos: floor,
                     };
                     self.eng.prefill_packed(&[seg]).waitUntilCompleted();
                     if self.eng.dspark_enabled() {
@@ -4041,9 +4067,9 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
             }
         }
         self.eng.paged_finish_prefill_on(slot);
-        let ends_on_mount = resolved.mounts.last().is_some_and(|m| m.at + m.pages * KV_BLK == len);
         let first = if ends_on_mount {
-            let id = resolved.mounts.last().unwrap().id;
+            let last = resolved.mounts.last().unwrap();
+            let id = last.id;
             let fl = self.chunk_cache.get(id)
                 .and_then(|e| e.gpu_pids())
                 .and_then(|(_, seam)| seam)
@@ -4060,6 +4086,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         };
 
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&flat, &[]);
+        let floor = self.eng.swa_min_kpos(slot);
         let mut seq = ActiveSeq {
             id,
             slot,
@@ -4075,7 +4102,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
             needs_cow_tail: false,
             output: vec![first],
             cache_split_at: None,
-            swa_min_kpos: 0,
+            swa_min_kpos: floor,
             thinking_budget: None,
             cache_keys: None,
             sam,
