@@ -235,7 +235,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         for (ushort q = 0; q < 8; q++) {
             const uint jq = jb + q;
             if (jq >= j1) break;
-            const uint pq = a.first_pos + jq;
+            const uint pq = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
             const v4f v = (pq == a.pos && owns) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
             for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
         }
