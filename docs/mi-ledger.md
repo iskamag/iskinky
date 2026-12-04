@@ -235,14 +235,12 @@ execs 18-41, thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json`
 - **No evidence that the two levers recruit different neurons, and none that the circuit is
   pass-specific.** Cross-lever top-256 overlap is `0.178` and pass-2-vs-pass-1 is `0.168`/`0.186`,
   both at or below the trace-to-trace null at the same execution (`0.215`/`0.220`, p10-p90
-  `0.14-0.33`). With 147k units and 1.1k tokens these sets are ranking noise, so the `summary`
-  stage reports every overlap next to its null. What is stable is the *sign* of a neuron's write
-  (`98-99%` same-sign across traces), and the write is spread thin: the top 256 carry `4-14%` of
-  total `|write|`.
+  `0.14-0.33`), so with 147k units and 1.1k tokens the sets are ranking noise and `summary` prints
+  every overlap beside its null. Stable instead: the *sign* of a neuron's write (`98-99%` same
+  across traces), and thin spread -- the top 256 carry `4-14%` of total `|write|`.
 
-Caveat: activations are a bf16 dequant of the NVFP4 checkpoint while the projection is the
-engine's `IQ4_NL` down matrix, so the record supports rankings, not magnitudes; and 4 traces is a
-weak null.
+Activations are a bf16 dequant of the NVFP4 checkpoint, the projection is the engine's `IQ4_NL`
+down matrix: rankings only, not magnitudes.
 
 ## Catalogue levers, first engine runs
 
