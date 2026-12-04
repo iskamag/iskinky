@@ -15,19 +15,21 @@ produced. They do not differ in how a stream consumes them.
 
 ## 2. Objects
 
-**Span.** The K/V of a page-aligned token range. It consists of:
+**The store is a content-addressed map.** Key: the content of a page-aligned K/V range. Value: the
+pages holding it, plus an optional seam. Nothing about position is stored in an entry.
 
-- the tokens of the range, and the run that produced them. A row is a function of the *whole* prefix
-  that produced it, so the tokens alone do not identify it: `(producer, tokens)` does. A token-keyed
-  lookup is sound only when it implies the same producer chain, which is what a prefix match is.
-- the pages that hold the rows. Storage (VRAM, host RAM, disk) is a tier of the span, not a kind of
-  span. Several streams can map the same pages; the page allocator counts references.
-- optionally a **seam**: the sliding-window tail (at most `EXT` = 1024 tokens) and the 3-tap conv
-  state after the last token of the range.
+- The key is a hash over the run that produced the range: the parent chain and the tokens. A row is a
+  function of the whole prefix that produced it, so the tokens alone do not identify it. A token-keyed
+  lookup is sound only where it implies the same chain — which is what a prefix match is.
+- The value is pages plus, optionally, a **seam**: the sliding-window tail (at most `EXT` = 1024
+  tokens) and the 3-tap conv state after the last token. Storage (VRAM, host RAM, disk) is a tier of
+  the value, not a kind of entry. Several streams can map the same pages; the page allocator counts
+  references.
 
-**Mount.** One span mapped into a stream at a page-aligned position, one or more times (`gain`).
+**Mount.** An edge `(key, at, gain)` held by whoever assembles a stream: at is a page-aligned position
+in that stream. A mount is a reference count, not a stored property of the entry.
 
-A stream is an assembly: `[span][span]…[own tokens]`.
+A stream is therefore a list of mounts followed by its own tokens, not necessarily contiguous.
 
 ## 3. Operations
 
@@ -37,8 +39,11 @@ mount(stream, span, at)     -> page-table write + refcount; zero pages allocated
 publish(stream, range)      -> a span; pages pinned or copied, outlive the stream   [implemented]
 edit(ctx, at, remove, insert) -> a new span; survivors reused, the rest recomputed  [implemented]
 splice(ctx, at, parts)      -> the general form of `edit` (inline tokens or spans)  [spec]
-unplace(ctx, at, len)       -> stop mapping a range; no shift, no reflow            [spec]
 ```
+
+Forgetting is not an operation on the map: a mount ends with `detach`, an unused entry with
+`release`, and a range is forgotten by not mounting it. Nothing shifts, because positions are not
+stored.
 
 `resolve` has one answer per existing mechanism:
 
@@ -182,8 +187,9 @@ different start-of-stream convention, a non-token input (vision), a sequence lon
 
 1. Contexts are always prepended (`at = 0`). `mount` takes any page-aligned `at`; the serving path
    does not use it.
-2. There is no placement object: `SharedKv` holds published spans and the `ChunkCache` holds its own
-   LRU. Both can supply a span, but nothing holds "these positions, these spans, this lifetime".
+2. There is not one map yet. `SharedKv` is keyed by a sequential id (no content lookup, no dedup) and
+   `ChunkCache` is keyed by tokens (content, but not lineage, so it can only answer prefix matches
+   soundly). The design above is one map keyed by lineage + tokens; merging them is the work.
 3. The seam is captured per span, not per frontier policy (see §4).
 4. `splice`/`unplace` do not exist as endpoints. Context edits exist at two levels: `SharedKv::edit`
    produces a new context from an edited one (measured: 1280/1408 tokens reused, recomputed rows
