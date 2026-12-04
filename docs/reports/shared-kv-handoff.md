@@ -81,6 +81,13 @@ same per span in both of its paths, and `sel_buf` is gone: a selection writes th
   capture publishes `seam = false`.
 - The invariant "every page in a read's set is mapped" belongs in tests, not in the engine.
 
+Shape it as one request plan: `try_fit_queued` already builds the `Placement` for the prompt, and
+every attach path rebuilds the same mounts by hand. Build it once (`RequestPlan { placement,
+decision, demand, transient }`), use it for the fit check and for the attach, and store its `Demand`
+in `ActiveSeq` so `active_demands` stops deriving the charge from `prompt.len() - cached_tokens`
+(`held_written_*` and the output growth stay). A mount at `at` whose span tail is not at `at + len`
+needs item 3 first.
+
 **3. Mid-span window replay (H).** `attach_range` installs SWA rows only when the range reaches the
 span's tail (`from_page + pages == np`); a mid-span slice has no seam, so the next token's conv history
 and window are wrong. Prerequisite for D: replay up to `EXT` tokens after a mid-span mount
