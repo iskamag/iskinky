@@ -169,7 +169,9 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "status":
         return status()
-    cmd = [c for c in a.cmd if c != "--"]
+    cmd = list(a.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]                     # the run's own separator; nested `--` belong to the command
     if not cmd:
         ap.error("run needs a command after --")
     return run(cmd, eta=a.eta, note=a.note, lock=a.lock, hold=a.hold)
