@@ -33,17 +33,17 @@ pub enum SeqState {
     Cancelled,
 }
 
-/// Attach a published peer context at the start of this request's turn. The request prompt must
-/// begin with the peer's notification text; the scheduler inserts the bus pages before it.
+/// Mount a published shared context at the start of this request's turn. Each context contributes
+/// its own tokens, `gain` copies, to the logical prefix the scheduler maps; the request prompt
+/// follows them, so nothing is re-prefilled and the cache key equals the page table's content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeerAttach {
-    pub needle: u64,
+pub struct CtxAttach {
+    pub id: u64,
     pub gain: usize,
-    pub marker: u64,
 }
 
-impl PeerAttach {
-    pub fn new(needle: u64, gain: usize, marker: u64) -> PeerAttach { PeerAttach { needle, gain: gain.max(1), marker } }
+impl CtxAttach {
+    pub fn new(id: u64, gain: usize) -> CtxAttach { CtxAttach { id, gain: gain.max(1) } }
 }
 
 #[derive(Clone, Debug)]
@@ -53,13 +53,13 @@ pub struct ServeReq {
     pub sample: BatchSample,
     pub seed: u64,
     pub eos: Option<u32>,
-    /// optional peer context attached at position 0 (v0: the reader's turn boundary)
-    pub bus: Option<PeerAttach>,
+    /// shared contexts mounted before the prompt, in order (the reader's turn boundary)
+    pub contexts: Vec<CtxAttach>,
 }
 
 impl ServeReq {
     pub fn greedy(prompt: Vec<u32>, max_new: usize, eos: Option<u32>) -> ServeReq {
-        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, bus: None }
+        ServeReq { prompt, max_new, sample: BatchSample::greedy(), seed: 0, eos, contexts: Vec::new() }
     }
 }
 
@@ -117,6 +117,12 @@ pub struct ServeStats {
     pub chunk_hits: usize,
     pub chunk_entries: usize,
     pub chunk_reused_tokens: usize,
+    /// tokens mounted from a span computed under a different parent chain (an injection, not a hit)
+    pub span_injected_tokens: usize,
+    /// context edits served by SCR (relocated survivor + computed difference)
+    pub scr_edits: u64,
+    /// tokens SCR re-ran to rebuild the conv seam and the sliding window after an edit
+    pub scr_replayed_tokens: usize,
     pub host_spills: usize,
     pub host_promotions: usize,
     pub host_prefix_entries: usize,
@@ -647,10 +653,13 @@ mod tests {
         user_b.extend_from_slice(&file_y);
         user_b.extend((0..1024).map(|i| 900 + i));
 
-        let spans = cc.match_nope_spans(&user_b, 0, EXT);
+        let spans = cc.match_nope_spans(&user_b, 0, EXT, true);
+        let sound = cc.match_nope_spans(&user_b, 0, EXT, false);
+        assert!(sound.is_empty(), "a cross-lineage span must not be reused by default: {sound:?}");
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
-        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false });
-        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false });
+        // both spans come from a different parent chain: these are injections, not cache hits
+        assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false, injected: true });
+        assert_eq!(spans[1], StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false, injected: true });
     }
 
     #[test]
@@ -764,8 +773,13 @@ mod tests {
         let mut p_short = vec![50u32; 73]; // unaligned prefix
         p_short.extend_from_slice(&doc_a);
         p_short.extend_from_slice(&[8000, 8001, 8002, 8003, 8004]);
-        let spans = cc.match_nope_spans(&p_short, 0, EXT);
+        // the cartridge's own prefix differs from the prompt's, so this is an injection and is only
+        // reused when the operator allows it
+        assert!(cc.match_nope_spans(&p_short, 0, EXT, false).is_empty(),
+                "a cross-prefix cartridge span must not be reused by default");
+        let spans = cc.match_nope_spans(&p_short, 0, EXT, true);
         assert_eq!(spans.len(), 1);
+        assert!(spans[0].injected, "the cartridge span is an injection");
         assert_eq!(spans[0].dst_off, 73);
         assert_eq!(spans[0].src_off, 0);
         assert_eq!(spans[0].len, 128);
@@ -776,7 +790,7 @@ mod tests {
         let mut p_partial = vec![50u32; 73];
         p_partial.extend_from_slice(&doc_a[..96]); // diverges before token 128!
         p_partial.extend_from_slice(&[8000; 20]);
-        assert!(cc.match_nope_spans(&p_partial, 0, EXT).is_empty());
+        assert!(cc.match_nope_spans(&p_partial, 0, EXT, false).is_empty());
 
         // 4. `pos0_valid = true` (.ikv packed with `bos_sink == 0`) upgrades and hits `find_prefix_any_tier`!
         let seam_a_pos0 = HostSeam {

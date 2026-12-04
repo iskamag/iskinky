@@ -322,7 +322,8 @@ fn run_scheduler_mixed_sampling_and_cancel(eng: &Engine, tk: &Tokenizer, kv8: bo
                 sample: sample_cfg,
                 seed: sample_seed,
                 eos: None,
-            }
+                contexts: Vec::new(),
+                }
         } else {
             ServeReq::greedy(prompts[i].clone(), max_news[i], None)
         };
@@ -436,10 +437,14 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         sched.pin_prefix(&unaligned_prompt).expect("pin unaligned prefix");
         let u0 = sched.admit(ServeReq::greedy(unaligned_prompt.clone(), steps, None)).unwrap();
         let u1 = sched
-            .admit(ServeReq { prompt: unaligned_prompt.clone(), max_new: steps, sample: samp, seed: 1111, eos: None })
+            .admit(ServeReq { prompt: unaligned_prompt.clone(), max_new: steps, sample: samp, seed: 1111, eos: None,
+                contexts: Vec::new(),
+                })
             .unwrap();
         let u2 = sched
-            .admit(ServeReq { prompt: unaligned_prompt.clone(), max_new: steps, sample: samp, seed: 2222, eos: None })
+            .admit(ServeReq { prompt: unaligned_prompt.clone(), max_new: steps, sample: samp, seed: 2222, eos: None,
+                contexts: Vec::new(),
+                })
             .unwrap();
         let u_out = sched.run();
         let o0 = u_out.iter().find(|o| o.id == u0).expect("u0 outcome");

@@ -106,7 +106,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Baseline raw prefill (no cache / no .ikv)
     let raw_out = {
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(false)
             .with_chunk_reuse(false);
         srv.admit(ServeReq::greedy(ikv_prompt.clone(), 16, Some(tk.eos))).unwrap();
@@ -115,7 +115,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Mounted `.ikv` stitched run (0 GPU VRAM on mount, unaligned streaming relocation on hit!)
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -164,7 +164,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         short_prompt.extend_from_slice(&cart_loaded.tokens);
         short_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -196,12 +196,12 @@ fn ikv_and_swarm_cache_end_to_end() {
         p0.extend_from_slice(&short_q);
 
         let ref_out = {
-            let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false).with_chunk_reuse(false);
+            let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true).with_prefix_sharing(false).with_chunk_reuse(false);
             srv.admit(ServeReq::greedy(p0.clone(), 16, Some(tk.eos))).unwrap();
             srv.run().pop().unwrap()
         };
         let seam_out = {
-            let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(true).with_chunk_reuse(true);
+            let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true).with_prefix_sharing(true).with_chunk_reuse(true);
             srv.mount_ikv(&ikv0_path).expect("mount pos0 ikv");
             srv.admit(ServeReq::greedy(p0, 16, Some(tk.eos))).unwrap();
             let o = srv.run().pop().unwrap();
@@ -233,7 +233,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         big_prompt.extend_from_slice(&cart_big.tokens);
         big_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -253,7 +253,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Ranged mid-file slice mount (`mount_ikv_slice`)
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(false)
             .with_chunk_reuse(true);
         let slice_n = srv.mount_ikv_slice(&ikv_path, 40, 260).expect("mount_ikv_slice");
@@ -283,7 +283,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     //     tool output -> spilled agents auto-promote from Host RAM back to GPU!
     // =========================================================================
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4)
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512)

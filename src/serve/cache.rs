@@ -169,6 +169,10 @@ pub(super) struct StitchedSpan {
     /// True when the span reaches the exact end of a seam-carrying entry (e.g. `.ikv` v2) and
     /// can paste its trailing SWA window + 3-tap conv seam directly with zero SWA replay!
     pub(super) use_tail_seam: bool,
+    /// The span's rows were computed under a different parent chain, so they are not what this
+    /// prompt would have computed: mounting them is an *injection* (a peer or a cartridge), not a
+    /// cache hit. NoPE makes the row relocatable; it does not make it history-independent.
+    pub(super) injected: bool,
 }
 
 pub(super) fn rolling_hash_init(toks: &[u32]) -> u64 {
@@ -594,6 +598,24 @@ impl ChunkCache {
         best.map(|(id, on_host, _, exact)| (id, on_host, exact))
     }
 
+    /// Longest common prefix between `prompt` and any cached entry: `(id, lcp)`. A prefix match
+    /// (`lcp == entry.len()`) is handled by `find_prefix`; this is for the *edit* case, where the
+    /// prompt diverges inside an entry and SCR can relocate the surviving spans.
+    pub(super) fn find_ancestor(&self, prompt: &[u32]) -> Option<(CacheId, usize)> {
+        if prompt.len() < STITCH_ANCHOR { return None; }
+        let hh = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
+        let cands = self.head_index.get(&hh)?;
+        let mut best: Option<(CacheId, usize)> = None;
+        for &id in cands.iter().take(16) {
+            let Some(e) = self.entries.get(&id) else { continue };
+            let n = e.tokens.len().min(prompt.len());
+            let mut k = 0;
+            while k < n && e.tokens[k] == prompt[k] { k += 1; }
+            if k > 0 && best.map_or(true, |(_, b)| k > b) { best = Some((id, k)); }
+        }
+        best
+    }
+
     /// Exact-prefix seam match on GPU tier only (O(1) bucket lookup).
     pub(super) fn find_prefix(&self, prompt: &[u32], cd_bits: u32, cd_pass: usize) -> Option<(CacheId, bool)> {
         self.find_seam_match(prompt, cd_bits, cd_pass, true).map(|(id, _, exact)| (id, exact))
@@ -693,7 +715,8 @@ impl ChunkCache {
     /// Seam-carrying page-aligned entries (e.g. `.ikv` v2) can match all the way up to
     /// `prompt.len() - 1` when the match reaches the cartridge's exact end, pasting the trailing
     /// SWA + CS seam directly with zero SWA replay!
-    pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize) -> Vec<StitchedSpan> {
+    pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize,
+                                   allow_injected: bool) -> Vec<StitchedSpan> {
         let nope_limit = prompt.len().saturating_sub(swa_replay);
         let seam_limit = prompt.len().saturating_sub(1);
         let has_any_seam = self.gpu_seam_count > 0 || self.host_seam_count > 0;
@@ -763,6 +786,9 @@ impl ChunkCache {
                     }
                     let len = rs - ls;
                     if len >= MIN_STITCH_LEN {
+                        // same path <=> the entry reproduces the prompt up to the span start
+                        let injected = !(ls == lp && toks[..ls] == prompt[..lp]);
+                        if injected && !allow_injected { continue; }
                         candidates.push(StitchedSpan {
                             src_id: eid,
                             src_is_gpu: entry.is_gpu(),
@@ -770,6 +796,7 @@ impl ChunkCache {
                             dst_off: lp,
                             len,
                             use_tail_seam,
+                            injected,
                         });
                     }
                 }

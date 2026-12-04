@@ -249,7 +249,8 @@ fn production_stack_unified_e2e() {
                 sample: BatchSample::greedy(),
                 seed: 7,
                 eos: Some(tk.eos),
-            },
+                contexts: Vec::new(),
+                },
             Some(tb),
         ).expect("admit turn 1");
         let out1 = srv.run();
@@ -273,7 +274,8 @@ fn production_stack_unified_e2e() {
             sample: BatchSample::greedy(),
             seed: 11,
             eos: Some(tk.eos),
-        }).expect("admit turn 2");
+                contexts: Vec::new(),
+                }).expect("admit turn 2");
         let out2 = srv.run();
         assert_eq!(out2.len(), 1);
         assert_eq!(out2[0].id, id2);
@@ -297,7 +299,8 @@ fn production_stack_unified_e2e() {
             sample: BatchSample::greedy(),
             seed: 19,
             eos: Some(tk.eos),
-        }).expect("admit decode stream");
+                contexts: Vec::new(),
+                }).expect("admit decode stream");
         // Advance until the first stream finishes prefill and enters Decoding.
         for _ in 0..8 {
             let ev = srv.step();
@@ -339,7 +342,8 @@ fn production_stack_unified_e2e() {
                 sample: BatchSample::greedy(),
                 seed: 30 + idx as u64,
                 eos: Some(tk.eos),
-            }).expect("admit swarm req");
+                contexts: Vec::new(),
+                }).expect("admit swarm req");
         }
         let rounds_before_swarm = srv.stats().spec.verify_rounds;
         let acc_before_swarm = srv.stats().spec.draft_accepted;
@@ -363,8 +367,12 @@ fn production_stack_unified_e2e() {
         let p_b = tk.encode(&format!("{sys_prefix}<|message_user|><|content_text|>Write `fn cube(x: i32) -> i32`.<|end_message|>"), true);
         let r_before = srv.stats().spec.verify_rounds;
         let a_before = srv.stats().spec.draft_accepted;
-        let id_a = srv.admit(ServeReq { prompt: p_a.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 41, eos: Some(tk.eos) }).unwrap();
-        let id_b = srv.admit(ServeReq { prompt: p_b.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 42, eos: Some(tk.eos) }).unwrap();
+        let id_a = srv.admit(ServeReq { prompt: p_a.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 41, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
+        let id_b = srv.admit(ServeReq { prompt: p_b.clone(), max_new: 20, sample: BatchSample::greedy(), seed: 42, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
         let pair_out = srv.run();
         let st_pair = srv.stats();
         let pair_rounds = st_pair.spec.verify_rounds - r_before;
@@ -384,8 +392,12 @@ fn production_stack_unified_e2e() {
         );
         let samp = BatchSample { temp: 0.7, top_p: 0.95, top_k: 40 };
         let r_sam0 = srv.stats().spec.verify_rounds;
-        let _s1 = srv.admit(ServeReq { prompt: echo_p.clone(), max_new: 24, sample: samp, seed: 101, eos: Some(tk.eos) }).unwrap();
-        let _s2 = srv.admit(ServeReq { prompt: echo_p, max_new: 24, sample: samp, seed: 202, eos: Some(tk.eos) }).unwrap();
+        let _s1 = srv.admit(ServeReq { prompt: echo_p.clone(), max_new: 24, sample: samp, seed: 101, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
+        let _s2 = srv.admit(ServeReq { prompt: echo_p, max_new: 24, sample: samp, seed: 202, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
         let sam_out = srv.run();
         assert_eq!(sam_out.len(), 2);
         let sam_rounds = srv.stats().spec.verify_rounds - r_sam0;
@@ -416,7 +428,8 @@ fn production_stack_unified_e2e() {
                 sample: BatchSample::greedy(),
                 seed: 300 + idx as u64,
                 eos: Some(tk.eos),
-            }).expect("admit B=8 swarm req");
+                contexts: Vec::new(),
+                }).expect("admit B=8 swarm req");
         }
         let b8_out = srv.run();
         assert_eq!(b8_out.len(), 8, "all 8 B=8 swarm requests must complete");
@@ -581,8 +594,12 @@ fn production_cpu_moe_swarm_e2e() {
     let mut srv = PagedBatchEngine::new(&eng, 2)
         .with_prefix_sharing(true)
         .with_chunk_reuse(true);
-    let id0 = srv.admit(ServeReq { prompt: p0, max_new: 16, sample: BatchSample::greedy(), seed: 1, eos: Some(tk.eos) }).unwrap();
-    let id1 = srv.admit(ServeReq { prompt: p1, max_new: 16, sample: BatchSample::greedy(), seed: 2, eos: Some(tk.eos) }).unwrap();
+    let id0 = srv.admit(ServeReq { prompt: p0, max_new: 16, sample: BatchSample::greedy(), seed: 1, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
+    let id1 = srv.admit(ServeReq { prompt: p1, max_new: 16, sample: BatchSample::greedy(), seed: 2, eos: Some(tk.eos),
+                contexts: Vec::new(),
+                }).unwrap();
     let out = srv.run();
     assert_eq!(out.len(), 2);
     assert!(out.iter().any(|o| o.id == id0 && !o.tokens.is_empty()));

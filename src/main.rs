@@ -1705,15 +1705,9 @@ fn swarm_agent_mode(o: &Opts) -> inkling::swarm::AgentMode {
         .unwrap_or_else(|| { eprintln!("unknown --agent-mode '{}' (latent|text)", o.swarm_mode); std::process::exit(2) })
 }
 
-fn swarm_pad_token(g: &inkling::gguf::Gguf) -> u32 {
-    g.kv.get("tokenizer.ggml.padding_token_id")
-        .map(|v| match v { inkling::gguf::Value::U(u) => *u as u32, _ => 0 })
-        .unwrap_or(0)
-}
-
-fn swarm_cfg(o: &Opts, n: usize) -> inkling::swarm::SwarmCfg {
+fn swarm_cfg(o: &Opts, n: usize, eng: &Engine) -> inkling::swarm::SwarmCfg {
     inkling::swarm::SwarmCfg {
-        agents: n, steps: o.swarm_steps, page_align: true, pad_token: 0,
+        agents: n, steps: o.swarm_steps, page_align: true, pad_token: eng.pad_token(),
         aperture: swarm_aperture(o), inject: swarm_inject(o), agent_mode: swarm_agent_mode(o), novelty_k: o.swarm_k,
         gain: o.swarm_gain, publish: inkling::swarm::Publish::Share,
     }
@@ -1779,14 +1773,13 @@ fn run_swarm_rollout(o: &Opts) {
     let mut all: Vec<(inkling::swarm::Inject, inkling::swarm::AgentTrace)> = Vec::new();
     for &arm in &arms {
         eng.reset_stream(0);
-        let cfg = inkling::swarm::SwarmCfg { agents: 1, steps: o.swarm_steps, page_align: false, pad_token: 0,
+        let cfg = inkling::swarm::SwarmCfg { agents: 1, steps: o.swarm_steps, page_align: false, pad_token: eng.pad_token(),
                                              inject: arm, agent_mode: inkling::swarm::AgentMode::Latent, novelty_k: 0, gain: 1,
                                              aperture: inkling::swarm::Aperture::Near, publish: inkling::swarm::Publish::Share };
         let t0 = std::time::Instant::now();
         let h0 = inkling::swarm::prefill_agents(&eng, std::slice::from_ref(&toks), eng.chunk);
         let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let mut tr = inkling::swarm::AgentTrace { stream: 0, prompt_len: toks.len(), n_past: toks.len() + o.swarm_steps,
-                                                   hidden: h0, argmax: Vec::new(), entropy: Vec::new(), probs: Vec::new(), text: Vec::new() };
+        let mut tr = inkling::swarm::AgentTrace::new(0, &toks, o.swarm_steps, h0[0].clone(), eng.pad_token());
         let t1 = std::time::Instant::now();
         inkling::swarm::run_latent(&eng, std::slice::from_mut(&mut tr), &[toks.len()], wa.as_ref(), &cfg, &norm_w, eps, true);
         let ms = t1.elapsed().as_secs_f64() * 1e3;
@@ -1860,8 +1853,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
     let eng = swarm_load(o, n + 1);
     let tk = Tokenizer::load(&eng.g);
     let wa = swarm_wa(o);
-    let mut cfg = swarm_cfg(o, n);
-    cfg.pad_token = swarm_pad_token(&eng.g);
+    let mut cfg = swarm_cfg(o, n, &eng);
     let arm = cfg.inject;
     if cfg.agent_mode == inkling::swarm::AgentMode::Latent
         && wa.is_none() && arm != inkling::swarm::Inject::Hidden && arm != inkling::swarm::Inject::Soft {
@@ -1885,10 +1877,8 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
                                                                 cfg.inject == inkling::swarm::Inject::Soft);
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let prompt_toks: usize = prompts.iter().map(|p| p.len()).sum();
-    let mut traces: Vec<inkling::swarm::AgentTrace> = (0..n).map(|i| inkling::swarm::AgentTrace {
-        stream: i, prompt_len: prompts[i].len(), n_past: prompts[i].len() + o.swarm_steps,
-        hidden: vec![h0[i].clone()], argmax: Vec::new(), entropy: Vec::new(), probs: Vec::new(), text: Vec::new(),
-    }).collect();
+    let mut traces: Vec<inkling::swarm::AgentTrace> = (0..n).map(|i|
+        inkling::swarm::AgentTrace::new(i, &prompts[i], o.swarm_steps, h0[i].clone(), cfg.pad_token)).collect();
     let plens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
     let norm_w = eng.tok_norm_weights();
     let t1 = std::time::Instant::now();
@@ -1990,7 +1980,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
     let mut reference: Option<Vec<f32>> = None;
     for &g in &gains {
         cfg.gain = g;
-        let agents: Vec<(usize, usize)> = keep.iter().map(|&j| (traces[j].stream, traces[j].n_past)).collect();
+        let agents: Vec<inkling::swarm::Source> = keep.iter().map(|&j| traces[j].source()).collect();
         eng.reset_stream(reader);
         let t = std::time::Instant::now();
         let bus = inkling::swarm::bus::publish_layout(&eng, &agents, reader, g, cfg.aperture, cfg.publish, layout);
@@ -2140,7 +2130,7 @@ fn run_batch_paged(o: &Opts) {
             sample,
             seed: o.seed.wrapping_add(i as u64),
             eos: Some(tk.eos),
-            bus: None,
+            contexts: Vec::new(),
         }).unwrap_or_else(|e| { eprintln!("admit request {i} rejected: {e}"); std::process::exit(1); });
     }
     let t0 = std::time::Instant::now();

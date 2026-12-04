@@ -822,10 +822,14 @@ pub fn apply_scr_plan(
         if !contiguous || needs_tail_swa_prefix {
             clear_swa();
             eng.zero_cs_stream(seq);
+            // A mid-context Compute span needs the sliding window *before* it, and that window is
+            // not in the ring: it has to be rebuilt. `3` only fixes the conv seam; replaying
+            // `cfg.swa_replay` tokens (or the whole prefix, when `swa_replay` is huge) is what makes
+            // the recomputed rows match a full prefill.
             let warm0 = if is_final_end {
                 want_r0.min(c0.saturating_sub(3))
             } else {
-                c0.saturating_sub(3)
+                c0.saturating_sub(cfg.swa_replay.min(c0))
             };
             swa_valid_from = Some(warm0);
             if warm0 < c0 {
