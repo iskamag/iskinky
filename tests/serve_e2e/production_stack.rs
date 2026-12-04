@@ -227,6 +227,8 @@ fn production_stack_unified_e2e() {
         let mut srv = PagedBatchEngine::new(&eng, 8)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
+            // a mounted .ikv is a span from another prefix: reuse is an explicit injection here
+            .with_span_inject(true)
             .with_cpu_offload(true, 256);
         srv.mount_ikv(&ikv_path).expect("mount .ikv with matching .qualia fingerprint");
 
