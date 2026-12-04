@@ -4,18 +4,20 @@ The protocol is `docs/shared-kv.md`; this file is where the code stands and what
 
 Both branches are unmerged into `rocm` (`eb0ee53`):
 
-| branch | head | what |
-|---|---|---|
-| `feat/kv-native-store` | `8808333` | one page map, one reader, page-keyed Quest summaries, one request plan |
-| `feat/listed-prefill` | `16d1153` (on top) | one prefill tile + the listed reader, for prefill and the single decode |
+| branch | what |
+|---|---|
+| `feat/kv-native-store` (`8808333`) | one page map, one reader, page-keyed Quest summaries, one request plan |
+| `feat/listed-prefill` (on top) | one prefill tile + the listed reader, for prefill, the single and the batched decode, and verify |
 
 `feat/listed-prefill` also adds `hip/gemmtest/pattnbench.hip` (the tile's throughput probe),
-`tests/paged_core/prefill_page_set.rs`, and the tile's cases in `pagedtest.hip`.
+`tests/paged_core/prefill_page_set.rs`, `tests/paged_core/batch_page_set.rs`, and the tile's and the
+listed batch's cases in `pagedtest.hip`.
 
-Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`,
-`page_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
+Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`, `page_set_list`,
+`span_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
 `prefill_page_set`) → `src/hip_attn.hip` (`k_attn_b_tile_t`, the row policies) → `src/engine/decode.rs`
-(`layer`'s paged attention) → `src/kv_native.rs`, `src/serve/{cache,scheduler}.rs`.
+(`layer`'s paged attention) and `src/engine/batch.rs` (`attn_batch_group`) → `src/engine/verify.rs`
+(`span_read`) → `src/kv_native.rs`, `src/serve/{cache,scheduler}.rs`.
 
 ## 1. The model, as built
 
@@ -26,12 +28,14 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **A read is over a page set**: `Contiguous` (identity list) or `Listed` (ascending mapped pages).
   The list never holds an unmapped page, so no kernel tests `INVALID`, carries a sparse flag or masks
   a key. The host chooses, never the kernel.
-- **Two builders of a list**: `--sparse-topk` (Quest scores) and `Engine::page_set` (the mapped pages
-  of a logical range). `None` = read contiguous.
+- **Two builders of a list, one pool**: `--sparse-topk` (Quest scores) and `Engine::page_set` (the
+  mapped pages of a logical range), both writing `sel_off` pages into `page_sets`. `None` = read
+  contiguous. A selection runs only over a range the table maps whole.
 - **One implementation per dtype, two instantiations**: the prefill tile
   `k_attn_b_tile_t<QT, TH, RS, LISTED>` (`RS` = dense rings / fp16-KV8 pool / WHT-KV4 pool, same
   arithmetic, bit-identical on the same rows) and the decode `k_attn_paged_d_impl<LISTED>` /
-  `k_attn_paged_kv4_core<LISTED>`. The duplicate fp16 sparse kernel and the `is_sparse` bool are gone.
+  `k_attn_paged_kv4_core<LISTED>`, each with a thin batched wrapper (`..._b` contiguous,
+  `..._listed_b` listed). The duplicate fp16 sparse kernel and the `is_sparse` bool are gone.
 - **The single decode takes a page set too**, which is what makes `--loop-cd` work: the contrast
   finishes a prefilled chunk through the decode reader inside the prefill's command buffer, so prefill
   and decode lists use different `page_sets` slots.
@@ -60,10 +64,11 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 
 ## 3. Open work, in order
 
-**1. Collapse the batch `any_sparse` fork.** Batched decode gates on `any_sparse`; verify does the same
-per span. Group the batch by page-set kind and hand each stream its mapped set (`Engine::page_set`):
-one code path, and a stream whose table does not map the range works too. `VerifyAttnMultiArgs` already
-carries per-span `n_sel`/`sel_stride`.
+**1. Collapse the batch `any_sparse` fork. Done.** Batched decode builds each token's read on the host
+(the Quest selection when the table maps the range whole, else `page_set_list`) and dispatches one
+group per kind; `AttnTok.{sel_off, slice}` carry the list and the packed arena slice. Verify does the
+same per span in both of its paths, and `sel_buf` is gone: a selection writes the same pool as
+`page_set`. A stream whose table does not map the range works in a batch now.
 
 **2. Placement-shaped serving (D).**
 - `CtxAttach` gains an offset (`at`); `admit_peer_bus` fills gaps instead of assuming the bus is the
@@ -103,23 +108,24 @@ Not needed for correctness today.
 - `demand.swa` is the **prefill peak**, not the decode footprint; `seq_page_demand(len).0` is smaller.
 - A partial last page is legal only at the end of a stream; anywhere else it shifts positions.
 - `Placement::map` fails unless the plan ends on a page boundary — append the boundary tokens first.
-- `sel_buf` is sized `sel_slots * max_pages`; the summary buffer is sized by the pool, but the
-  selector's index space is still logical pages.
+- `page_sets` holds `4 * streams + 2 * MVB_MAX_NT` lists of `list_stride = max_ctx.div_ceil(KV_BLK)`
+  pages; the summary buffer is sized by the pool, but the selector's index space is still one
+  stream's logical pages.
 - `apply_scr` / `scr_serve` rely on `swa_min_kpos`: a transient window floor for a replay, not a row
   of the page table.
 - `page_set`'s `kind` is **0 = sliding window, 1 = full attention** (`if l.swa { 0 } else { 1 }`).
   Inverting it silently reads the sliding-window table for a full-attention layer.
-- A tile's `sel` is a **u32 word offset** (`slot * stride`, `stride = max_ctx.div_ceil(KV_BLK)`), while
-  the decode's `SparseAttnArgs.sel_off` counts **pages**: the decode binds `page_sets` at the slot's
-  byte offset and passes `sel_off = 0`.
+- A list offset (`PagedBAttnArgs.sel_off`, `SparseAttnArgs.sel_off`, `VerifyAttnMultiArgs`'s
+  `sel_stride`, `AttnTok.sel_off`) is a **page index** into the bound pool (`slot * list_stride`);
+  the pool is bound whole and `sel_stride` is `list_stride`, never the slot byte offset.
 - `page_sets` is host-pinned and shared by slot: a decode inside a prefill's command buffer must not
   clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
 
 ## 5. Validation
 
 - CPU: `tools/inkdev.sh unit` (lib + `kv_native_stress`).
-- GPU, paged: `paged_core prefill_page_set` and `prefill_bitexact`; `kv_native`, `shared_kv`,
-  `serve_e2e` (`--sparse-topk`, `.ikv`/host spill), `swarm_core`.
+- GPU, paged: `paged_core prefill_page_set`, `batch_page_set` and `prefill_bitexact`; `kv_native`,
+  `shared_kv`, `serve_e2e` (`--sparse-topk`, `.ikv`/host spill), `swarm_core`.
 - Kernels: `tools/inkdev.sh harness paged` + `gate` (+ `--kv8` if both layouts are touched). With
   `INK_PF_LISTED=1` the gate and `prefill_bitexact` read every prefill through the listed
   instantiation, so a divergence shows as a logit difference.

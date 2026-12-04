@@ -812,10 +812,33 @@ impl Engine {
         !has_tail_qualia_asym
     }
 
+    /// The page set one span reads (docs/shared-kv.md §4.1): the Quest selection when the table maps
+    /// the span's range whole and the selector is ready, otherwise the mapped pages of `lo ..= hi`
+    /// when the table leaves a hole. `None` is the identity list (the contiguous instantiation).
+    /// `select` carries the layer's query scale and `(tau, last query's arena slice)`, which the
+    /// selector binds at slot 2; `None` means this read may not select.
+    #[allow(clippy::too_many_arguments)]
+    fn span_read(&self, e: &Enc, d: &BatchDec, seq: usize, kind: usize, lo: usize, hi: usize, list_slot: usize,
+                 slot_i: u32, q_off: u32, qclip_w: u32, select: Option<(f32, usize)>) -> Option<(u32, u32)> {
+        let mapped = self.maps_range(seq, kind, lo, hi);
+        if mapped {
+            if let Some((tau, query)) = select {
+                if self.sparse_can_select(seq, hi + 1) {
+                    e.buf(&d.buf, query * d.stride * 4, 2);
+                    let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, hi + 1, q_off, qclip_w, tau, 0);
+                    e.buf(&d.buf, 0, 2);
+                    return Some((sel_off, n_sel as u32));
+                }
+            }
+            return None;
+        }
+        self.page_set_list(seq, kind, lo, hi, list_slot)
+    }
+
     /// Packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention.
     #[allow(clippy::too_many_arguments)]
     fn run_verify_kv_attn(
-        &self, e: &Enc, spans: &[VerifySpan], d: &BatchDec, slot: usize, ip: usize, save_hist: bool,
+        &self, e: &Enc, spans: &[VerifySpan], early: bool, d: &BatchDec, slot: usize, ip: usize, save_hist: bool,
     ) {
         let l = &self.layers[ip];
         let ar = self.ar;
@@ -870,18 +893,17 @@ impl Engine {
         e.unbind(8);
         e.unbind(9);
 
-        let any_sparse = !l.swa && self.sparse_on() && spans.iter().any(|sp| {
-            self.sparse_can_select(sp.seq, (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK + 1)
-        });
-        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2 || any_sparse) {
-            let sel_stride = if any_sparse { self.sparse.borrow().as_ref().unwrap().max_pages as u32 } else { 0 };
+        // Each span's read is a page set, chosen on the host (`span_read`, docs/shared-kv.md §4.1).
+        let stride = self.list_stride();
+        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2) {
+            let mut any_listed = false;
             // Rebase `slice0` into `0..8` when running `dual_early` spans (`slice0 >= ntok`)
             // so `vam.first_pos[8]` and `vam.tau[8]` stay strictly in-bounds for `T = 5..=8`.
             let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
                 tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
-                sel_stride, ..Default::default()
+                sel_stride: stride as u32, ..Default::default()
             };
             let mut max_nsplit = 1usize;
             let mut max_ntok = 1usize;
@@ -900,18 +922,17 @@ impl Engine {
                     vam.first_pos[sb] = fp as u32;
                     vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
                 }
-                let total_pages = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK + 1;
-                let (fpu, nkeys_u) = if any_sparse && self.sparse_can_select(sp.seq, total_pages) {
-                    let sb_abs_last = sp.slice0 + sp.ntok - 1;
-                    let tau_last = vam.tau[rel_s0 + sp.ntok - 1];
-                    e.buf(&d.buf, sb_abs_last * d.stride * 4, 2);
-                    let n_sel = self.sparse_select_gpu(e, sp.seq, i, slot_i as usize, total_pages, ar.q, l.q_clip, tau_last, 0);
-                    e.buf(&d.buf, 0, 2);
-                    vam.n_sel[i] = n_sel as u32;
-                    (0usize, n_sel * crate::paged::KV_BLK)
-                } else {
-                    let fpu = vam.first_pos[rel_s0] as usize;
-                    (fpu, (sp.pos0 + sp.ntok) - fpu)
+                let lo = vam.first_pos[rel_s0] as usize / crate::paged::KV_BLK;
+                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
+                let select = (!l.swa).then(|| (vam.tau[rel_s0 + sp.ntok - 1], sp.slice0 + sp.ntok - 1));
+                let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
+                                         ar.q, l.q_clip, select);
+                let (fpu, nkeys_u) = match set {
+                    Some((_, n_set)) => { vam.n_sel[i] = n_set; any_listed = true; (0usize, n_set as usize * crate::paged::KV_BLK) }
+                    None => {
+                        let fpu = vam.first_pos[rel_s0] as usize;
+                        (fpu, (sp.pos0 + sp.ntok) - fpu)
+                    }
                 };
                 let (kps, nsplit) = if nkeys_u <= 128 {
                     (nkeys_u.max(1), 1usize)
@@ -932,9 +953,9 @@ impl Engine {
                 let p = pg.as_ref().unwrap();
                 e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
                 e.buf(&p.tables[0], 0, 8);
-                if any_sparse {
-                    let st = self.sparse.borrow();
-                    e.buf(&st.as_ref().unwrap().sel_buf, 0, 9);
+                if any_listed {
+                    // span `i`'s list is at `span_set_slot(i, early)`; the kernel takes `i * sel_stride`
+                    e.buf(self.page_sets.as_ref().unwrap(), self.span_set_slot(0, early) * stride * 4, 9);
                 } else {
                     e.buf(&d.buf, 0, 9);
                 }
@@ -948,28 +969,44 @@ impl Engine {
             }
             if slice_base > 0 { e.buf(&d.buf, 0, 2); }
         } else {
-            for &sp in spans {
+            for (i, &sp) in spans.iter().enumerate() {
                 let mut ba = PagedAttnBArgs {
                     pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8],
                 };
+                let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
+                let lo = if l.swa { (sp.pos0 + 1).saturating_sub(EXT).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
+                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
+                let tau_last = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + sp.ntok) as f32 / self.log_floor).max(1.0)).ln() };
+                let select = (!l.swa).then(|| (tau_last, sp.slice0 + sp.ntok - 1));
+                let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
+                                         ar.q, l.q_clip, select);
                 let mut maxsplit = 1usize;
                 for b in 0..sp.ntok {
                     let pos = sp.pos0 + b;
                     let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
                     let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
-                    let nkeys = pos + 1 - first_pos;
-                    let kps = Self::split_kps(nkeys);
-                    let nsplit = nkeys.div_ceil(kps);
+                    let (nkeys, kps, nsplit) = match set {
+                        // the same keys-per-split geometry over the list: `pps` pages per split
+                        Some((_, n_set)) => {
+                            let pps = Self::split_kps(pos + 1 - first_pos).div_ceil(crate::paged::KV_BLK).max(1);
+                            (n_set as usize * crate::paged::KV_BLK, pps * crate::paged::KV_BLK, (n_set as usize).div_ceil(pps))
+                        }
+                        None => {
+                            let nkeys = pos + 1 - first_pos;
+                            let kps = Self::split_kps(nkeys);
+                            (nkeys, kps, nkeys.div_ceil(kps))
+                        }
+                    };
                     let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
                     ba.tok[b] = AttnTok {
                         pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
                         nsplit: nsplit as u32, sp0: 0, tau, par: (((sp.seq as u32) + 1) << 8) | ((pos & 1) as u32),
+                        sel_off: set.map_or(0, |(sel_off, _)| sel_off), slice: (sp.slice0 + b) as u32,
                     };
                     maxsplit = maxsplit.max(nsplit);
                 }
-                if sp.slice0 > 0 { e.buf(&d.buf, sp.slice0 * d.stride * 4, 2); }
                 {
                     let pg = self.paged.borrow();
                     let p = pg.as_ref().unwrap();
@@ -977,11 +1014,17 @@ impl Engine {
                     e.buf(&p.tables[0], 0, 8);
                     e.buf(&p.tables[1], 0, 9);
                 }
-                let attn_k = if use_kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
+                if set.is_some() { e.buf(self.page_sets.as_ref().unwrap(), 0, 10); }
+                let attn_k = match (use_kv4, set.is_some()) {
+                    (false, false) => "k_attn_paged_b",
+                    (false, true) => "k_attn_paged_listed_b",
+                    (true, false) => "k_attn_paged_kv4_b",
+                    (true, true) => "k_attn_paged_kv4_listed_b",
+                };
                 self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
                 e.unbind(8);
                 e.unbind(9);
-                if sp.slice0 > 0 { e.buf(&d.buf, 0, 2); }
+                if set.is_some() { e.unbind(10); }
             }
         }
     }
@@ -1073,10 +1116,10 @@ impl Engine {
 
         // ---- packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention
         if let Some(early_spans) = dual_early {
-            self.run_verify_kv_attn(e, early_spans, d, slot, ip, false);
+            self.run_verify_kv_attn(e, early_spans, true, d, slot, ip, false);
             for sp in spans { self.cs_bak_slot_restore(e, sp.seq, slot, 0, (2 * NKV * HD * 3) as u32); }
         }
-        self.run_verify_kv_attn(e, spans, d, slot, ip, save_hist);
+        self.run_verify_kv_attn(e, spans, false, d, slot, ip, save_hist);
 
         // ---- output projection (raw, parallel) + packed multi-span sequential 4-tap attn_post_conv (+ residual)
         let block_start = ip % BLOCK == 0;

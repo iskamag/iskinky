@@ -529,7 +529,7 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
         const uint page = LISTED ? sel_pages[sel_off + (jc / KV_PAGE)] : ((a.first_pos + jc) / KV_PAGE);
         const uint off = LISTED ? (jc % KV_PAGE) : ((a.first_pos + jc) % KV_PAGE);
         const uint p = page * KV_PAGE + off;
-        const bool valid = (j < j1) && (p <= a.pos);
+        const bool valid = (j < j1) && (p <= a.pos) && (!LISTED || p >= a.first_pos);
 
         float acc[3] = {0, 0, 0};
         if (valid) {

@@ -183,21 +183,40 @@ impl Engine {
         (if decode { 2 * self.streams } else { 0 }) + 2 * seq + kind
     }
 
+    /// A verify run's page-set slot: one list per span, after the prefill's and the decode's. Two
+    /// `run_verify_kv_attn` calls (the real and the dual-tail early rows) each get their own region
+    /// because a host-built list is written during encoding, before either dispatch executes.
+    pub(super) fn span_set_slot(&self, span: usize, early: bool) -> usize {
+        let base = 4 * self.streams + if early { MVB_MAX_NT } else { 0 };
+        base + span
+    }
+
+    /// u32s between the page-set lists of `page_sets`: one stream's logical pages
+    pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) }
+
+    /// Whether the stream maps every page of `seq`'s `kind` range `lo ..= hi` (the identity page set).
+    pub(super) fn maps_range(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> bool {
+        self.paged.borrow().as_ref().is_some_and(|p| p.maps_range(seq, kind, lo, hi))
+    }
+
+    /// The ascending mapped pages of the `kind` range `lo ..= hi` as a page-set list at `slot`:
+    /// `(sel_off, n_pages)`, `sel_off` in pages (the offset the listed instantiation takes,
+    /// `slot * list_stride`). `None` when the range holds no mapped page at all.
+    pub(super) fn page_set_list(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize) -> Option<(u32, u32)> {
+        let buf = self.page_sets.as_ref()?;
+        let pages = self.paged.borrow().as_ref()?.mapped_pages(seq, kind, lo, hi);
+        if pages.is_empty() { return None; }
+        buf.write_range(slot * self.list_stride() * 4, &pages);
+        Some(((slot * self.list_stride()) as u32, pages.len() as u32))
+    }
+
     /// The page set a reader of the logical range `lo ..= hi` of `seq`'s `kind` table takes: `None` when
     /// the stream maps every page of it (the identity list, which the contiguous instantiation reads),
-    /// otherwise `(slot, n_pages)` of the ascending mapped pages, written into `page_sets[slot]`.
-    /// `force` hands the identity list to the listed instantiation as well (`INK_PF_LISTED`).
-    pub(super) fn page_set(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize, force: bool) -> Option<(usize, u32)> {
-        let buf = self.page_sets.as_ref()?;
-        let pg = self.paged.borrow();
-        let p = pg.as_ref()?;
-        if !force && p.maps_range(seq, kind, lo, hi) { return None; }   // identity: the contiguous read
-        let pages = p.mapped_pages(seq, kind, lo, hi);
-        drop(pg);
-        if pages.is_empty() { return None; }
-        let stride = self.max_ctx.div_ceil(crate::paged::KV_BLK);
-        buf.write_range(slot * stride * 4, &pages);
-        Some((slot, pages.len() as u32))
+    /// otherwise the list of mapped pages (see `page_set_list`). `force` hands the identity list to the
+    /// listed instantiation as well (`INK_PF_LISTED`).
+    pub(super) fn page_set(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize, force: bool) -> Option<(u32, u32)> {
+        if !force && self.maps_range(seq, kind, lo, hi) { return None; }   // identity: the contiguous read
+        self.page_set_list(seq, kind, lo, hi, slot)
     }
     /// bytes of paged K/V held in memory (pools + the two page tables of each kind)
     pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
@@ -1443,14 +1462,15 @@ impl Engine {
         })
     }
 
-    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into
-    /// `sparse.sel_buf[sel_slot * max_pages]`. Assumes slot 2 (`A`) is already bound to the query
-    /// token's arena slice. `parity` selects the device page table. Returns the size of `sel`.
+    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into the page-set list of
+    /// `list_slot`. Assumes slot 2 (`A`) is already bound to the query token's arena slice. `parity`
+    /// selects the device page table. Returns `(sel_off, n_sel)`: the page offset into `page_sets` a
+    /// listed reader takes, and the number of selected pages.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
-        &self, e: &Enc, seq: usize, sel_slot: usize, slot_i: usize, total_pages: usize,
+        &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
         q_off: u32, qclip_w: u32, tau: f32, parity: usize,
-    ) -> usize {
+    ) -> (u32, usize) {
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_select_gpu without SparseState");
         let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
@@ -1480,7 +1500,7 @@ impl Engine {
         let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
         self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
         if st.key_by_pid { e.unbind(10); }
-        let sel_off = (sel_slot * st.max_pages) as u32;
+        let sel_off = (list_slot * self.list_stride()) as u32;
         let sa = QuestSelectArgs {
             total_pages: total_pages as u32,
             sink_pages: c0 as u32,
@@ -1492,11 +1512,11 @@ impl Engine {
             pad1: 0,
         };
         e.buf(&st.scores_buf, 0, 8);
-        e.buf(&st.sel_buf, 0, 9);
+        e.buf(self.page_sets.as_ref().expect("sparse selection without page sets"), 0, 9);
         self.go(e, C_ATTN, "k_select_sparse_pages_gpu", &sa, (1, 1, 1), 256);
         e.unbind(8);
         e.unbind(9);
-        c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1)
+        (sel_off, c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1))
     }
 
     /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` for `--kv-disk` fallback).
@@ -1515,8 +1535,9 @@ impl Engine {
     }
 
     /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K on CPU
-    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write sorted logical pages into `sel_buf`.
-    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
+    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write the sorted logical pages into
+    /// the page-set list of `list_slot`. Returns the selection (= the pages at that slot).
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
         let (cfg, n_slots, key_by_pid, c0, c1, pt_wrap) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
@@ -1576,7 +1597,10 @@ impl Engine {
                 cand_scores.push(mx);
             }
             let sel = crate::sparse::select_pages(total_pages, cfg, &cand_scores);
-            let dst = unsafe { std::slice::from_raw_parts_mut(st.sel_buf.dev_ptr() as *mut u32, sel.len()) };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((self.page_sets.as_ref().expect("page sets").dev_ptr() as *mut u32)
+                    .add(list_slot * self.list_stride()), sel.len())
+            };
             dst.copy_from_slice(&sel);
             sel
         };

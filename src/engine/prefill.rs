@@ -639,10 +639,9 @@ impl Engine {
     fn prefill_page_set(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize, slot: usize) -> Option<(u32, u32)> {
         let (lo, hi) = crate::paged::prefill_range_from(kind, p0, t, min_kpos);
         let lo = if kind == 0 { lo } else { 0 };
-        let (slot, n_pages) = self.page_set(seq, kind, lo, hi, slot, self.pf_listed.get())?;
-        let stride = self.max_ctx.div_ceil(crate::paged::KV_BLK);
-        // a tile's `sel` is a u32 offset into the bound buffer; `nkeys` bounds its key loop
-        Some(((slot * stride) as u32, n_pages * crate::paged::KV_BLK as u32))
+        // a tile's `sel` is a u32 page offset into the bound buffer; `nkeys` bounds its key loop
+        let (sel_off, n_pages) = self.page_set(seq, kind, lo, hi, slot, self.pf_listed.get())?;
+        Some((sel_off, n_pages * crate::paged::KV_BLK as u32))
     }
 
     pub(super) fn ensure_packed_meta(&self, n_u32: usize) {

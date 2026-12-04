@@ -86,7 +86,7 @@ static bool run_case(const Case & c) {
                 uint pos = c.pos0 + b;
                 uint fp = 0;
                 uint nk = pos + 1 - fp;                   // per token (the span-wide count only for the last one)
-                ba.tok[b] = AttnTok{pos, nk, fp, c.kps, (nk + c.kps - 1) / c.kps, 0, 1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f)), (1u << 8)};
+                ba.tok[b] = AttnTok{pos, nk, fp, c.kps, (nk + c.kps - 1) / c.kps, 0, 1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f)), (1u << 8), 0, b};
             }
             void * ba_d = dev_alloc(sizeof ba);
             hipMemcpy(ba_d, &ba, sizeof ba, hipMemcpyHostToDevice);
