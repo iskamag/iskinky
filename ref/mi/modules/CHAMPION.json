@@ -1,0 +1,46 @@
+{
+ "file": "champion_neuralese_a013.q2",
+ "sha256": "b273967a7a85d695c7e293bbd736f53835c8a7e24a11c05f84575223fe3fe2d6",
+ "what": "neuralese bias, 24 loop executions (18-41), alpha 0.13 raw; no weight edits, no affect biases",
+ "provenance": "tools/mi/levers.py neuralese --alpha 0.13 --out target/mi/levers/l8_a0.13.q2",
+ "dose": {
+  "mean_pct_of_res_norm": 2.12,
+  "range_pct": [
+   1.09,
+   5.06
+  ]
+ },
+ "measurements": {
+  "counting_battery": {
+   "cells": 6,
+   "right": 6,
+   "items": {
+    "triples sum40 25|abc (11)": "2/2",
+    "triples sum36 25|abc (15)": "2/2",
+    "pairs a+b=120 50|ab (5)": "2/2"
+   },
+   "median_tokens": 2574
+  },
+  "codebench": {
+   "passed": 11,
+   "of": 12,
+   "failing": [
+    "code_toposort"
+   ]
+  },
+  "base_reference": {
+   "counting_right": "3/6",
+   "counting_median_tokens": 5816,
+   "codebench": "11/12"
+  },
+  "code_kl": "NOT MEASURED: `inkling kld` did not finish (15+ min for 8192 tokens) and was killed to free the shared GPU; this is the discipline item still missing"
+ },
+ "dose_response": {
+  "1.47pct": "4/6",
+  "2.12pct": "6/6",
+  "2.61pct": "4/6",
+  "5.71pct": "1/6",
+  "note": "same 3-item battery, 2 seeds per item; the shipped champion's neuralese sits at ~6% of res_norm, past this peak"
+ },
+ "caveat": "2 seeds per item, 3 items, temp 1, single codebench sample"
+}
