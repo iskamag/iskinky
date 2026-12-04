@@ -306,6 +306,22 @@ impl Engine {
         let raw = p.full.buf.read_range::<u8>((slot_i * p.full.n_pages + pid as usize) * pb, pb);
         out.copy_from_slice(&raw);
     }
+    /// The K/V storage layout this engine produces. Every persisted or cross-device K/V blob carries
+    /// enough of it to be refused on mismatch; [`KvFormat::check`] is the single predicate used by
+    /// `.ikv`, the disk cache and CPU promotion, so the checks cannot drift apart.
+    pub fn kv_format(&self) -> KvFormat {
+        let (n_swa, n_full) = self.paged_slots();
+        KvFormat {
+            kvb: self.kvb,
+            kv4: self.kv4,
+            n_full_slots: n_full,
+            n_swa_slots: n_swa,
+            full_page_bytes: self.kind_page_bytes(1),
+            swa_page_bytes: self.kind_page_bytes(0),
+            cs_bytes: CS_SEQ * 4,
+            fingerprint: self.model_fingerprint(),
+        }
+    }
     /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` on full).
     pub fn kind_page_bytes(&self, kind: usize) -> usize {
         if kind == 1 && self.kv4 {
@@ -1911,4 +1927,62 @@ impl Engine {
     }
 
 
+}
+
+
+/// The K/V storage layout an engine produces. A blob that does not match must be refused, never
+/// reinterpreted. `fingerprint` covers weights, quantisation, `.qualia`, rope and geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvFormat {
+    /// bytes per K/V element: 2 fp16, 1 kv8
+    pub kvb: usize,
+    /// full-attention pages are WHT-KV4
+    pub kv4: bool,
+    pub n_full_slots: usize,
+    /// 0 when the blob does not record a seam (e.g. a v1 `.ikv`)
+    pub n_swa_slots: usize,
+    pub full_page_bytes: usize,
+    /// 0 when the blob does not record a seam
+    pub swa_page_bytes: usize,
+    /// 0 when the blob does not record a seam
+    pub cs_bytes: usize,
+    pub fingerprint: u64,
+}
+
+impl KvFormat {
+    pub fn label(&self) -> &'static str {
+        if self.kv4 { "kv4" } else if self.kvb == 1 { "kv8" } else { "fp16" }
+    }
+
+    /// Refuse a blob that came from a different layout, model or cartridge. Optional fields (`0`)
+    /// are skipped so a v1 `.ikv` without a seam still validates; the fingerprint already covers
+    /// vocab/rope/geometry.
+    pub fn check(&self, want: &KvFormat) -> Result<(), String> {
+        if self.kvb != want.kvb || self.kv4 != want.kv4 {
+            return Err(format!(
+                "KV mode mismatch: blob is {} ({} B/elt), engine is {} ({} B/elt)",
+                self.label(), self.kvb, want.label(), want.kvb));
+        }
+        if self.full_page_bytes != want.full_page_bytes
+            || (self.swa_page_bytes != 0 && self.swa_page_bytes != want.swa_page_bytes)
+        {
+            return Err(format!(
+                "KV page geometry mismatch: blob {}B full / {}B SWA, engine {}B / {}B",
+                self.full_page_bytes, self.swa_page_bytes, want.full_page_bytes, want.swa_page_bytes));
+        }
+        if self.n_full_slots != want.n_full_slots
+            || (self.n_swa_slots != 0 && self.n_swa_slots != want.n_swa_slots)
+        {
+            return Err(format!(
+                "KV slot count mismatch: blob {} full / {} SWA, engine {} / {}",
+                self.n_full_slots, self.n_swa_slots, want.n_full_slots, want.n_swa_slots));
+        }
+        if self.cs_bytes != 0 && self.cs_bytes != want.cs_bytes {
+            return Err(format!("KV conv-seam width mismatch: blob {} B, engine {} B", self.cs_bytes, want.cs_bytes));
+        }
+        if self.fingerprint != want.fingerprint {
+            return Err("K/V blob was produced by a different model or .qualia cartridge".into());
+        }
+        Ok(())
+    }
 }

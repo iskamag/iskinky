@@ -268,47 +268,31 @@ pub struct IkvCartridge {
 }
 
 impl IkvCartridge {
-    /// Validate that this cartridge matches the loaded `Engine` (model fingerprint + KV encoding,
-    /// including SWA & conv-state geometry when a trailing seam is present).
+    /// Validate that this cartridge matches the loaded `Engine` (layout + model fingerprint),
+    /// including SWA & conv-state geometry when a trailing seam is present. The layout predicate is
+    /// [`crate::engine::KvFormat::check`], shared with the disk cache and CPU promotion.
     pub fn validate_for_engine(&self, eng: &Engine) -> Result<(), String> {
-        let want_mode = IkvMode::from_engine(eng);
-        if self.header.mode != want_mode {
-            return Err(format!(
-                "ikv mode mismatch: cartridge is {:?}, engine is {:?}",
-                self.header.mode, want_mode
-            ));
-        }
-        let (n_swa, n_full) = eng.paged_slot_counts();
-        let pb = eng.kind_page_bytes(1);
-        if self.header.n_full as usize != n_full || self.header.page_bytes as usize != pb {
-            return Err(format!(
-                "ikv geometry mismatch: cartridge {}x{} B vs engine {}x{} B",
-                self.header.n_full, self.header.page_bytes, n_full, pb
-            ));
-        }
+        let (kvb, kv4) = match self.header.mode {
+            IkvMode::Fp16 => (2, false),
+            IkvMode::Kv8 => (1, false),
+            IkvMode::Kv4 => (1, true),
+        };
+        let blob = crate::engine::KvFormat {
+            kvb,
+            kv4,
+            n_full_slots: self.header.n_full as usize,
+            n_swa_slots: self.header.n_swa_slots as usize,
+            full_page_bytes: self.header.page_bytes as usize,
+            swa_page_bytes: self.header.swa_page_bytes as usize,
+            cs_bytes: self.header.cs_bytes as usize,
+            fingerprint: self.header.model_fp,
+        };
+        blob.check(&eng.kv_format()).map_err(|e| format!("ikv: {e}"))?;
         if let Some(seam) = &self.seam {
-            let swa_pb = eng.kind_page_bytes(0);
             let want_cs = CS_SEQ * 4;
-            if self.header.n_swa_slots as usize != n_swa
-                || self.header.swa_page_bytes as usize != swa_pb
-                || self.header.cs_bytes as usize != want_cs
-            {
-                return Err(format!(
-                    "ikv SWA seam geometry mismatch: cartridge {}x{} B + {} B cs vs engine {}x{} B + {} B cs",
-                    self.header.n_swa_slots, self.header.swa_page_bytes, self.header.cs_bytes,
-                    n_swa, swa_pb, want_cs
-                ));
-            }
             if seam.swa_pages.len() != self.header.n_swa_pages as usize || seam.cs_seam.len() != want_cs {
                 return Err("ikv SWA seam payload length mismatch".into());
             }
-        }
-        let fp = engine_fingerprint(eng);
-        if self.header.model_fp != fp {
-            return Err(format!(
-                "ikv model fingerprint mismatch: cartridge 0x{:016x} vs engine 0x{:016x}",
-                self.header.model_fp, fp
-            ));
         }
         Ok(())
     }

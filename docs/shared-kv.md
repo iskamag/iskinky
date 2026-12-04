@@ -1,8 +1,9 @@
 # Shared K/V: one protocol
 
-Status: `src/shared_kv.rs` implements spans, mounts, publishing, context edits and refcount lifetime;
-serving and the swarm use it. Splice/unplace, demotion and persistence are specified here, not
-implemented — §3 marks each operation, §10 lists the rest.
+Status: `src/serve/cache.rs` (`ChunkCache`) is the one store: cache entries and published spans share
+one entry map, one page key and one span index; `src/shared_kv.rs` is its mount/lease API (`SharedKv`
+is an alias). Serving, `.ikv` and the swarm use it. Demotion of a *leased* span and persistence are
+specified here, not implemented — §3 marks each operation, §10 lists the rest.
 
 ## 1. Law
 
@@ -15,14 +16,21 @@ produced. They do not differ in how a stream consumes them.
 
 ## 2. Objects
 
-**The store is a content-addressed map.** Key: the content of a page-aligned K/V range. Value: the
-pages holding it, plus an optional seam. Nothing about position is stored in an entry. Implemented as
-`SharedKv::content_key(lineage, tokens, kind)`: publishing the same key twice returns the same entry
-and adds no pages, so identity is content and the id is a handle.
+**The store is a content-addressed map.** Key: the pages of a page-aligned K/V range. Value: those
+pages, plus an optional seam. Nothing about position is stored in an entry. Implemented as
+`SharedKv::by_pages`: publishing the same live pages twice returns the same entry and adds no pages,
+so identity is content and the id is a handle.
 
-- The key is a hash over the run that produced the range: the parent chain and the tokens. A row is a
-  function of the whole prefix that produced it, so the tokens alone do not identify it. A token-keyed
-  lookup is sound only where it implies the same chain — which is what a prefix match is.
+- The key is the full-attention pid list. A page with `refs > 1` is never written in place (a write
+  copies on write), so while it is shared its bytes are immutable and its pid *is* its content name.
+  Two streams that computed the same tokens into different pages are different entries — a false
+  negative for dedup, never aliasing. The token vector is an index (prefix/span lookup), not identity,
+  and there is no publication-chain id: a "lineage" would name how an entry was produced, not what it
+  contains.
+- A reader can also carry the **context digest** (the causal input that produced the pages) as a
+  lookup hint: equal to its own prefix means it would have computed exactly these pages. A different
+  context mounting the same pages is not an approximation — it reads exact K/V from another producer,
+  which is what the swarm does.
 - The value is pages plus, optionally, a **seam**: the sliding-window tail (at most `EXT` = 1024
   tokens) and the 3-tap conv state after the last token. Storage (VRAM, host RAM, disk) is a tier of
   the value, not a kind of entry. Several streams can map the same pages; the page allocator counts
@@ -187,13 +195,13 @@ different start-of-stream convention, a non-token input (vision), a sequence lon
 
 ## 10. What is not generalized yet
 
-1. Contexts are always prepended (`at = 0`). `mount` takes any page-aligned `at`; the serving path
-   does not use it.
-2. There are still two tables. `SharedKv` is now content-addressed (key = hash of lineage, tokens and
-   kind; publishing the same content returns the same entry and adds no pages), but it has no span
-   index, so it cannot answer "which entry is a prefix of this prompt". `ChunkCache` still owns that
-   index and is keyed by tokens, which is sound only for prefix matches. Merging them into one map
-   with both a content key and a span index is the remaining work.
+1. Placements reach the serving path (`KvNative::kv_serve` walks the page table, mounting spans and
+   writing gaps at arbitrary offsets), but the HTTP/OpenAI surface still takes a prompt; the
+   KV-native request shape is in-process only.
+2. One store: `ChunkCache` keys by pages (`by_pages` over the full-attention pid list + lane) and
+   indexes by tokens (`head`/`anchor`/`exact`), so the same map answers both "is this the same
+   content" and "which span is a prefix of this prompt". `SharedKv` is an alias with the mount/lease
+   API.
 3. The seam is captured per span, not per frontier policy (see §4).
 4. `splice`/`unplace` do not exist as endpoints. Context edits exist at two levels: `SharedKv::edit`
    produces a new context from an edited one (measured: 1280/1408 tokens reused, recomputed rows

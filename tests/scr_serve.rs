@@ -65,7 +65,7 @@ fn edited_context_reuses_its_surviving_suffix() {
     let id_b = srv.admit(ServeReq::greedy(p_b.clone(), 8, None)).expect("admit B");
     let out_b = srv.run().into_iter().find(|o| o.id == id_b).expect("B outcome");
     let st = srv.stats();
-    let cached = st.cached_prefix_tokens - before.cached_prefix_tokens;
+    let cached = st.cached_tokens - before.cached_tokens;
     let replayed = st.scr_replayed_tokens - before.scr_replayed_tokens;
     println!("[scr_serve] edit: prompt {} tok, reused {cached}, replayed {replayed} (conv seam + window), edits {}",
              p_b.len(), st.scr_edits - before.scr_edits);
@@ -144,7 +144,7 @@ fn repair_width_sweep() {
         let ib = srv.admit(ServeReq::greedy(pb.clone(), 8, None)).expect("edit admit");
         let out = srv.run().into_iter().find(|o| o.id == ib).expect("edit outcome");
         let st = srv.stats();
-        let reused = st.cached_prefix_tokens - before.cached_prefix_tokens;
+        let reused = st.cached_tokens - before.cached_tokens;
         let replayed = st.scr_replayed_tokens - before.scr_replayed_tokens;
         let agree = out.tokens.iter().zip(&base[i]).take_while(|(a, b)| a == b).count();
         println!("[scr_serve] {edit:4} {w:4} {reused:6} {replayed:8}  {agree}/{}", out.tokens.len());

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::shared_kv::{self, Aperture, KvStats, Mount, SharedKv};
+use crate::shared_kv::{self, Aperture, KvStats, Mount};
 use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
 use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_MAX_NT};
 use crate::ikv::{IkvCartridge, IkvHeader};
@@ -96,7 +96,7 @@ pub(super) struct ActiveSeq {
     /// Tokens already committed in KV/CS for this sequence.
     pub(super) n_past: usize,
     /// Tokens reused from PrefixCache (never recomputed).
-    pub(super) cached_prefix_tokens: usize,
+    pub(super) cached_tokens: usize,
     /// True if `n_past` sits mid-page on a shared page (will COW on next write).
     pub(super) needs_cow_tail: bool,
     /// Generated tokens so far.
@@ -146,7 +146,7 @@ pub(super) struct CpuOffloadWorker {
     pub(super) sample: BatchSample,
     pub(super) seed: u64,
     pub(super) eos: Option<u32>,
-    pub(super) cached_prefix_tokens: usize,
+    pub(super) cached_tokens: usize,
     pub(super) prev_output: Vec<u32>,
     pub(super) cache_keys: Option<Vec<u32>>,
     pub(super) stop: Arc<AtomicBool>,
@@ -163,7 +163,7 @@ pub(super) struct ParkedCpuStream {
     pub(super) sample: BatchSample,
     pub(super) seed: u64,
     pub(super) eos: Option<u32>,
-    pub(super) cached_prefix_tokens: usize,
+    pub(super) cached_tokens: usize,
     pub(super) output: Vec<u32>,
     pub(super) thinking_budget: Option<ThinkingBudgetState>,
     pub(super) cache_keys: Option<Vec<u32>>,
@@ -190,8 +190,9 @@ pub struct PagedBatchEngine<'a> {
     pub(super) prefix_sharing: bool,
     pub(super) chunk_reuse: bool,
     pub(super) chunk_swa_replay: usize,
-    /// reuse spans whose rows were computed under a different prefix (an injection: a peer span or a
-    /// cartridge). Off by default: the rows are not what this prompt would have computed.
+    /// reuse spans whose rows were computed under a different prefix (a peer span or a cartridge).
+    /// A reuse policy, not an authorization check: off by default so a prompt does not silently
+    /// compose foreign rows; the swarm sets it deliberately.
     pub(super) span_inject: bool,
     pub(super) cpu_offload: bool,
     pub(super) prefill_demote_thresh: usize,
@@ -208,9 +209,10 @@ pub struct PagedBatchEngine<'a> {
     pub(super) queue: VecDeque<QueuedReq>,
     pub(super) active: Vec<ActiveSeq>,
     pub(super) done: BTreeMap<u64, SeqOutcome>,
+    /// Requests the scheduler retired with an error (`SeqState::Failed`), keyed by id. Kept apart
+    /// from `done` so every existing completion path is unchanged; the server turns it into a 503.
+    pub(super) fail_reason: BTreeMap<u64, String>,
     pub(super) stats: ServeStats,
-    /// published shared contexts; their pages stay pinned until `release`/`expire`
-    pub(super) shared: SharedKv,
     /// SCR (suffix cache reuse): reuse the surviving suffix of an edited context
     pub(super) scr: Option<crate::scr::ScrConfig>,
 }
@@ -271,8 +273,8 @@ impl<'a> PagedBatchEngine<'a> {
             queue: VecDeque::new(),
             active: Vec::new(),
             done: BTreeMap::new(),
+            fail_reason: BTreeMap::new(),
             stats: ServeStats::default(),
-            shared: SharedKv::new(),
             scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig {
                 // Placement and relocation are page-granular: the seam can land anywhere inside a
                 // 32-token page, so repair the rest of that page plus the next one (2 pages).
@@ -503,7 +505,7 @@ impl<'a> PagedBatchEngine<'a> {
         }
         if !req.contexts.is_empty() {
             let pairs: Vec<(shared_kv::CtxId, usize)> = req.contexts.iter().map(|c| (c.id, c.gain)).collect();
-            let mut pre = shared_kv::mount_tokens(&self.shared, &pairs).map_err(|e| e.to_string())?;
+            let mut pre = shared_kv::mount_tokens(&self.chunk_cache, &pairs).map_err(|e| e.to_string())?;
             if pre.len() + req.prompt.len() + 2 >= self.eng.max_ctx {
                 return Err(format!("contexts ({} tok) + prompt ({}) exceeds max_ctx {}",
                                    pre.len(), req.prompt.len(), self.eng.max_ctx));
@@ -534,7 +536,7 @@ impl<'a> PagedBatchEngine<'a> {
             let q = self.queue.remove(pos).unwrap();
             self.done.insert(id, SeqOutcome {
                 id, state: SeqState::Cancelled, tokens: Vec::new(),
-                prompt_tokens: q.req.prompt.len(), cached_prefix_tokens: 0,
+                prompt_tokens: q.req.prompt.len(), cached_tokens: 0,
             });
             self.stats.cancelled += 1;
             return true;
@@ -552,7 +554,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.free_slots.push_back(a.slot);
             self.done.insert(id, SeqOutcome {
                 id, state: SeqState::Cancelled, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.cancelled += 1;
             return true;
@@ -568,7 +570,7 @@ impl<'a> PagedBatchEngine<'a> {
             }
             self.done.insert(id, SeqOutcome {
                 id, state: SeqState::Cancelled, tokens,
-                prompt_tokens: cw.prompt.len(), cached_prefix_tokens: cw.cached_prefix_tokens,
+                prompt_tokens: cw.prompt.len(), cached_tokens: cw.cached_tokens,
             });
             self.stats.cancelled += 1;
             return true;
@@ -577,7 +579,7 @@ impl<'a> PagedBatchEngine<'a> {
             let p = self.pending_promote.take().unwrap();
             self.done.insert(id, SeqOutcome {
                 id, state: SeqState::Cancelled, tokens: p.output,
-                prompt_tokens: p.prompt.len(), cached_prefix_tokens: p.cached_prefix_tokens,
+                prompt_tokens: p.prompt.len(), cached_tokens: p.cached_tokens,
             });
             self.stats.cancelled += 1;
             return true;
@@ -615,19 +617,19 @@ impl<'a> PagedBatchEngine<'a> {
             Some(p) => p,
             None => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {mode}")); }
         };
-        let res = self.shared.publish(self.eng, slot, t, 0, t.len(), 0, sender, summary, ttl, pm, true)
+        let res = self.chunk_cache.publish(self.eng, slot, t, 0, t.len(), sender, summary, ttl, pm, true)
             .map_err(|e| e.to_string());
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
         let id = res?;
-        let text = self.shared.get(id).map(|e| e.notice()).unwrap_or_default();
+        let text = self.chunk_cache.get(id).map(|e| e.notice()).unwrap_or_default();
         Ok((id, text))
     }
 
     /// Token length of everything the request mounts (its contexts' own tokens, `gain` copies).
     fn mounted_len(&self, ctxs: &[crate::serve::CtxAttach]) -> usize {
         let mut n = 0;
-        for c in ctxs { if let Some(e) = self.shared.get(c.id) { n += e.tokens.len() * c.gain; } }
+        for c in ctxs { if let Some(e) = self.chunk_cache.get(c.id) { n += e.tokens.len() * c.gain; } }
         n
     }
 
@@ -671,7 +673,7 @@ impl<'a> PagedBatchEngine<'a> {
         let n_past = new_len;
         // the prompt is charged once; the replay work SCR must do (conv seam + SWA window) is a
         // separate counter, so `cached ⊆ prompt` stays true
-        self.stats.cached_prefix_tokens += st.plan.reused_tokens;
+        self.stats.cached_tokens += st.plan.reused_tokens;
         self.stats.prompt_tokens += new_len;
         self.stats.scr_edits += 1;
         self.stats.scr_replayed_tokens += st.prefilled_tokens;
@@ -686,7 +688,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: req.seed,
             eos: req.eos,
             n_past,
-            cached_prefix_tokens: st.plan.reused_tokens,
+            cached_tokens: st.plan.reused_tokens,
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
@@ -709,7 +711,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(seq.id);
             self.done.insert(seq.id, SeqOutcome {
                 id: seq.id, state: SeqState::Done, tokens: seq.output,
-                prompt_tokens: seq.prompt.len(), cached_prefix_tokens: seq.cached_prefix_tokens,
+                prompt_tokens: seq.prompt.len(), cached_tokens: seq.cached_tokens,
             });
             self.stats.completed += 1;
         } else {
@@ -723,10 +725,10 @@ impl<'a> PagedBatchEngine<'a> {
     fn context_demand(&self, ctxs: &[crate::serve::CtxAttach]) -> (usize, usize) {
         let (mut swa, mut full) = (0usize, 0usize);
         for c in ctxs {
-            if let Some(e) = self.shared.get(c.id) {
-                let np = e.full.len();
+            if let Some(e) = self.chunk_cache.get(c.id) {
+                let np = e.full().len();
                 full += np * c.gain;
-                swa += (np * c.gain).min(crate::paged::SWA_PAGES - 1).min(e.swa.len());
+                swa += (np * c.gain).min(crate::paged::SWA_PAGES - 1).min(e.swa().len());
             }
         }
         (swa, full)
@@ -755,7 +757,7 @@ impl<'a> PagedBatchEngine<'a> {
         let mut mounts = Vec::with_capacity(ctxs.len());
         let mut at = 0usize;
         for c in &ctxs {
-            let m = match self.shared.attach(self.eng, slot, c.id, at, c.gain, Aperture::Near) {
+            let m = match self.chunk_cache.attach(self.eng, slot, c.id, at, c.gain, Aperture::Near) {
                 Ok(m) => m,
                 Err(e) => return self.retire_unmountable(q, slot, mounts, e.to_string(), ev),
             };
@@ -771,7 +773,7 @@ impl<'a> PagedBatchEngine<'a> {
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         // the context supplied these tokens: they are read from shared pages, never prefilled
         self.stats.prompt_tokens += bus_len;
-        self.stats.cached_prefix_tokens += bus_len;
+        self.stats.cached_tokens += bus_len;
         self.stats.prefix_hits += 1;
         self.active.push(ActiveSeq {
             id: q.id,
@@ -783,7 +785,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: q.req.seed,
             eos: q.req.eos,
             n_past: bus_len,
-            cached_prefix_tokens: bus_len,
+            cached_tokens: bus_len,
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
@@ -799,26 +801,22 @@ impl<'a> PagedBatchEngine<'a> {
 
     /// Undo a partial mount, free the slot and cancel the request with its reason.
     fn retire_unmountable(&mut self, q: QueuedReq, slot: usize, mounts: Vec<Mount>, why: String, ev: &mut StepEvent) {
-        for m in &mounts { self.shared.detach(self.eng, m); }
-        eprintln!("[inkling serve-paged] context mount failed for request {}: {why}", q.id);
+        for m in &mounts { self.chunk_cache.detach(self.eng, m); }
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
-        self.stats.rejected += 1;
-        self.done.insert(q.id, SeqOutcome {
-            id: q.id, state: SeqState::Cancelled, tokens: Vec::new(),
-            prompt_tokens: q.req.prompt.len(), cached_prefix_tokens: 0,
-        });
-        ev.finished.push(q.id);
+        let reason = format!("context mount failed: {why}");
+        let prompt_tokens = q.req.prompt.len();
+        self.fail_seq(q.id, prompt_tokens, reason, ev);
     }
 
     fn detach_bus(&mut self, a: &ActiveSeq) {
-        for m in &a.mounts { self.shared.detach(self.eng, m); }
+        for m in &a.mounts { self.chunk_cache.detach(self.eng, m); }
     }
 
-    pub fn peer_stats(&mut self) -> KvStats { self.shared.stats() }
-    pub fn shared_list(&self) -> Vec<shared_kv::CtxInfo> { self.shared.list() }
+    pub fn peer_stats(&mut self) -> KvStats { self.chunk_cache.kv_stats() }
+    pub fn shared_list(&self) -> Vec<shared_kv::CtxInfo> { self.chunk_cache.list() }
     pub fn release_peer(&mut self, id: shared_kv::CtxId) -> Result<(), String> {
-        self.shared.release(self.eng, id).map_err(|e| e.to_string())
+        self.chunk_cache.release(self.eng, id).map_err(|e| e.to_string())
     }
 
     /// Explicitly prefill and pin an exact prefix into the `ChunkCache` (asserts `rope_dim == 0`).
@@ -908,6 +906,24 @@ impl<'a> PagedBatchEngine<'a> {
 
     pub fn take_done(&mut self, id: u64) -> Option<SeqOutcome> {
         self.done.remove(&id)
+    }
+
+    /// The reason a request was retired with an error, if it was. Read alongside `take_done`.
+    pub fn take_fail(&mut self, id: u64) -> Option<String> {
+        self.fail_reason.remove(&id)
+    }
+
+    /// Retire a request the scheduler cannot serve with an explicit error instead of an empty
+    /// completion. `ev` must be the step's event so the server drains it and reports the failure.
+    pub(super) fn fail_seq(&mut self, id: u64, prompt_tokens: usize, reason: String, ev: &mut StepEvent) {
+        eprintln!("[inkling serve-paged] request {id} failed: {reason}");
+        self.fail_reason.insert(id, reason);
+        self.done.insert(id, SeqOutcome {
+            id, state: SeqState::Failed, tokens: Vec::new(),
+            prompt_tokens, cached_tokens: 0,
+        });
+        self.stats.rejected += 1;
+        ev.finished.push(id);
     }
 
     /// Pending prefill tokens across active prefilling sequences (capped at one chunk).
@@ -1019,7 +1035,7 @@ impl<'a> PagedBatchEngine<'a> {
             sample: a.sample,
             seed: a.seed,
             eos: a.eos,
-            cached_prefix_tokens: a.cached_prefix_tokens,
+            cached_tokens: a.cached_tokens,
             prev_output: a.output,
             cache_keys: a.cache_keys,
             stop,
@@ -1063,7 +1079,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: p.seed,
             eos: p.eos,
             n_past: p.state.n_pos,
-            cached_prefix_tokens: p.cached_prefix_tokens,
+            cached_tokens: p.cached_tokens,
             needs_cow_tail: false,
             output: p.output,
             cache_split_at: None,
@@ -1084,7 +1100,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(a.id);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.completed += 1;
         }
@@ -1147,7 +1163,7 @@ impl<'a> PagedBatchEngine<'a> {
                 state: SeqState::Done,
                 tokens: output,
                 prompt_tokens: cw.prompt.len(),
-                cached_prefix_tokens: cw.cached_prefix_tokens,
+                cached_tokens: cw.cached_tokens,
             });
             self.stats.completed += 1;
             return;
@@ -1160,7 +1176,7 @@ impl<'a> PagedBatchEngine<'a> {
             sample: cw.sample,
             seed: cw.seed,
             eos: cw.eos,
-            cached_prefix_tokens: cw.cached_prefix_tokens,
+            cached_tokens: cw.cached_tokens,
             output,
             thinking_budget: tb,
             cache_keys: cw.cache_keys,
@@ -1226,7 +1242,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(a.id);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.completed += 1;
         }
@@ -1246,8 +1262,8 @@ impl<'a> PagedBatchEngine<'a> {
     ///    single-stream fast path at `B == 1`, batched `step_batch_seqs` at `B >= 2`).
     pub fn step(&mut self) -> StepEvent {
         // logical clock: TTLs are counted in scheduler steps, and only unattached contexts expire
-        let now = self.shared.tick();
-        self.shared.expire(self.eng, now);
+        let now = self.chunk_cache.tick();
+        self.chunk_cache.expire(self.eng, now);
         let mut admit_ev = StepEvent::default();
         if self.inflight_b1.is_some()
             && (!self.queue.is_empty() || self.active.len() != 1 || self.cpu_worker.is_some() || self.pending_promote.is_some())
@@ -1453,18 +1469,63 @@ impl<'a> PagedBatchEngine<'a> {
             let capture_cow = self.prefix_sharing
                 && head.req.prompt.len() >= KV_BLK
                 && head.req.prompt.len() % KV_BLK != 0;
+            let cow = usize::from(cow_tail || capture_cow);
+            let prompt_len = head.req.prompt.len();
+            let (out_swa, out_full) = {
+                let (p_swa, p_full) = seq_page_demand(prompt_len);
+                let (t_swa, t_full) = seq_page_demand(prompt_len + head.req.max_new);
+                (t_swa.saturating_sub(p_swa), t_full.saturating_sub(p_full))
+            };
+            // The placement law: charge the pages this request will *write*. A cached prefix and a
+            // mounted context are refcounts, not allocations. Stitched spans still use the
+            // conservative whole-footprint estimate (they are the one path not yet placement-shaped).
+            let need = if !spans.is_empty() || cm.is_some() {
+                let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
+                crate::kv_native::Demand {
+                    swa: swa_d.saturating_sub(shared_swa) + cow
+                        + AdmissionTracker::prefill_swa_extra(prompt_len.saturating_sub(p0), self.eng.chunk),
+                    full: full_d.saturating_sub(shared_full) + cow,
+                }
+            } else {
+                let mut parts: Vec<crate::kv_native::Part> = Vec::new();
+                let mut supplied = 0usize;
+                if let Some((_, id, _)) = pm_any {
+                    parts.push(crate::kv_native::Part::Span { id, gain: 1 });
+                    supplied = self.chunk_cache.get(id).map_or(0, |e| e.tokens.len());
+                } else if let Some(ref nm) = cm {
+                    for id in &nm.chunk_ids {
+                        parts.push(crate::kv_native::Part::Span { id: *id, gain: 1 });
+                    }
+                    supplied = nm.replay_start;
+                } else if has_ctx {
+                    for c in &head.req.contexts {
+                        parts.push(crate::kv_native::Part::Span { id: c.id, gain: c.gain });
+                        supplied += self.chunk_cache.get(c.id).map_or(0, |e| e.tokens.len()) * c.gain;
+                    }
+                }
+                supplied = supplied.min(prompt_len);
+                if supplied < prompt_len {
+                    parts.push(crate::kv_native::Part::Written(head.req.prompt[supplied..].to_vec()));
+                }
+                let placement = crate::kv_native::Placement { parts };
+                let base = placement.resolve(&self.chunk_cache).ok().map(|r| r.demand(&self.chunk_cache, self.eng.chunk));
+                match base {
+                    Some(d) => crate::kv_native::Demand {
+                        swa: d.swa + out_swa + cow,
+                        full: d.full + out_full + cow,
+                    },
+                    None => {
+                        let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
+                        crate::kv_native::Demand {
+                            swa: swa_d.saturating_sub(shared_swa) + cow,
+                            full: full_d.saturating_sub(shared_full) + cow,
+                        }
+                    }
+                }
+            };
             if free_swa >= extra_swa
                 && free_full >= extra_full
-                && self.tracker.can_admit(
-                    &demands,
-                    free_swa - extra_swa,
-                    free_full - extra_full,
-                    head.req.prompt.len(),
-                    head.req.max_new,
-                    shared_swa,
-                    shared_full,
-                    cow_tail || capture_cow,
-                )
+                && self.tracker.can_admit(&demands, free_swa - extra_swa, free_full - extra_full, need)
             {
                 return true;
             }
@@ -1505,17 +1566,11 @@ impl<'a> PagedBatchEngine<'a> {
                 // inadmissible on this pool — retire it cleanly instead of spinning at 100% CPU.
                 if self.active.is_empty() && !self.queue.is_empty() {
                     let q = self.queue.pop_front().unwrap();
-                    let id = q.id;
+                    let reason = format!(
+                        "insufficient KV capacity: prompt {} + max_new {} needs more full pages than the pool can free",
+                        q.req.prompt.len(), q.req.max_new);
                     let prompt_tokens = q.req.prompt.len();
-                    self.done.insert(id, SeqOutcome {
-                        id,
-                        state: SeqState::Cancelled,
-                        tokens: Vec::new(),
-                        prompt_tokens,
-                        cached_prefix_tokens: 0,
-                    });
-                    self.stats.cancelled += 1;
-                    ev.finished.push(id);
+                    self.fail_seq(q.id, prompt_tokens, reason, ev);
                     continue;
                 }
                 break;
@@ -1610,7 +1665,7 @@ impl<'a> PagedBatchEngine<'a> {
                     seed: q.req.seed,
                     eos: q.req.eos,
                     n_past: 0,
-                    cached_prefix_tokens: 0,
+                    cached_tokens: 0,
                     needs_cow_tail: false,
                     output: Vec::new(),
                     cache_split_at: None,
@@ -1758,7 +1813,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.eng.restore_stream_cs(slot, &cs_seam);
             self.eng.sync_stream_tables(slot);
             self.stats.prefix_hits += 1;
-            self.stats.cached_prefix_tokens += plen;
+            self.stats.cached_tokens += plen;
             p0 = plen;
         }
 
@@ -2147,7 +2202,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.prompt_time += t0.elapsed();
         self.stats.chunk_hits += 1;
         self.stats.chunk_reused_tokens += total_stitched;
-        self.stats.cached_prefix_tokens += total_stitched;
+        self.stats.cached_tokens += total_stitched;
 
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         self.active.push(ActiveSeq {
@@ -2160,7 +2215,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: q.req.seed,
             eos: q.req.eos,
             n_past: cur,
-            cached_prefix_tokens: p0 + total_stitched,
+            cached_tokens: p0 + total_stitched,
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
@@ -2194,7 +2249,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.set_tokens_on(slot, 0, &q.req.prompt);
         self.stats.chunk_hits += 1;
         self.stats.chunk_reused_tokens += nm.replay_start;
-        self.stats.cached_prefix_tokens += nm.replay_start;
+        self.stats.cached_tokens += nm.replay_start;
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
         self.active.push(ActiveSeq {
             id: q.id,
@@ -2206,7 +2261,7 @@ impl<'a> PagedBatchEngine<'a> {
             seed: q.req.seed,
             eos: q.req.eos,
             n_past: nm.replay_start,
-            cached_prefix_tokens: nm.replay_start,
+            cached_tokens: nm.replay_start,
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
@@ -2255,7 +2310,7 @@ impl<'a> PagedBatchEngine<'a> {
         let pkeys = q.cache_keys.as_deref().unwrap_or(&q.req.prompt);
         self.eng.dspark_try_reattach(slot, &pkeys[..plen], exact);
         self.stats.prefix_hits += 1;
-        self.stats.cached_prefix_tokens += plen;
+        self.stats.cached_tokens += plen;
 
         let needs_cow = plen % KV_BLK != 0;
         if exact {
@@ -2284,7 +2339,7 @@ impl<'a> PagedBatchEngine<'a> {
                 seed: q.req.seed,
                 eos: q.req.eos,
                 n_past: plen,
-                cached_prefix_tokens: plen,
+                cached_tokens: plen,
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
@@ -2309,7 +2364,7 @@ impl<'a> PagedBatchEngine<'a> {
                 ev.finished.push(seq.id);
                 self.done.insert(seq.id, SeqOutcome {
                     id: seq.id, state: SeqState::Done, tokens: seq.output,
-                    prompt_tokens: seq.prompt.len(), cached_prefix_tokens: seq.cached_prefix_tokens,
+                    prompt_tokens: seq.prompt.len(), cached_tokens: seq.cached_tokens,
                 });
                 self.stats.completed += 1;
             } else {
@@ -2329,7 +2384,7 @@ impl<'a> PagedBatchEngine<'a> {
                 seed: q.req.seed,
                 eos: q.req.eos,
                 n_past: plen,
-                cached_prefix_tokens: plen,
+                cached_tokens: plen,
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
@@ -2634,7 +2689,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(a.id);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.completed += 1;
         }
@@ -2940,7 +2995,7 @@ impl<'a> PagedBatchEngine<'a> {
                             ev.finished.push(a.id);
                             self.done.insert(a.id, SeqOutcome {
                                 id: a.id, state: SeqState::Done, tokens: a.output,
-                                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
                             });
                             self.stats.completed += 1;
                         }
@@ -3078,7 +3133,7 @@ impl<'a> PagedBatchEngine<'a> {
                 ev.finished.push(a.id);
                 self.done.insert(a.id, SeqOutcome {
                     id: a.id, state: SeqState::Done, tokens: a.output,
-                    prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                    prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
                 });
                 self.stats.completed += 1;
             } else if let Some(ncb) = next_cb {
@@ -3168,7 +3223,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(a.id);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.completed += 1;
         }
@@ -3542,7 +3597,7 @@ impl<'a> PagedBatchEngine<'a> {
             ev.finished.push(a.id);
             self.done.insert(a.id, SeqOutcome {
                 id: a.id, state: SeqState::Done, tokens: a.output,
-                prompt_tokens: a.prompt.len(), cached_prefix_tokens: a.cached_prefix_tokens,
+                prompt_tokens: a.prompt.len(), cached_tokens: a.cached_tokens,
             });
             self.stats.completed += 1;
         }
@@ -3559,3 +3614,284 @@ impl<'a> PagedBatchEngine<'a> {
     }
 }
 
+
+// ---------------------------------------------------------------------------------------
+// KV-native surface: the placement algebra (`kv_native`) over the engine's span stores.
+
+impl crate::kv_native::SpanLookup for PagedBatchEngine<'_> {
+    fn span_len(&self, id: crate::kv_native::SpanId) -> Option<usize> {
+        self.chunk_cache.get(id).map(|e| e.len())
+    }
+    fn span_tokens(&self, id: crate::kv_native::SpanId) -> Option<&[u32]> {
+        self.chunk_cache.get(id).map(|e| e.tokens.as_slice())
+    }
+    fn span_lane(&self, id: crate::kv_native::SpanId) -> Option<crate::kv_native::Lane> {
+        use crate::kv_native::Lane;
+        self.chunk_cache.get(id).map(|e| match e.kind {
+            shared_kv::Publish::Share | shared_kv::Publish::Copy => Lane::Real,
+            shared_kv::Publish::Zero => Lane::Zero,
+            shared_kv::Publish::Header => Lane::Header,
+        })
+    }
+    fn span_pages(&self, id: crate::kv_native::SpanId) -> Option<usize> {
+        self.chunk_cache.get(id).map(|e| e.full().len())
+    }
+}
+
+impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
+    fn kv_publish(
+        &mut self,
+        stream: usize,
+        tokens: &[u32],
+        lane: crate::kv_native::Lane,
+        seam: bool,
+    ) -> Result<crate::kv_native::SpanId, crate::kv_native::ApiError> {
+        use crate::kv_native::{ApiError, Lane};
+        if tokens.is_empty() || tokens.len() % KV_BLK != 0 {
+            return Err(ApiError::Message(format!(
+                "publish: {} tokens is not a non-empty page-aligned range",
+                tokens.len()
+            )));
+        }
+        let kind = match lane {
+            Lane::Real => shared_kv::Publish::Share,
+            Lane::Zero => shared_kv::Publish::Zero,
+            Lane::Header => shared_kv::Publish::Header,
+        };
+        self.chunk_cache
+            .publish(self.eng, stream, tokens, 0, tokens.len(), "", "", 0, kind, seam)
+            .map_err(|e| ApiError::Message(e.to_string()))
+    }
+
+    fn kv_lookup_prefix(&self, tokens: &[u32]) -> Option<(crate::kv_native::SpanId, usize)> {
+        let cd_bits = self.eng.loop_cd.get().to_bits();
+        let cd_pass = self.eng.loop_cd_pass.get();
+        let seam = self.chunk_cache.find_prefix(tokens, cd_bits, cd_pass)
+            .and_then(|(id, _)| self.chunk_cache.get(id).map(|e| (id, e.tokens.len())));
+        let content = self.chunk_cache.find_content_prefix(tokens);
+        match (seam, content) {
+            (Some(a), Some(b)) => Some(if b.1 > a.1 { b } else { a }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
+    fn kv_resolve(
+        &self,
+        placement: &crate::kv_native::Placement,
+    ) -> Result<crate::kv_native::Resolved, crate::kv_native::ApiError> {
+        placement.resolve(self)
+    }
+
+    fn kv_demand(
+        &self,
+        placement: &crate::kv_native::Placement,
+    ) -> Result<crate::kv_native::Demand, crate::kv_native::ApiError> {
+        let resolved = placement.resolve(self)?;
+        Ok(resolved.demand(self, self.eng.chunk))
+    }
+
+    fn kv_serve(
+        &mut self,
+        placement: &crate::kv_native::Placement,
+        max_new: usize,
+        seed: u64,
+    ) -> Result<u64, crate::kv_native::ApiError> {
+        use crate::kv_native::{ApiError, Part};
+        let resolved = placement.resolve(self)?;
+        if resolved.gaps.is_empty() {
+            return Err(ApiError::Message(
+                "a placement needs at least one written page range to sample a first token".into(),
+            ));
+        }
+        if matches!(placement.parts.last(), Some(Part::Span { .. })) {
+            return Err(ApiError::Message(
+                "a placement must end with a written page range: the first token needs logits".into(),
+            ));
+        }
+        let max_new = max_new.max(1);
+
+        // Page budget: the written pages plus the generation's share of the final footprint. A
+        // mounted span is a refcount, so the pool must only hold what this stream *writes*.
+        let d = resolved.demand(self, self.eng.chunk);
+        let prompt_pages = resolved.len.div_ceil(KV_BLK);
+        let (final_swa, final_full) = crate::paged::seq_page_demand(resolved.len + max_new);
+        let prompt_swa = crate::paged::seq_page_demand(resolved.len).0;
+        let need_full = d.full + final_full.saturating_sub(prompt_pages);
+        let need_swa = d.swa + final_swa.saturating_sub(prompt_swa);
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().ok_or_else(|| ApiError::Message("placement needs paged K/V".into()))?;
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= need_swa && ff >= need_full {
+                break;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
+                return Err(ApiError::Message(format!(
+                    "insufficient KV capacity for the placement: needs {need_full} full + {need_swa} SWA pages, free {ff} + {fs}"
+                )));
+            }
+        }
+
+        let slot = self
+            .free_slots
+            .pop_front()
+            .ok_or_else(|| ApiError::Message("no free stream slot for the placement".into()))?;
+        self.eng.gpu.sync();
+        self.eng.reset_stream(slot);
+        let id = self.next_id;
+        self.next_id += 1;
+
+        // Walk the page table in logical order: shared pages are mapped (refcount), written pages
+        // are produced by the prefill. A written range between two spans is not a special case.
+        let mut mounts = Vec::new();
+        let mut flat: Vec<u32> = Vec::with_capacity(resolved.len);
+        let mut mounted_tokens = 0usize;
+        let mut at = 0usize;
+        let n_parts = placement.parts.len();
+        for (pi, part) in placement.parts.iter().enumerate() {
+            match part {
+                Part::Span { id: sid, gain } => {
+                    let m = match self.chunk_cache.attach(self.eng, slot, *sid, at, *gain, Aperture::Near) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            for m in &mounts { self.chunk_cache.detach(self.eng, m); }
+                            self.eng.reset_stream(slot);
+                            self.free_slots.push_back(slot);
+                            return Err(ApiError::Message(e.to_string()));
+                        }
+                    };
+                    if let Some(e) = self.chunk_cache.get(*sid) {
+                        for _ in 0..*gain { flat.extend_from_slice(&e.tokens); }
+                    }
+                    at = m.at + m.len;
+                    mounted_tokens += m.len;
+                    mounts.push(m);
+                }
+                Part::SpanRange { id: sid, from_page, pages, gain } => {
+                    let m = match self.chunk_cache.attach_range(self.eng, slot, *sid, *from_page, *pages, at, *gain, Aperture::Near) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            for m in &mounts { self.chunk_cache.detach(self.eng, m); }
+                            self.eng.reset_stream(slot);
+                            self.free_slots.push_back(slot);
+                            return Err(ApiError::Message(e.to_string()));
+                        }
+                    };
+                    if let Some(e) = self.chunk_cache.get(*sid) {
+                        let np = e.full().len();
+                        let n = if *pages == 0 { np.saturating_sub(*from_page) } else { *pages };
+                        let lo = (*from_page * KV_BLK).min(e.tokens.len());
+                        let hi = ((*from_page + n) * KV_BLK).min(e.tokens.len());
+                        for _ in 0..*gain { flat.extend_from_slice(&e.tokens[lo..hi]); }
+                    }
+                    at = m.at + m.len;
+                    mounted_tokens += m.len;
+                    mounts.push(m);
+                }
+                Part::Written(tokens) => {
+                    if tokens.is_empty() { continue; }
+                    self.eng.set_tokens_on(slot, at, tokens);
+                    self.eng.ensure_batch(tokens.len().min(self.eng.chunk));
+                    let end = at + tokens.len();
+                    let want_logits_at_end = pi + 1 == n_parts;
+                    let mut p0 = at;
+                    while p0 < end {
+                        let n = (end - p0).min(self.eng.chunk);
+                        let seg = PackedSeg {
+                            seq: slot,
+                            p0,
+                            len: n,
+                            want_logits: want_logits_at_end && p0 + n == end,
+                            sample: BatchSample::greedy(),
+                            swa_min_kpos: 0,
+                        };
+                        self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+                        if self.eng.dspark_enabled() {
+                            self.eng.dspark_inject_taps(slot, p0, n);
+                        }
+                        p0 += n;
+                    }
+                    flat.extend_from_slice(tokens);
+                    at = end;
+                }
+            }
+        }
+        self.eng.paged_finish_prefill_on(slot);
+        let first = self.eng.token_at_on(slot, at);
+
+        let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&flat, &[]);
+        let mut seq = ActiveSeq {
+            id,
+            slot,
+            state: SeqState::Decoding,
+            prompt: flat,
+            max_new,
+            sample: BatchSample::greedy(),
+            seed,
+            eos: None,
+            n_past: at,
+            cached_tokens: mounted_tokens,
+            needs_cow_tail: false,
+            output: vec![first],
+            cache_split_at: None,
+            swa_min_kpos: 0,
+            thinking_budget: None,
+            cache_keys: None,
+            sam,
+            ikv_state,
+            ikv_ml,
+            mounts,
+        };
+        seq.observe_sam(first, &self.ikv_sam);
+        self.stats.gen_tokens += 1;
+        if seq.output.len() >= max_new || seq.n_past + 1 >= self.eng.max_ctx {
+            for m in &seq.mounts { self.chunk_cache.detach(self.eng, m); }
+            self.eng.reset_stream(slot);
+            self.free_slots.push_back(slot);
+            self.done.insert(id, SeqOutcome {
+                id, state: SeqState::Done, tokens: seq.output,
+                prompt_tokens: seq.prompt.len(), cached_tokens: seq.cached_tokens,
+            });
+            self.stats.completed += 1;
+        } else {
+            self.active.push(seq);
+        }
+        Ok(id)
+    }
+
+    fn kv_tier(&self, id: crate::kv_native::SpanId) -> Option<crate::kv_native::Tier> {
+        self.chunk_cache.get(id).map(|_| crate::kv_native::Tier::Vram)
+    }
+
+    fn kv_demote(&mut self, _id: crate::kv_native::SpanId) -> Result<(), crate::kv_native::ApiError> {
+        Err(crate::kv_native::ApiError::Unsupported(
+            "context demotion to host/disk is not implemented (SharedKv pins)",
+        ))
+    }
+}
+
+
+
+
+impl crate::kv_native::SpanLookup for ChunkCache {
+    fn span_len(&self, id: crate::kv_native::SpanId) -> Option<usize> {
+        self.get(id).map(|e| e.tokens.len())
+    }
+    fn span_tokens(&self, id: crate::kv_native::SpanId) -> Option<&[u32]> {
+        self.get(id).map(|e| e.tokens.as_slice())
+    }
+    fn span_lane(&self, id: crate::kv_native::SpanId) -> Option<crate::kv_native::Lane> {
+        use crate::kv_native::Lane;
+        self.get(id).map(|e| match e.kind {
+            shared_kv::Publish::Share | shared_kv::Publish::Copy => Lane::Real,
+            shared_kv::Publish::Zero => Lane::Zero,
+            shared_kv::Publish::Header => Lane::Header,
+        })
+    }
+    fn span_pages(&self, id: crate::kv_native::SpanId) -> Option<usize> {
+        self.get(id).map(|e| e.full().len())
+    }
+}

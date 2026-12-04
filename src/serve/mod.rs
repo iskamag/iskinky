@@ -6,7 +6,7 @@ mod http;
 mod openai;
 mod scheduler;
 
-pub use cache::{nope_replay_start, DEFAULT_HOST_CACHE_MIB};
+pub use cache::{nope_replay_start, ChunkCache, DEFAULT_HOST_CACHE_MIB};
 pub use http::{run_serve_paged, ServeHttpCfg};
 pub use openai::{
     format_chat_prompt, parse_reasoning_controls, render_openai_chat_prompt,
@@ -17,6 +17,7 @@ pub use scheduler::{PagedBatchEngine, ThinkingBudget};
 use std::time::Duration;
 
 use crate::engine::{BatchSample, EXT};
+use crate::kv_native::Demand;
 use crate::paged::{seq_page_demand, swa_pages, KV_BLK};
 use crate::specdec::SpecStats;
 
@@ -31,6 +32,9 @@ pub enum SeqState {
     Decoding,
     Done,
     Cancelled,
+    /// The scheduler could not serve the request (insufficient KV capacity, a mount that no longer
+    /// exists); the client gets an error, not an empty completion.
+    Failed,
 }
 
 /// Mount a published shared context at the start of this request's turn. Each context contributes
@@ -80,7 +84,9 @@ pub struct SeqOutcome {
     pub state: SeqState,
     pub tokens: Vec<u32>,
     pub prompt_tokens: usize,
-    pub cached_prefix_tokens: usize,
+    /// Tokens the store supplied (cached prefix, stitched chunks/spans, or a mounted context):
+    /// everything that was not computed by this request.
+    pub cached_tokens: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -106,7 +112,7 @@ pub struct ServeStats {
     pub decoding: usize,
     pub done: usize,
     pub prompt_tokens: usize,
-    pub cached_prefix_tokens: usize,
+    pub cached_tokens: usize,
     pub gen_tokens: usize,
     pub prefill_chunks: usize,
     pub decode_steps: usize,
@@ -181,6 +187,10 @@ impl AdmissionTracker {
         clamp_max_new(self.max_ctx, prompt_len, max_new)
     }
 
+    /// Static validation on `admit()`: reject only what a pool can never hold, regardless of cache.
+    /// Transient prefill slack and the COW tail are charged by [`can_admit`] against the pages that
+    /// actually have to be allocated; charging them here against the full prompt would reject
+    /// requests that a cache hit makes fit.
     pub fn validate_request(&self, prompt_len: usize, max_new: usize) -> Result<(), String> {
         if prompt_len == 0 {
             return Err("empty prompt".into());
@@ -189,10 +199,12 @@ impl AdmissionTracker {
         if total > self.max_ctx {
             return Err(format!("request length {total} (prompt {prompt_len} + max_new {max_new}) exceeds max_ctx {}", self.max_ctx));
         }
+        // The final footprint maps every page of the context, cache-supplied or not: a cache entry's
+        // pages live in the same pool, so the pool must hold `full_d` pages no matter how they got
+        // there.
         let (swa_d, full_d) = seq_page_demand(total);
-        let pf_extra = Self::prefill_swa_extra(prompt_len, self.chunk);
-        if swa_d + pf_extra > self.swa_cap {
-            return Err(format!("request needs {} SWA pages (incl. {pf_extra} prefill slack), pool has {}", swa_d + pf_extra, self.swa_cap));
+        if swa_d > self.swa_cap {
+            return Err(format!("request needs {swa_d} SWA pages, pool has {}", self.swa_cap));
         }
         if full_d > self.full_cap {
             return Err(format!("request needs {full_d} full pages, pool has {}", self.full_cap));
@@ -200,16 +212,18 @@ impl AdmissionTracker {
         Ok(())
     }
 
-    /// Transient extra SWA pages needed during a single prefill chunk when `prompt_len > EXT`.
-    pub fn prefill_swa_extra(prompt_len: usize, chunk: usize) -> usize {
-        if prompt_len <= EXT { return 0; }
-        let peak = prompt_len.div_ceil(KV_BLK).min(swa_pages(chunk));
-        let (dec_swa, _) = seq_page_demand(prompt_len);
+    /// Transient extra SWA pages needed while a sequence computes `computed` tokens. This is the
+    /// uncomputed suffix, not the prompt: a request that mounts a 4K context and computes 16 tokens
+    /// must not be charged a whole prefill chunk's window.
+    pub fn prefill_swa_extra(computed: usize, chunk: usize) -> usize {
+        if computed <= EXT { return 0; }
+        let peak = computed.div_ceil(KV_BLK).min(swa_pages(chunk));
+        let (dec_swa, _) = seq_page_demand(computed);
         peak.saturating_sub(dec_swa)
     }
 
     /// Remaining unallocated `(swa, full)` pages already promised to `active` sequences, plus
-    /// summed transient SWA slack across all active prefilling sequences with `prompt_len > EXT`.
+    /// summed transient SWA slack across the tokens those sequences still have to compute.
     pub fn reserved_remaining(&self, active: &[ActiveDemand]) -> (usize, usize) {
         let mut rem_swa = 0usize;
         let mut rem_full = 0usize;
@@ -227,30 +241,20 @@ impl AdmissionTracker {
         (rem_swa + pf_extra, rem_full)
     }
 
-    /// Check if a candidate request (with optional `shared_swa`/`shared_full` pages already pinned
-    /// in the pool and `cow_tail` if prefix match is unaligned) fits without overcommitting.
-    #[allow(clippy::too_many_arguments)]
+    /// Check a candidate against the pages the pool still has. `need` is the placement's demand —
+    /// the pages this stream will *write*, already including output growth — so a mounted prefix is
+    /// not charged. Active sequences keep the conservative final-footprint reservation.
     pub fn can_admit(
         &self,
         active: &[ActiveDemand],
         free_swa: usize,
         free_full: usize,
-        prompt_len: usize,
-        max_new: usize,
-        shared_swa: usize,
-        shared_full: usize,
-        cow_tail: bool,
+        need: Demand,
     ) -> bool {
         if active.len() >= self.max_batch { return false; }
-        let total = prompt_len + max_new;
-        let (swa_d, full_d) = seq_page_demand(total);
-        let cow = usize::from(cow_tail);
-        let need_swa = swa_d.saturating_sub(shared_swa) + cow;
-        let need_full = full_d.saturating_sub(shared_full) + cow;
-
         let mut rem_swa = 0usize;
         let mut rem_full = 0usize;
-        let mut pf_extra = Self::prefill_swa_extra(prompt_len, self.chunk);
+        let mut pf_extra = Self::prefill_swa_extra(0, self.chunk);
         for a in active {
             let atot = a.prompt_len + a.max_new;
             let (aswa, afull) = seq_page_demand(atot);
@@ -261,7 +265,7 @@ impl AdmissionTracker {
                 pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
             }
         }
-        free_swa >= rem_swa + need_swa + pf_extra && free_full >= rem_full + need_full
+        free_swa >= rem_swa + need.swa + pf_extra && free_full >= rem_full + need.full
     }
 
     /// Decide whether the next step runs a prefill chunk (`true`) or a batched decode (`false`).
@@ -315,14 +319,11 @@ mod tests {
         }];
         // Free pool currently has 38 SWA and 38 full pages, of which 28 are already reserved by seq 0 -> only 10 available!
         assert_eq!(tr.reserved_remaining(&active), (28, 28));
-        // Seq 1 needing 12 pages MUST be blocked even though 38 > 12 raw free pages!
-        assert!(!tr.can_admit(&active, 38, 38, 64, 320, 0, 0, false));
-        // Seq 1 needing 10 pages (320 tokens) fits exactly!
-        assert!(tr.can_admit(&active, 38, 38, 64, 256, 0, 0, false));
-        // With 4 shared cached prefix pages, seq 1 needing 14 total pages (10 net new) fits!
-        assert!(tr.can_admit(&active, 38, 38, 128, 320, 4, 4, false));
-        // Unaligned shared prefix requires +1 COW tail page -> 11 net new > 10 -> blocked!
-        assert!(!tr.can_admit(&active, 38, 38, 128, 320, 4, 4, true));
+        // The candidate's `Demand` is the pages it writes, so a shared prefix is already net.
+        assert!(!tr.can_admit(&active, 38, 38, Demand { full: 12, swa: 12 }));
+        assert!(tr.can_admit(&active, 38, 38, Demand { full: 10, swa: 10 }));
+        // A COW tail page is one more written page.
+        assert!(!tr.can_admit(&active, 38, 38, Demand { full: 11, swa: 11 }));
     }
 
     #[test]
@@ -378,7 +379,9 @@ mod tests {
                         prompt_len: a.plen, max_new: a.max_new, is_prefilling: a.pos < a.plen,
                         held_swa: a.swa.len(), held_full: a.full.len(), needs_cow_tail: false,
                     }).collect();
-                    if !tr.can_admit(&demands, swa_fl.free_count(), full_fl.free_count(), plen, max_new, 0, 0, false) {
+                    let (swa_d, full_d) = seq_page_demand(plen + max_new);
+                    let need = Demand { swa: swa_d + AdmissionTracker::prefill_swa_extra(plen, tr.chunk), full: full_d };
+                    if !tr.can_admit(&demands, swa_fl.free_count(), full_fl.free_count(), need) {
                         break;
                     }
                     q.pop_front();
@@ -480,8 +483,9 @@ mod tests {
     #[test]
     fn admission_sums_concurrent_prefill_swa_slack() {
         // Two sequences both prefilling prompts > EXT (e.g. 1280 tok, chunk=256) each need
-        // prefill_swa_extra(1280, 256) = swa_pages(256) - seq_page_demand(1280).0 = 41 - 34 = 7.
-        // Concurrent prefill must sum slack (14), NOT take max (7).
+        // prefill_swa_extra(1280, 256): the final chunk maps 40 pages (a 32-page window plus its
+        // own 8), the decode footprint is 34, so 6 extra. Concurrent prefill must sum it (12),
+        // NOT take max (6): the chunks are live at the same time.
         let tr = AdmissionTracker::new(4, 2048, 256, 200, 200);
         let extra = AdmissionTracker::prefill_swa_extra(1280, 256);
         assert!(extra > 0, "expected positive prefill SWA slack");
@@ -492,10 +496,30 @@ mod tests {
         }];
         let (res_swa, _) = tr.reserved_remaining(&active);
         assert_eq!(res_swa, swa_d + extra);
+        let need = Demand { swa: swa_d + extra, full: full_d };
         // Only enough SWA pages for 2*swa_d + 1*extra -> MUST reject second concurrent prefill!
-        assert!(!tr.can_admit(&active, 2 * swa_d + extra, 2 * full_d, 1280, 16, 0, 0, false));
+        assert!(!tr.can_admit(&active, 2 * swa_d + extra, 2 * full_d, need));
         // Enough SWA pages for 2*swa_d + 2*extra -> MUST admit!
-        assert!(tr.can_admit(&active, 2 * swa_d + 2 * extra, 2 * full_d, 1280, 16, 0, 0, false));
+        assert!(tr.can_admit(&active, 2 * swa_d + 2 * extra, 2 * full_d, need));
+    }
+
+    #[test]
+    fn a_mounted_prompt_is_charged_for_its_gap_only() {
+        // 4096 tokens mounted as a context, 32 computed beside it. Charging the prompt as demand
+        // would add a whole prefill chunk of SWA slack the request never allocates.
+        let tr = AdmissionTracker::new(4, 8192, 512, 400, 400);
+        let prompt = 4096 + 32;
+        let (swa_d, full_d) = seq_page_demand(prompt + 16);
+        // The mount supplies 128 full pages and its 32-page window: the request writes 2 + 2.
+        let need_m = Demand { full: 2, swa: 2 };
+        assert!(tr.can_admit(&[], 2, 2, need_m));
+        assert!(!tr.can_admit(&[], 1, 2, need_m));
+        // The same 32-token suffix with nothing supplied writes the whole footprint + slack.
+        let extra = AdmissionTracker::prefill_swa_extra(prompt, 512);
+        assert!(extra > 0);
+        let need_f = Demand { full: full_d, swa: swa_d + extra };
+        assert!(!tr.can_admit(&[], swa_d + extra - 1, full_d, need_f));
+        assert!(tr.can_admit(&[], swa_d + extra, full_d, need_f));
     }
 
     #[test]

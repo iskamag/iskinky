@@ -3,6 +3,7 @@
 mod batch;
 mod decode;
 mod kv;
+pub use kv::KvFormat;
 mod prefill;
 mod verify;
 

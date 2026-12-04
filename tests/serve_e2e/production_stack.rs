@@ -200,7 +200,7 @@ fn production_stack_unified_e2e() {
             let o = s1.run().pop().unwrap();
             let st = s1.stats();
             assert_eq!(st.prefix_hits, 1, "pos-0 .ikv must hit prefix cache");
-            assert_eq!(o.cached_prefix_tokens, cart0.tokens.len());
+            assert_eq!(o.cached_tokens, cart0.tokens.len());
             o
         };
         assert_eq!(seam_out.tokens, ref_out.tokens, "pos-0 .ikv SWA+CS seam must be 100% bit-exact under kv4+loopcd+qualia");
@@ -284,7 +284,7 @@ fn production_stack_unified_e2e() {
         let st2 = srv.stats();
         eprintln!(
             "[prod_stack] Turn 2 (multi-turn re-attach): cached_prefix={}, prefix_hits={}, gen={}",
-            out2[0].cached_prefix_tokens, st2.prefix_hits, out2[0].tokens.len(),
+            out2[0].cached_tokens, st2.prefix_hits, out2[0].tokens.len(),
         );
         assert!(st2.prefix_hits >= 1, "Turn 2 must hit prefix cache");
 

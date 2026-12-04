@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::{Engine, EXT};
-use crate::paged::KV_BLK;
+use crate::paged::{KV_BLK, INVALID};
+use crate::shared_kv::{Aperture, CtxId, CtxInfo, KvError, KvStats, Mount, Publish};
 
 // ============================================================================
 // Unified Content-Addressed NoPE KV Map (GPU VRAM <-> Host RAM / .ikv)
@@ -41,6 +42,7 @@ pub(super) fn default_host_cache_bytes() -> usize {
 /// Trailing SWA window + 3-tap conv seam + optional exact-hit logits attached to a GPU NoPE entry
 /// (supports zero-replay continuation at pos 0 when `pos0_valid` is true, and zero-replay tail
 /// pasting at arbitrary offsets when matched to the end of the entry).
+#[derive(Clone)]
 pub(super) struct GpuSeam {
     pub(super) swa_pids: Vec<(usize, u32)>,
     pub(super) cs_seam: Vec<u8>,
@@ -66,6 +68,7 @@ impl GpuSeam {
 }
 
 /// Host-RAM spilled counterpart of `GpuSeam` (also used by mounted `.ikv` v2 cartridges).
+#[derive(Clone)]
 pub(super) struct HostSeam {
     pub(super) swa_pages: Vec<(usize, Vec<u8>)>,
     pub(super) cs_seam: Vec<u8>,
@@ -86,6 +89,7 @@ impl HostSeam {
 }
 
 /// Storage tier of a unified NoPE KV entry (either GPU-pinned `pid`s or Host-RAM raw page bytes).
+#[derive(Clone)]
 pub(super) enum CacheTier {
     Gpu {
         full_pids: Vec<u32>,
@@ -101,17 +105,56 @@ pub(super) enum CacheTier {
 /// One unified cached NoPE KV entry (position-free full-attention pages, optionally with a
 /// trailing SWA + 3-tap conv seam). `pinned` and `label` live on the entry so mounted `.ikv`
 /// cartridges retain their pinned identity across GPU promotion <-> Host-RAM spill!
-pub(super) struct CacheEntry {
-    pub(super) id: CacheId,
-    pub(super) tokens: Vec<u32>,
+#[derive(Clone)]
+pub struct CacheEntry {
+    pub id: CacheId,
+    pub tokens: Vec<u32>,
     pub(super) tier: CacheTier,
     pub(super) pinned: bool,
-    #[allow(dead_code)]
     pub(super) label: String,
     pub(super) last_used: u64,
+    /// Control lane (`Publish::Zero`/`Header` are synthetic; `Copy` is private real pages).
+    pub kind: Publish,
+    /// live claims: leases + mounts. A published context is never LRU-evicted while > 0.
+    pub(super) refs: usize,
+    pub(super) leases: usize,
+    /// scheduler clock at which an unattached context expires (`0` = never)
+    pub(super) ttl: u64,
+    pub(super) sender: String,
+    pub(super) summary: String,
 }
 
 impl CacheEntry {
+    /// The full-attention pids of a GPU entry (`&[]` for a host-tier or control entry).
+    pub fn full(&self) -> &[u32] {
+        match &self.tier { CacheTier::Gpu { full_pids, .. } => full_pids, CacheTier::Host { .. } => &[] }
+    }
+    /// The captured sliding-window pages `(logical page, pid)`, if any.
+    pub fn swa(&self) -> &[(usize, u32)] {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => &s.swa_pids,
+            CacheTier::Host { seam: Some(_), .. } => &[], // host pages are raw bytes, not pids
+            _ => &[],
+        }
+    }
+    /// The captured 3-tap conv seam, if any.
+    pub fn cs(&self) -> &[u8] {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => &s.cs_seam,
+            CacheTier::Host { seam: Some(s), .. } => &s.cs_seam,
+            _ => &[],
+        }
+    }
+    pub fn len(&self) -> usize { self.tokens.len() }
+    pub fn refcount(&self) -> usize { self.refs }
+    pub fn leases(&self) -> usize { self.leases }
+    pub fn pages(&self) -> usize { self.full().len() }
+    pub fn n_pages(&self) -> usize { self.full().len() + self.swa().len() }
+    /// The text a reader is shown before its own turn.
+    pub fn notice(&self) -> String {
+        format!("[shared context from {}: {} tokens, id {}]\n{}\n", self.sender, self.tokens.len(), self.id, self.summary)
+    }
+
     pub(super) fn is_gpu(&self) -> bool {
         matches!(self.tier, CacheTier::Gpu { .. })
     }
@@ -193,8 +236,11 @@ fn hash_tokens_full(toks: &[u32]) -> u64 {
     h
 }
 
-pub(super) struct ChunkCache {
+pub struct ChunkCache {
     pub(super) entries: HashMap<CacheId, CacheEntry>,
+    /// Identity is the pages: `(full-attention pids, kind)`. Publishing the same live pages twice
+    /// interns; a different stream with the same tokens has different pids and is a different span.
+    pub(super) by_pages: HashMap<(Vec<u32>, Publish), CacheId>,
     /// Inverted index: 16-token rolling anchor hash -> `Vec<(entry_id, src_offset)>` across all
     /// complete 32-token blocks of every GPU & Host entry (O(prompt_len) span matching!).
     anchor_index: HashMap<u64, Vec<(CacheId, usize)>>,
@@ -221,9 +267,12 @@ pub(super) struct ChunkCache {
 }
 
 impl ChunkCache {
-    pub(super) fn new() -> ChunkCache {
+    pub fn tick(&mut self) -> u64 { self.clock += 1; self.clock }
+    pub fn now(&self) -> u64 { self.clock }
+    pub fn new() -> ChunkCache {
         ChunkCache {
             entries: HashMap::new(),
+            by_pages: HashMap::new(),
             anchor_index: HashMap::new(),
             exact_index: HashMap::new(),
             head_index: HashMap::new(),
@@ -243,9 +292,10 @@ impl ChunkCache {
         }
     }
 
-    pub(super) fn get(&self, id: CacheId) -> Option<&CacheEntry> {
+    pub fn get(&self, id: CacheId) -> Option<&CacheEntry> {
         self.entries.get(&id)
     }
+    pub fn live(&self) -> usize { self.entries.len() }
 
     fn adjust_counts(&mut self, tier: &CacheTier, delta: isize) {
         let upd = |c: &mut usize, d: isize| {
@@ -331,7 +381,11 @@ impl ChunkCache {
         self.next_id += 1;
         self.adjust_counts(&tier, 1);
         self.index_entry(id, &tokens);
-        self.entries.insert(id, CacheEntry { id, tokens, tier, pinned, label, last_used });
+        self.entries.insert(id, CacheEntry {
+            id, tokens, tier, pinned, label, last_used,
+            kind: Publish::Share, refs: 0, leases: 0, ttl: 0,
+            sender: String::new(), summary: String::new(),
+        });
         id
     }
 
@@ -339,6 +393,11 @@ impl ChunkCache {
         let e = self.entries.remove(&id)?;
         self.adjust_counts(&e.tier, -1);
         self.unindex_entry(id, &e.tokens);
+        if let CacheTier::Gpu { full_pids, .. } = &e.tier {
+            if self.by_pages.get(&(full_pids.clone(), e.kind)).copied() == Some(id) {
+                self.by_pages.remove(&(full_pids.clone(), e.kind));
+            }
+        }
         Some(e)
     }
 
@@ -908,6 +967,9 @@ impl ChunkCache {
         let mut best_any: Option<(CacheId, u64)> = None;
         for e in self.entries.values() {
             let CacheTier::Gpu { ref full_pids, ref seam } = e.tier else { continue };
+            if e.refs > 0 || e.leases > 0 {
+                continue; // a published/mounted context owns its pages
+            }
             if skip_ids.contains(&e.id) {
                 continue;
             }
@@ -1105,6 +1167,7 @@ impl ChunkCache {
         } else {
             self.entries.clear();
         }
+        self.by_pages.clear();
         self.anchor_index.clear();
         self.exact_index.clear();
         self.head_index.clear();
@@ -1115,5 +1178,359 @@ impl ChunkCache {
         self.host_chunk_count = 0;
         self.host_used_bytes = 0;
         self.mounted_ikv = 0;
+    }
+}
+
+// ============================================================================
+// Published spans: the same entries and index as the cache, with refcounted mounts and leases.
+// Identity is the pages (pid list + kind); a shared page is immutable while `refs > 1` (COW).
+
+fn kv_page_bytes(eng: &Engine, kind: usize) -> usize {
+    let (n_swa, n_full) = eng.paged_slot_counts();
+    (if kind == 0 { n_swa } else { n_full }) * eng.kind_page_bytes(kind)
+}
+
+fn kv_alloc_page(eng: &Engine, kind: usize) -> Result<u32, KvError> {
+    let mut pg = eng.paged.borrow_mut();
+    let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+    if p.free_pages(kind) == 0 { return Err(KvError::OutOfRange { what: "free pages", value: 0, max: 0 }); }
+    Ok(if kind == 0 { p.swa.pages.alloc() } else { p.full.pages.alloc() })
+}
+
+fn kv_reserve_pages(eng: &Engine, kind: usize, n: usize) -> Result<(), KvError> {
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().ok_or(KvError::NoPagedKv)?;
+    let free = p.free_pages(kind);
+    if free < n { return Err(KvError::OutOfRange { what: "free pages", value: n, max: free }); }
+    Ok(())
+}
+
+fn kv_release_pages(eng: &Engine, full: &[u32], swa: &[(usize, u32)]) {
+    let mut pg = eng.paged.borrow_mut();
+    let Some(p) = pg.as_mut() else { return };
+    for &pid in full { p.full.pages.release(pid); }
+    for &(_, pid) in swa { p.swa.pages.release(pid); }
+}
+
+impl ChunkCache {
+    pub fn publish(&mut self, eng: &Engine, src: usize, tokens: &[u32], start: usize, end: usize,
+                   sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
+                   -> Result<CtxId, KvError> {
+        if end <= start { return Err(KvError::EmptyRange); }
+        if start % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context start", value: start }); }
+        if end % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context end", value: end }); }
+        if tokens.len() != end - start { return Err(KvError::TokenCount { got: tokens.len(), want: end - start }); }
+        let base = start / KV_BLK;
+        let np = (end - start) / KV_BLK;
+        let swa_lo = (end.saturating_sub(EXT) / KV_BLK).max(base);
+        let swa_hi = (end - 1) / KV_BLK;
+        let (mut full, mut swa, mut cs) = (Vec::with_capacity(np), Vec::new(), Vec::new());
+        if kind != Publish::Zero {
+            let n_pos = {
+                let pg = eng.paged.borrow();
+                let p = pg.as_ref().ok_or(KvError::NoPagedKv)?;
+                p.seqs[src].n_pos
+            };
+            if end > n_pos { return Err(KvError::BeyondStream { end, n_pos }); }
+            let pg = eng.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            for lp in base..base + np {
+                let idx = p.seqs[src].full.index_of(lp);
+                if p.seqs[src].full.page_of[idx] != lp as i64 || p.seqs[src].full.entries[idx] == INVALID {
+                    return Err(KvError::Hole { stream: src, page: lp });
+                }
+                full.push(p.seqs[src].full.entries[idx]);
+            }
+            for lp in swa_lo..=swa_hi {
+                let idx = p.seqs[src].swa.index_of(lp);
+                if p.seqs[src].swa.page_of[idx] == lp as i64 && p.seqs[src].swa.entries[idx] != INVALID {
+                    swa.push((lp - base, p.seqs[src].swa.entries[idx]));
+                }
+            }
+            drop(pg);
+            if seam { cs = eng.snapshot_stream_cs(src); }
+        }
+        let (full, swa, cs) = match kind {
+            Publish::Share => {
+                let mut pg = eng.paged.borrow_mut();
+                let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+                for &pid in &full { p.pin_pid(1, pid); }
+                for &(_, pid) in &swa { p.pin_pid(0, pid); }
+                (full, swa, cs)
+            }
+            Publish::Copy => {
+                kv_reserve_pages(eng, 1, full.len())?;
+                kv_reserve_pages(eng, 0, swa.len())?;
+                let mut out_full = Vec::with_capacity(full.len());
+                for &pid in &full { let dst = kv_alloc_page(eng, 1)?; eng.copy_page_rows(1, pid, dst); out_full.push(dst); }
+                let mut out_swa = Vec::with_capacity(swa.len());
+                for &(lp, pid) in &swa { let dst = kv_alloc_page(eng, 0)?; eng.copy_page_rows(0, pid, dst); out_swa.push((lp, dst)); }
+                (out_full, out_swa, cs)
+            }
+            Publish::Header | Publish::Zero => {
+                let win: Vec<usize> = if swa.is_empty() {
+                    (swa_lo..=swa_hi).map(|lp| lp - base).collect()
+                } else {
+                    swa.iter().map(|&(lp, _)| lp).collect()
+                };
+                kv_reserve_pages(eng, 1, np)?;
+                kv_reserve_pages(eng, 0, win.len())?;
+                let keep_first = kind == Publish::Header && !full.is_empty();
+                let mut out_full = Vec::with_capacity(np);
+                for k in 0..np {
+                    let dst = kv_alloc_page(eng, 1)?;
+                    if keep_first && k == 0 {
+                        eng.copy_page_rows(1, full[0], dst);
+                    } else {
+                        let z = vec![0u8; kv_page_bytes(eng, 1)];
+                        eng.write_page_all_slots_raw(1, dst, &z);
+                    }
+                    out_full.push(dst);
+                }
+                let zeros = vec![0u8; kv_page_bytes(eng, 0)];
+                let mut out_swa = Vec::with_capacity(win.len());
+                for lp in win {
+                    let dst = kv_alloc_page(eng, 0)?;
+                    eng.write_page_all_slots_raw(0, dst, &zeros);
+                    out_swa.push((lp, dst));
+                }
+                let n = if seam { crate::engine::CS_SEQ * 4 } else { 0 };
+                (out_full, out_swa, vec![0u8; n])
+            }
+        };
+        if let Some(&id) = self.by_pages.get(&(full.clone(), kind)) {
+            kv_release_pages(eng, &full, &swa);
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.refs += 1;
+                e.leases += 1;
+                if e.cs().is_empty() && !cs.is_empty() {
+                    if let CacheTier::Gpu { seam, .. } = &mut e.tier {
+                        *seam = Some(GpuSeam { swa_pids: swa, cs_seam: cs, first_logits: None, pos0_valid: false });
+                    }
+                }
+                return Ok(id);
+            }
+        }
+        self.clock += 1;
+        let clk = self.clock;
+        let seam_pages = if swa.is_empty() && cs.is_empty() {
+            None
+        } else {
+            Some(GpuSeam { swa_pids: swa, cs_seam: cs, first_logits: None, pos0_valid: false })
+        };
+        self.by_pages.insert((full.clone(), kind), self.next_id);
+        let id = self.insert_entry(tokens.to_vec(), CacheTier::Gpu { full_pids: full, seam: seam_pages }, false, String::new(), clk);
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.kind = kind;
+            e.refs = 1;
+            e.leases = 1;
+            e.sender = sender.into();
+            e.summary = summary.into();
+            e.ttl = if ttl == 0 { 0 } else { self.clock + ttl };
+        }
+        Ok(id)
+    }
+
+    pub fn attach(&mut self, eng: &Engine, reader: usize, id: CtxId, at: usize, gain: usize,
+                  aperture: Aperture) -> Result<Mount, KvError> {
+        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, None)
+    }
+    pub fn attach_ordered(&mut self, eng: &Engine, reader: usize, id: CtxId, at: usize, gain: usize,
+                          aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
+        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, order)
+    }
+    pub fn attach_range(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
+                        at: usize, gain: usize, aperture: Aperture) -> Result<Mount, KvError> {
+        self.attach_impl(eng, reader, id, from_page, pages, at, gain, aperture, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attach_impl(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
+                   at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
+        let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
+        let (full_all, seam) = e.gpu_pids().ok_or(KvError::NoPagedKv)?;
+        let np_all = full_all.len();
+        let from = from_page.min(np_all);
+        let np = if pages == 0 { np_all - from } else { pages };
+        if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
+        if at % KV_BLK != 0 { return Err(KvError::Misaligned { what: "attach position", value: at }); }
+        if np == 0 || from + np > np_all {
+            return Err(KvError::OutOfRange { what: "attach pages", value: from + np, max: np_all });
+        }
+        let len = np * KV_BLK;
+        let end = at + len * gain;
+        if end > eng.max_ctx { return Err(KvError::OutOfRange { what: "attached end", value: end, max: eng.max_ctx }); }
+        let cap = { let pg = eng.paged.borrow(); let p = pg.as_ref().ok_or(KvError::NoPagedKv)?; p.full.n_pages };
+        let base = at / KV_BLK;
+        if base + np * gain > cap {
+            return Err(KvError::OutOfRange { what: "attached pages", value: base + np * gain, max: cap });
+        }
+        let perm: Vec<usize> = match order {
+            Some(o) => {
+                assert_eq!(o.len(), np, "attach order must cover every page of the range");
+                let mut seen = vec![false; np];
+                for &x in o { assert!(x < np && !seen[x], "attach order is not a permutation"); seen[x] = true; }
+                o.to_vec()
+            }
+            None => (0..np).collect(),
+        };
+        let reaches_tail = from + np == np_all;
+        let full: Vec<u32> = full_all[from..from + np].to_vec();
+        let swa: Vec<(usize, u32)> = seam.map(|s| s.swa_pids.clone()).unwrap_or_default();
+        let cs: Vec<u8> = seam.map(|s| s.cs_seam.clone()).unwrap_or_default();
+        let mut refs = Vec::with_capacity(np * gain + swa.len());
+        {
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+            for g in 0..gain {
+                for (k, &src_page) in perm.iter().enumerate() {
+                    let lp = base + g * np + k;
+                    let pid = full[src_page];
+                    p.share_page(reader, 1, lp, pid);
+                    refs.push((1usize, lp, pid));
+                }
+            }
+            if aperture == Aperture::Near && reaches_tail && !swa.is_empty() {
+                let last = base + gain * np;
+                let first = last.saturating_sub(crate::paged::SWA_PAGES - 1).max(base);
+                for q in first..last {
+                    let local = from + (q - base) % np;
+                    if let Some(&(_, pid)) = swa.iter().find(|&&(lp, _)| lp == local) {
+                        p.share_page(reader, 0, q, pid);
+                        refs.push((0usize, q, pid));
+                    }
+                }
+            }
+            if end > p.seqs[reader].n_pos { p.seqs[reader].n_pos = end; }
+        }
+        let seam_installed = aperture == Aperture::Near && reaches_tail && !cs.is_empty();
+        if seam_installed { eng.restore_stream_cs(reader, &cs); }
+        eng.sync_stream_tables(reader);
+        if let Some(e) = self.entries.get_mut(&id) { e.refs += 1; }
+        Ok(Mount { id, reader, at, len: len * gain, pages: np * gain, aperture, seam: seam_installed, refs })
+    }
+
+    pub fn detach(&mut self, eng: &Engine, m: &Mount) {
+        {
+            let mut pg = eng.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            for &(kind, page, pid) in m.refs.iter().rev() {
+                let tab = if kind == 0 { &mut p.seqs[m.reader].swa } else { &mut p.seqs[m.reader].full };
+                if tab.unset(page) == Some(pid) {
+                    if kind == 0 { p.swa.pages.release(pid); } else { p.full.pages.release(pid); }
+                }
+            }
+        }
+        eng.sync_stream_tables(m.reader);
+        let free = match self.entries.get_mut(&m.id) {
+            Some(e) => { e.refs = e.refs.saturating_sub(1); e.refs == 0 }
+            None => false,
+        };
+        if free {
+            if let Some(e) = self.remove_entry(m.id) {
+                kv_release_pages(eng, e.full(), e.swa());
+            }
+        }
+    }
+
+    pub fn release(&mut self, eng: &Engine, id: CtxId) -> Result<(), KvError> {
+        let e = self.entries.get_mut(&id).ok_or(KvError::UnknownCtx(id))?;
+        if e.leases == 0 { return Err(KvError::AlreadyReleased(id)); }
+        e.leases -= 1;
+        e.refs -= 1;
+        if e.refs == 0 {
+            let e = self.remove_entry(id).unwrap();
+            kv_release_pages(eng, e.full(), e.swa());
+        }
+        Ok(())
+    }
+
+    pub fn expire(&mut self, eng: &Engine, now: u64) -> Vec<CtxId> {
+        let due: Vec<CtxId> = self.entries.values()
+            .filter(|e| e.ttl != 0 && e.ttl <= now && e.refs == e.leases)
+            .map(|e| e.id).collect();
+        for id in &due {
+            if let Some(e) = self.remove_entry(*id) {
+                kv_release_pages(eng, e.full(), e.swa());
+            }
+        }
+        due
+    }
+
+    /// Longest prefix of `tokens` held as real content, regardless of cached logits. Use this for
+    /// content lookup; `find_prefix` additionally requires a seam/logits for an exact-prompt hit.
+    /// Edit a context: replace `at..at + remove` with `insert`, keep every surviving page, and
+    /// publish the result. The old context is untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit(&mut self, eng: &Engine, scratch: usize, id: CtxId, at: usize, remove: usize,
+                insert: &[u32], sender: &str, summary: &str, ttl: u64, cfg: crate::scr::ScrConfig)
+                -> Result<CtxId, KvError> {
+        let (e_tokens, e_full, e_swa, e_cs) = {
+            let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
+            (e.tokens.clone(), e.full().to_vec(), e.swa().to_vec(), e.cs().to_vec())
+        };
+        if at > e_tokens.len() || at + remove > e_tokens.len() {
+            return Err(KvError::OutOfRange { what: "edit range", value: at + remove, max: e_tokens.len() });
+        }
+        let mut new_tokens = Vec::with_capacity(e_tokens.len() - remove + insert.len());
+        new_tokens.extend_from_slice(&e_tokens[..at]);
+        new_tokens.extend_from_slice(insert);
+        new_tokens.extend_from_slice(&e_tokens[at + remove..]);
+        let aligned = (new_tokens.len() / KV_BLK) * KV_BLK;
+        if aligned == 0 { return Err(KvError::EmptyRange); }
+        if aligned >= eng.max_ctx {
+            return Err(KvError::OutOfRange { what: "edited length", value: aligned, max: eng.max_ctx });
+        }
+        new_tokens.truncate(aligned);
+        eng.reset_stream(scratch);
+        {
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+            for (logical, &pid) in e_full.iter().enumerate() {
+                if (logical + 1) * KV_BLK > e_tokens.len() { break; }
+                p.share_page(scratch, 1, logical, pid);
+            }
+            for &(lp, pid) in &e_swa { p.share_page(scratch, 0, lp, pid); }
+            p.seqs[scratch].n_pos = e_tokens.len();
+        }
+        eng.restore_stream_cs(scratch, &e_cs);
+        eng.sync_stream_tables(scratch);
+        let _ = eng.scr_apply(scratch, &e_tokens, &new_tokens, cfg);
+        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, sender, summary, ttl, Publish::Share, true);
+        eng.reset_stream(scratch);
+        out
+    }
+
+    pub fn find_content_prefix(&self, tokens: &[u32]) -> Option<(CacheId, usize)> {
+        let mut best: Option<(CacheId, usize)> = None;
+        for e in self.entries.values() {
+            if !matches!(e.kind, Publish::Share | Publish::Copy) { continue; }
+            let n = e.tokens.len();
+            if n == 0 || n > tokens.len() { continue; }
+            if &tokens[..n] == e.tokens.as_slice() && best.map_or(true, |(_, b)| n > b) {
+                best = Some((e.id, n));
+            }
+        }
+        best
+    }
+
+    pub fn find_by_pages(&self, full: &[u32], kind: Publish) -> Option<&CacheEntry> {
+        self.by_pages.get(&(full.to_vec(), kind)).and_then(|id| self.entries.get(id))
+    }
+
+    pub fn list(&self) -> Vec<CtxInfo> {
+        self.entries.values().map(|e| CtxInfo {
+            id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
+            pages: e.full().len(), refcount: e.refs, leases: e.leases, ttl: e.ttl, kind: e.kind,
+        }).collect()
+    }
+
+    pub fn kv_stats(&mut self) -> KvStats {
+        // Kept as a snapshot; the cache counters remain the authoritative serving stats.
+        KvStats {
+            live: self.entries.len(),
+            live_pages: self.entries.values().map(|e| e.full().len() + e.swa().len()).sum(),
+            attached_ctx: self.entries.values().filter(|e| e.refs > e.leases).count(),
+            ..Default::default()
+        }
     }
 }

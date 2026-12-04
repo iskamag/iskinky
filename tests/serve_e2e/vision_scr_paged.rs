@@ -207,7 +207,7 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         let id1 = sched.admit_multimodal(ServeReq::greedy(p_a1.clone(), 24, Some(tk.eos)), None, ov_a1.clone()).unwrap();
         let o1 = sched.run();
         let txt1 = decode_text(&tk, &o1[0].tokens);
-        eprintln!("[vision-test 2a] Turn 1 (Image A, cached={}) -> {txt1:?}", o1[0].cached_prefix_tokens);
+        eprintln!("[vision-test 2a] Turn 1 (Image A, cached={}) -> {txt1:?}", o1[0].cached_tokens);
         assert_eq!(o1[0].id, id1);
         assert!(txt1.to_ascii_lowercase().contains("red") && txt1.to_ascii_lowercase().contains("blue"), "Turn 1 bad answer: {txt1:?}");
 
@@ -218,12 +218,12 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         let id2 = sched.admit_multimodal(ServeReq::greedy(p_a2.clone(), 16, Some(tk.eos)), None, ov_a1.clone()).unwrap();
         let o2 = sched.run();
         let txt2 = decode_text(&tk, &o2[0].tokens);
-        eprintln!("[vision-test 2b] Turn 2 (Image A GPU cache hit, cached={}/{}) -> {txt2:?}", o2[0].cached_prefix_tokens, p_a1.len());
+        eprintln!("[vision-test 2b] Turn 2 (Image A GPU cache hit, cached={}/{}) -> {txt2:?}", o2[0].cached_tokens, p_a1.len());
         assert_eq!(o2[0].id, id2);
         assert!(
-            o2[0].cached_prefix_tokens >= p_a1.len(),
+            o2[0].cached_tokens >= p_a1.len(),
             "Turn 2 should cache-hit through Image A (got cached={}, expected >= {})",
-            o2[0].cached_prefix_tokens, p_a1.len()
+            o2[0].cached_tokens, p_a1.len()
         );
         assert!(txt2.to_ascii_lowercase().contains("blue"), "Turn 2 lost Image A context: {txt2:?}");
 
@@ -253,12 +253,12 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         let promos_after = sched.stats().host_promotions;
         eprintln!(
             "[vision-test 2c] Turn 3 (Image A post-pressure, cached={}, host_promos {}->{}) -> {txt3:?}",
-            o3[0].cached_prefix_tokens, promos_before, promos_after
+            o3[0].cached_tokens, promos_before, promos_after
         );
         assert!(
-            o3[0].cached_prefix_tokens >= p_a1.len() && promos_after > promos_before,
+            o3[0].cached_tokens >= p_a1.len() && promos_after > promos_before,
             "Turn 3 should promote Image A prefix from Host RAM (got cached={}, promos {}->{})",
-            o3[0].cached_prefix_tokens, promos_before, promos_after
+            o3[0].cached_tokens, promos_before, promos_after
         );
         assert!(
             txt3.to_ascii_lowercase().contains("red") || txt3.to_ascii_lowercase().contains("circle"),
@@ -275,13 +275,13 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         let lo4 = txt4.to_ascii_lowercase();
         eprintln!(
             "[vision-test 2d] Turn 4 ANTI-COLLISION (Image B same-dim, cached={}/img_end={}) -> {txt4:?}",
-            o4[0].cached_prefix_tokens,
+            o4[0].cached_tokens,
             img_pos_b1 + enc_b.n_tokens
         );
         assert!(
-            o4[0].cached_prefix_tokens < img_pos_b1 + enc_b.n_tokens,
+            o4[0].cached_tokens < img_pos_b1 + enc_b.n_tokens,
             "FALSE CACHE COLLISION! Image B matched across Image A's vision tokens (cached={})",
-            o4[0].cached_prefix_tokens
+            o4[0].cached_tokens
         );
         assert!(
             lo4.contains("green") && !lo4.contains("red") && !lo4.contains("blue"),

@@ -56,7 +56,7 @@ fn publish_mount_release_through_the_scheduler() {
     // prefill, and the context's tokens are accounted as cached.
     let st = srv.stats();
     let prefill = st.prompt_tokens - before.prompt_tokens;
-    let cached = st.cached_prefix_tokens - before.cached_prefix_tokens;
+    let cached = st.cached_tokens - before.cached_tokens;
     assert_eq!(cached, ctx_tokens, "mounted tokens must count as cached prefix");
     assert_eq!(prefill, ctx_tokens + own, "prefill must cover the context only through the mount");
     assert!(st.prefix_hits > before.prefix_hits);
@@ -133,7 +133,7 @@ fn second_turn_reuses_the_mounted_prefix() {
     let out2 = srv.run().into_iter().find(|o| o.id == rid2).expect("turn 2 outcome");
     let st2 = srv.stats();
     let prefilled = st2.prompt_tokens - st1.prompt_tokens;
-    let cached = st2.cached_prefix_tokens - st1.cached_prefix_tokens;
+    let cached = st2.cached_tokens - st1.cached_tokens;
     println!("[shared_kv_serve] turn 2: {} prompt tokens, {cached} cached, {prefilled} prefilled",
              bus_len + transcript + q2.len());
     assert_eq!(cached + prefilled, bus_len + transcript + q2.len(),
