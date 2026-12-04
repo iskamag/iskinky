@@ -22,6 +22,8 @@ layer plus a pass mask.
 | `circuits.py` | head-level circuits on the engine: causal induction score + downstream influence per head |
 | `circuit_probe.py` | routed-expert capture for teacher-forced traces, then per-execution neuron/head/first-order attribution towards a cartridge direction (the CircuitLens adaptation; no transcoders) |
 | `circuit_score.py` | score captured expert activations against the engine's own `ffn_down_exps`, so the neuron ranking needs no checkpoint-sized host memory |
+| `axes.py` | one cartridge per candidate direction in the archive's tensor banks at a common calibrated dose, plus `--table` to rank a screened battery |
+| `modules.py` | split a composed cartridge into flips / neuralese / affect parts (classified by cosine), so a module can be scored part by part |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |

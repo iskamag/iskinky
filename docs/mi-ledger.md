@@ -379,6 +379,11 @@ Do not re-litigate these without a new measurement.
 * Psych counters are reply-only; `think_words` / `think_assistant` / `think_meta` are the
   thinking channel. Battery JSONs written before the reply/thinking split are not comparable
   on those keys.
+* The psych battery's lexical counters sit at `0.00` for the base model on its 16 chit-chat
+  prompts (`hedge`, `slop`, `preach`, `sycophancy`, `persona_recital`), so a residual bias of a
+  few percent has nothing to move there: only `words`, `questions` and `help_offer` have
+  headroom. Screen affect with `--prompts slop sycophancy arcs` or by reading transcripts, not
+  with those five counters.
 * Report `codeKL` (16-prompt set) and executed Pass@1; a voice win that moves either is not
   a win. State which capability battery a number came from.
 * One GPU job at a time under `flock /w/.inkling-gpu.lock`. `INK_SKIP` changes which kernels
