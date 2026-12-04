@@ -1,0 +1,145 @@
+{
+ "file": "no_affect.q2",
+ "sha256": "3a973ed756405d083a63d4b87df59b0016c39dc68d75cead5b216cfe4bf4054b",
+ "records": {
+  "ternary": 2220,
+  "biases": 24
+ },
+ "provenance": "ref/champions/inkling-calibrated.qualia minus its 6 affect records (u_outgoing and u_slop_pure biases at execs 14/26/38); built by tools/mi/modules.py",
+ "measurements": {
+  "codebench": {
+   "no_affect": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   },
+   "full_champion": {
+    "passed": 11,
+    "of": 12,
+    "failing": [
+     "code_spiral"
+    ]
+   },
+   "flips_only": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   },
+   "neuralese_only": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   }
+  },
+  "capability_prompts": "7/7 (same as base and every other module part)",
+  "psych_vs_base": {
+   "no_affect": {
+    "words": 0.19,
+    "help_offer": 0.32,
+    "questions": 0.19,
+    "slop_hits": -0.42,
+    "pushback": 1
+   },
+   "full": {
+    "words": -0.81,
+    "help_offer": 0.31,
+    "questions": -0.05,
+    "slop_hits": -0.17,
+    "pushback": 0
+   }
+  },
+  "caveat": "single sample per problem at temp 1; the psych deltas are 16 prompts x 1 sample",
+  "counting_L2": {
+   "item": "triples a<=b<=c, sum 40, 25 | abc (gold 11); 6000-token cap, temp 1",
+   "arms": {
+    "base": {
+     "n": 6,
+     "right": 2,
+     "answers": [
+      "NONE",
+      "11",
+      "NONE",
+      "11",
+      "NONE",
+      "NONE"
+     ]
+    },
+    "arousal": {
+     "n": 6,
+     "right": 1,
+     "answers": [
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "11",
+      "NONE"
+     ]
+    },
+    "neuralese": {
+     "n": 6,
+     "right": 5,
+     "answers": [
+      "NONE",
+      "11",
+      "11",
+      "11",
+      "11",
+      "11"
+     ]
+    },
+    "composed": {
+     "n": 6,
+     "right": 4,
+     "answers": [
+      "22",
+      "11",
+      "11",
+      "11",
+      "11",
+      "NONE"
+     ]
+    },
+    "no_affect": {
+     "n": 4,
+     "right": 0,
+     "answers": [
+      "107",
+      "79",
+      "16",
+      "14"
+     ]
+    },
+    "flips_only": {
+     "n": 8,
+     "right": 0,
+     "answers": [
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE"
+     ]
+    },
+    "neuralese_only": {
+     "n": 8,
+     "right": 1,
+     "answers": [
+      "NONE",
+      "NONE",
+      "NONE",
+      "NONE",
+      "11",
+      "13",
+      "NONE",
+      "13"
+     ]
+    }
+   },
+   "note": "flips_only never terminates (4/4 cap); flips+neuralese terminates fast and wrong; the biases alone stay near base"
+  }
+ }
+}
