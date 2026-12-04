@@ -201,7 +201,9 @@ With `--sparse-topk K` the full-attention read is not `[0, pos]`; it is a select
 pages are `[sink_pages, total_pages - recent_pages)`, the first `sink_pages` and the last `recent_pages`
 are kept unscored, and each candidate is ranked by the exact Quest bound
 `Σ_d max(q_d·kmin_d, q_d·kmax_d)` built from that page's per-group key bounds (`PageQuestSum`, 264 B).
-Top-K ∪ sinks ∪ recent is `sel`; attention reads exactly those pages.
+Top-K ∪ sinks ∪ recent is `sel`; attention reads exactly those pages. The scorer prepares the query
+once per block and scores a chunk of candidates with it; the candidate count is what a long context
+costs, not the pages read.
 
 Because the model is NoPE, a Quest summary depends only on the page's stored keys. It is therefore a
 property of the **page**, not of the stream that wrote it. The table is keyed by the page's stable
@@ -279,11 +281,11 @@ refuse if they differ.
 
 1. The request surface still renders prompts and builds prefix plans; a placement-shaped request
    (a mounted context at an offset) is in-process only.
-2. The prefill tile has the contiguous instantiation only. A request that writes after an absent
-   range needs the listed prefill instantiation (decode, batch decode and verify already have it).
+2. The prefill tile has the contiguous instantiation only. A live stream with an absent range that
+   is then prefilled needs the listed prefill instantiation (decode, batch decode and verify already
+   have it); no current path creates one.
 3. `swa_min_kpos` is still a per-stream scalar for SCR's bounded replay (a build-window floor with an
-   allocation rule), not a row of the page table. It is the same absence as a forget, but the
-   prefill allocator still needs it.
+   allocation rule), not a row of the page table; the prefill allocator still needs it.
 4. The seam is captured per span, not per frontier policy (§4).
 5. `forget` is an engine operation with no endpoint.
 6. Residency demotion (§10) is specified, not implemented.
@@ -315,6 +317,9 @@ prompt; a written page range between two shares served from the page table.
 
 `tests/serve_e2e/production_stack.rs` runs `--sparse-topk`, which is the end-to-end check that the
 pid-keyed summaries and the mapped-page geometry are what serving uses.
+
+`tools/inkdev.sh harness paged` compares the contiguous and listed instantiations of the decode
+kernels against their references (fp16/kv8, kv4, multi-span verify).
 
 Not covered: the seam path is only exercised through the swarm's translation-invariance gate;
 cross-request concurrency of `SharedKv`; any restore path; and a placement whose mount is served from
