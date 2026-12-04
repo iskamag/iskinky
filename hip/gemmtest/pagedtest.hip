@@ -18,6 +18,9 @@
 #include <array>
 #include <string>
 
+// One stream feeds every fixture, and a few of the KV8 tolerance checks are marginal on other data:
+// a case that builds a `Fixture` saves `rng` first and restores it after, so it cannot shift the
+// cases that follow.
 static uint rng = 0x12345678u;
 static uint rnd() { rng = rng * 1664525u + 1013904223u; return rng >> 7; }
 static float frnd() { return (float) (rnd() % 2000) / 1000.0f - 1.0f; }
