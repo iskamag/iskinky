@@ -1470,13 +1470,13 @@ impl<'a> PagedBatchEngine<'a> {
             // The placement law: charge the pages this request will *write*. A cached prefix,
             // mounted context or page-aligned stitched span is a refcount, not an allocation; an
             // unaligned stitch is a relocation that writes rows, so it is charged as written.
-            let mut parts: Vec<crate::kv_native::Part> = Vec::new();
+            let mut placement = crate::kv_native::Placement::new();
             let mut supplied = 0usize;
             if let Some((_, id, _)) = pm_any {
                 // A mount is whole pages: an entry's sub-page tail is written, not mapped.
                 let np = self.chunk_cache.get(id).expect("a matched prefix is resident").page_count();
                 if np > 0 {
-                    parts.push(crate::kv_native::Part::Span { id, gain: 1 });
+                    placement.map(&self.chunk_cache, id, 0, 0, 1).expect("a prefix starts at page 0");
                     supplied = np * KV_BLK;
                 }
             } else if let Some(ref nm) = cm {
@@ -1486,26 +1486,24 @@ impl<'a> PagedBatchEngine<'a> {
                     let clen = self.chunk_cache.get(*id).expect("a matched chunk is resident").page_count() * KV_BLK;
                     if clen == 0 { break; }
                     let take = clen.min(nm.replay_start - base);
+                    let pages = take / KV_BLK;
+                    if pages == 0 { break; }
                     if take == clen {
-                        parts.push(crate::kv_native::Part::Span { id: *id, gain: 1 });
+                        placement.map(&self.chunk_cache, *id, 0, 0, 1).expect("a chunk is whole pages");
                         base += take;
                     } else {
                         // a straddling chunk: its whole-page prefix is a mount, the rest is written
-                        let pages = take / KV_BLK;
-                        if pages > 0 {
-                            parts.push(crate::kv_native::Part::SpanRange { id: *id, from_page: 0, pages, gain: 1 });
-                            base += pages * KV_BLK;
-                        }
+                        placement.map(&self.chunk_cache, *id, 0, pages as u32, 1).expect("whole pages");
+                        base += pages * KV_BLK;
                         break;
                     }
                 }
                 supplied = base;
             } else if has_ctx {
                 for c in &head.req.contexts {
-                    let e = self.chunk_cache.get(c.id).expect("contexts are validated before admission");
-                    let np = e.page_count();
+                    let np = self.chunk_cache.get(c.id).expect("contexts are validated before admission").page_count();
                     if np == 0 { continue; }
-                    parts.push(crate::kv_native::Part::Span { id: c.id, gain: c.gain });
+                    placement.map(&self.chunk_cache, c.id, 0, 0, c.gain as u32).expect("a context is whole pages");
                     supplied += np * KV_BLK * c.gain;
                 }
             }
@@ -1513,26 +1511,23 @@ impl<'a> PagedBatchEngine<'a> {
             let mut cursor = supplied;
             for sp in &spans {
                 if sp.dst_off > cursor {
-                    parts.push(crate::kv_native::Part::Written(head.req.prompt[cursor..sp.dst_off].to_vec()));
+                    placement.append(&head.req.prompt[cursor..sp.dst_off]).expect("written pages");
                 }
                 let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
                 if aligned {
-                    parts.push(crate::kv_native::Part::SpanRange {
-                        id: sp.src_id, from_page: sp.src_off / KV_BLK, pages: sp.len / KV_BLK, gain: 1,
-                    });
+                    placement.map(&self.chunk_cache, sp.src_id, (sp.src_off / KV_BLK) as u32,
+                                 (sp.len / KV_BLK) as u32, 1).expect("an aligned stitch maps whole pages");
                 } else {
                     // streaming relocation writes these rows into freshly allocated pages
-                    parts.push(crate::kv_native::Part::Written(
-                        head.req.prompt[sp.dst_off..sp.dst_off + sp.len].to_vec()));
+                    placement.append(&head.req.prompt[sp.dst_off..sp.dst_off + sp.len]).expect("written pages");
                 }
                 cursor = cursor.max(sp.dst_off + sp.len);
             }
             if cursor < prompt_len {
-                parts.push(crate::kv_native::Part::Written(head.req.prompt[cursor..].to_vec()));
+                placement.append(&head.req.prompt[cursor..]).expect("written pages");
             }
             // The ids came from this store in this function; nothing can have removed them. A
             // failure here is a construction bug, not a case to estimate around.
-            let placement = crate::kv_native::Placement { parts };
             let base = match placement.resolve(&self.chunk_cache) {
                 Ok(r) => r.demand(&self.chunk_cache, self.eng.chunk),
                 Err(e) => panic!(
@@ -3725,26 +3720,29 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         max_new: usize,
         seed: u64,
     ) -> Result<u64, crate::kv_native::ApiError> {
-        use crate::kv_native::{ApiError, Part};
+        use crate::kv_native::ApiError;
         let resolved = placement.resolve(self)?;
-        if resolved.gaps.is_empty() {
+        if !resolved.holes.is_empty() {
+            return Err(ApiError::Unsupported("serving a placement with holes (attention skip)"));
+        }
+        let len = resolved.len;
+        // The first sampled token needs logits, so the stream must end on a page this stream writes.
+        let last = placement.page(((len.saturating_sub(1)) / KV_BLK) as u32);
+        if !matches!(last, Some(crate::kv_native::Page::Write(_))) {
             return Err(ApiError::Message(
-                "a placement needs at least one written page range to sample a first token".into(),
+                "a placement must end with written pages: the first token needs logits".into(),
             ));
         }
-        if matches!(placement.parts.last(), Some(Part::Span { .. })) {
-            return Err(ApiError::Message(
-                "a placement must end with a written page range: the first token needs logits".into(),
-            ));
-        }
+        let flat = placement.tokens_opt(self).ok_or_else(|| ApiError::Message(
+            "a control span has no tokens to sample from".into()))?;
         let max_new = max_new.max(1);
 
         // Page budget: the written pages plus the generation's share of the final footprint. A
         // mounted span is a refcount, so the pool must only hold what this stream *writes*.
         let d = resolved.demand(self, self.eng.chunk);
-        let prompt_pages = resolved.len.div_ceil(KV_BLK);
-        let (final_swa, final_full) = crate::paged::seq_page_demand(resolved.len + max_new);
-        let prompt_swa = crate::paged::seq_page_demand(resolved.len).0;
+        let prompt_pages = len.div_ceil(KV_BLK);
+        let (final_swa, final_full) = crate::paged::seq_page_demand(len + max_new);
+        let prompt_swa = crate::paged::seq_page_demand(len).0;
         let need_full = d.full + final_full.saturating_sub(prompt_pages);
         let need_swa = d.swa + final_swa.saturating_sub(prompt_swa);
         loop {
@@ -3772,83 +3770,59 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         let id = self.next_id;
         self.next_id += 1;
 
-        // Walk the page table in logical order: shared pages are mapped (refcount), written pages
-        // are produced by the prefill. A written range between two spans is not a special case.
+        // Walk the resolved page table in logical order: mapped pages are shared (refcount), written
+        // pages are produced by the prefill. A written run between two mounts is not a special case.
         let mut mounts = Vec::new();
-        let mut flat: Vec<u32> = Vec::with_capacity(resolved.len);
         let mut mounted_tokens = 0usize;
-        let mut at = 0usize;
-        let n_parts = placement.parts.len();
-        for (pi, part) in placement.parts.iter().enumerate() {
-            match part {
-                Part::Span { id: sid, gain } => {
-                    let m = match self.chunk_cache.attach(self.eng, slot, *sid, at, *gain, Aperture::Near) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            for m in &mounts { self.chunk_cache.detach(self.eng, m); }
-                            self.eng.reset_stream(slot);
-                            self.free_slots.push_back(slot);
-                            return Err(ApiError::Message(e.to_string()));
-                        }
+        let mut mi = 0usize;
+        let mut gi = 0usize;
+        let last_gap = resolved.gaps.len().saturating_sub(1);
+        while mi < resolved.mounts.len() || gi < resolved.gaps.len() {
+            let take_mount = gi >= resolved.gaps.len()
+                || (mi < resolved.mounts.len() && resolved.mounts[mi].at <= resolved.gaps[gi].at);
+            if take_mount {
+                let m = resolved.mounts[mi];
+                mi += 1;
+                let mount = match self.chunk_cache.attach_range(
+                    self.eng, slot, m.id, m.from_page, m.pages, m.at, 1, Aperture::Near) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        for m in &mounts { self.chunk_cache.detach(self.eng, m); }
+                        self.eng.reset_stream(slot);
+                        self.free_slots.push_back(slot);
+                        return Err(ApiError::Message(e.to_string()));
+                    }
+                };
+                mounted_tokens += mount.len;
+                mounts.push(mount);
+            } else {
+                let g = &resolved.gaps[gi];
+                gi += 1;
+                self.eng.set_tokens_on(slot, g.at, &g.tokens);
+                self.eng.ensure_batch(g.tokens.len().min(self.eng.chunk));
+                let end = g.at + g.tokens.len();
+                let want_logits = gi + 1 > last_gap && mi >= resolved.mounts.len();
+                let mut p0 = g.at;
+                while p0 < end {
+                    let n = (end - p0).min(self.eng.chunk);
+                    let seg = PackedSeg {
+                        seq: slot,
+                        p0,
+                        len: n,
+                        want_logits: want_logits && p0 + n == end,
+                        sample: BatchSample::greedy(),
+                        swa_min_kpos: 0,
                     };
-                    if let Some(e) = self.chunk_cache.get(*sid) {
-                        for _ in 0..*gain { flat.extend_from_slice(&e.tokens); }
+                    self.eng.prefill_packed(&[seg]).waitUntilCompleted();
+                    if self.eng.dspark_enabled() {
+                        self.eng.dspark_inject_taps(slot, p0, n);
                     }
-                    at = m.at + m.len;
-                    mounted_tokens += m.len;
-                    mounts.push(m);
-                }
-                Part::SpanRange { id: sid, from_page, pages, gain } => {
-                    let m = match self.chunk_cache.attach_range(self.eng, slot, *sid, *from_page, *pages, at, *gain, Aperture::Near) {
-                        Ok(m) => m,
-                        Err(e) => {
-                            for m in &mounts { self.chunk_cache.detach(self.eng, m); }
-                            self.eng.reset_stream(slot);
-                            self.free_slots.push_back(slot);
-                            return Err(ApiError::Message(e.to_string()));
-                        }
-                    };
-                    if let Some(e) = self.chunk_cache.get(*sid) {
-                        let np = e.page_count();
-                        let n = if *pages == 0 { np.saturating_sub(*from_page) } else { *pages };
-                        let lo = (*from_page * KV_BLK).min(e.tokens.len());
-                        let hi = ((*from_page + n) * KV_BLK).min(e.tokens.len());
-                        for _ in 0..*gain { flat.extend_from_slice(&e.tokens[lo..hi]); }
-                    }
-                    at = m.at + m.len;
-                    mounted_tokens += m.len;
-                    mounts.push(m);
-                }
-                Part::Written(tokens) => {
-                    if tokens.is_empty() { continue; }
-                    self.eng.set_tokens_on(slot, at, tokens);
-                    self.eng.ensure_batch(tokens.len().min(self.eng.chunk));
-                    let end = at + tokens.len();
-                    let want_logits_at_end = pi + 1 == n_parts;
-                    let mut p0 = at;
-                    while p0 < end {
-                        let n = (end - p0).min(self.eng.chunk);
-                        let seg = PackedSeg {
-                            seq: slot,
-                            p0,
-                            len: n,
-                            want_logits: want_logits_at_end && p0 + n == end,
-                            sample: BatchSample::greedy(),
-                            swa_min_kpos: 0,
-                        };
-                        self.eng.prefill_packed(&[seg]).waitUntilCompleted();
-                        if self.eng.dspark_enabled() {
-                            self.eng.dspark_inject_taps(slot, p0, n);
-                        }
-                        p0 += n;
-                    }
-                    flat.extend_from_slice(tokens);
-                    at = end;
+                    p0 += n;
                 }
             }
         }
         self.eng.paged_finish_prefill_on(slot);
-        let first = self.eng.token_at_on(slot, at);
+        let first = self.eng.token_at_on(slot, len);
 
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&flat, &[]);
         let mut seq = ActiveSeq {
@@ -3860,7 +3834,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
             sample: BatchSample::greedy(),
             seed,
             eos: None,
-            n_past: at,
+            n_past: len,
             cached_tokens: mounted_tokens,
             needs_cow_tail: false,
             output: vec![first],

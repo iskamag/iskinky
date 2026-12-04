@@ -6,7 +6,7 @@
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test kv_native --paged
 
 use inkling::engine::{Engine, LoadOpts};
-use inkling::kv_native::{KvNative, Lane, Part, Placement};
+use inkling::kv_native::{KvNative, Lane, Placement};
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::PagedBatchEngine;
 use inkling::shared_kv;
@@ -46,15 +46,15 @@ fn kv_demand_charges_the_gap_not_the_prompt() {
 
     // mount 2K and compute 32 tokens: one full page, not the whole prompt's footprint.
     let mut p = Placement::new();
-    p.parts.push(Part::Span { id, gain: 1 });
-    p.append(&ctx[..KV_BLK]);
+    p.map(&srv, id, 0, 0, 1).expect("mount the published context");
+    p.append(&ctx[..KV_BLK]).expect("a written gap");
     let d = srv.kv_demand(&p).expect("demand");
     assert_eq!(d.full, 1, "the 32-token gap is one page, not the mounted prefix");
     assert!(d.swa <= 2, "the mount's window supplies the window; got {} SWA pages", d.swa);
 
     // …while a fresh prompt of the same length pays its whole footprint.
     let mut fresh = Placement::new();
-    fresh.append(&ctx);
+    fresh.append(&ctx).expect("a written prompt");
     let df = srv.kv_demand(&fresh).expect("demand fresh");
     assert_eq!(df.full, ctx.len() / KV_BLK);
     assert!(df.full > d.full + 1);
@@ -90,8 +90,8 @@ fn kv_serve_runs_a_context_plus_prompt() {
     let id = srv.kv_publish(0, &ctx, Lane::Real, true).expect("publish the context");
 
     let mut p = Placement::new();
-    p.parts.push(Part::Span { id, gain: 1 });
-    p.append(&tk.encode("The tide at dawn was", true));
+    p.map(&srv, id, 0, 0, 1).expect("mount the published context");
+    p.append(&tk.encode("The tide at dawn was", true)).expect("a written prompt");
     let req = srv.kv_serve(&p, 4, 7).expect("serve the placement");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
@@ -121,10 +121,10 @@ fn a_written_page_range_between_shares_is_served() {
     let gap: Vec<u32> = (0..KV_BLK as u32).map(|i| 2000 + i).collect();
     let prompt = tk.encode("The next line is", true);
     let mut p = Placement::new();
-    p.parts.push(Part::Span { id: ia, gain: 1 });
-    p.append(&gap);
-    p.parts.push(Part::Span { id: ib, gain: 1 });
-    p.append(&prompt);
+    p.map(&srv, ia, 0, 0, 1).expect("mount a");
+    p.append(&gap).expect("a written page between the shares");
+    p.map(&srv, ib, 0, 0, 1).expect("mount b");
+    p.append(&prompt).expect("a written prompt");
     let req = srv.kv_serve(&p, 4, 11).expect("a written page range between shares must serve");
     let out = srv.run();
     let o = out.into_iter().find(|o| o.id == req).expect("placement result");

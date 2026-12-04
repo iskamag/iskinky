@@ -1,33 +1,22 @@
-//! The KV-native API: a stream is a **placement** of spans and inline ranges, and the engine
-//! computes exactly its gaps. This module is the vocabulary of `docs/shared-kv.md`; the engine
-//! (serving, the swarm, `.ikv`, SCR) is expected to speak it, not to pass prompt lengths around.
+//! The KV-native API: a stream is a **sparse map of logical page → source**, and the engine
+//! computes exactly the pages the map does not supply. This module is the vocabulary of
+//! `docs/shared-kv.md`; the engine (serving, the swarm, `.ikv`, SCR) is expected to speak it, not to
+//! pass prompt lengths around.
 //!
 //! Objects (§2):
-//! - a **span** is a page-aligned K/V range identified by its content, with an optional repair
-//!   seam (sliding-window tail + 3-tap conv state);
-//! - a **placement** is an ordered list of page sources: `Written` pages this stream produces, or
-//!   `Span` pages mapped from the store. A stream is a page table; the two differ in provenance, not
-//!   in storage.
-//! - a **gap** is a run of written pages; the accounting law (§5) is `demand = Σ gap_pages`, never a
-//!   prompt length.
+//! - a **span** is a page-aligned K/V range identified by its content, with an optional repair seam;
+//! - a **placement** is `logical page → Write(tokens) | Map{span, src_page}`. A page with no source
+//!   is a **hole**: not computed, not mapped, never attended;
+//! - **padding** normalises an edit onto page boundaries with the model's own pad token, so a mount
+//!   never needs a position that a page table cannot address.
 //!
-//! The one primitive is `splice` (§7): `append`, `insert span`, `edit` and `truncate` are sugar.
-//! A gap between two mounted spans is not a special case: it is a run of written pages in one
-//! contiguous page table.
-//! A placement can hold holes: nothing about a mount stores a position.
-//!
-//! Identity is the **pages**, not a hash and not provenance. A shared page is immutable (a write to
-//! a page with `refs > 1` copies on write), so its pid *is* its content name: a span is a stable
-//! handle plus its current pid list, and interning compares pid lists while resident. A handle
-//! outlives its pids (demotion/promotion changes storage, not identity). There is no byte hashing on
-//! the hot path and no publication-chain id ("lineage"); the token vector is an index for lookup.
-//!
-//! [`context_digest`] is *not* identity. It is the causal input that produced a span's pages, kept
-//! so a reader can ask "would my own prefix have computed exactly these pages?" (a prefix-hit fast
-//! path). A different context mounting the same pages is still reading exact K/V — it is composing
-//! another producer's cache, which is exactly what the swarm does.
+//! A page carries no position (the reader derives `d = pos - p`), so mapping it anywhere is a table
+//! write — never a recompute. It does not carry its history either: a mounted page's rows were
+//! produced by its own causal input, which is the approximation the protocol makes on purpose (§1).
+//! The engine's obligation is that a mapped page is attended (§9 of the doc), not that it was made
+//! here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::paged::{prefill_range_from, seq_page_demand, KV_BLK, SWA_PAGES};
 
@@ -52,7 +41,7 @@ impl Lane {
     }
 }
 
-/// Where a span's pages live (§8). Storage is a tier of the value, not a kind of entry: demotion
+/// Where a span's pages live (§10). Storage is a tier of the value, not a kind of entry: demotion
 /// changes latency, never correctness and never the id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
@@ -64,12 +53,11 @@ pub enum Tier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     UnknownSpan(SpanId),
-    EmptyPart,
     OutOfRange { what: &'static str, value: usize, max: usize },
     /// The protocol defines the operation; the engine has not been brought up to it yet.
-    /// The conformance tests fail with this message, which is the work order.
     Unsupported(&'static str),
-    /// A lower-layer rejection, carried verbatim (publish/mount validation).
+    /// A page table cannot express this: a control lane split by an edit has no tokens to write, or
+    /// a mount was asked for at a position that is not a page boundary.
     Message(String),
 }
 
@@ -77,7 +65,6 @@ impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ApiError::UnknownSpan(id) => write!(f, "unknown span {id}"),
-            ApiError::EmptyPart => write!(f, "empty part"),
             ApiError::OutOfRange { what, value, max } => write!(f, "{what} {value} exceeds {max}"),
             ApiError::Unsupported(what) => write!(f, "not implemented by the engine: {what}"),
             ApiError::Message(msg) => write!(f, "{msg}"),
@@ -89,9 +76,8 @@ impl std::error::Error for ApiError {}
 
 /// The causal-input digest of a token sequence: FNV-1a over the tokens with the length mixed in.
 ///
-/// This is a **lookup hint**, not a span id. It says which context produced some pages; whether the
-/// pages are the same is decided by their pids (they are shared, or they are not). It is
-/// deliberately not a publication-chain id.
+/// This is a **lookup hint**, not a span id: it says which context produced some pages (so a
+/// same-path candidate can be preferred). Whether the pages are the same is decided by their pids.
 pub fn context_digest(tokens: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (tokens.len() as u64);
     for &t in tokens {
@@ -101,267 +87,386 @@ pub fn context_digest(tokens: &[u32]) -> u64 {
     h
 }
 
-/// The causal-input digest of a span that starts at `start` of a stream whose tokens are `causal`.
+/// The causal-input digest of a span that ends at `start + len` of a stream whose tokens are `causal`.
 /// For `start == 0` this is [`context_digest`] of the span's own tokens. A lookup hint, not an id.
 pub fn context_digest_at(causal: &[u32], start: usize, len: usize) -> u64 {
     assert!(start + len <= causal.len(), "span {start}+{len} beyond {} causal tokens", causal.len());
-    // A row is a function of the causal tokens *through* it, so the hint for a span is the digest of
-    // the whole prefix up to the span's end. `start == 0` falls out (the span's own tokens).
     context_digest(&causal[..start + len])
 }
 
-/// One part of a placement (§7 `splice` part).
+/// What one logical page holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Part {
-    /// A run of pages this stream writes (prefill or COW); the tokens are the page contents.
-    Written(Vec<u32>),
-    /// A published span mapped here, `gain` consecutive copies of the same pages.
-    Span { id: SpanId, gain: usize },
-    /// A page range of a published span (`pages == 0` = through its end), `gain` copies. This is
-    /// what a page-aligned `splice` produces when it splits a mount.
-    SpanRange { id: SpanId, from_page: usize, pages: usize, gain: usize },
+pub enum Page {
+    /// Tokens this stream computes (prefill, or the write-on-copy of a shared page). Only the
+    /// stream's last page may hold fewer than [`KV_BLK`] tokens.
+    Write(Vec<u32>),
+    /// One page of a published span. `len` is [`KV_BLK`] everywhere except possibly the last page,
+    /// where the rows past the stream's end are simply never read.
+    Map { id: SpanId, src_page: u32, len: u8 },
 }
 
-/// A stream's logical content as an ordered list of parts. The sum of part lengths is the stream
-/// length; a mount carries no position, so the same placement describes any physical arrangement.
+impl Page {
+    fn tokens(&self) -> usize {
+        match self {
+            Page::Write(t) => t.len(),
+            Page::Map { len, .. } => *len as usize,
+        }
+    }
+}
+
+/// One part of a splice (§7): computed tokens, or a span slice mapped here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Write(Vec<u32>),
+    /// `pages == 0` maps through the span's end; `copies` repeats the same pages.
+    Map { id: SpanId, from_page: u32, pages: u32, copies: u32 },
+}
+
+/// A stream: logical page → source, holes allowed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placement {
-    pub parts: Vec<Part>,
+    pages: BTreeMap<u32, Page>,
 }
 
 impl Placement {
     pub fn new() -> Placement {
-        Placement { parts: Vec::new() }
+        Placement { pages: BTreeMap::new() }
     }
 
-    /// `append(s, toks) = splice(s, len(s), [Written toks])` (§7), coalescing with a trailing run
-    /// so a placement is canonical: one written run, not one per append.
-    pub fn append(&mut self, tokens: &[u32]) {
-        if tokens.is_empty() { return; }
-        match self.parts.last_mut() {
-            Some(Part::Written(prev)) => prev.extend_from_slice(tokens),
-            _ => self.parts.push(Part::Written(tokens.to_vec())),
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Token length of the stream: the end of its last page.
+    pub fn len(&self, _spans: &dyn SpanLookup) -> usize {
+        match self.pages.iter().next_back() {
+            Some((p, page)) => *p as usize * KV_BLK + page.tokens(),
+            None => 0,
         }
     }
 
-    /// The general form of `edit` (§7): replace `remove` tokens at `at` with `parts`, **keep the
-    /// tail**. A mounted part before `at` or after the edited range stays mounted; the boundary is
-    /// repaired at materialization (window replay + conv seam), so an edit never throws away pages
-    /// that are already exact.
+    /// `page → source`, ascending.
+    pub fn pages(&self) -> impl Iterator<Item = (u32, &Page)> {
+        self.pages.iter().map(|(&p, page)| (p, page))
+    }
+
+    pub fn page(&self, page: u32) -> Option<&Page> {
+        self.pages.get(&page)
+    }
+
+    /// Append tokens at the end of the stream. Fills a partial last page (`Write` only: a mapped
+    /// page's rows are the span's own, so appending to one is not a table operation).
+    pub fn append(&mut self, tokens: &[u32]) -> Result<(), ApiError> {
+        if tokens.is_empty() { return Ok(()); }
+        let mut at = 0usize;
+        if let Some((&last, _)) = self.pages.iter().next_back() {
+            let end = last as usize * KV_BLK;
+            let have = self.pages[&last].tokens();
+            if have < KV_BLK {
+                match self.pages.get_mut(&last) {
+                    Some(Page::Write(t)) => {
+                        let take = (KV_BLK - have).min(tokens.len());
+                        t.extend_from_slice(&tokens[..take]);
+                        at = take;
+                        if take == tokens.len() { return Ok(()); }
+                    }
+                    _ => {
+                        return Err(ApiError::Message(
+                            "a mapped page cannot be extended: map whole pages, or write them".into()));
+                    }
+                }
+                let _ = end;
+            }
+        }
+        let mut page = match self.pages.iter().next_back() {
+            Some((&p, _)) => {
+                let have = self.pages[&p].tokens();
+                if have < KV_BLK { p } else { p + 1 }
+            }
+            None => 0,
+        };
+        while at < tokens.len() {
+            let take = (tokens.len() - at).min(KV_BLK);
+            self.pages.insert(page, Page::Write(tokens[at..at + take].to_vec()));
+            at += take;
+            page += 1;
+        }
+        Ok(())
+    }
+
+    /// Map `pages` pages of a span (through its end when `pages == 0`), `copies` times, at the end of
+    /// the stream. The stream must end on a page boundary: padding is the caller's business (§2).
+    pub fn map(&mut self, spans: &dyn SpanLookup, id: SpanId, from_page: u32, pages: u32, copies: u32) -> Result<(), ApiError> {
+        let end = self.len(spans);
+        if end % KV_BLK != 0 {
+            return Err(ApiError::Message(format!(
+                "a mount at {end} is not page aligned: pad the stream to the boundary first")));
+        }
+        let np = Self::span_np(spans, id)?;
+        let from = from_page as usize;
+        let n = if pages == 0 { np.saturating_sub(from) } else { pages as usize };
+        if n == 0 || from + n > np {
+            return Err(ApiError::OutOfRange { what: "mount pages", value: from + n, max: np });
+        }
+        if copies == 0 { return Err(ApiError::Message("a mount needs at least one copy".into())); }
+        let mut page = (end / KV_BLK) as u32;
+        for _ in 0..copies {
+            for k in 0..n {
+                self.pages.insert(page, Page::Map { id, src_page: (from + k) as u32, len: KV_BLK as u8 });
+                page += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace `[at, at + remove)` with `parts`, keeping the tail's mounts (§7).
     ///
-    /// Parts are split at `at`/`at + remove`: an `Inline` splits freely, a span on a page boundary
-    /// (a sub-page slice needs the store to intern a span). A mount is page-addressed, so a tail
-    /// mount survives only when the edit moves it by whole pages: it may not land a mount off a page
-    /// boundary, and its net length change must be a whole number of pages when a mount follows.
-    /// Otherwise the edit is refused and the placement is unchanged — that result is a materialized
-    /// repair (SCR), not a page table.
-    pub fn splice(&mut self, spans: &dyn SpanLookup, at: usize, remove: usize, parts: Vec<Part>) -> Result<(), ApiError> {
+    /// The two boundaries are normalised with `pad` tokens: the page `at` falls inside is completed
+    /// (its prefix tokens stay), and the tail is shifted to a page boundary. What a splice never does
+    /// is recompute a page it can re-address, or drop a mount because the edit moved it. Returns the
+    /// number of pad tokens inserted.
+    pub fn splice(&mut self, spans: &dyn SpanLookup, at: usize, remove: usize, parts: &[Part], pad: u32) -> Result<usize, ApiError> {
         let len = self.len(spans);
         if at > len || at + remove > len {
             return Err(ApiError::OutOfRange { what: "splice range", value: at + remove, max: len });
         }
-        // Nothing below mutates `self`, so every refusal leaves the placement intact.
-        self.check_shift(spans, at, remove, &parts)?;
-        let tail_start = at + remove;
-        let mut out: Vec<Part> = Vec::new();
-        let mut pos = 0usize;
-        let mut inserted = false;
-        for p in &self.parts {
-            let plen = Self::part_len(p, spans);
-            let (ps, pe) = (pos, pos + plen);
-            if ps < at {
-                Self::push_slice(&mut out, p, spans, 0, at.min(pe) - ps)?;
-            }
-            if !inserted && at >= ps && at <= pe {
-                out.extend(parts.iter().cloned());
-                inserted = true;
-            }
-            if pe > tail_start {
-                let skip = tail_start.max(ps) - ps;
-                Self::push_slice(&mut out, p, spans, skip, plen)?;
-            }
-            pos = pe;
+        let tail = at + remove;
+        let mut out = Placement::new();
+        let mut padded = 0usize;
+
+        // Prefix: every page that ends at or before `at`, plus the kept prefix of the page `at`
+        // falls inside.
+        let last = if at == 0 { None } else { Some(((at - 1) / KV_BLK) as u32) };
+        for p in self.pages.range(..=last.unwrap_or(0)) {
+            let (&idx, page) = p;
+            if last.is_none() { break; }
+            let keep = if idx as usize == at / KV_BLK { at % KV_BLK } else { page.tokens() };
+            if keep == 0 { continue; }
+            out.pages.insert(idx, Self::slice_page(spans, page, keep)?);
         }
-        if !inserted { out.extend(parts); }
-        // canonical: no empty parts, adjacent inline runs merged (so "a gap" is well-defined)
-        let mut canon: Vec<Part> = Vec::with_capacity(out.len());
-        for p in out {
-            match (canon.last_mut(), p) {
-                (Some(Part::Written(prev)), Part::Written(next)) => prev.extend(next),
-                (Some(Part::Span { id: a, gain: ga }), Part::Span { id: b, gain: gb }) if *a == b => *ga += gb,
-                (Some(Part::SpanRange { id: a, from_page: fa, pages: pa, gain: ga }),
-                 Part::SpanRange { id: b, from_page: fb, pages: pb, gain: gb })
-                    if *a == b && *fa == fb && *pa == pb => *ga += gb,
-                (_, Part::Written(t)) if t.is_empty() => {}
-                (_, p) => canon.push(p),
+        // Complete the boundary page with padding so the parts land on a page boundary.
+        if at % KV_BLK != 0 {
+            let p = (at / KV_BLK) as u32;
+            let fill = KV_BLK - at % KV_BLK;
+            padded += Self::pad_page(&mut out, p, fill, pad);
+        }
+
+        // The replacement.
+        for part in parts {
+            match part {
+                Part::Write(t) => out.append(t)?,
+                Part::Map { id, from_page, pages, copies } => {
+                    if out.len(spans) % KV_BLK != 0 {
+                        let p = (out.len(spans) / KV_BLK) as u32;
+                        let fill = KV_BLK - out.len(spans) % KV_BLK;
+                        padded += Self::pad_page(&mut out, p, fill, pad);
+                    }
+                    out.map(spans, *id, *from_page, *pages, *copies)?;
+                }
             }
         }
-        self.parts = canon;
-        Ok(())
+
+        // Tail: the same pages, shifted by whole pages. The page `tail` falls inside cannot be
+        // mapped from its middle, so its suffix is written and completed with padding.
+        if tail < len {
+            if out.len(spans) % KV_BLK != 0 {
+                let p = (out.len(spans) / KV_BLK) as u32;
+                let fill = KV_BLK - out.len(spans) % KV_BLK;
+                padded += Self::pad_page(&mut out, p, fill, pad);
+            }
+            let first_src = (tail / KV_BLK) as u32;
+            let skip = tail % KV_BLK;
+            let mut next_src = first_src;
+            if skip != 0 {
+                let page = self.pages.get(&first_src).ok_or_else(|| ApiError::Message(format!(
+                    "a splice boundary inside a hole ({tail}) is not expressible")))?;
+                let mut t = Self::page_tokens(spans, page)?[skip..].to_vec();
+                let p = (out.len(spans) / KV_BLK) as u32;
+                let fill = KV_BLK - t.len();
+                t.extend(std::iter::repeat(pad).take(fill));
+                padded += fill;
+                out.pages.insert(p, Page::Write(t));
+                next_src += 1;
+            }
+            let out_page = (out.len(spans) / KV_BLK) as u32;
+            let shift = out_page as i64 - next_src as i64;
+            for (&idx, page) in self.pages.range(next_src..) {
+                out.pages.insert((idx as i64 + shift) as u32, page.clone());
+            }
+        }
+        *self = out;
+        Ok(padded)
     }
 
-    /// Refuse an edit the page table cannot express: a mount must start on a page boundary, and a
-    /// mount after the edit is only re-addressed by whole pages.
-    fn check_shift(&self, spans: &dyn SpanLookup, at: usize, remove: usize, parts: &[Part]) -> Result<(), ApiError> {
-        let mut ins = 0usize;
-        let mut pos = at;
-        for p in parts {
-            if !matches!(p, Part::Written(_)) && pos % KV_BLK != 0 {
-                return Err(ApiError::Message(format!(
-                    "a mount at {pos} is not page aligned: a splice may not land one off a page boundary")));
-            }
-            let n = Self::part_len(p, spans);
-            ins += n;
-            pos += n;
+    /// Forget the pages `[at, at + remove)` covers **entirely**: they become holes, the stream keeps
+    /// its length and every other page keeps its position. Returns the pages forgotten.
+    pub fn forget(&mut self, at: usize, remove: usize) -> usize {
+        let end = at + remove;
+        let first = at.div_ceil(KV_BLK);
+        let last = end / KV_BLK;
+        let mut n = 0;
+        for p in first..last {
+            if self.pages.remove(&(p as u32)).is_some() { n += 1; }
         }
-        let delta = ins as isize - remove as isize;
-        if delta % KV_BLK as isize == 0 { return Ok(()); }
-        let mut pos = 0usize;
-        for p in &self.parts {
-            let n = Self::part_len(p, spans);
-            let pe = pos + n;
-            pos = pe;
-            // the tail starts at `at + remove`; a part reaching past it is shifted by `delta`
-            if pe > at + remove && !matches!(p, Part::Written(_)) {
-                return Err(ApiError::Message(format!(
-                    "a splice of {delta:+} tokens would move a mount off a page boundary; the shifted rows must be recomputed")));
-            }
-        }
-        Ok(())
+        n
     }
 
-    fn part_len(p: &Part, spans: &dyn SpanLookup) -> usize {
-        match p {
-            Part::Written(t) => t.len(),
-            Part::Span { id, gain } => spans.span_len(*id).map_or(0, |n| n * *gain),
-            Part::SpanRange { id, from_page, pages, gain } => {
-                let np = spans.span_pages(*id).unwrap_or(0);
-                let n = if *pages == 0 { np.saturating_sub(*from_page) } else { *pages };
-                n * KV_BLK * *gain
-            }
-        }
-    }
-
-    /// Keep `[from, to)` of a part. A whole part is pushed as-is; a partial `Inline` is sliced; a
-    /// partial span keeps every whole page and becomes one `SpanRange` per repeated copy (a sub-page
-    /// slice would need the store to intern a span, so it is refused).
-    fn push_slice(out: &mut Vec<Part>, p: &Part, spans: &dyn SpanLookup, from: usize, to: usize) -> Result<(), ApiError> {
-        let n = Self::part_len(p, spans);
-        if from == 0 && to == n { out.push(p.clone()); return Ok(()); }
-        if let Part::Written(t) = p { out.push(Part::Written(t[from..to].to_vec())); return Ok(()); }
-        if from % KV_BLK != 0 || to % KV_BLK != 0 {
-            return Err(ApiError::Message(
-                "splice is page-granular: a mid-page edit is a materialized repair (SCR)".into()));
-        }
-        let (id, from_page, np, gain) = match p {
-            Part::Written(_) => unreachable!(),
-            Part::Span { id, gain } => (*id, 0, spans.span_pages(*id).unwrap_or(0), *gain),
-            Part::SpanRange { id, from_page, pages, gain } => {
-                let np = spans.span_pages(*id).unwrap_or(0);
-                (*id, *from_page, if *pages == 0 { np.saturating_sub(*from_page) } else { *pages }, *gain)
-            }
-        };
-        let per_copy = np * KV_BLK;
-        if per_copy == 0 || from >= per_copy * gain || to > per_copy * gain {
-            return Err(ApiError::Message("splice range is outside the mounted span".into()));
-        }
-        let mut pos = from;
-        while pos < to {
-            let end = ((pos / per_copy + 1) * per_copy).min(to);
-            out.push(Part::SpanRange {
-                id,
-                from_page: from_page + (pos % per_copy) / KV_BLK,
-                pages: (end - pos) / KV_BLK,
-                gain: 1,
-            });
-            pos = end;
-        }
-        Ok(())
-    }
-
-    /// The truncated (`delete`) form of `splice`: everything at and after `at` is discarded.
+    /// Discard everything at and after `at`.
     pub fn truncate(&mut self, spans: &dyn SpanLookup, at: usize) -> Result<(), ApiError> {
         let len = self.len(spans);
-        self.splice(spans, at, len.saturating_sub(at), Vec::new())
-    }
-
-    pub fn len(&self, spans: &dyn SpanLookup) -> usize {
-        self.parts.iter().map(|p| Self::part_len(p, spans)).sum()
-    }
-
-    /// Compact `kind:length` rendering for diagnostics; the token vectors are not printable.
-    pub fn shape(&self, spans: &dyn SpanLookup) -> String {
-        self.parts.iter().map(|p| {
-            let len = Self::part_len(p, spans);
-            match p {
-                Part::Written(_) => format!("written:{len}"),
-                Part::Span { id, gain } => format!("span:{id}x{gain}+{len}"),
-                Part::SpanRange { id, from_page, pages, gain } =>
-                    format!("range:{id}@{from_page}+{pages}x{gain}+{len}"),
+        if at >= len { return Ok(()); }
+        let keep_page = (at / KV_BLK) as u32;
+        let keep = at % KV_BLK;
+        self.pages.split_off(&(keep_page + 1));
+        match self.pages.get(&keep_page).cloned() {
+            None => { self.pages.remove(&keep_page); }
+            Some(_) if keep == 0 => { self.pages.remove(&keep_page); }
+            Some(page) if page.tokens() == keep => { let _ = page; }
+            Some(page) => {
+                // A partial page is legal at the end of a stream: its rows past `keep` are never read.
+                let page = match page {
+                    Page::Map { id, src_page, .. } => Page::Map { id, src_page, len: keep as u8 },
+                    Page::Write(t) => Page::Write(t[..keep].to_vec()),
+                };
+                self.pages.insert(keep_page, page);
             }
-        }).collect::<Vec<_>>().join(" ")
+        }
+        Ok(())
     }
-
-    pub fn is_empty(&self) -> bool { self.parts.is_empty() }
 
     pub fn tokens(&self, spans: &dyn SpanLookup) -> Vec<u32> {
-        let mut out = Vec::new();
-        for p in &self.parts {
-            match p {
-                Part::Written(t) => out.extend_from_slice(t),
-                Part::Span { id, gain } => {
-                    if let Some(toks) = spans.span_tokens(*id) {
-                        for _ in 0..*gain { out.extend_from_slice(toks); }
-                    }
-                }
-                Part::SpanRange { id, from_page, pages, gain } => {
-                    if let Some(toks) = spans.span_tokens(*id) {
-                        let lo = (*from_page * KV_BLK).min(toks.len());
-                        let hi = if *pages == 0 { toks.len() } else { ((*from_page + *pages) * KV_BLK).min(toks.len()) };
-                        for _ in 0..*gain { out.extend_from_slice(&toks[lo..hi]); }
-                    }
-                }
-            }
-        }
-        out
+        self.tokens_opt(spans).unwrap_or_default()
     }
 
-    /// Resolve against a span store: the mounts to write and the gaps to compute (§3 `resolve`).
-    /// A control lane is allowed (its rows are synthetic, §6); the store's lookup keeps it out of
-    /// real-token searches.
-    pub fn resolve(&self, spans: &dyn SpanLookup) -> Result<Resolved, ApiError> {
-        let mut mounts = Vec::new();
-        let mut gaps = Vec::new();
-        let mut at = 0usize;
-        for part in &self.parts {
-            match part {
-                Part::Written(tokens) => {
-                    if tokens.is_empty() { return Err(ApiError::EmptyPart); }
-                    gaps.push(Gap { at, tokens: tokens.clone() });
-                    at += tokens.len();
-                }
-                Part::Span { id, gain } => {
-                    let np = spans.span_pages(*id).ok_or(ApiError::UnknownSpan(*id))?;
-                    if np == 0 || *gain == 0 { return Err(ApiError::EmptyPart); }
-                    if at % KV_BLK != 0 {
-                        return Err(ApiError::Message("a mount must start on a page boundary".into()));
-                    }
-                    mounts.push(MountPlan { id: *id, from_page: 0, pages: np, at, gain: *gain });
-                    at += np * KV_BLK * gain;
-                }
-                Part::SpanRange { id, from_page, pages, gain } => {
-                    let np = spans.span_pages(*id).ok_or(ApiError::UnknownSpan(*id))?;
-                    let n = if *pages == 0 { np.saturating_sub(*from_page) } else { *pages };
-                    if *gain == 0 || n == 0 || *from_page + n > np { return Err(ApiError::EmptyPart); }
-                    if at % KV_BLK != 0 {
-                        return Err(ApiError::Message("a mount must start on a page boundary".into()));
-                    }
-                    mounts.push(MountPlan { id: *id, from_page: *from_page, pages: n, at, gain: *gain });
-                    at += n * KV_BLK * gain;
+    /// The stream's tokens. Holes contribute nothing; `None` if a page's tokens are unavailable
+    /// (a control lane's rows are synthetic, so it has no token vector).
+    pub fn tokens_opt(&self, spans: &dyn SpanLookup) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        for (_, page) in self.pages.iter() {
+            match page {
+                Page::Write(t) => out.extend_from_slice(t),
+                Page::Map { id, src_page, len } => {
+                    let t = spans.span_tokens(*id)?;
+                    let lo = *src_page as usize * KV_BLK;
+                    let hi = (lo + *len as usize).min(t.len());
+                    out.extend_from_slice(&t[lo.min(hi)..hi]);
                 }
             }
         }
-        Ok(Resolved { mounts, gaps, len: at })
+        Some(out)
+    }
+
+    /// Compact `page:source` rendering for diagnostics; token vectors are not printable.
+    pub fn shape(&self, _spans: &dyn SpanLookup) -> String {
+        let mut out = String::new();
+        let mut prev: Option<u32> = None;
+        for (&p, page) in self.pages.iter() {
+            if let Some(q) = prev {
+                for hole in q + 1..p { out += &format!("p{hole}:hole "); }
+            }
+            let s = match page {
+                Page::Write(t) => format!("write({})", t.len()),
+                Page::Map { id, src_page, len } => format!("map({id}@{src_page},{len})"),
+            };
+            out += &format!("p{p}:{s} ");
+            prev = Some(p);
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Resolve into page-table writes, written runs and holes (§3).
+    pub fn resolve(&self, _spans: &dyn SpanLookup) -> Result<Resolved, ApiError> {
+        let mut mounts: Vec<MountPlan> = Vec::new();
+        let mut gaps: Vec<Gap> = Vec::new();
+        let mut holes: Vec<Hole> = Vec::new();
+        // (id, src0, pages, at) of the mount run being extended
+        let mut run: Option<(SpanId, u32, u32, usize)> = None;
+        let mut next = 0usize; // first token position with no source yet
+        for (&p, page) in self.pages.iter() {
+            let at = p as usize * KV_BLK;
+            if at > next {
+                holes.push(Hole { at: next, tokens: at - next });
+            }
+            match page {
+                Page::Map { id, src_page, .. } => {
+                    let extends = match run {
+                        Some((rid, src0, pages, rat)) =>
+                            rid == *id && *src_page == src0 + pages && at == rat + pages as usize * KV_BLK,
+                        None => false,
+                    };
+                    if extends {
+                        let (id, src0, pages, rat) = run.take().unwrap();
+                        run = Some((id, src0, pages + 1, rat));
+                    } else {
+                        if let Some((id, src0, pages, rat)) = run.take() {
+                            mounts.push(MountPlan { id, from_page: src0 as usize, pages: pages as usize, at: rat });
+                        }
+                        run = Some((*id, *src_page, 1, at));
+                    }
+                }
+                Page::Write(t) => {
+                    if let Some((id, src0, pages, rat)) = run.take() {
+                        mounts.push(MountPlan { id, from_page: src0 as usize, pages: pages as usize, at: rat });
+                    }
+                    match gaps.last_mut() {
+                        Some(g) if g.at + g.tokens.len() == at => g.tokens.extend_from_slice(t),
+                        _ => gaps.push(Gap { at, tokens: t.clone() }),
+                    }
+                }
+            }
+            next = at + page.tokens();
+        }
+        if let Some((id, src0, pages, rat)) = run.take() {
+            mounts.push(MountPlan { id, from_page: src0 as usize, pages: pages as usize, at: rat });
+        }
+        Ok(Resolved { mounts, gaps, holes, len: next })
+    }
+
+    fn span_np(spans: &dyn SpanLookup, id: SpanId) -> Result<usize, ApiError> {
+        let np = spans.span_pages(id).ok_or(ApiError::UnknownSpan(id))?;
+        if np == 0 { return Err(ApiError::Message(format!("span {id} has no full-attention pages"))); }
+        Ok(np)
+    }
+
+    /// Tokens of one source page of a span.
+    fn span_page_tokens(spans: &dyn SpanLookup, id: SpanId, src_page: u32, keep: usize) -> Result<Vec<u32>, ApiError> {
+        let t = spans.span_tokens(id).ok_or_else(|| ApiError::Message(format!(
+            "span {id} has no token vector: a control lane cannot be written")))?;
+        let lo = src_page as usize * KV_BLK;
+        let hi = (lo + keep).min(t.len());
+        Ok(t[lo.min(hi)..hi].to_vec())
+    }
+
+    /// Keep the first `keep` tokens of `page`; a partial span page becomes a written page.
+    fn slice_page(spans: &dyn SpanLookup, page: &Page, keep: usize) -> Result<Page, ApiError> {
+        if keep >= page.tokens() {
+            return Ok(page.clone());
+        }
+        match page {
+            Page::Write(t) => Ok(Page::Write(t[..keep].to_vec())),
+            Page::Map { id, src_page, .. } => Ok(Page::Write(Self::span_page_tokens(spans, *id, *src_page, keep)?)),
+        }
+    }
+
+    fn page_tokens(spans: &dyn SpanLookup, page: &Page) -> Result<Vec<u32>, ApiError> {
+        match page {
+            Page::Write(t) => Ok(t.clone()),
+            Page::Map { id, src_page, len } => Self::span_page_tokens(spans, *id, *src_page, *len as usize),
+        }
+    }
+
+    /// Fill page `p` up to `KV_BLK` tokens with pad tokens. Returns the pads used.
+    fn pad_page(out: &mut Placement, p: u32, fill: usize, pad: u32) -> usize {
+        if fill == 0 { return 0; }
+        let mut t = match out.pages.remove(&p) {
+            Some(Page::Write(t)) => t,
+            Some(other) => { out.pages.insert(p, other); return 0; }
+            None => Vec::new(),
+        };
+        let n = fill.min(KV_BLK - t.len());
+        t.extend(std::iter::repeat(pad).take(n));
+        out.pages.insert(p, Page::Write(t));
+        n
     }
 }
 
@@ -374,28 +479,29 @@ pub trait SpanLookup {
     fn span_pages(&self, id: SpanId) -> Option<usize>;
 }
 
-/// One page-table write: mount `id` at logical token `at`, `gain` copies.
+/// One page-table write: map `pages` pages of `id` from `from_page`, at logical token `at`. The
+/// last mapped page of a stream may hold fewer than [`KV_BLK`] tokens: the rows past the end are
+/// simply never read, so `pages * KV_BLK` may exceed `Resolved::len - at` for the final mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountPlan {
     pub id: SpanId,
-    /// page offset inside the span (`0` for a whole span)
     pub from_page: usize,
-    /// pages to map (`0` for "the whole span")
     pub pages: usize,
     pub at: usize,
-    pub gain: usize,
 }
 
-impl MountPlan {
-    /// Effective pages of the range once the store has resolved `pages == 0`.
-    fn np(&self) -> usize { self.pages }
-}
-
-/// One inline run the stream must compute.
+/// One run of pages this stream writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gap {
     pub at: usize,
     pub tokens: Vec<u32>,
+}
+
+/// Pages with no source: not computed, not mapped, never attended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hole {
+    pub at: usize,
+    pub tokens: usize,
 }
 
 /// The resolution of a placement.
@@ -403,14 +509,11 @@ pub struct Gap {
 pub struct Resolved {
     pub mounts: Vec<MountPlan>,
     pub gaps: Vec<Gap>,
+    pub holes: Vec<Hole>,
     pub len: usize,
 }
 
-/// Pages a placement must allocate. The accounting law (§5): charged for its gaps.
-///
-/// `full`/`swa` are *new* pages the stream allocates for its gaps (a mount is a refcount and a
-/// page-table write, never an allocation). `swa` includes the transient prefill peak above the
-/// final decode window, so it is what admission must reserve.
+/// Pages a placement must allocate (§5): the pages it writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Demand {
     pub full: usize,
@@ -418,77 +521,49 @@ pub struct Demand {
 }
 
 impl Resolved {
-    /// Charge the placement for its gaps. `chunk` is the prefill chunk size the engine will use.
-    ///
-    /// Mirrors `PagedKv::prepare_prefill`/`prepare`: a page already mapped by a mount is not
-    /// allocated; a gap's prefill maps every page of its read range; the final window keeps
-    /// `seq_page_demand(len)`. The conformance tests compare this to the engine's counters.
+    /// Charge the placement for the pages it writes. `chunk` is the prefill chunk size the engine
+    /// will use. A mounted page is a refcount and a table write; a hole is nothing at all.
     pub fn demand(&self, spans: &dyn SpanLookup, chunk: usize) -> Demand {
         let chunk = chunk.max(1);
-        // Pages supplied by mounts, per kind.
         let mut supplied_full: HashSet<usize> = HashSet::new();
         let mut supplied_swa: HashSet<usize> = HashSet::new();
-        // Pages allocated by this stream's gaps.
-        let mut owned_full: HashSet<usize> = HashSet::new();
-        let mut owned_swa: HashSet<usize> = HashSet::new();
-        // Max new SWA pages live at once (the chunk read range, not the accumulated union).
+        for m in &self.mounts {
+            let whole = spans.span_pages(m.id).unwrap_or(0);
+            let base = m.at / KV_BLK;
+            for p in base..base + m.pages { supplied_full.insert(p); }
+            // a near aperture exists only where the mount reaches the span's own tail
+            if m.from_page + m.pages == whole && whole > 0 {
+                let w = (SWA_PAGES - 1).min(m.pages);
+                for p in base + m.pages - w..base + m.pages { supplied_swa.insert(p); }
+            }
+        }
+        let mut written: HashSet<usize> = HashSet::new();
         let mut peak_swa_new = 0usize;
-
-        let mut events: Vec<(usize, bool, usize)> = Vec::new(); // (at, is_mount, index)
-        for (i, m) in self.mounts.iter().enumerate() { events.push((m.at, true, i)); }
-        for (i, g) in self.gaps.iter().enumerate() { events.push((g.at, false, i)); }
-        // Deterministic order; parts do not overlap, so `at` is unique per part.
-        events.sort_by_key(|e| e.0);
-
-        for (at, is_mount, idx) in events {
-            if is_mount {
-                let m = self.mounts[idx];
-                let whole = spans.span_pages(m.id).unwrap_or(0);
-                let np = m.np();
-                let pages = np * m.gain;
-                let base = at / KV_BLK;
-                for p in base..base + pages { supplied_full.insert(p); }
-                // A near aperture exists only when the range reaches the span's own tail: the window
-                // rows are the span's last pages, not a phantom tail of a repeated or partial mount.
-                if m.from_page + np == whole && whole > 0 {
-                    let end = base + pages;
-                    let w = (SWA_PAGES - 1).min(pages);
-                    for p in end - w..end { supplied_swa.insert(p); }
-                }
-                continue;
+        for g in &self.gaps {
+            if g.tokens.is_empty() { continue; }
+            for p in g.at / KV_BLK..=(g.at + g.tokens.len() - 1) / KV_BLK {
+                if !supplied_full.contains(&p) { written.insert(p); }
             }
-            let g = &self.gaps[idx];
-            let end = at + g.tokens.len();
-            // Full-attention pages this gap writes.
-            for p in at / KV_BLK..=(end - 1) / KV_BLK {
-                if !supplied_full.contains(&p) { owned_full.insert(p); }
-            }
-            // Sliding-window pages each prefill chunk maps.
-            let mut p0 = at;
+            let end = g.at + g.tokens.len();
+            let mut p0 = g.at;
             while p0 < end {
                 let t = (end - p0).min(chunk);
                 let (lo, hi) = prefill_range_from(0, p0, t, 0);
-                let mut new_in_range = 0usize;
+                let mut new_pages = 0usize;
                 for p in lo..=hi {
                     if supplied_swa.contains(&p) { continue; }
-                    new_in_range += 1;
-                    owned_swa.insert(p);
+                    new_pages += 1;
                 }
-                peak_swa_new = peak_swa_new.max(new_in_range);
+                peak_swa_new = peak_swa_new.max(new_pages);
                 p0 += t;
             }
         }
-
-        // The final decode window, minus the pages mounts already supply.
         let (final_swa, _) = seq_page_demand(self.len);
         let end_page = self.len.div_ceil(KV_BLK);
-        let supplied_final = (end_page.saturating_sub(final_swa)..end_page)
-            .filter(|p| supplied_swa.contains(p))
+        let final_need = (end_page.saturating_sub(final_swa)..end_page)
+            .filter(|p| written.contains(p) && !supplied_swa.contains(p))
             .count();
-        let final_need = final_swa.saturating_sub(supplied_final);
-        // The transient peak is what must fit, not the final footprint.
-        let swa = final_need.max(peak_swa_new);
-        Demand { full: owned_full.len(), swa }
+        Demand { full: written.len(), swa: final_need.max(peak_swa_new) }
     }
 }
 
@@ -498,9 +573,9 @@ pub trait KvNative {
     fn kv_publish(&mut self, stream: usize, tokens: &[u32], lane: Lane, seam: bool) -> Result<SpanId, ApiError>;
     /// Longest prefix of `tokens` this store can supply, `(id, matched tokens)`. Real lanes only.
     fn kv_lookup_prefix(&self, tokens: &[u32]) -> Option<(SpanId, usize)>;
-    /// Resolve a placement into mounts and gaps.
+    /// Resolve a placement into mounts, written runs and holes.
     fn kv_resolve(&self, placement: &Placement) -> Result<Resolved, ApiError>;
-    /// Serve a placement: mount its spans, compute its gaps, decode `max_new`. Returns a request id.
+    /// Serve a placement: mount its spans, compute its written pages, decode `max_new`.
     fn kv_serve(&mut self, placement: &Placement, max_new: usize, seed: u64) -> Result<u64, ApiError>;
     /// The pages this placement must allocate before it runs.
     fn kv_demand(&self, placement: &Placement) -> Result<Demand, ApiError>;
@@ -520,7 +595,8 @@ mod tests {
             self.0.iter().find(|s| s.0 == id).map(|s| s.1.len())
         }
         fn span_tokens(&self, id: SpanId) -> Option<&[u32]> {
-            self.0.iter().find(|s| s.0 == id).map(|s| s.1.as_slice())
+            // a control lane has rows but no token vector (§6)
+            self.0.iter().find(|s| s.0 == id).filter(|s| s.2 == Lane::Real).map(|s| s.1.as_slice())
         }
         fn span_lane(&self, id: SpanId) -> Option<Lane> {
             self.0.iter().find(|s| s.0 == id).map(|s| s.2)
@@ -532,7 +608,7 @@ mod tests {
 
     fn toks(n: usize) -> Vec<u32> { (0..n as u32).collect() }
 
-    /// xorshift64*: deterministic, no dependency, same layouts on every run.
+    /// xorshift64*: deterministic, no dependency.
     struct Rng(u64);
 
     impl Rng {
@@ -552,194 +628,173 @@ mod tests {
     fn context_digest_is_the_causal_input_not_an_identity() {
         let a = toks(64);
         assert_eq!(context_digest(&a), context_digest(&a));
-        // The same span tokens under a different causal prefix are different content.
         let mut shifted = vec![7];
         shifted.extend_from_slice(&a);
         assert_ne!(context_digest_at(&a, 0, 32), context_digest_at(&shifted, 1, 32));
-        // The same causal content is the same id however it was reached.
-        assert_eq!(context_digest_at(&a, 0, 64), context_digest_at(&a[..], 0, 64));
-        // A root span is just its tokens.
         assert_eq!(context_digest_at(&a, 0, 64), context_digest(&a));
     }
 
     #[test]
-    fn resolve_splits_a_placement_into_mounts_and_gaps() {
+    fn resolve_splits_the_map_into_mounts_runs_and_holes() {
         let spans = Store(vec![(1, toks(4096), Lane::Real), (2, toks(256), Lane::Real)]);
         let mut p = Placement::new();
-        p.parts.push(Part::Span { id: 1, gain: 1 });
-        p.append(&toks(32));
-        p.parts.push(Part::Span { id: 2, gain: 1 });
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(64)).unwrap();
+        p.map(&spans, 2, 0, 0, 1).unwrap();
         let r = p.resolve(&spans).unwrap();
-        assert_eq!(r.len, 4096 + 32 + 256);
+        assert_eq!(r.len, 4096 + 64 + 256);
         assert_eq!(r.mounts, vec![
-            MountPlan { id: 1, from_page: 0, pages: 128, at: 0, gain: 1 },
-            MountPlan { id: 2, from_page: 0, pages: 8, at: 4128, gain: 1 },
+            MountPlan { id: 1, from_page: 0, pages: 128, at: 0 },
+            MountPlan { id: 2, from_page: 0, pages: 8, at: 4160 },
         ]);
-        assert_eq!(r.gaps.len(), 1);
-        assert_eq!((r.gaps[0].at, r.gaps[0].tokens.len()), (4096, 32));
+        assert!(r.gaps.iter().any(|g| g.at == 4096 && g.tokens.len() == 64));
+        assert!(r.holes.is_empty());
+        assert_eq!(p.tokens(&spans).len(), r.len);
     }
 
     #[test]
-    fn a_hole_is_charged_for_its_gap_only() {
-        // 4096 tokens mounted, 32 computed, 256 mounted: the gap is one full page, not 129.
-        let spans = Store(vec![(1, toks(4096), Lane::Real), (2, toks(256), Lane::Real)]);
+    fn a_hole_is_charged_for_nothing_and_shifts_no_position() {
+        let spans = Store(vec![(1, toks(4096), Lane::Real)]);
         let mut p = Placement::new();
-        p.parts.push(Part::Span { id: 1, gain: 1 });
-        p.append(&toks(32));
-        p.parts.push(Part::Span { id: 2, gain: 1 });
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(320)).unwrap();
+        let before = p.tokens(&spans);
+        let len = p.len(&spans);
+        assert_eq!(p.forget(2048, 64), 2, "two whole pages");
+        assert_eq!(p.len(&spans), len, "forgetting does not shift the stream");
         let r = p.resolve(&spans).unwrap();
-        let d = r.demand(&spans, 512);
-        assert_eq!(d.full, 1, "one 32-token gap allocates exactly one full-attention page");
-        // The gap writes one page. The final 34-page window is already supplied by mount 1's
-        // window (pages 103..127) and mount 2's own 8 pages (129..136); page 128 is the gap's.
-        assert_eq!(d.swa, 1, "only the gap's own page is allocated");
-    }
-
-    #[test]
-    fn adjacent_gaps_share_their_boundary_page() {
-        let spans = Store(vec![]);
-        let mut p = Placement::new();
-        p.append(&toks(20));
-        p.append(&toks(20));
-        let r = p.resolve(&spans).unwrap();
-        let d = r.demand(&spans, 512);
-        // 40 tokens over pages 0..1 -> two pages total, not two gaps' worth.
-        assert_eq!(d.full, 2);
+        assert_eq!(r.holes, vec![Hole { at: 2048, tokens: 64 }]);
+        assert_eq!(r.mounts.len(), 2, "the mount is split around the hole");
+        assert_eq!(r.demand(&spans, 512).full, 10, "only the written tail pages");
+        let after = p.tokens(&spans);
+        assert_eq!(&after[..2048], &before[..2048]);
+        assert_eq!(&after[2048..], &before[2112..], "the gap contributes no tokens");
     }
 
     #[test]
     fn a_fresh_prompt_allocates_its_whole_footprint_and_the_prefill_peak() {
-        // No mounts: the gap is the prompt. 1280 tokens, chunk 512 -> the last chunk maps 40 SWA
-        // pages (32-page window + its own 8) while the final window is 34.
         let spans = Store(vec![]);
         let mut p = Placement::new();
-        p.append(&toks(1280));
+        p.append(&toks(1280)).unwrap();
         let r = p.resolve(&spans).unwrap();
         let d = r.demand(&spans, 512);
         assert_eq!(d.full, 40);
-        assert_eq!(d.swa, 40);
-        // For contrast, the decode footprint alone is 34.
-        assert_eq!(seq_page_demand(1280).0, 34);
+        assert_eq!(d.swa, 40, "the last chunk reads 32 window + 8 own pages");
+        assert_eq!(seq_page_demand(1280).0, 34, "the decode footprint is smaller");
     }
 
     #[test]
-    fn splice_preserves_mounted_parts_before_and_after_at() {
-        let spans = Store(vec![(1, toks(32), Lane::Real)]);
+    fn a_mount_lowers_the_charge() {
+        let spans = Store(vec![(1, toks(4096), Lane::Real), (2, toks(256), Lane::Real)]);
         let mut p = Placement::new();
-        p.append(&toks(64));
-        p.splice(&spans, 32, 0, vec![Part::Span { id: 1, gain: 1 }]).unwrap();
-        assert_eq!(p.len(&spans), 96);
-        assert_eq!(p.resolve(&spans).unwrap().len, 96);
-        // A splice at 32 must keep the mounted span that already sits at 32.
-        assert!(p.parts.iter().any(|x| matches!(x, Part::Span { id: 1, .. })));
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(32)).unwrap();
+        p.map(&spans, 2, 0, 0, 1).unwrap();
+        let r = p.resolve(&spans).unwrap();
+        assert_eq!(r.demand(&spans, 512).full, 1, "one 32-token gap is one page");
     }
 
     #[test]
-    fn a_mount_off_a_page_boundary_is_refused() {
-        // §4: a mount is a page-table write at a page boundary. An inline run before it that ends
-        // mid-page cannot be followed by a mount; the engine has to write those rows instead.
+    fn an_unaligned_map_is_refused_and_padding_is_the_answer() {
         let spans = Store(vec![(1, toks(64), Lane::Real)]);
         let mut p = Placement::new();
-        p.append(&toks(33));
-        p.parts.push(Part::Span { id: 1, gain: 1 });
-        assert!(matches!(p.resolve(&spans), Err(ApiError::Message(_))));
-        p.parts[0] = Part::Written(toks(32));
-        assert_eq!(p.resolve(&spans).unwrap().mounts[0].at, 32);
+        p.append(&toks(33)).unwrap();
+        assert!(matches!(p.map(&spans, 1, 0, 0, 1), Err(ApiError::Message(_))));
+        // the same stream, padded to the boundary, takes the mount
+        let mut q = Placement::new();
+        q.append(&toks(40)).unwrap();
+        q.splice(&spans, 33, 0, &[Part::Map { id: 1, from_page: 0, pages: 0, copies: 1 }], 0).unwrap();
+        let r = q.resolve(&spans).unwrap();
+        assert_eq!(r.mounts[0].at % KV_BLK, 0);
+        assert_eq!(r.mounts[0].id, 1);
     }
 
-    /// Deterministic placements over page-aligned spans: `resolve` partitions the stream, and the
-    /// charge is exactly the pages no mount supplies (counting a page once, however many gaps share
-    /// a boundary with it).
     #[test]
-    fn random_placements_charge_exactly_their_unmounted_pages() {
+    fn a_splice_inserts_a_span_mid_context_and_keeps_the_tail_mounts() {
+        // [written 128 | mount 1 (64) | written 64]
+        let spans = Store(vec![(1, toks(64), Lane::Real), (2, toks(96), Lane::Real)]);
+        let mut p = Placement::new();
+        p.append(&toks(128)).unwrap();
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(64)).unwrap();
+        let before = p.tokens(&spans);
+        let padded = p.splice(&spans, 128, 0, &[Part::Map { id: 2, from_page: 0, pages: 0, copies: 1 }], 0).unwrap();
+        assert_eq!(padded, 0, "the insertion point is already a page boundary");
+        let r = p.resolve(&spans).unwrap();
+        assert_eq!(r.len, before.len() + 96);
+        let ids: Vec<SpanId> = r.mounts.iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec![2, 1], "the inserted span and the re-addressed tail");
+        assert_eq!(r.mounts[1].at, 224);
+        assert_eq!(r.demand(&spans, 512).full, (128 + 64) / KV_BLK, "only the written pages");
+    }
+
+    #[test]
+    fn a_splice_that_removes_a_token_pads_and_keeps_every_mount() {
+        let spans = Store(vec![(1, toks(96), Lane::Real)]);
+        let mut p = Placement::new();
+        p.append(&toks(32)).unwrap();
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(32)).unwrap();
+        let padded = p.splice(&spans, 40, 1, &[], 9).unwrap();
+        // the page at 40 is completed with 23 pads; the tail (written 32 + the rest) shifts
+        assert!(padded > 0 && padded < 2 * KV_BLK);
+        let r = p.resolve(&spans).unwrap();
+        assert!(r.mounts.iter().any(|m| m.id == 1), "the mount survives: {:?}", p.shape(&spans));
+        assert_eq!(r.demand(&spans, 512).full <= 4, true);
+    }
+
+    #[test]
+    fn a_control_lane_split_by_an_edit_is_the_only_refusal() {
+        let spans = Store(vec![(1, toks(64), Lane::Zero)]);
+        let mut p = Placement::new();
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(32)).unwrap();
+        let before = p.clone();
+        // cutting inside the control page would have to write it, and it has no tokens
+        assert!(p.splice(&spans, 16, 0, &[Part::Write(toks(1))], 0).is_err());
+        assert_eq!(p, before, "a refused splice does not mutate");
+        // truncating at a page boundary is a table edit
+        p.truncate(&spans, 32).unwrap();
+        assert_eq!(p.len(&spans), 32);
+    }
+
+    #[test]
+    fn truncate_keeps_a_partial_last_page_when_it_can() {
+        let spans = Store(vec![(1, toks(64), Lane::Real)]);
+        let mut p = Placement::new();
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.truncate(&spans, 40).unwrap();
+        assert_eq!(p.len(&spans), 40);
+        assert_eq!(p.tokens(&spans), toks(40));
+        // 40 is mid-page: the first page stays a mount (its rows past 40 are simply not read)
+        let r = p.resolve(&spans).unwrap();
+        assert_eq!(r.mounts[0].at, 0);
+        assert_eq!(r.mounts[0].pages, 2);
+    }
+
+    #[test]
+    fn random_maps_charge_exactly_their_written_pages() {
         let mut rng = Rng::new(0x5eed);
         let mut spans = Store(Vec::new());
-        for id in 1..=8u64 {
-            let pages = 1 + rng.below(8);
-            spans.0.push((id, toks(pages * KV_BLK), Lane::Real));
-        }
+        for id in 1..=8u64 { spans.0.push((id, toks((1 + rng.below(8)) * KV_BLK), Lane::Real)); }
         for _ in 0..200 {
             let mut p = Placement::new();
-            p.append(&toks(rng.below(3) * KV_BLK)); // 0 is dropped: no empty part
-            for _ in 0..rng.below(5) {
-                let id = 1 + rng.below(8) as u64;
-                p.parts.push(Part::Span { id, gain: 1 + rng.below(3) });
-                p.append(&toks((1 + rng.below(3)) * KV_BLK));
+            let mut written = 0usize;
+            for _ in 0..1 + rng.below(4) {
+                if rng.below(2) == 0 {
+                    let n = (1 + rng.below(3)) * KV_BLK;
+                    p.append(&toks(n)).unwrap();
+                    written += n / KV_BLK;
+                } else {
+                    let id = 1 + rng.below(8) as u64;
+                    p.map(&spans, id, 0, 0, 1 + rng.below(2) as u32).unwrap();
+                }
             }
             let r = p.resolve(&spans).unwrap();
-            assert_eq!(r.len, p.len(&spans));
-
-            // brute force: pages a gap writes, minus pages some mount already maps
-            let mut mounted = HashSet::new();
-            for m in &r.mounts {
-                let base = m.at / KV_BLK;
-                for x in base..base + m.pages * m.gain { mounted.insert(x); }
-            }
-            let mut written = HashSet::new();
-            for g in &r.gaps {
-                assert!(!g.tokens.is_empty());
-                for x in g.at / KV_BLK..=(g.at + g.tokens.len() - 1) / KV_BLK { written.insert(x); }
-            }
             let d = r.demand(&spans, 512);
-            assert_eq!(d.full, written.difference(&mounted).count(), "charge is the gaps' own pages");
-            // the final window's unsupplied pages must be allocated (no mount maps them, and none
-            // supplies a window page for them)
-            let (final_swa, _) = seq_page_demand(r.len);
-            let end_page = r.len.div_ceil(KV_BLK);
-            let tail: Vec<usize> = (end_page.saturating_sub(final_swa)..end_page).collect();
-            let supplied_tail = tail.iter().filter(|p| mounted.contains(p)).count();
-            assert!(d.swa >= final_swa - supplied_tail, "final window undercharged");
+            assert_eq!(d.full, written, "{}", p.shape(&spans));
+            assert_eq!(r.len, p.len(&spans));
+            assert_eq!(p.tokens(&spans).len(), r.len);
         }
-    }
-
-    /// A page-aligned splice is content-preserving, and a refused one leaves the placement intact.
-    #[test]
-    fn splice_is_content_preserving_or_atomic() {
-        let mut rng = Rng::new(0xfeed);
-        let mut spans = Store(Vec::new());
-        for id in 1..=4u64 { spans.0.push((id, (0..id * KV_BLK as u64).map(|x| x as u32 + 1000).collect(), Lane::Real)); }
-        for _ in 0..200 {
-            let mut p = Placement::new();
-            p.parts.push(Part::Span { id: 1, gain: 1 });
-            p.append(&toks(2 * KV_BLK));
-            p.parts.push(Part::Span { id: 2, gain: 1 });
-            p.append(&toks(KV_BLK));
-            let at = rng.below(p.len(&spans) / KV_BLK + 1) * KV_BLK;
-            let insert = if rng.below(2) == 0 {
-                vec![Part::Written(toks(KV_BLK))]
-            } else {
-                vec![Part::Span { id: 3, gain: 1 }]
-            };
-            let before = p.clone();
-            let want = p.tokens(&spans);
-            match p.splice(&spans, at, 0, insert.clone()) {
-                Ok(()) => {
-                    let ins = match &insert[0] {
-                        Part::Written(t) => t.len(),
-                        Part::Span { id, gain } => spans.span_len(*id).unwrap() * gain,
-                        Part::SpanRange { .. } => unreachable!(),
-                    };
-                    let now = p.tokens(&spans);
-                    assert_eq!(now.len(), want.len() + ins);
-                    assert_eq!(&now[..at], &want[..at], "splice changed the prefix");
-                    assert_eq!(&now[at + ins..], &want[at..], "splice changed the tail");
-                    // the result is still a placement the engine can mount
-                    assert_eq!(p.resolve(&spans).unwrap().len, p.len(&spans));
-                }
-                Err(ApiError::Message(_)) => assert_eq!(p, before, "a refused splice must not mutate"),
-                Err(e) => panic!("{e:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn a_control_lane_carries_tokens_but_is_not_real() {
-        let spans = Store(vec![(1, toks(32), Lane::Zero), (2, toks(32), Lane::Real)]);
-        assert_eq!(spans.span_lane(1), Some(Lane::Zero));
-        assert_eq!(spans.span_lane(2), Some(Lane::Real));
-        let mut p = Placement::new();
-        p.parts.push(Part::Span { id: 1, gain: 1 });
-        assert_eq!(p.resolve(&spans).unwrap().mounts[0].id, 1);
-        // A real-token lookup is the store's job; the API exposes the lane so it can exclude it.
     }
 }
