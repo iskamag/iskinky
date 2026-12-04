@@ -39,6 +39,13 @@ A stream is its page table plus `n_pos`: `PagedKv.seqs[seq].{full,swa}`. There i
 - **Quest summaries belong to the page**: `[n_pages][n_full][NKV]`, keyed by pid while pool-resident
   and by logical page in the single-stream disk tier; sized by the pool (or one context on disk) and
   charged in the page budget. `summarized_to` is only a per-stream sweep high-water.
+- **The prefill tile takes a page set too**: one implementation,
+  `k_attn_b_tile_t<QT, TH, RS, LISTED>`, over the dense rings, the fp16/KV8 pool and the WHT-KV4 pool
+  (the arithmetic is the same for all three, so they are bit-identical on the same rows). The host
+  chooses `Contiguous` or `Listed` from the page table, never the kernel; a `forget`ed range is simply
+  absent from the next chunk's set and nothing re-allocates it (`tests/paged_core/prefill_page_set.rs`).
+  `INK_PF_LISTED=1` (or `Engine::set_prefill_listed`) hands every paged prefill its identity list, which
+  makes the listed instantiation a differential of the contiguous one.
 
 The placement edit algebra (`splice` / `forget` / `truncate` / `Part` / `Hole` / `Skip`) and its
 shadow `BTreeMap` are deleted. Production editing is `ChunkCache::edit` → `eng.scr_apply` on the
@@ -63,19 +70,12 @@ request plan.
 
 ## 3. Open work, in order
 
-**1. Prefill takes a page set too.** The prefill tile is contiguous-only. A prefilled stream with an
-absent range would need the `LISTED` instantiation: `PagedBRow` gains `sel`/`nkeys`/`sel_off`,
-`at_stage_t` and the kv4 stage map key index `i` to position `sel[i/32]*32 + i%32`, and the key loop
-bounds on `nkeys` rather than `plast`. No current path creates such a range (a plan has no absence
-step; `forget` has no endpoint), so this is the prerequisite for enabling live edits, not for
-serving today.
-
-**2. Collapse the batch `any_sparse` fork.** The batched decode still gates on `any_sparse` and
+**1. Collapse the batch `any_sparse` fork.** The batched decode still gates on `any_sparse` and
 dispatches the listed instantiation per stream. The reader interface is already per-stream; the
 remaining work is grouping the batch by page-set kind so a mixed batch does not need two code paths.
 `VerifyAttnMultiArgs` already carries per-span `n_sel`/`sel_stride`.
 
-**3. Placement-shaped serving (D).**
+**2. Placement-shaped serving (D).**
 - `CtxAttach` gains an offset (`at`); `admit_peer_bus` fills the gaps instead of assuming the bus is
   the prefix (`assert_eq!(at, bus_len)` and `set_tokens_on(slot, bus_len, …)` are the prefix shape).
 - Accounting from the plan: `prefilled_tokens` / `mounted_pages` / `padded_tokens`; delete
@@ -88,21 +88,26 @@ remaining work is grouping the batch by page-set kind so a mixed batch does not 
 - The real invariant is "every page in a read's set is mapped"; assert it in tests, not in the
   engine.
 
-**4. Mid-span window replay (H).** `attach_range` installs SWA rows only when the range reaches the
+**3. Mid-span window replay (H).** `attach_range` installs SWA rows only when the range reaches the
 *span's* tail (`from_page + pages == np`); a mid-span slice has no seam, so the next written token's
 conv history and window are wrong. Prerequisite for D: replay up to `EXT` tokens after a mid-span
 mount (`skip_full_kv_write`), exactly as `.ikv` v2 does.
 
-**5. SCR ancestor lookup (E).** `find_ancestor` uses `head_index` + LCP from 0, so an edit only finds
+**4. SCR ancestor lookup (E).** `find_ancestor` uses `head_index` + LCP from 0, so an edit only finds
 an ancestor whose *prefix* matches. `anchor_index` already gives the general form.
 
-**6. Pads as a kind (G).** Pads are ordinary `Write` tokens today, so they cannot be dropped later,
+**5. Pads as a kind (G).** Pads are ordinary `Write` tokens today, so they cannot be dropped later,
 counted, or excluded by a second reader. A `Step::Pad` (or a per-token mask) is the general form.
 Keep the pad's token vector so positions and sampling stay right; report it separately.
 
-**7. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
+**6. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
 page's summary at write/mount time (and deleting the mark) is the clean end state; it also removes
 the O(context) re-sweep that `sync_stream_tables` does on an edit. Not required for correctness today.
+
+**7. The contrast decode takes a page set.** `prefill_contrast` finishes a chunk through the decode
+reader (`k_attn_paged_d`), which derives its key range from positions, so a stream with an absent range
+must prefill with `--loop-cd 0`. Wiring the stream's page set into that launch (the decode kernel
+already has the `LISTED` instantiation; `SparseAttnArgs` carries `n_sel`/`sel_off`) is what closes it.
 
 **8. Residency demotion (§10 of the design) is specified, not implemented.**
 
@@ -122,10 +127,14 @@ CPU (no GPU lock): `tools/inkdev.sh unit` → lib + `kv_native_stress` (plan til
 against an independent page-table replay, unaligned mount refusal, control-lane mapping).
 
 GPU, paged: `tools/inkdev.sh test kv_native --paged`, `shared_kv`, `serve_e2e` (includes
-`--sparse-topk` and `.ikv`/host spill), `swarm_core`.
+`--sparse-topk` and `.ikv`/host spill), `swarm_core`; `paged_core` runs `prefill_page_set` (the
+engine's listed prefill: identity list ≡ contiguous, then `forget`) and `prefill_bitexact` (dense ≡
+paged).
 
 Kernel edits: `tools/inkdev.sh harness paged` + `tools/inkdev.sh gate` (+ `--kv8` where the change
-touches both layouts).
+touches both layouts). With `INK_PF_LISTED=1` the same gate and bit-exactness runs read every prefill
+through the listed instantiation, so a divergence between the two page-set kinds shows up as a logit
+difference.
 
 Final gate: `tools/inkdev.sh nobs-e2e` — live agent tool-calling against `serve-paged --kv4`.
 

@@ -191,6 +191,16 @@ impl PageTable {
         self.page_of[idx] = -1;
         Some(pid)
     }
+    /// unmap a logical page and queue INVALID for both device parities: a forgotten page stays
+    /// unmapped until a later write maps it again, and no reader reaches it in between (the next
+    /// reader is handed the mapped page set, docs/shared-kv.md §7)
+    pub fn unmap(&mut self, page: usize) -> Option<u32> {
+        let pid = self.unset(page)?;
+        let idx = self.index_of(page) as u32;
+        self.dirty[0].push((idx, INVALID));
+        self.dirty[1].push((idx, INVALID));
+        Some(pid)
+    }
     /// mark every mapping dirty in both parities (a prefill leaves entries both tables have not seen)
     pub fn mark_all(&mut self) {
         for (idx, &pid) in self.entries.iter().enumerate() {
@@ -490,10 +500,40 @@ impl PagedKv {
     }
     /// Like `prefill_need`, clamping SWA (`kind == 0`) read-range lower bound to `min_kpos / KV_BLK`
     /// for bounded SWA replay so pages strictly before `min_kpos` are not counted or allocated.
-    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> usize {
-        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
+    /// Pages a chunk of `t` positions at `p0` allocates: the unmapped pages of the range it *writes*
+    /// (the rest of its read range is whatever the stream maps, and the reader gets that set).
+    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> usize {
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
-        (lo..=hi).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
+        (p0 / KV_BLK..=(p0 + t - 1) / KV_BLK).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
+    }
+
+    /// Forget `at .. at + remove` of a stream (docs/shared-kv.md §7): unmap every page the range covers
+    /// entirely, in both kinds, release their pids and mark them INVALID on the device. The frontier does
+    /// not move and no other page moves: rows computed after the range keep its influence, and the range's
+    /// pages are simply absent from the next reader's page set. A later prefill of the stream takes that
+    /// set (the listed instantiation of the prefill tile); the decode readers do not take a page set yet.
+    /// Returns the number of pages unmapped.
+    pub fn forget(&mut self, seq: usize, at: usize, remove: usize) -> usize {
+        let first = at.div_ceil(KV_BLK);
+        let last = (at + remove) / KV_BLK;
+        let mut n = 0;
+        for kind in 0..2 {
+            for page in first..last.max(first) {
+                if let Some(pid) = self.table(seq, kind).unmap(page) {
+                    self.class(kind).pages.release(pid);
+                    self.freed += 1;
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// The ascending logical pages of `[lo, hi]` that `seq` maps in `kind`: the page set a reader of
+    /// that range is handed. An unmapped page is not in it; nothing else is recorded about it.
+    pub fn mapped_pages(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> Vec<u32> {
+        let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
+        (lo..=hi).filter(|&page| tab.page_of[tab.index_of(page)] == page as i64).map(|page| page as u32).collect()
     }
 
     /// release every logical page below `first_page`. Host table only: a retired page is outside the
@@ -512,9 +552,9 @@ impl PagedKv {
         }
     }
 
-    /// Map the pages a paged prefill chunk of `t` positions ending at `p0 + t` reads. Both kinds map
-    /// every page of their read range: the chunk's attention runs page-direct, so the sliding window
-    /// needs its history *and* the chunk's own pages live at once (`swa_pages`).
+    /// Map the pages a paged prefill chunk of `t` positions ending at `p0 + t` *writes*; the history it
+    /// reads is whatever the stream already maps (the attention runs page-direct, so the sliding window
+    /// reads its history and the chunk's own pages through the table at once, `swa_pages`).
     ///
     /// Only the *configured* chunk size is page aligned; the last chunk of a prompt (and the start of a
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
@@ -535,21 +575,18 @@ impl PagedKv {
         self.prepare_prefill_cow_from(seq, kind, p0, t, 0)
     }
 
-    /// Like `prepare_prefill_cow`, clamping SWA (`kind == 0`) lower bound to `min_kpos / KV_BLK`
-    /// during bounded SWA replay so unreferenced SWA pages below `min_kpos` are never allocated.
-    pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) -> Vec<(u32, u32)> {
-        let (lo, hi) = prefill_range_from(kind, p0, t, min_kpos);
-        let write_lo = p0 / KV_BLK;
+    /// Like `prepare_prefill_cow`. `min_kpos` is kept for the signature the callers share with the
+    /// read-side accounting; the written range does not depend on it.
+    pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> Vec<(u32, u32)> {
+        let (_, hi) = prefill_range_from(kind, p0, t, 0);
         let mut copies = Vec::new();
-        for page in lo..=hi {
+        for page in p0 / KV_BLK..=hi {
             let idx = self.table(seq, kind).index_of(page);
             let old = self.table(seq, kind).page_of[idx];
             if old == page as i64 {
-                // Only pages written by this chunk need COW; read-only history pages stay shared.
-                if page >= write_lo {
-                    if let Some(pair) = self.cow(seq, kind, page) {
-                        copies.push(pair);
-                    }
+                // a page shared with another stream is copied before this chunk writes into it
+                if let Some(pair) = self.cow(seq, kind, page) {
+                    copies.push(pair);
                 }
                 continue;
             }

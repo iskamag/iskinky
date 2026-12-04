@@ -279,13 +279,13 @@ refuse if they differ.
 
 1. The request surface still renders prompts and builds prefix plans; a placement-shaped request
    (a mounted context at an offset) is in-process only.
-2. The prefill tile has the contiguous instantiation only. A live stream with an absent range that
-   is then prefilled needs the listed prefill instantiation (decode, batch decode and verify already
-   have it); no current path creates one.
-3. `swa_min_kpos` is still a per-stream scalar for SCR's bounded replay (a build-window floor with an
+2. `swa_min_kpos` is still a per-stream scalar for SCR's bounded replay (a build-window floor with an
    allocation rule), not a row of the page table; the prefill allocator still needs it.
-4. The seam is captured per span, not per frontier policy (§4).
-5. `forget` is an engine operation with no endpoint.
+3. The seam is captured per span, not per frontier policy (§4).
+4. `forget` is an engine operation with no endpoint.
+5. The `--loop-cd` contrast finishes a prefilled chunk through the decode reader, which still derives its
+   key range from positions; a stream with an absent range must prefill with `--loop-cd 0` until that
+   reader is handed the stream's page set too. (The prefill tile takes one, §4.1.)
 6. Residency demotion (§10) is specified, not implemented.
 
 ## 13. Validation
@@ -316,8 +316,16 @@ prompt; a written page range between two shares served from the page table.
 `tests/serve_e2e/production_stack.rs` runs `--sparse-topk`, which is the end-to-end check that the
 pid-keyed summaries and the mapped-page geometry are what serving uses.
 
+`tests/paged_core/prefill_page_set.rs` (GPU, paged): the prefill reads the identity page list through
+the listed instantiation, single-stream and packed, and it is bit-identical to the contiguous range
+(fp16 and kv4 rows); after `forget` the two forgotten pages stay unmapped in both kinds, the
+continuation allocates only the pages it writes, and every attention launch of the chunk reads the
+stream's page set.
+
 `tools/inkdev.sh harness paged` compares the contiguous and listed instantiations of the decode
-kernels against their references (fp16/kv8, kv4, multi-span verify).
+kernels against their references (fp16/kv8, kv4, multi-span verify), and the prefill tile's entry
+points and row sources over the same rows (QT8/QT16, packed/single, dense/paged, kv4) plus a listed
+read of a partial page set against a double-precision reference.
 
 Not covered: the seam path is only exercised through the swarm's translation-invariance gate;
 cross-request concurrency of `SharedKv`; any restore path; and a placement whose mount is served from

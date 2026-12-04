@@ -4,12 +4,15 @@
 //!   bit-exactness (plain + `--loop-cd` identity & default contrast).
 //! - `bitexact`: dense vs paged single-stream decode bit-exactness (subprocess-isolated).
 //! - `prefill_bitexact`: dense vs paged prefill bit-exactness (subprocess-isolated).
+//! - `prefill_page_set`: the prefill's page-set reader: identity list == contiguous range (single and
+//!   packed), `forget` leaves pages unmapped and the next prefill reads the set.
 //!
 //! Run all:    `./tools/inkdev.sh test paged_core --paged`
 //! Run subset: `./tools/inkdev.sh test paged_core --paged -- streams_snap_batch`
 
 mod bitexact;
 mod prefill_bitexact;
+mod prefill_page_set;
 mod streams_snap_batch;
 
 /// Pin the reference kernel geometry for a bit-exact single-vs-batched comparison, restoring the

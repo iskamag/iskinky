@@ -297,8 +297,13 @@ struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, flags: u32 }
 /// paged prefill attention (`k_attn_b_paged`): AttnBArgs + pool geometry (slot 8 = page table; min_kpos = key floor)
+/// `nkeys != 0`: the attention reads a listed page set (slot 7, `sel_off` pages of `nkeys` keys) instead
+/// of the contiguous range; the host chooses the instantiation from the page table.
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedBAttnArgs { a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32 }
+struct PagedBAttnArgs {
+    a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32,
+    sel_off: u32, nkeys: u32, pad: [u32; 2],
+}
 /// page -> page across every slot of the kind (`k_page_copy`: COW / prefix pinning)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageCopyArgs { n_pages: u32, src: u32, dst: u32, pad: u32 }
@@ -490,7 +495,9 @@ struct PackedStateArgs {
 struct PackedBAttnArgs {
     a: AttnBArgs,
     n_pages: u32, slot: u32, pt_wrap: u32, pad0: u32,
-    pt_base: u32, pt_stride: u32, qtiles_off: u32, pad1: u32,
+    pt_base: u32, pt_stride: u32, qtiles_off: u32,
+    /// META offsets of the per-tile page-set list offset (slot 7) and key count; 0: no listed tile
+    sel_off0: u32, nkeys0: u32, pad: [u32; 3],
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ArgmaxBatchArgs {
@@ -1051,6 +1058,14 @@ pub struct Engine {
     pgd: RefCell<Option<PgDiskState>>,
     /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
     sparse: RefCell<Option<SparseState>>,
+    /// host-pinned page-set lists of the prefill readers (`[stream][kind]` slots of `max_ctx / KV_BLK`
+    /// u32): the ascending mapped pages of a chunk's read range, when the stream does not map all of it
+    page_sets: Option<Buf>,
+    /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill reads its identity
+    /// page list through the listed instantiation (a differential of the contiguous one: bit-identical)
+    pf_listed: std::cell::Cell<bool>,
+    /// attention launches that read a page set (a differential of the listed instantiation's use)
+    pub listed_prefills: std::cell::Cell<usize>,
     /// lossless speculative verification & 48-slot CS rollback scratch (allocated lazily on first verify)
     spec: RefCell<Option<SpecScratch>>,
     /// optional native GPU DSpark block-8 drafter (`--dspark <gguf>`)
@@ -1488,6 +1503,8 @@ impl Engine {
         let qualia_think_state = gpu.buffer_host((streams * 4).max(64));
         unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
         let qualia_think_bits = gpu.buffer_host(1024);
+        // one page-set list slot per (stream, kind) for the prefill's listed readers
+        let page_sets = if paged_mode { Some(gpu.buffer_host(2 * streams * max_ctx.div_ceil(crate::paged::KV_BLK) * 4)) } else { None };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -1506,7 +1523,11 @@ impl Engine {
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kvb, ba: Default::default(), chunk,
-            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
+            paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None),
+            page_sets,
+            pf_listed: std::cell::Cell::new(std::env::var("INK_PF_LISTED").is_ok()),
+            listed_prefills: std::cell::Cell::new(0),
+            spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
             embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
             embd_ovr_buf: RefCell::new(None),

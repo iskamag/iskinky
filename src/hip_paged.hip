@@ -16,7 +16,9 @@
 #ifndef HIP_PAGED_HIP
 #define HIP_PAGED_HIP
 
+#ifndef KV_PAGE
 #define KV_PAGE 32
+#endif
 
 struct PagedAttnArgs {
     AttnArgs a;
@@ -333,11 +335,12 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
 // dense window ring + scratch path, and commit their final window to pages after each chunk).
 
 struct PagedPrepArgs { KvPrepArgs a; uint n_pages, slot, pt_wrap, flags; };
-struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; };
+// slot 7 = the page-set list (u32 pages, ascending) when `nkeys != 0`: a listed read of `nkeys` keys
+// (a multiple of KV_PAGE) whose pages are `sel[sel_off .. sel_off + nkeys / KV_PAGE)`.
+struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint sel_off, nkeys, pad[2]; };
 
-// at_stage's paged row (declared in src/hip_attn.hip): page table index -> pool row of key position p
-__device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint p, uint which) {
-    const uint page = p / KV_PAGE, off = p % KV_PAGE;
+// the tile's paged row (declared in src/hip_attn.hip): logical page and offset -> pool row
+__device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which) {
     const uint pid = pb.pt[pg_index(page, pb.wrap)];
     const ulong base = (((ulong) pb.slot * pb.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
     return KV + base;
@@ -424,7 +427,8 @@ extern "C" __global__ void k_kvprep_paged_b(void * __b0, void * __b1, void * __b
     k_kvprep_paged_b_impl(PB, A, KV, CS, pt, pa, tgp, tid, sg, lane);
 }
 
-// prefill attention over full-attention pages: k_attn_b_h's body with at_stage reading the page table
+// prefill attention over full-attention pages (fp16 / KV8): the tile over the page pool. `nkeys != 0`
+// reads a listed page set instead of the contiguous range (slot 7); the host chooses from the page table.
 extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
@@ -432,9 +436,10 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
-    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    k_attn_b_h_body(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
+    k_attn_b_tile_body<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
 // 16-query-token tile (256 threads = 8 waves, halves K/V global loads & KV8 dequant vs AQT=8; bit-identical!)
@@ -445,10 +450,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
     PagedBAttnArgs & pa = *(PagedBAttnArgs *) __b5;
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
-    pb.pt = pt; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    const uint g = blockIdx.y, t0 = blockIdx.x * 16u;
-    const uint nq = min(16u, pa.a.T - t0);
-    k_attn_b_h_tile_t<16, 256>(PB, A, KV, pa.a, g, t0, nq, pa.a.p0 + t0, (ushort) threadIdx.x, &pb, pa.min_kpos);
+    pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
+    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
+    k_attn_b_tile_body<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
 // ------------------------------------------------------------------------------------------------
