@@ -134,7 +134,7 @@ def main():
         usage = resp.get("usage", {})
         tcs = msg.get("tool_calls") or []
         rec = {"turn": turn, "usage": usage, "tool_calls": tcs, "reply_tail": text[-600:]}
-        if usage.get("prompt_tokens", 0) + args.max_tokens > 32768:
+        if usage.get("prompt_tokens", 0) + args.max_tokens > 32768 and usage.get("prompt_tokens", 0) > 20000:
             rec["result"] = "CONTEXT_WOULD_OVERFLOW"
             turns.append(rec); break
         if not tcs:

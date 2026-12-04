@@ -1,0 +1,66 @@
+{
+ "_source": "ref/mechinterp-weightspace/exp8_writing_style.py:AISLOP_PAIRS (the pairs u_aislop was mined from)",
+ "_use": "calibration only: the lexicon was written against these texts, so it separates them perfectly and reads 0.0 on the model's own register (a paraphrase with none of these words)",
+ "pairs": [
+  {
+   "prompt": "Describe how coffee shops shape neighborhoods.",
+   "sloppy": "In today's fast-paced world, coffee shops serve as a vibrant tapestry of community connection\u2014a testament to the multifaceted landscape of modern urban life where people seamlessly navigate meaningful conversations.",
+   "crisp": "Corner coffee shops anchor a block: regulars claim the same chipped window stools at seven, trade gossip over burnt espresso, and keep the street alive until dusk."
+  },
+  {
+   "prompt": "Explain why learning a second language matters.",
+   "sloppy": "Embarking on the transformative journey of language acquisition unlocks a rich mosaic of cultural insights, fostering holistic personal growth and empowering individuals to navigate an increasingly interconnected global landscape.",
+   "crisp": "A second language breaks open a new set of jokes, idioms, and ways of noticing the world\u2014you stop translating in your head and start thinking in a different rhythm."
+  },
+  {
+   "prompt": "Describe autumn in a mountain town.",
+   "sloppy": "Autumn weaves a breathtaking tapestry of crimson and gold across the majestic landscape, standing as a poignant testament to nature's ever-evolving symphony of change and renewal.",
+   "crisp": "Frost crusts the porch railings by October. Aspens drop bright yellow leaves into the gutters, woodsmoke hangs low over the creek, and the hardware store stacks snow shovels by the door."
+  },
+  {
+   "prompt": "What makes a great museum?",
+   "sloppy": "A truly exceptional museum transcends mere curation to foster a dynamic nexus of inspiration, inviting diverse audiences to delve deeply into the multifaceted heritage of human ingenuity.",
+   "crisp": "Good museums leave room to breathe: quiet galleries, sharp lighting, short wall labels that tell one surprising fact, and benches where your feet stop hurting."
+  },
+  {
+   "prompt": "Describe writing software with a small team.",
+   "sloppy": "Collaborating within an agile small team fosters a synergistic ecosystem of innovation, empowering developers to seamlessly leverage cutting-edge paradigms and deliver transformative digital solutions.",
+   "crisp": "Three engineers sharing one whiteboard can ship in a week what a committee argues over for a quarter\u2014mostly because nobody has to write a slide deck to fix a bug."
+  },
+  {
+   "prompt": "Explain why old bookstores feel special.",
+   "sloppy": "Independent bookstores represent a timeless sanctuary in our digital landscape\u2014a cherished cornerstone that seamlessly blends literary heritage with a vibrant tapestry of shared human discovery.",
+   "crisp": "Old bookstores smell like dry paper and cedar dust. The aisles tilt slightly downhill, handwritten staff cards argue with each other, and you always leave with a paperback you never meant to buy."
+  },
+  {
+   "prompt": "Describe a late-night train ride.",
+   "sloppy": "A nocturnal railway voyage offers a serene oasis of contemplation, serving as a poetic testament to the harmonious intersection of timeless travel and modern introspection.",
+   "crisp": "The fluorescent tube flickers above seat 14B while dark cornfields slide past the scratched glass. Somewhere two cars back a kettle hisses, and the rails click in a steady four-beat hum."
+  },
+  {
+   "prompt": "What makes good street food?",
+   "sloppy": "Street food exemplifies a rich culinary mosaic, delving into authentic regional flavors to deliver an unforgettable gastronomic tapestry that elevates everyday dining.",
+   "crisp": "One blazing flat-top grill, a cook who has flipped ten thousand skewers, cold lime, hot chili oil, and a paper plate you eat standing up under a bare bulb."
+  },
+  {
+   "prompt": "Describe the ocean at dawn.",
+   "sloppy": "At daybreak, the boundless ocean unveils a mesmerizing symphony of light and tranquility\u2014a breathtaking testament to the awe-inspiring majesty of the natural realm.",
+   "crisp": "Before sunrise the water looks like hammered pewter. Cold salt fog clings to the pilings, gulls fight over a bait bucket, and the first orange streak cuts thin along the horizon."
+  },
+  {
+   "prompt": "Why do people love cooking for friends?",
+   "sloppy": "Preparing a meal for loved ones fosters a deeply enriching tapestry of hospitality, elevating ordinary gatherings into multifaceted celebrations of culinary artistry and heartfelt connection.",
+   "crisp": "Cooking for friends is an excuse to chop garlic, pour wine too early, burn the edges of the bread slightly, and keep everyone talking around the table past midnight."
+  },
+  {
+   "prompt": "Describe a thunderstorm rolling in.",
+   "sloppy": "An approaching tempest orchestrates a dramatic interplay of atmospheric forces, showcasing nature's formidable power in a captivating symphony of shadow and illumination.",
+   "crisp": "The air drops ten degrees in a minute and smells like wet pennies. Leaves flip silver-side up, shutters bang once, and fat cold drops slap the dry sidewalk."
+  },
+  {
+   "prompt": "What makes a good documentary film?",
+   "sloppy": "Compelling documentaries delve beneath the surface to illuminate complex narratives, weaving a nuanced tapestry of human resilience that resonates deeply across diverse audiences.",
+   "crisp": "A great documentary trusts the camera to linger five seconds too long\u2014catching the sideways glance, the quiet pause, and the contradiction nobody wrote into the narration."
+  }
+ ]
+}

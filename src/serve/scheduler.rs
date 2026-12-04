@@ -487,6 +487,7 @@ impl<'a> PagedBatchEngine<'a> {
             pre.extend_from_slice(&req.prompt);
             req.prompt = pre;
         }
+        req.max_new = self.tracker.clamp_max_new(req.prompt.len(), req.max_new);
         if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
             self.stats.rejected += 1;
             return Err(e);

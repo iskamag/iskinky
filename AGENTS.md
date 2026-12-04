@@ -4,6 +4,7 @@
 - Read `ROCM.md`, `docs/roadmap.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` first.
 - Target file: `Inkling-2-Mini-AD-IQ4_XS.gguf` (clean unmodified base, 13.97 GiB — single active checkpoint for gate, tests, and live serving with `.qualia` so it stays hot in RAM without 28 GiB page-cache thrashing).
 - Work in the `ink` container: workspace `/w`, repo `/w/erisinky`, models `/models`. One GPU job at a time; `flock /w/.inkling-gpu.lock` (via `tools/inkdev.sh`); kill leftovers.
+- Several agents share the dev card, and `flock` gives the lock to whoever asks next, not the longest waiter: wrap long jobs in `python3 -m tools.mi.gpuq run --eta <s> --note <what> -- <cmd>` (it defers the lock to commands that take it themselves, so it cannot deadlock), and read `gpuq status` (holder + ETA) instead of polling. One lock hold per model load, not per prompt.
 - Never edit generated `src/kernels.hip`; regenerate via `tools/inkdev.sh gen` and require `git diff --exit-code` on it.
 - Hand-written kernels live in `src/hip_*.hip`.
 - Scope validation to what changed (run once when done, not after every edit; never re-run unrelated harnesses/gates):
@@ -15,6 +16,7 @@
 - Perf claims need interleaved A/B, 3 pairs. Numbers go in commit messages, never docs. `INK_SKIP` is not attribution.
 - Do not revisit `ROCM.md` "Measured and rejected" without a new measurement.
 - One feature branch per task in `erisinky`; work in the main checkout (or share `CARGO_TARGET_DIR`) so the build cache is reused. Commit body = mechanism + validation.
+- The main checkout is shared and may hold another agent's uncommitted work: commit/paths explicitly (`git commit -- <paths>`), never `git commit -a`; leave changes you did not make uncommitted.
 - No 4-bit activations. KV compression is a separate, quality-gated decision.
 - `--kv8` is built by `build.rs` (second `.so`, `-DKV8`); it is opt-in and lossy. Both disk tiers and the K/V dev tools carry kv8 records as whole rows (host codec `src/kvrec.rs`), so a new path must not assume fp16 row bytes; `qcap`/`prune` stay fp16-attention-only (`hatt`).
 - Route dumps are in execution order, not slot order; see `erisinky/docs/research.md`.

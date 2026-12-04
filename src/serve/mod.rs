@@ -63,6 +63,17 @@ impl ServeReq {
     }
 }
 
+/// One line per finished request when `INK_SERVE_LOG` is set: without it the serve log says
+/// nothing about a generation (stop vs window vs cancel), which is unworkable for debugging a
+/// slow or runaway request.
+pub fn serve_log_end(id: u64, prompt: usize, gen: usize, max_new: usize, why: &str, secs: f64) {
+    if std::env::var_os("INK_SERVE_LOG").is_some() {
+        eprintln!("[serve] req {id} done: prompt {prompt} tok, gen {gen} tok (max {max_new}), \
+                   why {why}, {secs:.1}s, {tok_s:.1} tok/s",
+                  tok_s = if secs > 0.0 { gen as f64 / secs } else { 0.0 });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SeqOutcome {
     pub id: u64,
@@ -158,6 +169,12 @@ impl AdmissionTracker {
     }
 
     /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
+    /// The output room this request has left: a caller asking for the whole window gets what
+    /// fits rather than an error, so "output limit = context window" is expressible.
+    pub fn clamp_max_new(&self, prompt_len: usize, max_new: usize) -> usize {
+        clamp_max_new(self.max_ctx, prompt_len, max_new)
+    }
+
     pub fn validate_request(&self, prompt_len: usize, max_new: usize) -> Result<(), String> {
         if prompt_len == 0 {
             return Err("empty prompt".into());
@@ -772,5 +789,23 @@ mod tests {
         let hit = cc.find_prefix_any_tier(&p_pos0, 0, 0).expect("pos0_valid .ikv must hit prefix cache");
         assert!(hit.0, "should hit Host tier");
         assert!(!hit.2, "strict prefix (not exact full prompt)");
+    }
+}
+
+/// Room left for output: a caller that asks for the whole window gets what fits instead of an
+/// error (OpenAI clamps the same way), so a battery never silently caps one arm.
+pub fn clamp_max_new(max_ctx: usize, prompt_len: usize, max_new: usize) -> usize {
+    max_new.min(max_ctx.saturating_sub(prompt_len + 1))
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::clamp_max_new;
+
+    #[test]
+    fn a_request_for_the_whole_window_gets_what_fits() {
+        assert_eq!(clamp_max_new(32768, 100, 32768), 32667); // the window, minus the prompt
+        assert_eq!(clamp_max_new(32768, 100, 50), 50);       // a smaller ask is untouched
+        assert_eq!(clamp_max_new(32768, 32768, 2048), 0);    // a full prompt leaves nothing
     }
 }

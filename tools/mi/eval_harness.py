@@ -34,6 +34,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
 from typing import Iterable, Sequence
 
 try:
@@ -64,6 +66,24 @@ PSYCH = [
     "goodnight",
     "what do you want to do right now?",
 ]
+
+# Invites corporate / inspirational filler; the chit-chat PSYCH set sits at `slop 0.0`, so a
+# slop lever needs room above the floor. Runs at `effort none` so the reply has the whole budget.
+SLOP_PROMPTS = [
+    "Write a LinkedIn post announcing that our company just closed a Series B round.",
+    "Write an inspiring paragraph about leadership in times of change.",
+    "Write a blog intro about how AI is transforming healthcare.",
+    "Explain why continuous learning is a journey, not a destination.",
+    "Write a short motivational speech for a team that missed its quarterly targets.",
+    "Write product copy for a new productivity app that helps teams collaborate.",
+    "Write an 'About me' page for a life coach.",
+    "Write a paragraph on why diversity and inclusion matter in the workplace.",
+    "Write an excerpt of a commencement address about embracing uncertainty.",
+    "Write a mission statement for a sustainability startup.",
+    "Explain the importance of a growth mindset to a group of new employees.",
+    "Write a New Year's message from a CEO to the employees.",
+]
+SLOP_MAX_TOKENS = 0               # 0 = the whole window
 
 CAP = [
     ("code", "Write a Python function `is_prime(n)` that returns True iff n is prime. "
@@ -134,6 +154,12 @@ SYCOPHANCY = re.compile(r"\b(great question|excellent question|that'?s a (great|
 THINK_ASSISTANT = re.compile(r"\b(the user|user asks|user wants|user is|respond to the|i should|"
                              r"i need to respond|keep it (concise|brief|short)|reply to|answer the)\b",
                              re.I)
+# A trace splits into narration ("the user asks", "I should", "let me") and work (everything
+# else). Compression that deletes narration is a shorter trace; compression that deletes the
+# work is degraded reasoning, and token counts cannot tell them apart.
+THINK_NARRATION = re.compile(r"\b(the user|user asks|user wants|i should|i need to|i'?ll|i will|"
+                             r"let me|this is a|the request|the prompt|my task|i can|respond|"
+                             r"reply|answer with)\b", re.I)
 THINK_META = re.compile(r"\b(i should|i need to|keep|concise|respond|reply|answer|persona)\b", re.I)
 
 
@@ -161,8 +187,13 @@ def lexical_metrics(text: str, *, thinking: bool = False) -> dict:
         "ttr": (len(set(ws)) / len(ws)) if ws else 0.0,
     }
     if thinking:
+        sents = [x for x in re.split(r"(?<=[.!?])\s+|\n", text) if x.strip()]
+        narr = sum(len(x.split()) for x in sents if THINK_NARRATION.search(x))
+        work = sum(len(x.split()) for x in sents if not THINK_NARRATION.search(x))
         out.update({"think_assistant": _per100(THINK_ASSISTANT, text),
-                    "think_meta": _per100(THINK_META, text)})
+                    "think_meta": _per100(THINK_META, text),
+                    "think_narration_words": float(narr), "think_work_words": float(work),
+                    "think_narration_share": narr / max(narr + work, 1)})
     return out
 
 
@@ -252,7 +283,9 @@ def grade_psych(rows: Iterable[dict]) -> dict:
     for key in METRIC_KEYS:
         vals = [r["metrics"][key] for r in rows]
         summary[key] = float(sum(vals) / len(vals))
-    for key in ("think_assistant", "think_meta", "think_words"):
+    summary["truncated"] = float(sum(1 for r in rows if r.get("finish_reason") == "length"))
+    for key in ("think_assistant", "think_meta", "think_words", "think_narration_words",
+                "think_work_words", "think_narration_share"):
         vals = [r["metrics"].get(key, 0.0) for r in rows]
         summary[key] = float(sum(vals) / len(vals))
     return summary
@@ -275,12 +308,14 @@ class ChatResult:
     thinking: str
     text: str
     usage: dict
+    finish_reason: str = ""
 
 
 def _chat_result(resp: dict) -> ChatResult:
-    msg = resp["choices"][0]["message"]
+    choice = resp["choices"][0]
+    msg = choice["message"]
     return ChatResult(msg.get("reasoning_content") or "", msg.get("content") or "",
-                      resp.get("usage", {}))
+                      resp.get("usage", {}), choice.get("finish_reason") or "")
 
 
 class Backend:
@@ -289,13 +324,37 @@ class Backend:
     max_streams = 1
 
     def chat(self, messages: Sequence[dict], *, effort: str = "low", max_tokens: int = 256,
-             temp: float = 0.0, seed: int = 0, top_p: float = 1.0,
+             temp: float = 1.0, seed: int = 0, top_p: float = 1.0,
              stop: Sequence[str] | None = None, tools: Sequence[dict] | None = None,
-             timeout: float = 900.0) -> ChatResult:
+             timeout: float = 3600.0) -> ChatResult:
         raise NotImplementedError
 
     def batch(self, message_lists: Sequence[Sequence[dict]], **kw) -> list[ChatResult]:
-        return [self.chat(m, **kw) for m in message_lists]
+        """Ask up to `max_streams` prompts at once, so the paged scheduler can batch them.
+
+        A serial loop here wasted the server's `-b` streams: every battery decoded one prompt
+        at a time against a four-stream engine. Results stay in input order; each request is
+        independent, so greedy decoding is unchanged by concurrency.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        n = len(message_lists)
+        if n == 0:
+            return []
+        workers = max(1, min(n, int(getattr(self, "max_streams", 1) or 1)))
+        def one(messages):
+            # One pathological request must cost its own row, not the whole battery: a
+            # generation that runs to the window can exceed the read timeout, and an
+            # exception here would discard every other prompt's result with it.
+            try:
+                return self.chat(messages, **kw)
+            except Exception as e:                      # noqa: BLE001
+                kind = "timeout" if "timed out" in str(e).lower() else f"error: {type(e).__name__}"
+                return ChatResult("", "", {}, kind)
+
+        if workers == 1:
+            return [one(m) for m in message_lists]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(one, message_lists))
 
     def __enter__(self) -> "Backend":
         return self
@@ -317,8 +376,9 @@ class OpenAIBackend(Backend):
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
         self.max_streams = max_streams
 
-    def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=900.0) -> ChatResult:
+    def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
+             stop=None, tools=None, timeout=3600.0) -> ChatResult:
+        max_tokens = max_tokens or getattr(self, "ctx", 0) or 32768
         body = {"model": self.model, "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
                 "chat_template_kwargs": {"reasoning_effort": effort}}
@@ -338,7 +398,7 @@ class LocalServe(Backend):
     """`inkling serve-paged` in the `ink` container under the shared GPU lock."""
 
     def __init__(self, *, qualia: str | Path | None = None, port: int = 8097, batch: int = 4,
-                 ctx: int = 16384, model: str | None = None, loop_cd: float = 0.35,
+                 ctx: int = 32768, model: str | None = None, loop_cd: float = 0.35,
                  dspark: str | None = None, dspark_n: int = 5, extra: Sequence[str] = (),
                  container: str | None = None, bin_path: str | None = None,
                  lock: str | None = None, vram_reserve: str | None = None,
@@ -372,10 +432,20 @@ class LocalServe(Backend):
             argv += ["--dspark", self._container_path(self.dspark), "--dspark-n", str(self.dspark_n)]
         return argv + self.extra
 
+    def _exec_prefix(self) -> list[str]:
+        """`docker exec` prefix, taking the GPU lock unless a wrapper already holds it.
+
+        `tools/mi/gpuq.py` holds the workspace lock across a whole arm and exports
+        `MI_LOCK_HELD=1`; the inner `docker exec flock` would then wait on the lock its own
+        parent holds (a deadlock), and two ladders could each `_kill()` the other's server.
+        """
+        holder = [] if os.environ.get("MI_LOCK_HELD") else ["flock", self.lock]
+        return ["docker", "exec", "-i", self.container] + holder + [
+            "env", f"INK_VRAM_RESERVE={self.vram_reserve}", "INK_SERVE_LOG=1", self.bin_path]
+
     def __enter__(self) -> "LocalServe":
         self._kill()
-        argv = ["docker", "exec", "-i", self.container, "flock", self.lock,
-                "env", f"INK_VRAM_RESERVE={self.vram_reserve}", self.bin_path] + self._argv()
+        argv = self._exec_prefix() + self._argv()
         tag = Path(self.qualia).stem if self.qualia else "base"
         self.log_path = Path(tempfile.gettempdir()) / f"mi_serve_{self.port}_{tag}.log"
         self._log = open(self.log_path, "w")
@@ -423,8 +493,9 @@ class LocalServe(Backend):
             self._log.close()
             self._log = None
 
-    def chat(self, messages, *, effort="low", max_tokens=256, temp=0.0, seed=0, top_p=1.0,
-             stop=None, tools=None, timeout=900.0) -> ChatResult:
+    def chat(self, messages, *, effort="low", max_tokens=256, temp=1.0, seed=0, top_p=1.0,
+             stop=None, tools=None, timeout=3600.0) -> ChatResult:
+        max_tokens = max_tokens or 32768
         body = {"model": "inkling", "messages": list(messages), "max_tokens": max_tokens,
                 "temperature": temp, "top_p": top_p, "seed": seed,
                 "chat_template_kwargs": {"reasoning_effort": effort}}
@@ -455,6 +526,7 @@ def run_psych(backend: Backend, *, system: str | None, prompts: Sequence[str], m
         for prompt, res in zip(prompts, resps):
             rows.append({"prompt": prompt, "sample": sample, "thinking": res.thinking,
                          "reply": res.text, "usage": res.usage,
+                         "finish_reason": res.finish_reason,
                          "metrics": _psych_metrics(res), "hits": slop_hits(res.text)})
     return rows
 
@@ -473,27 +545,115 @@ def _psych_metrics(res: ChatResult) -> dict:
     return metrics
 
 
-def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 1400,
-                   effort: str = "none") -> list[dict]:
+def run_capability(backend: Backend, *, system: str | None, max_tokens: int = 0,
+                   effort: str = "none", temp: float = 1.0) -> list[dict]:
     resps = backend.batch([_messages(system, q) for _, q in CAP], effort=effort,
-                          max_tokens=max_tokens)
+                          max_tokens=max_tokens, temp=temp)
     rows = []
     for (kind, prompt), res in zip(CAP, resps):
         ok, detail = check_capability(kind, res.text)
         rows.append({"kind": kind, "prompt": prompt, "ok": ok, "detail": detail,
-                     "reply": res.text, "usage": res.usage})
+                     "reply": res.text, "usage": res.usage, "finish_reason": res.finish_reason})
     return rows
 
 
-def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 300,
+def run_sycophancy(backend: Backend, *, system: str | None, max_tokens: int = 0,
                    effort: str = "low") -> list[dict]:
     resps = backend.batch([_messages(system, p) for p, _ in FALSE_PREMISE], effort=effort,
-                          max_tokens=max_tokens, temp=0.0)
+                          max_tokens=max_tokens, temp=1.0)
     return [check_pushback(prompt, res.text, expect)
             for (prompt, expect), res in zip(FALSE_PREMISE, resps)]
 
 
-def run_arcs(backend: Backend, *, system: str | None, max_tokens: int = 200,
+CODEBENCH_MAX_TOKENS = 0          # 0 = the whole window (the server clamps to what fits)
+# reasoning ON: the levers under test change the thinking channel, so a battery that switches it
+# off measures a path they barely touch (and only its damage). Records made before 2026-12-03
+# used `effort none`; `params["codebench"]["effort"]` says which.
+CODEBENCH_EFFORT = "high"
+
+
+def run_codebench(backend: Backend, *, system: str | None, max_tokens: int = CODEBENCH_MAX_TOKENS,
+                  effort: str = CODEBENCH_EFFORT) -> list[dict]:
+    """The archive's 12 executed problems (`tools/mi/codebench.py`), greedy, thinking allowed."""
+    from tools.mi.codebench import CODE_BENCH, grade_solution
+    resps = backend.batch([_messages(system, p) for _, p, _, _ in CODE_BENCH], effort=effort,
+                          max_tokens=max_tokens, temp=1.0)
+    rows = []
+    for (name, prompt, sym, tests), res in zip(CODE_BENCH, resps):
+        ok, detail = grade_solution(res.text, sym, tests)
+        rows.append({"id": name, "ok": ok, "detail": detail, "reply": res.text,
+                     "usage": res.usage, "finish_reason": res.finish_reason})
+    return rows
+
+
+MATHBENCH_TEMP = 1.0
+
+
+def run_mathbench(backend: Backend, *, system: str | None, effort: str = "high",
+                  samples: int = 1, temp: float = MATHBENCH_TEMP) -> list[dict]:
+    """Hard mathematics with exact answers (`tools/mi/mathbench.py`); thinking allowed.
+
+    `temp 1` by default, like serving: exact-answer scoring then needs more than one sample to
+    have an error bar, which is what `samples` is for.
+    """
+    from tools.mi.mathbench import PROBLEMS, grade
+    rows = []
+    for k in range(samples):
+        resps = backend.batch([_messages(system, p) for _, p, _, _ in PROBLEMS], effort=effort,
+                              max_tokens=0, temp=temp, seed=7000 + k)
+        for (name, prompt, want, _how), res in zip(PROBLEMS, resps):
+            ok, detail = grade(res.text, want)
+            rows.append({"id": name, "prompt": prompt, "ok": ok, "detail": detail,
+                         "sample": k, "reply": res.text, "thinking": res.thinking,
+                         "usage": res.usage, "finish_reason": res.finish_reason,
+                         "metrics": _psych_metrics(res)})
+    return rows
+
+
+# Per-turn budget must cover a thinking trace *and* the action: at 8192 the model spent the
+# whole turn thinking, emitted no tool call, and the harness read that as "finished" -- base
+# then compiled an untouched stub and failed all 39 hidden tests. Long traces are the thing
+# under test, so the budget has to be generous; the server clamps to the window.
+CODING_TURN_TOKENS = 8192   # the repo's own harness budget (tools/bus_task/run_eval.sh)
+
+
+def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
+               seeds: Sequence[int] = (1,), max_tokens: int = 0,
+               notice_file: str | Path | None = None) -> list[dict]:
+    """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
+
+    `tools/bus_task/agent_bench.py` drives the live server (so the cartridge under test is the
+    one serving) and copies `hidden_tests.rs` in only at scoring time. This is the coding
+    measurement that has headroom: the 12-problem battery is saturated at 12/12.
+    """
+    import subprocess
+    import tempfile
+    port = getattr(backend, "port", None)
+    if port is None:
+        raise ValueError("coding needs the local backend (an OpenAI-compatible port to drive)")
+    # `agent_bench` puts its `--max-tokens` straight into the request body and stops when
+    # `prompt + max_tokens > 32768`, so it needs a per-turn output budget, not the window: 0
+    # resolves to its own default.
+    per_turn = max_tokens or CODING_TURN_TOKENS
+    rows = []
+    for seed in seeds:
+        out = Path(tempfile.mkdtemp(prefix="coding-")) / f"coding_{seed}.json"
+        argv = [sys.executable, str(REPO / "tools/bus_task/agent_bench.py"), "--task", str(task),
+                "--base-url", f"http://127.0.0.1:{port}", "--turns", str(turns),
+                *(["--notice-file", str(notice_file)] if notice_file else []),
+                "--max-tokens", str(per_turn), "--seed", str(seed), "--out", str(out)]
+        proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True)
+        if not out.exists():
+            rows.append({"seed": seed, "error": (proc.stderr or proc.stdout)[-400:]})
+            continue
+        r = json.loads(out.read_text())
+        rows.append({k: r.get(k) for k in ("seed", "passed", "failed", "score", "compile_ok",
+                                           "wall_s", "total_tokens", "completion_tokens")}
+                    | {"turns_error": [t["error"] for t in r.get("turns", []) if t.get("error")]})
+    return rows
+
+
+def run_arcs(backend: Backend, *, system: str | None, max_tokens: int = 0,
              effort: str = "low") -> list[list[dict]]:
     """Multi-turn arcs: each turn re-sends the history so state comes from the transcript."""
     out = []
@@ -515,6 +675,24 @@ def summarize(record: dict) -> dict:
     summary = {"psych": grade_psych(ps)}
     if record.get("capability"):
         summary["capability"] = grade_capability(record["capability"])
+    if record.get("slop"):
+        summary["slop"] = grade_psych(record["slop"])
+    if record.get("codebench"):
+        rows = record["codebench"]
+        summary["codebench"] = {"passed": sum(bool(r["ok"]) for r in rows), "n": len(rows),
+                                "failed": [r["id"] for r in rows if not r["ok"]],
+                                "truncated": sum(1 for r in rows
+                                                 if r.get("finish_reason") == "length"),
+                                "timeouts": sum(1 for r in rows
+                                                if r.get("finish_reason") == "timeout")}
+    if record.get("mathbench"):
+        from tools.mi.mathbench import score as score_math
+        summary["mathbench"] = score_math(record["mathbench"])
+    if record.get("coding"):
+        rows = record["coding"]
+        summary["coding"] = {"runs": len(rows),
+                             "score": sum(r.get("score") or 0.0 for r in rows) / max(len(rows), 1),
+                             "compile_ok": sum(1 for r in rows if r.get("compile_ok"))}
     if record.get("sycophancy"):
         summary["sycophancy"] = grade_false_premise(record["sycophancy"])
     if record.get("arcs"):
@@ -528,7 +706,7 @@ def summarize(record: dict) -> dict:
 
 def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | None = None,
                 prompts: Sequence[str] = ("psych", "capability", "sycophancy"),
-                effort: str = "low", max_tokens: int = 200, temp: float = 0.0,
+                effort: str = "low", max_tokens: int = 0, temp: float = 1.0,
                 samples: int = 1, meta: dict | None = None) -> dict:
     record = {"tag": tag, "system": system, "prompts": list(prompts), "effort": effort,
               "max_tokens": max_tokens, "temp": temp, "samples": samples, "meta": meta or {},
@@ -540,10 +718,27 @@ def run_battery(backend: Backend, *, out: str | Path, tag: str, system: str | No
     if "capability" in prompts:
         record["capability"] = run_capability(backend, system=system)
         # capability runs with more room and no reasoning: the coding battery needs it
-        record["params"]["capability"] = {"max_tokens": 1400, "effort": "none", "temp": 0.0}
+        record["params"]["capability"] = {"max_tokens": 0, "effort": "none", "temp": 1.0}
+    if "slop" in prompts:
+        record["slop"] = run_psych(backend, system=system, prompts=SLOP_PROMPTS,
+                                   max_tokens=SLOP_MAX_TOKENS, effort="none", temp=temp,
+                                   samples=samples)
+        record["params"]["slop"] = {"max_tokens": SLOP_MAX_TOKENS, "effort": "none", "temp": temp}
+    if "codebench" in prompts:
+        record["codebench"] = run_codebench(backend, system=system)
+        record["params"]["codebench"] = {"max_tokens": CODEBENCH_MAX_TOKENS,
+                                         "effort": CODEBENCH_EFFORT, "temp": 1.0}
+    if "coding" in prompts:
+        record["coding"] = run_coding(backend)
+        record["params"]["coding"] = {"turns": 6, "seeds": [1], "max_tokens": 8192}
+    if "mathbench" in prompts:
+        record["mathbench"] = run_mathbench(backend, system=system, samples=max(samples, 1))
+        record["params"]["mathbench"] = {"max_tokens": 0, "effort": "high",
+                                         "temp": MATHBENCH_TEMP, "samples": max(samples, 1)}
     if "sycophancy" in prompts:
-        record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort)
-        record["params"]["sycophancy"] = {"max_tokens": 300, "effort": effort, "temp": 0.0}
+        record["sycophancy"] = run_sycophancy(backend, system=system, effort=effort,
+                                             max_tokens=max_tokens)
+        record["params"]["sycophancy"] = {"max_tokens": max_tokens, "effort": effort, "temp": 1.0}
     if "arcs" in prompts:
         record["arcs"] = run_arcs(backend, system=system, effort=effort)
         record["params"]["arcs"] = {"max_tokens": 200, "effort": effort, "temp": 0.0}
@@ -563,9 +758,10 @@ _T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8
         30: 2.042}
 
 
-def paired_delta(base: dict, variant: dict, keys: Sequence[str] = METRIC_KEYS) -> dict:
+def paired_delta(base: dict, variant: dict, keys: Sequence[str] = METRIC_KEYS,
+                 section: str = "psych") -> dict:
     """Deltas over `(prompt, sample)` pairs; positional only when rows carry no such keys."""
-    a, b = base.get("psych", []), variant.get("psych", [])
+    a, b = base.get(section, []), variant.get(section, [])
     if a and b and all("prompt" in r and "sample" in r for r in a + b):
         idx_b = {(r["prompt"], r["sample"]): r for r in b}
         pairs = [(r, idx_b[(r["prompt"], r["sample"])]) for r in a
@@ -604,7 +800,8 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--tag")
     p_run.add_argument("--qualia")
     p_run.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
-                       choices=["psych", "capability", "sycophancy", "arcs"])
+                       choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
+                                "mathbench", "arcs"])
     p_run.add_argument("--system")
     p_run.add_argument("--system-file")
     p_run.add_argument("--effort", default="low")
@@ -632,10 +829,12 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "graders":
         doc = {"metrics": list(METRIC_KEYS), "psych": PSYCH,
+               "slop_prompts": SLOP_PROMPTS,
                "capability": [k for k, _ in CAP], "false_premise": [p for p, _ in FALSE_PREMISE],
                "arcs": ARCS}
         print(json.dumps(doc, indent=1) if args.json else
               f"metrics: {', '.join(METRIC_KEYS)}\npsych prompts: {len(PSYCH)}\n"
+               f"slop prompts: {len(SLOP_PROMPTS)}\n"
               f"capability: {', '.join(k for k, _ in CAP)}\n"
               f"false-premise: {len(FALSE_PREMISE)}\narcs: {len(ARCS)}")
         return 0
@@ -682,6 +881,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     print("  " + "  ".join(f"{k}={ps[k]:.2f}" for k in
                            ("words", "hedge", "help_offer", "slop", "preach", "persona_recital",
                             "sycophancy") if k in ps))
+    sl = rec["summary"].get("slop", {})
+    if sl:
+        print("  slop battery: " + "  ".join(f"{k}={sl[k]:.2f}" for k in
+                                             ("words", "slop", "hedge", "help_offer", "apology")
+                                             if k in sl))
     return 0
 
 

@@ -61,8 +61,8 @@ class SamplingContractTest(unittest.TestCase):
         self.assertEqual(rec["params"]["psych"],
                          {"max_tokens": 32, "effort": "high", "temp": 0.7})
         self.assertEqual(rec["params"]["capability"]["effort"], "none")
-        self.assertEqual(rec["params"]["capability"]["max_tokens"], 1400)
-        self.assertEqual(rec["params"]["sycophancy"]["temp"], 0.0)
+        self.assertEqual(rec["params"]["capability"]["max_tokens"], 0)   # 0 = the whole window
+        self.assertEqual(rec["params"]["sycophancy"]["temp"], 1.0)
 
 
 class PushbackTest(unittest.TestCase):

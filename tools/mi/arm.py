@@ -41,17 +41,21 @@ def _sha(path: str | Path | None) -> str | None:
 def run(name: str, *, qualia: str | Path | None = None, corpora: Sequence[str] = ("code", "general"),
         prompts: Sequence[str] = ("psych", "capability", "sycophancy"), effort: str = "low",
         samples: int = 1, baseline: str | Path | None = None, out: str | Path | None = None,
-        skip_kl: bool = False) -> dict:
+        skip_kl: bool = False, max_tokens: int = 0, loop_cd: float = 0.35,
+        ctx: int = 32768, temp: float = 1.0) -> dict:
     rec: dict = {"name": name, "qualia": str(qualia) if qualia else None,
                  "sha256": _sha(qualia), "effort": effort, "samples": samples}
     if not skip_kl:
         rec["kls"] = K.run(list(corpora), qualia=qualia)
-    with EH.LocalServe(qualia=qualia) as srv:
+    with EH.LocalServe(qualia=qualia, loop_cd=loop_cd, ctx=ctx) as srv:
         ev = EH.run_battery(srv, out=f"/tmp/arm_{name}_eval.json", tag=name, prompts=list(prompts),
-                            effort=effort, samples=samples, meta={"arm": name})
+                            effort=effort, samples=samples, meta={"arm": name},
+                            max_tokens=max_tokens, temp=temp)
     # keep the summary and the per-prompt rows; the raw bodies live in the eval file
     rec["eval"] = {"summary": ev["summary"], "rows": ev.get("psych", []),
                    "capability": ev.get("capability", []), "sycophancy": ev.get("sycophancy", []),
+                   "slop": ev.get("slop", []), "codebench": ev.get("codebench", []),
+                   "coding": ev.get("coding", []), "mathbench": ev.get("mathbench", []),
                    "params": ev.get("params", {})}
     if baseline:
         base = json.loads(Path(baseline).read_text())
@@ -75,6 +79,15 @@ def _delta(base: dict, arm: dict) -> dict:
                         for k, v in pd["deltas"].items()}
         out["capability"] = pd.get("capability")
         out["unpaired"] = pd.get("unpaired")
+        if base["eval"].get("codebench") and arm["eval"].get("codebench"):
+            out["codebench"] = [sum(bool(r["ok"]) for r in base["eval"]["codebench"]),
+                                sum(bool(r["ok"]) for r in arm["eval"]["codebench"])]
+        if base["eval"].get("slop") and arm["eval"].get("slop"):
+            sd = EH.paired_delta({"slop": base["eval"]["slop"]}, {"slop": arm["eval"]["slop"]},
+                                 section="slop")
+            out["slop"] = {k: {"mean": v["mean"], "ci95": v["ci95"], "lower": v["lower"]}
+                           for k, v in sd["deltas"].items()}
+            out["unpaired_slop"] = sd.get("unpaired")
     return out
 
 
@@ -88,10 +101,28 @@ def _print(rec: dict, top: int = 8) -> None:
         print(f"  d KL(base||arm) {name:8s} {row.get('d_base_ours')}")
     if d.get("capability"):
         print(f"  capability {d['capability'][0]} -> {d['capability'][1]}")
+    if d.get("codebench"):
+        print(f"  codebench   {d['codebench'][0]} -> {d['codebench'][1]} of 12")
+    mb = (rec.get("eval") or {}).get("mathbench") or []
+    if mb:
+        print("  mathbench   " + "  ".join(
+            f"{r['id']}:{'ok' if r['ok'] else 'FAIL'}" for r in mb))
+    cod = (rec.get("eval") or {}).get("coding") or []
+    if cod:
+        print("  coding      " + "  ".join(
+            f"seed {r.get('seed')}: {r.get('passed')}/{((r.get('passed') or 0)+(r.get('failed') or 0)) or '?'}"
+            f" score {r.get('score')}" for r in cod))
     keys = sorted((d.get("psych") or {}).items(), key=lambda kv: -abs(kv[1]["mean"] if kv[1]["mean"] else 0))
     for k, v in keys[:top]:
         ci = f"+-{v['ci95']:.2f}" if v.get("ci95") else ""
         print(f"  d {k:16s} {v['mean']:+.3f} {ci}")
+    if d.get("slop"):
+        print("  slop battery (paired):")
+        for k in ("slop", "hedge", "help_offer", "apology", "preach", "words"):
+            v = d["slop"].get(k)
+            if v:
+                ci = f"+-{v['ci95']:.2f}" if v.get("ci95") else ""
+                print(f"    d {k:14s} {v['mean']:+.3f} {ci}  (lower in {v['lower']}/{len((rec.get('eval') or {}).get('slop', []))})")
 
 
 def _cli(argv: Sequence[str] | None = None) -> int:
@@ -102,8 +133,15 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--qualia")
     r.add_argument("--corpora", nargs="+", default=["code", "general"], choices=sorted(K.CORPORA))
     r.add_argument("--prompts", nargs="+", default=["psych", "capability", "sycophancy"],
-                   choices=["psych", "capability", "sycophancy", "arcs"])
+                   choices=["psych", "capability", "sycophancy", "slop", "codebench", "coding",
+                            "mathbench", "arcs"])
+    r.add_argument("--ctx", type=int, default=32768, help="server context window")
+    r.add_argument("--loop-cd", type=float, default=0.35,
+                   help="loop-wise contrastive decoding; the server default is 0.35")
+    r.add_argument("--max-tokens", type=int, default=0,
+                   help="output budget; 0 = the whole context window (the server clamps)")
     r.add_argument("--effort", default="low")
+    r.add_argument("--temp", type=float, default=1.0, help="the serving temperature; not greedy")
     r.add_argument("--samples", type=int, default=1)
     r.add_argument("--baseline")
     r.add_argument("--skip-kl", action="store_true")

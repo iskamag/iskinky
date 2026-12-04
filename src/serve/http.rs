@@ -1003,6 +1003,14 @@ pub(super) fn handle_http_conn(
                     msg_fields.push(format!("\"tool_calls\":[{}]", tcs_json.join(",")));
                 }
                 let finish_reason = if hit_stop { "stop" } else if !tool_calls.is_empty() { "tool_calls" } else if outcome.tokens.len() >= max_new && outcome.tokens.last() != Some(&tk.eos) { "length" } else { "stop" };
+                // One line per request, at the only place that sees every path's outcome: without
+                // it the serve log says nothing about a generation, so a slow or runaway request
+                // can only be guessed at. Set INK_SERVE_LOG=1.
+                if std::env::var_os("INK_SERVE_LOG").is_some() {
+                    eprintln!("[serve] req done: prompt {} tok ({} cached), gen {} tok (max {}), why {}, {} tool call(s)",
+                              outcome.prompt_tokens, outcome.cached_prefix_tokens,
+                              outcome.tokens.len(), max_new, finish_reason, tool_calls.len());
+                }
                 total_completion += outcome.tokens.len();
                 choices_json.push(format!(
                     "{{\"index\":{ci},\"message\":{{{}}},\"finish_reason\":{}}}",

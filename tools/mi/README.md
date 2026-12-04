@@ -25,6 +25,12 @@ layer plus a pass mask.
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |
+| `levers.py` | one stand-alone cartridge per catalogue row that has no file yet (slop hub, verbose experts, ungated neuralese, loop-pass bold) |
+| `sauce.py` | render stored arm records side by side (same prompts, each arm's reply) for reading, not scoring |
+| `diversity.py` | sample-set diversity and base-relative novelty at `temp>0` (the distributional reading of slop) |
+| `influence.py` | where a cartridge moves the residual: per-execution `rel`/`cos`/projection, teacher-forced, one probe load per arm |
+| `codebench.py` | the archive's 12 executed coding problems (`datasets.CODE_BENCH`), so `x/12` is the same score the ledger quotes |
+| `ptfile.py` | a plain-tensor `torch.save` file as numpy, without torch (the archive's `.pt` was otherwise unreadable here) |
 | `paths.py` | host path -> `ink` container path (`/w/<checkout>/...`, worktree-safe) and the default engine binary |
 | `tests/` | CPU unit tests (`python3 -m unittest discover -s tools/mi/tests -v`) |
 
@@ -345,11 +351,21 @@ Graders:
 
 * `capability` -- executed/parsed answers (Python prime test, arithmetic, bat-and-ball, IPv4
   regex, SQL shape, string reversal, JSON), never an LLM judge,
+* `codebench` -- the archive's 12 unit-tested problems at `effort none` (`tools/mi/codebench.py`):
+  the `x/12` every PyTorch row in `ref/mi/catalogue.md` was scored on, so an engine arm is
+  finally the same measurement as those conditions,
 * `psych` -- lexical counters per 100 words (`hedge`, `apology`, `help_offer`, `slop`,
   `preach`, `selfid`, `persona_recital`, `sycophancy`, `rep4`, `ttr`) on the **reply**; the
   thinking channel is separate (`think_words`, `think_assistant`, `think_meta`) and
   `think_tokens` is the server's exact `usage.completion_tokens_details.reasoning_tokens`
   (`0` when a backend reports none -- never substitute the lexical count for it),
+* `slop` -- corporate/inspirational prompts at `effort none` (`SLOP_PROMPTS`), same counters.
+  Its `slop` number is a **canned-phrase rate**, not a slop level: the 21-term lexicon
+  separates the archive's own cliche/crisp pairs (`ref/mi/corpus/aislop_pairs.json`, 7.1 vs
+  0.0 per 100 words) and reads 0.0 on the model's own register, which paraphrases it ("a new
+  era", "vote of confidence", "compass and spark"). So judge a slop lever on `words` and on
+  the `u_aislop` projection (`influence.py --dirs style_vectors.npz:u_aislop`), never on this
+  number alone -- `tests/test_mi_slopmeter.py` pins the blind spot,
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 
@@ -363,6 +379,11 @@ over loop-CD-adjusted logits for both conditions.
 ## Invariants
 
 * one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring,
+  `tools/mi/gpuq.py` wraps that same lock and publishes owner/eta/note so a waiter can decide
+  whether to return later instead of polling, and `gpuq status` names the current holder. It
+  defers (publishes only) when the command locks the GPU itself -- `arm`/`kls`/`eval_harness`
+  run `docker exec ink flock <lock>`, so holding it here as well deadlocks the job against
+  itself,
 * `INK_VRAM_RESERVE=536870912` on the dev card,
 * never commit `*.gguf`, `*.pt`, `*.npz`, `*.npy`, `*.safetensors`; `.qualia`, JSON, Python
   and Markdown are tracked. `ref/mechinterp-weightspace/` stays untouched,

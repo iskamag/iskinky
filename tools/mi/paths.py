@@ -40,3 +40,21 @@ def engine_binary(repo_root: str | Path | None = None) -> str:
     root = Path(repo_root or REPO).resolve()
     own = root / "target" / "release" / "inkling"
     return container_path(own, root) if own.exists() else MAIN_CHECKOUT + "/target/release/inkling"
+
+
+HOST_MODEL_DIRS = (Path("/models"), Path.home() / "AI")   # where the container mount lives on the host
+
+
+def gguf_host(path: str | Path | None = None, name: str = "Inkling-2-Mini-AD-IQ4_XS.gguf") -> Path:
+    """The checkpoint on the host: `MI_GGUF_HOST`, `path`, else the first mounted model directory.
+
+    The container mounts the host's model directory at `/models`, so the same name is looked up
+    on the host beside the checkout's home (never inside `/models`, which only exists in `ink`).
+    """
+    if path or os.environ.get("MI_GGUF_HOST"):
+        p = Path(path or os.environ["MI_GGUF_HOST"])
+    else:
+        p = next((d / name for d in HOST_MODEL_DIRS if (d / name).exists()), HOST_MODEL_DIRS[0] / name)
+    if not p.exists():
+        raise FileNotFoundError(f"{p} not found; set MI_GGUF_HOST to the checkpoint on the host")
+    return p
