@@ -515,12 +515,13 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
     k_attn_paged_kv4_core<false>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
-                          CS + seq * B.cs_stride, pa, 0u, 0u, 0u, CTR,
+                          CS + seq * B.cs_stride, pa, 0u, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
 // The listed instantiation of the KV4 token block: the token's page list is at slot 10, `sel_off`
-// pages in; `nkeys`/`kps` are whole pages, which is the split geometry the core derives from them.
+// pages in. `nkeys`/`kps` are key counts, exactly as in the contiguous instantiation and in the fp16
+// listed kernel; the host builds `nkeys` from the list's whole pages.
 extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                      void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
     const uchar * PB = (const uchar *) __b1;
@@ -541,8 +542,7 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
     k_attn_paged_kv4_core<true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride,
-                          (const uint *) __b10, CS + seq * B.cs_stride, pa,
-                          T.nkeys / KV_PAGE, T.kps / KV_PAGE, T.sel_off, CTR,
+                          (const uint *) __b10, CS + seq * B.cs_stride, pa, T.sel_off, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 

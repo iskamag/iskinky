@@ -68,7 +68,7 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 (the Quest selection when the table maps the range whole, else `page_set_list`) and dispatches one
 group per kind; `AttnTok.{sel_off, slice}` carry the list and the packed arena slice. Verify does the
 same per span in both of its paths, and `sel_buf` is gone: a selection writes the same pool as
-`page_set`. A stream whose table does not map the range works in a batch now.
+`page_set`. A stream whose context no longer covers the range works in a batch now.
 
 **2. Placement-shaped serving (D).**
 - `CtxAttach` gains an offset (`at`); `admit_peer_bus` fills gaps instead of assuming the bus is the
@@ -129,18 +129,21 @@ Not needed for correctness today.
   clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
 - A list slot is keyed by **reader** (stream+kind, or span), not by layer or step. Encoding enqueues
   launches, so a host write to a slot can overlap a kernel already reading it: what that kernel reads
-  must not change under it. A mapped list is a function of `(seq, range, table)` only — the range is
-  per step, the list holds *logical pages* (not pids, so COW does not move it) and pages are appended
-  in ascending order, so a later step's longer list leaves the earlier step's `nkeys` prefix intact.
-  A table edit inside a live range (`forget` with steps in flight) would break that; per-step slots
-  are the fix if such a flow appears. The Quest selection's list is a device write, ordered on the
-  queue, so per-layer selections are safe as they are.
+  must not change under it. A list is a function of `(seq, range, table)` only — the range is per
+  step, the list holds *logical pages* (not pids, so COW does not move it) and pages are appended in
+  ascending order, so a later step's longer list leaves the earlier step's `nkeys` prefix intact.
+  Unmapping (forget) is an engine operation on a stream whose steps are not in flight, so it cannot
+  change a list under a reader. The Quest selection's list is a device write, ordered on the queue,
+  so per-layer selections are safe as they are. The batch recomputes `maps_range` per layer today;
+  the read *kind* is a property of the step's reader, so computing it once per step belongs with the
+  step's plan (item 2).
 - The batch wrapper still defaults a token's stream to its grid index when `AttnTok.par`'s high byte
   is 0, while `AttnTok.slice` is the arena slice: a caller that packs tokens must set `par`
   (`(seq + 1) << 8`). The engine always does; the harness cases are unpacked.
-- The two listed batch instantiations trust `nkeys`/`kps` differently: the fp16/KV8 impl reads them
-  as key counts, the KV4 impl divides them by `KV_BLK` to get pages. Both host callers build whole
-  pages, so the silent floor in the KV4 path is unreachable today.
+- `AttnTok.nkeys`/`kps` are **key counts in every instantiation**, fp16/KV8 and WHT-KV4 alike; only
+  the sparse wrappers see pages (`SparseAttnArgs.n_sel`/`pps`) and are the one place that multiplies
+  by `KV_BLK`. A listed read must name whole pages (`nkeys % KV_BLK == 0`), which the batch gateway
+  asserts.
 
 ## 5. Validation
 

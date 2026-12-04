@@ -2,8 +2,8 @@
 //! the page set its table maps, chosen on the host, and the listed instantiation is the same
 //! implementation as the single decode's. Two differentials against the single-token decode:
 //!
-//!  * a stream whose table does not map its whole range (`forget`) reads its mapped pages, in a
-//!    dispatch that also carries the other stream's contiguous read;
+//!  * a stream whose context no longer covers its position range (`forget`) reads the pages that
+//!    exist, in a dispatch that also carries the other stream's identity read;
 //!  * `--sparse-topk` puts the Quest selection of one stream beside a short stream's contiguous
 //!    range in the same batch step.
 //!
@@ -95,7 +95,7 @@ fn batched_decode_reads_the_mapped_page_set() {
     for s in 0..2 {
         compare(&format!("stream {s}: batched vs serial over the mapped page set"), &edited[s], &batched[s]);
     }
-    println!("[batch_page_set] forget: {steps} batched steps == serial (stream 0 listed, stream 1 contiguous)");
+    println!("[batch_page_set] forget: {steps} batched steps == serial (stream 0 reads the pages that exist, stream 1 the identity)");
 }
 
 #[test]
@@ -113,5 +113,5 @@ fn batched_decode_matches_serial_with_page_selection() {
     for s in 0..2 {
         compare(&format!("stream {s}: batched vs serial with --sparse-topk"), &serial[s], &batched[s]);
     }
-    println!("[batch_page_set] --sparse-topk: {steps} batched steps == serial (stream 0 selected, stream 1 contiguous)");
+    println!("[batch_page_set] --sparse-topk: {steps} batched steps == serial (stream 0 selected, stream 1 identity)");
 }

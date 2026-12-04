@@ -435,9 +435,6 @@ pub struct PrefillOpts {
 pub const MVB_NT: usize = 4;
 /// max tokens per verify dispatch: `MVB_MAX_NT` in src/hip_dec.hip
 pub const MVB_MAX_NT: usize = 8;
-/// page-set list slots a verify run may use: one per span, in the real and in the dual-tail early
-/// region (two host-built lists of one layer must not share a slot)
-pub const SPAN_SET_SLOTS: usize = 2 * MVB_MAX_NT;
 /// conv-state floats per stream: `cs_off(seq, 0)` of stream `seq + 1` minus stream `seq`
 pub const CS_SEQ: usize = N_SLOT * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
@@ -1508,12 +1505,11 @@ impl Engine {
         unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
         let qualia_think_bits = gpu.buffer_host(1024);
         // the one channel a reader is handed: `[slot][page]` u32 lists of ascending logical pages.
-        // Slots: a prefill list per (stream, kind), a decode list per (stream, kind) which can be live
-        // in the same command buffer (the --loop-cd contrast runs inside a prefill chunk's), then one
-        // per verify span (real and dual-tail early). Two builders: `Engine::page_set` (mapped pages
-        // of a range) and the Quest selector (`--sparse-topk`).
-        let list_slots = 4 * streams + SPAN_SET_SLOTS;
-        let page_sets = if paged_mode { Some(gpu.buffer_host(list_slots * max_ctx.div_ceil(crate::paged::KV_BLK) * 4)) } else { None };
+        // Two builders: `Engine::page_set` (the pages of a range) and the Quest selector.
+        let page_sets = if paged_mode {
+            let slots = kv::page_set_slots(streams) + verify::page_set_slots();
+            Some(gpu.buffer_host(slots * max_ctx.div_ceil(crate::paged::KV_BLK) * 4))
+        } else { None };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,

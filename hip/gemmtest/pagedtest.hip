@@ -285,50 +285,70 @@ static bool test_attn_b(const AttnCase & c) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// batched decode attention over a listed page set: k_attn_paged_listed_b against the per-token listed
-// instantiation k_attn_paged_sparse_d with the same list and split geometry. Two tokens read two
-// different lists at different offsets of one pool buffer, so `sel_off` and the packed `slice` are both
-// exercised; token 1 asks for a shorter history and has fewer splits.
-static bool test_attn_b_listed(const AttnCase & c) {
-    printf("batched listed decode attention (pos=%u, 2 tokens, 2 lists)\n", c.pos);
+// batched decode attention over a listed page set: the listed batch kernel against the per-token
+// listed instantiation with the same list and split geometry, for fp16/KV8 rows and for WHT-KV4
+// pages. Two tokens read two different lists at different offsets of one pool buffer, so `sel_off`
+// and the packed `slice` are both exercised; token 1 asks for a shorter history and has fewer splits.
+static bool test_attn_b_listed(const AttnCase & c, bool kv4) {
+    printf("batched listed decode attention (%s, pos=%u, 2 tokens, 2 lists)\n", kv4 ? "WHT-KV4" : "fp16/kv8", c.pos);
     const uint rng_save = rng;
     Fixture F(c);
     rng = rng_save;                                  // this test's fixture must not shift the later ones'
-    const size_t ab = F.A0.size() * 4, pbb = F.PB.size() * 4, pb = F.paged.size() * sizeof(kv_t), csb = F.cs0.size() * 4;
+    const size_t ab = F.A0.size() * 4, pbb = F.PB.size() * 4, csb = F.cs0.size() * 4;
     const uint ptn = (uint) F.pt.size();
     // page-aligned first key of each token: the list is the identity over that token's range
     const uint fp0 = ((c.pos + 1 - c.nkeys) / 32) * 32, fp1 = (c.pos * 3 / 4 / 32) * 32;
     const uint n0 = c.pos / 32 + 1 - fp0 / 32, n1 = c.pos / 32 + 1 - fp1 / 32;
     const uint nk0 = n0 * 32, nk1 = n1 * 32;
     const uint kps0 = split_kps(nk0), ns0 = nsplit_of(nk0), kps1 = split_kps(nk1), ns1 = nsplit_of(nk1);
-    if (n1 > n0 || ns1 > ns0 || kps0 % 32 || kps1 % 32) { printf("  fixture does not fit\n"); return false; }
+    if (n1 > n0 || ns1 > ns0) { printf("  fixture does not fit\n"); return false; }
     const uint stride = n0 + 1;                      // token 1's list starts past token 0's
     std::vector<uint> lists((size_t) stride * 2, 0);
     for (uint i = 0; i < n0; i++) lists[i] = fp0 / 32 + i;
     for (uint i = 0; i < n1; i++) lists[stride + i] = fp1 / 32 + i;
 
+    // the pool: the fixture's fp16 rows, or random packed WHT-KV4 blocks with sane in-row scales.
+    // A local stream: the fill must not shift the shared `rng` any more than the fixture did.
+    uint lrng = 0x9e3779b9u;
+    auto lrand = [&lrng]() { lrng = lrng * 1664525u + 1013904223u; return lrng >> 7; };
+    std::vector<uchar> pool0;
+    if (kv4) {
+        const size_t blocks = (size_t) F.n_pages * 2 * NKV;
+        pool0.assign(blocks * KV4_BLK_BYTES, 0);
+        for (size_t blk = 0; blk < blocks; blk++) {
+            uchar * p = pool0.data() + blk * KV4_BLK_BYTES;
+            for (uint i = 0; i < KV4_BLK_WORDS_B; i++) p[i] = (uchar) (lrand() & 0xFFu);
+            float * sc = (float *) (p + KV4_BLK_WORDS_B);
+            for (uint r = 0; r < 32; r++) sc[r] = 0.02f + 0.03f * fabsf((float) (lrand() % 2000) / 1000.0f - 1.0f);
+        }
+    } else {
+        const uchar * p = reinterpret_cast<const uchar *>(F.paged.data());
+        pool0.assign(p, p + F.paged.size() * sizeof(kv_t));
+    }
+    const size_t pb = pool0.size();
+
     void * PBd = dev_alloc(pbb), * KVd = dev_alloc(pb), * CSd = dev_alloc(csb * 2), * Ad = dev_alloc(ab * 2);
-    void * PGD = dev_alloc(pb), * PTd = dev_alloc(ptn * 4 * 2), * CTRd = dev_alloc(4096 * 4), * ba_dev = dev_alloc(sizeof(PagedAttnBArgs));
+    void * PTd = dev_alloc(ptn * 4 * 2), * CTRd = dev_alloc(4096 * 4), * ba_dev = dev_alloc(sizeof(PagedAttnBArgs));
     void * pa_dev = dev_alloc(sizeof(PagedAttnArgs)), * SELd = dev_alloc(stride * 2 * 4), * sp_dev = dev_alloc(sizeof(SparseAttnArgs));
     hipMemcpy(PBd, F.PB.data(), pbb, hipMemcpyHostToDevice);
-    hipMemcpy(PGD, F.paged.data(), pb, hipMemcpyHostToDevice);
     hipMemcpy(PTd, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
     hipMemcpy((char *) PTd + ptn * 4, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
     hipMemcpy(SELd, lists.data(), lists.size() * 4, hipMemcpyHostToDevice);
-    hipFunction_t fd = fn((const void *) k_attn_paged_sparse_d), fb = fn((const void *) k_attn_paged_listed_b);
+    hipFunction_t fd = fn(kv4 ? (const void *) k_attn_paged_kv4_sparse_d : (const void *) k_attn_paged_sparse_d);
+    hipFunction_t fb = fn(kv4 ? (const void *) k_attn_paged_kv4_listed_b : (const void *) k_attn_paged_listed_b);
     void * zero = nullptr;
     const uint nk[2] = {nk0, nk1}, fp[2] = {fp0, fp1}, kps[2] = {kps0, kps1}, ns[2] = {ns0, ns1}, nset[2] = {n0, n1};
 
     // ---- reference: one listed single-token dispatch per token, same list and geometry
     std::vector<float> Aref[2], CSref[2];
-    std::vector<kv_t> KVref;
+    std::vector<uchar> KVref;
     for (int t = 0; t < 2; t++) {
         SparseAttnArgs sa{};
         sa.pa = F.pa;
         sa.pa.a.nkeys = nk[t]; sa.pa.a.first_pos = fp[t]; sa.pa.a.kps = kps[t]; sa.pa.a.nsplit = ns[t];
         sa.n_sel = nset[t]; sa.pps = kps[t] / 32; sa.sel_off = (uint) t * stride; sa.pad0 = 0;
         hipMemcpy(Ad, F.A0.data(), ab, hipMemcpyHostToDevice);
-        hipMemcpy(KVd, F.paged.data(), pb, hipMemcpyHostToDevice);
+        hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
         hipMemcpy(CSd, F.cs0.data(), csb, hipMemcpyHostToDevice);
         hipMemcpy(sp_dev, &sa, sizeof(sa), hipMemcpyHostToDevice);
         hipMemset(CTRd, 0, 4096 * 4);
@@ -337,7 +357,7 @@ static bool test_attn_b_listed(const AttnCase & c) {
         if (hipDeviceSynchronize()) { printf("  reference kernel error\n"); return false; }
         Aref[t].assign(F.A0.size(), 0.0f);
         CSref[t].assign(F.cs0.size(), 0.0f);
-        KVref.assign(F.paged.size(), (kv_t) 0);
+        KVref.assign(pb, 0);
         hipMemcpy(Aref[t].data(), Ad, ab, hipMemcpyDeviceToHost);
         hipMemcpy(CSref[t].data(), CSd, csb, hipMemcpyDeviceToHost);
         hipMemcpy(KVref.data(), KVd, pb, hipMemcpyDeviceToHost);
@@ -352,7 +372,7 @@ static bool test_attn_b_listed(const AttnCase & c) {
         hipMemcpy((char *) Ad + t * ab, F.A0.data(), ab, hipMemcpyHostToDevice);
         hipMemcpy((char *) CSd + t * csb, F.cs0.data(), csb, hipMemcpyHostToDevice);
     }
-    hipMemcpy(KVd, F.paged.data(), pb, hipMemcpyHostToDevice);
+    hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
     hipMemcpy(ba_dev, &B, sizeof(B), hipMemcpyHostToDevice);
     hipMemset(CTRd, 0, 4096 * 4);
     void * a10[11] = {&zero, &PBd, &Ad, &KVd, &CSd, &ba_dev, &zero, &CTRd, &PTd, &PTd, &SELd};
@@ -373,11 +393,11 @@ static bool test_attn_b_listed(const AttnCase & c) {
                      memcmp(CS.data(), CSref[t].data(), csb) == 0);
     }
     {
-        std::vector<kv_t> P(F.paged.size());
+        std::vector<uchar> P(pb);
         hipMemcpy(P.data(), KVd, pb, hipMemcpyDeviceToHost);
-        ok &= report("written K/V rows byte-identical to the per-token listed read", P == KVref);
+        ok &= report("written rows byte-identical to the per-token listed read", P == KVref);
     }
-    hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PGD); hipFree(PTd); hipFree(CTRd);
+    hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PTd); hipFree(CTRd);
     hipFree(ba_dev); hipFree(pa_dev); hipFree(SELd); hipFree(sp_dev);
     return ok;
 }
@@ -1842,8 +1862,9 @@ int main() {
     ok &= test_attn_b(AttnCase{2000, 1024, 1024, 33, false, "two tokens"});
     ok &= test_attn_b(AttnCase{1056, 1024, 1024, 0, false, "two tokens, full attention"});
     ok &= test_attn_b(AttnCase{511, 512, 512, 0, false, "two tokens, 512 keys"});
-    ok &= test_attn_b_listed(AttnCase{2000, 1024, 1024, 0, false, "two tokens, two lists"});
-    ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 33, false, "two tokens, two lists, sliding window"});
+    ok &= test_attn_b_listed(AttnCase{2000, 1024, 1024, 0, false, "two tokens, two lists"}, false);
+    ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 33, false, "two tokens, two lists, sliding window"}, false);
+    ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 0, false, "two tokens, two lists, WHT-KV4"}, true);
     printf("\n");
     ok &= test_prefill();
     printf("\n");

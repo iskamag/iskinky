@@ -438,11 +438,13 @@ struct CombineKv4Args { CombineArgs c; uint slot, pad0, pad1, pad2; };
 struct SparseAttnArgs { PagedAttnArgs pa; uint n_sel, pps, sel_off, pad0; };
 
 // One KV4 decode implementation for both page sets: LISTED reads `sel_pages[sel_off + i/32]` as
-// the page of key index `i`; otherwise the key position is `first_pos + i`.
+// the page of key index `i`; otherwise the key position is `first_pos + i`. `a.nkeys`/`a.kps` are
+// key counts for both instantiations, like `k_attn_paged_d_impl`: the sparse wrapper is the one
+// place that turns pages into keys.
 template <bool LISTED>
 __device__ __forceinline__ void k_attn_paged_kv4_core(
     const uchar * PB, float * A, uchar * KV4, const uint * ptab, const uint * sel_pages,
-    float * CS, PagedAttnArgs & pa, uint n_sel, uint pps, uint sel_off,
+    float * CS, PagedAttnArgs & pa, uint sel_off,
     atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane)
 {
     AttnArgs & a = pa.a;
@@ -453,9 +455,9 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
     __shared__ float wsh[HD];
     const uint sp = tgp.x, g = tgp.y;
 
-    const uint j0 = LISTED ? (sp * pps * KV_PAGE) : (sp * a.kps);
-    const uint total_j = LISTED ? (n_sel * KV_PAGE) : a.nkeys;
-    const uint j1 = min(total_j, j0 + (LISTED ? (pps * KV_PAGE) : a.kps));
+    const uint j0 = sp * a.kps;
+    const uint total_j = a.nkeys;
+    const uint j1 = min(total_j, j0 + a.kps);
     const bool owns = (j1 == total_j) && a.noown == 0;
     const float * qclip = (const float *) (PB + a.qclip_w);
 
@@ -635,14 +637,17 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
 extern "C" __global__ void k_attn_paged_kv4_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8) {
     PagedAttnArgs & pa = *(PagedAttnArgs *) __b5;
     k_attn_paged_kv4_core<false>((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, nullptr,
-                          (float *) __b4, pa, 0u, 0u, 0u, (atomic_uint *) __b7,
+                          (float *) __b4, pa, 0u, (atomic_uint *) __b7,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
 extern "C" __global__ void k_attn_paged_kv4_sparse_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     SparseAttnArgs & sa = *(SparseAttnArgs *) __b5;
+    PagedAttnArgs pa = sa.pa;
+    pa.a.nkeys = sa.n_sel * KV_PAGE;
+    pa.a.kps = sa.pps * KV_PAGE;
     k_attn_paged_kv4_core<true>((const uchar *) __b1, (float *) __b2, (uchar *) __b3, (const uint *) __b8, (const uint *) __b9,
-                          (float *) __b4, sa.pa, sa.n_sel, sa.pps, sa.sel_off, (atomic_uint *) __b7,
+                          (float *) __b4, pa, sa.sel_off, (atomic_uint *) __b7,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 

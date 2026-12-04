@@ -4,6 +4,10 @@ use std::os::unix::fs::FileExt;
 
 use super::*;
 
+/// Page-list slots of the prefill and the decode: one per (stream, kind) each. Both can be live in
+/// one command buffer (the `--loop-cd` contrast runs a decode inside a prefill chunk's).
+pub(super) fn page_set_slots(streams: usize) -> usize { 4 * streams }
+
 impl Engine {
     // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
@@ -183,13 +187,6 @@ impl Engine {
         (if decode { 2 * self.streams } else { 0 }) + 2 * seq + kind
     }
 
-    /// A verify run's page-set slot: one list per span, after the prefill's and the decode's. Two
-    /// `run_verify_kv_attn` calls (the real and the dual-tail early rows) each get their own region
-    /// because a host-built list is written during encoding, before either dispatch executes.
-    pub(super) fn span_set_slot(&self, span: usize, early: bool) -> usize {
-        let base = 4 * self.streams + if early { MVB_MAX_NT } else { 0 };
-        base + span
-    }
 
     /// u32s between the page-set lists of `page_sets`: one stream's logical pages
     pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) }

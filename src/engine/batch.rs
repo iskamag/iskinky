@@ -740,7 +740,12 @@ impl Engine {
             (true, false) => "k_attn_paged_kv4_b",
             (true, true) => "k_attn_paged_kv4_listed_b",
         };
-        if listed { e.buf(self.page_sets.as_ref().expect("listed read without page sets"), 0, 10); }
+        if listed {
+            // a listed read addresses `nkeys / KV_BLK` pages of the list; both builders emit whole pages
+            assert!(group.iter().all(|t| t.nkeys as usize % crate::paged::KV_BLK == 0),
+                "a listed read must be a whole number of pages");
+            e.buf(self.page_sets.as_ref().expect("listed read without page sets"), 0, 10);
+        }
         self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
         if listed { e.unbind(10); }
     }
@@ -849,7 +854,7 @@ impl Engine {
             } else if mapped {
                 None
             } else {
-                // the stream's mapped pages: its table does not map the whole range
+                // the pages that exist: the stream's context does not cover the whole range
                 let slot_ps = self.page_set_slot(seq, kind, true);
                 let set = self.page_set_list(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK, slot_ps);
                 if let Some((_, n_set)) = set {

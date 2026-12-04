@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Page-list slots the verify path adds after the prefill's and the decode's: one list per span for
+/// the real rows and one for the dual-tail early rows (the two lists of a layer can differ). A verify
+/// dispatch holds at most `SPEC_MAX_VERIFY` tokens, so a run names at most that many spans.
+pub(super) fn page_set_slots() -> usize { 2 * crate::specdec::SPEC_MAX_VERIFY }
+
 #[derive(Clone, Copy)]
 pub(super) struct VerifySpan {
     pub seq: usize,
@@ -11,6 +16,11 @@ pub(super) struct VerifySpan {
 }
 
 impl Engine {
+    /// This run's page-set slot for span `span`: after the prefill's and the decode's lists.
+    fn span_set_slot(&self, span: usize, early: bool) -> usize {
+        kv::page_set_slots(self.streams) + if early { crate::specdec::SPEC_MAX_VERIFY } else { 0 } + span
+    }
+
     /// Verify `tokens` (`1..=8` consecutive tokens starting at `pos` on stream `seq`) in ONE
     /// batched-decode GEMV/MoE pass on paged KV, returning the `tokens.len()` greedy target argmaxes.
     /// Full logits for each verify position `b` remain readable via `self.batch_logits(b)`.
@@ -812,11 +822,12 @@ impl Engine {
         !has_tail_qualia_asym
     }
 
-    /// The page set one span reads (docs/shared-kv.md §4.1): the Quest selection when the table maps
-    /// the span's range whole and the selector is ready, otherwise the mapped pages of `lo ..= hi`
-    /// when the table leaves a hole. `None` is the identity list (the contiguous instantiation).
-    /// `select` carries the layer's query scale and `(tau, last query's arena slice)`, which the
-    /// selector binds at slot 2; `None` means this read may not select.
+    /// The page set one span reads (docs/shared-kv.md §4.1): the Quest selection when every page of
+    /// the span's context exists and the selector is ready, otherwise the pages that exist in
+    /// `lo ..= hi` when the stream's context does not cover it (a stream that forgot pages). `None`
+    /// is the identity list (the contiguous instantiation). `select` carries the layer's query scale
+    /// and `(tau, last query's arena slice)`, which the selector binds at slot 2; `None` means this
+    /// read may not select.
     #[allow(clippy::too_many_arguments)]
     fn span_read(&self, e: &Enc, d: &BatchDec, seq: usize, kind: usize, lo: usize, hi: usize, list_slot: usize,
                  slot_i: u32, q_off: u32, qclip_w: u32, select: Option<(f32, usize)>) -> Option<(u32, u32)> {

@@ -6,9 +6,9 @@
 //! - `prefill_bitexact`: dense vs paged prefill bit-exactness (subprocess-isolated).
 //! - `prefill_page_set`: the prefill's page-set reader: identity list == contiguous range (single and
 //!   packed), `forget` leaves pages unmapped and the next prefill reads the set.
-//! - `batch_page_set`: the batched decode's page-set reader: a stream with a hole reads its mapped
-//!   pages beside a contiguous stream, and `--sparse-topk` selection is bit-identical to the serial
-//!   decode.
+//! - `batch_page_set`: the batched decode's page-set reader: a stream whose context no longer covers
+//!   its position range (after `forget`) reads the pages that exist beside a contiguous stream, and
+//!   `--sparse-topk` selection is bit-identical to the serial decode.
 //!
 //! Run all:    `./tools/inkdev.sh test paged_core --paged`
 //! Run subset: `./tools/inkdev.sh test paged_core --paged -- streams_snap_batch`

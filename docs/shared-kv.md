@@ -85,18 +85,23 @@ One implementation per dtype, two compile-time instantiations, chosen **on the h
 
 ```
 Contiguous   every page of the range mapped, in order   (the identity list; the normal case)
-Listed       an ascending list of mapped pages          (--sparse-topk, or a range not mapped whole)
+Listed       an ascending list of the pages that exist  (--sparse-topk, or a range the context lacks)
 ```
 
-- The list holds only mapped pages: no reader tests `INVALID`, carries a sparse flag or masks a key.
+- The list holds only pages that exist: no reader tests `INVALID`, carries a sparse flag or masks a
+  key. A page `forget` unmapped is not part of the context any more and is never read or attended;
+  it is not a gap to route around (§7).
+- The list is ascending because a reader's key index is position order: the prefill tile
+  binary-searches it for a query's window start, and the decode's split that owns the current
+  token's row is the split that ends the key space, so the token's own (newest) page must be last.
 - A key's position is still `page * KV_BLK + off`; the causal mask, the window and the relative bias
   come from positions. Only the iteration order changes (list index instead of position).
 - `Engine::page_set(seq, kind, lo, hi, slot, force) -> Option<(sel_off, n_pages)>` is the one builder:
   the mapped pages of a logical range into the list at `slot`; `None` means read it contiguous.
   `sel_off` is a page offset into the one pool (`slot * list_stride`). `kind` = 0 sliding window,
   1 full attention. `force` also lists a fully mapped range (`INK_PF_LISTED`, a differential).
-  A Quest selection is the other builder and only runs over a range the table maps whole: its sink
-  and recent pages are emitted by logical index, not filtered through the table.
+  A Quest selection is the other builder and only runs over a context that holds every page it
+  indexes: its sink and recent pages are emitted by logical index, not filtered through the table.
 - Wired: the **prefill tile** (`k_attn_b_tile_t<QT, TH, RS, LISTED>`; `RS` = dense rings / fp16-KV8
   pool / WHT-KV4 pool, the same arithmetic, bit-identical on the same rows), the **single decode**
   (`k_attn_paged[_kv4]_d` contiguous, `..._sparse_d` listed), the **batched decode**
@@ -174,9 +179,9 @@ that wrote it. The table is keyed by the page's stable identity: **pid** while p
 - a COW copy, relocation, promotion or `.ikv` load produces rows and the summary with them; a share
   leaves it untouched.
 
-Every page in a reader's set is mapped: `page_set` lists only what the table maps, and a Quest
-selection only runs over a range the table maps whole, so the scorer never indexes an absent page and
-the selector never emits one. The dense (`top_k == 0`) read and the sliding window are contiguous;
+Every page a reader's set names exists in the stream's context: `page_set` lists the pages the
+context holds, and a Quest selection only runs over a context that holds every page it indexes, so
+the scorer never indexes an absent page and the selector never emits one. The dense (`top_k == 0`) read and the sliding window are contiguous;
 `--sparse-topk` is listed. Visibility is observed, not forced: the harness checks that a query matching
 a mounted page selects it; stats report `sel_pages` / `total_pages`, `mounted_pages`,
 `prefilled_tokens`, `padded_tokens`.
@@ -240,7 +245,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 | `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a written page range between two shares |
 | `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous) and with `--sparse-topk` (one selected, one short) |
 | `serve_e2e production_stack` | `--sparse-topk` end to end: pid-keyed summaries and mapped-page geometry |
-| `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
+| `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets in fp16/KV8 and WHT-KV4); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
 
 Not covered: the seam path only through `swarm_core`'s translation-invariance gate; cross-request
 concurrency of `SharedKv`; any restore path; a mount served from a host/disk tier (demand counted,
