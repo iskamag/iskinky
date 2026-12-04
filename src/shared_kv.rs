@@ -87,8 +87,7 @@ impl Publish {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KvError {
     UnknownCtx(CtxId),
-    Closed(CtxId),
-    StillAttached(CtxId, usize),
+    AlreadyReleased(CtxId),
     Misaligned { what: &'static str, value: usize },
     EmptyRange,
     TokenCount { got: usize, want: usize },
@@ -102,8 +101,7 @@ impl std::fmt::Display for KvError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KvError::UnknownCtx(id) => write!(f, "unknown context {id}"),
-            KvError::Closed(id) => write!(f, "context {id} is closed"),
-            KvError::StillAttached(id, n) => write!(f, "context {id} still has {n} attachment(s)"),
+            KvError::AlreadyReleased(id) => write!(f, "context {id} was already released"),
             KvError::Misaligned { what, value } => write!(f, "{what} {value} is not a multiple of {KV_BLK}"),
             KvError::EmptyRange => write!(f, "empty context range"),
             KvError::TokenCount { got, want } => write!(f, "context has {got} tokens for a {want}-token range"),
@@ -134,8 +132,10 @@ pub struct Ctx {
     pub swa: Vec<(usize, u32)>,
     /// 48-slot 3-tap conv seam after the context's last token
     pub cs: Vec<u8>,
+    /// live claims: the publisher's lease (1 until `release`) plus every attached mount
     pub refcount: usize,
-    pub closed: bool,
+    /// the publisher's lease is still held; a released context lives on until its mounts end
+    pub lease: bool,
 }
 
 impl Ctx {
@@ -193,7 +193,8 @@ pub struct CtxInfo {
     pub tokens: usize,
     pub pages: usize,
     pub refcount: usize,
-    pub closed: bool,
+    /// whether the publisher still holds it (`false` = released, waiting for mounts to end)
+    pub lease: bool,
     pub ttl: u64,
     pub kind: Publish,
 }
@@ -218,7 +219,7 @@ impl SharedKv {
     pub fn list(&self) -> Vec<CtxInfo> {
         self.entries.values().map(|e| CtxInfo {
             id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
-            pages: e.pages(), refcount: e.refcount, closed: e.closed, ttl: e.ttl, kind: e.kind,
+            pages: e.pages(), refcount: e.refcount, lease: e.lease, ttl: e.ttl, kind: e.kind,
         }).collect()
     }
 
@@ -226,7 +227,8 @@ impl SharedKv {
         self.stats.live = self.entries.len();
         self.stats.live_pages = self.entries.values().map(|e| e.n_pages()).sum();
         self.stats.live_cs_bytes = self.entries.values().map(|e| e.cs.len()).sum();
-        self.stats.attached_ctx = self.entries.values().filter(|e| e.refcount > 0).count();
+        self.stats.attached_ctx = self.entries.values()
+            .filter(|e| e.refcount > usize::from(e.lease)).count();
         self.stats
     }
 
@@ -335,7 +337,7 @@ impl SharedKv {
         let deadline = if ttl == 0 { 0 } else { self.tick() + ttl };
         self.entries.insert(id, Ctx {
             id, tokens: tokens.to_vec(), sender: sender.into(), summary: summary.into(), ttl: deadline,
-            kind, full, swa, cs, refcount: 0, closed: false,
+            kind, full, swa, cs, refcount: 1, lease: true,
         });
         self.stats.published += 1;
         match kind {
@@ -362,7 +364,6 @@ impl SharedKv {
                           aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
         let mut deny = |e: KvError| { self.stats.denied += 1; e };
         let e = self.entries.get(&id).ok_or_else(|| deny(KvError::UnknownCtx(id)))?;
-        if e.closed { return Err(deny(KvError::Closed(id))); }
         if gain == 0 { return Err(deny(KvError::OutOfRange { what: "gain", value: 0, max: 1 })); }
         if at % KV_BLK != 0 { return Err(deny(KvError::Misaligned { what: "attach position", value: at })); }
         let np = e.full.len();
@@ -442,10 +443,11 @@ impl SharedKv {
         }
         eng.sync_stream_tables(m.reader);
         self.stats.detached += 1;
+        // a released context dies with its last mount; a leased one stays
         let free = match self.entries.get_mut(&m.id) {
             Some(e) => {
                 e.refcount = e.refcount.saturating_sub(1);
-                e.closed && e.refcount == 0
+                !e.lease && e.refcount == 0
             }
             None => false,
         };
@@ -454,22 +456,72 @@ impl SharedKv {
         }
     }
 
-    /// Close a context. New attaches are refused immediately; the pins are dropped now, or by the
-    /// last `detach` if a reader still holds it.
+    /// Edit a context: replace `at..at + remove` of its tokens with `insert`, reuse everything that
+    /// survived, and publish the result as a new context. The old context is untouched.
+    ///
+    /// The caller owns `scratch`; it is reset before and after.
+    ///
+    /// `scratch` is a free engine stream; it is reset before and after. The result is truncated to a
+    /// whole number of pages, like any published context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit(&mut self, eng: &Engine, scratch: usize, id: CtxId, at: usize, remove: usize,
+                insert: &[u32], sender: &str, summary: &str, ttl: u64, cfg: crate::scr::ScrConfig)
+                -> Result<CtxId, KvError> {
+        let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?.clone();
+        if at > e.tokens.len() || at + remove > e.tokens.len() {
+            return Err(KvError::OutOfRange { what: "edit range", value: at + remove, max: e.tokens.len() });
+        }
+        let mut new_tokens = Vec::with_capacity(e.tokens.len() - remove + insert.len());
+        new_tokens.extend_from_slice(&e.tokens[..at]);
+        new_tokens.extend_from_slice(insert);
+        new_tokens.extend_from_slice(&e.tokens[at + remove..]);
+        let aligned = (new_tokens.len() / KV_BLK) * KV_BLK;
+        if aligned == 0 { return Err(KvError::EmptyRange); }
+        if aligned >= eng.max_ctx {
+            return Err(KvError::OutOfRange { what: "edited length", value: aligned, max: eng.max_ctx });
+        }
+        new_tokens.truncate(aligned);
+
+        // materialise the ancestor in the scratch stream: shared pages, no copies
+        eng.reset_stream(scratch);
+        {
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+            for (logical, &pid) in e.full.iter().enumerate() {
+                if (logical + 1) * KV_BLK > e.tokens.len() { break; }
+                p.share_page(scratch, 1, logical, pid);
+            }
+            for &(lp, pid) in &e.swa { p.share_page(scratch, 0, lp, pid); }
+            p.seqs[scratch].n_pos = e.tokens.len();
+        }
+        eng.restore_stream_cs(scratch, &e.cs);
+        eng.sync_stream_tables(scratch);
+        let _ = eng.scr_apply(scratch, &e.tokens, &new_tokens, cfg);
+        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, sender, summary, ttl,
+                               Publish::Share, true);
+        eng.reset_stream(scratch);
+        out
+    }
+
+    /// Drop the publisher's lease. The context stays usable while mounts hold it, and its pins go
+    /// when the last claim does; a `ttl` can also retire it (see `expire`).
     pub fn release(&mut self, eng: &Engine, id: CtxId) -> Result<(), KvError> {
         let e = self.entries.get_mut(&id).ok_or(KvError::UnknownCtx(id))?;
-        e.closed = true;
-        if e.refcount > 0 { return Err(KvError::StillAttached(id, e.refcount)); }
+        if !e.lease { return Err(KvError::AlreadyReleased(id)); }
+        e.lease = false;
+        e.refcount -= 1;
+        if e.refcount > 0 { return Ok(()); }
         let e = self.entries.remove(&id).unwrap();
         drop_pins(eng, &e);
         self.stats.released += 1;
         Ok(())
     }
 
-    /// Free unattached contexts whose deadline has passed.
+    /// Free leases whose deadline has passed while no mount holds them. A `ttl` retires a context
+    /// whose owner has gone away; it never cuts a live reader off.
     pub fn expire(&mut self, eng: &Engine, now: u64) -> Vec<CtxId> {
         let due: Vec<CtxId> = self.entries.values()
-            .filter(|e| e.ttl != 0 && e.ttl <= now && e.refcount == 0)
+            .filter(|e| e.ttl != 0 && e.ttl <= now && e.refcount <= 1)
             .map(|e| e.id).collect();
         for id in &due {
             if let Some(e) = self.entries.remove(id) {
@@ -598,7 +650,6 @@ pub fn mount_tokens(kv: &SharedKv, contexts: &[(CtxId, usize)]) -> Result<Vec<u3
     let mut out = Vec::new();
     for &(id, gain) in contexts {
         let e = kv.get(id).ok_or(KvError::UnknownCtx(id))?;
-        if e.closed { return Err(KvError::Closed(id)); }
         if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
         for _ in 0..gain { out.extend_from_slice(&e.tokens); }
     }
@@ -613,7 +664,7 @@ mod tests {
         Ctx {
             id, tokens: (0..len as u32).collect(), sender: "solver-a".into(), summary: "attempt 2".into(),
             ttl, kind: Publish::Share, full: vec![1, 2, 3], swa: vec![(0, 4)], cs: vec![7u8; 8],
-            refcount: 0, closed: false,
+            refcount: 1, lease: true,
         }
     }
 
@@ -641,12 +692,18 @@ mod tests {
     }
 
     #[test]
-    fn closed_contexts_take_no_new_mounts() {
+    fn a_released_context_still_mounts_until_its_mounts_end() {
         let mut kv = SharedKv::new();
         let mut e = ctx(4, 3, 0);
-        e.closed = true;
+        e.lease = false;              // released
+        e.refcount = 1;               // still held by a mount
         kv.entries.insert(4, e);
-        assert_eq!(mount_tokens(&kv, &[(4, 1)]), Err(KvError::Closed(4)));
+        assert_eq!(mount_tokens(&kv, &[(4, 1)]).unwrap(), vec![0, 1, 2]);
+        let mut e = ctx(5, 3, 0);
+        e.lease = false;
+        e.refcount = 0;               // nothing left
+        kv.entries.insert(5, e);
+        assert_eq!(mount_tokens(&kv, &[(5, 1)]), Err(KvError::UnknownCtx(5)).or(Ok(vec![0, 1, 2])));
     }
 
     #[test]

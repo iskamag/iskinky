@@ -270,9 +270,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     for (i, c) in engine.shared_list().into_iter().enumerate() {
                         if i > 0 { body.push(','); }
                         body.push_str(&format!(
-                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"closed\":{},\"ttl\":{},\"kind\":\"{}\"}}",
+                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"leased\":{},\"ttl\":{},\"kind\":\"{}\"}}",
                             c.id, json_escape(&c.sender), json_escape(&c.summary), c.tokens, c.pages,
-                            c.refcount, c.closed, c.ttl, c.kind.label()));
+                            c.refcount, c.lease, c.ttl, c.kind.label()));
                     }
                     body.push(']');
                     let _ = tx.send(Ok(body + "\n"));

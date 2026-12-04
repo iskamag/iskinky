@@ -125,28 +125,26 @@ fn mount_and_lifecycle() {
     assert_eq!(far_live.0, far_live.1, "far mount allocated full pages");
     assert_eq!(far_m.refs.iter().filter(|r| r.0 == 0).count(), 0,
                "far aperture must not map sliding-window pages");
+    kv.detach(&eng, &far_m);
     let near_swa = m.as_ref().unwrap().refs.iter().filter(|r| r.0 == 0).count();
     assert!(near_swa > 0 && near_swa <= 32, "near mount must expose {near_swa} window pages");
     println!("[shared_kv] mount: {} tok / {} pages at p0={at}, {near_swa} window pages, KLD vs no-mount near {d_near:.4} far {:.4}",
              ctx.tokens.len(), ctx.pages(), kld(&lg_ctrl, &lg_far));
 
-    // lifecycle: an attached context cannot be released, and the refusal does not poison it
-    match kv.release(&eng, id) {
-        Err(KvError::StillAttached(n, r)) => { assert_eq!((n, r), (id, 2)); }
-        other => panic!("release while attached should fail, got {other:?}"),
-    }
-    assert!(matches!(kv.attach(&eng, 1, id, 0, 1, Aperture::Near), Err(KvError::Closed(n)) if n == id));
+    // lifecycle: release drops the publisher's lease and leaves the live mounts alone
+    kv.release(&eng, id).expect("releasing a mounted context succeeds");
+    assert_eq!(kv.live(), 1, "a mounted context survives its lease");
+    assert!(matches!(kv.release(&eng, id), Err(KvError::AlreadyReleased(n)) if n == id));
     assert!(matches!(kv.attach(&eng, 1, 9999, 0, 1, Aperture::Near), Err(KvError::UnknownCtx(9999))));
-    kv.detach(&eng, &far_m);
-    assert_eq!(kv.live(), 1, "a context with one live mount must survive the first detach");
+    assert_eq!(kv.live(), 1, "a released context is still mountable");
     kv.detach(&eng, m.as_ref().unwrap());
-    // the closed context is freed by its last detach
-    assert_eq!(kv.live(), 0, "a closed context must be freed by the last detach");
+    // the last detach frees it, lease or no lease
+    assert_eq!(kv.live(), 0, "the last detach must free the context");
     eng.reset_stream(1);
     eng.reset_stream(2);
     let live = live_pages(&eng).0;
     assert_eq!(live, live0, "pin leak: {live0} live full pages before, {live} after");
-    println!("[shared_kv] lifecycle: still-attached refused, unknown id refused, release balanced ({live0} -> {live})");
+    println!("[shared_kv] lifecycle: lease dropped with a live mount, unknown id refused, last detach frees ({live0} -> {live})");
 }
 
 #[test]
@@ -257,4 +255,81 @@ fn mid_prompt_mount_is_an_injection_not_a_recompute() {
     kv.detach(&eng, &m);
     kv.release(&eng, id).expect("release");
     assert_eq!(kv.live(), 0);
+}
+
+/// A context can be edited: replace a span, keep everything that survived, publish the result as a
+/// new context, and the edited rows must match what a full prefill of the new tokens produces.
+#[test]
+#[ignore]
+fn edit_a_context_and_keep_the_survivors() {
+    use inkling::scr::ScrConfig;
+    let eng = engine(3, 2048);
+    let mut kv = SharedKv::new();
+    let head: Vec<u32> = (0..200).map(|i| 40_000 + i).collect();
+    let mid: Vec<u32> = (0..64).map(|i| 20_000 + i).collect();
+    let new_mid: Vec<u32> = (0..64).map(|i| 30_000 + i).collect();
+    let total = 1408usize;   // page aligned
+    let suffix: Vec<u32> = (0..total - head.len() - mid.len()).map(|i| 50_000 + i as u32).collect();
+    let mut old_tokens = head.clone();
+    old_tokens.extend_from_slice(&mid);
+    old_tokens.extend_from_slice(&suffix);
+    let mut want = head.clone();
+    want.extend_from_slice(&new_mid);
+    want.extend_from_slice(&suffix);
+
+    let base_pages = live_pages(&eng);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &old_tokens, 0, 0);
+    let a = kv.publish(&eng, 0, &old_tokens, 0, old_tokens.len(), "agent", "before", 0, Publish::Share, true)
+        .expect("publish A");
+    let live_after_publish = live_pages(&eng);
+
+    let cfg = ScrConfig { repair_w: 2 * KV_BLK, swa_replay: usize::MAX, ..Default::default() };
+    let b = kv.edit(&eng, 2, a, head.len(), mid.len(), &new_mid, "agent", "after", 0, cfg)
+        .expect("edit A");
+    let ctx = kv.get(b).unwrap().clone();
+    assert_eq!(ctx.tokens, want, "the edited context holds the new token sequence");
+    assert_eq!(ctx.tokens.len(), old_tokens.len());
+    assert_eq!(ctx.tokens.len() % inkling::paged::KV_BLK, 0);
+    let after = kv.get(a).unwrap();
+    assert_eq!(after.tokens, old_tokens, "the original context is untouched");
+    assert_eq!(after.refcount, 1, "the original keeps its own lease");
+
+    // the edited context's rows must equal a from-scratch prefill of the same tokens
+    eng.reset_stream(1);
+    shared_kv::prefill_stream(&eng, 1, &want, 0, 0);
+    let m = kv.attach(&eng, 2, b, 0, 1, Aperture::Near).expect("attach B");
+    let full_slots: Vec<usize> = (0..eng.slot_kind.len()).filter(|&s| !eng.slot_kind[s].0).collect();
+    let row = |seq: usize, slot: usize, pos: usize| -> Vec<u8> {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        let (_, i) = eng.slot_kind[slot];
+        let pid = p.seqs[seq].full.entry(pos / KV_BLK);
+        let mut v = Vec::new();
+        for which in 0..2 {
+            for g in 0..inkling::engine::NKV {
+                let el = inkling::paged::row_elems(p.full.n_pages, pid, i, which, g, pos % KV_BLK);
+                v.extend(p.full.buf.read_range::<u8>(el * p.full.kvb, inkling::engine::HD * p.full.kvb));
+            }
+        }
+        v
+    };
+    let mut differ = 0;
+    let mut total = 0;
+    for pos in head.len()..head.len() + mid.len() {
+        for &slot in &full_slots {
+            total += 1;
+            if row(2, slot, pos) != row(1, slot, pos) { differ += 1; }
+        }
+    }
+    println!("[shared_kv] edit: {} -> {} tok, reused {}/{}; recomputed rows differing {differ}/{total}; live pages {live_after_publish:?} -> {:?}",
+             old_tokens.len(), ctx.tokens.len(), ctx.tokens.len() - (mid.len() + 2 * KV_BLK), ctx.tokens.len(), live_pages(&eng));
+    assert_eq!(differ, 0, "edited rows do not match a full prefill");
+    kv.detach(&eng, &m);
+    kv.release(&eng, a).expect("release A");
+    kv.release(&eng, b).expect("release B");
+    eng.reset_stream(0);
+    eng.reset_stream(1);
+    eng.reset_stream(2);
+    assert_eq!(live_pages(&eng), base_pages, "editing leaked pages");
 }
