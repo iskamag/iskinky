@@ -91,11 +91,18 @@ Listed       an ascending list of the pages that exist  (--sparse-topk, or a ran
 - The list holds only pages that exist: no reader tests `INVALID`, carries a sparse flag or masks a
   key. A page `forget` unmapped is not part of the context any more and is never read or attended;
   it is not a gap to route around (§7).
-- The list is ascending because a reader's key index is position order: the prefill tile
-  binary-searches it for a query's window start, and the decode's split that owns the current
-  token's row is the split that ends the key space, so the token's own (newest) page must be last.
-- A key's position is still `page * KV_BLK + off`; the causal mask, the window and the relative bias
-  come from positions. Only the iteration order changes (list index instead of position).
+- **Ascending is a canonicalization, not semantics.** A page carries no position; its label is the
+  logical page the stream's table maps it to, and a position is `label * KV_BLK + off`. The list is a
+  set of pages, and any visit order would give the same attention up to fp32 summation order. It is
+  ascending because (a) the prefill tile's identity list then starts at the same key as the
+  contiguous range, which is what makes those two instantiations bit-identical on the same rows —
+  the differential the tests pin, (b) the tile can binary-search the window start, and (c) the
+  decode's owning split is the last split, so no other split reads the token's own row from the
+  table before it is written. The decode's listed index space is page-granular, so an unaligned
+  window start (`first_pos % KV_BLK != 0`) can order the split sums differently from the contiguous
+  read: same keys, last-bit differences.
+- The mask, the window and the relative bias come from the pair `(query position, key label)`; the
+  kernel's list index is only an iteration index.
 - `Engine::page_set(seq, kind, lo, hi, slot, force) -> Option<(sel_off, n_pages)>` is the one builder:
   the mapped pages of a logical range into the list at `slot`; `None` means read it contiguous.
   `sel_off` is a page offset into the one pool (`slot * list_stride`). `kind` = 0 sliding window,
