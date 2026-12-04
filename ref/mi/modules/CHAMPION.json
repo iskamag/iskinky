@@ -33,7 +33,23 @@
    "counting_median_tokens": 5816,
    "codebench": "11/12"
   },
-  "code_kl": "NOT MEASURED: `inkling kld` did not finish (15+ min for 8192 tokens) and was killed to free the shared GPU; this is the discipline item still missing"
+  "kl": {
+   "code": {
+    "base_arm": 0.002787,
+    "arm_base": 0.001705,
+    "argmax": "16/16",
+    "positions": 16,
+    "n_tokens": 2048
+   },
+   "general": {
+    "base_arm": 0.087322,
+    "arm_base": 0.087346,
+    "argmax": "24/26",
+    "positions": 26,
+    "n_tokens": 2048
+   },
+   "note": "code KL is an order of magnitude below the shipped flips (0.0112-0.0132); the general KL is the largest measured for a single lever here, so it is the number to watch"
+  }
  },
  "dose_response": {
   "1.47pct": "4/6",

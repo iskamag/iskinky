@@ -113,6 +113,10 @@ python3 tools/mi/circuit_score.py --captures target/mi/colab_out \
     --out target/mi/score_base --arms base
 ```
 
+Run `tools.mi.kls` **bare**, never inside `gpuq run`: `kls` takes `flock` itself, so a wrapper
+that already holds the lock deadlocks it (the `flock` child sits at 0 % CPU forever). `gpuq run`
+defers only for the tools it knows, and a shell script is not one of them.
+
 `summary` prints every overlap next to its trace-to-trace null; the pair of lever directions
 recruits neuron sets that are indistinguishable from that null at a few traces, so quote the
 null before quoting the overlap. `tools/mi/colab_exec.sh FILE MARKER` retries a `colab exec`
