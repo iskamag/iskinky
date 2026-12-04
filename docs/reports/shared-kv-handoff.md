@@ -2,12 +2,16 @@
 
 The protocol is `docs/shared-kv.md`; this file is where the code stands and what is left.
 
-Both branches are unmerged into `rocm` (`eb0ee53`):
+Three branches are unmerged into `rocm` (`eb0ee53`):
 
 | branch | what |
 |---|---|
 | `feat/kv-native-store` (`8808333`) | one page map, one reader, page-keyed Quest summaries, one request plan |
 | `feat/listed-prefill` (on top) | one prefill tile + the listed reader, for prefill, the single and the batched decode, and verify |
+| `feat/request-plan` (on top) | explicit context mounts, plan demand, `first_logits` at a mount |
+
+`feat/request-plan` adds the offset-mount and frontier-logits cases in `shared_kv_serve`/`kv_native`
+and the CPU-demotion mount case in `serve_e2e`.
 
 `feat/listed-prefill` also adds `hip/gemmtest/pattnbench.hip` (the tile's throughput probe),
 `tests/paged_core/prefill_page_set.rs`, `tests/paged_core/batch_page_set.rs`, and the tile's and the
@@ -24,7 +28,8 @@ Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`p
 A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No second page map.
 
 - A **plan** is a flat `Write | Map` sequence tiling `[0, len)`; it starts a stream, never edits one.
-  `resolve` returns mounts and gaps; `demand` charges the gaps.
+  `resolve` returns mounts and gaps; `demand` charges the pages written plus the final window a seam
+  does not supply. `ActiveSeq` stores that demand.
 - **A read is over a page set**: `Contiguous` (identity list) or `Listed` (ascending mapped pages).
   The list never holds an unmapped page, so no kernel tests `INVALID`, carries a sparse flag or masks
   a key. The host chooses, never the kernel.
@@ -46,13 +51,18 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **Quest summaries belong to the page**: `[n_pages][n_full][NKV]`, keyed by pid while resident and
   by logical page in the single-stream disk tier; sized by the pool and charged in the page budget.
   `summarized_to` is only a sweep high-water.
+- **A plan may end on a mount**: the span's `first_logits` seeds the first token
+  (`kv_publish`/`publish_context` fill them; `.ikv` does not persist them).
+- **A demoted stream** copies its rows into the CPU state and detaches its mounts; promotion
+  continues from the copy, not from a re-mount.
 - **Editing** is `ChunkCache::edit` → `eng.scr_apply` on the engine table (row relocation, tested).
   The placement edit algebra and its shadow map are deleted; `kv_native` is only the plan.
 
 ## 2. Decisions (the ones that will be questioned)
 
-- **No `injected` gate, no `INK_SPAN_INJECT`.** Mounting another producer's pages is normal.
-  `context_digest` survives as ordering, never as a filter.
+- **No provenance gate on a plan.** Mounting another producer's pages is normal; `context_digest` is
+  ordering, never a filter. The serving stitcher keeps `span_inject` as a reuse policy (default off)
+  for spans it finds by token prefix; an explicit mount is not gated.
 - **No needle, no forced `sel` inclusion.** A written page needs nothing; a mounted page needs a
   summary, which the page-keyed table gives it.
 - **Padding over refusal.** A boundary page costs ≤ `KV_BLK-1` neutral tokens, model-contract, not a
@@ -78,8 +88,9 @@ same per span in both of its paths, and `sel_buf` is gone: a selection writes th
   and `advance_pending_mounts` applies them as the prefill reaches each `at`. A prefill segment is
   capped at the next mount. The HTTP layer requires `at` and invents no offset.
 - The charge is the plan's: `try_fit_queued` returns the `Placement`'s `Demand`, `ActiveSeq` stores
-  it, and `active_demands` uses it (`held_written_*` and the output growth stay). `cached_tokens` is
-  a metric, not a charge input.
+  it, and `active_demands` uses it (`held_written_*` and the output growth stay). The final SWA
+  footprint keeps the pages a seam does not cover; a NoPE chunk carries no window, so it pays its
+  replay. `cached_tokens` is a metric, not a charge input.
 - Still one plan: `try_fit_queued` builds the placement once, but the attach paths still re-derive
   their mounts from the cache. `RequestPlan { placement, decision, demand, transient }` remains the
   shape.
@@ -145,6 +156,6 @@ Not needed for correctness today.
 
 ## 6. Merge
 
-`rocm` has not moved since `eb0ee53`, so a `--no-ff` merge of `feat/listed-prefill` is a byte-identical
-tree: verify with `git diff --exit-code feat/listed-prefill rocm` (or equal `git rev-parse <ref>^{tree}`)
+`rocm` has not moved since `eb0ee53`, so a `--no-ff` merge of `feat/request-plan` is a byte-identical
+tree: verify with `git diff --exit-code feat/request-plan rocm` (or equal `git rev-parse <ref>^{tree}`)
 instead of re-running the suites. Re-test after a hand-resolved conflict or if `rocm` moved.
