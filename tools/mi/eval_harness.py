@@ -614,7 +614,8 @@ CODING_TURN_TOKENS = 8192
 
 
 def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
-               seeds: Sequence[int] = (1,), max_tokens: int = 0) -> list[dict]:
+               seeds: Sequence[int] = (1,), max_tokens: int = 0,
+               notice_file: str | Path | None = None) -> list[dict]:
     """The agent harness: build a Cargo crate from `spec.md` with a shell, scored on hidden tests.
 
     `tools/bus_task/agent_bench.py` drives the live server (so the cartridge under test is the
@@ -635,6 +636,7 @@ def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turn
         out = Path(tempfile.mkdtemp(prefix="coding-")) / f"coding_{seed}.json"
         argv = [sys.executable, str(REPO / "tools/bus_task/agent_bench.py"), "--task", str(task),
                 "--base-url", f"http://127.0.0.1:{port}", "--turns", str(turns),
+                *(["--notice-file", str(notice_file)] if notice_file else []),
                 "--max-tokens", str(per_turn), "--seed", str(seed), "--out", str(out)]
         proc = subprocess.run(argv, cwd=str(REPO), capture_output=True, text=True)
         if not out.exists():
