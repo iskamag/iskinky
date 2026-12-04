@@ -41,7 +41,7 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
                               Run one of the 5 consolidated GPU suites (paged_core, serve_e2e,
                               specdec_exact, disk_tier_e2e, misc_kernels); pass a subtest filter after --
-  nobs-e2e [--port N]         Fast live nobs agent tool-calling smoke test against serve-paged --kv4
+  nobs-e2e                    Fast live nobs agent tool-calling smoke test against serve-paged --kv4
   check-all                   Full pre-commit gate: gen + build + unit + harness all + gate
 
 Benchmarking & debugging:
@@ -318,13 +318,9 @@ cmd_clean_gpu() {
 }
 
 cmd_nobs_e2e() {
+  # nobs's `local` provider targets 127.0.0.1:8090; keep the server there so the gate is one command.
   local port=8090
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --port) port="$2"; shift 2 ;;
-      *) echo "unknown nobs-e2e flag: $1" >&2; exit 2 ;;
-    esac
-  done
+  [[ $# -eq 0 ]] || { echo "unknown nobs-e2e flag: $1" >&2; exit 2; }
   command -v nobs >/dev/null 2>&1 || { echo "[nobs-e2e] nobs binary not found on host" >&2; exit 1; }
   local bin="$TARGET_DIR/release/inkling"
   local tmpd; tmpd="$(mktemp -d /tmp/nobs-e2e.XXXXXX)"
@@ -339,7 +335,7 @@ cmd_nobs_e2e() {
   local stats; stats="$(curl -sf "http://127.0.0.1:$port/stats")"
   echo "[nobs-e2e] stats: $stats"
   test -f "$tmpd/fib.py" || { echo "[nobs-e2e] FAIL: fib.py was not created" >&2; exit 1; }
-  python3 -c "import sys, json; s=json.loads(sys.argv[1]); assert s['completed']>=2 and s['cached_prefix_tokens']>0, s; print(f\"[nobs-e2e] PASS: {s['completed']} turns, cached={s['cached_prefix_tokens']}/{s['prompt_tokens']+s['cached_prefix_tokens']} tok\")" "$stats"
+  python3 -c "import sys, json; s=json.loads(sys.argv[1]); assert s['completed']>=2 and s['cached_tokens']>0, s; print(f\"[nobs-e2e] PASS: {s['completed']} turns, cached={s['cached_tokens']}/{s['prompt_tokens']} tok\")" "$stats"
 }
 
 main() {
