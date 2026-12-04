@@ -1062,8 +1062,10 @@ pub struct Engine {
     /// `max_ctx / KV_BLK` u32): the ascending mapped pages of a read range the stream does not map whole
     /// (`Engine::page_set`, docs/shared-kv.md §4.1)
     page_sets: Option<Buf>,
-    /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill reads its identity
-    /// page list through the listed instantiation (a differential of the contiguous one: bit-identical)
+    /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill's full-attention
+    /// layers read their identity page list through the listed instantiation (a differential of the
+    /// contiguous one: bit-identical). Full attention only: its list grows at the end, so a forced list
+    /// cannot be seen shifting under an in-flight chunk (see `prefill_page_set`).
     pf_listed: std::cell::Cell<bool>,
     /// attention launches that read a page set (a differential of the listed instantiation's use)
     pub listed_prefills: std::cell::Cell<usize>,

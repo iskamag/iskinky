@@ -39,8 +39,10 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **The single decode takes a page set too**, which is what makes `--loop-cd` work: the contrast
   finishes a prefilled chunk through the decode reader inside the prefill's command buffer, so prefill
   and decode lists use different `page_sets` slots.
-- **`INK_PF_LISTED=1`** (or `Engine::set_prefill_listed`) hands every paged prefill its identity list,
-  making the listed instantiation a bit-exact differential of the contiguous one.
+- **`INK_PF_LISTED=1`** (or `Engine::set_prefill_listed`) hands every paged prefill's full-attention
+  layers their identity list, making the listed instantiation a bit-exact differential of the
+  contiguous one. Full attention only: its list grows at the end, so a forced list cannot be seen
+  shifting under an in-flight chunk. The SWA tile's listed read is covered by the harness.
 - **Quest summaries belong to the page**: `[n_pages][n_full][NKV]`, keyed by pid while resident and
   by logical page in the single-stream disk tier; sized by the pool and charged in the page budget.
   `summarized_to` is only a sweep high-water.
@@ -133,8 +135,8 @@ Not needed for correctness today.
   the slot, and the lists that occur in serving are append-only (a full-attention range grows at the
   end) or device-written (the Quest selection, ordered on the queue). A sliding-window list would
   also *lose* pages at the front as the window slides, but a SWA read lists pages only when the
-  context does not cover its range, which serving does not produce (`INK_PF_LISTED` is the one knob
-  that forces it, and it is a differential). `forget` is a turn-boundary operation on a quiesced
+  context does not cover its range, which serving does not produce (the `INK_PF_LISTED` differential
+  is scoped to full attention for that reason; the SWA tile's listed read is covered by the harness). `forget` is a turn-boundary operation on a quiesced
   stream, so it never edits a table under an in-flight step. The batch recomputes `maps_range` per
   layer today; the read *kind* is a property of the step's reader, so computing it once per step
   belongs with the step's plan (item 2).
@@ -152,8 +154,8 @@ Not needed for correctness today.
 - GPU, paged: `paged_core prefill_page_set`, `batch_page_set` and `prefill_bitexact`; `kv_native`,
   `shared_kv`, `serve_e2e` (`--sparse-topk`, `.ikv`/host spill), `swarm_core`.
 - Kernels: `tools/inkdev.sh harness paged` + `gate` (+ `--kv8` if both layouts are touched). With
-  `INK_PF_LISTED=1` the gate and `prefill_bitexact` read every prefill through the listed
-  instantiation, so a divergence shows as a logit difference.
+  `INK_PF_LISTED=1` the gate and `prefill_bitexact` read every full-attention prefill through the
+  listed instantiation, so a divergence shows as a logit difference.
 - Final gate for serving changes: `tools/inkdev.sh nobs-e2e` (live tool-calling, `serve-paged --kv4`).
 
 ## 6. Merge

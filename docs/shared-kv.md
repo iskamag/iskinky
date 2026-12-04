@@ -106,7 +106,9 @@ Listed       an ascending list of the pages that exist  (--sparse-topk, or a ran
 - `Engine::page_set(seq, kind, lo, hi, slot, force) -> Option<(sel_off, n_pages)>` is the one builder:
   the mapped pages of a logical range into the list at `slot`; `None` means read it contiguous.
   `sel_off` is a page offset into the one pool (`slot * list_stride`). `kind` = 0 sliding window,
-  1 full attention. `force` also lists a fully mapped range (`INK_PF_LISTED`, a differential).
+  1 full attention. `force` also lists a fully mapped **full-attention** range (`INK_PF_LISTED`, a
+  differential): that list only grows at the end, so forcing it is safe across in-flight chunks; the
+  sliding-window tile's listed read is covered by the harness instead.
   A Quest selection is the other builder and only runs over a context that holds every page it
   indexes: its sink and recent pages are emitted by logical index, not filtered through the table.
 - Wired: the **prefill tile** (`k_attn_b_tile_t<QT, TH, RS, LISTED>`; `RS` = dense rings / fp16-KV8

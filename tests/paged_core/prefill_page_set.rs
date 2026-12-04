@@ -1,7 +1,9 @@
 //! The prefill's page-set reader (docs/shared-kv.md §4.1), end to end through the engine: the identity
-//! page list is the contiguous range, bit for bit, single-stream and packed (fp16 and `--kv4` rows);
-//! `forget` leaves pages unmapped and the next prefill neither allocates nor attends them, reading the
-//! stream's mapped page set instead. Needs the IQ4_XS model and a GPU; ignored by default.
+//! page list is the contiguous range, bit for bit, single-stream and packed (fp16 and `--kv4` rows).
+//! The forced identity list is full attention only (a sliding-window list moves at the front, so forcing
+//! it would race the chunk pipeline; the harness covers the SWA tile's listed read). `forget` removes
+//! pages from the context and the next prefill neither allocates nor attends them, reading the pages
+//! that exist instead. Needs the IQ4_XS model and a GPU; ignored by default.
 //!
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test paged_core --paged -- prefill_page_set
 
@@ -87,7 +89,7 @@ fn identity_page_set_is_the_contiguous_range() {
         eng.listed_prefills.set(0);
         eng.set_prefill_listed(true);
         let plisted = run_packed(&eng, &toks);
-        assert!(eng.listed_prefills.get() >= 8, "{tag}: the packed prefill must read the identity list");
+        assert!(eng.listed_prefills.get() >= 8, "{tag}: the packed prefill's full-attention layers must read the identity list");
         for (si, (a, b)) in pbase.iter().zip(&plisted).enumerate() {
             match (a, b) {
                 (Some(a), Some(b)) => bits_eq(a, b, &format!("{tag}: packed segment {si} logits, identity list vs contiguous range")),
