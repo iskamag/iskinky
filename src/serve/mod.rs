@@ -636,7 +636,9 @@ mod tests {
         user_b.extend_from_slice(&file_y);
         user_b.extend((0..1024).map(|i| 900 + i));
 
-        let spans = cc.match_nope_spans(&user_b, 0, EXT);
+        let spans = cc.match_nope_spans(&user_b, 0, EXT, true);
+        let sound = cc.match_nope_spans(&user_b, 0, EXT, false);
+        assert!(sound.is_empty(), "a cross-lineage span must not be reused by default: {sound:?}");
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
         // both spans come from a different parent chain: these are injections, not cache hits
         assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false, injected: true });
@@ -754,8 +756,13 @@ mod tests {
         let mut p_short = vec![50u32; 73]; // unaligned prefix
         p_short.extend_from_slice(&doc_a);
         p_short.extend_from_slice(&[8000, 8001, 8002, 8003, 8004]);
-        let spans = cc.match_nope_spans(&p_short, 0, EXT);
+        // the cartridge's own prefix differs from the prompt's, so this is an injection and is only
+        // reused when the operator allows it
+        assert!(cc.match_nope_spans(&p_short, 0, EXT, false).is_empty(),
+                "a cross-prefix cartridge span must not be reused by default");
+        let spans = cc.match_nope_spans(&p_short, 0, EXT, true);
         assert_eq!(spans.len(), 1);
+        assert!(spans[0].injected, "the cartridge span is an injection");
         assert_eq!(spans[0].dst_off, 73);
         assert_eq!(spans[0].src_off, 0);
         assert_eq!(spans[0].len, 128);
@@ -766,7 +773,7 @@ mod tests {
         let mut p_partial = vec![50u32; 73];
         p_partial.extend_from_slice(&doc_a[..96]); // diverges before token 128!
         p_partial.extend_from_slice(&[8000; 20]);
-        assert!(cc.match_nope_spans(&p_partial, 0, EXT).is_empty());
+        assert!(cc.match_nope_spans(&p_partial, 0, EXT, false).is_empty());
 
         // 4. `pos0_valid = true` (.ikv packed with `bos_sink == 0`) upgrades and hits `find_prefix_any_tier`!
         let seam_a_pos0 = HostSeam {

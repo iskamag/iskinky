@@ -52,7 +52,7 @@ stored.
 | mechanism | its span |
 |---|---|
 | prefix cache hit | starts at 0, reaches an entry's end, carries a seam |
-| chunk stitching | several spans at arbitrary offsets (an injection when the chains differ) |
+| chunk stitching | several spans at arbitrary offsets; a span whose prefix differs from the prompt's is an *injection* and is refused unless `INK_SPAN_INJECT` is set |
 | `.ikv` cartridge | tier is disk |
 | peer context, swarm bus | produced by a different stream's token range |
 | next turn of a conversation | produced by this stream one turn ago |

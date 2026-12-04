@@ -715,7 +715,8 @@ impl ChunkCache {
     /// Seam-carrying page-aligned entries (e.g. `.ikv` v2) can match all the way up to
     /// `prompt.len() - 1` when the match reaches the cartridge's exact end, pasting the trailing
     /// SWA + CS seam directly with zero SWA replay!
-    pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize) -> Vec<StitchedSpan> {
+    pub(super) fn match_nope_spans(&self, prompt: &[u32], start_pos: usize, swa_replay: usize,
+                                   allow_injected: bool) -> Vec<StitchedSpan> {
         let nope_limit = prompt.len().saturating_sub(swa_replay);
         let seam_limit = prompt.len().saturating_sub(1);
         let has_any_seam = self.gpu_seam_count > 0 || self.host_seam_count > 0;
@@ -787,6 +788,7 @@ impl ChunkCache {
                     if len >= MIN_STITCH_LEN {
                         // same path <=> the entry reproduces the prompt up to the span start
                         let injected = !(ls == lp && toks[..ls] == prompt[..lp]);
+                        if injected && !allow_injected { continue; }
                         candidates.push(StitchedSpan {
                             src_id: eid,
                             src_is_gpu: entry.is_gpu(),

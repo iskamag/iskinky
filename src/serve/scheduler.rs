@@ -188,6 +188,9 @@ pub struct PagedBatchEngine<'a> {
     pub(super) prefix_sharing: bool,
     pub(super) chunk_reuse: bool,
     pub(super) chunk_swa_replay: usize,
+    /// reuse spans whose rows were computed under a different prefix (an injection: a peer span or a
+    /// cartridge). Off by default: the rows are not what this prompt would have computed.
+    pub(super) span_inject: bool,
     pub(super) cpu_offload: bool,
     pub(super) prefill_demote_thresh: usize,
     pub(super) cpu_model: Option<Arc<CpuModel>>,
@@ -251,6 +254,7 @@ impl<'a> PagedBatchEngine<'a> {
             prefix_sharing: true,
             chunk_reuse: false,
             chunk_swa_replay: EXT,
+            span_inject: std::env::var("INK_SPAN_INJECT").is_ok(),
             cpu_offload: false,
             prefill_demote_thresh: 256,
             cpu_model: None,
@@ -340,6 +344,12 @@ impl<'a> PagedBatchEngine<'a> {
     /// Configure the trailing SWA replay window (tokens) preserved after stitched NoPE chunks / `.ikv`
     /// cartridges (default: `EXT = 1024` for strict SWA window parity; smaller values e.g. `128..256`
     /// allow stitching even on shorter prompts at slight SWA approximation).
+    /// Allow cross-prefix span reuse (injections). Off by default.
+    pub fn with_span_inject(mut self, allow: bool) -> Self {
+        self.span_inject = allow;
+        self
+    }
+
     pub fn with_chunk_swa_replay(mut self, replay_tokens: usize) -> Self {
         self.set_chunk_swa_replay(replay_tokens);
         self
@@ -1387,7 +1397,7 @@ impl<'a> PagedBatchEngine<'a> {
                 None => 0,
             };
             let spans = if !is_exact && cm.is_none() && self.chunk_reuse && !has_ctx {
-                self.chunk_cache.match_nope_spans(keys, p0, self.chunk_swa_replay)
+                self.chunk_cache.match_nope_spans(keys, p0, self.chunk_swa_replay, self.span_inject)
             } else {
                 Vec::new()
             };
@@ -1570,7 +1580,7 @@ impl<'a> PagedBatchEngine<'a> {
             // works with OR without a preceding seam hit `P0`, across GPU + Host RAM!
             let p0 = pm2.map_or(0, |(id, _)| self.chunk_cache.get(id).unwrap().tokens.len());
             let spans = if self.chunk_reuse {
-                self.chunk_cache.match_nope_spans(q.cache_keys(), p0, self.chunk_swa_replay)
+                self.chunk_cache.match_nope_spans(q.cache_keys(), p0, self.chunk_swa_replay, self.span_inject)
             } else {
                 Vec::new()
             };
