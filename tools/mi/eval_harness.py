@@ -614,7 +614,7 @@ def run_mathbench(backend: Backend, *, system: str | None, effort: str = "high",
 # whole turn thinking, emitted no tool call, and the harness read that as "finished" -- base
 # then compiled an untouched stub and failed all 39 hidden tests. Long traces are the thing
 # under test, so the budget has to be generous; the server clamps to the window.
-CODING_TURN_TOKENS = 20000
+CODING_TURN_TOKENS = 8192   # the repo's own harness budget (tools/bus_task/run_eval.sh)
 
 
 def run_coding(backend: Backend, *, task: str = "tools/bus_task/rust_task", turns: int = 6,
