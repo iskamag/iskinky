@@ -17,7 +17,8 @@ rest. They differ in who supplies a page, never in how a stream consumes it.
 Two properties follow, and they are the whole design:
 
 - **A page carries no position.** The reader derives `d = pos - p` from the logical page, so mapping a
-  span anywhere is a table write — never a recompute, never a relocation.
+  span anywhere is a table write — never a recompute and never a relocation, beyond the sub-page
+  suffix of a boundary page that a page table cannot address (§7).
 - **A page's rows were produced by its own causal input.** Sharing is an *approximation the protocol
   makes deliberately*: a reader mounting another producer's span reads exact K/V for those tokens,
   computed under a different prefix. The engine does not verify causality and must not forbid it
@@ -100,7 +101,8 @@ from the caller's point of view, so an insertion point is never a hard boundary.
 `KV_BLK - 1` neutral tokens and no recompute.
 
 A mount is never refused for its provenance, and nothing downstream of a mount is recomputed. The
-boundary that *is* real is local to the span: the 3-tap conv depends on the two tokens before a row,
+only recompute an edit does is the sub-page suffix of a page it cuts (§7). The boundary that *is*
+real is local to the span: the 3-tap conv depends on the two tokens before a row,
 so continuing after a mount needs the span's seam or a bounded replay (`warm0 = cur - 3`). Both are
 content-local, not stream-order assumptions.
 
@@ -182,15 +184,26 @@ are kept unscored, and each candidate is ranked by the exact Quest bound
 Top-K ∪ sinks ∪ recent is `sel`; attention reads exactly those pages.
 
 Because the model is NoPE, a Quest summary depends only on the page's stored keys. It is therefore a
-property of the **page**, not of the stream that wrote it:
+property of the **page**, not of the stream that wrote it, and the table is keyed by pid:
 
-- the summary table is keyed by pid, alongside the page pool, and is written when a page is written;
-- a COW copy or relocation copies the summary with the rows; tiering carries it; `alloc` invalidates
-  the slot;
-- a **mounted page needs nothing** — it arrives with its summary. There is no per-stream
-  "summarized up to page N" state, no needle, and no forced inclusion in `sel`;
-- a page that is not mapped is never emitted by the selector and is skipped by the paged attention
-  (full and window), so a hole is a legal read state on every path.
+- size is `pool_pages x n_full_slots x NKV x 264 B`, independent of `max_ctx` and of the number of
+  streams. Indexing by `(stream, logical page)` instead — which is what the code did — costs
+  `streams x max_ctx/32 x n_full_slots x NKV x 264 B`, ~16.5 KB per (stream, logical page), i.e.
+  gigabytes at a large `-c` for a table that describes a few hundred real pages;
+- it is written when a **page** is written, so it is part of producing the page rather than a
+  per-reader derived index. There is no `summarized up to page N` per stream and no reset when a
+  stream slot is reused: a page's summary belongs to the page for as long as the page exists;
+- a mounted page needs nothing — it arrives with its summary. There is no needle and no forced
+  inclusion in `sel`;
+- a COW copy or a relocation copies the summary with the rows; a tier change (host, disk) leaves it
+  untouched; `.ikv` load recomputes it once (the file carries pages, not summaries).
+
+A page that is not mapped is simply not a candidate, so it never reaches `sel`: the scorer gives a
+hole `-inf` and the selector's sink/recent emissions skip unmapped pages. The sliding-window read and
+the dense (`top_k == 0`) full read walk the page table directly, so they check the entry where they
+already read it — the one place where "remove it from the list" does not apply, and the reason
+`kv_serve` still refuses a placement with holes. Both of those, plus the sampler's position
+bookkeeping (`prompt.len()` is not `n_past` with a hole), are what enabling `forget` in serving needs.
 
 Visibility is observed, not forced: the harness checks that a query matching a mounted page selects
 it, and the stats report `sel_pages` / `total_pages`, `mounted_pages`, `prefilled_tokens`,
@@ -246,8 +259,8 @@ refuse if they differ.
 
 1. The page map is the algebra's model; the HTTP/OpenAI surface still builds prompts, and a
    placement-shaped request (mounted context at an offset, forget a range) is in-process only.
-2. Summary table by pid (§9) and hole skipping in the attention kernels are specified, not
-   implemented.
+2. The summary table is still indexed by `(stream, logical page)` with a per-stream high-water
+   mark; §9's pid-keyed table and the hole exclusion are the next change.
 3. The seam is captured per span, not per frontier policy (§4).
 4. `forget`/`splice` are algebra operations with no endpoint, and the serving path does not yet emit
    holes (a gap is always written).
