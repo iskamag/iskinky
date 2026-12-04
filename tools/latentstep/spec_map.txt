@@ -1,0 +1,10 @@
+ridge_hard  method=ridge w=art/fit_hard.wav mapnorm=target
+softmap_t1  method=ridge w=art/fit_soft_t1_k64.wav mapnorm=target
+softmap_t2  method=ridge w=art/fit_soft_t2_k64.wav mapnorm=target
+softmap_t4  method=ridge w=art/fit_soft_t4_k64.wav mapnorm=target
+softmap_t2_raw method=ridge w=art/fit_soft_t2_k64.wav mapnorm=raw
+soft256t2   method=soft topk=256 temp=2.0 mix=norm
+mix_sm_t2_a20 method=blend w=art/fit_soft_t2_k64.wav alpha=0.2 topk=256 temp=2.0 mix=norm
+mix_sm_t2_a50 method=blend w=art/fit_soft_t2_k64.wav alpha=0.5 topk=256 temp=2.0 mix=norm
+mix_sm_t4_a50 method=blend w=art/fit_soft_t4_k64.wav alpha=0.5 topk=256 temp=4.0 mix=norm
+mix_hard_a50  method=blend w=art/fit_hard.wav alpha=0.5 topk=256 temp=2.0 mix=norm

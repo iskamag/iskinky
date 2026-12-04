@@ -1,0 +1,4 @@
+# build artifacts and run products
+art/
+target/
+__pycache__/

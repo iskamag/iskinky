@@ -1,0 +1,14 @@
+text        method=text
+hidden      method=hidden rescale=0
+hidden_norm method=hidden rescale=1
+soft1       method=soft topk=1   temp=1.0 mix=raw
+soft8       method=soft topk=8   temp=1.0 mix=raw
+soft64r     method=soft topk=64  temp=1.0 mix=raw
+soft64t2    method=soft topk=64  temp=2.0 mix=norm
+soft256t2   method=soft topk=256 temp=2.0 mix=norm
+soft64t4    method=soft topk=64  temp=4.0 mix=norm
+ridge       method=ridge w=art/traj.wav mapnorm=target
+ridge_raw   method=ridge w=art/traj.wav mapnorm=raw
+snap        method=ridge w=art/traj.wav snap=1
+blend30     method=blend w=art/traj.wav alpha=0.3 topk=64 temp=1.0 mix=norm
+blend60     method=blend w=art/traj.wav alpha=0.6 topk=64 temp=1.0 mix=norm

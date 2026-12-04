@@ -1,0 +1,6 @@
+text        method=text
+b_soft_b1   method=soft topk=256 temp=2.0 mix=norm burst=1
+b_soft_b2   method=soft topk=256 temp=2.0 mix=norm burst=2
+b_soft_b8   method=soft topk=256 temp=2.0 mix=norm burst=8
+b_hard_b2   method=blend w=art/fit_hard.wav alpha=0.5 topk=256 temp=2.0 mix=norm burst=2
+b_hard_b8   method=blend w=art/fit_hard.wav alpha=0.5 topk=256 temp=2.0 mix=norm burst=8

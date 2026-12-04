@@ -1,0 +1,44 @@
+In mathematics, a group is a set together with an operation that combines any two elements to form a third element, subject to four axioms: closure, associativity, identity, and invertibility. Groups arise naturally as symmetries of objects, and the classification of finite simple groups is one of the largest collaborative achievements in the discipline.
+%%%
+fn binary_search(xs: &[i32], target: i32) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if xs[mid] == target { return Some(mid); }
+        if xs[mid] < target { lo = mid + 1; } else { hi = mid; }
+    }
+    None
+}
+%%%
+The city council approved the new transit plan on Tuesday after months of public consultation. Under the proposal, three bus lines will be extended into the eastern districts, and a protected bicycle lane will run along the river for almost six kilometres. Construction is expected to begin next spring.
+%%%
+To solve the quadratic equation ax^2 + bx + c = 0, compute the discriminant b^2 - 4ac. If it is positive there are two distinct real roots, if it is zero there is one repeated real root, and if it is negative the roots are complex conjugates. The roots are given by negative b plus or minus the square root of the discriminant, all divided by two a.
+%%%
+The committee report concludes that the observed decline in bird populations is driven by habitat loss, pesticide use, and climate change acting together. It recommends restoring hedgerows, reducing insecticide spraying during the nesting season, and funding long-term monitoring at the existing observation sites.
+%%%
+A lock-free queue can be implemented with a singly linked list and an atomic compare-and-swap operation. Each enqueue allocates a node and publishes it, while each dequeue removes the head and advances the pointer. Care is needed to reclaim removed nodes without violating the memory ordering guarantees of the platform.
+%%%
+Machine learning models are often evaluated on held-out data to estimate how well they generalise. A random split assumes that training and test examples are drawn from the same distribution, which can be misleading when the data has temporal structure or comes from many different sources.
+%%%
+The orchestra tuned slowly, the strings settling into a warm A while the woodwinds answered from the back of the hall. When the conductor finally raised her baton, the audience fell silent and the first movement began with a quiet theme in the cellos.
+%%%
+An operating system scheduler decides which runnable thread receives the processor next. A fair scheduler tracks how much time each thread has consumed and prefers those that have received less, while a real-time scheduler may instead prioritise deadlines and guarantee bounded latency.
+%%%
+Economic growth in the region slowed during the second quarter as exports fell and household consumption remained weak. Analysts expect the central bank to keep interest rates unchanged until inflation returns to its target range, although some members of the board have argued for an earlier cut.
+%%%
+DNA is a double helix in which two strands are held together by hydrogen bonds between complementary bases. Adenine pairs with thymine and guanine pairs with cytosine, so the sequence of one strand determines the sequence of the other. During replication the strands separate and each serves as a template.
+%%%
+The novel opens with a letter from a solicitor to a young woman who has inherited a house she has never seen. She travels north in the autumn, finds the house half furnished and full of papers, and gradually reconstructs the story of the family that lived there before her.
+%%%
+The mountain weather can change within minutes. Hikers should carry a map, a compass, and enough warm clothing even on clear mornings, because cloud can descend over the ridge and reduce visibility to a few metres. In summer storms, lightning is the most serious hazard above the tree line.
+%%%
+The experiment measured reaction times for participants who had either slept for eight hours or stayed awake all night. Accuracy was similar in both groups, but responses were markedly slower after sleep deprivation, especially on trials that required holding several items in working memory at once.
+%%%
+In a market with many small sellers and identical products, competition tends to push prices toward marginal cost. When products are differentiated, however, each seller faces a downward-sloping demand curve and can charge a markup that depends on how easily buyers can switch to a rival.
+%%%
+A neural network layer applies a linear transformation followed by a nonlinear activation. Stacking many such layers lets the network represent complicated functions, but training becomes harder as gradients must travel through long chains of operations. Residual connections help by giving gradients a direct path.
+%%%
+The museum's collection includes ceramics, textiles, and manuscripts from across the region. A new gallery will display objects that have never been shown before, including a set of letters discovered in a private library and donated to the museum by the family last year.
+%%%
+Rain fell steadily through the afternoon, drumming on the roof and turning the garden path to mud. The children built a fort out of chairs and blankets in the front room, and by evening the storm had passed, leaving the air cool and the sky a pale, washed blue.

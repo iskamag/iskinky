@@ -564,34 +564,6 @@ impl Engine {
         }
     }
 
-    /// Phase 3d: share `n_tokens` of prefix state (full-attention pages, live SWA window pages, and
-    /// 48-slot conv seam) from `src_seq` into `dst_seq` via refcounted page sharing (zero KV page
-    /// copies). If `n_tokens % 32 != 0`, subsequent writes into the shared tail page trigger COW
-    /// (`k_page_copy`) automatically. GPU idle.
-    pub fn share_prefix_from_stream(&self, src_seq: usize, dst_seq: usize, n_tokens: usize) {
-        self.assert_nope("prefix sharing");
-        assert!(self.paged_mode, "prefix sharing requires paged KV");
-        assert!(src_seq < self.streams && dst_seq < self.streams && src_seq != dst_seq);
-        assert!(n_tokens > 0 && n_tokens <= self.max_ctx);
-        self.gpu.sync();
-        self.reset_stream(dst_seq);
-        {
-            let mut pg = self.paged.borrow_mut();
-            let p = pg.as_mut().expect("paged pool");
-            assert!(p.seqs[src_seq].n_pos >= n_tokens,
-                "src stream {src_seq} only has {} tokens, cannot share {n_tokens}", p.seqs[src_seq].n_pos);
-            let n_full = n_tokens.div_ceil(crate::paged::KV_BLK);
-            p.share_range(src_seq, dst_seq, 1, 0, 0, n_full);
-            let swa_lo = n_tokens.saturating_sub(EXT) / crate::paged::KV_BLK;
-            let swa_hi = (n_tokens - 1) / crate::paged::KV_BLK;
-            p.share_range(src_seq, dst_seq, 0, swa_lo, swa_lo, swa_hi + 1 - swa_lo);
-            p.seqs[dst_seq].n_pos = n_tokens;
-        }
-        let cs = self.snapshot_stream_cs(src_seq);
-        self.restore_stream_cs(dst_seq, &cs);
-        self.sync_stream_tables(dst_seq);
-    }
-
     /// Phase 3d NoPE full-slot assembly: map an arbitrary ordered slice of live full-attention
     /// physical page IDs into `dst_seq`'s full-attention table (`0..full_pids.len()`), incrementing
     /// refcounts with zero page copies. Valid because global attention is NoPE (`rope_dim == 0`).

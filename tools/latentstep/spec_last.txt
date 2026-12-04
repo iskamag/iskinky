@@ -1,0 +1,7 @@
+soft256t1p5 method=soft topk=256 temp=1.5 mix=norm
+soft256t2   method=soft topk=256 temp=2.0 mix=norm
+soft256t2r  method=soft topk=256 temp=2.0 mix=raw
+soft256t2p5 method=soft topk=256 temp=2.5 mix=norm
+soft256t2_rescale0 method=soft topk=256 temp=2.0 mix=norm rescale=0
+blend_hard_a40 method=blend w=art/fit_hard.wav alpha=0.4 topk=256 temp=2.0 mix=norm
+blend_hard_a60 method=blend w=art/fit_hard.wav alpha=0.6 topk=256 temp=2.0 mix=norm

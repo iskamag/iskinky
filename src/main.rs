@@ -1,4 +1,5 @@
 use inkling::engine::{self, BatchSample, Engine, LoadOpts};
+use inkling::logit_dump::softcap;
 use inkling::metal;
 use inkling::paged::PageBudget;
 use inkling::serve::{self, PagedBatchEngine, ServeHttpCfg, ServeReq};
@@ -297,7 +298,6 @@ fn first_turn(o: &Opts, user: &str) -> String {
     s
 }
 
-fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
 /// --loop-cd: loop-wise contrastive decoding on prefill's last token and decode steps (0 disables)
 fn set_loop_cd(eng: &Engine, o: &Opts) {

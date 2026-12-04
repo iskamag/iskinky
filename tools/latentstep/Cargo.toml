@@ -1,0 +1,10 @@
+[package]
+name = "latentstep"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+inkling = { path = "../.." }
+
+[profile.release]
+opt-level = 3

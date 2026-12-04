@@ -1,0 +1,10 @@
+# backprop-free latent-step arms
+oracle    method=oracle
+hidden    method=hidden
+soft1     method=soft topk=1  temp=1.0 mix=raw
+soft8     method=soft topk=8  temp=1.0 mix=raw
+soft64r   method=soft topk=64 temp=1.0 mix=raw
+soft64n   method=soft topk=64 temp=1.0 mix=norm
+soft64t2  method=soft topk=64 temp=2.0 mix=norm
+ridge     method=ridge w=art/traj.wav mapnorm=target
+blend30   method=blend w=art/traj.wav alpha=0.3 topk=64 temp=1.0 mix=norm

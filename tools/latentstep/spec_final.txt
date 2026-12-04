@@ -1,0 +1,12 @@
+text        method=text
+hidden_norm method=hidden rescale=1
+diag_ratio  method=ridge w=art/diag_ratio.wav mapnorm=target
+diag_fit    method=ridge w=art/diag_fit.wav mapnorm=target
+ridge_hard  method=ridge w=art/fit_hard.wav mapnorm=target
+dagger      method=ridge w=art/dagger.wav mapnorm=target
+soft64t2    method=soft topk=64  temp=2.0 mix=norm
+soft256t2   method=soft topk=256 temp=2.0 mix=norm
+soft256t3   method=soft topk=256 temp=3.0 mix=norm
+blend_hard_a50 method=blend w=art/fit_hard.wav alpha=0.5 topk=256 temp=2.0 mix=norm
+blend_dag_a50  method=blend w=art/dagger.wav  alpha=0.5 topk=256 temp=2.0 mix=norm
+blend_dag_a30  method=blend w=art/dagger.wav  alpha=0.3 topk=256 temp=2.0 mix=norm

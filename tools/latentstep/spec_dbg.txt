@@ -1,0 +1,2 @@
+oracle method=oracle
+soft1 method=soft topk=1 temp=1.0 mix=raw
