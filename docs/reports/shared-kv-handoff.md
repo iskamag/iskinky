@@ -81,8 +81,12 @@ span's tail (`from_page + pages == np`); a mid-span slice has no seam, so the ne
 and window are wrong. Prerequisite for D: replay up to `EXT` tokens after a mid-span mount
 (`skip_full_kv_write`), as `.ikv` v2 does.
 
-**4. SCR ancestor lookup (E).** `find_ancestor` uses `head_index` + LCP from 0, so an edit only finds
-an ancestor whose prefix matches. `anchor_index` is the general form.
+**4. SCR ancestor lookup (E). Done.** `find_ancestor` scans `anchor_index` for the longest run at
+any offset (the opening is one alignment; `head_index` still covers entries shorter than the stride
+index), `try_scr_edit` decides on `plan_scr`'s spans (`Span::Compute` before the ancestor's end and
+`reused_tokens` after repair) instead of an LCP, and a seam is optional: a chunk entry is a valid
+ancestor and its window is replayed. Admission still charges the whole prompt for an edit, so a
+tight pool can refuse one SCR could serve; that is item 2's plan accounting.
 
 **5. Pads as a kind (G).** Pads are ordinary `Write` tokens, so they cannot be dropped, counted or
 excluded by a second reader later. A `Step::Pad` (or a per-token mask) is the general form; keep the

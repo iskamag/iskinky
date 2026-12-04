@@ -634,24 +634,43 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// SCR edit path: if the prompt diverges *inside* a cached ancestor, materialise the ancestor's
-    /// pages in `slot`, then relocate its surviving suffix and compute only the difference. Returns
-    /// false (leaving `q` untouched) when this is not an edit we can serve.
+    /// pages in `slot`, then relocate its surviving spans and compute only the difference. The
+    /// ancestor shares a run with the prompt at any offset, not necessarily the opening. Returns
+    /// `Err(q)` (leaving `q` untouched) when this is not an edit we can serve.
     fn try_scr_edit(&mut self, q: QueuedReq, slot: usize, ev: &mut StepEvent) -> Result<(), QueuedReq> {
+        use crate::scr::Span;
         let Some(cfg) = self.scr else { return Err(q) };
         if !q.req.sample.is_greedy() || q.req.prompt.len() < KV_BLK { return Err(q); }
-        let Some((cid, lcp)) = self.chunk_cache.find_ancestor(q.cache_keys()) else { return Err(q) };
+        let Some((cid, run)) = self.chunk_cache.find_ancestor(q.cache_keys()) else { return Err(q) };
+        if run < cfg.min_span_len { return Err(q); }
         let Some(e) = self.chunk_cache.get(cid) else { return Err(q) };
         let old_len = e.tokens.len();
-        // an edit means the prompt diverges *inside* the ancestor; a full-prefix match is the
-        // ordinary prefix path's job, and there must be at least one page of divergent text
-        if lcp < KV_BLK || lcp >= old_len || lcp >= q.req.prompt.len() { return Err(q); }
-        let on_host = !self.chunk_cache.get(cid).is_some_and(|e| e.is_gpu());
-        let cid = if on_host { self.chunk_cache.promote_host_prefix(self.eng, cid) } else { cid };
+        // The plan, not a common-prefix length, decides whether this is an edit: a pure reuse
+        // (prompt prefix/extension) is the ordinary prefix path's job, and a reuse after repair
+        // must be worth the relocation.
+        let plan = crate::scr::plan_scr(&e.tokens, &q.req.prompt, cfg);
+        let diverges_inside = plan.spans.iter()
+            .any(|s| matches!(s, Span::Compute { new_start, .. } if *new_start < old_len));
+        if !diverges_inside || plan.reused_tokens < cfg.min_span_len { return Err(q); }
+        let on_host = !e.is_gpu();
+        let cid = if on_host {
+            // promotion allocates the entry's pages; fall back instead of exhausting the pool
+            let (need_full, need_swa) = e.host_pages()
+                .map_or((0, 0), |(f, s)| (f.len(), s.map_or(0, |s| s.swa_pages.len())));
+            let fits = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                p.free_pages(1) >= need_full && p.free_pages(0) >= need_swa
+            };
+            if !fits { return Err(q); }
+            self.chunk_cache.promote_host_prefix(self.eng, cid)
+        } else { cid };
         let (old_toks, full_pids, swa_pids, cs_seam) = {
             let e = self.chunk_cache.get(cid).expect("ancestor entry missing");
             let (fp, seam) = e.gpu_pids().expect("ancestor must be GPU-resident");
-            let s = seam.expect("ancestor must carry a seam");
-            (e.tokens.clone(), fp.to_vec(), s.swa_pids.clone(), s.cs_seam.clone())
+            (e.tokens.clone(), fp.to_vec(),
+             seam.map(|s| s.swa_pids.clone()).unwrap_or_default(),
+             seam.map(|s| s.cs_seam.clone()).unwrap_or_default())
         };
         self.chunk_cache.touch(cid);
 
@@ -663,12 +682,12 @@ impl<'a> PagedBatchEngine<'a> {
             for &(logical, pid) in &swa_pids { p.share_page(slot, 0, logical, pid); }
             p.seqs[slot].n_pos = old_len;
         }
-        self.eng.restore_stream_cs(slot, &cs_seam);
+        if !cs_seam.is_empty() { self.eng.restore_stream_cs(slot, &cs_seam); }
         self.eng.sync_stream_tables(slot);
 
         let QueuedReq { id, req, thinking_budget, cache_keys, .. } = q;
         let new_len = req.prompt.len();
-        let st = self.eng.scr_apply(slot, &old_toks, &req.prompt, cfg);
+        let st = crate::scr::apply_scr_plan(self.eng, slot, &old_toks, &req.prompt, plan, cfg);
         let first_tok = st.first_token;
         let n_past = new_len;
         // the prompt is charged once; the replay work SCR must do (conv seam + SWA window) is a

@@ -660,22 +660,85 @@ impl ChunkCache {
         best.map(|(id, on_host, _, exact)| (id, on_host, exact))
     }
 
-    /// Longest common prefix between `prompt` and any cached entry: `(id, lcp)`. A prefix match
-    /// (`lcp == entry.len()`) is handled by `find_prefix`; this is for the *edit* case, where the
-    /// prompt diverges inside an entry and SCR can relocate the surviving spans.
+    /// A cached entry sharing the longest run with `prompt` at any offset: `(id, run tokens)`.
+    ///
+    /// The opening is only one alignment: an edit may change the head and keep the suffix, so the
+    /// lookup walks every prompt window through `anchor_index` and extends each verified match both
+    /// ways. `head_index` still covers entries too short to be strided. An entry that cannot be
+    /// materialised (`Host` without a seam) is not an ancestor: the store has no way to bring it
+    /// back. A full prefix is `find_prefix`'s job; this is the *edit* case, where the prompt
+    /// diverges inside an entry and SCR can relocate the surviving spans.
     pub(super) fn find_ancestor(&self, prompt: &[u32]) -> Option<(CacheId, usize)> {
         if prompt.len() < STITCH_ANCHOR { return None; }
-        let hh = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
-        let cands = self.head_index.get(&hh)?;
-        let mut best: Option<(CacheId, usize)> = None;
-        for &id in cands.iter().take(16) {
-            let Some(e) = self.entries.get(&id) else { continue };
-            let n = e.tokens.len().min(prompt.len());
-            let mut k = 0;
-            while k < n && e.tokens[k] == prompt[k] { k += 1; }
-            if k > 0 && best.map_or(true, |(_, b)| k > b) { best = Some((id, k)); }
+
+        // A run equal in length is a tie: prefer one that reaches the entry's tail (its seam can be
+        // pasted instead of replaying the window), then the resident tier (a Host hit needs a
+        // promotion), then more content to relocate.
+        fn better(entries: &HashMap<CacheId, CacheEntry>, best: Option<(CacheId, usize, bool)>,
+                  id: CacheId, run: usize, tail: bool) -> bool {
+            let Some((bid, brun, btail)) = best else { return true };
+            if run != brun { return run > brun; }
+            if tail != btail { return tail; }
+            let (blen, bgpu) = entries.get(&bid).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
+            let (clen, cgpu) = entries.get(&id).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
+            (cgpu && !bgpu) || (cgpu == bgpu && clen > blen)
         }
-        best
+
+        let mut best: Option<(CacheId, usize, bool)> = None;
+        let mut consider = |id: CacheId, run: usize, tail: bool| {
+            let Some(e) = self.entries.get(&id) else { return };
+            if run < STITCH_ANCHOR || !(e.is_gpu() || e.has_seam()) { return; }
+            if better(&self.entries, best, id, run, tail) { best = Some((id, run, tail)); }
+        };
+
+        // Opening match: the only run a short entry (< MIN_STITCH_LEN) can offer.
+        let hh = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
+        if let Some(ids) = self.head_index.get(&hh) {
+            for &id in ids.iter().take(16) {
+                let Some(e) = self.entries.get(&id) else { continue };
+                let n = e.tokens.len().min(prompt.len());
+                let mut k = 0;
+                while k < n && e.tokens[k] == prompt[k] { k += 1; }
+                consider(id, k, k == e.tokens.len());
+            }
+        }
+
+        // Any offset: `anchor_index` holds every 16-token window of every entry's page-aligned
+        // prefix, so a surviving run is found even when the opening differs.
+        if prompt.len() >= MIN_STITCH_LEN && !self.anchor_index.is_empty() {
+            let mut pow = 1u64;
+            for _ in 1..STITCH_ANCHOR { pow = pow.wrapping_mul(1_000_003); }
+            let mut seen: HashSet<(CacheId, isize)> = HashSet::new();
+            let mut h = rolling_hash_init(&prompt[..STITCH_ANCHOR]);
+            let mut p = 0usize;
+            loop {
+                if let Some(hits) = self.anchor_index.get(&h) {
+                    for &(id, s) in hits {
+                        // One extension per (entry, alignment): every window of the same run hits
+                        // the same diagonal.
+                        let diag = s as isize - p as isize;
+                        if !seen.insert((id, diag)) { continue; }
+                        let Some(e) = self.entries.get(&id) else { continue };
+                        let toks = e.tokens.as_slice();
+                        if s + STITCH_ANCHOR > toks.len()
+                            || toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] { continue; }
+                        let mut ls = s;
+                        let mut lp = p;
+                        while ls > 0 && lp > 0 && toks[ls - 1] == prompt[lp - 1] { ls -= 1; lp -= 1; }
+                        let mut rs = s + STITCH_ANCHOR;
+                        let mut rp = p + STITCH_ANCHOR;
+                        while rs < toks.len() && rp < prompt.len() && toks[rs] == prompt[rp] { rs += 1; rp += 1; }
+                        consider(id, rp - lp, rs == toks.len());
+                    }
+                }
+                if p + STITCH_ANCHOR == prompt.len() { break; }
+                let out = (prompt[p] as u64 + 1).wrapping_mul(pow);
+                h = h.wrapping_sub(out).wrapping_mul(1_000_003)
+                    .wrapping_add(prompt[p + STITCH_ANCHOR] as u64 + 1);
+                p += 1;
+            }
+        }
+        best.map(|(id, run, _)| (id, run))
     }
 
     /// Exact-prefix seam match on GPU tier only (O(1) bucket lookup).
@@ -1535,5 +1598,99 @@ impl ChunkCache {
             attached_ctx: self.entries.values().filter(|e| e.refs > e.leases).count(),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod ancestor_tests {
+    use super::*;
+
+    fn toks(n: usize, base: u32) -> Vec<u32> { (0..n).map(|i| base + i as u32).collect() }
+
+    /// A GPU-resident entry (fake pids: the lookup never touches the pool).
+    fn gpu_entry(c: &mut ChunkCache, tokens: Vec<u32>) -> CacheId {
+        let pages = tokens.len() / KV_BLK;
+        c.insert_gpu_seam(tokens, (0..pages).map(|i| i as u32).collect(), Vec::new(), Vec::new(), None)
+    }
+
+    fn seamed_host(c: &mut ChunkCache, tokens: Vec<u32>) -> CacheId {
+        let pages = tokens.len() / KV_BLK;
+        let seam = HostSeam { swa_pages: Vec::new(), cs_seam: Vec::new(), first_logits: None, pos0_valid: true };
+        assert!(c.insert_host_chunk_with_seam(tokens.clone(), vec![vec![0u8; 8]; pages], Some(seam), String::new(), false));
+        c.entries.values().find(|e| e.tokens == tokens).map(|e| e.id).expect("inserted host entry")
+    }
+
+    #[test]
+    fn reuse_ignores_the_opening() {
+        let mut c = ChunkCache::new();
+        let ancestor = toks(128, 1_000);
+        let id = gpu_entry(&mut c, ancestor.clone());
+        // the first page is different; everything from token 32 on is the ancestor's
+        let mut prompt = toks(64, 9_000);
+        prompt.extend_from_slice(&ancestor[32..]);
+        assert_eq!(c.find_ancestor(&prompt), Some((id, 96)));
+    }
+
+    #[test]
+    fn reuse_finds_a_middle_run() {
+        let mut c = ChunkCache::new();
+        let middle = toks(96, 5_000);
+        let mut ancestor = toks(64, 1_000);
+        ancestor.extend_from_slice(&middle);
+        ancestor.extend(toks(64, 2_000));
+        let id = gpu_entry(&mut c, ancestor);
+        let mut prompt = toks(64, 8_000);
+        prompt.extend_from_slice(&middle);
+        prompt.extend(toks(64, 7_000));
+        assert_eq!(c.find_ancestor(&prompt), Some((id, 96)));
+    }
+
+    #[test]
+    fn a_short_entry_is_found_through_its_opening() {
+        let mut c = ChunkCache::new();
+        // 32 tokens: below MIN_STITCH_LEN, so only `head_index` has it
+        let ancestor = toks(32, 1_000);
+        let id = gpu_entry(&mut c, ancestor.clone());
+        let mut prompt = ancestor.clone();
+        prompt.extend(toks(40, 9_000));
+        assert_eq!(c.find_ancestor(&prompt), Some((id, 32)));
+    }
+
+    #[test]
+    fn a_tie_prefers_the_entry_whose_run_reaches_its_tail() {
+        let mut c = ChunkCache::new();
+        let shared = toks(64, 1_000);
+        let short = gpu_entry(&mut c, shared.clone());
+        let mut longer = shared.clone();
+        longer.extend(toks(64, 2_000));
+        let long = gpu_entry(&mut c, longer);
+        let mut prompt = toks(32, 9_000);
+        prompt.extend_from_slice(&shared);
+        prompt.extend(toks(32, 7_000));
+        let (found, run) = c.find_ancestor(&prompt).expect("a run");
+        // same run either way; the short entry's run is its tail, so its seam is pasteable
+        assert_eq!((found, run), (short, 64));
+        assert_ne!(short, long);
+    }
+
+    #[test]
+    fn a_host_entry_without_a_seam_is_not_an_ancestor() {
+        let mut c = ChunkCache::new();
+        let ancestor = toks(128, 1_000);
+        let pages = ancestor.len() / KV_BLK;
+        assert!(c.insert_host_chunk(ancestor.clone(), vec![vec![0u8; 8]; pages], String::new(), false));
+        let mut prompt = toks(64, 9_000);
+        prompt.extend_from_slice(&ancestor[32..]);
+        assert_eq!(c.find_ancestor(&prompt), None, "an entry that cannot be materialised must not win");
+    }
+
+    #[test]
+    fn a_seamed_host_entry_is_an_ancestor() {
+        let mut c = ChunkCache::new();
+        let ancestor = toks(128, 1_000);
+        let id = seamed_host(&mut c, ancestor.clone());
+        let mut prompt = toks(64, 9_000);
+        prompt.extend_from_slice(&ancestor[32..]);
+        assert_eq!(c.find_ancestor(&prompt), Some((id, 96)));
     }
 }
