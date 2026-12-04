@@ -109,7 +109,7 @@ pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usiz
         assert_eq!(a.tokens.len(), a.n_past, "agent {i} published {} tokens for a {}-token cache", a.tokens.len(), a.n_past);
         // only the mount that ends at the reader's frontier can install a seam
         let seam = aperture == Aperture::Near && i + 1 == agents.len();
-        let id = kv.publish(eng, a.stream, a.tokens, 0, a.n_past, &format!("agent-{i}"), "", 0, publish, seam)
+        let id = kv.publish(eng, a.stream, a.tokens, 0, a.n_past, 0, &format!("agent-{i}"), "", 0, publish, seam)
             .unwrap_or_else(|e| panic!("swarm bus publish: {e}"));
         ids.push(id);
         let np = a.n_past / KV_BLK;

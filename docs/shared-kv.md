@@ -16,7 +16,9 @@ produced. They do not differ in how a stream consumes them.
 ## 2. Objects
 
 **The store is a content-addressed map.** Key: the content of a page-aligned K/V range. Value: the
-pages holding it, plus an optional seam. Nothing about position is stored in an entry.
+pages holding it, plus an optional seam. Nothing about position is stored in an entry. Implemented as
+`SharedKv::content_key(lineage, tokens, kind)`: publishing the same key twice returns the same entry
+and adds no pages, so identity is content and the id is a handle.
 
 - The key is a hash over the run that produced the range: the parent chain and the tokens. A row is a
   function of the whole prefix that produced it, so the tokens alone do not identify it. A token-keyed
@@ -187,9 +189,11 @@ different start-of-stream convention, a non-token input (vision), a sequence lon
 
 1. Contexts are always prepended (`at = 0`). `mount` takes any page-aligned `at`; the serving path
    does not use it.
-2. There is not one map yet. `SharedKv` is keyed by a sequential id (no content lookup, no dedup) and
-   `ChunkCache` is keyed by tokens (content, but not lineage, so it can only answer prefix matches
-   soundly). The design above is one map keyed by lineage + tokens; merging them is the work.
+2. There are still two tables. `SharedKv` is now content-addressed (key = hash of lineage, tokens and
+   kind; publishing the same content returns the same entry and adds no pages), but it has no span
+   index, so it cannot answer "which entry is a prefix of this prompt". `ChunkCache` still owns that
+   index and is keyed by tokens, which is sound only for prefix matches. Merging them into one map
+   with both a content key and a span index is the remaining work.
 3. The seam is captured per span, not per frontier policy (see §4).
 4. `splice`/`unplace` do not exist as endpoints. Context edits exist at two levels: `SharedKv::edit`
    produces a new context from an edited one (measured: 1280/1408 tokens reused, recomputed rows

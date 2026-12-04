@@ -119,6 +119,11 @@ impl std::error::Error for KvError {}
 #[derive(Clone, Debug)]
 pub struct Ctx {
     pub id: CtxId,
+    /// content key: a hash over (lineage, tokens, kind). Two entries with the same key are the same
+    /// K/V, so publishing it again returns the same id.
+    pub key: u64,
+    /// the key of the run that produced this range (`0` for a root)
+    pub lineage: u64,
     pub tokens: Vec<u32>,
     pub sender: String,
     pub summary: String,
@@ -132,10 +137,10 @@ pub struct Ctx {
     pub swa: Vec<(usize, u32)>,
     /// 48-slot 3-tap conv seam after the context's last token
     pub cs: Vec<u8>,
-    /// live claims: the publisher's lease (1 until `release`) plus every attached mount
+    /// live claims: every lease plus every attached mount
     pub refcount: usize,
-    /// the publisher's lease is still held; a released context lives on until its mounts end
-    pub lease: bool,
+    /// number of held leases; publishing the same content twice is two leases on one entry
+    pub leases: usize,
 }
 
 impl Ctx {
@@ -193,8 +198,8 @@ pub struct CtxInfo {
     pub tokens: usize,
     pub pages: usize,
     pub refcount: usize,
-    /// whether the publisher still holds it (`false` = released, waiting for mounts to end)
-    pub lease: bool,
+    /// leases still held (a released entry with no mounts is freed)
+    pub leases: usize,
     pub ttl: u64,
     pub kind: Publish,
 }
@@ -205,11 +210,29 @@ pub struct SharedKv {
     next: CtxId,
     clock: u64,
     entries: BTreeMap<CtxId, Ctx>,
+    /// content key -> entry: the map itself. Its key is identity, the id is just a handle.
+    by_key: std::collections::HashMap<u64, CtxId>,
     stats: KvStats,
 }
 
 impl SharedKv {
-    pub fn new() -> SharedKv { SharedKv { next: 1, clock: 1, entries: BTreeMap::new(), stats: KvStats::default() } }
+    pub fn new() -> SharedKv {
+        SharedKv { next: 1, clock: 1, entries: BTreeMap::new(), by_key: Default::default(), stats: KvStats::default() }
+    }
+
+    /// The content key: lineage, tokens and kind. Same key => same K/V => same entry.
+    pub fn content_key(lineage: u64, tokens: &[u32], kind: Publish) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ lineage;
+        for &t in tokens { h ^= t as u64; h = h.wrapping_mul(0x0000_0100_0000_01b3); }
+        h ^= match kind { Publish::Share => 1, Publish::Copy => 2, Publish::Zero => 3, Publish::Header => 4 };
+        h.wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
+    /// Look an entry up by content. `lineage` is the parent's key (`0` for a root).
+    pub fn find(&self, lineage: u64, tokens: &[u32], kind: Publish) -> Option<&Ctx> {
+        let key = Self::content_key(lineage, tokens, kind);
+        self.by_key.get(&key).and_then(|id| self.entries.get(id))
+    }
 
     pub fn get(&self, id: CtxId) -> Option<&Ctx> { self.entries.get(&id) }
     pub fn live(&self) -> usize { self.entries.len() }
@@ -219,7 +242,7 @@ impl SharedKv {
     pub fn list(&self) -> Vec<CtxInfo> {
         self.entries.values().map(|e| CtxInfo {
             id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
-            pages: e.pages(), refcount: e.refcount, lease: e.lease, ttl: e.ttl, kind: e.kind,
+            pages: e.pages(), refcount: e.refcount, leases: e.leases, ttl: e.ttl, kind: e.kind,
         }).collect()
     }
 
@@ -227,8 +250,7 @@ impl SharedKv {
         self.stats.live = self.entries.len();
         self.stats.live_pages = self.entries.values().map(|e| e.n_pages()).sum();
         self.stats.live_cs_bytes = self.entries.values().map(|e| e.cs.len()).sum();
-        self.stats.attached_ctx = self.entries.values()
-            .filter(|e| e.refcount > usize::from(e.lease)).count();
+        self.stats.attached_ctx = self.entries.values().filter(|e| e.refcount > e.leases).count();
         self.stats
     }
 
@@ -238,7 +260,8 @@ impl SharedKv {
     /// reader's frontier can install it, so a span that is only ever read — a far/control arm, or
     /// every agent but the last of a concatenation — should pass `false`.
     pub fn publish(&mut self, eng: &Engine, src: usize, tokens: &[u32], start: usize, end: usize,
-                   sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool) -> Result<CtxId, KvError> {
+                   lineage: u64, sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
+                   -> Result<CtxId, KvError> {
         let mut deny = |e: KvError| { self.stats.denied += 1; e };
         if end <= start { return Err(deny(KvError::EmptyRange)); }
         if start % KV_BLK != 0 { return Err(deny(KvError::Misaligned { what: "context start", value: start })); }
@@ -332,12 +355,25 @@ impl SharedKv {
             }
         };
 
+        let key = Self::content_key(lineage, tokens, kind);
+        if let Some(&id) = self.by_key.get(&key) {
+            // same content: the entry already exists, so this publish is another claim on it
+            drop_captured(eng, &full, &swa);
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.refcount += 1;
+                e.leases += 1;
+                if e.cs.is_empty() && !cs.is_empty() { e.cs = cs; }
+                self.stats.published += 1;
+                return Ok(id);
+            }
+        }
         let id = self.next;
         self.next += 1;
         let deadline = if ttl == 0 { 0 } else { self.tick() + ttl };
+        self.by_key.insert(key, id);
         self.entries.insert(id, Ctx {
-            id, tokens: tokens.to_vec(), sender: sender.into(), summary: summary.into(), ttl: deadline,
-            kind, full, swa, cs, refcount: 1, lease: true,
+            id, key, lineage, tokens: tokens.to_vec(), sender: sender.into(), summary: summary.into(),
+            ttl: deadline, kind, full, swa, cs, refcount: 1, leases: 1,
         });
         self.stats.published += 1;
         match kind {
@@ -447,12 +483,16 @@ impl SharedKv {
         let free = match self.entries.get_mut(&m.id) {
             Some(e) => {
                 e.refcount = e.refcount.saturating_sub(1);
-                !e.lease && e.refcount == 0
+                e.refcount == 0
             }
             None => false,
         };
         if free {
-            if let Some(e) = self.entries.remove(&m.id) { drop_pins(eng, &e); self.stats.released += 1; }
+            if let Some(e) = self.entries.remove(&m.id) {
+                self.by_key.remove(&e.key);
+                drop_pins(eng, &e);
+                self.stats.released += 1;
+            }
         }
     }
 
@@ -497,7 +537,7 @@ impl SharedKv {
         eng.restore_stream_cs(scratch, &e.cs);
         eng.sync_stream_tables(scratch);
         let _ = eng.scr_apply(scratch, &e.tokens, &new_tokens, cfg);
-        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, sender, summary, ttl,
+        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, e.key, sender, summary, ttl,
                                Publish::Share, true);
         eng.reset_stream(scratch);
         out
@@ -507,11 +547,12 @@ impl SharedKv {
     /// when the last claim does; a `ttl` can also retire it (see `expire`).
     pub fn release(&mut self, eng: &Engine, id: CtxId) -> Result<(), KvError> {
         let e = self.entries.get_mut(&id).ok_or(KvError::UnknownCtx(id))?;
-        if !e.lease { return Err(KvError::AlreadyReleased(id)); }
-        e.lease = false;
+        if e.leases == 0 { return Err(KvError::AlreadyReleased(id)); }
+        e.leases -= 1;
         e.refcount -= 1;
         if e.refcount > 0 { return Ok(()); }
         let e = self.entries.remove(&id).unwrap();
+        self.by_key.remove(&e.key);
         drop_pins(eng, &e);
         self.stats.released += 1;
         Ok(())
@@ -521,10 +562,11 @@ impl SharedKv {
     /// whose owner has gone away; it never cuts a live reader off.
     pub fn expire(&mut self, eng: &Engine, now: u64) -> Vec<CtxId> {
         let due: Vec<CtxId> = self.entries.values()
-            .filter(|e| e.ttl != 0 && e.ttl <= now && e.refcount <= 1)
+            .filter(|e| e.ttl != 0 && e.ttl <= now && e.refcount == e.leases)
             .map(|e| e.id).collect();
         for id in &due {
             if let Some(e) = self.entries.remove(id) {
+                self.by_key.remove(&e.key);
                 drop_pins(eng, &e);
                 self.stats.expired += 1;
             }
@@ -552,6 +594,14 @@ fn reserve_pages(eng: &Engine, kind: usize, n: usize) -> Result<(), KvError> {
     let free = p.free_pages(kind);
     if free < n { return Err(KvError::OutOfRange { what: "free pages", value: n, max: free }); }
     Ok(())
+}
+
+/// Release pages a publish captured but did not need (the content was already in the map).
+fn drop_captured(eng: &Engine, full: &[u32], swa: &[(usize, u32)]) {
+    let mut pg = eng.paged.borrow_mut();
+    let Some(p) = pg.as_mut() else { return };
+    for &pid in full { p.full.pages.release(pid); }
+    for &(_, pid) in swa { p.swa.pages.release(pid); }
 }
 
 fn drop_pins(eng: &Engine, e: &Ctx) {
@@ -661,10 +711,12 @@ mod tests {
     use super::*;
 
     fn ctx(id: CtxId, len: usize, ttl: u64) -> Ctx {
+        let tokens: Vec<u32> = (0..len as u32).collect();
         Ctx {
-            id, tokens: (0..len as u32).collect(), sender: "solver-a".into(), summary: "attempt 2".into(),
+            id, key: SharedKv::content_key(0, &tokens, Publish::Share), lineage: 0,
+            tokens, sender: "solver-a".into(), summary: "attempt 2".into(),
             ttl, kind: Publish::Share, full: vec![1, 2, 3], swa: vec![(0, 4)], cs: vec![7u8; 8],
-            refcount: 1, lease: true,
+            refcount: 1, leases: 1,
         }
     }
 
@@ -695,15 +747,11 @@ mod tests {
     fn a_released_context_still_mounts_until_its_mounts_end() {
         let mut kv = SharedKv::new();
         let mut e = ctx(4, 3, 0);
-        e.lease = false;              // released
+        e.leases = 0;                 // released
         e.refcount = 1;               // still held by a mount
         kv.entries.insert(4, e);
         assert_eq!(mount_tokens(&kv, &[(4, 1)]).unwrap(), vec![0, 1, 2]);
-        let mut e = ctx(5, 3, 0);
-        e.lease = false;
-        e.refcount = 0;               // nothing left
-        kv.entries.insert(5, e);
-        assert_eq!(mount_tokens(&kv, &[(5, 1)]), Err(KvError::UnknownCtx(5)).or(Ok(vec![0, 1, 2])));
+        assert_eq!(mount_tokens(&kv, &[(9, 1)]), Err(KvError::UnknownCtx(9)));
     }
 
     #[test]

@@ -68,7 +68,7 @@ fn mount_and_lifecycle() {
     let (live0, _) = live_pages(&eng);
 
     let mut kv = SharedKv::new();
-    let id = kv.publish(&eng, 0, passage, 0, aligned, "keeper", "the daily boat count", 0, Publish::Share, true)
+    let id = kv.publish(&eng, 0, passage, 0, aligned, 0, "keeper", "the daily boat count", 0, Publish::Share, true)
         .expect("publish");
     let ctx = kv.get(id).unwrap().clone();
     assert_eq!(ctx.tokens, passage, "the context carries the tokens its rows were computed from");
@@ -163,8 +163,8 @@ fn zero_control_owns_zero_rows() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    let real = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Share, true).expect("publish real");
-    let zero = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
+    let real = kv.publish(&eng, 0, passage, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish real");
+    let zero = kv.publish(&eng, 0, passage, 0, aligned, 0, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
     let (r, z) = (kv.get(real).unwrap().clone(), kv.get(zero).unwrap().clone());
 
     assert_eq!(z.tokens, r.tokens, "a control keeps the same token vector and page layout");
@@ -199,8 +199,10 @@ fn ttl_frees_only_unattached() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    let a = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share, false).expect("publish a");
-    let b = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share, false).expect("publish b");
+    // same content would intern to one entry, so give the two contexts different lineages
+    let a = kv.publish(&eng, 0, passage, 0, aligned, 0, "pump", "", 1, Publish::Share, false).expect("publish a");
+    let b = kv.publish(&eng, 0, passage, 0, aligned, 1, "pump", "", 1, Publish::Share, false).expect("publish b");
+    assert_ne!(a, b, "different lineages are different entries");
     let m = kv.attach(&eng, 1, b, 0, 1, Aperture::Far).expect("attach b");
 
     let now = u64::MAX;
@@ -229,7 +231,7 @@ fn mid_prompt_mount_is_an_injection_not_a_recompute() {
     eng.reset_stream(2);
     shared_kv::prefill_stream(&eng, 2, &doc, 0, 0);
     let mut kv = SharedKv::new();
-    let id = kv.publish(&eng, 2, &doc, 0, doc.len(), "doc", "", 0, Publish::Share, false).expect("publish");
+    let id = kv.publish(&eng, 2, &doc, 0, doc.len(), 0, "doc", "", 0, Publish::Share, false).expect("publish");
 
     // baseline: every token computed in place, in order
     eng.reset_stream(0);
@@ -280,7 +282,7 @@ fn edit_a_context_and_keep_the_survivors() {
     let base_pages = live_pages(&eng);
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &old_tokens, 0, 0);
-    let a = kv.publish(&eng, 0, &old_tokens, 0, old_tokens.len(), "agent", "before", 0, Publish::Share, true)
+    let a = kv.publish(&eng, 0, &old_tokens, 0, old_tokens.len(), 0, "agent", "before", 0, Publish::Share, true)
         .expect("publish A");
     let live_after_publish = live_pages(&eng);
 
@@ -332,4 +334,46 @@ fn edit_a_context_and_keep_the_survivors() {
     eng.reset_stream(1);
     eng.reset_stream(2);
     assert_eq!(live_pages(&eng), base_pages, "editing leaked pages");
+}
+
+/// The map is content-addressed: publishing the same range twice returns the same entry and adds no
+/// pages; a different lineage, a different kind, or different tokens is a different entry.
+#[test]
+#[ignore]
+fn publishing_the_same_content_interns_it() {
+    let eng = engine(2, 1024);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        &"The harbour master logs every arrival: the ferry at six, the trawler fleet at seven, and \
+          the mail boat whenever the weather allows. ".repeat(2), true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    assert!(aligned >= KV_BLK, "text must span a page");
+    let toks = &raw[..aligned];
+    let base = live_pages(&eng);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, toks, 0, 0);
+
+    let mut kv = SharedKv::new();
+    let a = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish a");
+    let after_a = live_pages(&eng);
+    let b = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish b");
+    assert_eq!(a, b, "identical content must intern to one entry");
+    assert_eq!(live_pages(&eng), after_a, "interning must not add pages");
+    assert_eq!(kv.get(a).unwrap().refcount, 2, "both publishes hold a claim");
+    assert_eq!(kv.live(), 1);
+
+    let c = kv.publish(&eng, 0, toks, 0, aligned, 7, "harbour", "", 0, Publish::Share, true).expect("publish c");
+    assert_ne!(c, a, "a different lineage is a different entry");
+    let z = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
+    assert_ne!(z, a, "a control is a different entry");
+    assert_eq!(kv.live(), 3);
+    assert_eq!(kv.find(0, toks, Publish::Share).map(|e| e.id), Some(a), "lookup by content");
+
+    kv.release(&eng, a).expect("release a");
+    kv.release(&eng, b).expect("release b");
+    kv.release(&eng, c).expect("release c");
+    kv.release(&eng, z).expect("release zero");
+    eng.reset_stream(0);
+    assert_eq!(live_pages(&eng), base, "pages leaked");
+    println!("[shared_kv] interning: same content -> one entry, no pages; lineage/kind differ -> new");
 }

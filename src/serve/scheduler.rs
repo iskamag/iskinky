@@ -602,7 +602,7 @@ impl<'a> PagedBatchEngine<'a> {
             Some(p) => p,
             None => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {mode}")); }
         };
-        let res = self.shared.publish(self.eng, slot, t, 0, t.len(), sender, summary, ttl, pm, true)
+        let res = self.shared.publish(self.eng, slot, t, 0, t.len(), 0, sender, summary, ttl, pm, true)
             .map_err(|e| e.to_string());
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
