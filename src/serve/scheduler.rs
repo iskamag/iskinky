@@ -720,20 +720,6 @@ impl<'a> PagedBatchEngine<'a> {
         Ok(())
     }
 
-    /// Pages a request's contexts supply (full pages `x gain`, and the window pages a near mount
-    /// maps), so admission charges the request only for what it will actually compute.
-    fn context_demand(&self, ctxs: &[crate::serve::CtxAttach]) -> (usize, usize) {
-        let (mut swa, mut full) = (0usize, 0usize);
-        for c in ctxs {
-            if let Some(e) = self.chunk_cache.get(c.id) {
-                let np = e.full().len();
-                full += np * c.gain;
-                swa += (np * c.gain).min(crate::paged::SWA_PAGES - 1).min(e.swa().len());
-            }
-        }
-        (swa, full)
-    }
-
     /// Map every context at the start of the request's turn: the prompt tokens begin after them, and
     /// the reader's window reads the contexts' own tails (near aperture), so no layer execution sees
     /// a hole and nothing is re-prefilled. A context that was released between admission and this point
@@ -1443,25 +1429,10 @@ impl<'a> PagedBatchEngine<'a> {
                 Vec::new()
             };
 
-            let (mut shared_swa, mut shared_full, cow_tail) = if let Some((id, _)) = pm_gpu {
-                let e = self.chunk_cache.get(id).unwrap();
-                let (full_pids, seam) = e.gpu_pids().unwrap();
-                let s_swa = if spans.is_empty() { seam.map_or(0, |s| s.swa_pids.len()) } else { 0 };
-                (s_swa, full_pids.len(), e.tokens.len() % KV_BLK != 0)
-            } else if let Some(ref nm) = cm {
-                (0, nm.replay_start / KV_BLK, false)
-            } else {
-                let cow = pm_any.map_or(false, |(on_host, id, _)| {
-                    on_host && self.chunk_cache.get(id).unwrap().tokens.len() % KV_BLK != 0
-                });
-                (0, 0, cow)
-            };
-
-            if has_ctx && pm_any.is_none() {
-                let (swa, full) = self.context_demand(&head.req.contexts);
-                shared_swa += swa;
-                shared_full += full;
-            }
+            // an unaligned cached prefix copies its tail page on write
+            let cow_tail = pm_any.map_or(false, |(_, id, _)| {
+                self.chunk_cache.get(id).is_some_and(|e| e.tokens.len() % KV_BLK != 0)
+            });
 
             // Extra transient headroom:
             // - Host seam + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
@@ -1502,13 +1473,18 @@ impl<'a> PagedBatchEngine<'a> {
             let mut parts: Vec<crate::kv_native::Part> = Vec::new();
             let mut supplied = 0usize;
             if let Some((_, id, _)) = pm_any {
-                parts.push(crate::kv_native::Part::Span { id, gain: 1 });
-                supplied = self.chunk_cache.get(id).map_or(0, |e| e.tokens.len());
+                // A mount is whole pages: an entry's sub-page tail is written, not mapped.
+                let np = self.chunk_cache.get(id).expect("a matched prefix is resident").page_count();
+                if np > 0 {
+                    parts.push(crate::kv_native::Part::Span { id, gain: 1 });
+                    supplied = np * KV_BLK;
+                }
             } else if let Some(ref nm) = cm {
                 let mut base = 0usize;
                 for id in &nm.chunk_ids {
                     if base >= nm.replay_start { break; }
-                    let clen = self.chunk_cache.get(*id).map_or(0, |e| e.tokens.len());
+                    let clen = self.chunk_cache.get(*id).expect("a matched chunk is resident").page_count() * KV_BLK;
+                    if clen == 0 { break; }
                     let take = clen.min(nm.replay_start - base);
                     if take == clen {
                         parts.push(crate::kv_native::Part::Span { id: *id, gain: 1 });
@@ -1526,8 +1502,11 @@ impl<'a> PagedBatchEngine<'a> {
                 supplied = base;
             } else if has_ctx {
                 for c in &head.req.contexts {
+                    let e = self.chunk_cache.get(c.id).expect("contexts are validated before admission");
+                    let np = e.page_count();
+                    if np == 0 { continue; }
                     parts.push(crate::kv_native::Part::Span { id: c.id, gain: c.gain });
-                    supplied += self.chunk_cache.get(c.id).map_or(0, |e| e.tokens.len()) * c.gain;
+                    supplied += np * KV_BLK * c.gain;
                 }
             }
             supplied = supplied.min(prompt_len);
@@ -1551,19 +1530,18 @@ impl<'a> PagedBatchEngine<'a> {
             if cursor < prompt_len {
                 parts.push(crate::kv_native::Part::Written(head.req.prompt[cursor..].to_vec()));
             }
+            // The ids came from this store in this function; nothing can have removed them. A
+            // failure here is a construction bug, not a case to estimate around.
             let placement = crate::kv_native::Placement { parts };
-            let need = match placement.resolve(&self.chunk_cache).ok().map(|r| r.demand(&self.chunk_cache, self.eng.chunk)) {
-                Some(d) => crate::kv_native::Demand {
-                    swa: d.swa + out_swa + cow,
-                    full: d.full + out_full + cow,
-                },
-                None => {
-                    let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
-                    crate::kv_native::Demand {
-                        swa: swa_d.saturating_sub(shared_swa) + cow,
-                        full: full_d.saturating_sub(shared_full) + cow,
-                    }
-                }
+            let base = match placement.resolve(&self.chunk_cache) {
+                Ok(r) => r.demand(&self.chunk_cache, self.eng.chunk),
+                Err(e) => panic!(
+                    "candidate placement does not resolve: {e:?} ({}, prompt {prompt_len})",
+                    placement.shape(&self.chunk_cache)),
+            };
+            let need = crate::kv_native::Demand {
+                swa: base.swa + out_swa + cow,
+                full: base.full + out_full + cow,
             };
             if free_swa >= extra_swa
                 && free_full >= extra_full
@@ -1596,6 +1574,14 @@ impl<'a> PagedBatchEngine<'a> {
         let cd_pass = self.eng.loop_cd_pass.get();
         while !self.queue.is_empty() && !self.free_slots.is_empty() {
             let mut q_idx = self.pick_next_queue_index(cd_bits, cd_pass);
+            if self.queue[q_idx].req.contexts.iter().any(|c| self.chunk_cache.get(c.id).is_none()) {
+                // a context released after enqueue: the request references something gone. Fail it
+                // explicitly; never silently recompute its prompt.
+                let q = self.queue.remove(q_idx).unwrap();
+                self.fail_seq(q.id, q.req.prompt.len(),
+                    "a mounted context was released before admission".into(), ev);
+                continue;
+            }
             let mut fits = self.try_fit_queued(q_idx, cd_bits, cd_pass);
             if !fits && q_idx != 0 {
                 // Never let an oversized GPU-hot request stall a smaller head-of-line request.
@@ -3676,7 +3662,7 @@ impl crate::kv_native::SpanLookup for PagedBatchEngine<'_> {
         })
     }
     fn span_pages(&self, id: crate::kv_native::SpanId) -> Option<usize> {
-        self.chunk_cache.get(id).map(|e| e.full().len())
+        self.chunk_cache.get(id).map(|e| e.page_count())
     }
 }
 
@@ -3823,7 +3809,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                         }
                     };
                     if let Some(e) = self.chunk_cache.get(*sid) {
-                        let np = e.full().len();
+                        let np = e.page_count();
                         let n = if *pages == 0 { np.saturating_sub(*from_page) } else { *pages };
                         let lo = (*from_page * KV_BLK).min(e.tokens.len());
                         let hi = ((*from_page + n) * KV_BLK).min(e.tokens.len());
@@ -3934,6 +3920,6 @@ impl crate::kv_native::SpanLookup for ChunkCache {
         })
     }
     fn span_pages(&self, id: crate::kv_native::SpanId) -> Option<usize> {
-        self.get(id).map(|e| e.full().len())
+        self.get(id).map(|e| e.page_count())
     }
 }

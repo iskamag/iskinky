@@ -31,7 +31,7 @@ Usage: tools/inkdev.sh <command> [args...]
 Build & invariants:
   gen                         Run hip/gen.py and assert clean git diff on src/kernels.hip
   build                       Build release binary + fp16/kv8 .so kernels (worktree-local target)
-  unit [filter]               Run cargo test --release --lib (CPU-only, no GPU lock)
+  unit [filter]               Run the CPU-only suites: --lib + tests/kv_native_stress (no GPU lock)
 
 GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   harness [iq4|paged|loopcd|attn|all] [--force]
@@ -112,7 +112,8 @@ cmd_unit() {
   if [[ -n "$filt" ]]; then
     run_in_ink -- cargo test --release --lib "$filt" -- --nocapture
   else
-    run_in_ink -- cargo test --release --lib
+    # `kv_native_stress` is CPU-only too (the placement algebra over a fake span store)
+    run_in_ink -- cargo test --release --lib --test kv_native_stress
   fi
 }
 

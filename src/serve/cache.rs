@@ -148,6 +148,9 @@ impl CacheEntry {
     pub fn len(&self) -> usize { self.tokens.len() }
     pub fn refcount(&self) -> usize { self.refs }
     pub fn leases(&self) -> usize { self.leases }
+    /// Full-attention pages of the span's token range. A tier is storage, not geometry, so a Host
+    /// entry answers the same as its GPU twin (`full()` is empty there because it holds no pids).
+    pub fn page_count(&self) -> usize { self.tokens.len() / KV_BLK }
     pub fn pages(&self) -> usize { self.full().len() }
     pub fn n_pages(&self) -> usize { self.full().len() + self.swa().len() }
     /// The text a reader is shown before its own turn.

@@ -149,13 +149,19 @@ impl Placement {
     /// repaired at materialization (window replay + conv seam), so an edit never throws away pages
     /// that are already exact.
     ///
-    /// Parts are split at `at`/`at + remove`; an `Inline` splits freely, a `Span` only on a page
-    /// boundary (a sub-span needs interning, which the store owns).
+    /// Parts are split at `at`/`at + remove`: an `Inline` splits freely, a span on a page boundary
+    /// (a sub-page slice needs the store to intern a span). A mount is page-addressed, so a tail
+    /// mount survives only when the edit moves it by whole pages: it may not land a mount off a page
+    /// boundary, and its net length change must be a whole number of pages when a mount follows.
+    /// Otherwise the edit is refused and the placement is unchanged — that result is a materialized
+    /// repair (SCR), not a page table.
     pub fn splice(&mut self, spans: &dyn SpanLookup, at: usize, remove: usize, parts: Vec<Part>) -> Result<(), ApiError> {
         let len = self.len(spans);
         if at > len || at + remove > len {
             return Err(ApiError::OutOfRange { what: "splice range", value: at + remove, max: len });
         }
+        // Nothing below mutates `self`, so every refusal leaves the placement intact.
+        self.check_shift(spans, at, remove, &parts)?;
         let tail_start = at + remove;
         let mut out: Vec<Part> = Vec::new();
         let mut pos = 0usize;
@@ -194,6 +200,36 @@ impl Placement {
         Ok(())
     }
 
+    /// Refuse an edit the page table cannot express: a mount must start on a page boundary, and a
+    /// mount after the edit is only re-addressed by whole pages.
+    fn check_shift(&self, spans: &dyn SpanLookup, at: usize, remove: usize, parts: &[Part]) -> Result<(), ApiError> {
+        let mut ins = 0usize;
+        let mut pos = at;
+        for p in parts {
+            if !matches!(p, Part::Written(_)) && pos % KV_BLK != 0 {
+                return Err(ApiError::Message(format!(
+                    "a mount at {pos} is not page aligned: a splice may not land one off a page boundary")));
+            }
+            let n = Self::part_len(p, spans);
+            ins += n;
+            pos += n;
+        }
+        let delta = ins as isize - remove as isize;
+        if delta % KV_BLK as isize == 0 { return Ok(()); }
+        let mut pos = 0usize;
+        for p in &self.parts {
+            let n = Self::part_len(p, spans);
+            let pe = pos + n;
+            pos = pe;
+            // the tail starts at `at + remove`; a part reaching past it is shifted by `delta`
+            if pe > at + remove && !matches!(p, Part::Written(_)) {
+                return Err(ApiError::Message(format!(
+                    "a splice of {delta:+} tokens would move a mount off a page boundary; the shifted rows must be recomputed")));
+            }
+        }
+        Ok(())
+    }
+
     fn part_len(p: &Part, spans: &dyn SpanLookup) -> usize {
         match p {
             Part::Written(t) => t.len(),
@@ -207,29 +243,38 @@ impl Placement {
     }
 
     /// Keep `[from, to)` of a part. A whole part is pushed as-is; a partial `Inline` is sliced; a
-    /// partial `Span` is a sub-span and needs the store to intern it.
+    /// partial span keeps every whole page and becomes one `SpanRange` per repeated copy (a sub-page
+    /// slice would need the store to intern a span, so it is refused).
     fn push_slice(out: &mut Vec<Part>, p: &Part, spans: &dyn SpanLookup, from: usize, to: usize) -> Result<(), ApiError> {
         let n = Self::part_len(p, spans);
         if from == 0 && to == n { out.push(p.clone()); return Ok(()); }
-        match p {
-            Part::Written(t) => out.push(Part::Written(t[from..to].to_vec())),
-            Part::Span { id, gain } => {
-                if from % KV_BLK != 0 || to % KV_BLK != 0 || *gain != 1 {
-                    return Err(ApiError::Message(
-                        "splice is page-granular: a mid-page or repeated-span edit is a materialized repair (SCR)".into()));
-                }
-                out.push(Part::SpanRange { id: *id, from_page: from / KV_BLK, pages: (to - from) / KV_BLK, gain: 1 });
-            }
+        if let Part::Written(t) = p { out.push(Part::Written(t[from..to].to_vec())); return Ok(()); }
+        if from % KV_BLK != 0 || to % KV_BLK != 0 {
+            return Err(ApiError::Message(
+                "splice is page-granular: a mid-page edit is a materialized repair (SCR)".into()));
+        }
+        let (id, from_page, np, gain) = match p {
+            Part::Written(_) => unreachable!(),
+            Part::Span { id, gain } => (*id, 0, spans.span_pages(*id).unwrap_or(0), *gain),
             Part::SpanRange { id, from_page, pages, gain } => {
-                if from % KV_BLK != 0 || to % KV_BLK != 0 || *gain != 1 {
-                    return Err(ApiError::Message(
-                        "splice is page-granular: a mid-page or repeated-span edit is a materialized repair (SCR)".into()));
-                }
-                let base = *from_page;
-                let np = if *pages == 0 { usize::MAX } else { *pages };
-                let _ = np;
-                out.push(Part::SpanRange { id: *id, from_page: base + from / KV_BLK, pages: (to - from) / KV_BLK, gain: 1 });
+                let np = spans.span_pages(*id).unwrap_or(0);
+                (*id, *from_page, if *pages == 0 { np.saturating_sub(*from_page) } else { *pages }, *gain)
             }
+        };
+        let per_copy = np * KV_BLK;
+        if per_copy == 0 || from >= per_copy * gain || to > per_copy * gain {
+            return Err(ApiError::Message("splice range is outside the mounted span".into()));
+        }
+        let mut pos = from;
+        while pos < to {
+            let end = ((pos / per_copy + 1) * per_copy).min(to);
+            out.push(Part::SpanRange {
+                id,
+                from_page: from_page + (pos % per_copy) / KV_BLK,
+                pages: (end - pos) / KV_BLK,
+                gain: 1,
+            });
+            pos = end;
         }
         Ok(())
     }
@@ -242,6 +287,19 @@ impl Placement {
 
     pub fn len(&self, spans: &dyn SpanLookup) -> usize {
         self.parts.iter().map(|p| Self::part_len(p, spans)).sum()
+    }
+
+    /// Compact `kind:length` rendering for diagnostics; the token vectors are not printable.
+    pub fn shape(&self, spans: &dyn SpanLookup) -> String {
+        self.parts.iter().map(|p| {
+            let len = Self::part_len(p, spans);
+            match p {
+                Part::Written(_) => format!("written:{len}"),
+                Part::Span { id, gain } => format!("span:{id}x{gain}+{len}"),
+                Part::SpanRange { id, from_page, pages, gain } =>
+                    format!("range:{id}@{from_page}+{pages}x{gain}+{len}"),
+            }
+        }).collect::<Vec<_>>().join(" ")
     }
 
     pub fn is_empty(&self) -> bool { self.parts.is_empty() }
@@ -394,7 +452,7 @@ impl Resolved {
                 // rows are the span's last pages, not a phantom tail of a repeated or partial mount.
                 if m.from_page + np == whole && whole > 0 {
                     let end = base + pages;
-                    let w = (SWA_PAGES - 1).min(np);
+                    let w = (SWA_PAGES - 1).min(pages);
                     for p in end - w..end { supplied_swa.insert(p); }
                 }
                 continue;
@@ -474,6 +532,22 @@ mod tests {
 
     fn toks(n: usize) -> Vec<u32> { (0..n as u32).collect() }
 
+    /// xorshift64*: deterministic, no dependency, same layouts on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Rng { Rng(seed ^ 0x9e37_79b9_7f4a_7c15) }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize { (self.next() % n as u64) as usize }
+    }
+
     #[test]
     fn context_digest_is_the_causal_input_not_an_identity() {
         let a = toks(64);
@@ -548,9 +622,6 @@ mod tests {
         assert_eq!(seq_page_demand(1280).0, 34);
     }
 
-    // OPEN DESIGN QUESTION (see the grill): what does the tail of a splice do? This test asserts
-    // the *desired* invariant that a splice never silently re-inlines or drops a mounted part
-    // before `at`; it stays ignored until the semantics is pinned down.
     #[test]
     fn splice_preserves_mounted_parts_before_and_after_at() {
         let spans = Store(vec![(1, toks(32), Lane::Real)]);
@@ -561,6 +632,104 @@ mod tests {
         assert_eq!(p.resolve(&spans).unwrap().len, 96);
         // A splice at 32 must keep the mounted span that already sits at 32.
         assert!(p.parts.iter().any(|x| matches!(x, Part::Span { id: 1, .. })));
+    }
+
+    #[test]
+    fn a_mount_off_a_page_boundary_is_refused() {
+        // §4: a mount is a page-table write at a page boundary. An inline run before it that ends
+        // mid-page cannot be followed by a mount; the engine has to write those rows instead.
+        let spans = Store(vec![(1, toks(64), Lane::Real)]);
+        let mut p = Placement::new();
+        p.append(&toks(33));
+        p.parts.push(Part::Span { id: 1, gain: 1 });
+        assert!(matches!(p.resolve(&spans), Err(ApiError::Message(_))));
+        p.parts[0] = Part::Written(toks(32));
+        assert_eq!(p.resolve(&spans).unwrap().mounts[0].at, 32);
+    }
+
+    /// Deterministic placements over page-aligned spans: `resolve` partitions the stream, and the
+    /// charge is exactly the pages no mount supplies (counting a page once, however many gaps share
+    /// a boundary with it).
+    #[test]
+    fn random_placements_charge_exactly_their_unmounted_pages() {
+        let mut rng = Rng::new(0x5eed);
+        let mut spans = Store(Vec::new());
+        for id in 1..=8u64 {
+            let pages = 1 + rng.below(8);
+            spans.0.push((id, toks(pages * KV_BLK), Lane::Real));
+        }
+        for _ in 0..200 {
+            let mut p = Placement::new();
+            p.append(&toks(rng.below(3) * KV_BLK)); // 0 is dropped: no empty part
+            for _ in 0..rng.below(5) {
+                let id = 1 + rng.below(8) as u64;
+                p.parts.push(Part::Span { id, gain: 1 + rng.below(3) });
+                p.append(&toks((1 + rng.below(3)) * KV_BLK));
+            }
+            let r = p.resolve(&spans).unwrap();
+            assert_eq!(r.len, p.len(&spans));
+
+            // brute force: pages a gap writes, minus pages some mount already maps
+            let mut mounted = HashSet::new();
+            for m in &r.mounts {
+                let base = m.at / KV_BLK;
+                for x in base..base + m.pages * m.gain { mounted.insert(x); }
+            }
+            let mut written = HashSet::new();
+            for g in &r.gaps {
+                assert!(!g.tokens.is_empty());
+                for x in g.at / KV_BLK..=(g.at + g.tokens.len() - 1) / KV_BLK { written.insert(x); }
+            }
+            let d = r.demand(&spans, 512);
+            assert_eq!(d.full, written.difference(&mounted).count(), "charge is the gaps' own pages");
+            // the final window's unsupplied pages must be allocated (no mount maps them, and none
+            // supplies a window page for them)
+            let (final_swa, _) = seq_page_demand(r.len);
+            let end_page = r.len.div_ceil(KV_BLK);
+            let tail: Vec<usize> = (end_page.saturating_sub(final_swa)..end_page).collect();
+            let supplied_tail = tail.iter().filter(|p| mounted.contains(p)).count();
+            assert!(d.swa >= final_swa - supplied_tail, "final window undercharged");
+        }
+    }
+
+    /// A page-aligned splice is content-preserving, and a refused one leaves the placement intact.
+    #[test]
+    fn splice_is_content_preserving_or_atomic() {
+        let mut rng = Rng::new(0xfeed);
+        let mut spans = Store(Vec::new());
+        for id in 1..=4u64 { spans.0.push((id, (0..id * KV_BLK as u64).map(|x| x as u32 + 1000).collect(), Lane::Real)); }
+        for _ in 0..200 {
+            let mut p = Placement::new();
+            p.parts.push(Part::Span { id: 1, gain: 1 });
+            p.append(&toks(2 * KV_BLK));
+            p.parts.push(Part::Span { id: 2, gain: 1 });
+            p.append(&toks(KV_BLK));
+            let at = rng.below(p.len(&spans) / KV_BLK + 1) * KV_BLK;
+            let insert = if rng.below(2) == 0 {
+                vec![Part::Written(toks(KV_BLK))]
+            } else {
+                vec![Part::Span { id: 3, gain: 1 }]
+            };
+            let before = p.clone();
+            let want = p.tokens(&spans);
+            match p.splice(&spans, at, 0, insert.clone()) {
+                Ok(()) => {
+                    let ins = match &insert[0] {
+                        Part::Written(t) => t.len(),
+                        Part::Span { id, gain } => spans.span_len(*id).unwrap() * gain,
+                        Part::SpanRange { .. } => unreachable!(),
+                    };
+                    let now = p.tokens(&spans);
+                    assert_eq!(now.len(), want.len() + ins);
+                    assert_eq!(&now[..at], &want[..at], "splice changed the prefix");
+                    assert_eq!(&now[at + ins..], &want[at..], "splice changed the tail");
+                    // the result is still a placement the engine can mount
+                    assert_eq!(p.resolve(&spans).unwrap().len, p.len(&spans));
+                }
+                Err(ApiError::Message(_)) => assert_eq!(p, before, "a refused splice must not mutate"),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
     }
 
     #[test]

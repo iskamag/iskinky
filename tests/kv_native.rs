@@ -1,15 +1,9 @@
 //! KV-native API conformance: the placement algebra (`kv_native`) driven against a real paged
-//! engine. These pin what "one store" means and are expected to fail until the engine is brought up
-//! to it.
+//! engine. These pin what "one store" means — a placement is charged for its gaps and served by
+//! mounting spans and computing gaps, with a written range between two shares being an ordinary
+//! page-table walk (the CPU-side invariants are in `tests/kv_native_stress.rs`).
 //!
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test kv_native --paged
-//!
-//! `kv_demand` and `kv_serve` are the law: a placement is charged for its gaps and served by
-//! mounting spans + computing gaps. Two tests are deliberately forcing functions:
-//! - `kv_lookup_prefix_sees_a_published_context`: publish goes to `SharedKv`, lookup to
-//!   `ChunkCache`; today they are two tables, so it returns None.
-//! - `a_hole_placement_is_served_not_refused`: an interior span after an inline gap needs the
-//!   placement materializer; today it is `Unsupported`.
 
 use inkling::engine::{Engine, LoadOpts};
 use inkling::kv_native::{KvNative, Lane, Part, Placement};

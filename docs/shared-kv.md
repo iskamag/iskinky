@@ -130,8 +130,15 @@ insert span b into a @p  = splice(a, p, [Span b])
 computed from the token that changed. Keeping a suffix across an edit is an O(tail) operation and the
 API must not pretend otherwise.
 
-An edit is page-granular: the page containing `at` is copied on write, everything after it is
-discarded, and the new parts are computed. Content addressing makes a converging edit free.
+An edit is page-granular: the page containing `at` is copied on write and the new parts are computed.
+Content addressing makes a converging edit free.
+
+`splice` is page-addressed, so it refuses an edit the page table cannot express, atomically (the
+placement is unchanged): a mount may not be cut or landed off a page boundary, and a mount after the
+edit is only re-addressed when the net length change is a whole number of pages. A refusal is not a
+statement that the edit is impossible — it is the point where the engine stops describing the result
+as a page table and does SCR (a materialized repair) instead. Whether a *shifted* mount's rows are
+exact depends on its causal prefix, which is the store's injection check, not `splice`'s.
 
 ## 8. Lifetime: one count
 
@@ -237,9 +244,23 @@ mid-context span must match a full prefill row for row (it caught the 3-token wa
 mid-context recompute replays the prefix it needs, bounded by `ScrConfig::swa_replay` (`EXT` by
 default, exact when set to `usize::MAX`, which serving does).
 
+`tests/kv_native.rs` (GPU, paged): `kv_demand` charges a mounted context's 32-token gap, not the
+prompt; a published span is found by its own token prefix in the same store; `kv_serve` runs a
+mounted context plus a written prompt; and a written page range *between* two shares is served from
+the page table (both shares credited as cached).
+
+`tests/kv_native_stress.rs` (CPU, no GPU: a `HashMap` span store and a page-table simulator):
+`resolve` partitions the stream into ordered mounts and gaps whose content is the placement's own
+token vector; `Resolved::demand` equals the simulator's page trace for 1600 random placements across
+four chunk sizes, and a `Zero`/`Header` mount still supplies its pages; a mount off a page boundary
+is refused; a splice preserves content, leaves an inexpressible edit refused and unchanged, splits a
+mounted span (repeated copies included) only on a page boundary, and never turns an inserted span
+into a no-op; `context_digest_at` boundaries.
+
 `tools/shared_kv_http_smoke.sh`: publish, list, mount on a chat turn, `gain = 2`, release, stats, and a
 clean 400 for an unknown span.
 
-Not covered: the seam path is only exercised through the swarm's translation-invariance gate; nothing
-tests a placement with a gap (there is no such API yet), cross-request concurrency of `SharedKv`, or
-any restore path.
+Not covered: the seam path is only exercised through the swarm's translation-invariance gate;
+cross-request concurrency of `SharedKv`; any restore path; and a placement whose mount is served from
+a Host/disk tier (the demand is counted, the promotion path is exercised only by the `.ikv` serving
+suites).
