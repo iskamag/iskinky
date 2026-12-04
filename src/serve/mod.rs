@@ -168,9 +168,13 @@ pub struct AdmissionTracker {
 pub struct ActiveDemand {
     pub prompt_len: usize,
     pub max_new: usize,
-    pub is_prefilling: bool,
-    pub held_swa: usize,
-    pub held_full: usize,
+    /// pages this sequence must *write* for the prompt: the prompt footprint minus what the store
+    /// supplied (a cached prefix, mounted context or span). Not the prompt length.
+    pub written_full: usize,
+    pub written_swa: usize,
+    /// of those, the pages already written (`refs == 1`; a page shared by a mount is not ours).
+    pub held_written_swa: usize,
+    pub held_written_full: usize,
     /// True if the sequence shares an unaligned tail page that will COW (+1 page) on next write.
     pub needs_cow_tail: bool,
 }
@@ -224,21 +228,26 @@ impl AdmissionTracker {
 
     /// Remaining unallocated `(swa, full)` pages already promised to `active` sequences, plus
     /// summed transient SWA slack across the tokens those sequences still have to compute.
+    fn active_remaining(a: &ActiveDemand) -> (usize, usize) {
+        let cow = usize::from(a.needs_cow_tail);
+        // output growth beyond the prompt's footprint
+        let (p_swa, p_full) = seq_page_demand(a.prompt_len);
+        let (t_swa, t_full) = seq_page_demand(a.prompt_len + a.max_new);
+        (
+            a.written_swa.saturating_sub(a.held_written_swa) + cow + t_swa.saturating_sub(p_swa),
+            a.written_full.saturating_sub(a.held_written_full) + cow + t_full.saturating_sub(p_full),
+        )
+    }
+
     pub fn reserved_remaining(&self, active: &[ActiveDemand]) -> (usize, usize) {
         let mut rem_swa = 0usize;
         let mut rem_full = 0usize;
-        let mut pf_extra = 0usize;
         for a in active {
-            let total = a.prompt_len + a.max_new;
-            let (swa_d, full_d) = seq_page_demand(total);
-            let cow = usize::from(a.needs_cow_tail);
-            rem_swa += swa_d.saturating_sub(a.held_swa) + cow;
-            rem_full += full_d.saturating_sub(a.held_full) + cow;
-            if a.is_prefilling {
-                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
-            }
+            let (s, f) = Self::active_remaining(a);
+            rem_swa += s;
+            rem_full += f;
         }
-        (rem_swa + pf_extra, rem_full)
+        (rem_swa, rem_full)
     }
 
     /// Check a candidate against the pages the pool still has. `need` is the placement's demand —
@@ -252,20 +261,8 @@ impl AdmissionTracker {
         need: Demand,
     ) -> bool {
         if active.len() >= self.max_batch { return false; }
-        let mut rem_swa = 0usize;
-        let mut rem_full = 0usize;
-        let mut pf_extra = Self::prefill_swa_extra(0, self.chunk);
-        for a in active {
-            let atot = a.prompt_len + a.max_new;
-            let (aswa, afull) = seq_page_demand(atot);
-            let acow = usize::from(a.needs_cow_tail);
-            rem_swa += aswa.saturating_sub(a.held_swa) + acow;
-            rem_full += afull.saturating_sub(a.held_full) + acow;
-            if a.is_prefilling {
-                pf_extra += Self::prefill_swa_extra(a.prompt_len, self.chunk);
-            }
-        }
-        free_swa >= rem_swa + need.swa + pf_extra && free_full >= rem_full + need.full
+        let (rem_swa, rem_full) = self.reserved_remaining(active);
+        free_swa >= rem_swa + need.swa && free_full >= rem_full + need.full
     }
 
     /// Decide whether the next step runs a prefill chunk (`true`) or a batched decode (`false`).
@@ -312,9 +309,10 @@ mod tests {
         let active = vec![ActiveDemand {
             prompt_len: 64,
             max_new: 896, // total 960 -> 30 pages
-            is_prefilling: false,
-            held_swa: 2,
-            held_full: 2,
+            written_full: 2,
+            written_swa: 2,
+            held_written_swa: 2,
+            held_written_full: 2,
             needs_cow_tail: false,
         }];
         // Free pool currently has 38 SWA and 38 full pages, of which 28 are already reserved by seq 0 -> only 10 available!
@@ -376,8 +374,11 @@ mod tests {
                 // FCFS admission
                 while let Some(&(id, plen, max_new)) = q.front() {
                     let demands: Vec<ActiveDemand> = active.iter().map(|a| ActiveDemand {
-                        prompt_len: a.plen, max_new: a.max_new, is_prefilling: a.pos < a.plen,
-                        held_swa: a.swa.len(), held_full: a.full.len(), needs_cow_tail: false,
+                        prompt_len: a.plen, max_new: a.max_new,
+                        written_full: a.plen.div_ceil(KV_BLK),
+                        written_swa: seq_page_demand(a.plen).0 + AdmissionTracker::prefill_swa_extra(a.plen, tr.chunk),
+                        held_written_swa: a.swa.len(), held_written_full: a.full.len(),
+                        needs_cow_tail: false,
                     }).collect();
                     let (swa_d, full_d) = seq_page_demand(plen + max_new);
                     let need = Demand { swa: swa_d + AdmissionTracker::prefill_swa_extra(plen, tr.chunk), full: full_d };
@@ -491,8 +492,10 @@ mod tests {
         assert!(extra > 0, "expected positive prefill SWA slack");
         let (swa_d, full_d) = seq_page_demand(1280 + 16);
         let active = [ActiveDemand {
-            prompt_len: 1280, max_new: 16, is_prefilling: true,
-            held_swa: 0, held_full: 0, needs_cow_tail: false,
+            prompt_len: 1280, max_new: 16,
+            written_full: 1280usize.div_ceil(KV_BLK),
+            written_swa: seq_page_demand(1280).0 + extra,
+            held_written_swa: 0, held_written_full: 0, needs_cow_tail: false,
         }];
         let (res_swa, _) = tr.reserved_remaining(&active);
         assert_eq!(res_swa, swa_d + extra);

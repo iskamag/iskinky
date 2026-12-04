@@ -1349,14 +1349,34 @@ impl<'a> PagedBatchEngine<'a> {
         let pg = self.eng.paged.borrow();
         let p = pg.as_ref().unwrap();
         self.active.iter().map(|a| {
-            let held_swa = p.seqs[a.slot].swa.entries.iter().filter(|&&x| x != INVALID).count();
-            let held_full = p.seqs[a.slot].full.entries.iter().filter(|&&x| x != INVALID).count();
+            // a page this stream wrote has refs == 1; a page it maps from a mount or cache entry is
+            // shared (refs > 1) and is not charged again.
+            let (held_written_swa, held_written_full) = {
+                let sq = &p.seqs[a.slot];
+                let mut s = 0usize;
+                for &pid in &sq.swa.entries {
+                    if pid != INVALID && p.swa.pages.refs(pid) == 1 { s += 1; }
+                }
+                let mut f = 0usize;
+                for &pid in &sq.full.entries {
+                    if pid != INVALID && p.full.pages.refs(pid) == 1 { f += 1; }
+                }
+                (s, f)
+            };
+            let cached_pages = a.cached_tokens / KV_BLK;
+            let prompt_pages = a.prompt.len().div_ceil(KV_BLK);
+            let written_tokens = a.prompt.len().saturating_sub(a.cached_tokens);
+            let final_swa = seq_page_demand(a.prompt.len()).0;
+            let supplied_swa = (crate::paged::SWA_PAGES - 1).min(cached_pages).min(final_swa);
+            let written_swa = final_swa.saturating_sub(supplied_swa)
+                + AdmissionTracker::prefill_swa_extra(written_tokens, self.eng.chunk);
             ActiveDemand {
                 prompt_len: a.prompt.len(),
                 max_new: a.max_new,
-                is_prefilling: a.state == SeqState::Prefilling,
-                held_swa,
-                held_full,
+                written_full: prompt_pages.saturating_sub(cached_pages),
+                written_swa,
+                held_written_swa,
+                held_written_full,
                 needs_cow_tail: a.needs_cow_tail,
             }
         }).collect()
@@ -1476,50 +1496,72 @@ impl<'a> PagedBatchEngine<'a> {
                 let (t_swa, t_full) = seq_page_demand(prompt_len + head.req.max_new);
                 (t_swa.saturating_sub(p_swa), t_full.saturating_sub(p_full))
             };
-            // The placement law: charge the pages this request will *write*. A cached prefix and a
-            // mounted context are refcounts, not allocations. Stitched spans still use the
-            // conservative whole-footprint estimate (they are the one path not yet placement-shaped).
-            let need = if !spans.is_empty() || cm.is_some() {
-                let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
-                crate::kv_native::Demand {
-                    swa: swa_d.saturating_sub(shared_swa) + cow
-                        + AdmissionTracker::prefill_swa_extra(prompt_len.saturating_sub(p0), self.eng.chunk),
-                    full: full_d.saturating_sub(shared_full) + cow,
-                }
-            } else {
-                let mut parts: Vec<crate::kv_native::Part> = Vec::new();
-                let mut supplied = 0usize;
-                if let Some((_, id, _)) = pm_any {
-                    parts.push(crate::kv_native::Part::Span { id, gain: 1 });
-                    supplied = self.chunk_cache.get(id).map_or(0, |e| e.tokens.len());
-                } else if let Some(ref nm) = cm {
-                    for id in &nm.chunk_ids {
+            // The placement law: charge the pages this request will *write*. A cached prefix,
+            // mounted context or page-aligned stitched span is a refcount, not an allocation; an
+            // unaligned stitch is a relocation that writes rows, so it is charged as written.
+            let mut parts: Vec<crate::kv_native::Part> = Vec::new();
+            let mut supplied = 0usize;
+            if let Some((_, id, _)) = pm_any {
+                parts.push(crate::kv_native::Part::Span { id, gain: 1 });
+                supplied = self.chunk_cache.get(id).map_or(0, |e| e.tokens.len());
+            } else if let Some(ref nm) = cm {
+                let mut base = 0usize;
+                for id in &nm.chunk_ids {
+                    if base >= nm.replay_start { break; }
+                    let clen = self.chunk_cache.get(*id).map_or(0, |e| e.tokens.len());
+                    let take = clen.min(nm.replay_start - base);
+                    if take == clen {
                         parts.push(crate::kv_native::Part::Span { id: *id, gain: 1 });
-                    }
-                    supplied = nm.replay_start;
-                } else if has_ctx {
-                    for c in &head.req.contexts {
-                        parts.push(crate::kv_native::Part::Span { id: c.id, gain: c.gain });
-                        supplied += self.chunk_cache.get(c.id).map_or(0, |e| e.tokens.len()) * c.gain;
-                    }
-                }
-                supplied = supplied.min(prompt_len);
-                if supplied < prompt_len {
-                    parts.push(crate::kv_native::Part::Written(head.req.prompt[supplied..].to_vec()));
-                }
-                let placement = crate::kv_native::Placement { parts };
-                let base = placement.resolve(&self.chunk_cache).ok().map(|r| r.demand(&self.chunk_cache, self.eng.chunk));
-                match base {
-                    Some(d) => crate::kv_native::Demand {
-                        swa: d.swa + out_swa + cow,
-                        full: d.full + out_full + cow,
-                    },
-                    None => {
-                        let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
-                        crate::kv_native::Demand {
-                            swa: swa_d.saturating_sub(shared_swa) + cow,
-                            full: full_d.saturating_sub(shared_full) + cow,
+                        base += take;
+                    } else {
+                        // a straddling chunk: its whole-page prefix is a mount, the rest is written
+                        let pages = take / KV_BLK;
+                        if pages > 0 {
+                            parts.push(crate::kv_native::Part::SpanRange { id: *id, from_page: 0, pages, gain: 1 });
+                            base += pages * KV_BLK;
                         }
+                        break;
+                    }
+                }
+                supplied = base;
+            } else if has_ctx {
+                for c in &head.req.contexts {
+                    parts.push(crate::kv_native::Part::Span { id: c.id, gain: c.gain });
+                    supplied += self.chunk_cache.get(c.id).map_or(0, |e| e.tokens.len()) * c.gain;
+                }
+            }
+            supplied = supplied.min(prompt_len);
+            let mut cursor = supplied;
+            for sp in &spans {
+                if sp.dst_off > cursor {
+                    parts.push(crate::kv_native::Part::Written(head.req.prompt[cursor..sp.dst_off].to_vec()));
+                }
+                let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
+                if aligned {
+                    parts.push(crate::kv_native::Part::SpanRange {
+                        id: sp.src_id, from_page: sp.src_off / KV_BLK, pages: sp.len / KV_BLK, gain: 1,
+                    });
+                } else {
+                    // streaming relocation writes these rows into freshly allocated pages
+                    parts.push(crate::kv_native::Part::Written(
+                        head.req.prompt[sp.dst_off..sp.dst_off + sp.len].to_vec()));
+                }
+                cursor = cursor.max(sp.dst_off + sp.len);
+            }
+            if cursor < prompt_len {
+                parts.push(crate::kv_native::Part::Written(head.req.prompt[cursor..].to_vec()));
+            }
+            let placement = crate::kv_native::Placement { parts };
+            let need = match placement.resolve(&self.chunk_cache).ok().map(|r| r.demand(&self.chunk_cache, self.eng.chunk)) {
+                Some(d) => crate::kv_native::Demand {
+                    swa: d.swa + out_swa + cow,
+                    full: d.full + out_full + cow,
+                },
+                None => {
+                    let (swa_d, full_d) = seq_page_demand(prompt_len + head.req.max_new);
+                    crate::kv_native::Demand {
+                        swa: swa_d.saturating_sub(shared_swa) + cow,
+                        full: full_d.saturating_sub(shared_full) + cow,
                     }
                 }
             };
