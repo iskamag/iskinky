@@ -15,17 +15,10 @@ fn model() -> String {
 fn prompt(n: usize) -> Vec<u32> { (0..n).map(|i| ((i.wrapping_mul(7919).wrapping_add(13)) % 50_000) as u32).collect() }
 
 fn engine(kv4: bool) -> Engine {
-    let eng = Engine::load_with_opts(&model(), LoadOpts {
+    Engine::load_with_opts(&model(), LoadOpts {
         max_ctx: 2048, streams: 2, kv4, page_budget: Some(PageBudget::from_env()), ..Default::default()
-    });
-    // the --loop-cd contrast finishes a chunk through the *decode* reader, which builds its key range
-    // from positions and does not take a page set yet (docs/shared-kv.md §12); the prefill tile is
-    // what this test is about, so run it without the contrast
-    eng.loop_cd.set(0.0);
-    eng
+    })
 }
-
-fn bits(v: &[f32]) -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() }
 
 fn bits_eq(a: &[f32], b: &[f32], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: length");

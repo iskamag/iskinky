@@ -489,7 +489,8 @@ impl Engine {
             let mut pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos, ..Default::default() };
             // a range the stream does not map whole is read as its page set (slot 7)
             let kind = if l.swa { 0 } else { 1 };
-            if let Some((sel_off, nkeys)) = self.prefill_page_set(seq, kind, p0, t, min_kpos as usize, seq * 2 + kind) {
+            let slot = self.page_set_slot(seq, kind, false);
+            if let Some((sel_off, nkeys)) = self.prefill_page_set(seq, kind, p0, t, min_kpos as usize, slot) {
                 pa.sel_off = sel_off; pa.nkeys = nkeys;
                 e.buf(self.page_sets.as_ref().unwrap(), 0, 7);
             }
@@ -636,19 +637,12 @@ impl Engine {
     /// The read range is not `prefill_range_from`: that one is the range a chunk *writes*. A full
     /// attention layer reads `[0, p0 + t)`, an SWA layer the window from its first query.
     fn prefill_page_set(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize, slot: usize) -> Option<(u32, u32)> {
-        let buf = self.page_sets.as_ref()?;
         let (lo, hi) = crate::paged::prefill_range_from(kind, p0, t, min_kpos);
         let lo = if kind == 0 { lo } else { 0 };
-        let pages = {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged prefill without a page pool");
-            p.mapped_pages(seq, kind, lo, hi)
-        };
-        let identity = pages.len() == hi + 1 - lo;
-        if pages.is_empty() || (identity && !self.pf_listed.get()) { return None; }
+        let (slot, n_pages) = self.page_set(seq, kind, lo, hi, slot, self.pf_listed.get())?;
         let stride = self.max_ctx.div_ceil(crate::paged::KV_BLK);
-        buf.write_range(slot * stride * 4, &pages);
-        Some(((slot * stride) as u32, (pages.len() * crate::paged::KV_BLK) as u32))
+        // a tile's `sel` is a u32 offset into the bound buffer; `nkeys` bounds its key loop
+        Some(((slot * stride) as u32, n_pages * crate::paged::KV_BLK as u32))
     }
 
     pub(super) fn ensure_packed_meta(&self, n_u32: usize) {
@@ -897,7 +891,8 @@ impl Engine {
         // a segment whose read range the stream does not map whole (or INK_PF_LISTED) reads its page set
         for (si, s) in segs.iter().enumerate() {
             for kind in 0..2 {
-                let set = self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, si * 2 + kind);
+                let slot = self.page_set_slot(si, kind, false);
+                let set = self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, slot);
                 let (sel, nk) = set.unwrap_or((0, 0));
                 // every layer of this kind reads the segment's set in one launch of its own
                 if nk != 0 {

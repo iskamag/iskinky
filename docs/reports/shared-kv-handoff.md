@@ -29,7 +29,7 @@ A stream is its page table plus `n_pos`: `PagedKv.seqs[seq].{full,swa}`. There i
 - `resolve(plan)` returns `mounts` and `gaps`; `demand` charges only the gaps.
 - **A read is over a page set**: `Contiguous` (identity list, fully mapped) or `Listed` (an ascending
   set of mapped pages). The list never contains an unmapped page, so no attention kernel tests
-  `INVALID`, carries a `holes`/`is_sparse` flag, or masks a key.
+  `INVALID`, carries a sparse flag or a per-key mask.
 - `--sparse-topk` builds a listed set from Quest scores. When the list is every page in order, the
   reader is `Contiguous`. A live edit of a stream (`unset(page) + release(pid)`) merely gives the
   next reader a smaller set.
@@ -42,8 +42,12 @@ A stream is its page table plus `n_pos`: `PagedKv.seqs[seq].{full,swa}`. There i
 - **The prefill tile takes a page set too**: one implementation,
   `k_attn_b_tile_t<QT, TH, RS, LISTED>`, over the dense rings, the fp16/KV8 pool and the WHT-KV4 pool
   (the arithmetic is the same for all three, so they are bit-identical on the same rows). The host
-  chooses `Contiguous` or `Listed` from the page table, never the kernel; a `forget`ed range is simply
-  absent from the next chunk's set and nothing re-allocates it (`tests/paged_core/prefill_page_set.rs`).
+  chooses `Contiguous` or `Listed` from the page table, never the kernel: a page the table does not map
+  is not in the set, so it is not attended and nothing re-allocates it
+  (`tests/paged_core/prefill_page_set.rs`). The single stream's decode reads the same way
+  (`Engine::page_set` → `k_attn_paged_sparse_d`, the `LISTED` instantiation `--sparse-topk` already
+  drove), which is what makes `--loop-cd`'s contrast work inside a prefill chunk's command buffer; a
+  prefill's list and a decode's live in different `page_sets` slots for that reason.
   `INK_PF_LISTED=1` (or `Engine::set_prefill_listed`) hands every paged prefill its identity list, which
   makes the listed instantiation a differential of the contiguous one.
 
@@ -104,12 +108,7 @@ Keep the pad's token vector so positions and sampling stay right; report it sepa
 page's summary at write/mount time (and deleting the mark) is the clean end state; it also removes
 the O(context) re-sweep that `sync_stream_tables` does on an edit. Not required for correctness today.
 
-**7. The contrast decode takes a page set.** `prefill_contrast` finishes a chunk through the decode
-reader (`k_attn_paged_d`), which derives its key range from positions, so a stream with an absent range
-must prefill with `--loop-cd 0`. Wiring the stream's page set into that launch (the decode kernel
-already has the `LISTED` instantiation; `SparseAttnArgs` carries `n_sel`/`sel_off`) is what closes it.
-
-**8. Residency demotion (§10 of the design) is specified, not implemented.**
+**7. Residency demotion (§10 of the design) is specified, not implemented.**
 
 ## 4. Known traps
 

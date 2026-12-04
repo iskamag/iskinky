@@ -719,17 +719,39 @@ impl Engine {
                     self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
                 } else {
-                    let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
-                    self.bind_paged(e, seq, l.swa, parity);
                     let (n_pages, wrap) = {
                         let pg = self.paged.borrow();
                         let p = pg.as_ref().unwrap();
                         if l.swa { (p.swa.n_pages as u32, p.seqs[seq].swa.wrap) } else { (p.full.n_pages as u32, p.seqs[seq].full.wrap) }
                     };
-                    let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
-                                                           kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
-                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
-                    self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
+                    // a range the stream's page table does not map whole is read as its mapped page
+                    // set (slot 9): the decode kernel's LISTED instantiation, the one --sparse-topk drives
+                    let kind = if l.swa { 0 } else { 1 };
+                    let slot_ps = self.page_set_slot(seq, kind, true);
+                    let set = self.page_set(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK, slot_ps, false);
+                    self.bind_paged(e, seq, l.swa, parity);
+                    if let Some((slot_ps, n_sel)) = set {
+                        // the same keys-per-split geometry over the list: `pps` pages per split
+                        let pps = kps.div_ceil(crate::paged::KV_BLK).max(1);
+                        nsplit_local = (n_sel as usize).div_ceil(pps);
+                        let sa = SparseAttnArgs {
+                            pa: PagedAttnArgs { a: AttnArgs { nkeys: n_sel * crate::paged::KV_BLK as u32, first_pos: 0, ring: 0,
+                                                              kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
+                                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 },
+                            n_sel, pps: pps as u32, sel_off: 0, pad0: 0,
+                        };
+                        let stride = self.max_ctx.div_ceil(crate::paged::KV_BLK);
+                        e.buf(self.page_sets.as_ref().unwrap(), slot_ps * stride * 4, 9);
+                        let kname = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
+                        self.go(e, C_ATTN, kname, &sa, (nsplit_local, NKV, 1), 128);
+                        e.unbind(9);
+                    } else {
+                        let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
+                        let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
+                                                               kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
+                                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                        self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
+                    }
                     e.unbind(8);
                 }
             } else {

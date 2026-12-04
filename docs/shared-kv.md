@@ -178,9 +178,9 @@ Its honest meaning: those tokens are no longer attended, while everything comput
 their influence — rows are not rewritten. That is pruning, not time travel. A page table cannot
 address half a page, so forget is page-granular.
 
-The same reader rule covers any other absent range; today the only other source is SCR's un-replayed
-window, which is a range below the frontier whose SWA rows were deliberately not rebuilt
-(`swa_min_kpos`, §12).
+The same reader rule covers any other range the table does not map; today the only other source is
+SCR's un-replayed window, which is a range below the frontier whose SWA rows were deliberately not
+rebuilt (`swa_min_kpos`, §12).
 
 ## 8. Lifetime: one count
 
@@ -283,9 +283,8 @@ refuse if they differ.
    allocation rule), not a row of the page table; the prefill allocator still needs it.
 3. The seam is captured per span, not per frontier policy (§4).
 4. `forget` is an engine operation with no endpoint.
-5. The `--loop-cd` contrast finishes a prefilled chunk through the decode reader, which still derives its
-   key range from positions; a stream with an absent range must prefill with `--loop-cd 0` until that
-   reader is handed the stream's page set too. (The prefill tile takes one, §4.1.)
+5. The *batched* decode and verify do not take their stream's mapped set yet (they gate on `any_sparse`
+   and build a set from Quest scores); the single decode and `--loop-cd`'s contrast do (§4.1).
 6. Residency demotion (§10) is specified, not implemented.
 
 ## 13. Validation
@@ -320,7 +319,8 @@ pid-keyed summaries and the mapped-page geometry are what serving uses.
 the listed instantiation, single-stream and packed, and it is bit-identical to the contiguous range
 (fp16 and kv4 rows); after `forget` the two forgotten pages stay unmapped in both kinds, the
 continuation allocates only the pages it writes, and every attention launch of the chunk reads the
-stream's page set.
+stream's page set. It runs with `--loop-cd` at its default, so the contrast that finishes each chunk
+through the decode reader reads a page set too.
 
 `tools/inkdev.sh harness paged` compares the contiguous and listed instantiations of the decode
 kernels against their references (fp16/kv8, kv4, multi-span verify), and the prefill tile's entry

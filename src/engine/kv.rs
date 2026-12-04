@@ -175,6 +175,30 @@ impl Engine {
     }
     /// the paged pool exists and decode must go through `k_attn_paged_d`
     pub fn paged_decode(&self) -> bool { self.paged.borrow().is_some() }
+
+    /// `page_sets` slot of a reader's page-set list. A prefill's lists are per (stream, kind); a
+    /// decode's follow them, because a chunk's list is still in flight when the `--loop-cd` contrast
+    /// builds its own inside the same command buffer (docs/shared-kv.md §4.1).
+    pub(super) fn page_set_slot(&self, seq: usize, kind: usize, decode: bool) -> usize {
+        (if decode { 2 * self.streams } else { 0 }) + 2 * seq + kind
+    }
+
+    /// The page set a reader of the logical range `lo ..= hi` of `seq`'s `kind` table takes: `None` when
+    /// the stream maps every page of it (the identity list, which the contiguous instantiation reads),
+    /// otherwise `(slot, n_pages)` of the ascending mapped pages, written into `page_sets[slot]`.
+    /// `force` hands the identity list to the listed instantiation as well (`INK_PF_LISTED`).
+    pub(super) fn page_set(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize, force: bool) -> Option<(usize, u32)> {
+        let buf = self.page_sets.as_ref()?;
+        let pg = self.paged.borrow();
+        let p = pg.as_ref()?;
+        if !force && p.maps_range(seq, kind, lo, hi) { return None; }   // identity: the contiguous read
+        let pages = p.mapped_pages(seq, kind, lo, hi);
+        drop(pg);
+        if pages.is_empty() { return None; }
+        let stride = self.max_ctx.div_ceil(crate::paged::KV_BLK);
+        buf.write_range(slot * stride * 4, &pages);
+        Some((slot, pages.len() as u32))
+    }
     /// bytes of paged K/V held in memory (pools + the two page tables of each kind)
     pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
 

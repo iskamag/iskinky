@@ -529,6 +529,12 @@ impl PagedKv {
         n
     }
 
+    /// True when `seq` maps every logical page of `[lo, hi]` in `kind`: the range is the identity list.
+    pub fn maps_range(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> bool {
+        let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
+        (lo..=hi).all(|page| tab.page_of[tab.index_of(page)] == page as i64)
+    }
+
     /// The ascending logical pages of `[lo, hi]` that `seq` maps in `kind`: the page set a reader of
     /// that range is handed. An unmapped page is not in it; nothing else is recorded about it.
     pub fn mapped_pages(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> Vec<u32> {

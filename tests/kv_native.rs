@@ -116,8 +116,8 @@ fn a_written_page_range_between_shares_is_served() {
     let ia = srv.kv_publish(0, 0, &a, Lane::Real, false).expect("publish a");
     let ib = srv.kv_publish(1, 0, &b, Lane::Real, true).expect("publish b");
 
-    // A page table: shared A | written 32 | shared B | written prompt. The middle is not a "hole",
-    // it is a written page range between two shares; the materializer must walk the table.
+    // A page table: shared A | written 32 | shared B | written prompt. The middle is a written page
+    // range between two shares, not a gap: the materializer must walk the table.
     let gap: Vec<u32> = (0..KV_BLK as u32).map(|i| 2000 + i).collect();
     let prompt = tk.encode("The next line is", true);
     let mut p = Placement::new();

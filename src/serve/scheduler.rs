@@ -721,8 +721,8 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     /// Map every context at the start of the request's turn: the prompt tokens begin after them, and
-    /// the reader's window reads the contexts' own tails (near aperture), so no layer execution sees
-    /// a hole and nothing is re-prefilled. A context that was released between admission and this point
+    /// the reader's window reads the contexts' own tails (near aperture), so every page a layer reads
+    /// is mapped and nothing is re-prefilled. A context that was released between admission and this point
     /// retires the request cleanly instead of taking the GPU thread down with it.
     pub(super) fn admit_peer_bus(&mut self, mut q: QueuedReq, slot: usize, cd_bits: u32, cd_pass: usize,
                                 ev: &mut StepEvent) {

@@ -1058,8 +1058,9 @@ pub struct Engine {
     pgd: RefCell<Option<PgDiskState>>,
     /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
     sparse: RefCell<Option<SparseState>>,
-    /// host-pinned page-set lists of the prefill readers (`[stream][kind]` slots of `max_ctx / KV_BLK`
-    /// u32): the ascending mapped pages of a chunk's read range, when the stream does not map all of it
+    /// host-pinned page-set lists of the paged readers (`[prefill|decode][stream][kind]` slots of
+    /// `max_ctx / KV_BLK` u32): the ascending mapped pages of a read range the stream does not map whole
+    /// (`Engine::page_set`, docs/shared-kv.md §4.1)
     page_sets: Option<Buf>,
     /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill reads its identity
     /// page list through the listed instantiation (a differential of the contiguous one: bit-identical)
@@ -1503,8 +1504,9 @@ impl Engine {
         let qualia_think_state = gpu.buffer_host((streams * 4).max(64));
         unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
         let qualia_think_bits = gpu.buffer_host(1024);
-        // one page-set list slot per (stream, kind) for the prefill's listed readers
-        let page_sets = if paged_mode { Some(gpu.buffer_host(2 * streams * max_ctx.div_ceil(crate::paged::KV_BLK) * 4)) } else { None };
+        // one page-set list slot per (reader, stream, kind): the prefill's and the decode's, which can
+        // both be live in one command buffer (the --loop-cd contrast runs inside a prefill chunk's)
+        let page_sets = if paged_mode { Some(gpu.buffer_host(4 * streams * max_ctx.div_ceil(crate::paged::KV_BLK) * 4)) } else { None };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
