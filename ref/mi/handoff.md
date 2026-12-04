@@ -18,6 +18,8 @@ they are not comparable: **records before `929d550` are greedy (`temp 0`); recor
 | `tools/mi/sauce.py` | stored arms rendered side by side, for reading rather than scoring |
 | `tools/mi/gpuq.py` | the GPU lock with a sign on the door (owner/eta/note; `gpuq status`) |
 | `tools/mi/ptfile.py` | a plain-tensor `torch.save` file as numpy, without torch |
+| `tools/mi/coding_eval.py` | one cartridge through the agent harness (memo supplied, or the task is unsolvable) |
+| `tools/mi/route_delta.py` | which experts a lever recruits, from `sel` captures (no GPU) |
 | batteries in `eval_harness` | `slop`, `codebench` (effort high), `mathbench` (temp 1, `--samples`), `coding` (agent harness) |
 | engine | `--logits-dump` (per-step distribution, single-stream); `INK_SERVE_LOG` per-request line; `clamp_max_new` (output limit = window) |
 
