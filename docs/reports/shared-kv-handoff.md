@@ -127,11 +127,14 @@ Not needed for correctness today.
   the pool is bound whole and `sel_stride` is `list_stride`, never the slot byte offset.
 - `page_sets` is host-pinned and shared by slot: a decode inside a prefill's command buffer must not
   clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
-- A list slot is keyed by **reader** (stream+kind, or span), not by layer. The read *kind*
-  (contiguous / mapped / selection) must therefore not depend on the layer: a host-written list
-  lands during encoding, before any dispatch runs, so a later layer that changed the kind would
-  change what an earlier layer reads. Today `maps_range` and `sparse_can_select` depend only on
-  `(seq, range)`, and the selector's own list is a device write, ordered per layer.
+- A list slot is keyed by **reader** (stream+kind, or span), not by layer or step. Encoding enqueues
+  launches, so a host write to a slot can overlap a kernel already reading it: what that kernel reads
+  must not change under it. A mapped list is a function of `(seq, range, table)` only — the range is
+  per step, the list holds *logical pages* (not pids, so COW does not move it) and pages are appended
+  in ascending order, so a later step's longer list leaves the earlier step's `nkeys` prefix intact.
+  A table edit inside a live range (`forget` with steps in flight) would break that; per-step slots
+  are the fix if such a flow appears. The Quest selection's list is a device write, ordered on the
+  queue, so per-layer selections are safe as they are.
 - The batch wrapper still defaults a token's stream to its grid index when `AttnTok.par`'s high byte
   is 0, while `AttnTok.slice` is the arena slice: a caller that packs tokens must set `par`
   (`(seq + 1) << 8`). The engine always does; the harness cases are unpacked.
