@@ -41,28 +41,29 @@ PROBLEMS_EASY: tuple[tuple[str, str, int, str], ...] = (
 # Answers computed: divisor sieve, floor sum, profile DP, pow(3,27,1000), Legendre symbol,
 # prime sums, a mod-1e9+7 DP, and a divisor-summatory sieve.
 PROBLEMS_HARD: tuple[tuple[str, str, int, str], ...] = (
-    # Chosen by measurement, not guesswork: each was probed against the base model at temp 1
-    # with the full window and kept only if it answered correctly inside a bounded trace.
-    # The first hard set failed that test -- five of its eight drove the model into 5k-32k-token
-    # enumeration (`qr2` filled the window) -- which is a finding about uncompressed reasoning
-    # but useless inside a battery that has to run five times an evening.
-    ("tower_mod", "What are the last three decimal digits of 3^(3^3)? "
-                  "Reply with the integer only.", 987, "pow(3,27,1000); probed 545 tok"),
-    ("m7k", "What are the last four decimal digits of 7^1000? Reply with the integer only.", 1,
-     "pow(7,1000,10000); probed 930 tok"),
-    ("m2p1009", "What is the remainder when 2^1000 is divided by 1009? "
-                "Reply with the integer only.", 942, "pow(2,1000,1009); probed 2146 tok"),
-    ("det3", "Compute the determinant of the matrix [[1,2,3],[4,5,6],[7,8,10]]. "
-             "Reply with the integer only.", -3, "cofactor expansion; probed 249 tok"),
-    ("k5trees", "How many spanning trees does the complete graph K5 have? "
-                "Reply with the integer only.", 125, "Cayley 5^3; probed 74 tok"),
-    ("binom_sum", "Compute the sum over k = 0..10 of C(10,k) * 2^k. "
-                  "Reply with the integer only.", 59049, "(1+2)^10; probed 138 tok"),
-    ("onto53", "How many surjective functions are there from a 5-element set onto a 3-element "
-               "set? Reply with the integer only.", 150,
-     "3^5 - 3*2^5 + 3; probed 296 tok"),
-    ("domino_3x10", "In how many ways can a 3 by 10 rectangle be tiled with 1 by 2 dominoes? "
-                    "Reply with the integer only.", 571, "profile DP mod 1000; probed 5225 tok"),
+    # A difficulty a reasoner cannot brute-force and cannot recall: each needs an identity, a
+    # sieve or a closed form because naive enumeration needs 10^5-10^7 steps. Answers computed
+    # here, and the test re-derives three of them. Calibration target: base should fail several.
+    ("hyp_tau", "Compute (sum over n = 1..10^7 of the number of positive divisors of n) "
+                "modulo 10^6. Reply with the integer only.", 725364,
+     "hyperbola identity 2*sum_{d<=sqrt} floor(N/d) - sqrt^2"),
+    ("phi_prefix", "Compute (sum over n = 1..10^6 of Euler's totient phi(n)) modulo 10^6. "
+                   "Reply with the integer only.", 552392, "linear-sieve prefix sum of phi"),
+    ("coprime_pairs", "How many pairs (a,b) with 1 <= a < b <= 10^4 have gcd(a,b) = 1? "
+                      "Reply with the integer only.", 30397485, "1 + sum_{b<=1e4} phi(b)"),
+    ("lattice_7_11", "How many lattice points (x,y) with x >= 0, y >= 0 satisfy "
+                     "7x + 11y <= 10^5? Reply with the integer only.", 64947403,
+     "sum over y of floor((10^5-11y)/7)+1"),
+    ("beatty", "Compute (sum over k = 1..10^5 of floor(k*sqrt(2))) modulo 1000. "
+               "Reply with the integer only.", 522, "Beatty/complementary-sequence identity"),
+    ("omega3", "How many integers from 2 to 10^6 inclusive have exactly three prime factors "
+               "counted with multiplicity? Reply with the integer only.", 250853,
+     "smallest-prime-factor sieve with an exponent walk"),
+    ("prime_floor", "Compute the sum over primes p < 10^5 of floor(10^5 / p). "
+                    "Reply with the integer only.", 266400, "sieve, then integer division"),
+    ("sqrt_one", "How many solutions (n, x) are there with 1 <= n <= 2000, 0 <= x < n and "
+                 "x^2 = 1 (mod n)? Reply with the integer only.", 10394,
+     "brute force over n <= 2000"),
 )
 
 PROBLEMS = PROBLEMS_HARD

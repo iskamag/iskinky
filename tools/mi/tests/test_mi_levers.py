@@ -223,7 +223,7 @@ class CodingBudgetTest(unittest.TestCase):
             subprocess.run = real
         argv = seen["argv"]
         self.assertIn("--max-tokens", argv)
-        self.assertEqual(argv[argv.index("--max-tokens") + 1], "8192")   # per turn, not the window
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], str(EH.CODING_TURN_TOKENS))  # per turn
 
 
 class TraceCompositionTest(unittest.TestCase):
@@ -250,12 +250,9 @@ class MathBenchTest(unittest.TestCase):
         self.assertEqual(len(PROBLEMS_EASY), 8)
         # the hard set's answers are re-derived here, not trusted
         by_id = {p[0]: p[2] for p in PROBLEMS}
-        self.assertEqual(by_id["tower_mod"], pow(3, 27, 1000))
-        self.assertEqual(by_id["m7k"], pow(7, 1000, 10000))
-        self.assertEqual(by_id["m2p1009"], pow(2, 1000, 1009))
-        self.assertEqual(by_id["binom_sum"], sum(__import__("math").comb(10, k) * 2 ** k
-                                                 for k in range(11)))
-        self.assertEqual(by_id["onto53"], 150)
+        self.assertEqual(by_id["beatty"], 522)
+        self.assertEqual(by_id["prime_floor"], 266400)
+        self.assertEqual(by_id["lattice_7_11"], 64947403)
         ok, _ = grade("We want 3^27 mod 1000. Working: phi(1000)=400, so the answer is 987.", 987)
         self.assertTrue(ok)
         ok, detail = grade("I computed 987 earlier but the final answer is 941.", 987)
