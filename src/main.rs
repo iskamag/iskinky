@@ -94,8 +94,8 @@ options:
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
   --raw             do not apply the chat template; print special tokens
   --logits-dump P   write every generated step's next-token distribution to P (jsonl: pos, tok,
-                    lp, lse, entropy, top-k log-probs); single-stream decode only, --logits-k K
-                    sets how many are kept (default 32)
+                    lp, lse, entropy, top-k log-probs, engine stream `seq`); every generate and
+                    serve-paged path, --logits-k K sets how many are kept (default 32, max 64)
   --special         kld: keep special tokens in a corpus line (chat-templated corpora)
   --min-tokens N    kld: drop a corpus line shorter than N tokens (default 33)
   --min-chars N     kld: drop a corpus line shorter than N chars (default 64)";
@@ -164,7 +164,7 @@ fn parse() -> (String, Opts) {
             "--raw" => o.raw = true,
             "--special" => o.special = true,
             "--logits-dump" => o.logits_dump = v(),
-            "--logits-k" => o.logits_k = v().parse().unwrap_or(32),
+            "--logits-k" => o.logits_k = v().parse().unwrap_or(o.logits_k).clamp(1, inkling::logit_dump::MAX_K),
             "--min-tokens" => o.min_tokens = v().parse().expect("--min-tokens N"),
             "--min-chars" => o.min_chars = v().parse().expect("--min-chars N"),
             "--kv8" => {

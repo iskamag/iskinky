@@ -126,7 +126,7 @@ impl<'a> Session<'a> {
             eprintln!("[logits-dump] disabled for this run: only the single-stream decode path dumps");
         }
         if ldump {
-            crate::logit_dump::record(self.n_past.saturating_sub(1), first, eng.logits(), eng.softcap);
+            crate::logit_dump::record(self.n_past.saturating_sub(1), 0, first, eng.logits(), eng.softcap);
         }
         if std::env::var("INK_DUMP_LOGITS").is_ok() {
             let lg = eng.logits();
@@ -168,7 +168,7 @@ impl<'a> Session<'a> {
                     self.n_past = pos + 1;
                     tok = eng.token_at_on(self.stream, pos + 1);
                     if ldump {
-                        crate::logit_dump::record(pos, tok, eng.logits(), eng.softcap);
+                        crate::logit_dump::record(pos, 0, tok, eng.logits(), eng.softcap);
                     }
                     if dump { eprintln!("[tok] {}", tok); }     // the pipelined loop is the generation path for every token but the first
                     n += 1;
@@ -192,7 +192,7 @@ impl<'a> Session<'a> {
                 let lg = eng.logits();
                 tok = sampler.sample(lg);
                 if ldump {
-                    crate::logit_dump::record(self.n_past.saturating_sub(1), tok, lg, eng.softcap);
+                    crate::logit_dump::record(self.n_past.saturating_sub(1), 0, tok, lg, eng.softcap);
                 }
                 if dump { eprintln!("[tok] {}", tok); }
                 n += 1;

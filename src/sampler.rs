@@ -6,15 +6,25 @@ pub struct Sampler {
     pub top_p: f32,
     pub softcap: f32,
     state: u64,
+    /// a draw `sample` takes instead of the next RNG value (0 = use the RNG)
+    forced_u: f32,
     cand: Vec<(f32, u32)>,
 }
 
 impl Sampler {
     pub fn new(temp: f32, top_k: usize, top_p: f32, softcap: f32, seed: u64) -> Sampler {
-        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256) }
+        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, forced_u: 0.0, cand: Vec::with_capacity(256) }
     }
 
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
+    /// An independent copy of this run's state, for a replay that must not advance this sampler.
+    pub fn fork(&self) -> Sampler {
+        Sampler { forced_u: self.forced_u, cand: Vec::with_capacity(256), ..*self }
+    }
+    /// Draw as if the run had this temperature (state and forced draw untouched).
+    pub fn at_temp(&mut self, temp: f32) { self.temp = temp; }
+    /// Consume `u` as the next `sample` draw, then go back to the RNG (0 hands the choice back).
+    pub fn force_u(&mut self, u: f32) { self.forced_u = u; }
 
     fn next_f32(&mut self) -> f32 {
         // splitmix64
@@ -91,7 +101,7 @@ impl Sampler {
         let mut n = p.len();
         for (i, &v) in p.iter().enumerate() { cum += v; if cum >= self.top_p { n = i + 1; break; } }
         let total: f32 = p[..n].iter().sum();
-        let mut r = self.next_f32() * total;
+        let mut r = if self.forced_u > 0.0 { std::mem::take(&mut self.forced_u) } else { self.next_f32() } * total;
         for i in 0..n { r -= p[i]; if r <= 0.0 { return self.cand[i].1; } }
         self.cand[n - 1].1
     }
