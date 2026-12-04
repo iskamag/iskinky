@@ -212,32 +212,34 @@ came from zeroing `o_proj` columns in PyTorch).
 ## Circuit reading of the arousal + neuralese pair
 
 `tools/mi/circuit_probe.py` captures routed-expert activations on teacher-forced thinking traces
-(one forward per trace per arm; `sum(router_weight * SwiGLU_act)` per execution and expert).
-`tools/mi/circuit_score.py` turns that into the signed residual write of every routed neuron
-towards a cartridge direction, using the engine's own `blk.N.ffn_down_exps` (`IQ4_NL`): the
-CircuitLens `W_dec @ grad` term becomes `W_down @ activation`, because Inkling ships no
-transcoders. Record: `ref/mi/circuits/arousal_neuralese.json` (4 traces x 2 arms, 1,127 tokens,
-execs 18-41, thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json` at effort 0.7).
+(one forward per trace per arm; `sum(router_weight * SwiGLU_act)` per execution and expert) and
+scores them against the engine's own `blk.N.ffn_down_exps` (`IQ4_NL`): the CircuitLens
+`W_dec @ grad` term becomes `W_down @ activation`, because Inkling ships no transcoders. Record:
+`ref/mi/circuits/arousal_neuralese.json` (10 traces x 2 arms, 4,002 token rows, execs 18-41,
+thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json` at effort 0.7).
 
-- **The two directions read opposite token classes.** `u_neuralese` projects highest on symbolic
-  rows (`17.5`) and lowest on self-monitoring ones (`9.2`; order symbol > prose > monitor);
-  `u_arousal` is the mirror (monitor `4.4` > prose `3.1` > symbol `2.2`). Per (execution, trace)
-  cell, symbol > monitor holds in `130/144` cells for neuralese and `12/144` for arousal, in both
-  arms.
+- **The two directions read opposite token classes.** Base arm: `u_neuralese` projects highest on
+  symbolic rows (`16.2`) and lowest on self-monitoring ones (`9.0`; symbol > prose > space >
+  prompt > monitor), and symbol > monitor holds in `197/216` (execution, trace) cells. `u_arousal`
+  is the mirror (`monitor 3.6 > prose 2.7 ~ symbol 2.2`), symbol > monitor in `44/216`.
+- **A per-exec bias flattens the axis it carries.** Under the composed cartridge the class means
+  rise uniformly (`u_arousal` 3.6 -> 12.0 on monitor, 2.2 -> 10.8 on symbol), so its monitor/symbol
+  ratio collapses from `1.6:1` to `1.1:1`; `u_neuralese` keeps its order (`22.2 > 18.8 > 18.2 >
+  16.7 > 14.8`) and its `199/216`. The bias is a constant offset, not more of the feature.
 - **Neuralese writes one-sided, arousal writes balanced.** Net signed share of the write is
-  `+0.052` for neuralese (up to `+0.30`) and `0.005` for arousal (range `+-0.18`): the handoff's
-  "arousal tracks magnitude, not sign" shows up in the neuron writes themselves.
+  `+0.052` for neuralese and `0.005` for arousal (range `+-0.18`): the handoff's "arousal tracks
+  magnitude, not sign" shows up in the neuron writes themselves.
 - **Each direction has its own execution profile.** Arousal's base projection is negative through
   the first loop layers (`-16.8` at `L7 p1`) and large positive at `L17 p1` (`61.8`); neuralese
-  peaks at `L11 p1` (`83.6`) and again at `L17 p2` (`48.8`). The composed bias moves the residual
-  most at `L11 p2` (arousal `+22.9`) and `L17 p2` (neuralese `+24.1`), so a constant per-exec dose
-  is not a constant effect.
+  peaks at `L11 p1` (`83.6`). The composed bias moves the residual most at `L11 p2` (arousal
+  `+23`) and `L17 p2` (neuralese `+24`), so a constant per-exec dose is not a constant effect.
 - **No evidence that the two levers recruit different neurons, and none that the circuit is
-  pass-specific.** Cross-lever top-256 overlap is `0.178` and pass-2-vs-pass-1 is `0.168`/`0.186`,
-  both at or below the trace-to-trace null at the same execution (`0.215`/`0.220`, p10-p90
-  `0.14-0.33`), so with 147k units and 1.1k tokens the sets are ranking noise and `summary` prints
-  every overlap beside its null. Stable instead: the *sign* of a neuron's write (`98-99%` same
-  across traces), and thin spread -- the top 256 carry `4-14%` of total `|write|`.
+  pass-specific.** With 10 base traces: cross-lever overlap `0.173`, pass-2-vs-pass-1 `0.148`
+  (arousal) and `0.161` (neuralese), against a per-arm trace-to-trace null of `0.184`/`0.192`
+  (p10-p90 about `0.11-0.29`). At 147k units these top-k sets are ranking noise, so `summary`
+  prints every overlap beside its null and keeps the arms apart (they share tokens, which
+  inflated an earlier mixed-arm null). Stable instead: the *sign* of a neuron's write (`0.96`
+  same-sign across traces), and thin spread: the top 256 carry `0.09` of total `|write|`.
 
 Activations are a bf16 dequant of the NVFP4 checkpoint, the projection is the engine's `IQ4_NL`
 down matrix: rankings only, not magnitudes.

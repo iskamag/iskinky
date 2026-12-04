@@ -922,28 +922,46 @@ def _jac(a, b) -> float:
 
 
 def stage_summary(args):
-    """Control-calibrated summary: every overlap number next to its trace-to-trace null."""
+    """Control-calibrated summary over one capture arm.
+
+    Every overlap is reported beside the trace-to-trace null at the same execution, because
+    top-k neuron sets over 147k units are dominated by ranking noise at a handful of traces.
+    Statistics are computed per trace and then averaged, so `--arm` keeps the two arms apart
+    (they share tokens, so mixing them would inflate the null).
+    """
     out = Path(args.out)
     rep = json.loads((out / "report.json").read_text())
     rows = json.loads((out / "analysis.json").read_text()) if (out / "analysis.json").exists() else []
     dirs = np.load(args.dirs)
     execs = dirs["execs"].tolist()
-    res = {"execs": execs, "n_traces": None, "classes": {}, "null": {}, "concentration": {},
-           "sign_stability": {}, "overlap": rep.get("lever_overlap", {}),
-           "pass_agreement": {k: rep.get(f"pass_agreement_{k}", {}) for k in ("arousal", "neuralese")},
-           "signed_share": rep.get("signed_share", {}),
+    z = np.load(out / "neuron_scores.npz")
+    traces = [str(t) for t in z["traces"]]
+    idx = [i for i, t in enumerate(traces) if args.arm == "all" or t.endswith("_" + args.arm)]
+    if not idx:
+        raise SystemExit(f"{out}: no traces ending in _{args.arm}")
+    res = {"arm": args.arm, "n_traces": len(idx), "execs": execs, "traces": [traces[i] for i in idx],
+           "classes": {}, "null": {}, "concentration": {}, "sign_stability": {},
+           "overlap_cross_lever": {}, "pass_agreement": {}, "signed_share": rep.get("signed_share", {}),
            "mean_abs_write": rep.get("mean_abs_write", {}),
            "proj_exec": {k: rep.get(f"proj_exec_{k}") for k in ("base", "composed")}}
 
-    # token-class ordering, per (trace, exec) cell rather than only as a mean
+    arm_rows = [r for r in rows if args.arm == "all" or r.get("tag") == args.arm]
+
+    def _tag_mean(vals, tag):
+        sel = [v for t, v in vals if t == tag]
+        return float(np.mean(sel)) if sel else None
+
     for name in ("arousal", "neuralese"):
         cells = sym_gt = 0
         per_trace = []
-        for r in rows:
+        cl = defaultdict(list)
+        for r in arm_rows:
             if name not in r:
                 continue
             hits = valid = 0
             for ce in r[name]:
+                for cls, val in ce.items():
+                    cl[cls].append((r["tag"], val))
                 s_, m_ = ce.get("symbol"), ce.get("monitor")
                 if s_ is None or m_ is None or np.isnan(s_) or np.isnan(m_):
                     continue
@@ -953,76 +971,76 @@ def stage_summary(args):
                 per_trace.append({"tag": r["tag"], "frac": hits / valid, "cells": valid})
                 sym_gt += hits
                 cells += valid
-        res["classes"][name] = {"symbol_gt_monitor": sym_gt, "cells": cells,
-                                "frac": (sym_gt / cells) if cells else None,
-                                "per_trace": per_trace,
-                                "class_means": rep.get("class_projection", {}).get(name, {})}
+        res["classes"][name] = {
+            "symbol_gt_monitor": sym_gt, "cells": cells,
+            "frac": (sym_gt / cells) if cells else None, "per_trace": per_trace,
+            "class_means": {c: _tag_mean(v, args.arm) for c, v in cl.items()} if cl else {}}
 
-    # overlaps against the trace-to-trace null at the same execution
-    z = out / "neuron_scores.npz"
-    if z.exists():
-        z = np.load(z)
-        traces = list(z["traces"])
-        n_tr = len(traces) - 1
-        res["n_traces"] = n_tr
-        for name in ("arousal", "neuralese"):
-            ids, vals = z[f"ids_{name}"], z[f"vals_{name}"]
-            null = [_jac(ids[i, ei], ids[j, ei])
-                    for ei in range(len(execs))
-                    for i in range(n_tr) for j in range(i + 1, n_tr)]
-            res["null"][name] = {"mean": float(np.mean(null)) if null else None,
-                                 "p10": float(np.percentile(null, 10)) if null else None,
-                                 "p90": float(np.percentile(null, 90)) if null else None}
-            same = diff = 0
-            for ei in range(len(execs)):
-                seen = {}
-                for i in range(n_tr):
-                    for k, v in zip(ids[i, ei], vals[i, ei]):
-                        seen.setdefault(int(k), []).append(float(np.sign(v)))
-                for signs in seen.values():
-                    if len(signs) > 1:
-                        if len(set(signs)) == 1:
-                            same += 1
-                        else:
-                            diff += 1
-            res["sign_stability"][name] = {"same": same, "mixed": diff,
-                                          "frac": same / max(same + diff, 1)}
-        res["concentration"] = {
-            name: [float(np.abs(z[f"vals_{name}"][n_tr, ei]).sum() /
-                          max(147456 * float(z[f"meanabs_{name}"][ei]), 1e-12))
-                   for ei in range(len(execs))]
-            for name in ("arousal", "neuralese")}
-    (out / "summary.json").write_text(json.dumps(res, indent=1))
-
-    lines = ["# arousal + neuralese: circuit summary", "",
-             f"captures: {res['n_traces']} thinking traces x 2 arms", ""]
-    if res["proj_exec"]["base"]:
-        b = np.array(res["proj_exec"]["base"])
-        c = np.array(res["proj_exec"]["composed"])
-        lines += ["| exec | layer/pass | arousal base->composed | neuralese base->composed |",
-                  "|---|---|---|---|"]
+        ids, vals = z[f"ids_{name}"], z[f"vals_{name}"]
+        null = [_jac(ids[i, ei], ids[j, ei])
+                for ei in range(len(execs)) for a, i in enumerate(idx) for j in idx[a + 1:]]
+        res["null"][name] = {"mean": float(np.mean(null)) if null else None,
+                            "p10": float(np.percentile(null, 10)) if null else None,
+                            "p90": float(np.percentile(null, 90)) if null else None}
+        same = diff = 0
+        for ei in range(len(execs)):
+            seen = defaultdict(list)                      # neuron -> signs it took across traces
+            for i in idx:
+                for j, v in zip(ids[i, ei], vals[i, ei]):
+                    seen[int(j)].append(float(np.sign(v)))
+            for signs in seen.values():
+                if len(signs) > 1:
+                    if len(set(signs)) == 1:
+                        same += 1
+                    else:
+                        diff += 1
+        res["sign_stability"][name] = {"same": same, "mixed": diff,
+                                      "frac": same / max(same + diff, 1)}
+        res["concentration"][name] = [
+            float(np.mean([np.abs(vals[i, ei]).sum() / max(147456 * float(z[f"meanabs_{name}"][ei]), 1e-12)
+                           for i in idx])) for ei in range(len(execs))]
+        # same-direction, pass 2 against pass 1, per trace
+        pa = defaultdict(list)
         for ei, ex in enumerate(execs):
-            lines.append(f"| {ex} | L{EXEC_MAP[ex][0]} p{EXEC_MAP[ex][1]} | "
-                         f"{b[ei, 0]:.2f} -> {c[ei, 0]:.2f} | {b[ei, 1]:.2f} -> {c[ei, 1]:.2f} |")
-        lines.append("")
+            layer_i, pass_i = EXEC_MAP[ex][0], EXEC_MAP[ex][1]
+            if pass_i != 2 or layer_i < 6 or layer_i >= 18:
+                continue
+            prev = execs.index(ex - 12) if (ex - 12) in execs else None
+            if prev is None:
+                continue
+            for i in idx:
+                pa[ex].append(_jac(ids[i, ei], ids[i, prev]))
+        res["pass_agreement"][name] = {str(k): float(np.mean(v)) for k, v in pa.items()}
+        if name == "neuralese":
+            cross = defaultdict(list)
+            for ei, ex in enumerate(execs):
+                for i in idx:
+                    cross[ex].append(_jac(ids[i, ei], z[f"ids_arousal"][i, ei]))
+            res["overlap_cross_lever"] = {"mean": float(np.mean([np.mean(v) for v in cross.values()])),
+                                          "per_exec": {str(k): float(np.mean(v)) for k, v in cross.items()}}
+
+    (out / f"summary_{args.arm}.json").write_text(json.dumps(res, indent=1))
+    L = [f"# circuit summary ({args.arm}, {res['n_traces']} traces)", ""]
     for name in ("arousal", "neuralese"):
-        cl = res["classes"].get(name, {})
-        if cl.get("frac") is not None:
-            lines.append(f"- **{name}**: symbol > monitor in {cl['symbol_gt_monitor']}/{cl['cells']} "
-                         f"(exec, trace) cells ({100 * cl['frac']:.0f}%)")
-        nul = res["null"].get(name)
-        if nul and nul["mean"] is not None:
-            lines.append(f"- **{name}**: top-{args.top_k} overlap vs its own null "
-                         f"{nul['mean']:.3f} [{nul['p10']:.3f}, {nul['p90']:.3f}]")
-    lines.append(f"- cross-lever overlap mean "
-                 f"{np.mean([v['jaccard'] for v in res['overlap'].values()]):.3f}"
-                 if res["overlap"] else "")
-    for name in ("arousal", "neuralese"):
-        pa = res["pass_agreement"].get(name) or {}
+        c = res["classes"][name]
+        if c["frac"] is not None:
+            L.append(f"- **{name}**: symbol > monitor in {c['symbol_gt_monitor']}/{c['cells']} cells "
+                     f"({100 * c['frac']:.0f}%); class means "
+                     f"{ {k: round(v, 1) for k, v in sorted(c['class_means'].items()) if v is not None} }")
+        nul = res["null"][name]
+        if nul["mean"] is not None:
+            L.append(f"- **{name}**: top-{args.top_k} overlap vs trace-to-trace null "
+                     f"{nul['mean']:.3f} [{nul['p10']:.3f}, {nul['p90']:.3f}]; "
+                     f"sign stability {res['sign_stability'][name]['frac']:.2f}; "
+                     f"top-256 share of |write| {np.mean(res['concentration'][name]):.2f}")
+        pa = res["pass_agreement"][name]
         if pa:
-            lines.append(f"- **{name}**: pass2 vs pass1 overlap mean {np.mean(list(pa.values())):.3f}")
-    (out / "summary.md").write_text("\n".join(lines) + "\n")
-    print(f"[summary] wrote {out}/summary.json and summary.md")
+            L.append(f"- **{name}**: pass2 vs pass1 {np.mean(list(pa.values())):.3f}")
+    if res["overlap_cross_lever"]:
+        L.append(f"- cross-lever {res['overlap_cross_lever']['mean']:.3f}")
+    (out / f"summary_{args.arm}.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+    print(f"[summary] wrote {out}/summary_{args.arm}.json/.md")
 
 
 def stage_all(args):
@@ -1064,6 +1082,7 @@ def main(argv=None):
     ap.add_argument("--attn", action="store_true")
     ap.add_argument("--tokenizer", help="GGUF/tokenizer.json for token-class analysis")
     ap.add_argument("--top-k", type=int, default=64)
+    ap.add_argument("--arm", default="all", choices=("all", "base", "composed"))
     ap.add_argument("--traces", help="JSON rows with prompt + think (exp1_baselines rows)")
     ap.add_argument("--max-len", type=int, default=2048)
     # colab `exec` appends its own `-f <kernel.json>`; ignore unknown flags
