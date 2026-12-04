@@ -210,16 +210,3 @@ pub fn decode_stream(eng: &Engine, seq: usize, pos: usize, n: usize) -> Vec<u32>
     out
 }
 
-/// The reader's real token sequence when it mounts `contexts`: each context's own tokens, `gain`
-/// copies, then the request prompt. This is what the page table holds, so the cache key, the
-/// position accounting and the K/V agree by construction.
-pub fn mount_tokens(kv: &SharedKv, contexts: &[(CtxId, usize)]) -> Result<Vec<u32>, KvError> {
-    let mut out = Vec::new();
-    for &(id, gain) in contexts {
-        let e = kv.get(id).ok_or(KvError::UnknownCtx(id))?;
-        if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
-        for _ in 0..gain { out.extend_from_slice(&e.tokens); }
-    }
-    Ok(out)
-}
-

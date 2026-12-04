@@ -16,6 +16,20 @@ use super::*;
 // ============================================================================
 // Zero-dependency HTTP/SSE server for `inkling serve-paged` (no persona adapter)
 // ============================================================================
+/// `contexts` entries name a published context, a copy count and the page-aligned position it is
+/// inserted at. The adapter invents no offset: a missing `at` is an error, not a prefix.
+fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
+    let Some(arr) = json.get("contexts").and_then(|v| v.as_arr()) else { return Ok(Vec::new()); };
+    let mut out = Vec::with_capacity(arr.len());
+    for c in arr {
+        let id = c.get("id").and_then(|x| x.as_u64()).ok_or("each context needs an id")?;
+        let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
+        let at = c.get("at").and_then(|x| x.as_u64()).ok_or("each context needs a page-aligned at")? as usize;
+        out.push(CtxAttach::new(id, gain, at));
+    }
+    Ok(out)
+}
+
 
 #[derive(Clone)]
 pub struct ServeHttpCfg {
@@ -643,13 +657,14 @@ pub(super) fn handle_http_conn(
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
-    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_arr()).map(|a| {
-        a.iter().filter_map(|c| {
-            let id = c.get("id").and_then(|x| x.as_u64())?;
-            let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
-            Some(CtxAttach::new(id, gain))
-        }).collect()
-    }).unwrap_or_default();
+    let contexts = match parse_contexts(&json) {
+        Ok(c) => c,
+        Err(e) => {
+            write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                &format!("{{\"error\":{}}}\n", json_escape(&e)));
+            return;
+        }
+    };
 
     let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
         match render_openai_chat_tokens(

@@ -72,23 +72,21 @@ group per kind; `AttnTok.{sel_off, slice}` carry the list and the packed arena s
 same per span in both of its paths, and `sel_buf` is gone: a selection writes the same pool as
 `page_set`. A stream whose context no longer covers the range works in a batch now.
 
-**2. Placement-shaped serving (D).**
-- `CtxAttach` gains an offset (`at`); `admit_peer_bus` fills gaps instead of assuming the bus is the
-  prefix (`assert_eq!(at, bus_len)` and `set_tokens_on(slot, bus_len, …)` are the prefix shape).
-- Accounting from the plan; delete `cached ⊆ prompt` and the `prompt − cached` subtractions in
-  `ActiveDemand`; `SeqOutcome.cached_tokens`.
-- `kv_publish` carries `first_logits` so a plan may end on a mount and sample from it (`pin_prefix`
-  already fills the field).
-- `capture_prefix_from_slot` publishes any range; a seam is valid only at the frontier, so a non-tail
-  capture publishes `seam = false`.
-- The invariant "every page in a read's set is mapped" belongs in tests, not in the engine.
-
-Shape it as one request plan: `try_fit_queued` already builds the `Placement` for the prompt, and
-every attach path rebuilds the same mounts by hand. Build it once (`RequestPlan { placement,
-decision, demand, transient }`), use it for the fit check and for the attach, and store its `Demand`
-in `ActiveSeq` so `active_demands` stops deriving the charge from `prompt.len() - cached_tokens`
-(`held_written_*` and the output growth stay). A mount at `at` whose span tail is not at `at + len`
-needs item 3 first.
+**2. Placement-shaped serving (D). Partly done.**
+- `CtxAttach.at` is required and page-aligned. `admit_multimodal` splices the context tokens into the
+  prompt; `admit_peer_bus` mounts the run at the frontier, queues later mounts in `ActiveSeq.pending`,
+  and `advance_pending_mounts` applies them as the prefill reaches each `at`. A prefill segment is
+  capped at the next mount. The HTTP layer requires `at` and invents no offset.
+- The charge is the plan's: `try_fit_queued` returns the `Placement`'s `Demand`, `ActiveSeq` stores
+  it, and `active_demands` uses it (`held_written_*` and the output growth stay). `cached_tokens` is
+  a metric, not a charge input.
+- Still one plan: `try_fit_queued` builds the placement once, but the attach paths still re-derive
+  their mounts from the cache. `RequestPlan { placement, decision, demand, transient }` remains the
+  shape.
+- A plan may end on a mount: `kv_publish` carries the publisher's `first_logits` (and
+  `publish_context` fills them), so `kv_serve` and `admit_peer_bus` sample the first token from the
+  mount. `capture_prefix_from_slot` still captures only `0..n_pos`.
+- A mount at `at` whose span tail is not at `at + len` needs item 3 first.
 
 **3. Mid-span window replay (H).** `attach_range` installs SWA rows only when the range reaches the
 span's tail (`from_page + pages == np`); a mid-span slice has no seam, so the next token's conv history
@@ -112,47 +110,34 @@ Not needed for correctness today.
 
 **7. Residency demotion** (§10 of the design) is specified, not implemented.
 
-## 4. Known traps
+## 4. Contracts
 
-- `demand.swa` is the **prefill peak**, not the decode footprint; `seq_page_demand(len).0` is smaller.
-- A partial last page is legal only at the end of a stream; anywhere else it shifts positions.
-- `Placement::map` fails unless the plan ends on a page boundary — append the boundary tokens first.
-- `page_sets` holds `4 * streams + 2 * MVB_MAX_NT` lists of `list_stride = max_ctx.div_ceil(KV_BLK)`
-  pages; the summary buffer is sized by the pool, but the selector's index space is still one
-  stream's logical pages.
-- `apply_scr` / `scr_serve` rely on `swa_min_kpos`: a transient window floor for a replay, not a row
-  of the page table.
-- `page_set`'s `kind` is **0 = sliding window, 1 = full attention** (`if l.swa { 0 } else { 1 }`).
-  Inverting it silently reads the sliding-window table for a full-attention layer.
-- A list offset (`PagedBAttnArgs.sel_off`, `SparseAttnArgs.sel_off`, `VerifyAttnMultiArgs`'s
-  `sel_stride`, `AttnTok.sel_off`) is a **page index** into the bound pool (`slot * list_stride`);
-  the pool is bound whole and `sel_stride` is `list_stride`, never the slot byte offset.
-- `page_sets` is host-pinned and shared by slot: a decode inside a prefill's command buffer must not
-  clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
-- A list slot is keyed by **reader** (stream+kind, or span), not by layer or step, and is rewritten
-  in place. Encoding enqueues launches, so a later step's host write can overlap an earlier step's
-  kernel: the bytes the earlier reader takes must not change under it. It takes `nkeys` entries from
-  the slot, and the lists that occur in serving are append-only (a full-attention range grows at the
-  end) or device-written (the Quest selection, ordered on the queue). A sliding-window list would
-  also *lose* pages at the front as the window slides, but a SWA read lists pages only when the
-  context does not cover its range, which serving does not produce (the `INK_PF_LISTED` differential
-  is scoped to full attention for that reason; the SWA tile's listed read is covered by the harness). `forget` is a turn-boundary operation on a quiesced
-  stream, so it never edits a table under an in-flight step. The batch recomputes `maps_range` per
-  layer today; the read *kind* is a property of the step's reader, so computing it once per step
-  belongs with the step's plan (item 2).
-- The batch wrapper still defaults a token's stream to its grid index when `AttnTok.par`'s high byte
-  is 0, while `AttnTok.slice` is the arena slice: a caller that packs tokens must set `par`
-  (`(seq + 1) << 8`). The engine always does; the harness cases are unpacked.
-- `AttnTok.nkeys`/`kps` are **key counts in every instantiation**, fp16/KV8 and WHT-KV4 alike; only
-  the sparse wrappers see pages (`SparseAttnArgs.n_sel`/`pps`) and are the one place that multiplies
-  by `KV_BLK`. A listed read must name whole pages (`nkeys % KV_BLK == 0`), which the batch gateway
-  asserts.
+- A read names pages. `page_set` returns `None` when the table maps the range whole (the contiguous
+  read), else the ascending mapped pages of the range (the listed read). The list holds logical
+  pages; the kernel resolves each through the bound table.
+- A list slot belongs to one reader: prefill `2*seq+kind`, decode `2*streams+2*seq+kind`, verify one
+  per span. `sel_off` is a page index into the bound pool, `slot * list_stride`; the pool is bound
+  whole and `sel_stride` is `list_stride`.
+- `page_set`'s `kind` is the layer kind: 0 sliding window, 1 full attention.
+- `nkeys`/`kps` are key counts in every layout; `n_sel`/`pps` are page counts, and the sparse
+  wrappers are the one place that multiplies by `KV_BLK`.
+- A packed batch token names its stream in `AttnTok.par`, `(seq + 1) << 8`, and its arena slice in
+  `AttnTok.slice`; `par == 0` means the grid index (an unpacked token).
+- A Quest selection runs only over a range the table maps whole; its sink and recent pages are
+  emitted by logical index.
+- `swa_min_kpos` is a transient window floor for a replay, not a row of the page table.
+- `demand.swa` is the prefill peak; `seq_page_demand(len).0` is the decode footprint.
+- `page_sets` holds `4*streams + 2*MVB_MAX_NT` lists of `list_stride = max_ctx.div_ceil(KV_BLK)`
+  pages. The summary buffer is sized by the pool; a selector indexes one stream's logical pages.
+- `INK_PF_LISTED` forces the identity list on full-attention prefills; the SWA tile's listed read
+  is covered by the harness.
 
 ## 5. Validation
 
 - CPU: `tools/inkdev.sh unit` (lib + `kv_native_stress`).
 - GPU, paged: `paged_core prefill_page_set`, `batch_page_set` and `prefill_bitexact`; `kv_native`,
-  `shared_kv`, `serve_e2e` (`--sparse-topk`, `.ikv`/host spill), `swarm_core`.
+  `shared_kv`, `shared_kv_serve` (contexts at offsets), `serve_e2e` (`--sparse-topk`, `.ikv`/host
+  spill), `swarm_core`.
 - Kernels: `tools/inkdev.sh harness paged` + `gate` (+ `--kv8` if both layouts are touched). With
   `INK_PF_LISTED=1` the gate and `prefill_bitexact` read every full-attention prefill through the
   listed instantiation, so a divergence shows as a logit difference.

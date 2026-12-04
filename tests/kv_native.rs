@@ -42,7 +42,7 @@ fn kv_demand_charges_the_gap_not_the_prompt() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, None).expect("publish the context");
 
     // mount 2K and compute 32 tokens: one full page, not the whole prompt's footprint.
     let mut p = Placement::new();
@@ -70,7 +70,7 @@ fn kv_lookup_prefix_sees_a_published_context() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, None).expect("publish the context");
 
     // FORCING: publish lives in SharedKv, lookup in ChunkCache. One store must answer both.
     let hit = srv.kv_lookup_prefix(&ctx);
@@ -87,7 +87,7 @@ fn kv_serve_runs_a_context_plus_prompt() {
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 2);
-    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true).expect("publish the context");
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, None).expect("publish the context");
 
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
@@ -113,8 +113,8 @@ fn a_written_page_range_between_shares_is_served() {
     eng.reset_stream(1);
     shared_kv::prefill_stream(&eng, 1, &b, 0, 0);
     let mut srv = PagedBatchEngine::new(&eng, 3);
-    let ia = srv.kv_publish(0, 0, &a, Lane::Real, false).expect("publish a");
-    let ib = srv.kv_publish(1, 0, &b, Lane::Real, true).expect("publish b");
+    let ia = srv.kv_publish(0, 0, &a, Lane::Real, false, None).expect("publish a");
+    let ib = srv.kv_publish(1, 0, &b, Lane::Real, true, None).expect("publish b");
 
     // A page table: shared A | written 32 | shared B | written prompt. The middle is a written page
     // range between two shares, not a gap: the materializer must walk the table.
@@ -132,4 +132,28 @@ fn a_written_page_range_between_shares_is_served() {
     assert!(!o.tokens.is_empty());
     assert_eq!(o.cached_tokens, a.len() + b.len(), "both shares credited as cached");
     println!("[kv_native] pages: {} tok, {} cached, {:?}", o.tokens.len(), o.cached_tokens, o.tokens);
+}
+
+/// A plan may end on a mount: the first token comes from the publisher's next-token logits.
+#[test]
+#[ignore]
+fn kv_serve_samples_from_a_mount_at_the_frontier() {
+    let eng = engine(2, 4096);
+    let tk = Tokenizer::load(&eng.g);
+    let ctx = passage(&tk);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
+    let mut srv = PagedBatchEngine::new(&eng, 2);
+    let fl = (eng.logits().to_vec(), eng.loop_cd.get().to_bits(), eng.loop_cd_pass.get());
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, Some(fl)).expect("publish with logits");
+
+    let mut p = Placement::new();
+    p.map(&srv, id, 0, 0, 1).expect("mount the published context");
+    let req = srv.kv_serve(&p, 4, 7).expect("a plan may end on a mount");
+    let out = srv.run();
+    let a = out.into_iter().find(|o| o.id == req).expect("placement result");
+    assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
+    assert!(!a.tokens.is_empty(), "the mount's logits produced no token");
+    assert_eq!(a.cached_tokens, ctx.len(), "the mounted context is cached");
+    println!("[kv_native] frontier mount: {} tok, {} cached", a.tokens.len(), a.cached_tokens);
 }

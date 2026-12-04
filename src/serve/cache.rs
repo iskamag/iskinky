@@ -1397,6 +1397,22 @@ impl ChunkCache {
         Ok(id)
     }
 
+    /// Store the publisher's next-token logits on a GPU entry, so a plan may end on a mount and
+    /// sample its first token.
+    pub(super) fn set_first_logits(&mut self, id: CtxId, fl: (Vec<f32>, u32, usize)) -> Result<(), KvError> {
+        let e = self.entries.get_mut(&id).ok_or(KvError::UnknownCtx(id))?;
+        match &mut e.tier {
+            CacheTier::Gpu { seam, .. } => {
+                let s = seam.get_or_insert_with(|| GpuSeam {
+                    swa_pids: Vec::new(), cs_seam: Vec::new(), first_logits: None, pos0_valid: false,
+                });
+                s.first_logits = Some(fl);
+                Ok(())
+            }
+            CacheTier::Host { .. } => Err(KvError::NoPagedKv),
+        }
+    }
+
     pub fn attach(&mut self, eng: &Engine, reader: usize, id: CtxId, at: usize, gain: usize,
                   aperture: Aperture) -> Result<Mount, KvError> {
         self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, None)

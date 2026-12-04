@@ -34,7 +34,7 @@ fn publish_mount_release_through_the_scheduler() {
     let ctx_tokens = srv.shared_list().into_iter().find(|c| c.id == id).expect("listed").tokens;
 
     // Unknown id is a clean admission error, not a hang or a panic.
-    let bad = ServeReq { contexts: vec![CtxAttach::new(9999, 1)],
+    let bad = ServeReq { contexts: vec![CtxAttach::new(9999, 1, 0)],
                          ..ServeReq::greedy(vec![1, 2, 3], 4, None) };
     assert!(srv.admit(bad).is_err());
 
@@ -44,7 +44,7 @@ fn publish_mount_release_through_the_scheduler() {
     prompt.extend(tk.encode("What time does the train reach the coast?", true));
     let own = prompt.len();
     let before = srv.stats();
-    let req = ServeReq { contexts: vec![CtxAttach::new(id, 1)],
+    let req = ServeReq { contexts: vec![CtxAttach::new(id, 1, 0)],
                          ..ServeReq::greedy(prompt.clone(), 8, None) };
     let rid = srv.admit(req).expect("admit request with a context");
     let outs = srv.run();
@@ -66,7 +66,7 @@ fn publish_mount_release_through_the_scheduler() {
     let (id2, notice2) = srv.publish_context(&passage, "twin", "second copy", 0, "real").expect("publish 2");
     let mut prompt2 = tk.encode(&notice2, true);
     prompt2.extend(tk.encode("And what about the ferry pier?", true));
-    let req2 = ServeReq { contexts: vec![CtxAttach::new(id, 1), CtxAttach::new(id2, 1)],
+    let req2 = ServeReq { contexts: vec![CtxAttach::new(id, 1, 0), CtxAttach::new(id2, 1, ctx_tokens)],
                           ..ServeReq::greedy(prompt2, 8, None) };
     let rid2 = srv.admit(req2).expect("admit two contexts");
     let outs2 = srv.run();
@@ -80,7 +80,8 @@ fn publish_mount_release_through_the_scheduler() {
     // Release is clean once no turn is attached.
     srv.release_peer(id).expect("release context");
     srv.release_peer(id2).expect("release context 2");
-    assert_eq!(srv.peer_stats().live, 0);
+    assert!(srv.shared_list().iter().all(|c| c.id != id && c.id != id2),
+            "the released contexts must be freed");
     println!("[shared_kv_serve] published 2 contexts, mounted 2 turns + a 2-context turn + control, stats clean");
     drop(srv);
     let live = eng.paged.borrow().as_ref().unwrap().full.pages.live();
@@ -113,7 +114,7 @@ fn second_turn_reuses_the_mounted_prefix() {
     turn1.extend_from_slice(&q1);
 
     let before = srv.stats();
-    let rid = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1)],
+    let rid = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1, 0)],
                                    ..ServeReq::greedy(turn1.clone(), 8, None) }).expect("admit turn 1");
     let out1 = srv.run().into_iter().find(|o| o.id == rid).expect("turn 1 outcome");
     let st1 = srv.stats();
@@ -128,7 +129,7 @@ fn second_turn_reuses_the_mounted_prefix() {
     let q2 = tk.encode("And when does it stop at the ferry pier?", true);
     turn2.extend_from_slice(&q2);
 
-    let rid2 = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1)],
+    let rid2 = srv.admit(ServeReq { contexts: vec![CtxAttach::new(id, 1, 0)],
                                     ..ServeReq::greedy(turn2.clone(), 8, None) }).expect("admit turn 2");
     let out2 = srv.run().into_iter().find(|o| o.id == rid2).expect("turn 2 outcome");
     let st2 = srv.stats();
@@ -147,6 +148,75 @@ fn second_turn_reuses_the_mounted_prefix() {
 
     // the reused span must not have copied the mounted rows: the reader's pages are still the bus's
     srv.release_peer(id).expect("release");
-    assert_eq!(srv.peer_stats().live, 0);
+    assert!(srv.shared_list().iter().all(|c| c.id != id),
+            "the released context must be freed");
     println!("[shared_kv_serve] turn 2 reused the mounted prefix without recomputing it");
+}
+
+/// A context can be inserted anywhere in the prompt, not only at its start: the scheduler prefills
+/// the gaps, mounts each context at its position, and charges the mount as cached, not computed.
+#[test]
+#[ignore]
+fn contexts_insert_at_their_offsets() {
+    let eng = Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: 2048, streams: 4, page_budget: Some(PageBudget::from_env()), ..Default::default()
+    });
+    let tk = Tokenizer::load(&eng.g);
+    let live0 = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+    let mut srv = PagedBatchEngine::new(&eng, 4);
+    srv.set_prefix_sharing(false);                       // isolate the mount path from cache hits
+
+    let (a, _) = srv.publish_context(
+        &tk.encode("The night train leaves platform nine at 23:40 and reaches the coast at 06:15, stopping only at the salt marsh and the old ferry pier, where the guard hands the mail to the ferryman.", true),
+        "rail", "timetable", 0, "real").expect("publish a");
+    let (b, _) = srv.publish_context(
+        &tk.encode("The ferry pier is closed after dusk, and the ferryman signs for the mail in a book that lives in a tin box under the bench, next to the tide tables and the old brass lamp.", true),
+        "pier", "ferry", 0, "real").expect("publish b");
+    let listed = srv.shared_list();
+    let a_len = listed.iter().find(|c| c.id == a).unwrap().tokens;
+    let b_len = listed.iter().find(|c| c.id == b).unwrap().tokens;
+    assert!(a_len >= 32 && a_len % 32 == 0, "a is {a_len} tokens");
+    assert!(b_len >= 32 && b_len % 32 == 0, "b is {b_len} tokens");
+
+    // final: prefix 32 | a | middle 32 | b | tail (question)
+    let mut prefix = tk.encode("Reader note:", true);
+    prefix.resize(32, 1);
+    let middle = prefix.clone();
+    let question = tk.encode("What time does the train reach the coast?", true);
+    let mut client = prefix.clone();
+    client.extend_from_slice(&middle);
+    client.extend_from_slice(&question);
+    let final_len = client.len() + a_len + b_len;
+
+    let before = srv.stats();
+    let req = ServeReq {
+        contexts: vec![CtxAttach::new(a, 1, 32),
+                       CtxAttach::new(b, 1, 32 + a_len + 32)],
+        ..ServeReq::greedy(client.clone(), 8, None)
+    };
+    let rid = srv.admit(req).expect("admit offset contexts");
+    let out = srv.run().into_iter().find(|o| o.id == rid).expect("outcome");
+    assert!(!out.tokens.is_empty());
+    let st = srv.stats();
+    assert_eq!(st.cached_tokens - before.cached_tokens, a_len + b_len,
+               "the contexts are mounted, never computed");
+    assert_eq!(st.prompt_tokens - before.prompt_tokens, final_len,
+               "every prompt token is accounted once");
+    assert_eq!(srv.peer_stats().attached_ctx, 0, "mounts detach when the turn ends");
+
+    // A context that ends the sequence has no logits to sample: refuse it, never hang.
+    let at_frontier = ServeReq { contexts: vec![CtxAttach::new(a, 1, 32)],
+                                 ..ServeReq::greedy(prefix.clone(), 4, None) };
+    let rid = srv.admit(at_frontier).expect("admit a mount at the frontier");
+    let out = srv.run().into_iter().find(|o| o.id == rid).expect("frontier outcome");
+    assert!(!out.tokens.is_empty(), "a mount at the frontier samples its publisher's logits");
+    // and a mount that is not page aligned is an error, not a shifted position
+    let misaligned = ServeReq { contexts: vec![CtxAttach::new(a, 1, 33)],
+                                ..ServeReq::greedy(client.clone(), 4, None) };
+    assert!(srv.admit(misaligned).is_err());
+
+    drop(srv);
+    let live = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+    assert_eq!(live, live0, "context pages leaked: {live0} -> {live}");
+    println!("[shared_kv_serve] mounted {a_len}+{b_len} tokens at offsets in a {final_len}-token prompt");
 }
