@@ -127,6 +127,17 @@ Not needed for correctness today.
   the pool is bound whole and `sel_stride` is `list_stride`, never the slot byte offset.
 - `page_sets` is host-pinned and shared by slot: a decode inside a prefill's command buffer must not
   clobber the chunk's list (hence `page_set_slot(.., decode = true)`).
+- A list slot is keyed by **reader** (stream+kind, or span), not by layer. The read *kind*
+  (contiguous / mapped / selection) must therefore not depend on the layer: a host-written list
+  lands during encoding, before any dispatch runs, so a later layer that changed the kind would
+  change what an earlier layer reads. Today `maps_range` and `sparse_can_select` depend only on
+  `(seq, range)`, and the selector's own list is a device write, ordered per layer.
+- The batch wrapper still defaults a token's stream to its grid index when `AttnTok.par`'s high byte
+  is 0, while `AttnTok.slice` is the arena slice: a caller that packs tokens must set `par`
+  (`(seq + 1) << 8`). The engine always does; the harness cases are unpacked.
+- The two listed batch instantiations trust `nkeys`/`kps` differently: the fp16/KV8 impl reads them
+  as key counts, the KV4 impl divides them by `KV_BLK` to get pages. Both host callers build whole
+  pages, so the silent floor in the KV4 path is unreachable today.
 
 ## 5. Validation
 
