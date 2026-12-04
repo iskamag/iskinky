@@ -119,7 +119,12 @@ are one greedy sample each, so read the `±` columns before the percentages. The
 `slop` counter is a canned-phrase rate, not a slop level (see `tools/mi/README.md`); the calibrated
 instrument is the `u_aislop` projection in row 16e.
 
-## Handoff (2026-12-03)
+## Handoff
+
+Superseded by `ref/mi/handoff.md` for everything done after 2026-12-03: the stand-alone levers,
+the instruments that had to be fixed before any number meant anything, the temp-1 maths result
+(`-79.9 %` reasoning tokens at 8/8), and what is still open (the coding question, junk tokens in
+long traces, the uncalibrated hard set). The list below is the state as of 2026-12-03.
 
 Done today:
 
