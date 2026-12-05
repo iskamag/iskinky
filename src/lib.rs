@@ -7,6 +7,7 @@ pub mod hip;
 pub mod ikv;
 pub mod json;
 pub mod kv4;
+pub mod kv_native;
 pub mod kvcache_disk;
 pub mod kvrec;
 pub mod logit_dump;

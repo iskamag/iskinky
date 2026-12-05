@@ -723,6 +723,33 @@ impl Engine {
         self.go(e, C_CTRLA, "k_ctrl_apply_f16_b", &a, (E / 32, jobs.len(), ntok), 256);
     }
 
+    /// One attention dispatch over a packed reader group: the contiguous instantiation, or the listed
+    /// one reading the group's page sets from slot 10 (`sel_off` pages in per token). The layer's pool
+    /// and both parity tables are bound by the caller (slots 3, 8, 9).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, base: AttnArgs,
+                        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool) {
+        let Some(maxsplit) = group.iter().map(|t| t.nsplit as usize).max() else { return };
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+                                       ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
+                                       pt_base, pt_stride, tok: [AttnTok::default(); 8] };
+        ba.tok[..group.len()].copy_from_slice(group);
+        let kname = match (use_kv4, listed) {
+            (false, false) => "k_attn_paged_b",
+            (false, true) => "k_attn_paged_listed_b",
+            (true, false) => "k_attn_paged_kv4_b",
+            (true, true) => "k_attn_paged_kv4_listed_b",
+        };
+        if listed {
+            // a listed read addresses `nkeys / KV_BLK` pages of the list; both builders emit whole pages
+            assert!(group.iter().all(|t| t.nkeys as usize % crate::paged::KV_BLK == 0),
+                "a listed read must be a whole number of pages");
+            e.buf(self.page_sets.as_ref().expect("listed read without page sets"), 0, 10);
+        }
+        self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
+        if listed { e.unbind(10); }
+    }
+
     /// One layer of a batched decode step: the single-token layer with a token axis. The arena offsets
     /// are the single-token `Arena` offsets, relative to each stream's slice.
     #[allow(clippy::too_many_arguments)]
@@ -775,7 +802,12 @@ impl Engine {
         self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, d.stride as u32, ntok, 0);
 
-        // ---- paged decode attention, one dispatch over (widest split count, kv groups, streams)
+        // ---- paged decode attention, one dispatch per page-set kind over the tokens that read it.
+        // The host chooses each reader's set (docs/shared-kv.md §4.1): the identity list when the
+        // stream maps its whole range (the contiguous instantiation, no list built), otherwise the
+        // mapped pages, and the Quest selection under `--sparse-topk`. A batch may put one stream in
+        // each dispatch; the arena slice a token reads travels in `AttnTok.slice`, so a dispatch
+        // packs only its own readers.
         let kind = if l.swa { 0 } else { 1 };
         let (n_pages, pt_wrap, pt_base, pt_stride) = {
             let pg = self.paged.borrow();
@@ -790,90 +822,66 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias,
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, ..Default::default()
         };
-        let any_sparse = !l.swa && self.sparse_on() && items.iter().any(|&(seq, pos)| {
-            self.sparse_can_select(seq, pos / crate::paged::KV_BLK + 1)
-        });
-        if any_sparse {
-            let slot_i = self.slot_kind[slot].1;
-            let use_kv4 = self.kv4;
-            let sparse_k = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
-            let dense_k = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
-            let max_pages = self.sparse.borrow().as_ref().unwrap().max_pages;
-            for (b, &(seq, pos)) in items.iter().enumerate() {
-                let total_pages = pos / crate::paged::KV_BLK + 1;
-                let tau = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
-                let parity = pos & 1;
+        let slot_i = self.slot_kind[slot].1 as u32;
+        let use_kv4 = !l.swa && self.kv4;
+        let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
+        let mut listed: Vec<AttnTok> = Vec::with_capacity(ntok);
+        for (b, &(seq, pos)) in items.iter().enumerate() {
+            let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
+            let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let nkeys = pos + 1 - first_pos;
+            let kps = Self::split_kps(nkeys);
+            let mut t = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
+                                  nsplit: nkeys.div_ceil(kps) as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
+                                  sel_off: 0, slice: b as u32 };
+            let total_pages = pos / crate::paged::KV_BLK + 1;
+            // a Quest selection is only taken over a range the table maps whole: its sinks and recent
+            // pages are emitted by logical index, not filtered through the table
+            let mapped = self.maps_range(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK);
+            let set = if !l.swa && mapped && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
+                // the Quest selection scores with this token's query, so bind its arena slice
+                let list_slot = self.page_set_slot(seq, 1, true);
                 e.buf(&d.buf, b * d.stride * 4, 2);
-                e.buf(&self.cs, seq * CS_SEQ * 4, 4);
-                let wrap = {
-                    let pg = self.paged.borrow();
-                    pg.as_ref().unwrap().seqs[seq].full.wrap
-                };
-                if self.sparse_can_select(seq, total_pages) {
-                    let n_sel = self.sparse_select_gpu(e, seq, b, slot_i, total_pages, ar.q, l.q_clip, tau);
-                    let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
-                    self.bind_paged(e, seq, false, parity);
-                    { let st = self.sparse.borrow(); e.buf(&st.as_ref().unwrap().sel_buf, 0, 9); }
-                    let sa = SparseAttnArgs {
-                        pa: PagedAttnArgs {
-                            a: AttnArgs {
-                                pos: pos as u32, nkeys: (n_sel * crate::paged::KV_BLK) as u32,
-                                first_pos: 0, ring: 0, kps: (pps * crate::paged::KV_BLK) as u32,
-                                nsplit: nsp as u32, tau, pad: 0, ..base
-                            },
-                            n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
-                        },
-                        n_sel: n_sel as u32, pps: pps as u32, sel_off: (b * max_pages) as u32, pad0: 0,
-                    };
-                    self.go(e, C_ATTN, sparse_k, &sa, (nsp, NKV, 1), 128);
-                    e.unbind(8);
-                    e.unbind(9);
-                } else {
-                    let nkeys = pos + 1;
-                    let kps = Self::split_kps(nkeys);
-                    let nsp = nkeys.div_ceil(kps);
-                    self.bind_paged(e, seq, false, parity);
-                    let pa = PagedAttnArgs {
-                        a: AttnArgs {
-                            pos: pos as u32, nkeys: nkeys as u32, first_pos: 0, ring: 0,
-                            kps: kps as u32, nsplit: nsp as u32, tau, pad: 0, ..base
-                        },
-                        n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
-                    };
-                    self.go(e, C_ATTN, dense_k, &pa, (nsp, NKV, 1), 128);
-                    e.unbind(8);
+                let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, total_pages, ar.q, l.q_clip, tau, pos & 1);
+                e.buf(&d.buf, 0, 2);
+                let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
+                t.first_pos = 0;
+                t.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
+                t.kps = (pps * crate::paged::KV_BLK) as u32;
+                t.nsplit = nsp as u32;
+                Some(sel_off)
+            } else if mapped {
+                None
+            } else {
+                // the pages that exist: the stream's context does not cover the whole range
+                let slot_ps = self.page_set_slot(seq, kind, true);
+                let set = self.page_set_list(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK, slot_ps);
+                if let Some((_, n_set)) = set {
+                    // the same keys-per-split geometry over the list: `pps` pages per split
+                    let pps = kps.div_ceil(crate::paged::KV_BLK).max(1);
+                    t.nkeys = (n_set as usize * crate::paged::KV_BLK) as u32;
+                    t.kps = (pps * crate::paged::KV_BLK) as u32;
+                    t.nsplit = (n_set as usize).div_ceil(pps) as u32;
                 }
+                set.map(|(sel_off, _)| sel_off)
+            };
+            match set {
+                Some(sel_off) => { t.sel_off = sel_off; listed.push(t); }
+                None => cont.push(t),
             }
-            e.buf(&d.buf, 0, 2);
-            e.buf(&self.cs, 0, 4);
-        } else {
-            let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: self.slot_kind[slot].1 as u32, pt_wrap, pad: 0 },
-                                           ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
-                                           tok: [AttnTok::default(); 8] };
-            let mut maxsplit = 1usize;
-            for (b, &(seq, pos)) in items.iter().enumerate() {
-                let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
-                let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
-                let nkeys = pos + 1 - first_pos;
-                let kps = Self::split_kps(nkeys);
-                let nsplit = nkeys.div_ceil(kps);
-                let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
-                ba.tok[b] = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
-                                      nsplit: nsplit as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32) };
-                maxsplit = maxsplit.max(nsplit);
-            }
-            {
-                let pg = self.paged.borrow();
-                let p = pg.as_ref().expect("paged decode without a pool");
-                e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-                e.buf(&p.tables[0], 0, 8);
-                e.buf(&p.tables[1], 0, 9);
-            }
-            let attn_k = if !l.swa && self.kv4 { "k_attn_paged_kv4_b" } else { "k_attn_paged_b" };
-            self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, ntok), 128);
-            e.unbind(8);
-            e.unbind(9);
         }
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged decode without a pool");
+            e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+            e.buf(&p.tables[0], 0, 8);
+            e.buf(&p.tables[1], 0, 9);
+        }
+        self.attn_batch_group(e, d, &cont, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        self.attn_batch_group(e, d, &listed, true, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        e.unbind(8);
+        e.unbind(9);
 
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;

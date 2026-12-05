@@ -31,7 +31,7 @@ Usage: tools/inkdev.sh <command> [args...]
 Build & invariants:
   gen                         Run hip/gen.py and assert clean git diff on src/kernels.hip
   build                       Build release binary + fp16/kv8 .so kernels (worktree-local target)
-  unit [filter]               Run cargo test --release --lib (CPU-only, no GPU lock)
+  unit [filter]               Run the CPU-only suites: --lib + tests/kv_native_stress (no GPU lock)
 
 GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   harness [iq4|paged|loopcd|attn|all] [--force]
@@ -41,7 +41,7 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
                               Run one of the 5 consolidated GPU suites (paged_core, serve_e2e,
                               specdec_exact, disk_tier_e2e, misc_kernels); pass a subtest filter after --
-  nobs-e2e [--port N]         Fast live nobs agent tool-calling smoke test against serve-paged --kv4
+  nobs-e2e                    Fast live nobs agent tool-calling smoke test against serve-paged --kv4
   check-all                   Full pre-commit gate: gen + build + unit + harness all + gate
 
 Benchmarking & debugging:
@@ -58,6 +58,9 @@ EOF
 
 # Run a command inside the container (or directly if already in it), with optional extra -e VAR=VAL args.
 # Usage: run_in_ink [--gpu] [-e K=V ...] -- <cmd...>
+# A GPU job takes /w/.inkling-gpu.lock here, unless a wrapper already holds it for us: `tools.mi.gpuq
+# run` holds the lock for its whole command and sets MI_LOCK_HELD=1, so taking it again would wait
+# on ourselves. (Any wrapper will do: the variable is what is honoured, not the command's name.)
 run_in_ink() {
   local need_gpu=0
   local envs=(
@@ -75,6 +78,8 @@ run_in_ink() {
     esac
   done
 
+  # the lock is ours only if no wrapper holds it for us
+  if [[ $need_gpu -eq 1 && -n "${MI_LOCK_HELD:-}" ]]; then need_gpu=0; fi
   if [[ $IN_CONTAINER -eq 1 ]]; then
     local kv
     for ((i=0; i<${#envs[@]}; i+=2)); do
@@ -112,7 +117,8 @@ cmd_unit() {
   if [[ -n "$filt" ]]; then
     run_in_ink -- cargo test --release --lib "$filt" -- --nocapture
   else
-    run_in_ink -- cargo test --release --lib
+    # `kv_native_stress` is CPU-only too (the placement algebra over a fake span store)
+    run_in_ink -- cargo test --release --lib --test kv_native_stress
   fi
 }
 
@@ -317,13 +323,9 @@ cmd_clean_gpu() {
 }
 
 cmd_nobs_e2e() {
+  # nobs's `local` provider targets 127.0.0.1:8090; keep the server there so the gate is one command.
   local port=8090
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --port) port="$2"; shift 2 ;;
-      *) echo "unknown nobs-e2e flag: $1" >&2; exit 2 ;;
-    esac
-  done
+  [[ $# -eq 0 ]] || { echo "unknown nobs-e2e flag: $1" >&2; exit 2; }
   command -v nobs >/dev/null 2>&1 || { echo "[nobs-e2e] nobs binary not found on host" >&2; exit 1; }
   local bin="$TARGET_DIR/release/inkling"
   local tmpd; tmpd="$(mktemp -d /tmp/nobs-e2e.XXXXXX)"
@@ -338,7 +340,7 @@ cmd_nobs_e2e() {
   local stats; stats="$(curl -sf "http://127.0.0.1:$port/stats")"
   echo "[nobs-e2e] stats: $stats"
   test -f "$tmpd/fib.py" || { echo "[nobs-e2e] FAIL: fib.py was not created" >&2; exit 1; }
-  python3 -c "import sys, json; s=json.loads(sys.argv[1]); assert s['completed']>=2 and s['cached_prefix_tokens']>0, s; print(f\"[nobs-e2e] PASS: {s['completed']} turns, cached={s['cached_prefix_tokens']}/{s['prompt_tokens']+s['cached_prefix_tokens']} tok\")" "$stats"
+  python3 -c "import sys, json; s=json.loads(sys.argv[1]); assert s['completed']>=2 and s['cached_tokens']>0, s; print(f\"[nobs-e2e] PASS: {s['completed']} turns, cached={s['cached_tokens']}/{s['prompt_tokens']} tok\")" "$stats"
 }
 
 main() {

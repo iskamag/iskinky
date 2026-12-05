@@ -113,6 +113,21 @@ pub struct DiskCacheHeader {
     pub total_bytes: u64,
 }
 
+/// The blob's format as far as its header records it; one predicate ([`crate::engine::KvFormat::check`])
+/// decides compatibility for the whole cache and for each chunk.
+fn disk_blob_format(hdr: &DiskCacheHeader) -> crate::engine::KvFormat {
+    crate::engine::KvFormat {
+        kvb: hdr.kvb as usize,
+        kv4: hdr.is_kv4(),
+        n_full_slots: hdr.n_full_slots as usize,
+        n_swa_slots: if hdr.has_swa() { hdr.n_swa_slots as usize } else { 0 },
+        full_page_bytes: hdr.page_bytes as usize,
+        swa_page_bytes: page_bytes(hdr.kvb as usize),
+        cs_bytes: if hdr.has_cs() { crate::engine::CS_SEQ * 4 } else { 0 },
+        fingerprint: hdr.model_fp,
+    }
+}
+
 impl DiskCacheHeader {
     pub fn has_cs(&self) -> bool { (self.flags & FLAG_HAS_CS) != 0 }
     pub fn has_swa(&self) -> bool { (self.flags & FLAG_HAS_SWA) != 0 }
@@ -638,23 +653,9 @@ pub fn load_stream(
     if hdr.rope_dim != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "cached model is not NoPE (rope_dim != 0)"));
     }
-    if hdr.kvb as usize != eng.kvb || hdr.is_kv4() != eng.kv4 || hdr.page_bytes as usize != eng.kind_page_bytes(1) {
-        let mode_str = |kv4: bool, kvb: usize| if kv4 { "kv4" } else if kvb == 1 { "kv8" } else { "fp16" };
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "KV cache mode mismatch: file has {} ({} B/full page), engine has {} ({} B/full page)",
-                mode_str(hdr.is_kv4(), hdr.kvb as usize), hdr.page_bytes,
-                mode_str(eng.kv4, eng.kvb), eng.kind_page_bytes(1),
-            ),
-        ));
-    }
-    if hdr.n_vocab as usize != eng.n_vocab || hdr.model_fp != eng.model_fingerprint() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "disk KV cache was saved by a different model",
-        ));
-    }
+    disk_blob_format(&hdr)
+        .check(&eng.kv_format())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let n_tokens = hdr.n_tokens as usize;
     if n_tokens >= eng.max_ctx {
         return Err(io::Error::new(
@@ -969,7 +970,7 @@ impl DiskChunkStore {
         eng.tier_leave(0);
         eng.reset_stream(seq);
 
-        let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
+        let (_n_swa_slots, n_full_slots) = eng.paged_slot_counts();
         let pb = eng.kind_page_bytes(1);
         let mut all_toks: Vec<u32> = Vec::new();
         let mut pasted_full_pages = 0usize;
@@ -983,12 +984,12 @@ impl DiskChunkStore {
                     let path = self.chunk_path(name);
                     let (file, _) = open_persistent_read(&path, self.use_direct)?;
                     let hdr = DiskCacheHeader::decode(&read_aligned_section(&file, 0, DISK_ALIGN)?)?;
-                    if hdr.rope_dim != 0 || hdr.kvb as usize != eng.kvb || hdr.is_kv4() != eng.kv4 || hdr.page_bytes as usize != pb || hdr.model_fp != eng.model_fingerprint() {
-                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk incompatible with engine"));
+                    if hdr.rope_dim != 0 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk is not NoPE (rope_dim != 0)"));
                     }
-                    if hdr.n_full_slots as usize != n_full_slots || hdr.n_swa_slots as usize != n_swa_slots {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk slot count mismatch"));
-                    }
+                    disk_blob_format(&hdr)
+                        .check(&eng.kv_format())
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                     let tok_bytes = read_aligned_section(&file, hdr.toks_off, hdr.toks_len as usize)?;
                     let toks: Vec<u32> = tok_bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                     if hash_tokens(&toks) != hdr.toks_hash {

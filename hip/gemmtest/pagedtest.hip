@@ -15,7 +15,12 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <array>
+#include <string>
 
+// One stream feeds every fixture, and a few of the KV8 tolerance checks are marginal on other data:
+// a case that builds a `Fixture` saves `rng` first and restores it after, so it cannot shift the
+// cases that follow.
 static uint rng = 0x12345678u;
 static uint rnd() { rng = rng * 1664525u + 1013904223u; return rng >> 7; }
 static float frnd() { return (float) (rnd() % 2000) / 1000.0f - 1.0f; }
@@ -30,6 +35,21 @@ static uint nsplit_of(uint nk) { return (nk + split_kps(nk) - 1) / split_kps(nk)
 static bool report(const char * what, bool ok) {
     printf("  %-58s %s\n", what, ok ? "ok" : "MISMATCH");
     return ok;
+}
+
+// the first and the worst element two outputs disagree on: what a MISMATCH needs to be diagnosed
+static void diff_at(const std::vector<float> & a, const std::vector<float> & b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t first = SIZE_MAX, cnt = 0;
+    float worst = 0.f, wa = 0.f, wb = 0.f;
+    for (size_t i = 0; i < n; i++) if (a[i] != b[i]) {
+        if (first == SIZE_MAX) first = i;
+        cnt++;
+        if (!(fabsf(a[i] - b[i]) <= worst)) { worst = fabsf(a[i] - b[i]); wa = a[i]; wb = b[i]; }
+    }
+    if (cnt == 0 && a.size() == b.size()) return;
+    printf("      [diff] %zu / %zu differ; first at %zu: %.9g vs %.9g; worst |d| %.3g (%.9g vs %.9g)\n",
+           cnt, n, first, first < n ? a[first] : 0.f, first < n ? b[first] : 0.f, worst, wa, wb);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -227,8 +247,8 @@ static bool test_attn_b(const AttnCase & c) {
     PagedAttnBArgs B{};
     B.pa = F.pa;
     B.ntok = 2; B.tstride = (uint) (ab / 4); B.cs_stride = (uint) (csb / 4); B.pt_base = 0; B.pt_stride = ptn;
-    B.tok[0] = AttnTok{c.pos, c.nkeys, F.pa.a.first_pos, kps0, ns0, 0, 1.0f, 0};
-    B.tok[1] = AttnTok{c.pos, nk1, fp1, kps1, ns1, 0, 1.0f, 0};
+    B.tok[0] = AttnTok{c.pos, c.nkeys, F.pa.a.first_pos, kps0, ns0, 0, 1.0f, 0, 0, 0};
+    B.tok[1] = AttnTok{c.pos, nk1, fp1, kps1, ns1, 0, 1.0f, 0, 0, 1};
     for (int t = 0; t < 2; t++) {
         hipMemcpy((char *) Ad + t * ab, F.A0.data(), ab, hipMemcpyHostToDevice);
         hipMemcpy((char *) CSd + t * csb, F.cs0.data(), csb, hipMemcpyHostToDevice);
@@ -261,6 +281,124 @@ static bool test_attn_b(const AttnCase & c) {
         ok &= report("written K/V row byte-identical to k_attn_paged_d", P == KVref);
     }
     hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PGD); hipFree(PTd); hipFree(CTRd); hipFree(ba_dev); hipFree(pa_dev);
+    return ok;
+}
+
+// ------------------------------------------------------------------------------------------------
+// batched decode attention over a listed page set: the listed batch kernel against the per-token
+// listed instantiation with the same list and split geometry, for fp16/KV8 rows and for WHT-KV4
+// pages. Two tokens read two different lists at different offsets of one pool buffer, so `sel_off`
+// and the packed `slice` are both exercised; token 1 asks for a shorter history and has fewer splits.
+static bool test_attn_b_listed(const AttnCase & c, bool kv4) {
+    printf("batched listed decode attention (%s, pos=%u, 2 tokens, 2 lists)\n", kv4 ? "WHT-KV4" : "fp16/kv8", c.pos);
+    const uint rng_save = rng;
+    Fixture F(c);
+    rng = rng_save;                                  // this test's fixture must not shift the later ones'
+    const size_t ab = F.A0.size() * 4, pbb = F.PB.size() * 4, csb = F.cs0.size() * 4;
+    const uint ptn = (uint) F.pt.size();
+    // page-aligned first key of each token: the list is the identity over that token's range
+    const uint fp0 = ((c.pos + 1 - c.nkeys) / 32) * 32, fp1 = (c.pos * 3 / 4 / 32) * 32;
+    const uint n0 = c.pos / 32 + 1 - fp0 / 32, n1 = c.pos / 32 + 1 - fp1 / 32;
+    const uint nk0 = n0 * 32, nk1 = n1 * 32;
+    const uint kps0 = split_kps(nk0), ns0 = nsplit_of(nk0), kps1 = split_kps(nk1), ns1 = nsplit_of(nk1);
+    if (n1 > n0 || ns1 > ns0) { printf("  fixture does not fit\n"); return false; }
+    const uint stride = n0 + 1;                      // token 1's list starts past token 0's
+    std::vector<uint> lists((size_t) stride * 2, 0);
+    for (uint i = 0; i < n0; i++) lists[i] = fp0 / 32 + i;
+    for (uint i = 0; i < n1; i++) lists[stride + i] = fp1 / 32 + i;
+
+    // the pool: the fixture's fp16 rows, or random packed WHT-KV4 blocks with sane in-row scales.
+    // A local stream: the fill must not shift the shared `rng` any more than the fixture did.
+    uint lrng = 0x9e3779b9u;
+    auto lrand = [&lrng]() { lrng = lrng * 1664525u + 1013904223u; return lrng >> 7; };
+    std::vector<uchar> pool0;
+    if (kv4) {
+        const size_t blocks = (size_t) F.n_pages * 2 * NKV;
+        pool0.assign(blocks * KV4_BLK_BYTES, 0);
+        for (size_t blk = 0; blk < blocks; blk++) {
+            uchar * p = pool0.data() + blk * KV4_BLK_BYTES;
+            for (uint i = 0; i < KV4_BLK_WORDS_B; i++) p[i] = (uchar) (lrand() & 0xFFu);
+            float * sc = (float *) (p + KV4_BLK_WORDS_B);
+            for (uint r = 0; r < 32; r++) sc[r] = 0.02f + 0.03f * fabsf((float) (lrand() % 2000) / 1000.0f - 1.0f);
+        }
+    } else {
+        const uchar * p = reinterpret_cast<const uchar *>(F.paged.data());
+        pool0.assign(p, p + F.paged.size() * sizeof(kv_t));
+    }
+    const size_t pb = pool0.size();
+
+    void * PBd = dev_alloc(pbb), * KVd = dev_alloc(pb), * CSd = dev_alloc(csb * 2), * Ad = dev_alloc(ab * 2);
+    void * PTd = dev_alloc(ptn * 4 * 2), * CTRd = dev_alloc(4096 * 4), * ba_dev = dev_alloc(sizeof(PagedAttnBArgs));
+    void * pa_dev = dev_alloc(sizeof(PagedAttnArgs)), * SELd = dev_alloc(stride * 2 * 4), * sp_dev = dev_alloc(sizeof(SparseAttnArgs));
+    hipMemcpy(PBd, F.PB.data(), pbb, hipMemcpyHostToDevice);
+    hipMemcpy(PTd, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
+    hipMemcpy((char *) PTd + ptn * 4, F.pt.data(), ptn * 4, hipMemcpyHostToDevice);
+    hipMemcpy(SELd, lists.data(), lists.size() * 4, hipMemcpyHostToDevice);
+    hipFunction_t fd = fn(kv4 ? (const void *) k_attn_paged_kv4_sparse_d : (const void *) k_attn_paged_sparse_d);
+    hipFunction_t fb = fn(kv4 ? (const void *) k_attn_paged_kv4_listed_b : (const void *) k_attn_paged_listed_b);
+    void * zero = nullptr;
+    const uint nk[2] = {nk0, nk1}, fp[2] = {fp0, fp1}, kps[2] = {kps0, kps1}, ns[2] = {ns0, ns1}, nset[2] = {n0, n1};
+
+    // ---- reference: one listed single-token dispatch per token, same list and geometry
+    std::vector<float> Aref[2], CSref[2];
+    std::vector<uchar> KVref;
+    for (int t = 0; t < 2; t++) {
+        SparseAttnArgs sa{};
+        sa.pa = F.pa;
+        sa.pa.a.nkeys = nk[t]; sa.pa.a.first_pos = fp[t]; sa.pa.a.kps = kps[t]; sa.pa.a.nsplit = ns[t];
+        sa.n_sel = nset[t]; sa.pps = kps[t] / 32; sa.sel_off = (uint) t * stride; sa.pad0 = 0;
+        hipMemcpy(Ad, F.A0.data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
+        hipMemcpy(CSd, F.cs0.data(), csb, hipMemcpyHostToDevice);
+        hipMemcpy(sp_dev, &sa, sizeof(sa), hipMemcpyHostToDevice);
+        hipMemset(CTRd, 0, 4096 * 4);
+        void * a9[10] = {&zero, &PBd, &Ad, &KVd, &CSd, &sp_dev, &zero, &CTRd, &PTd, &SELd};
+        hipModuleLaunchKernel(fd, ns[t], NKV, 1, 128, 1, 1, 0, nullptr, a9, nullptr);
+        if (hipDeviceSynchronize()) { printf("  reference kernel error\n"); return false; }
+        Aref[t].assign(F.A0.size(), 0.0f);
+        CSref[t].assign(F.cs0.size(), 0.0f);
+        KVref.assign(pb, 0);
+        hipMemcpy(Aref[t].data(), Ad, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CSref[t].data(), CSd, csb, hipMemcpyDeviceToHost);
+        hipMemcpy(KVref.data(), KVd, pb, hipMemcpyDeviceToHost);
+    }
+
+    // ---- batched: one listed dispatch, two packed readers, each at its own list offset
+    PagedAttnBArgs B{};
+    B.pa = F.pa;
+    B.ntok = 2; B.tstride = (uint) (ab / 4); B.cs_stride = (uint) (csb / 4); B.pt_base = 0; B.pt_stride = ptn;
+    for (int t = 0; t < 2; t++) {
+        B.tok[t] = AttnTok{c.pos, nk[t], fp[t], kps[t], ns[t], 0, 1.0f, 0, (uint) t * stride, (uint) t};
+        hipMemcpy((char *) Ad + t * ab, F.A0.data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy((char *) CSd + t * csb, F.cs0.data(), csb, hipMemcpyHostToDevice);
+    }
+    hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
+    hipMemcpy(ba_dev, &B, sizeof(B), hipMemcpyHostToDevice);
+    hipMemset(CTRd, 0, 4096 * 4);
+    void * a10[11] = {&zero, &PBd, &Ad, &KVd, &CSd, &ba_dev, &zero, &CTRd, &PTd, &PTd, &SELd};
+    hipModuleLaunchKernel(fb, ns0, NKV, 2, 128, 1, 1, 0, nullptr, a10, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) { printf("  kernel error: %s\n", hipGetErrorString(hipGetLastError())); return false; }
+
+    bool ok = true;
+    for (int t = 0; t < 2; t++) {
+        std::vector<float> A(F.A0.size());
+        std::vector<float> CS(F.cs0.size());
+        hipMemcpy(A.data(), (char *) Ad + t * ab, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CS.data(), (char *) CSd + t * csb, csb, hipMemcpyDeviceToHost);
+        ok &= report(t == 0 ? "token 0: listed batch attention + combine bit-identical" : "token 1 (fewer splits): listed batch attention + combine bit-identical",
+                     memcmp(A.data() + F.out_off, Aref[t].data() + F.out_off, NH * HD * 4) == 0);
+        ok &= report(t == 0 ? "token 0: listed split partials bit-identical" : "token 1: listed split partials bit-identical",
+                     memcmp(A.data() + F.part_off, Aref[t].data() + F.part_off, (size_t) NH * ns[t] * (HD + 2) * 4) == 0);
+        ok &= report(t == 0 ? "token 0: listed conv state bit-identical" : "token 1: listed conv state bit-identical",
+                     memcmp(CS.data(), CSref[t].data(), csb) == 0);
+    }
+    {
+        std::vector<uchar> P(pb);
+        hipMemcpy(P.data(), KVd, pb, hipMemcpyDeviceToHost);
+        ok &= report("written rows byte-identical to the per-token listed read", P == KVref);
+    }
+    hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PTd); hipFree(CTRd);
+    hipFree(ba_dev); hipFree(pa_dev); hipFree(SELd); hipFree(sp_dev);
     return ok;
 }
 
@@ -1159,7 +1297,7 @@ static bool test_verify_gqa() {
                 uint nk = pos + 1 - fp;
                 uint kps = c.kps_override;
                 uint nsp = (nk + kps - 1) / kps;
-                ba.tok[b] = AttnTok{pos, nk, fp, kps, nsp, 0, c.is_swa ? 1.0f : (1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f))), (1u << 8)};
+                ba.tok[b] = AttnTok{pos, nk, fp, kps, nsp, 0, c.is_swa ? 1.0f : (1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f))), (1u << 8), 0, b};
                 if (nsp > maxsplit) maxsplit = nsp;
             }
             void * ba_d = dev_alloc(sizeof ba);
@@ -1264,7 +1402,7 @@ static bool test_verify_gqa() {
                 uint nk = pos + 1;
                 uint kps = c.kps_override;
                 uint nsp = (nk + kps - 1) / kps;
-                ba.tok[b] = AttnTok{pos, nk, 0, kps, nsp, 0, 1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f)), (1u << 8)};
+                ba.tok[b] = AttnTok{pos, nk, 0, kps, nsp, 0, 1.0f + 0.1f * logf(max(1.0f, float(pos + 1) / 128.0f)), (1u << 8), 0, b};
                 if (nsp > maxsplit) maxsplit = nsp;
             }
             void * ba_d = dev_alloc(sizeof ba);
@@ -1319,6 +1457,381 @@ static bool test_verify_gqa() {
     return ok;
 }
 
+// ------------------------------------------------------------------------------------------------
+// The one prefill tile (src/hip_attn.hip k_attn_b_tile_t): every entry point and row source over the
+// same rows, both query-tile widths, and the two page-set kinds.
+//   * QT=16 vs QT=8, packed vs single, dense vs paged, KV4 vs KV4: bit for bit on the contiguous range;
+//   * a listed read of the identity page list == the contiguous range: bit for bit, also with a
+//     sliding window and a key floor (the list bounds are two binary searches; this pins them to the
+//     contiguous bounds);
+//   * a listed read of a partial page set (pages 1 and 3 absent) == a double-precision reference of
+//     the same bytes (window, floor, relative bias), single-stream and packed (a contiguous segment
+//     beside a listed one);
+//   * KV4 == the reference through the dequantised nibbles, the inverse transform and the gate.
+struct TileFx {
+    uint T = 40, p0 = 96, n_pages = 8;      // 256 positions: the queries end at 136, partial fit below
+    size_t qp_off = 0, rp_off, sink_off, gate_off, out_off, a_floats;
+    std::vector<float> A, PB;
+    std::vector<kv_t> pool;                 // fp16 / KV8 rows: [page][which][g][off][HD]
+    std::vector<uchar> kv4;                 // WHT-KV4 blocks: [page][which][g] -> 2176 B
+    std::vector<uint> pt, scale_code;       // pt: [seq][page] -> pid; scale_code: KV8 row scale codes
+    TileFx() {
+        const size_t NH2 = NH * HD;
+        // the gate is per token (the epilogue indexes it [tt][head][dim]); the sink is per token and head
+        rp_off = qp_off + T * NH2; sink_off = rp_off + T * NH * NREL; gate_off = sink_off + T * NH; out_off = gate_off + T * NH2;
+        a_floats = out_off + T * NH2;
+        A.assign(a_floats, 0.f);
+        for (size_t i = 0; i < T * NH * NREL; i++) A[rp_off + i] = 0.5f * frnd();
+        for (size_t i = 0; i < T * NH; i++) A[sink_off + i] = 0.25f * frnd();
+        for (size_t i = 0; i < T * NH2; i++) A[gate_off + i] = frnd();
+        // the prepared query rows are fp32 (the prefill kvprep writes fp32; the tile converts to fp16 pairs)
+        for (size_t i = 0; i < T * NH2; i++) A[qp_off + i] = 0.3f * frnd();
+        PB.assign(EXT * NREL, 0.f);
+        for (auto & v : PB) v = 0.2f * frnd();
+        const uint n_pos = n_pages * KV_PAGE;
+        pool.assign((size_t) n_pages * 2 * NKV * KV_PAGE * HD, (kv_t) 0);
+        kv4.assign((size_t) n_pages * 2 * NKV * KV4_BLK_BYTES, 0);
+        scale_code.assign((size_t) n_pos * 2 * NKV, 0);
+        for (uint pos = 0; pos < n_pos; pos++) for (uint w = 0; w < 2; w++) for (uint g = 0; g < NKV; g++) {
+            kv_t * row = pool.data() + ((size_t) (pos / KV_PAGE) * 2 * NKV + w * NKV + g) * (KV_PAGE * HD) + (size_t) (pos % KV_PAGE) * HD;
+            uchar * blk = kv4.data() + ((size_t) (pos / KV_PAGE) * 2 * NKV + w * NKV + g) * KV4_BLK_BYTES;
+            const uint c = rnd() % 256u;
+            scale_code[(pos * 2 + w) * NKV + g] = c;
+            uint * words = (uint *) (blk + (pos % KV_PAGE) * 64u);
+            for (uint d = 0; d < HD; d++) {
+                const float x = 1.5f * frnd();
+                int code = (int) (x * 60.f);
+                code = std::max(-120, std::min(120, code));
+#ifdef KV8
+                row[d] = (kv_t) code;
+#else
+                row[d] = (kv_t) (h16) x;
+#endif
+                const uint nib = rnd() % 16u;
+                if (d & 1u) words[d / 8] |= nib << 4; else words[d / 8] |= nib;
+            }
+#ifdef KV8
+            set_row_scale(row, c);           // the scale bits overwrite the low bit of codes 0..7, as the engine writes them
+#endif
+            ((float *) (blk + KV4_BLK_WORDS_B))[pos % KV_PAGE] = 0.25f + 0.5f * fabs(frnd());
+        }
+        pt.assign(2 * n_pages, 0);
+        for (uint p = 0; p < n_pages; p++) { pt[p] = p; pt[n_pages + p] = p; }
+    }
+    const kv_t * row(uint pos, uint w, uint g) const {
+        return pool.data() + ((size_t) (pos / KV_PAGE) * 2 * NKV + w * NKV + g) * (KV_PAGE * HD) + (size_t) (pos % KV_PAGE) * HD;
+    }
+    // the value the tile's stage produces for dim `d` (fp16 after the row's conversion)
+    double val(uint pos, uint w, uint g, uint d) const {
+#ifdef KV8
+        return (double) (h16) ((float) (int8_t) row(pos, w, g)[d] * host_kv_scale(scale_code[(pos * 2 + w) * NKV + g]));
+#else
+        return (double) row(pos, w, g)[d];
+#endif
+    }
+    double val4(uint pos, uint w, uint g, uint d) const {
+        const uchar * blk = kv4.data() + ((size_t) (pos / KV_PAGE) * 2 * NKV + w * NKV + g) * KV4_BLK_BYTES;
+        const uint word = ((const uint *) (blk + (pos % KV_PAGE) * 64u))[d / 8];
+        const float sc = ((const float *) (blk + KV4_BLK_WORDS_B))[pos % KV_PAGE];
+        return (double) (h16) ((float(int((word >> ((d & 7u) * 4)) & 0xFu)) - 7.5f) * sc);
+    }
+};
+
+// attention of the fixture's rows over a key set (`sel` empty: the contiguous range), o/l or the
+// inverse-transformed o/l for KV4; out[T][NH][HD]
+static std::vector<double> tile_reference(const TileFx & f, bool kv4, const std::vector<uint> & sel, uint window, uint min_kpos) {
+    const size_t NH2 = NH * HD;
+    std::vector<double> out((size_t) f.T * NH2, 0.0);
+    for (uint tt = 0; tt < f.T; tt++) {
+        const uint qpos = f.p0 + tt;
+        for (uint H = 0; H < NH; H++) {
+            const uint g = H / 3;
+            std::vector<double> s;
+            std::vector<uint> ks;
+            double m = 0.0;                   // the zero-logit sink
+            auto add = [&](uint pos) {
+                if (pos > qpos || pos < min_kpos || (window && qpos - pos >= window)) return;
+                double acc = 0.0;
+                for (uint d = 0; d < HD; d++) acc += (double) (h16) f.A[f.qp_off + (size_t) tt * NH2 + H * HD + d] * (kv4 ? f.val4(pos, 0, g, d) : f.val(pos, 0, g, d));
+                const uint dist = qpos - pos;
+                if (dist < EXT) for (uint r = 0; r < NREL; r++) acc += (double) f.A[f.rp_off + (size_t) tt * NH * NREL + H * NREL + r] * f.PB[dist * NREL + r];
+                acc -= f.A[f.sink_off + (size_t) tt * NH + H];
+                s.push_back(acc); ks.push_back(pos);
+                m = std::max(m, acc);
+            };
+            if (sel.empty()) { for (uint pos = 0; pos <= qpos; pos++) add(pos); }
+            else for (uint pg : sel) { if (pg >= f.n_pages) continue; for (uint off = 0; off < KV_PAGE; off++) add(pg * KV_PAGE + off); }
+            double l = exp(-m);
+            double o[HD];
+            for (uint d = 0; d < HD; d++) o[d] = 0.0;
+            for (size_t i = 0; i < s.size(); i++) {
+                const double p = exp(s[i] - m);
+                l += p;
+                for (uint d = 0; d < HD; d++) o[d] += p * (kv4 ? f.val4(ks[i], 1, g, d) : f.val(ks[i], 1, g, d));
+            }
+            for (uint d = 0; d < HD; d++) o[d] /= l;
+            if (kv4) {
+                // the normalized Walsh-Hadamard transform (butterflies, then 1/sqrt(128)) and the Rademacher sign
+                for (uint len = 1; len < HD; len <<= 1) for (uint i = 0; i < HD; i += 2 * len) for (uint j = 0; j < len; j++) {
+                    const double a = o[i + j], b = o[i + len + j];
+                    o[i + j] = a + b; o[i + len + j] = a - b;
+                }
+                for (uint d = 0; d < HD; d++) o[d] = o[d] * (1.0 / std::sqrt((double) HD)) * kv4_rademacher_sign(0, g, d);
+            }
+            for (uint d = 0; d < HD; d++) out[(size_t) tt * NH2 + H * HD + d] = o[d];
+        }
+    }
+    return out;
+}
+
+// the worst element of every eighth token: where a reference comparison breaks
+static void compare_debug(const TileFx & f, const std::vector<float> & got, const std::vector<double> & ref) {
+    for (uint tt = 0; tt < f.T; tt += 8) {
+        double worst = 0.0; uint wd = 0, wH = 0;
+        for (uint H = 0; H < NH; H++) for (uint d = 0; d < HD; d++) {
+            const size_t i = (size_t) tt * NH * HD + H * HD + d;
+            const float expect = (float) ref[i] * (1.0f / (1.0f + expf(-f.A[f.gate_off + i])));
+            const double df = fabs((double) expect - got[i]);
+            if (!(df <= worst)) { worst = df; wd = d; wH = H; }
+        }
+        const size_t i = (size_t) tt * NH * HD + wH * HD + wd;
+        printf("      [debug] tt=%u qpos=%u: worst |ref - kernel| = %.3g at H=%u d=%u: ref o/l = %.4g, kernel = %.4g\n",
+               tt, f.p0 + tt, worst, wH, wd, ref[i], got[i]);
+    }
+}
+
+static double compare_ref(const TileFx & f, const std::vector<float> & got, const std::vector<double> & ref) {
+    double worst = 0.0;
+    for (uint tt = 0; tt < f.T; tt++) for (uint H = 0; H < NH; H++) for (uint d = 0; d < HD; d++) {
+        const size_t i = (size_t) tt * NH * HD + H * HD + d;
+        const float expect = (float) ref[i] * (1.0f / (1.0f + expf(-f.A[f.gate_off + (size_t) tt * NH * HD + H * HD + d])));
+        worst = std::max(worst, (double) fabs(expect - got[i]));
+    }
+    return worst;
+}
+
+static bool test_prefill_tile() {
+    printf("prefill tile: QT16/QT8, packed/single, dense/paged, KV4, contiguous/listed page sets\n");
+    TileFx f;
+    const size_t NH2 = NH * HD;
+    void * zero = nullptr;
+    void * PBd = dev_alloc(f.PB.size() * 4), * Ad = dev_alloc(f.a_floats * 4), * POOLd = dev_alloc(f.pool.size() * sizeof(kv_t));
+    void * KV4d = dev_alloc(f.kv4.size()), * PTd = dev_alloc(f.pt.size() * 4), * SELd = dev_alloc(1024 * 4), * METAd = dev_alloc(4096 * 4);
+    void * args = dev_alloc(sizeof(PagedBAttnArgs)), * pargs = dev_alloc(sizeof(PackedBAttnArgs));
+    hipMemcpy(PBd, f.PB.data(), f.PB.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(POOLd, f.pool.data(), f.pool.size() * sizeof(kv_t), hipMemcpyHostToDevice);
+    hipMemcpy(KV4d, f.kv4.data(), f.kv4.size(), hipMemcpyHostToDevice);
+    hipMemcpy(PTd, f.pt.data(), f.pt.size() * 4, hipMemcpyHostToDevice);
+    std::vector<uint> sel_buf(1024, 0);
+    auto upload_sel = [&](const std::vector<uint> & pages, uint at) {
+        for (size_t i = 0; i < pages.size(); i++) sel_buf[at + i] = pages[i];
+        hipMemcpy(SELd, sel_buf.data(), sel_buf.size() * 4, hipMemcpyHostToDevice);
+    };
+    auto reset_a = [&]() { hipMemcpy(Ad, f.A.data(), f.a_floats * 4, hipMemcpyHostToDevice); };
+    auto read_out = [&]() { std::vector<float> a(f.a_floats); hipMemcpy(a.data(), Ad, f.a_floats * 4, hipMemcpyDeviceToHost); return std::vector<float>(a.begin() + f.out_off, a.begin() + f.out_off + f.T * NH2); };
+    // single-stream launch over stream `seq`'s table stripe; `listed` reads sel_buf[sel_off ..] of nkeys keys
+    // `t0`: the segment's slice of the arena (its tokens' q / rp / sink / gate rows start there)
+    auto single = [&](bool kv4, uint qt, bool listed, uint window, uint min_kpos, uint sel_off, uint nkeys, uint seq, uint t0 = 0, uint p0 = UINT32_MAX) {
+        AttnBArgs ba{};
+        if (p0 == UINT32_MAX) p0 = f.p0;
+        ba.T = f.T; ba.p0 = p0; ba.window = window;
+        ba.qp_off = (uint) (f.qp_off + (size_t) t0 * NH2); ba.rp_off = (uint) (f.rp_off + (size_t) t0 * NH * NREL);
+        ba.sink_off = (uint) (f.sink_off + (size_t) t0 * NH); ba.gate_off = (uint) (f.gate_off + (size_t) t0 * NH2);
+        ba.out_off = (uint) f.out_off; ba.relbias_w = 0; ba.kpos0 = 0;
+        PagedBAttnArgs pa{};
+        pa.a = ba; pa.n_pages = f.n_pages; pa.slot = 0; pa.pt_wrap = 0; pa.min_kpos = min_kpos; pa.sel_off = sel_off; pa.nkeys = nkeys;
+        hipMemcpy(args, &pa, sizeof pa, hipMemcpyHostToDevice);
+        void * pt = (char *) PTd + (size_t) seq * f.n_pages * 4;
+        void * pool = kv4 ? KV4d : POOLd;
+        void * a[9] = {&zero, &PBd, &Ad, &pool, &zero, &args, &zero, &SELd, &pt};
+        const void * sym = kv4 ? (qt == 16 ? (const void *) k_attn_b_kv4_16 : (const void *) k_attn_b_kv4)
+                               : (qt == 16 ? (const void *) k_attn_b_paged16 : (const void *) k_attn_b_paged);
+        reset_a();
+        hipModuleLaunchKernel(fn(sym), (f.T + qt - 1) / qt, NKV, 1, qt == 16 ? 256u : 128u, 1, 1, 0, nullptr, a, nullptr);
+        if (hipDeviceSynchronize() || hipGetLastError()) printf("  single launch error: %s\n", hipGetErrorString(hipGetLastError()));
+        return read_out();
+    };
+    // dense rings (k_attn_b / k_attn_b_16): the same rows in a position ring of `cap` positions
+    auto dense = [&](uint qt) {
+        const uint cap = f.n_pages * KV_PAGE;
+        std::vector<kv_t> ring(2 * (size_t) NKV * cap * HD);
+        for (uint pos = 0; pos < f.p0 + f.T; pos++) for (uint g = 0; g < NKV; g++) for (uint d = 0; d < HD; d++) {
+            ring[(size_t) g * cap * HD + (size_t) pos * HD + d] = f.row(pos, 0, g)[d];
+            ring[(size_t) NKV * cap * HD + (size_t) g * cap * HD + (size_t) pos * HD + d] = f.row(pos, 1, g)[d];
+        }
+        void * Dd = dev_alloc(ring.size() * sizeof(kv_t));
+        hipMemcpy(Dd, ring.data(), ring.size() * sizeof(kv_t), hipMemcpyHostToDevice);
+        AttnBArgs ba{};
+        ba.T = f.T; ba.p0 = f.p0; ba.window = 0; ba.cap = cap; ba.k_base = 0; ba.v_base = NKV * cap * HD;
+        ba.qp_off = (uint) f.qp_off; ba.rp_off = (uint) f.rp_off; ba.sink_off = (uint) f.sink_off; ba.gate_off = (uint) f.gate_off;
+        ba.out_off = (uint) f.out_off; ba.relbias_w = 0; ba.kpos0 = 0;
+        hipMemcpy(args, &ba, sizeof ba, hipMemcpyHostToDevice);
+        void * a[6] = {&zero, &PBd, &Ad, &Dd, &zero, &args};
+        reset_a();
+        hipModuleLaunchKernel(fn(qt == 16 ? (const void *) k_attn_b_16 : (const void *) k_attn_b), (f.T + qt - 1) / qt, NKV, 1, qt == 16 ? 256u : 128u, 1, 1, 0, nullptr, a, nullptr);
+        if (hipDeviceSynchronize() || hipGetLastError()) printf("  dense launch error: %s\n", hipGetErrorString(hipGetLastError()));
+        auto out = read_out();
+        hipFree(Dd);
+        return out;
+    };
+    // packed launch over segments {seq, t0, p0, len, sel_off, nkeys, min_kpos}; each segment's tiles
+    // get their list offset, key count and floor from META, as the engine passes them
+    struct Seg { uint seq, p0, len, sel_off, nkeys, min_kpos; };
+    std::vector<uint> meta;
+    auto packed = [&](bool kv4, uint qt, uint window, const std::vector<Seg> & segs) {
+        meta.clear();
+        std::vector<uint> t0(segs.size(), 0);
+        uint acc = 0;
+        for (size_t i = 0; i < segs.size(); i++) { t0[i] = acc; acc += segs[i].len; }
+        std::vector<std::array<uint, 6>> tiles;   // seq, t0, pfirst, nq, sel_off, nkeys
+        for (size_t i = 0; i < segs.size(); i++) for (uint q = 0; q < segs[i].len; q += qt)
+            tiles.push_back({segs[i].seq, t0[i] + q, segs[i].p0 + q, std::min(qt, segs[i].len - q), segs[i].sel_off, segs[i].nkeys});
+        const uint qtiles_off = (uint) meta.size();
+        for (auto & t : tiles) for (uint k = 0; k < 4; k++) meta.push_back(t[k]);
+        const uint seloff_off = (uint) meta.size();
+        for (auto & t : tiles) meta.push_back(t[4]);
+        const uint nkeys_off = (uint) meta.size();
+        for (auto & t : tiles) meta.push_back(t[5]);
+        const uint klo_off = (uint) meta.size();
+        for (auto & t : tiles) meta.push_back(segs[0].min_kpos);   // one floor for all segments in these tests
+        hipMemcpy(METAd, meta.data(), meta.size() * 4, hipMemcpyHostToDevice);
+        AttnBArgs ba{};
+        ba.T = acc; ba.window = window; ba.qp_off = (uint) f.qp_off; ba.rp_off = (uint) f.rp_off; ba.sink_off = (uint) f.sink_off;
+        ba.gate_off = (uint) f.gate_off; ba.out_off = (uint) f.out_off; ba.relbias_w = 0; ba.kpos0 = 0;
+        PackedBAttnArgs pa{};
+        pa.a = ba; pa.n_pages = f.n_pages; pa.slot = 0; pa.pt_wrap = 0; pa.pad0 = window ? klo_off : 0;
+        pa.pt_base = 0; pa.pt_stride = f.n_pages; pa.qtiles_off = qtiles_off; pa.sel_off0 = seloff_off; pa.nkeys0 = nkeys_off;
+        hipMemcpy(pargs, &pa, sizeof pa, hipMemcpyHostToDevice);
+        void * pool = kv4 ? KV4d : POOLd;
+        void * a[10] = {&zero, &PBd, &Ad, &pool, &zero, &pargs, &zero, &SELd, &PTd, &METAd};
+        const void * sym = kv4 ? (qt == 16 ? (const void *) k_attn_b_kv4_packed16 : (const void *) k_attn_b_kv4_packed)
+                               : (qt == 16 ? (const void *) k_attn_b_packed16 : (const void *) k_attn_b_packed);
+        reset_a();
+        hipModuleLaunchKernel(fn(sym), (uint) tiles.size(), NKV, 1, qt == 16 ? 256u : 128u, 1, 1, 0, nullptr, a, nullptr);
+        if (hipDeviceSynchronize() || hipGetLastError()) printf("  packed launch error: %s\n", hipGetErrorString(hipGetLastError()));
+        return read_out();
+    };
+    auto cmp = [&](const std::vector<float> & a, const std::vector<float> & b) {
+        const bool eq = a.size() == b.size() && memcmp(a.data(), b.data(), a.size() * 4) == 0;
+        if (!eq) diff_at(a, b);
+        return eq;
+    };
+    auto same = [&](const std::string & what, const std::vector<float> & a, const std::vector<float> & b) { return report(what.c_str(), cmp(a, b)); };
+    // rows [t0, t0 + nt) of an output
+    auto rows = [&](const std::vector<float> & v, uint t0, uint nt) {
+        return std::vector<float>(v.begin() + (size_t) t0 * NH2, v.begin() + (size_t) (t0 + nt) * NH2);
+    };
+
+    bool ok = true;
+    const uint last_page = (f.p0 + f.T - 1) / KV_PAGE;               // 4
+    std::vector<uint> identity;                                       // 0..=4
+    for (uint p = 0; p <= last_page; p++) identity.push_back(p);
+    const uint id_keys = identity.size() * KV_PAGE;
+    upload_sel(identity, 0);
+    std::vector<uint> partial;                                        // the identity list minus pages 1 and 3
+    for (uint p = 0; p <= last_page; p++) if (p != 1 && p != 3) partial.push_back(p);
+    upload_sel(partial, 256);
+    const uint partial_off = 256, partial_keys = partial.size() * KV_PAGE;
+
+    // ---- the contiguous range: every entry point is the same tile
+    for (int kv4i = 0; kv4i < 2; kv4i++) {
+        const bool kv4 = kv4i != 0;
+        const char * n = kv4 ? "KV4" : "paged";
+        const auto o8 = single(kv4, 8, false, 0, 0, 0, 0, 0), o16 = single(kv4, 16, false, 0, 0, 0, 0, 0);
+        ok &= same(n + std::string(": QT16 tile == QT8 tile"), o16, o8);
+        const auto p8 = packed(kv4, 8, 0, {{0, f.p0, f.T, 0, 0, 0}}), p16 = packed(kv4, 16, 0, {{0, f.p0, f.T, 0, 0, 0}});
+        ok &= same(n + std::string(": packed == single (QT8)"), p8, o8);
+        ok &= same(n + std::string(": packed16 == single (QT16)"), p16, o16);
+        // two segments, one per stream slot, each equal to its single-stream run
+        std::vector<Seg> two = {{0, f.p0, 24, 0, 0, 0}, {1, f.p0 + 8, 16, 0, 0, 0}};
+        const auto ptwo = packed(kv4, 8, 0, two);
+        const auto s0 = single(kv4, 8, false, 0, 0, 0, 0, 0), s1 = single(kv4, 8, false, 0, 0, 0, 0, 1, 24, f.p0 + 8);
+        bool eq = cmp(rows(ptwo, 0, 24), rows(s0, 0, 24)) && cmp(rows(ptwo, 24, 16), rows(s1, 0, 16));
+        ok &= report((n + std::string(": two packed segments == their single-stream runs")).c_str(), eq);
+
+        // ---- the identity page list is the contiguous range, window and floor included
+        const auto l8 = single(kv4, 8, true, 0, 0, 0, id_keys, 0), l16 = single(kv4, 16, true, 0, 0, 0, id_keys, 0);
+        ok &= same(n + std::string(": listed identity == contiguous (QT8)"), l8, o8);
+        ok &= same(n + std::string(": listed identity == contiguous (QT16)"), l16, o16);
+        const auto pl = packed(kv4, 8, 0, {{0, f.p0, f.T, 0, id_keys, 0}}), pl16 = packed(kv4, 16, 0, {{0, f.p0, f.T, 0, id_keys, 0}});
+        ok &= same(n + std::string(": listed identity, packed == contiguous (QT8)"), pl, o8);
+        ok &= same(n + std::string(": listed identity, packed == contiguous (QT16)"), pl16, o16);
+        // QT=16 is bit-exact to QT=8 only while kstart_w == 0 (window >= p0 + T); with a shorter window
+        // the tile's rows start their key range at different points, so only the listed/contiguous
+        // equivalence is asserted per width (the engine never launches QT16 for such a chunk)
+        for (uint win : {64u, 100u, 1024u}) {
+            const auto c8 = single(kv4, 8, false, win, 0, 0, 0, 0), c16 = single(kv4, 16, false, win, 0, 0, 0, 0);
+            const auto w8 = single(kv4, 8, true, win, 0, 0, id_keys, 0), w16 = single(kv4, 16, true, win, 0, 0, id_keys, 0);
+            if (win >= f.p0 + f.T) ok &= same(n + std::string(": window ") + std::to_string(win) + ": QT16 == QT8", c16, c8);
+            ok &= same(n + std::string(": window ") + std::to_string(win) + ": listed identity == contiguous (QT8)", w8, c8);
+            ok &= same(n + std::string(": window ") + std::to_string(win) + ": listed identity == contiguous (QT16)", w16, c16);
+        }
+        {
+            const auto c = single(kv4, 8, false, 0, 65, 0, 0, 0), c16 = single(kv4, 16, false, 0, 65, 0, 0, 0);
+            const auto w8 = single(kv4, 8, true, 0, 65, 0, id_keys, 0), w16 = single(kv4, 16, true, 0, 65, 0, id_keys, 0);
+            // a floor of 65 falls inside page 2 for the list (key 65 is the first) and is the first key for the range
+            ok &= same(n + std::string(": key floor 64/65: QT16 == QT8"), c16, c);
+            const bool fl = cmp(c16, w8) && cmp(c16, w16);
+            ok &= report((n + std::string(": key floor inside a page: listed (floor 65) == contiguous (floor 65)")).c_str(), fl);
+        }
+    }
+
+    // ---- a partial page set: deterministic, the same for both widths, then against the reference
+    {
+        const auto ref = tile_reference(f, false, partial, 0, 0);
+        const auto a = single(false, 8, true, 0, 0, partial_off, partial_keys, 0);
+        const auto b = single(false, 8, true, 0, 0, partial_off, partial_keys, 0);
+        ok &= same("partial set: two identical QT8 launches agree", a, b);
+        const auto c = single(false, 16, true, 0, 0, partial_off, partial_keys, 0);
+        ok &= same("partial set: QT16 == QT8", c, a);
+        const double e = compare_ref(f, a, ref);
+        ok &= report("partial set, window 0: QT8 vs double reference (max abs)", e < 2e-5); printf("      %.2e\n", e);
+        if (getenv("TILE_REF_DEBUG")) compare_debug(f, a, ref);
+        // windows: the listed read keeps the positions, so the window is applied in position space
+        for (uint win : {40u, 200u}) {
+            const auto refw = tile_reference(f, false, partial, win, 0);
+            const auto w8 = single(false, 8, true, win, 0, partial_off, partial_keys, 0), w16 = single(false, 16, true, win, 0, partial_off, partial_keys, 0);
+            if (win >= f.p0 + f.T) ok &= same("partial set, window " + std::to_string(win) + ": QT16 == QT8", w16, w8);
+            const double ew = compare_ref(f, w8, refw);
+            ok &= report(("partial set, window " + std::to_string(win) + ": QT8 vs double reference (max abs)").c_str(), ew < 2e-5); printf("      %.2e\n", ew);
+            if (getenv("TILE_REF_DEBUG")) compare_debug(f, w8, refw);
+        }
+        // packed: a contiguous segment on stream 0 beside a listed one on stream 1 (a window and a floor
+        // through META), each equal to its single-stream run on the same arena layout
+        std::vector<Seg> mix = {{0, f.p0, 24, 0, 0, 0}, {1, f.p0 + 8, 16, partial_off, partial_keys, 0}};
+        const auto pm = packed(false, 8, 200, mix), pm16 = packed(false, 16, 200, mix);
+        const auto m0 = single(false, 8, false, 200, 0, 0, 0, 0, 0), m1 = single(false, 8, true, 200, 0, partial_off, partial_keys, 1, 24, f.p0 + 8);
+        bool eq = cmp(rows(pm, 0, 24), rows(m0, 0, 24)) && cmp(rows(pm, 24, 16), rows(m1, 0, 16));
+        ok &= report("partial set, packed (contiguous + listed segments, window) == single-stream runs", eq);
+        const auto m0b = single(false, 16, false, 200, 0, 0, 0, 0, 0), m1b = single(false, 16, true, 200, 0, partial_off, partial_keys, 1, 24, f.p0 + 8);
+        eq = cmp(rows(pm16, 0, 24), rows(m0b, 0, 24)) && cmp(rows(pm16, 24, 16), rows(m1b, 0, 16));
+        ok &= report("partial set, packed16 (contiguous + listed segments, window) == single-stream runs", eq);
+    }
+    // ---- the dense rings are the same tile (QT8 and QT16)
+    {
+        const auto d8 = dense(8), d16 = dense(16), p16 = single(false, 16, false, 0, 0, 0, 0, 0);
+        ok &= same("dense: QT16 == QT8", d16, d8);
+        ok &= same("dense QT16 == paged QT16 on the same rows", d16, p16);
+    }
+    // ---- fp16 and KV4 contiguous runs against the double reference (the listed path is the same tile).
+    // KV4 goes through the inverse transform, whose fp32 butterflies cancel over 128 dims, so its
+    // budget is 5e-5 (a wrong row, page or position is O(1e-2) here, not 1e-5).
+    {
+        const auto refc = tile_reference(f, false, {}, 0, 0);
+        const double ec = compare_ref(f, single(false, 8, false, 0, 0, 0, 0, 0), refc);
+        ok &= report("fp16 contiguous QT8 vs double reference (max abs)", ec < 2e-5); printf("      %.2e\n", ec);
+        if (getenv("TILE_REF_DEBUG")) compare_debug(f, single(false, 8, false, 0, 0, 0, 0, 0), refc);
+        const auto ref = tile_reference(f, true, {}, 0, 0);
+        const double e = compare_ref(f, single(true, 16, false, 0, 0, 0, 0, 0), ref);
+        ok &= report("KV4 contiguous QT16 vs double reference (max abs)", e < 5e-5); printf("      %.2e\n", e);
+        const auto refh = tile_reference(f, true, partial, 100, 0);
+        const double eh = compare_ref(f, single(true, 8, true, 100, 0, partial_off, partial_keys, 0), refh);
+        ok &= report("KV4 partial + window 100, listed QT8 vs double reference (max abs)", eh < 5e-5); printf("      %.2e\n", eh);
+    }
+    hipFree(PBd); hipFree(Ad); hipFree(POOLd); hipFree(KV4d); hipFree(PTd); hipFree(SELd); hipFree(METAd); hipFree(args); hipFree(pargs);
+    return ok;
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -1349,6 +1862,9 @@ int main() {
     ok &= test_attn_b(AttnCase{2000, 1024, 1024, 33, false, "two tokens"});
     ok &= test_attn_b(AttnCase{1056, 1024, 1024, 0, false, "two tokens, full attention"});
     ok &= test_attn_b(AttnCase{511, 512, 512, 0, false, "two tokens, 512 keys"});
+    ok &= test_attn_b_listed(AttnCase{2000, 1024, 1024, 0, false, "two tokens, two lists"}, false);
+    ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 33, false, "two tokens, two lists, sliding window"}, false);
+    ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 0, false, "two tokens, two lists, WHT-KV4"}, true);
     printf("\n");
     ok &= test_prefill();
     printf("\n");
@@ -1359,6 +1875,8 @@ int main() {
     ok &= test_scr_reloc_and_replay();
     printf("\n");
     ok &= test_packed_prefill();
+    printf("\n");
+    ok &= test_prefill_tile();
     printf("\n");
     ok &= test_gpu_sampling();
     printf("\n");

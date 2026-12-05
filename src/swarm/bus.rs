@@ -109,7 +109,7 @@ pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usiz
         assert_eq!(a.tokens.len(), a.n_past, "agent {i} published {} tokens for a {}-token cache", a.tokens.len(), a.n_past);
         // only the mount that ends at the reader's frontier can install a seam
         let seam = aperture == Aperture::Near && i + 1 == agents.len();
-        let id = kv.publish(eng, a.stream, a.tokens, 0, a.n_past, 0, &format!("agent-{i}"), "", 0, publish, seam)
+        let id = kv.publish(eng, a.stream, a.tokens, 0, a.n_past, &format!("agent-{i}"), "", 0, publish, seam)
             .unwrap_or_else(|e| panic!("swarm bus publish: {e}"));
         ids.push(id);
         let np = a.n_past / KV_BLK;
@@ -126,15 +126,16 @@ pub fn publish_layout(eng: &Engine, agents: &[Source], reader: usize, gain: usiz
     Mounted { reader, pages: page, len: page * KV_BLK, aperture, kv, ids, mounts }
 }
 
-/// Admission check, before the reader's first forward: every bus page is dense, and (near) the
-/// sliding-window tail the first query reads is mapped too.
+/// Admission check, before the reader's first forward: every page of the bus range is mapped in the
+/// reader's table (a published span is mapped), and (near) the sliding-window tail the first query
+/// reads too.
 pub fn assert_bus_dense(eng: &Engine, reader: usize, pages: usize, aperture: Aperture) -> Result<(), String> {
     let pg = eng.paged.borrow();
     let p = pg.as_ref().ok_or("swarm bus without paged KV")?;
     for page in 0..pages {
         let idx = p.seqs[reader].full.index_of(page);
         if p.seqs[reader].full.page_of[idx] != page as i64 {
-            return Err(format!("full-attention hole at bus page {page} of reader {reader}"));
+            return Err(format!("bus page {page} of reader {reader} is not mapped"));
         }
     }
     if aperture == Aperture::Near {
@@ -142,7 +143,7 @@ pub fn assert_bus_dense(eng: &Engine, reader: usize, pages: usize, aperture: Ape
         for page in start..pages {
             let idx = p.seqs[reader].swa.index_of(page);
             if p.seqs[reader].swa.page_of[idx] != page as i64 {
-                return Err(format!("sliding-window hole at bus page {page} of reader {reader}"));
+                return Err(format!("sliding-window page {page} of reader {reader} is not mapped"));
             }
         }
     }

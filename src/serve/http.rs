@@ -16,6 +16,25 @@ use super::*;
 // ============================================================================
 // Zero-dependency HTTP/SSE server for `inkling serve-paged` (no persona adapter)
 // ============================================================================
+/// `contexts` entries name a published context, a copy count and the page-aligned position it is
+/// inserted at; `from_page` and `pages` mount a page range of it instead of the whole (`pages`
+/// absent or 0: through its end). The adapter invents no offset: a missing `at` is an error, not a
+/// prefix.
+fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
+    let Some(arr) = json.get("contexts").and_then(|v| v.as_arr()) else { return Ok(Vec::new()); };
+    let mut out = Vec::with_capacity(arr.len());
+    for c in arr {
+        let id = c.get("id").and_then(|x| x.as_u64()).ok_or("each context needs an id")?;
+        let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
+        let at = c.get("at").and_then(|x| x.as_u64()).ok_or("each context needs a page-aligned at")? as usize;
+        let field = |k: &str| c.get(k).and_then(|x| x.as_u64()).map(|v| v as usize);
+        let (from_page, pages) = (field("from_page").unwrap_or(0), field("pages").unwrap_or(0));
+        out.push(if from_page == 0 && pages == 0 { CtxAttach::new(id, gain, at) }
+                 else { CtxAttach::range(id, gain, at, from_page, pages) });
+    }
+    Ok(out)
+}
+
 
 #[derive(Clone)]
 pub struct ServeHttpCfg {
@@ -41,6 +60,9 @@ pub struct ServeHttpCfg {
 pub(super) enum ClientMsg {
     Token(u32),
     Done(SeqOutcome),
+    /// The request was admitted but the scheduler could not serve it (insufficient KV capacity).
+    /// Distinct from `Error` (a rejected request) because the caller may retry successfully later.
+    Unavailable(String),
     Error(String),
 }
 
@@ -313,8 +335,13 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             }
             for id in ev.finished {
                 if let Some(outcome) = engine.take_done(id) {
+                    let fail = engine.take_fail(id);
                     if let Some((tx, _)) = clients.remove(&id) {
-                        let _ = tx.send(ClientMsg::Done(outcome));
+                        let msg = match fail {
+                            Some(reason) => ClientMsg::Unavailable(reason),
+                            None => ClientMsg::Done(outcome),
+                        };
+                        let _ = tx.send(msg);
                     }
                 }
             }
@@ -443,11 +470,11 @@ pub(super) fn handle_http_conn(
     if method == "GET" && path == "/stats" {
         let s = shared.0.lock().unwrap().stats;
         let body = format!(
-            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
             s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
-            s.prompt_tokens, s.cached_prefix_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
+            s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
             s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
-            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens,
+            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens, s.mount_replayed_tokens,
             s.host_spills, s.host_promotions, s.host_prefix_entries, s.host_chunk_entries,
             s.host_cache_bytes, s.mounted_ikv,
             s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
@@ -635,13 +662,14 @@ pub(super) fn handle_http_conn(
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
-    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_arr()).map(|a| {
-        a.iter().filter_map(|c| {
-            let id = c.get("id").and_then(|x| x.as_u64())?;
-            let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
-            Some(CtxAttach::new(id, gain))
-        }).collect()
-    }).unwrap_or_default();
+    let contexts = match parse_contexts(&json) {
+        Ok(c) => c,
+        Err(e) => {
+            write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                &format!("{{\"error\":{}}}\n", json_escape(&e)));
+            return;
+        }
+    };
 
     let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
         match render_openai_chat_tokens(
@@ -824,6 +852,12 @@ pub(super) fn handle_http_conn(
                         final_out = Some(out);
                         break;
                     }
+                    ClientMsg::Unavailable(e) => {
+                        let line = format!("data: {{\"error\":{{\"message\":{},\"type\":\"overloaded\"}}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
                     ClientMsg::Error(e) => {
                         let line = format!("data: {{\"error\":{{\"message\":{}}}}}\n\n", json_escape(&e));
                         let _ = stream.write_all(line.as_bytes());
@@ -875,7 +909,7 @@ pub(super) fn handle_http_conn(
                 Some(ref out) => (
                     out.prompt_tokens,
                     out.tokens.len(),
-                    out.cached_prefix_tokens,
+                    out.cached_tokens,
                     out.tokens.len() >= max_new && out.tokens.last() != Some(&tk.eos),
                 ),
                 None => (prompt_toks.len(), emitted_toks, 0, false),
@@ -932,6 +966,12 @@ pub(super) fn handle_http_conn(
                         final_out = Some(out);
                         break;
                     }
+                    ClientMsg::Unavailable(e) => {
+                        let line = format!("data: {{\"error\":{{\"message\":{},\"type\":\"overloaded\"}}}}\n\n", json_escape(&e));
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                        return;
+                    }
                     ClientMsg::Error(e) => {
                         let line = format!("data: {{\"error\":{}}}\n\n", json_escape(&e));
                         let _ = stream.write_all(line.as_bytes());
@@ -951,11 +991,11 @@ pub(super) fn handle_http_conn(
                 }
             }
             let (p_toks, cached_toks, gen_toks) = match final_out {
-                Some(ref out) => (out.prompt_tokens, out.cached_prefix_tokens, out.tokens.len()),
+                Some(ref out) => (out.prompt_tokens, out.cached_tokens, out.tokens.len()),
                 None => (prompt_toks.len(), 0, emitted_toks),
             };
             let line = format!(
-                "data: {{\"done\":true,\"prompt_tokens\":{p_toks},\"cached_prefix_tokens\":{cached_toks},\"gen_tokens\":{gen_toks}}}\n\ndata: [DONE]\n\n"
+                "data: {{\"done\":true,\"prompt_tokens\":{p_toks},\"cached_tokens\":{cached_toks},\"gen_tokens\":{gen_toks}}}\n\ndata: [DONE]\n\n"
             );
             let _ = stream.write_all(line.as_bytes());
             let _ = stream.flush();
@@ -970,6 +1010,15 @@ pub(super) fn handle_http_conn(
                     ClientMsg::Done(outcome) => {
                         outcomes.push(outcome);
                         break;
+                    }
+                    ClientMsg::Unavailable(e) => {
+                        for cf in &cancel_flags {
+                            cf.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // admitted but the pool could not serve it; the caller may retry later
+                        let body = format!("{{\"error\":{{\"message\":{},\"type\":\"overloaded\"}}}}\n", json_escape(&e));
+                        write_http_response(&mut stream, "503 Service Unavailable", "application/json", &body);
+                        return;
                     }
                     ClientMsg::Error(e) => {
                         for cf in &cancel_flags {
@@ -1048,7 +1097,7 @@ pub(super) fn handle_http_conn(
                 // can only be guessed at. Set INK_SERVE_LOG=1.
                 if std::env::var_os("INK_SERVE_LOG").is_some() {
                     eprintln!("[serve] req done: prompt {} tok ({} cached), gen {} tok (max {}), why {}, {} tool call(s)",
-                              outcome.prompt_tokens, outcome.cached_prefix_tokens,
+                              outcome.prompt_tokens, outcome.cached_tokens,
                               outcome.tokens.len(), max_new, finish_reason, tool_calls.len());
                 }
                 total_completion += outcome.tokens.len();
@@ -1058,7 +1107,7 @@ pub(super) fn handle_http_conn(
                 ));
             }
             let prompt_tokens = outcomes[0].prompt_tokens;
-            let cached_tokens = outcomes[0].cached_prefix_tokens;
+            let cached_tokens = outcomes[0].cached_tokens;
             let total_toks = prompt_tokens + total_completion;
             format!(
                 "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}},\"completion_tokens_details\":{{\"reasoning_tokens\":{total_reasoning_toks}}}}}}}\n",
@@ -1078,8 +1127,8 @@ pub(super) fn handle_http_conn(
                 }
             }
             format!(
-                "{{\"text\":{},\"prompt_tokens\":{},\"cached_prefix_tokens\":{},\"gen_tokens\":{}}}\n",
-                json_escape(&text), outcome.prompt_tokens, outcome.cached_prefix_tokens, outcome.tokens.len()
+                "{{\"text\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{}}}\n",
+                json_escape(&text), outcome.prompt_tokens, outcome.cached_tokens, outcome.tokens.len()
             )
         };
         write_http_response(&mut stream, "200 OK", "application/json", &body);

@@ -68,13 +68,13 @@ fn mount_and_lifecycle() {
     let (live0, _) = live_pages(&eng);
 
     let mut kv = SharedKv::new();
-    let id = kv.publish(&eng, 0, passage, 0, aligned, 0, "keeper", "the daily boat count", 0, Publish::Share, true)
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "keeper", "the daily boat count", 0, Publish::Share, true)
         .expect("publish");
     let ctx = kv.get(id).unwrap().clone();
     assert_eq!(ctx.tokens, passage, "the context carries the tokens its rows were computed from");
     assert_eq!(ctx.pages(), aligned / KV_BLK);
     assert!(ctx.notice().contains("keeper"));
-    assert!(!ctx.cs.is_empty(), "a published context carries its conv seam");
+    assert!(!ctx.cs().is_empty(), "a published context carries its conv seam");
 
     // reader: its own notification text, then the context, then its instruction
     let mut notify = tk.encode(&ctx.notice(), true);
@@ -99,7 +99,10 @@ fn mount_and_lifecycle() {
         shared_kv::prefill_stream(&eng, reader, &instr, start, 0);
         let lg = logits(&eng);
         let pos = start + instr.len() - 1;
-        shared_kv::assert_dense(&eng, reader, pos, 0).unwrap_or_else(|e| panic!("density: {e}"));
+        // a far mount leaves the context's window rows to the reader: the 40 sliding-window layers
+        // read only what the stream wrote, so the window is dense from the instruction on
+        let min_kpos = if aperture == Aperture::Far { start } else { 0 };
+        shared_kv::assert_dense(&eng, reader, pos, min_kpos).unwrap_or_else(|e| panic!("density: {e}"));
         (lg, m, (live_before, live_after))
     };
 
@@ -113,7 +116,7 @@ fn mount_and_lifecycle() {
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
-        for (k, &pid) in ctx.full.iter().enumerate() {
+        for (k, &pid) in ctx.full().iter().enumerate() {
             let mapped = p.seqs[1].full.entries[p.seqs[1].full.index_of(at / KV_BLK + k)];
             assert_eq!(mapped, pid, "reader page {k} is not the publisher's page");
         }
@@ -163,21 +166,21 @@ fn zero_control_owns_zero_rows() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    let real = kv.publish(&eng, 0, passage, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish real");
-    let zero = kv.publish(&eng, 0, passage, 0, aligned, 0, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
+    let real = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Share, true).expect("publish real");
+    let zero = kv.publish(&eng, 0, passage, 0, aligned, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
     let (r, z) = (kv.get(real).unwrap().clone(), kv.get(zero).unwrap().clone());
 
     assert_eq!(z.tokens, r.tokens, "a control keeps the same token vector and page layout");
     assert_eq!(z.pages(), r.pages());
-    assert!(z.cs.iter().all(|&b| b == 0), "the content-free arm has a zero conv seam");
-    assert_eq!(z.swa.len(), r.swa.len(), "the content-free arm still owns a window");
-    for &(_, zpid) in &z.swa {
-        assert!(!r.swa.iter().any(|&(_, rpid)| rpid == zpid), "zero arm shares a real window page");
+    assert!(z.cs().iter().all(|&b| b == 0), "the content-free arm has a zero conv seam");
+    assert_eq!(z.swa().len(), r.swa().len(), "the content-free arm still owns a window");
+    for &(_, zpid) in z.swa() {
+        assert!(!r.swa().iter().any(|&(_, rpid)| rpid == zpid), "zero arm shares a real window page");
     }
-    for &zpid in &z.full {
-        assert!(!r.full.contains(&zpid), "zero arm shares a real full page");
+    for &zpid in z.full() {
+        assert!(!r.full().contains(&zpid), "zero arm shares a real full page");
     }
-    println!("[shared_kv] zero control: {} pages, {} window pages, all private", z.pages(), z.swa.len());
+    println!("[shared_kv] zero control: {} pages, {} window pages, all private", z.pages(), z.swa().len());
 
     kv.release(&eng, zero).expect("release zero");
     kv.release(&eng, real).expect("release real");
@@ -199,10 +202,10 @@ fn ttl_frees_only_unattached() {
     shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
 
     let mut kv = SharedKv::new();
-    // same content would intern to one entry, so give the two contexts different lineages
-    let a = kv.publish(&eng, 0, passage, 0, aligned, 0, "pump", "", 1, Publish::Share, false).expect("publish a");
-    let b = kv.publish(&eng, 0, passage, 0, aligned, 1, "pump", "", 1, Publish::Share, false).expect("publish b");
-    assert_ne!(a, b, "different lineages are different entries");
+    // A `Copy` owns private pages, so it is a distinct span even with the same tokens.
+    let a = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Share, false).expect("publish a");
+    let b = kv.publish(&eng, 0, passage, 0, aligned, "pump", "", 1, Publish::Copy, false).expect("publish b");
+    assert_ne!(a, b, "a private copy is a different span (different pids)");
     let m = kv.attach(&eng, 1, b, 0, 1, Aperture::Far).expect("attach b");
 
     let now = u64::MAX;
@@ -231,7 +234,7 @@ fn mid_prompt_mount_is_an_injection_not_a_recompute() {
     eng.reset_stream(2);
     shared_kv::prefill_stream(&eng, 2, &doc, 0, 0);
     let mut kv = SharedKv::new();
-    let id = kv.publish(&eng, 2, &doc, 0, doc.len(), 0, "doc", "", 0, Publish::Share, false).expect("publish");
+    let id = kv.publish(&eng, 2, &doc, 0, doc.len(), "doc", "", 0, Publish::Share, false).expect("publish");
 
     // baseline: every token computed in place, in order
     eng.reset_stream(0);
@@ -259,6 +262,110 @@ fn mid_prompt_mount_is_an_injection_not_a_recompute() {
     assert_eq!(kv.live(), 0);
 }
 
+/// A mount that stops short of its span's tail has no seam: the store replays the range's last
+/// tokens with the full-attention writes skipped, so the reader continues with the window and conv
+/// state those tokens produce. Where the mounted rows were computed under the reader's own prefix,
+/// the continuation is a from-scratch prefill bit for bit; a range longer than the window is the
+/// bounded replay (its floor rises), a `Far` mount carries no window, and a control has no rows
+/// to replay.
+#[test]
+#[ignore]
+fn a_mid_range_mount_replays_its_window() {
+    let eng = engine(3, 4096);
+    let tk = Tokenizer::load(&eng.g);
+    let text = "The lighthouse keeper counted the boats every morning: four fishing boats, two \
+                ferries, and on Thursdays a grey supply ship that never sounded its horn. He logged \
+                the weather, the tide and the number of crates on the pier, and he wrote the same \
+                three lines in the same order every day, because the harbour office in the capital \
+                read them in that order. ";
+    let mut raw = Vec::new();
+    while raw.len() < 36 * KV_BLK { raw.extend(tk.encode(text, true)); }
+    let passage = &raw[..(raw.len() / KV_BLK) * KV_BLK];
+    assert!(passage.len() >= 36 * KV_BLK, "fixture must outlast a window: {} tokens", passage.len());
+    let chat: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
+    let instr = tk.encode("How many boats did the keeper count on a normal day? Answer with a number.", true);
+    let base_pages = live_pages(&eng);
+
+    // producer: the passage behind the chat, so pages 2.. of the span were computed under the
+    // reader's own prefix
+    let mut src = chat.clone();
+    src.extend_from_slice(passage);
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &src, 0, 0);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, &src, 0, src.len(), "keeper", "the daily boat count", 0, Publish::Share, true)
+        .expect("publish");
+
+    // reference: every token computed in place
+    eng.reset_stream(2);
+    shared_kv::prefill_stream(&eng, 2, &chat, 0, 0);
+    shared_kv::prefill_stream(&eng, 2, &passage[..2 * KV_BLK], chat.len(), 0);
+    shared_kv::prefill_stream(&eng, 2, &instr, chat.len() + 2 * KV_BLK, 0);
+    let l_ref = logits(&eng);
+
+    // reader: the chat, then pages 2..4 of the span (not its tail), then the instruction
+    eng.reset_stream(1);
+    shared_kv::prefill_stream(&eng, 1, &chat, 0, 0);
+    let live_before = live_pages(&eng);
+    let m = kv.attach_range(&eng, 1, id, 2, 2, chat.len(), 1, Aperture::Near).expect("mid-range attach");
+    assert!(!m.tail && !m.seam, "a mid-range mount carries no seam");
+    assert_eq!(m.replay, 2 * KV_BLK, "the whole range is replayed when it fits a window");
+    let live_after = live_pages(&eng);
+    assert_eq!(live_after.0, live_before.0, "the replay writes sliding-window pages only");
+    let replay_swa = live_after.1 - live_before.1;
+    assert!(replay_swa > 0 && replay_swa <= 2, "a 64-token replay writes its own pages, got {replay_swa}");
+    shared_kv::prefill_stream(&eng, 1, &instr, chat.len() + 2 * KV_BLK, 0);
+    let l_mid = logits(&eng);
+    shared_kv::assert_dense(&eng, 1, chat.len() + 2 * KV_BLK + instr.len() - 1, 0).expect("density");
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&l_ref), bits(&l_mid), "a mid-range mount under the same prefix must continue exactly");
+    assert_eq!(eng.swa_min_kpos(1), 0, "a replay that covers its range leaves the floor alone");
+    kv.detach(&eng, &m);
+
+    // a range longer than a window: the replay is bounded, the floor rises to its start, and the
+    // continuation is the bounded replay (close to, not equal to, a from-scratch prefill)
+    eng.reset_stream(1);
+    let m = kv.attach_range(&eng, 1, id, 0, 33, 0, 1, Aperture::Near).expect("long mid-range attach");
+    assert_eq!(m.replay, inkling::engine::EXT);
+    assert_eq!(eng.swa_min_kpos(1), 33 * KV_BLK - inkling::engine::EXT);
+    shared_kv::prefill_stream(&eng, 1, &instr, 33 * KV_BLK, eng.swa_min_kpos(1));
+    let l_long = logits(&eng);
+    eng.reset_stream(2);
+    shared_kv::prefill_stream(&eng, 2, &src[..33 * KV_BLK], 0, 0);
+    shared_kv::prefill_stream(&eng, 2, &instr, 33 * KV_BLK, 0);
+    let d = kld(&logits(&eng), &l_long);
+    println!("[shared_kv] mid-range mount: 64 tok under the same prefix bit-exact; 1056 tok bounded replay KLD {d:.4}, replayed {} SWA pages for 64 tok", replay_swa);
+    // a sanity bound, not a precision claim: without the window the instruction attends nothing
+    assert!(d < 0.05, "a bounded replay must stay close to a from-scratch prefill, KLD {d}");
+    kv.detach(&eng, &m);
+
+    // the far aperture carries no window and replays nothing; a control has no rows to replay
+    let far = kv.attach_range(&eng, 1, id, 2, 2, 0, 1, Aperture::Far).expect("far mid-range attach");
+    assert_eq!((far.tail, far.replay), (false, 0));
+    assert_eq!(far.refs.iter().filter(|r| r.0 == 0).count(), 0, "a far mount maps no sliding-window page");
+    kv.detach(&eng, &far);
+    let zero = kv.publish(&eng, 0, &src, 0, src.len(), "keeper", "", 0, Publish::Zero, true).expect("publish zero");
+    assert!(matches!(kv.attach_range(&eng, 1, zero, 2, 2, 0, 1, Aperture::Near), Err(KvError::MidRangeControl(z)) if z == zero));
+    kv.release(&eng, zero).expect("release zero");
+
+    // the range twice over: the replay covers the second copy, and the stream's tokens are the
+    // range's (the span's, from `from_page`), where a later think state or decode reads them
+    eng.reset_stream(1);
+    let twice = kv.attach_range(&eng, 1, id, 2, 2, 0, 2, Aperture::Near).expect("gain-2 mid-range attach");
+    assert_eq!(twice.replay, 4 * KV_BLK);
+    assert_eq!((eng.token_at_on(1, 0), eng.token_at_on(1, 2 * KV_BLK)), (src[2 * KV_BLK], src[2 * KV_BLK]));
+    assert_eq!(eng.token_at_on(1, KV_BLK), src[3 * KV_BLK], "the second page of the range, not of the span");
+    shared_kv::prefill_stream(&eng, 1, &instr, 4 * KV_BLK, 0);
+    shared_kv::assert_dense(&eng, 1, 4 * KV_BLK + instr.len() - 1, 0).expect("density after a gain-2 mount");
+    kv.detach(&eng, &twice);
+
+    kv.release(&eng, id).expect("release");
+    eng.reset_stream(0);
+    eng.reset_stream(1);
+    eng.reset_stream(2);
+    assert_eq!(live_pages(&eng), base_pages, "a replayed mount leaked pages");
+}
+
 /// A context can be edited: replace a span, keep everything that survived, publish the result as a
 /// new context, and the edited rows must match what a full prefill of the new tokens produces.
 #[test]
@@ -282,7 +389,7 @@ fn edit_a_context_and_keep_the_survivors() {
     let base_pages = live_pages(&eng);
     eng.reset_stream(0);
     shared_kv::prefill_stream(&eng, 0, &old_tokens, 0, 0);
-    let a = kv.publish(&eng, 0, &old_tokens, 0, old_tokens.len(), 0, "agent", "before", 0, Publish::Share, true)
+    let a = kv.publish(&eng, 0, &old_tokens, 0, old_tokens.len(), "agent", "before", 0, Publish::Share, true)
         .expect("publish A");
     let live_after_publish = live_pages(&eng);
 
@@ -293,9 +400,11 @@ fn edit_a_context_and_keep_the_survivors() {
     assert_eq!(ctx.tokens, want, "the edited context holds the new token sequence");
     assert_eq!(ctx.tokens.len(), old_tokens.len());
     assert_eq!(ctx.tokens.len() % inkling::paged::KV_BLK, 0);
-    let after = kv.get(a).unwrap();
-    assert_eq!(after.tokens, old_tokens, "the original context is untouched");
-    assert_eq!(after.refcount, 1, "the original keeps its own lease");
+    {
+        let after = kv.get(a).unwrap();
+        assert_eq!(after.tokens, old_tokens, "the original context is untouched");
+        assert_eq!(after.refcount(), 1, "the original keeps its own lease");
+    }
 
     // the edited context's rows must equal a from-scratch prefill of the same tokens
     eng.reset_stream(1);
@@ -336,8 +445,8 @@ fn edit_a_context_and_keep_the_survivors() {
     assert_eq!(live_pages(&eng), base_pages, "editing leaked pages");
 }
 
-/// The map is content-addressed: publishing the same range twice returns the same entry and adds no
-/// pages; a different lineage, a different kind, or different tokens is a different entry.
+/// Identity is the pages: publishing the same live range twice returns the same entry and adds no
+/// pages; a private copy, a control, or a different stream's pages is a different entry.
 #[test]
 #[ignore]
 fn publishing_the_same_content_interns_it() {
@@ -354,20 +463,21 @@ fn publishing_the_same_content_interns_it() {
     shared_kv::prefill_stream(&eng, 0, toks, 0, 0);
 
     let mut kv = SharedKv::new();
-    let a = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish a");
+    let a = kv.publish(&eng, 0, toks, 0, aligned, "harbour", "", 0, Publish::Share, true).expect("publish a");
     let after_a = live_pages(&eng);
-    let b = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Share, true).expect("publish b");
+    let b = kv.publish(&eng, 0, toks, 0, aligned, "harbour", "", 0, Publish::Share, true).expect("publish b");
     assert_eq!(a, b, "identical content must intern to one entry");
     assert_eq!(live_pages(&eng), after_a, "interning must not add pages");
-    assert_eq!(kv.get(a).unwrap().refcount, 2, "both publishes hold a claim");
+    assert_eq!(kv.get(a).unwrap().refcount(), 2, "both publishes hold a claim");
     assert_eq!(kv.live(), 1);
 
-    let c = kv.publish(&eng, 0, toks, 0, aligned, 7, "harbour", "", 0, Publish::Share, true).expect("publish c");
-    assert_ne!(c, a, "a different lineage is a different entry");
-    let z = kv.publish(&eng, 0, toks, 0, aligned, 0, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
+    let c = kv.publish(&eng, 0, toks, 0, aligned, "harbour", "", 0, Publish::Copy, true).expect("publish copy");
+    assert_ne!(c, a, "a private copy allocates new pids, so it is a different entry");
+    let z = kv.publish(&eng, 0, toks, 0, aligned, "harbour", "", 0, Publish::Zero, true).expect("publish zero");
     assert_ne!(z, a, "a control is a different entry");
     assert_eq!(kv.live(), 3);
-    assert_eq!(kv.find(0, toks, Publish::Share).map(|e| e.id), Some(a), "lookup by content");
+    let full = kv.get(a).unwrap().full();
+    assert_eq!(kv.find_by_pages(&full, Publish::Share).map(|e| e.id), Some(a), "lookup by pages");
 
     kv.release(&eng, a).expect("release a");
     kv.release(&eng, b).expect("release b");
@@ -375,5 +485,5 @@ fn publishing_the_same_content_interns_it() {
     kv.release(&eng, z).expect("release zero");
     eng.reset_stream(0);
     assert_eq!(live_pages(&eng), base, "pages leaked");
-    println!("[shared_kv] interning: same content -> one entry, no pages; lineage/kind differ -> new");
+    println!("[shared_kv] interning: same pids -> one entry, no pages; copy/control/other pages -> new");
 }

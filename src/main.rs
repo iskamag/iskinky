@@ -2142,7 +2142,7 @@ fn run_batch_paged(o: &Opts) {
         let mut out = std::io::stdout();
         for (i, res) in outcomes.iter().enumerate() {
             println!("=== [{i}] (id={}, prompt={}, cached={}, gen={}) ===",
-                     res.id, res.prompt_tokens, res.cached_prefix_tokens, res.tokens.len());
+                     res.id, res.prompt_tokens, res.cached_tokens, res.tokens.len());
             let mut r = Renderer::new(!o.hide_thinking, o.raw);
             for &t in &res.tokens { if t == tk.eos { break; } r.push(&tk, t, &mut out); }
             r.end(&mut out);
@@ -2157,7 +2157,7 @@ fn run_batch_paged(o: &Opts) {
     eprintln!(
         "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}",
         outcomes.len(), st.peak_batch,
-        st.prompt_tokens, st.cached_prefix_tokens, st.prefix_hits,
+        st.prompt_tokens, st.cached_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
         st.gen_tokens, st.decode_steps,
         st.gen_tokens as f64 / st.gen_time.as_secs_f64().max(1e-9),

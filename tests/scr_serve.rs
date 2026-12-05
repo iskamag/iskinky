@@ -65,7 +65,7 @@ fn edited_context_reuses_its_surviving_suffix() {
     let id_b = srv.admit(ServeReq::greedy(p_b.clone(), 8, None)).expect("admit B");
     let out_b = srv.run().into_iter().find(|o| o.id == id_b).expect("B outcome");
     let st = srv.stats();
-    let cached = st.cached_prefix_tokens - before.cached_prefix_tokens;
+    let cached = st.cached_tokens - before.cached_tokens;
     let replayed = st.scr_replayed_tokens - before.scr_replayed_tokens;
     println!("[scr_serve] edit: prompt {} tok, reused {cached}, replayed {replayed} (conv seam + window), edits {}",
              p_b.len(), st.scr_edits - before.scr_edits);
@@ -144,7 +144,7 @@ fn repair_width_sweep() {
         let ib = srv.admit(ServeReq::greedy(pb.clone(), 8, None)).expect("edit admit");
         let out = srv.run().into_iter().find(|o| o.id == ib).expect("edit outcome");
         let st = srv.stats();
-        let reused = st.cached_prefix_tokens - before.cached_prefix_tokens;
+        let reused = st.cached_tokens - before.cached_tokens;
         let replayed = st.scr_replayed_tokens - before.scr_replayed_tokens;
         let agree = out.tokens.iter().zip(&base[i]).take_while(|(a, b)| a == b).count();
         println!("[scr_serve] {edit:4} {w:4} {reused:6} {replayed:8}  {agree}/{}", out.tokens.len());
@@ -217,4 +217,80 @@ fn mid_context_recompute_matches_a_full_prefill() {
              st.prefilled_tokens, new_toks.len());
     assert!(st.prefilled_tokens < 400, "SCR recomputed the whole sequence ({} tok), not an edit", st.prefilled_tokens);
     assert!(differ == 0, "SCR's recomputed mid-context rows do not match a full prefill: {differ}/{total}");
+}
+
+/// An edit that changes the opening. The old lookup hashed the prompt's first 16 tokens, so the
+/// ancestor was invisible even though everything after the head survives; the anchor-index lookup
+/// finds the run at its offset and SCR relocates it.
+#[test]
+#[ignore]
+fn head_different_edit_reuses_the_surviving_suffix() {
+    let eng = engine(4, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let mut srv = PagedBatchEngine::new(&eng, 4).with_scr(Some(Default::default()));
+
+    // same length, different content: the suffix keeps its positions, so relocation is zero-copy
+    let head_a: Vec<u32> = (0..64).map(|i| 20_000 + i).collect();
+    let head_b: Vec<u32> = (0..64).map(|i| 30_000 + i).collect();
+    let para = "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, \
+                stopping only at the salt marsh and the old ferry pier, where the guard hands the \
+                mail to the ferryman, who signs for it in a book kept under the bench. ";
+    let body = tk.encode(&para.repeat(24), true);
+    let tail = tk.encode(" What time does the train reach the coast?", true);
+    assert!(body.len() > inkling::engine::EXT, "the reused suffix must outgrow the sliding window");
+
+    let mut p_a = head_a;
+    p_a.extend_from_slice(&body);
+    p_a.extend_from_slice(&tail);
+    let mut p_b = head_b;
+    p_b.extend_from_slice(&body);
+    p_b.extend_from_slice(&tail);
+    assert!(p_a.len() < 2040, "prompt {} does not fit the 2048-token context", p_a.len());
+
+    let id_a = srv.admit(ServeReq::greedy(p_a, 8, None)).expect("admit A");
+    assert!(!srv.run().into_iter().find(|o| o.id == id_a).expect("A outcome").tokens.is_empty());
+
+    let before = srv.stats();
+    let id_b = srv.admit(ServeReq::greedy(p_b.clone(), 8, None)).expect("admit B");
+    let out_b = srv.run().into_iter().find(|o| o.id == id_b).expect("B outcome");
+    let st = srv.stats();
+    let cached = st.cached_tokens - before.cached_tokens;
+    let replayed = st.scr_replayed_tokens - before.scr_replayed_tokens;
+    println!("[scr_serve] head-different edit: prompt {} tok, reused {cached}, replayed {replayed}",
+             p_b.len());
+    assert!(st.scr_edits > before.scr_edits, "the head-different edit did not take the SCR path");
+    assert!(cached >= 32, "the surviving suffix was not reused (cached {cached})");
+    assert!(cached <= p_b.len(), "reused {cached} exceeds the prompt {}", p_b.len());
+    assert!(!out_b.tokens.is_empty());
+}
+
+/// The plan, not a common-prefix length, decides whether this is an edit: a prompt that extends a
+/// cached entry is a prefix hit, not a relocation.
+#[test]
+#[ignore]
+fn a_prefix_extension_is_not_an_scr_edit() {
+    let eng = engine(4, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let mut srv = PagedBatchEngine::new(&eng, 4).with_scr(Some(Default::default()));
+
+    let head = tk.encode("You are a railway clerk. Answer from the timetable.", true);
+    let para = "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, \
+                stopping only at the salt marsh and the old ferry pier.";
+    let mut p_a = head.clone();
+    p_a.extend(tk.encode(para, true));
+    let mut p_b = p_a.clone();
+    p_b.extend(tk.encode(" What time does the train reach the coast?", true));
+
+    let id_a = srv.admit(ServeReq::greedy(p_a, 8, None)).expect("admit A");
+    assert!(!srv.run().into_iter().find(|o| o.id == id_a).expect("A outcome").tokens.is_empty());
+
+    let before = srv.stats();
+    let id_b = srv.admit(ServeReq::greedy(p_b, 8, None)).expect("admit B");
+    let out_b = srv.run().into_iter().find(|o| o.id == id_b).expect("B outcome");
+    let st = srv.stats();
+    println!("[scr_serve] extension: prefix_hits +{}, scr_edits +{}",
+             st.prefix_hits - before.prefix_hits, st.scr_edits - before.scr_edits);
+    assert_eq!(st.scr_edits, before.scr_edits, "an extension is not an edit");
+    assert!(st.prefix_hits > before.prefix_hits, "the cached prefix was not attached");
+    assert!(!out_b.tokens.is_empty());
 }

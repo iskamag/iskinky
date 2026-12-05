@@ -430,7 +430,7 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         let a_out = sched.run();
         for (i, &id) in a_ids.iter().enumerate() {
             let o = a_out.iter().find(|o| o.id == id).expect("aligned outcome");
-            assert_eq!(o.cached_prefix_tokens, 96, "aligned req {i} should hit 96 cached prefix tokens");
+            assert_eq!(o.cached_tokens, 96, "aligned req {i} should hit 96 cached prefix tokens");
             assert_eq!(o.tokens, ref_aligned[i], "aligned prefix req {i} tokens mismatch");
         }
 
@@ -450,9 +450,9 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         let o0 = u_out.iter().find(|o| o.id == u0).expect("u0 outcome");
         let o1 = u_out.iter().find(|o| o.id == u1).expect("u1 outcome");
         let o2 = u_out.iter().find(|o| o.id == u2).expect("u2 outcome");
-        assert_eq!(o0.cached_prefix_tokens, 53);
-        assert_eq!(o1.cached_prefix_tokens, 53);
-        assert_eq!(o2.cached_prefix_tokens, 53);
+        assert_eq!(o0.cached_tokens, 53);
+        assert_eq!(o1.cached_tokens, 53);
+        assert_eq!(o2.cached_tokens, 53);
         assert_eq!(o0.tokens, ref_unaligned_greedy, "COW greedy stream mismatch");
         assert_eq!(o1.tokens, ref_unaligned_s1, "COW sampled stream 1 mismatch");
         assert_eq!(o2.tokens, ref_unaligned_s2, "COW sampled stream 2 mismatch");
@@ -470,7 +470,7 @@ fn run_prefix_sharing_cow_and_nope(eng: &Engine, tk: &Tokenizer, kv8: bool) {
         assert!(st.prefix_hits >= 6, "expected >=6 prefix hits, got {}", st.prefix_hits);
         eprintln!(
             "[paged_serve] prefix sharing + COW (kv8={kv8}): hits={}, cached_toks={}, all BIT-EXACT",
-            st.prefix_hits, st.cached_prefix_tokens
+            st.prefix_hits, st.cached_tokens
         );
     }
 
@@ -588,7 +588,7 @@ fn run_chunk_cache_nope_reuse_and_bounded_swa_replay(eng: &Engine, kv8: bool) {
         assert!(checked_swa, "expected at least one prefill step for bounded SWA replay");
         let o = sched.take_done(id).expect("chunk-reused outcome");
         assert_eq!(o.state, SeqState::Done);
-        assert_eq!(o.cached_prefix_tokens, 256, "expected 256 NoPE chunk tokens reused");
+        assert_eq!(o.cached_tokens, 256, "expected 256 NoPE chunk tokens reused");
         assert_eq!(o.tokens.len(), 8);
 
         let st = sched.stats();

@@ -195,6 +195,9 @@ def probe_run(out_dir: Path, *, prompts: Path, spec: dict, qualia: Path | None =
     if out_dir.exists():
         raise FileExistsError(f"{out_dir} exists without meta.json (an interrupted capture); remove it")
     spec_path.write_text(json.dumps(spec) + "\n")
+    # a wrapper that holds the lock for us (`tools.mi.gpuq run`) says so: do not wait on it
+    if os.environ.get("MI_LOCK_HELD"):
+        flock = False
     argv = ["docker", "exec", container] + (["flock", lock] if flock else []) + [
         "env", f"INK_VRAM_RESERVE={vram_reserve}", bin_path, "probe", "-m", model,
         "--probe-spec", paths.container_path(spec_path), "--prompts", paths.container_path(prompts),
@@ -243,11 +246,15 @@ class gpu_lock:
         self._f = None
 
     def __enter__(self) -> "gpu_lock":
+        if os.environ.get("MI_LOCK_HELD"):          # a wrapper (`tools.mi.gpuq run`) holds it for us
+            return self
         self._f = open(self.path, "r")              # read-only is enough to flock; the file is root's
         fcntl.flock(self._f, fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *exc) -> None:
+        if self._f is None:
+            return
         fcntl.flock(self._f, fcntl.LOCK_UN)
         self._f.close()
 

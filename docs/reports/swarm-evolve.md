@@ -206,7 +206,7 @@ No kernel loop, no unsigned underflow was found in `at_stage`/`qtiles8`; the fix
 
 1. `tok_norm_weights` read at `tok_norm*4` (byte offset ×4) → out of bounds. Fixed.
 2. Near bus mapped every agent page into the 33-entry SWA table with no bound. Fixed: only the
-   last 32 visible logical pages; `assert_bus_dense` rejects holes.
+   last 32 visible logical pages; `assert_bus_dense` rejects a bus page the reader's table does not map.
 3. `assert_dense` ran **after** the reader prefill; the first forward could read an `INVALID`
    (u32::MAX) entry = OOB GPU address. Admission now runs before the first forward.
 4. `release` panicked when the reader had already retired a bus page; now skips pages whose mapping

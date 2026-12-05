@@ -4,6 +4,10 @@ use std::os::unix::fs::FileExt;
 
 use super::*;
 
+/// Page-list slots of the prefill and the decode: one per (stream, kind) each. Both can be live in
+/// one command buffer (the `--loop-cd` contrast runs a decode inside a prefill chunk's).
+pub(super) fn page_set_slots(streams: usize) -> usize { 4 * streams }
+
 impl Engine {
     // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
@@ -175,6 +179,42 @@ impl Engine {
     }
     /// the paged pool exists and decode must go through `k_attn_paged_d`
     pub fn paged_decode(&self) -> bool { self.paged.borrow().is_some() }
+
+    /// `page_sets` slot of a reader's page-set list. A prefill's lists are per (stream, kind); a
+    /// decode's follow them, because a chunk's list is still in flight when the `--loop-cd` contrast
+    /// builds its own inside the same command buffer (docs/shared-kv.md §4.1).
+    pub(super) fn page_set_slot(&self, seq: usize, kind: usize, decode: bool) -> usize {
+        (if decode { 2 * self.streams } else { 0 }) + 2 * seq + kind
+    }
+
+
+    /// u32s between the page-set lists of `page_sets`: one stream's logical pages
+    pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) }
+
+    /// Whether the stream maps every page of `seq`'s `kind` range `lo ..= hi` (the identity page set).
+    pub(super) fn maps_range(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> bool {
+        self.paged.borrow().as_ref().is_some_and(|p| p.maps_range(seq, kind, lo, hi))
+    }
+
+    /// The ascending mapped pages of the `kind` range `lo ..= hi` as a page-set list at `slot`:
+    /// `(sel_off, n_pages)`, `sel_off` in pages (the offset the listed instantiation takes,
+    /// `slot * list_stride`). `None` when the range holds no mapped page at all.
+    pub(super) fn page_set_list(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize) -> Option<(u32, u32)> {
+        let buf = self.page_sets.as_ref()?;
+        let pages = self.paged.borrow().as_ref()?.mapped_pages(seq, kind, lo, hi);
+        if pages.is_empty() { return None; }
+        buf.write_range(slot * self.list_stride() * 4, &pages);
+        Some(((slot * self.list_stride()) as u32, pages.len() as u32))
+    }
+
+    /// The page set a reader of the logical range `lo ..= hi` of `seq`'s `kind` table takes: `None` when
+    /// the stream maps every page of it (the identity list, which the contiguous instantiation reads),
+    /// otherwise the list of mapped pages (see `page_set_list`). `force` hands the identity list to the
+    /// listed instantiation as well (`INK_PF_LISTED`).
+    pub(super) fn page_set(&self, seq: usize, kind: usize, lo: usize, hi: usize, slot: usize, force: bool) -> Option<(u32, u32)> {
+        if !force && self.maps_range(seq, kind, lo, hi) { return None; }   // identity: the contiguous read
+        self.page_set_list(seq, kind, lo, hi, slot)
+    }
     /// bytes of paged K/V held in memory (pools + the two page tables of each kind)
     pub fn paged_bytes(&self) -> usize { self.paged.borrow().as_ref().map_or(0, |p| p.bytes()) }
 
@@ -305,6 +345,22 @@ impl Engine {
         let pid = p.seqs[seq].full.entries[idx];
         let raw = p.full.buf.read_range::<u8>((slot_i * p.full.n_pages + pid as usize) * pb, pb);
         out.copy_from_slice(&raw);
+    }
+    /// The K/V storage layout this engine produces. Every persisted or cross-device K/V blob carries
+    /// enough of it to be refused on mismatch; [`KvFormat::check`] is the single predicate used by
+    /// `.ikv`, the disk cache and CPU promotion, so the checks cannot drift apart.
+    pub fn kv_format(&self) -> KvFormat {
+        let (n_swa, n_full) = self.paged_slots();
+        KvFormat {
+            kvb: self.kvb,
+            kv4: self.kv4,
+            n_full_slots: n_full,
+            n_swa_slots: n_swa,
+            full_page_bytes: self.kind_page_bytes(1),
+            swa_page_bytes: self.kind_page_bytes(0),
+            cs_bytes: CS_SEQ * 4,
+            fingerprint: self.model_fingerprint(),
+        }
     }
     /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` on full).
     pub fn kind_page_bytes(&self, kind: usize) -> usize {
@@ -553,8 +609,10 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
         if self.sparse_on() {
+            // A pid-keyed summary can be invalidated by a table edit below the high-water mark; the
+            // page-keyed disk summary is invariant across edits and residency, so it is kept.
             if let Some(st) = self.sparse.borrow().as_ref() {
-                if seq < st.summarized_to.len() {
+                if st.key_by_pid && seq < st.summarized_to.len() {
                     st.summarized_to[seq].set(0);
                 }
             }
@@ -1335,17 +1393,21 @@ impl Engine {
         self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
     }
 
-    /// Build always-resident per-stream Quest min/max summaries for complete full-attention pages `[summarized_to[seq] .. upto_pages)`.
-    /// Called after prefill, at decode page boundaries, on prefix/chunk attach, and before `pg_spill` moves cold pages to disk.
+    /// Build always-resident Quest min/max summaries for the mapped complete full-attention pages
+    /// `[summarized_to[seq] .. upto_pages)` of `seq`. A summary belongs to the page: keyed by pid
+    /// (resident pool) or by logical page (disk tier, where pids are transient). Called after
+    /// prefill, at decode page boundaries, on mount, and before a spill.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (page0, n_todo, max_pages, n_slots, sum_byte_off) = {
+        let (page0, n_todo, n_slots, key_by_pid, pt_wrap) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             if seq >= st.summarized_to.len() { return; }
             let prev = st.summarized_to[seq].get();
             let end = upto_pages.min(st.max_pages);
             if end <= prev { return; }
-            (prev, end - prev, st.max_pages, st.n_slots, seq * st.sum_seq_bytes)
+            let pg = self.paged.borrow();
+            let Some(p) = pg.as_ref() else { return };
+            (prev, end - prev, st.n_slots, st.key_by_pid, p.seqs[seq].full.wrap)
         };
         self.gpu.sync();
         let cb = self.gpu.cmd();
@@ -1358,17 +1420,18 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             e.buf(&p.full.buf, 0, 3);
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
-            e.buf(&st.sum_buf, sum_byte_off, 9);
+            e.buf(&st.sum_buf, 0, 9);
             e.pso(&self.gpu.pso("k_summarize_full_pages"));
             for slot_i in 0..n_slots {
                 let a = QuestSumArgs {
                     n_pages: p.full.n_pages as u32,
-                    max_pages: max_pages as u32,
+                    n_slots: n_slots as u32,
                     slot: slot_i as u32,
-                    pt_wrap: p.seqs[seq].full.wrap,
+                    pt_wrap,
                     page0: page0 as u32,
                     n_todo: n_todo as u32,
                     n_pos: n_pos as u32,
+                    key_by_pid: key_by_pid as u32,
                     is_kv4: self.kv4 as u32,
                 };
                 e.bytes(&a, 5);
@@ -1396,33 +1459,45 @@ impl Engine {
         })
     }
 
-    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into `sparse.sel_buf[sel_slot * max_pages]`.
-    /// Assumes slot 2 (`A`) is already bound to the query token's arena slice. Returns `n_sel` (statically known).
+    /// Zero-sync GPU Quest scoring + deterministic top-K page selection into the page-set list of
+    /// `list_slot`. Assumes slot 2 (`A`) is already bound to the query token's arena slice. `parity`
+    /// selects the device page table. Returns `(sel_off, n_sel)`: the page offset into `page_sets` a
+    /// listed reader takes, and the number of selected pages.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
-        &self, e: &Enc, seq: usize, sel_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32,
-    ) -> usize {
+        &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
+        q_off: u32, qclip_w: u32, tau: f32, parity: usize,
+    ) -> (u32, usize) {
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_select_gpu without SparseState");
         let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
         let n_cand = c1 - c0;
         assert!(n_cand <= 4096, "k_select_sparse_pages_gpu supports <= 4096 candidate pages (128K ctx)");
+        let (pt_wrap, pt_off) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            (p.seqs[seq].full.wrap, p.seqs[seq].full.off)
+        };
         let qa = QuestScoreArgs {
             slot: slot_i as u32,
-            max_pages: st.max_pages as u32,
+            n_slots: st.n_slots as u32,
             cand_start: c0 as u32,
             n_cand: n_cand as u32,
             q_off,
             qclip_w,
             is_kv4: self.kv4 as u32,
-            pad: 0,
+            key_by_pid: st.key_by_pid as u32,
+            pt_wrap,
             tau,
-            pad1: [0; 3],
+            pad1: [0; 2],
         };
-        e.buf(&st.sum_buf, seq * st.sum_seq_bytes, 8);
+        e.buf(&st.sum_buf, 0, 8);
         e.buf(&st.scores_buf, 0, 9);
-        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
-        let sel_off = (sel_slot * st.max_pages) as u32;
+        if st.key_by_pid { e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10); }
+        let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
+        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+        if st.key_by_pid { e.unbind(10); }
+        let sel_off = (list_slot * self.list_stride()) as u32;
         let sa = QuestSelectArgs {
             total_pages: total_pages as u32,
             sink_pages: c0 as u32,
@@ -1434,11 +1509,11 @@ impl Engine {
             pad1: 0,
         };
         e.buf(&st.scores_buf, 0, 8);
-        e.buf(&st.sel_buf, 0, 9);
+        e.buf(self.page_sets.as_ref().expect("sparse selection without page sets"), 0, 9);
         self.go(e, C_ATTN, "k_select_sparse_pages_gpu", &sa, (1, 1, 1), 256);
         e.unbind(8);
         e.unbind(9);
-        c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1)
+        (sel_off, c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1))
     }
 
     /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` for `--kv-disk` fallback).
@@ -1457,13 +1532,16 @@ impl Engine {
     }
 
     /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K on CPU
-    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write sorted logical pages into `sel_buf`.
-    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32) -> Vec<u32> {
-        let (cfg, max_pages, c0, c1, sum_byte_off) = {
+    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write the sorted logical pages into
+    /// the page-set list of `list_slot`. Returns the selection (= the pages at that slot).
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
+        let (cfg, n_slots, key_by_pid, c0, c1, pt_wrap) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
-            (st.cfg, st.max_pages, c0, c1, seq * st.sum_seq_bytes)
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            (st.cfg, st.n_slots, st.key_by_pid, c0, c1, p.seqs[seq].full.wrap)
         };
         let n_cand = c1 - c0;
         {
@@ -1472,19 +1550,27 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             let qa = QuestScoreArgs {
                 slot: slot_i as u32,
-                max_pages: max_pages as u32,
+                n_slots: n_slots as u32,
                 cand_start: c0 as u32,
                 n_cand: n_cand as u32,
                 q_off,
                 qclip_w,
                 is_kv4: self.kv4 as u32,
-                pad: 0,
+                key_by_pid: key_by_pid as u32,
+                pt_wrap,
                 tau,
-                pad1: [0; 3],
+                pad1: [0; 2],
             };
-            e.buf(&st.sum_buf, sum_byte_off, 8);
+            e.buf(&st.sum_buf, 0, 8);
             e.buf(&st.scores_buf, 0, 9);
-            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand, NKV, 1), 128);
+            if key_by_pid {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                e.buf(&p.tables[parity], p.seqs[seq].full.off * 4, 10);
+            }
+            let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
+            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+            if key_by_pid { e.unbind(10); }
             e.unbind(8);
             e.unbind(9);
         }
@@ -1508,7 +1594,10 @@ impl Engine {
                 cand_scores.push(mx);
             }
             let sel = crate::sparse::select_pages(total_pages, cfg, &cand_scores);
-            let dst = unsafe { std::slice::from_raw_parts_mut(st.sel_buf.dev_ptr() as *mut u32, sel.len()) };
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut((self.page_sets.as_ref().expect("page sets").dev_ptr() as *mut u32)
+                    .add(list_slot * self.list_stride()), sel.len())
+            };
             dst.copy_from_slice(&sel);
             sel
         };
@@ -1911,4 +2000,62 @@ impl Engine {
     }
 
 
+}
+
+
+/// The K/V storage layout an engine produces. A blob that does not match must be refused, never
+/// reinterpreted. `fingerprint` covers weights, quantisation, `.qualia`, rope and geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvFormat {
+    /// bytes per K/V element: 2 fp16, 1 kv8
+    pub kvb: usize,
+    /// full-attention pages are WHT-KV4
+    pub kv4: bool,
+    pub n_full_slots: usize,
+    /// 0 when the blob does not record a seam (e.g. a v1 `.ikv`)
+    pub n_swa_slots: usize,
+    pub full_page_bytes: usize,
+    /// 0 when the blob does not record a seam
+    pub swa_page_bytes: usize,
+    /// 0 when the blob does not record a seam
+    pub cs_bytes: usize,
+    pub fingerprint: u64,
+}
+
+impl KvFormat {
+    pub fn label(&self) -> &'static str {
+        if self.kv4 { "kv4" } else if self.kvb == 1 { "kv8" } else { "fp16" }
+    }
+
+    /// Refuse a blob that came from a different layout, model or cartridge. Optional fields (`0`)
+    /// are skipped so a v1 `.ikv` without a seam still validates; the fingerprint already covers
+    /// vocab/rope/geometry.
+    pub fn check(&self, want: &KvFormat) -> Result<(), String> {
+        if self.kvb != want.kvb || self.kv4 != want.kv4 {
+            return Err(format!(
+                "KV mode mismatch: blob is {} ({} B/elt), engine is {} ({} B/elt)",
+                self.label(), self.kvb, want.label(), want.kvb));
+        }
+        if self.full_page_bytes != want.full_page_bytes
+            || (self.swa_page_bytes != 0 && self.swa_page_bytes != want.swa_page_bytes)
+        {
+            return Err(format!(
+                "KV page geometry mismatch: blob {}B full / {}B SWA, engine {}B / {}B",
+                self.full_page_bytes, self.swa_page_bytes, want.full_page_bytes, want.swa_page_bytes));
+        }
+        if self.n_full_slots != want.n_full_slots
+            || (self.n_swa_slots != 0 && self.n_swa_slots != want.n_swa_slots)
+        {
+            return Err(format!(
+                "KV slot count mismatch: blob {} full / {} SWA, engine {} / {}",
+                self.n_full_slots, self.n_swa_slots, want.n_full_slots, want.n_swa_slots));
+        }
+        if self.cs_bytes != 0 && self.cs_bytes != want.cs_bytes {
+            return Err(format!("KV conv-seam width mismatch: blob {} B, engine {} B", self.cs_bytes, want.cs_bytes));
+        }
+        if self.fingerprint != want.fingerprint {
+            return Err("K/V blob was produced by a different model or .qualia cartridge".into());
+        }
+        Ok(())
+    }
 }

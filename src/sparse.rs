@@ -32,6 +32,10 @@ use crate::paged::KV_BLK;
 
 /// Bytes of one `(slot_i, page, g)` Quest summary (`PageQuestSum` in `src/hip_kv4.hip`)
 pub const QUEST_SUM_BYTES: usize = 264;
+/// Candidate pages scored per `k_score_pages_quest` block (`QS_CHUNK` in the kernel): the query
+/// scale/norm/WHT is prepared once per block and reused, so this only trades occupancy for less
+/// redundant query work.
+pub const QUEST_SCORE_CHUNK: usize = 32;
 /// Default number of always-kept initial sink pages (page 0 = tokens 0..31)
 pub const DEFAULT_SINK_PAGES: usize = 1;
 /// Default number of always-kept trailing recent pages (4 pages = 128 tokens)
@@ -71,9 +75,9 @@ impl SparseCfg {
     }
 }
 
-/// Total VRAM bytes for the always-resident Quest summary table `[n_full_slots][max_pages][NKV]`.
-pub fn summary_table_bytes(n_full_slots: usize, max_pages: usize) -> usize {
-    n_full_slots * max_pages * NKV * QUEST_SUM_BYTES
+/// Total VRAM bytes for the always-resident Quest summary table `[n_pages][n_full_slots][NKV]`.
+pub fn summary_table_bytes(n_full_slots: usize, n_pages: usize) -> usize {
+    n_pages * n_full_slots * NKV * QUEST_SUM_BYTES
 }
 
 /// Select sorted logical page indices given candidate Quest scores for `[cand_start .. cand_end)`.
@@ -85,10 +89,12 @@ pub fn select_pages(total_pages: usize, cfg: SparseCfg, cand_scores: &[f32]) -> 
     let n_cand = cand_end - cand_start;
     assert_eq!(cand_scores.len(), n_cand, "candidate score length mismatch");
 
+    // only finite scores are eligible (a rejected or degenerate bound cannot be selected)
     let mut ranked: Vec<(usize, f32)> = cand_scores
         .iter()
         .enumerate()
-        .map(|(i, &s)| (cand_start + i, if s.is_nan() { f32::NEG_INFINITY } else { s }))
+        .filter(|(_, s)| s.is_finite())
+        .map(|(i, &s)| (cand_start + i, s))
         .collect();
     // Highest score first; deterministic lower-page tie-break
     ranked.sort_unstable_by(|a, b| {

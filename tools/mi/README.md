@@ -378,12 +378,16 @@ over loop-CD-adjusted logits for both conditions.
 
 ## Invariants
 
-* one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring,
-  `tools/mi/gpuq.py` wraps that same lock and publishes owner/eta/note so a waiter can decide
-  whether to return later instead of polling, and `gpuq status` names the current holder. It
-  defers (publishes only) when the command locks the GPU itself -- `arm`/`kls`/`eval_harness`
-  run `docker exec ink flock <lock>`, so holding it here as well deadlocks the job against
-  itself,
+* one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring.
+  `tools/mi/gpuq.py run -- <cmd>` is the queue: it holds that lock for the whole command and
+  publishes owner/eta/note so a waiter can decide whether to return later instead of polling;
+  `gpuq status` names the holder, any bare `flock` still waiting, and what runs under it. The
+  command runs with `MI_LOCK_HELD=1`, and every driver here (`kls`, `circuits`, `eval_harness`,
+  `tools/inkdev.sh`) skips its own `flock` when it is set, so a job may be wrapped in anything
+  without the wrapper and the tool waiting on each other. `run` used to decide from the command
+  line whether to defer; a wrapper script hid the tool's name and the job deadlocked. A command
+  with a raw `flock` of its own takes `--defer-lock`, and `run` names a bare `flock` that waits
+  on the lock it holds,
 * `INK_VRAM_RESERVE=536870912` on the dev card,
 * never commit `*.gguf`, `*.pt`, `*.npz`, `*.npy`, `*.safetensors`; `.qualia`, JSON, Python
   and Markdown are tracked. `ref/mechinterp-weightspace/` stays untouched,

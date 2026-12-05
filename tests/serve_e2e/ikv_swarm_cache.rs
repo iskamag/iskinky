@@ -131,7 +131,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         assert_eq!(st.chunk_hits, 1, "expected .ikv cartridge hit");
         assert_eq!(st.chunk_reused_tokens, cart_loaded.tokens.len(), "expected full .ikv cartridge reused");
         assert!(st.host_promotions >= 1, "expected host->GPU promotion on .ikv hit");
-        assert_eq!(stitched_out.cached_prefix_tokens, cart_loaded.tokens.len());
+        assert_eq!(stitched_out.cached_tokens, cart_loaded.tokens.len());
 
         let exact_match = raw_out.tokens.iter().zip(&stitched_out.tokens).filter(|(a, b)| a == b).count();
         let dec = |toks: &[u32]| -> String {
@@ -174,7 +174,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         let st = srv.stats();
         assert_eq!(st.chunk_hits, 1, "sub-1024-tok .ikv with SWA tail seam must hit even with short suffix!");
         assert_eq!(st.chunk_reused_tokens, cart_loaded.tokens.len());
-        assert_eq!(out.cached_prefix_tokens, cart_loaded.tokens.len());
+        assert_eq!(out.cached_tokens, cart_loaded.tokens.len());
         let txt = String::from_utf8_lossy(&out.tokens.iter().flat_map(|&t| tk.decode_bytes(t)).collect::<Vec<u8>>()).to_string();
         assert!(!txt.trim().is_empty(), "SWA-tail-pasted output must be coherent");
         eprintln!(
@@ -207,7 +207,7 @@ fn ikv_and_swarm_cache_end_to_end() {
             let o = srv.run().pop().unwrap();
             let st = srv.stats();
             assert_eq!(st.prefix_hits, 1, "bos_sink=0 .ikv must hit exact prefix cache");
-            assert_eq!(o.cached_prefix_tokens, cart0.tokens.len());
+            assert_eq!(o.cached_tokens, cart0.tokens.len());
             o
         };
         assert_eq!(seam_out.tokens, ref_out.tokens, "bos_sink=0 .ikv SWA+CS seam must be 100% bit-exact!");
@@ -340,7 +340,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         assert!(st_cx.chunk_reused_tokens >= 256, "expected >=256 cross-user tokens reused, got {}", st_cx.chunk_reused_tokens);
         eprintln!(
             "[ikv_swarm] Cross-user User X hit: cached={} tok (chunk_hits={}, chunk_reused={})",
-            cx_out.cached_prefix_tokens, st_cx.chunk_hits, st_cx.chunk_reused_tokens
+            cx_out.cached_tokens, st_cx.chunk_hits, st_cx.chunk_reused_tokens
         );
 
         // Turn 2: ALL 12 subagents return with Turn 1 prompt + Turn 1 generated output + tool result!
@@ -363,10 +363,10 @@ fn ikv_and_swarm_cache_end_to_end() {
         assert_eq!(t2_outcomes.len(), n_agents);
         let st2 = srv.stats();
         let t2_promos = st2.host_promotions - promos_before_t2;
-        let total_t2_cached: usize = t2_outcomes.iter().map(|o| o.cached_prefix_tokens).sum();
+        let total_t2_cached: usize = t2_outcomes.iter().map(|o| o.cached_tokens).sum();
         let total_t2_prompt: usize = t2_outcomes.iter().map(|o| o.prompt_tokens).sum();
         let multi_turn_gen_hits = t2_outcomes.iter().enumerate()
-            .filter(|&(a, o)| o.cached_prefix_tokens > t2_expected_min_cached[a])
+            .filter(|&(a, o)| o.cached_tokens > t2_expected_min_cached[a])
             .count();
         eprintln!(
             "[ikv_swarm] Turn 2 ({n_agents} agents): cached={total_t2_cached}/{total_t2_prompt} ({:.1}%), host_promotions=+{t2_promos} (total {}), multi_turn_gen_hits={multi_turn_gen_hits}/{n_agents}, spills={}",

@@ -290,13 +290,19 @@ impl Engine {
                              tok_index: (self.tok_base(seq) + p0) as u32, ty: self.tok_embd.ty, eps: self.eps };
         self.go(&e, C_EMBED, "k_embed", &ea, (t, 1, 1), 256);
         self.apply_embd_overrides(&e, b.vec(0), &[(seq, p0, t, 0)]);
+        // The chunk's page set per kind, built once for all of its layers: the tile reads the same
+        // list in every layer of a kind, and the table does not change again until the next chunk.
+        let page_sets: [Option<(u32, u32)>; 2] = if self.paged_mode {
+            [self.prefill_page_set(seq, 0, p0, t, opts.swa_min_kpos, self.page_set_slot(seq, 0, false)),
+             self.prefill_page_set(seq, 1, p0, t, opts.swa_min_kpos, self.page_set_slot(seq, 1, false))]
+        } else { [None, None] };
         let tap_on = self.dspark_enabled();
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 0); }
-            cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts);
+            cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts, page_sets);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -308,7 +314,7 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, t, 2); }
-                cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, opts);
+                cur = self.layer_b(&e, seq, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, opts, page_sets);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             // --loop-cd: gather this pass's last row out of the per-token vectors into decode vectors. The
@@ -327,7 +333,7 @@ impl Engine {
                 snap = Some(dv);
             }
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts); }
+        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts, page_sets); }
         if tap_on {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
             st_all.push(b.vec(cur));
@@ -367,7 +373,8 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_b(&self, e: &Enc, seq: usize, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
-               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], opts: PrefillOpts) -> usize {
+               msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], opts: PrefillOpts,
+               page_sets: [Option<(u32, u32)>; 2]) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -486,7 +493,14 @@ impl Engine {
                 if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
             };
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
-            let pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos };
+            let mut pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos, ..Default::default() };
+            // a range the stream does not map whole (or the forced full-attention differential) reads
+            // its page set (slot 7); the set itself was built once for the chunk
+            let kind = if l.swa { 0 } else { 1 };
+            if let Some((sel_off, nkeys)) = page_sets[kind] {
+                pa.sel_off = sel_off; pa.nkeys = nkeys;
+                e.buf(self.page_sets.as_ref().unwrap(), 0, 7);
+            }
             // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=swin).
             let use_qt16 = t > 16 && (!l.swa || p0 + t <= swin);
             let (kname, aqt, atg) = if use_qt16 {
@@ -495,7 +509,10 @@ impl Engine {
                 (if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
             };
             self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
+            if pa.nkeys != 0 { self.listed_prefills.set(self.listed_prefills.get() + 1); }
             e.unbind(8);
+            // slot 7 is bind()'s counter; the listed launch borrows it and hands it back
+            e.buf(&self.ctr, 0, 7);
         }
         else if t > 16 && (!l.swa || p0 + t <= swin) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
@@ -614,6 +631,33 @@ impl Engine {
     }
 
     // ======================================================================== packed multi-sequence prefill (phase 3c)
+
+    /// Differential knob: hand every paged prefill's full-attention layers their identity page list
+    /// (the `INK_PF_LISTED` env). Full attention only: see `prefill_page_set`.
+    pub fn set_prefill_listed(&self, on: bool) { self.pf_listed.set(on); }
+
+    /// The page set a paged prefill chunk reads for `seq` in `kind`: `None` when the stream maps every
+    /// page of the chunk's read range (the identity list, read by the contiguous instantiation),
+    /// otherwise `(sel_off, nkeys)` of the ascending list of mapped pages, written into
+    /// `page_sets[slot]` for the tile's slot 7.
+    ///
+    /// `INK_PF_LISTED=1` hands the identity list to the listed instantiation too, which makes it a
+    /// differential of the contiguous one (bit-identical). That is full attention only: its list is
+    /// `0..hi` and grows at the end, so a later chunk's write leaves an earlier chunk's `nkeys` prefix
+    /// intact while its launch is in flight. A sliding-window list also moves at the front, so forcing
+    /// one would race the chunk pipeline; the SWA tile is covered by the harness instead.
+    ///
+    /// The read range: a full-attention layer reads `[0, p0 + t)` (`prefill_range_from` returns the
+    /// range a chunk *writes*, which starts at `p0 / KV_BLK`; `lo` is overridden), an SWA layer the
+    /// window from its first query, floor included.
+    fn prefill_page_set(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize, slot: usize) -> Option<(u32, u32)> {
+        let (lo, hi) = crate::paged::prefill_range_from(kind, p0, t, min_kpos);
+        let lo = if kind == 0 { lo } else { 0 };
+        let force = self.pf_listed.get() && kind == 1;
+        // a tile's `sel` is a u32 page offset into the bound buffer; `nkeys` bounds its key loop
+        let (sel_off, n_pages) = self.page_set(seq, kind, lo, hi, slot, force)?;
+        Some((sel_off, n_pages * crate::paged::KV_BLK as u32))
+    }
 
     pub(super) fn ensure_packed_meta(&self, n_u32: usize) {
         let bytes = (n_u32 * 4).max(4096);
@@ -822,11 +866,21 @@ impl Engine {
         } else {
             (qtiles_off, qtile_klo_off, n_qtiles)
         };
-        self.ensure_packed_meta(meta.len());
-        {
-            let m = self.packed_meta.borrow();
-            m.as_ref().unwrap().write_range(0, &meta);
+        // Per-tile page-set arrays follow the tile tables in META: for each kind and each tile table
+        // (the launch's QT16 one and its QT8 one) the tile's list offset into slot 7 and its key count
+        // (0: the contiguous range). They are filled once the chunk's pages are mapped, below.
+        let tile_qts = [if total_t > 16 { 16 } else { 8 }, if total_t > 16 && any_swa_wrap { 8 } else if total_t > 16 { 16 } else { 8 }];
+        let mut set_offs = [0u32; 8];
+        for kind in 0..2 {
+            for (qi, &qt) in tile_qts.iter().enumerate() {
+                let n_tiles: usize = segs.iter().map(|s| s.len.div_ceil(qt)).sum();
+                set_offs[kind * 4 + qi * 2] = meta.len() as u32;
+                meta.extend(std::iter::repeat(0u32).take(n_tiles));
+                set_offs[kind * 4 + qi * 2 + 1] = meta.len() as u32;
+                meta.extend(std::iter::repeat(0u32).take(n_tiles));
+            }
         }
+        self.ensure_packed_meta(meta.len());
 
         let mut e = Enc::new(cb);
         self.bind(&e);
@@ -847,6 +901,31 @@ impl Engine {
             for (src, dst) in cs { self.paged_page_copy(&e, 0, src, dst); }
             self.paged_write_dirty(&e, s.seq, 0);
             if alpha != 0.0 { self.paged_write_dirty(&e, s.seq, 1); }
+        }
+        // a segment whose read range the stream does not map whole (or its full-attention layers, under
+        // the INK_PF_LISTED differential) reads its page set
+        for (si, s) in segs.iter().enumerate() {
+            for kind in 0..2 {
+                let slot = self.page_set_slot(si, kind, false);
+                let set = self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, slot);
+                let (sel, nk) = set.unwrap_or((0, 0));
+                // every layer of this kind reads the segment's set in one launch of its own
+                if nk != 0 {
+                    let n_layers = self.layers.iter().filter(|l| l.swa == (kind == 0)).count();
+                    self.listed_prefills.set(self.listed_prefills.get() + n_layers);
+                }
+                for (qi, &qt) in tile_qts.iter().enumerate() {
+                    for q in 0..s.len.div_ceil(qt) {
+                        let tile = segs.iter().take(si).map(|x| x.len.div_ceil(qt)).sum::<usize>() + q;
+                        meta[set_offs[kind * 4 + qi * 2] as usize + tile] = sel;
+                        meta[set_offs[kind * 4 + qi * 2 + 1] as usize + tile] = nk;
+                    }
+                }
+            }
+        }
+        {
+            let m = self.packed_meta.borrow();
+            m.as_ref().unwrap().write_range(0, &meta);
         }
 
         // Embed each segment straight into its packed slice of b.vec(0).
@@ -870,7 +949,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len());
+        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs);
 
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
@@ -976,7 +1055,7 @@ impl Engine {
         &self,
         e: &Enc,
         t: usize,
-        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize),
+        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8]),
         slot: usize,
         ip: usize,
         cur: usize,
@@ -985,7 +1064,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
-        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs) = meta_offs;
+        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -1084,9 +1163,14 @@ impl Engine {
         } else {
             (qtiles8_off, qtile8_klo_off, n_qtiles8)
         };
+        // the tile's page set (list offset and key count per tile) lives in META after the tile tables
+        let set = if l.swa { 0 } else { 4 };
+        let set = &set_offs[set + if use_qt16 { 0 } else { 2 }..set + if use_qt16 { 0 } else { 2 } + 2];
         let pba = PackedBAttnArgs {
-            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off, pad1: 0,
+            a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off,
+            sel_off0: set[0], nkeys0: set[1], pad: [0; 3],
         };
+        if let Some(ps) = self.page_sets.as_ref() { e.buf(ps, 0, 7); }
         let (akname, atg) = if use_qt16 {
             (if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }, 256usize)
         } else {
@@ -1094,6 +1178,8 @@ impl Engine {
         };
         self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
         e.unbind(9);
+        // slot 7 is bind()'s counter; the attention borrows it for the page set
+        e.buf(&self.ctr, 0, 7);
 
         // Update K/V conv state per segment (META at slot 8).
         {
