@@ -16,6 +16,25 @@ use super::*;
 // ============================================================================
 // Zero-dependency HTTP/SSE server for `inkling serve-paged` (no persona adapter)
 // ============================================================================
+/// `contexts` entries name a published context, a copy count and the page-aligned position it is
+/// inserted at; `from_page` and `pages` mount a page range of it instead of the whole (`pages`
+/// absent or 0: through its end). The adapter invents no offset: a missing `at` is an error, not a
+/// prefix.
+fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
+    let Some(arr) = json.get("contexts").and_then(|v| v.as_arr()) else { return Ok(Vec::new()); };
+    let mut out = Vec::with_capacity(arr.len());
+    for c in arr {
+        let id = c.get("id").and_then(|x| x.as_u64()).ok_or("each context needs an id")?;
+        let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
+        let at = c.get("at").and_then(|x| x.as_u64()).ok_or("each context needs a page-aligned at")? as usize;
+        let field = |k: &str| c.get(k).and_then(|x| x.as_u64()).map(|v| v as usize);
+        let (from_page, pages) = (field("from_page").unwrap_or(0), field("pages").unwrap_or(0));
+        out.push(if from_page == 0 && pages == 0 { CtxAttach::new(id, gain, at) }
+                 else { CtxAttach::range(id, gain, at, from_page, pages) });
+    }
+    Ok(out)
+}
+
 
 #[derive(Clone)]
 pub struct ServeHttpCfg {
@@ -451,11 +470,11 @@ pub(super) fn handle_http_conn(
     if method == "GET" && path == "/stats" {
         let s = shared.0.lock().unwrap().stats;
         let body = format!(
-            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+            "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
             s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
             s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
             s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
-            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens,
+            s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits, s.scr_replayed_tokens, s.mount_replayed_tokens,
             s.host_spills, s.host_promotions, s.host_prefix_entries, s.host_chunk_entries,
             s.host_cache_bytes, s.mounted_ikv,
             s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
@@ -643,13 +662,14 @@ pub(super) fn handle_http_conn(
     let top_k = json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k);
     let top_p = json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p);
     let seed = json.get("seed").and_then(|v| v.as_f64()).map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
-    let contexts: Vec<CtxAttach> = json.get("contexts").and_then(|v| v.as_arr()).map(|a| {
-        a.iter().filter_map(|c| {
-            let id = c.get("id").and_then(|x| x.as_u64())?;
-            let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
-            Some(CtxAttach::new(id, gain))
-        }).collect()
-    }).unwrap_or_default();
+    let contexts = match parse_contexts(&json) {
+        Ok(c) => c,
+        Err(e) => {
+            write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                &format!("{{\"error\":{}}}\n", json_escape(&e)));
+            return;
+        }
+    };
 
     let (prompt_toks, embd_overrides) = if path == "/v1/chat/completions" {
         match render_openai_chat_tokens(

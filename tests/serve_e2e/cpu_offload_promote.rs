@@ -214,3 +214,67 @@ fn cpu_offload_scheduler_demotes_during_long_prefill_and_promotes_back() {
     assert_eq!(st.free_swa_pages, st.total_swa_pages, "SWA page leak after hetero demote/promote");
     assert_eq!(st.free_full_pages, st.total_full_pages, "full page leak after hetero demote/promote");
 }
+
+/// A demoted stream detaches its context mount (the CPU copy already holds the rows) and keeps
+/// decoding; promotion continues from the copied pages without re-attaching the mount.
+#[test]
+#[ignore]
+fn a_demoted_stream_detaches_its_mount_and_keeps_decoding() {
+    use inkling::serve::CtxAttach;
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1536,
+            kv8: true,
+            kv4: false,
+            streams: 4,
+            page_budget: Some(PageBudget::with_mib_and_split(512, 0.55)),
+            ..Default::default()
+        },
+    );
+    let tk = Tokenizer::load(&eng.g);
+    let mut srv = PagedBatchEngine::new(&eng, 4)
+        .with_prefix_sharing(false)
+        .with_cpu_offload(true, 256);
+    let passage = tk.encode(
+        "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, stopping \
+         only at the salt marsh and the old ferry pier, where the guard hands the mail to the \
+         ferryman and the ferryman signs for it in a book under the bench.", true);
+    let (cid, _) = srv.publish_context(&passage, "rail", "night timetable", 0, "real").expect("publish");
+    let ctx_tokens = srv.shared_list().into_iter().find(|c| c.id == cid).expect("listed").tokens;
+
+    let short = tk.encode("Count from one to twenty carefully: 1, 2, 3, 4,", true);
+    let id1 = srv.admit(ServeReq { contexts: vec![CtxAttach::new(cid, 1, 0)],
+                                   ..ServeReq::greedy(short, 24, Some(tk.eos)) }).expect("admit mounted stream");
+    for _ in 0..3 { srv.step(); }
+    assert_eq!(srv.stats().decoding, 1, "the mounted stream should be decoding");
+    assert_eq!(srv.peer_stats().attached_ctx, 1, "the stream holds one mount");
+
+    let mut long_text = String::from("Summarize the key principles of distributed systems:\n");
+    for i in 0..70 {
+        long_text.push_str(&format!("Section {i}: Consensus protocols balance consistency, availability, and partition tolerance across replicated state machines.\n"));
+    }
+    let long_prompt: Vec<u32> = tk.encode(&long_text, true).into_iter().take(1024).collect();
+    let id2 = srv.admit(ServeReq::greedy(long_prompt, 12, Some(tk.eos))).expect("admit long prefill");
+
+    let outcomes = srv.run();
+    let st = srv.stats();
+    assert!(st.cpu_demotions >= 1, "expected the mounted stream to demote");
+    assert!(st.cpu_decode_tokens >= 1, "the CPU copy must keep decoding");
+    assert_eq!(srv.peer_stats().attached_ctx, 0, "demotion must detach the mount");
+    assert_eq!(srv.peer_stats().live, 1, "only the published context stays live");
+    let o1 = outcomes.iter().find(|o| o.id == id1).expect("mounted outcome");
+    let o2 = outcomes.iter().find(|o| o.id == id2).expect("long outcome");
+    assert!(!o1.tokens.is_empty() && !o2.tokens.is_empty());
+    assert!(o1.cached_tokens >= ctx_tokens, "the mounted context stays credited");
+    srv.release_peer(cid).expect("release");
+    assert_eq!(srv.peer_stats().live, 0, "the published context is freed");
+    let st = srv.stats();
+    assert_eq!(st.free_swa_pages, st.total_swa_pages, "SWA page leak after demote/promote");
+    assert_eq!(st.free_full_pages, st.total_full_pages, "full page leak after demote/promote");
+    println!("[hetero serve] mounted stream: {ctx_tokens} cached, {} CPU tokens, mount detached",
+             st.cpu_decode_tokens);
+}

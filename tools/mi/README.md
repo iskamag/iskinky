@@ -20,6 +20,10 @@ layer plus a pass mask.
 | `weightspace.py` | attribution, surgical selection, pass differentials, probes/gates, cartridge recipes |
 | `heads.py` | head-level interventions through the output gate + NoPE induction-head guard |
 | `circuits.py` | head-level circuits on the engine: causal induction score + downstream influence per head |
+| `circuit_probe.py` | routed-expert capture for teacher-forced traces, then per-execution neuron/head/first-order attribution towards a cartridge direction (the CircuitLens adaptation; no transcoders) |
+| `circuit_score.py` | score captured expert activations against the engine's own `ffn_down_exps`, so the neuron ranking needs no checkpoint-sized host memory |
+| `axes.py` | one cartridge per candidate direction in the archive's tensor banks at a common calibrated dose, plus `--table` to rank a screened battery |
+| `modules.py` | split a composed cartridge into flips / neuralese / affect parts (classified by cosine), so a module can be scored part by part |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
@@ -92,6 +96,32 @@ axis against `meta["execs"]`.
 verbatim), so a corpus costs one load instead of one per sample; `meta["samples"]` gives the
 `[first_row, rows]` span of each line and `ProbeDump.sample_rows(tap)` splits them. Two runs of
 the same prompt agree bit-for-bit whether it was captured alone or as a line in a file.
+
+### Circuit reading of a cartridge (Cloud capture, local scoring)
+
+The two levers that compress thinking (`neuralese`, `loop_bold`) are additive `POST_FFN` biases,
+so a direction is a known feature. `circuit_probe.py` captures what writes into it:
+
+```sh
+# one load, one forward per (trace, arm): prompt + stored thinking text, prefill only
+python3 circuit_probe.py prefill_all --loader archive --dirs lever_dirs.npz \
+    --traces circuit_traces.json --attn --top-k 256 --out /content/out
+python3 circuit_probe.py summary --dirs lever_dirs.npz --top-k 256 --out /content/out
+# score the captures against the engine's own down projection, no 49 GiB host load
+python3 tools/mi/circuit_score.py --captures target/mi/colab_out \
+    --gguf /models/Inkling-2-Mini-AD-IQ4_XS.gguf --dirs target/mi/lever_dirs.npz \
+    --out target/mi/score_base --arms base
+```
+
+Run `tools.mi.kls` **bare**, never inside `gpuq run`: `kls` takes `flock` itself, so a wrapper
+that already holds the lock deadlocks it (the `flock` child sits at 0 % CPU forever). `gpuq run`
+defers only for the tools it knows, and a shell script is not one of them.
+
+`summary` prints every overlap next to its trace-to-trace null; the pair of lever directions
+recruits neuron sets that are indistinguishable from that null at a few traces, so quote the
+null before quoting the overlap. `tools/mi/colab_exec.sh FILE MARKER` retries a `colab exec`
+whose websocket drops; long jobs must be launched with `setsid nohup ... < /dev/null`, or a
+dropped cell interrupts the child.
 
 `eval_harness` starts `serve-paged` itself (container `ink`, lock `/w/.inkling-gpu.lock`,
 `INK_VRAM_RESERVE=536870912`) and kills it on exit. Override with `MI_CONTAINER`, `MI_BIN`,
@@ -378,12 +408,16 @@ over loop-CD-adjusted logits for both conditions.
 
 ## Invariants
 
-* one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring,
-  `tools/mi/gpuq.py` wraps that same lock and publishes owner/eta/note so a waiter can decide
-  whether to return later instead of polling, and `gpuq status` names the current holder. It
-  defers (publishes only) when the command locks the GPU itself -- `arm`/`kls`/`eval_harness`
-  run `docker exec ink flock <lock>`, so holding it here as well deadlocks the job against
-  itself,
+* one GPU job at a time: `flock /w/.inkling-gpu.lock`; kill leftovers before measuring.
+  `tools/mi/gpuq.py run -- <cmd>` is the queue: it holds that lock for the whole command and
+  publishes owner/eta/note so a waiter can decide whether to return later instead of polling;
+  `gpuq status` names the holder, any bare `flock` still waiting, and what runs under it. The
+  command runs with `MI_LOCK_HELD=1`, and every driver here (`kls`, `circuits`, `eval_harness`,
+  `tools/inkdev.sh`) skips its own `flock` when it is set, so a job may be wrapped in anything
+  without the wrapper and the tool waiting on each other. `run` used to decide from the command
+  line whether to defer; a wrapper script hid the tool's name and the job deadlocked. A command
+  with a raw `flock` of its own takes `--defer-lock`, and `run` names a bare `flock` that waits
+  on the lock it holds,
 * `INK_VRAM_RESERVE=536870912` on the dev card,
 * never commit `*.gguf`, `*.pt`, `*.npz`, `*.npy`, `*.safetensors`; `.qualia`, JSON, Python
   and Markdown are tracked. `ref/mechinterp-weightspace/` stays untouched,

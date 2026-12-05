@@ -3,7 +3,8 @@
 Status: Phase 0 + 1 + 2 + 3a + 3a' merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode),
 with fp16, `--kv8`, or hybrid `--kv4` (WHT-KV4 full-attention + KV8 SWA) pages, Quest `--sparse-topk`
 paged sparse attention (with cold-page disk skipping), and `--kv-disk`. The dense sliding-window
-prefill ring is gone.
+prefill ring is gone. The readers that take a page set (the prefill tile and the single decode) are in
+[docs/shared-kv.md](shared-kv.md) §4.1.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
 and on-disk caches all need page tables and refcounted pages. The default cache is still the two dense
 position-indexed rings (`kv_swa`, `kv_full`).

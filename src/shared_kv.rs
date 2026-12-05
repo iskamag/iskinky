@@ -66,6 +66,8 @@ pub enum KvError {
     BeyondStream { end: usize, n_pos: usize },
     Unmapped { stream: usize, page: usize },
     OutOfRange { what: &'static str, value: usize, max: usize },
+    /// A control span has no seam and no rows a mid-range mount could replay.
+    MidRangeControl(CtxId),
     NoPagedKv,
 }
 
@@ -80,6 +82,7 @@ impl std::fmt::Display for KvError {
             KvError::BeyondStream { end, n_pos } => write!(f, "context end {end} beyond stream n_pos {n_pos}"),
             KvError::Unmapped { stream, page } => write!(f, "stream {stream} has no page at {page}"),
             KvError::OutOfRange { what, value, max } => write!(f, "{what} {value} exceeds {max}"),
+            KvError::MidRangeControl(id) => write!(f, "control context {id} cannot be mounted mid-range: it has no seam and no rows to replay"),
             KvError::NoPagedKv => write!(f, "sharing requires paged K/V"),
         }
     }
@@ -98,8 +101,13 @@ pub struct Mount {
     /// full-attention pages mapped, including `gain` copies
     pub pages: usize,
     pub aperture: Aperture,
+    /// the range reaches the span's tail: its seam and `first_logits` apply at the reader's frontier
+    pub tail: bool,
     /// whether the conv seam was installed at the reader's frontier
     pub seam: bool,
+    /// tokens re-run through the prefill after the mount to rebuild the sliding window and conv
+    /// seam a range that stops short of the span's tail has none of (at most `EXT`)
+    pub replay: usize,
     /// `(kind, logical page, pid)` written by this mount; detach undoes exactly these
     pub refs: Vec<(usize, usize, u32)>,
 }
@@ -208,18 +216,5 @@ pub fn decode_stream(eng: &Engine, seq: usize, pos: usize, n: usize) -> Vec<u32>
         out.push(eng.token_at_on(seq, pos));
     }
     out
-}
-
-/// The reader's real token sequence when it mounts `contexts`: each context's own tokens, `gain`
-/// copies, then the request prompt. This is what the page table holds, so the cache key, the
-/// position accounting and the K/V agree by construction.
-pub fn mount_tokens(kv: &SharedKv, contexts: &[(CtxId, usize)]) -> Result<Vec<u32>, KvError> {
-    let mut out = Vec::new();
-    for &(id, gain) in contexts {
-        let e = kv.get(id).ok_or(KvError::UnknownCtx(id))?;
-        if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
-        for _ in 0..gain { out.extend_from_slice(&e.tokens); }
-    }
-    Ok(out)
 }
 

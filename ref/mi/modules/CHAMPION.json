@@ -1,0 +1,78 @@
+{
+ "file": "champion_neuralese_a013.q2",
+ "sha256": "b273967a7a85d695c7e293bbd736f53835c8a7e24a11c05f84575223fe3fe2d6",
+ "what": "neuralese bias, 24 loop executions (18-41), alpha 0.13 raw; no weight edits, no affect biases",
+ "provenance": "tools/mi/levers.py neuralese --alpha 0.13 --out target/mi/levers/l8_a0.13.q2",
+ "dose": {
+  "mean_pct_of_res_norm": 2.12,
+  "range_pct": [
+   1.09,
+   5.06
+  ]
+ },
+ "measurements": {
+  "codebench": {
+   "passed": 11,
+   "of": 12,
+   "failing": [
+    "code_toposort"
+   ]
+  },
+  "kl": {
+   "code": {
+    "base_arm": 0.002787,
+    "arm_base": 0.001705,
+    "argmax": "16/16",
+    "positions": 16,
+    "n_tokens": 2048
+   },
+   "general": {
+    "base_arm": 0.087322,
+    "arm_base": 0.087346,
+    "argmax": "24/26",
+    "positions": 26,
+    "n_tokens": 2048
+   },
+   "note": "code KL is an order of magnitude below the shipped flips (0.0112-0.0132); the general KL is the largest measured for a single lever here, so it is the number to watch"
+  },
+  "counting_battery": {
+   "items": {
+    "triples sum40 (11)": 11,
+    "triples sum36 (15)": 15
+   },
+   "cap_6000": {
+    "alpha_0.13": "13/18 over 6 seeds",
+    "base": "3/6",
+    "alpha_0.35": "1/6",
+    "note": "base failures are cap truncation mid-derivation, not wrong answers"
+   },
+   "cap_16000": {
+    "alpha_0.13": "4/4, median 2875 tok",
+    "base": "4/4, median 7722 tok",
+    "per_cell_tokens": {
+     "a013": [
+      2570,
+      2577,
+      3173,
+      4357
+     ],
+     "base": [
+      5633,
+      7418,
+      8027,
+      14670
+     ]
+    }
+   },
+   "reading": "equal correctness, 2.7x fewer tokens at the same answers"
+  }
+ },
+ "dose_response": {
+  "1.47pct": "4/6",
+  "2.12pct": "6/6",
+  "2.61pct": "4/6",
+  "5.71pct": "1/6",
+  "note": "same 3-item battery, 2 seeds per item; the shipped champion's neuralese sits at ~6% of res_norm, past this peak"
+ },
+ "method": "temp 1, effort high; counting items at 6000 and 16000 caps, 2-6 seeds; codebench 12 executed problems"
+}

@@ -35,17 +35,22 @@ impl Rng {
 #[derive(Default)]
 struct Fake {
     spans: HashMap<SpanId, (Vec<u32>, Lane)>,
+    near: HashMap<SpanId, usize>,
     next: SpanId,
 }
 
 impl Fake {
     fn new() -> Fake { Fake { next: 1, ..Default::default() } }
     fn real(&mut self, pages: usize) -> SpanId {
+        self.real_with_near(pages, SWA_PAGES - 1)
+    }
+    fn real_with_near(&mut self, pages: usize, near: usize) -> SpanId {
         let id = self.next;
         self.next += 1;
         // distinct tokens per span, so a misplaced page is visible
         let base = id as u32 * 100_000;
         self.spans.insert(id, (((0..pages * KV_BLK).map(|i| base + i as u32)).collect(), Lane::Real));
+        self.near.insert(id, near);
         id
     }
     fn control(&mut self, pages: usize, lane: Lane) -> SpanId {
@@ -64,6 +69,7 @@ impl SpanLookup for Fake {
     }
     fn span_lane(&self, id: SpanId) -> Option<Lane> { self.spans.get(&id).map(|s| s.1) }
     fn span_pages(&self, id: SpanId) -> Option<usize> { self.span_len(id).map(|n| n / KV_BLK) }
+    fn span_near(&self, id: SpanId) -> Option<usize> { self.near.get(&id).copied() }
 }
 
 // ============================================================================
@@ -88,7 +94,7 @@ fn simulate(spans: &dyn SpanLookup, r: &Resolved, chunk: usize) -> Sim {
         let base = m.at / KV_BLK;
         for p in base..base + m.pages { supplied_full.insert(p); }
         if m.from_page + m.pages == whole && whole > 0 {
-            let w = (SWA_PAGES - 1).min(m.pages);
+            let w = (SWA_PAGES - 1).min(m.pages).min(spans.span_near(m.id).unwrap_or(0));
             for p in base + m.pages - w..base + m.pages { supplied_swa.insert(p); }
         }
         lines.push(format!("mount {} at {} pages {}", m.id, m.at, m.pages));
@@ -109,9 +115,9 @@ fn simulate(spans: &dyn SpanLookup, r: &Resolved, chunk: usize) -> Sim {
     }
     let (final_swa, _) = seq_page_demand(r.len);
     let end_page = r.len.div_ceil(KV_BLK);
-    let final_need = (end_page.saturating_sub(final_swa)..end_page)
-        .filter(|p| written.contains(p) && !supplied_swa.contains(p))
-        .count();
+    let final_lo = end_page.saturating_sub(final_swa);
+    let supplied_final = (final_lo..end_page).filter(|p| supplied_swa.contains(p)).count();
+    let final_need = final_swa.saturating_sub(supplied_final);
     Sim { full: written.len(), swa: final_need.max(peak), lines }
 }
 
@@ -147,7 +153,8 @@ fn check(spans: &Fake, p: &Placement) -> Vec<String> {
 }
 
 /// A random plan: alternating page-aligned mounts and written runs. `control` mixes in a control
-/// lane, whose rows are synthetic (so the stream has no token vector).
+/// lane, whose rows are synthetic (so the stream has no token vector). A mount takes a random page
+/// range of its span: whole, from its start, or a middle slice that reaches no tail and no seam.
 fn random_stream(rng: &mut Rng, spans: &mut Fake, control: bool) -> Placement {
     let mut p = Placement::new();
     let mut n = 0usize;
@@ -158,7 +165,10 @@ fn random_stream(rng: &mut Rng, spans: &mut Fake, control: bool) -> Placement {
             let id = if control && rng.below(8) == 0 {
                 spans.control(1 + rng.below(3), Lane::Zero)
             } else { spans.real(1 + rng.below(6)) };
-            p.map(spans, id, 0, 0, 1 + rng.below(2) as u32).unwrap();
+            let np = spans.span_pages(id).unwrap();
+            let from = rng.below(np);
+            let pages = 1 + rng.below(np - from);
+            p.map(spans, id, from as u32, pages as u32, 1 + rng.below(2) as u32).unwrap();
         }
         n += 1;
     }
@@ -229,5 +239,73 @@ fn the_near_window_is_exactly_ext_tokens() {
         // the written run's window is supplied by the mount's tail, so it pays for its own pages only
         let own = 4 + (SWA_PAGES - 1).min(pages);
         assert!(sim.swa <= own + SWA_PAGES, "pages {pages}: swa {} > {own}+window", sim.swa);
+    }
+}
+
+#[test]
+fn a_mount_does_not_erase_the_window_transient() {
+    // 40 pages mounted, no written tail: the 34-page final footprint keeps the 2 pages the
+    // 32-page seam does not cover.
+    let mut spans = Fake::new();
+    let id = spans.real(40);
+    let mut p = Placement::new();
+    p.map(&spans, id, 0, 0, 1).unwrap();
+    let d = p.resolve(&spans).unwrap().demand(&spans, 512);
+    assert_eq!(d.full, 0);
+    assert_eq!(d.swa, 2);
+    assert!(check(&spans, &p).is_empty());
+}
+
+#[test]
+fn a_long_tail_pays_for_its_own_window() {
+    // 32 mounted pages then a 256-token tail: the tail's window is 8 pages, not the 2 the
+    // old `final_swa - seam_pages` formula charged.
+    let mut spans = Fake::new();
+    let id = spans.real(32);
+    let mut p = Placement::new();
+    p.map(&spans, id, 0, 0, 1).unwrap();
+    p.append(&toks(256)).unwrap();
+    let d = p.resolve(&spans).unwrap().demand(&spans, 512);
+    assert_eq!(d.full, 8);
+    assert_eq!(d.swa, 8);
+    assert!(check(&spans, &p).is_empty());
+}
+
+#[test]
+fn a_span_without_a_seam_supplies_no_window() {
+    // A NoPE chunk pins full pages only: a mount of it cannot supply the SWA window.
+    let mut spans = Fake::new();
+    let chunked = spans.real_with_near(64, 0);
+    let seamed = spans.real(64);
+    let mut p = Placement::new();
+    p.map(&spans, chunked, 0, 0, 1).unwrap();
+    p.append(&toks(KV_BLK)).unwrap();
+    let r = p.resolve(&spans).unwrap();
+    let no_seam = r.demand(&spans, 512);
+    let mut q = Placement::new();
+    q.map(&spans, seamed, 0, 0, 1).unwrap();
+    q.append(&toks(KV_BLK)).unwrap();
+    let with_seam = q.resolve(&spans).unwrap().demand(&spans, 512);
+    assert_eq!(no_seam.full, with_seam.full);
+    assert!(no_seam.swa > with_seam.swa, "chunk {no_seam:?} vs context {with_seam:?}");
+    assert!(check(&spans, &p).is_empty());
+}
+
+#[test]
+fn a_mid_range_mount_is_charged_for_the_window_it_replays() {
+    // A range that reaches no tail supplies no window: the plan pays for every page of the final
+    // window, which holds the pages its bounded replay (at most EXT tokens) writes, plus the
+    // written run's own.
+    for pages in [2usize, 33, 64, 130] {
+        let mut spans = Fake::new();
+        let id = spans.real(pages + 2);
+        let mut p = Placement::new();
+        p.map(&spans, id, 1, pages as u32, 1).unwrap();
+        p.append(&toks(KV_BLK)).unwrap();
+        let d = p.resolve(&spans).unwrap().demand(&spans, 512);
+        let replay_pages = (pages * KV_BLK).min(inkling::engine::EXT) / KV_BLK;
+        assert_eq!(d.full, 1, "{pages} pages: {d:?}");
+        assert!(d.swa >= replay_pages + 1, "{pages} pages: {d:?} does not cover a {replay_pages}-page replay");
+        assert!(check(&spans, &p).is_empty(), "{pages} pages");
     }
 }

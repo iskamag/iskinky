@@ -187,8 +187,8 @@ fn aperture_translation_invariance() {
     println!("[swarm_core] release: live full pages {live0} -> {live}");
 }
 
-/// A near bus larger than the wrapping table maps only the window the reader can see, and a hole
-/// in that window is rejected by the admission check.
+/// A near bus larger than the wrapping table maps only the window the reader can see, and an unmapped
+/// page in that window is rejected by the admission check.
 #[test]
 #[ignore]
 fn near_bus_maps_only_the_visible_window() {

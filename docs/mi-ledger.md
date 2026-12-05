@@ -209,6 +209,39 @@ What that establishes:
 Not measured here: the coding cost of these suppressions on the engine (the `11/12 -> 10/12` above
 came from zeroing `o_proj` columns in PyTorch).
 
+## Circuit reading of the arousal + neuralese pair
+
+`tools/mi/circuit_probe.py` captures routed-expert activations on teacher-forced thinking traces
+(one forward per trace per arm; `sum(router_weight * SwiGLU_act)` per execution and expert) and
+scores them against the engine's own `blk.N.ffn_down_exps` (`IQ4_NL`): the CircuitLens
+`W_dec @ grad` term becomes `W_down @ activation`, because Inkling ships no transcoders. Record:
+`ref/mi/circuits/arousal_neuralese.json` (10 traces x 2 arms, 4,002 token rows, execs 18-41,
+thinking traces from `ref/mechinterp-neuralese/exp1_baselines.json` at effort 0.7).
+
+- **The two directions read opposite token classes.** Base arm: `u_neuralese` projects highest on
+  symbolic rows (`16.2`) and lowest on self-monitoring ones (`9.0`; symbol > prose > space >
+  prompt > monitor), and symbol > monitor holds in `197/216` (execution, trace) cells. `u_arousal`
+  is the mirror (`monitor 3.6 > prose 2.7 ~ symbol 2.2`), symbol > monitor in `44/216`.
+- **A per-exec bias flattens the axis it carries.** Under the composed cartridge the class means
+  rise uniformly (`u_arousal` 3.6 -> 12.0 on monitor, 2.2 -> 10.8 on symbol), so its monitor/symbol
+  ratio collapses from `1.6:1` to `1.1:1`; `u_neuralese` keeps its order (`22.2 > 18.8 > 18.2 >
+  16.7 > 14.8`) and its `199/216`. The bias is a constant offset, not more of the feature.
+- **Neuralese writes one-sided, arousal writes balanced.** Net signed share of the write is
+  `+0.052` for neuralese and `0.005` for arousal (range `+-0.18`): the handoff's "arousal tracks
+  magnitude, not sign" shows up in the neuron writes themselves.
+- **Each direction has its own execution profile.** Arousal's base projection is negative through
+  the first loop layers (`-16.8` at `L7 p1`) and large positive at `L17 p1` (`61.8`); neuralese
+  peaks at `L11 p1` (`83.6`). The composed bias moves the residual most at `L11 p2` (arousal
+  `+23`) and `L17 p2` (neuralese `+24`), so a constant per-exec dose is not a constant effect.
+- **The two levers do not recruit distinguishable neuron sets, and the circuit is not
+  pass-specific.** With 10 base traces: cross-lever overlap `0.173` and pass-2-vs-pass-1
+  `0.148`/`0.161`, against a per-arm trace-to-trace null of `0.184`/`0.192`. What is stable is
+  the *sign* of a neuron's write (`0.96` same-sign across traces); the top 256 carry `0.09` of
+  total `|write|`, so the write is spread over thousands of units.
+
+Activations are a bf16 dequant of the NVFP4 checkpoint and the projection is the engine's
+`IQ4_NL` down matrix, so these are rankings, not magnitudes.
+
 ## Catalogue levers, first engine runs
 
 The levers that `ref/mi/catalogue.md` carried as "measured in PyTorch, no file" and "idea only"
@@ -344,6 +377,11 @@ Do not re-litigate these without a new measurement.
 * Psych counters are reply-only; `think_words` / `think_assistant` / `think_meta` are the
   thinking channel. Battery JSONs written before the reply/thinking split are not comparable
   on those keys.
+* The psych battery's lexical counters sit at `0.00` for the base model on its 16 chit-chat
+  prompts (`hedge`, `slop`, `preach`, `sycophancy`, `persona_recital`), so a residual bias of a
+  few percent has nothing to move there: only `words`, `questions` and `help_offer` have
+  headroom. Screen affect with `--prompts slop sycophancy arcs` or by reading transcripts, not
+  with those five counters.
 * Report `codeKL` (16-prompt set) and executed Pass@1; a voice win that moves either is not
   a win. State which capability battery a number came from.
 * One GPU job at a time under `flock /w/.inkling-gpu.lock`. `INK_SKIP` changes which kernels

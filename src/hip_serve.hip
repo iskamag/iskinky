@@ -79,8 +79,9 @@ struct PackedStateArgs {
 
 struct PackedBAttnArgs {
     AttnBArgs a;         // window, qp_off, rp_off, sink_off, gate_off, out_off, relbias_w, ghalf, kpos0
-    uint n_pages, slot, pt_wrap, pad0;
-    uint pt_base, pt_stride, qtiles_off, pad1;
+    uint n_pages, slot, pt_wrap, pad0;       // pad0: META offset of the per-tile SWA key floor (0: none)
+    uint pt_base, pt_stride, qtiles_off, sel_off0;   // sel_off0: META offset of the per-tile page-set list offset (0: none)
+    uint nkeys0, pad[3];                     // nkeys0: META offset of the per-tile page-set key count
 };
 
 // Packed K/V prep: k_kvprep_paged_b_impl with per-token sequence lookup from META (slot 9) and
@@ -102,6 +103,10 @@ extern "C" __global__ void k_packed_kvprep_b(
     const uint t = blockIdx.x, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x;
     const ushort sg = (ushort) (threadIdx.x >> 5), lane = (ushort) (threadIdx.x & 31);
+    // HIPCC/gfx1030 picks a schedule for this kernel that can store outside the KV pool.
+    // Reading n_pages once more before the work keeps that schedule from being selected;
+    // the branch is unreachable because a page pool never has this entry count.
+    if (pa.n_pages == 0xdeadbeefu) { return; }
 
     const uint s = META[pa.tok_seg_off + t];
     const uint seq = META[pa.seg_seq_off + s];
@@ -235,8 +240,9 @@ extern "C" __global__ void k_packed_state_upd(
 }
 
 // Packed prefill attention over paged K/V: one 8-token query tile per blockIdx.x (each tile belongs
-// to a single sequence), calling k_attn_b_h_tile directly so arithmetic is bit-identical to
-// k_attn_b_paged for both fp16 and -DKV8. Grid: (n_qtiles, NKV, 1), block 128.
+// to a single sequence), the same tile as k_attn_b_paged, so bit-identical for fp16 and -DKV8. A tile
+// whose stream has a listed page set (per-tile META: list offset into slot 7, key count) takes the
+// LISTED instantiation. Grid: (n_qtiles, NKV, 1), block 128.
 extern "C" __global__ void k_attn_b_packed(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
     void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
@@ -253,10 +259,13 @@ extern "C" __global__ void k_attn_b_packed(
     const uint min_kpos = (pa.a.window > 0 && pa.pad0 != 0) ? META[pa.pad0 + blockIdx.x] : 0;
     PagedBRow pb;
     pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
+    pb.sel = (const uint *) __b7;
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    k_attn_b_h_tile(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
+    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
+    pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    k_attn_b_tile_dispatch<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
 // 16-query-token packed prefill attention (256 threads = 8 waves, halves K/V global loads & dequant; bit-identical!)
@@ -276,10 +285,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
     const uint min_kpos = (pa.a.window > 0 && pa.pad0 != 0) ? META[pa.pad0 + blockIdx.x] : 0;
     PagedBRow pb;
     pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
+    pb.sel = (const uint *) __b7;
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    k_attn_b_h_tile_t<16, 256>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
+    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
+    pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    k_attn_b_tile_dispatch<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
 // ------------------------------------------------------------------------------------------------

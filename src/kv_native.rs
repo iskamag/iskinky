@@ -243,6 +243,8 @@ pub trait SpanLookup {
     fn span_lane(&self, id: SpanId) -> Option<Lane>;
     /// Full-attention pages the span pins (`tokens.len() / KV_BLK`).
     fn span_pages(&self, id: SpanId) -> Option<usize>;
+    /// Trailing SWA pages the span carries as a near window (its seam), 0 if it has none.
+    fn span_near(&self, id: SpanId) -> Option<usize>;
 }
 
 /// One page-table write: map `pages` pages of `id` from `from_page`, at logical token `at`.
@@ -289,7 +291,8 @@ impl Resolved {
             for p in base..base + m.pages { supplied_full.insert(p); }
             // a near aperture exists only where the mount reaches the span's own tail
             if m.from_page + m.pages == whole && whole > 0 {
-                let w = (SWA_PAGES - 1).min(m.pages);
+                let near = spans.span_near(m.id).unwrap_or(0);
+                let w = (SWA_PAGES - 1).min(m.pages).min(near);
                 for p in base + m.pages - w..base + m.pages { supplied_swa.insert(p); }
             }
         }
@@ -316,9 +319,9 @@ impl Resolved {
         }
         let (final_swa, _) = seq_page_demand(self.len);
         let end_page = self.len.div_ceil(KV_BLK);
-        let final_need = (end_page.saturating_sub(final_swa)..end_page)
-            .filter(|p| written.contains(p) && !supplied_swa.contains(p))
-            .count();
+        let final_lo = end_page.saturating_sub(final_swa);
+        let supplied_final = (final_lo..end_page).filter(|p| supplied_swa.contains(p)).count();
+        let final_need = final_swa.saturating_sub(supplied_final);
         Demand { full: written.len(), swa: final_need.max(peak_swa_new) }
     }
 }
@@ -326,7 +329,9 @@ impl Resolved {
 /// The engine surface the KV-native API requires. Implemented by `serve::PagedBatchEngine`.
 pub trait KvNative {
     /// Publish the stream's range `[start, start + tokens.len())` as a content-addressed span.
-    fn kv_publish(&mut self, stream: usize, start: usize, tokens: &[u32], lane: Lane, seam: bool) -> Result<SpanId, ApiError>;
+    /// `first_logits` is the next-token logits after the range when it ends at the stream frontier.
+    fn kv_publish(&mut self, stream: usize, start: usize, tokens: &[u32], lane: Lane, seam: bool,
+                  first_logits: Option<(Vec<f32>, u32, usize)>) -> Result<SpanId, ApiError>;
     /// Longest prefix of `tokens` this store can supply, `(id, matched tokens)`. Real lanes only.
     fn kv_lookup_prefix(&self, tokens: &[u32]) -> Option<(SpanId, usize)>;
     /// Resolve a plan into mounts and written runs.
@@ -360,6 +365,7 @@ mod tests {
         fn span_pages(&self, id: SpanId) -> Option<usize> {
             self.span_len(id).map(|n| n / KV_BLK)
         }
+        fn span_near(&self, _id: SpanId) -> Option<usize> { Some(SWA_PAGES - 1) }
     }
 
     fn toks(n: usize) -> Vec<u32> { (0..n as u32).collect() }
