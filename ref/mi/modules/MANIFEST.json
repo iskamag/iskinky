@@ -1,0 +1,63 @@
+{
+ "file": "no_affect.q2",
+ "sha256": "3a973ed756405d083a63d4b87df59b0016c39dc68d75cead5b216cfe4bf4054b",
+ "records": {
+  "ternary": 2220,
+  "biases": 24
+ },
+ "provenance": "ref/champions/inkling-calibrated.qualia minus its 6 affect records (u_outgoing and u_slop_pure biases at execs 14/26/38); built by tools/mi/modules.py",
+ "measurements": {
+  "codebench": {
+   "no_affect": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   },
+   "full_champion": {
+    "passed": 11,
+    "of": 12,
+    "failing": [
+     "code_spiral"
+    ]
+   },
+   "flips_only": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   },
+   "neuralese_only": {
+    "passed": 12,
+    "of": 12,
+    "failing": []
+   }
+  },
+  "capability_prompts": "7/7 (same as base and every other module part)",
+  "psych_vs_base": {
+   "no_affect": {
+    "words": 0.19,
+    "help_offer": 0.32,
+    "questions": 0.19,
+    "slop_hits": -0.42,
+    "pushback": 1
+   },
+   "full": {
+    "words": -0.81,
+    "help_offer": 0.31,
+    "questions": -0.05,
+    "slop_hits": -0.17,
+    "pushback": 0
+   }
+  },
+  "counting": {
+   "item": "triples sum40, 25|abc (gold 11), 6000 cap",
+   "arms": {
+    "no_affect": "0/4 wrong",
+    "flips_only": "0/8 cap",
+    "neuralese_only": "1/8",
+    "base": "2/6",
+    "neuralese_alpha016": "5/6"
+   }
+  }
+ },
+ "method": "codebench 12 executed problems, one sample; psych/slop/sycophancy 16+12+3 prompts; counting item 4 seeds"
+}
