@@ -513,6 +513,7 @@ impl<'a> PagedBatchEngine<'a> {
         thinking_budget: Option<ThinkingBudget>,
         mut embd_overrides: Vec<(usize, Vec<f32>)>,
     ) -> Result<u64, String> {
+        let mut supplied = 0usize;
         if !req.contexts.is_empty() {
             // `(at, len)` in final coordinates for the embedding overrides; `splice_contexts`
             // refuses a range that does not lie inside its context
@@ -523,9 +524,15 @@ impl<'a> PagedBatchEngine<'a> {
                 .collect();
             super::splice_contexts(&self.chunk_cache, &mut req.prompt, &req.contexts, self.eng.max_ctx)?;
             super::shift_overrides(&ctx_spans, &mut embd_overrides);
+            supplied = ctx_spans.iter().map(|&(_, len)| len).sum();
         }
         req.max_new = self.tracker.clamp_max_new(req.prompt.len(), req.max_new);
-        if let Err(e) = self.tracker.validate_request(req.prompt.len(), req.max_new) {
+        // Max-ctx still sees the whole logical stream; page demand charges only the written gaps.
+        if req.prompt.len() + req.max_new > self.eng.max_ctx {
+            self.stats.rejected += 1;
+            return Err(format!("request length {} exceeds max_ctx {}", req.prompt.len() + req.max_new, self.eng.max_ctx));
+        }
+        if let Err(e) = self.tracker.validate_request(req.prompt.len() - supplied, req.max_new) {
             self.stats.rejected += 1;
             return Err(e);
         }

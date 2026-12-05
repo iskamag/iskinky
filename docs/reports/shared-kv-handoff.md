@@ -39,6 +39,10 @@ token indexes. `attach_impl` promotes in place under the same id. `POST /context
 `GET /kv/{id}` expose the operation and its residency; mounted spans keep their VRAM pages until
 detach. Host eviction and release now share one byte-accounting path.
 
+Static admission charges a mounted span for its table edge, not its tokens: `admit_multimodal`
+subtracts the spliced span length from the prefill page demand while max-ctx still covers the whole
+logical stream.
+
 Not done: stop policy and output span handles on the native endpoint, Host→disk demotion, and
 verify-or-refuse restore.
 
