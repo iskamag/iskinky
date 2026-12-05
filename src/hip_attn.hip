@@ -55,17 +55,23 @@ __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow &
 
 // one 16-byte unit of K and V: 8 halves of key row `p`
 template <int QT, int TH>
-__device__ __forceinline__ void at_stage_t(AttnStageT<QT> & S, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
+__device__ __forceinline__ void at_stage_t(AttnStageT<QT> & S, const float * A, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
     #pragma unroll
     for (uint q = 0; q < AT_NK * AT_NU / TH; q++) {
         const uint i = tid + q * TH, j = i >> 4, du = i & 15;
         const uint p = kc + min(j, nk - 1);
         const uint idx = (uint) ((int) p - a.kpos0);
+        // a K/V reader pass (docs/loop-kv.md) keeps this chunk's own rows in the activation arena:
+        // positions >= p0_2 are read there, older positions from the owner's cache/ring
+        const bool loc = a.cap2 != 0u && p >= a.p0_2;
+        const uint lp = loc ? p - a.p0_2 : 0u;
         int4 k, v;
 #ifdef KV8
         // an 8-bit row is HD bytes with the scale in its first eight; the paged pools only change the address
-        const kv_t * kr = pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD;
-        const kv_t * vr = pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD;
+        const kv_t * kr = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD
+                              : (pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD);
+        const kv_t * vr = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD
+                              : (pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD);
         const float kf = kv_vscale(kr), vf = kv_vscale(vr);
         #pragma unroll
         for (int w = 0; w < 2; w++) {
@@ -75,8 +81,10 @@ __device__ __forceinline__ void at_stage_t(AttnStageT<QT> & S, kv_t * KV, const 
 #else
         // two v4h (8 B) reads rather than one 16 B read: the engine only guarantees 8-byte alignment
         // of a K/V row (the kernel this replaces loaded v4h as well)
-        const kv_t * kp_ = pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD;
-        const kv_t * vp_ = pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD;
+        const kv_t * kp_ = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD
+                               : (pb ? at_page_row(KV, *pb, g, p, 0) : KV + a.k_base + (g * a.cap + idx) * HD);
+        const kv_t * vp_ = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD
+                               : (pb ? at_page_row(KV, *pb, g, p, 1) : KV + a.v_base + (g * a.cap + idx) * HD);
         kp_ += du * 8; vp_ += du * 8;
         #pragma unroll
         for (int w = 0; w < 2; w++) {
@@ -124,7 +132,7 @@ __device__ __forceinline__ void k_attn_b_h_tile_t(const uchar * PB, float * A, k
     threadgroup_barrier(0);
     for (uint kc = kstart; kc <= plast; kc += AT_NK) {
         const uint nk = min((uint) AT_NK, plast + 1 - kc);
-        at_stage_t<QT, TH>(S, KV, a, pb, g, kc, nk, tid);
+        at_stage_t<QT, TH>(S, A, KV, a, pb, g, kc, nk, tid);
         threadgroup_barrier(0);
         // ---- 6 scores: 3 rows (one query position, 3 heads) x 2 keys
         float s[3][2];

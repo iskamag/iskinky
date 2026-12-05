@@ -575,6 +575,9 @@ struct KvPrepArgs {
 struct AttnBArgs {
     uint T, p0, ring, cap, k_base, v_base, window, qp_off;
     uint rp_off, sink_off, gate_off, out_off, relbias_w, ghalf; int kpos0; uint pad2;   
+
+
+    uint k2, v2, cap2, p0_2;
 };
 
 

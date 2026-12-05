@@ -4,11 +4,13 @@
 //!   bit-exactness (plain + `--loop-cd` identity & default contrast).
 //! - `bitexact`: dense vs paged single-stream decode bit-exactness (subprocess-isolated).
 //! - `prefill_bitexact`: dense vs paged prefill bit-exactness (subprocess-isolated).
+//! - `loop_kv`: `INK_LOOP_KV` reader passes are invariant to prefill chunking (subprocess-isolated).
 //!
 //! Run all:    `./tools/inkdev.sh test paged_core --paged`
 //! Run subset: `./tools/inkdev.sh test paged_core --paged -- streams_snap_batch`
 
 mod bitexact;
+mod loop_kv;
 mod prefill_bitexact;
 mod streams_snap_batch;
 

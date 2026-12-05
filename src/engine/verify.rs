@@ -785,7 +785,7 @@ impl Engine {
     /// when a `.qualia` bias/gate/lowrank distinguishes real vs contrast tail layers).
     pub(super) fn dual_tail_enabled(&self, ntok: usize) -> bool {
         static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if ntok == 0 || ntok > MVB_MAX_NT || strict_parity() {
+        if ntok == 0 || ntok > MVB_MAX_NT || strict_parity() || self.loop_kv != LoopKv::PerLoop {
             return false;
         }
         // `ntok > 4` (`2 * ntok = 10..=16`) relies on the chunked `t0 += NT` loop in the IQ4_XS/IQ4_NL
@@ -812,6 +812,45 @@ impl Engine {
         !has_tail_qualia_asym
     }
 
+    /// INK_LOOP_KV `l02`: save (dir 0) or restore (dir 1) the owner's row for the verify spans around a
+    /// late reader's prep, which writes the reader's K/V into the owner's slots (docs/loop-kv.md).
+    fn verify_loopkv_bak(&self, e: &Enc, spans: &[VerifySpan], dir: u32, slot: usize, ip: usize) {
+        let pass = crate::qualia::slot_to_pass(slot);
+        let owner = self.loop_kv.owner(pass);
+        if self.kv_writes[slot] || owner >= pass { return; }
+        let oslot = slot_of(owner, ip);
+        let l = &self.layers[ip];
+        let kind = if l.swa { 0 } else { 1 };
+        let row_bytes = (HD * self.kvb) as u32;
+        let (n_pages, pt_wrap, pt_base, pt_stride) = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged verify without a pool");
+            let n = if l.swa { p.swa.n_pages } else { p.full.n_pages };
+            let (b, s) = p.pt_stripe(kind);
+            (n as u32, if l.swa { p.seqs[0].swa.wrap } else { p.seqs[0].full.wrap }, b, s)
+        };
+        let mut a = KvBakSpansArgs { dir, n_pages, pt_wrap, pt_base, pt_stride, row_bytes, ..Default::default() };
+        a.slot = [self.slot_kind[oslot].1 as u32; 2];
+        for sp in spans {
+            for t in 0..sp.ntok {
+                let n = a.n as usize;
+                a.seq[n] = sp.seq as u32;
+                a.pos[n] = (sp.pos0 + t) as u32;
+                a.n += 1;
+            }
+        }
+        assert!(a.n as usize <= crate::specdec::SPEC_MAX_VERIFY, "verify span list too long");
+        a.dst = [0, a.n * NKV as u32 * row_bytes];
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged verify without a pool");
+        e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+        e.buf(&self.verify_kv_bak, 0, 6);
+        e.buf(&p.tables[0], 0, 8);
+        self.go(e, C_LOOPCD, "k_loopkv_bak_spans", &a, (a.n as usize, NKV, 2), 128);
+        e.buf(&self.toks, 0, 6);
+        e.unbind(8);
+    }
+
     /// Packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention.
     #[allow(clippy::too_many_arguments)]
     fn run_verify_kv_attn(
@@ -819,6 +858,9 @@ impl Engine {
     ) {
         let l = &self.layers[ip];
         let ar = self.ar;
+        let pass = crate::qualia::slot_to_pass(slot);
+        let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass) < pass;
+        if late_reader { self.verify_loopkv_bak(e, spans, 0, slot, ip); }
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = !l.swa && self.kv4;
         let slot_i = self.slot_kind[slot].1 as u32;
@@ -984,6 +1026,7 @@ impl Engine {
                 if sp.slice0 > 0 { e.buf(&d.buf, 0, 2); }
             }
         }
+        if late_reader { self.verify_loopkv_bak(e, spans, 1, slot, ip); }
     }
 
     /// Packed multi-span sequential 4-tap post-conv (+ residual + optional MoE tiled down sum).

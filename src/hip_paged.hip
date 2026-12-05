@@ -396,18 +396,24 @@ __device__ __forceinline__ void k_kvprep_paged_b_impl(const uchar * PB, float * 
     if ((pa.flags & 1u) == 0u) {
         const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
         const float k = kv[0] * kf, v = kv[1] * vf;
+        // K/V reader (docs/loop-kv.md): bit 1 sends this chunk's own rows to the activation arena
+        // (bound at slot 3) instead of the owner's pages, at (g, pos - kpos0) with stride cap.
         const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
         const uint pid = pt[pg_index(page, pa.pt_wrap)];
-        const ulong base = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+        const bool loc = (pa.flags & 2u) != 0u;
+        const uint idx = (uint) ((int) pos - a.kpos0);
+        const ulong pb_ = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+        const ulong base = loc ? (ulong) a.k_base + (ulong) (g * a.cap + idx) * HD : pb_;
+        const ulong vbase = loc ? (ulong) a.v_base + (ulong) (g * a.cap + idx) * HD : pb_ + NKV * (KV_PAGE * HD);
 #ifdef KV8
         // the same code, scale and quantisation as k_kvprep_b's row (src/kernels.hip)
         const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
         const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
         KV[base + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
-        KV[base + NKV * (KV_PAGE * HD) + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
+        KV[vbase + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
 #else
         KV[base + tid] = h16(k);
-        KV[base + NKV * (KV_PAGE * HD) + tid] = h16(v);
+        KV[vbase + tid] = h16(v);
 #endif
     }
 }
@@ -515,7 +521,7 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
 // byte backup. One entry per (slot, K or V); the pool is bound at 3, the backup at 8, the stream's page
 // table at 9. dir 0: pool -> backup, dir 1: backup -> pool. Byte copies only: a kv8 row moves as it is.
 // `dst` is a byte offset; an entry's copy is NKV rows of HD * sizeof(kv_t) bytes.
-struct KvBakPagedArgs { uint n, dir, n_pages, pt_wrap, pos, pad[3]; uint slot[12]; uint dst[12]; };
+struct KvBakPagedArgs { uint n, dir, n_pages, pt_wrap, pos, pad[3]; uint slot[24]; uint dst[24]; };
 
 extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                              void * __b6, void * __b7, void * __b8, void * __b9) {
@@ -533,6 +539,37 @@ extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __
     unsigned char * b = BAK + (ulong) a.dst[e] + (ulong) g * (HD * sizeof(kv_t));
     for (uint i = threadIdx.x; i < HD * sizeof(kv_t); i += blockDim.x)
         if (a.dir) p[i] = b[i]; else b[i] = p[i];     // dir 1: restore, dir 0: save (Engine::kv_row_bak)
+}
+
+// INK_LOOP_KV `l02` verify: save/restore one owner slot's K/V rows for the verify spans' positions.
+// `seq[i]`/`pos[i]` are the flat token list (<= SPEC_MAX_VERIFY); each entry is one (slot, K|V).
+// Pool at 3, backup at 6, page table at 8. `dst[e]` is a byte offset; the row for (i, g) is
+// `dst[e] + (i * NKV + g) * row_bytes`.
+struct KvBakSpansArgs {
+    uint dir, n_pages, pt_wrap, pt_base, pt_stride, n, row_bytes;
+    uint slot[2];
+    uint dst[2];
+    uint seq[8];
+    uint pos[8];
+};
+
+extern "C" __global__ void k_loopkv_bak_spans(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+                                              void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
+    kv_t * P = (kv_t *) __b3;
+    const KvBakSpansArgs & a = *(const KvBakSpansArgs *) __b5;
+    uchar * BAK = (uchar *) __b6;
+    const uint * ptab = (const uint *) __b8;
+    const uint i = blockIdx.x, g = blockIdx.y, e = blockIdx.z;
+    if (i >= a.n || e >= 2u) return;
+    const uint seq = a.seq[i], pos = a.pos[i];
+    const uint * pt = ptab + a.pt_base + seq * a.pt_stride;
+    const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    const ulong row = (((ulong) a.slot[e] * a.n_pages + pid) * 2 * NKV + e * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    uchar * p = (uchar *) (P + row);
+    uchar * b = BAK + (ulong) a.dst[e] + (ulong) (i * NKV + g) * a.row_bytes;
+    for (uint x = threadIdx.x; x < a.row_bytes; x += blockDim.x)
+        if (a.dir) p[x] = b[x]; else b[x] = p[x];
 }
 
 // ------------------------------------------------------------------------------------------------

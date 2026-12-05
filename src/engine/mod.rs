@@ -32,6 +32,52 @@ pub const KPS_CHUNK: usize = 32;
 /// default `--loop-cd` contrast weight (useful range 0.25-0.5, see docs/loop-cd.md; 0.0 disables it)
 pub const DEFAULT_LOOP_CD: f32 = 0.35;
 
+/// `INK_LOOP_KV`: which loop passes keep K/V rows (docs/loop-kv.md).
+///
+/// The loop block (layers 6..18) runs three times, and every execution slot has its own conv state.
+/// A *cache* is a K/V row set; only its owner pass writes rows. Every other pass of the group reads
+/// the owner's rows for the past and its own freshly computed K/V for the diagonal, so the cache
+/// does not grow with the pass count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopKv {
+    /// one cache per pass (default; the baseline is bit-exact to the reference)
+    PerLoop,
+    /// keep pass 0's and pass 2's caches; pass 1 reads pass 0's
+    L02,
+    /// keep pass 1's and pass 2's caches; pass 0 reads pass 1's
+    L12,
+    /// keep only pass 2's cache; passes 0 and 1 read it (the HF `last_loop` shape)
+    Last,
+}
+
+impl LoopKv {
+    pub fn from_env() -> LoopKv {
+        match std::env::var("INK_LOOP_KV").unwrap_or_default().to_ascii_lowercase().as_str() {
+            "" | "per_loop" | "per-loop" | "off" => LoopKv::PerLoop,
+            "l02" | "loop0+loop2" => LoopKv::L02,
+            "l12" | "loop1+loop2" => LoopKv::L12,
+            "last" | "l2" | "loop2" => LoopKv::Last,
+            other => panic!("INK_LOOP_KV={other:?}: expected per_loop, l02, l12 or last"),
+        }
+    }
+    /// The pass whose K/V rows a group keeps. Passes outside the loop block own their rows.
+    pub fn owner(self, pass: usize) -> usize {
+        match self {
+            LoopKv::PerLoop => pass,
+            LoopKv::L02 if pass == 1 => 0,
+            LoopKv::L12 if pass == 0 => 1,
+            LoopKv::Last => 2,
+            _ => pass,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self { LoopKv::PerLoop => "per_loop", LoopKv::L02 => "l02", LoopKv::L12 => "l12", LoopKv::Last => "last" }
+    }
+    /// A reader runs after its owner within a prefill chunk (`l02` only): the owner's chunk is already
+    /// in the dense sliding-window ring, which therefore needs one chunk of slack.
+    pub fn has_late_reader(self) -> bool { (1..N_PASS).any(|p| self.owner(p) < p) }
+}
+
 /// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
 /// 32-wide consumers take the routing's own tiles. Upper bound over `t * TOPK` assignments, split over NEXP
 /// experts (every expert may contribute a partial tile).
@@ -476,6 +522,14 @@ struct PackedKvPrepArgs {
     tok_seg_off: u32, seg_seq_off: u32, seg_t0_off: u32, seg_p0_off: u32,
     pad0: u32, pad1: u32,
 }
+/// INK_LOOP_KV `l02` packed prefill: save/restore the owner's chunk rows a late reader overwrites
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedKvBakArgs {
+    dir: u32, n_pages: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
+    tok_seg_off: u32, seg_seq_off: u32, seg_t0_off: u32, seg_p0_off: u32,
+    n_entries: u32, row_bytes: u32,
+    slot: [u32; 24], dst: [u32; 24],
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PackedPostConvArgs {
     a: ConvBArgs,
@@ -570,10 +624,16 @@ struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
 struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
 /// --loop-cd (prefill): the tail slots' K/V row at the prefill's last position, saved and restored
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 12], dst: [u32; 12] }
+struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 24], dst: [u32; 24] }
+/// INK_LOOP_KV `l02` verify: one owner slot's rows for the flat verify token list
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KvBakSpansArgs {
+    dir: u32, n_pages: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, n: u32, row_bytes: u32,
+    slot: [u32; 2], dst: [u32; 2], seq: [u32; 8], pos: [u32; 8],
+}
 /// the same row through a page table (`k_loopcd_kv_paged`): pool at 3, backup at 8, table at 9
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct KvBakPagedArgs { n: u32, dir: u32, n_pages: u32, pt_wrap: u32, pos: u32, pad: [u32; 3], slot: [u32; 12], dst: [u32; 12] }
+struct KvBakPagedArgs { n: u32, dir: u32, n_pages: u32, pt_wrap: u32, pos: u32, pad: [u32; 3], slot: [u32; 24], dst: [u32; 24] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CombineArgs { part_off: u32, nsplit: u32, gate_off: u32, out_off: u32 }
 
@@ -633,7 +693,11 @@ struct KvPrepArgs {
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AttnBArgs { t: u32, p0: u32, ring: u32, cap: u32, k_base: u32, v_base: u32, window: u32, qp_off: u32,
-                   rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, ghalf: u32, kpos0: i32, pad: u32 }
+                   rp_off: u32, sink_off: u32, gate_off: u32, out_off: u32, relbias_w: u32, ghalf: u32, kpos0: i32, pad: u32,
+                   /// K/V reader pass: rows at positions >= `p0_2` come from the chunk scratch at `k2`/`v2`
+                   /// (`kv_t` elements into the activation arena) with stride `cap2`; `cap2 == 0` disables it.
+                   /// See docs/loop-kv.md.
+                   k2: u32, v2: u32, cap2: u32, p0_2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KvCopyArgs { n: u32, pos0: u32, ring_k: u32, ring_v: u32, cap: u32, sk_off: u32, sv_off: u32, scap: u32, kpos0: i32, to_ring: u32, pad: [u32; 2] }
 
@@ -1045,6 +1109,12 @@ pub struct Engine {
     pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     pub slot_kind: Vec<(bool, usize)>,
+    /// `INK_LOOP_KV`: which loop passes keep their own K/V rows (docs/loop-kv.md)
+    pub loop_kv: LoopKv,
+    /// per execution slot: true when this pass owns the K/V rows it addresses (false = reader)
+    pub kv_writes: Vec<bool>,
+    /// distinct K/V rows of each kind (the buffers and page pools are sized by these)
+    pub kv_n_swa: usize, pub kv_n_full: usize,
     tier: Option<Tier>,
     /// `--kv-disk` with `INK_PAGED_KV=1`: the full-attention pages that are not resident, and the staging
     /// pool a step streams them into
@@ -1095,7 +1165,12 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize, pf_legacy: bool, pf_f16: bool,
+    pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
+    /// dense sliding-window ring capacity: `EXT` (one window), or `EXT + chunk` when a loop pass reads
+    /// a cache its owner already wrote in the same prefill chunk, so the owner's chunk cannot clobber
+    /// the window the reader still needs (`INK_LOOP_KV=l02`, docs/loop-kv.md)
+    pub swa_ring: usize,
+    pf_legacy: bool, pf_f16: bool,
     /// Opt-in `--prefill-fast`: runs prompt chunks outside the trailing 512-token exact window
     /// with MoE top-6 + 256-token SWA window (~1.18x prefill, KLD < 0.01, exact decode/tail).
     pub pf_fast: std::cell::Cell<bool>,
@@ -1111,6 +1186,12 @@ pub struct Engine {
     cs_bak: Buf,
     /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
     kv_bak: Buf,
+    /// INK_LOOP_KV: owner rows a reader pass overwrites at the current position (decode only)
+    loop_kv_bak: Buf,
+    /// INK_LOOP_KV `l02` packed prefill: the owner's chunk rows, sized to the largest packed batch seen
+    packed_kv_bak: RefCell<Option<Buf>>, packed_kv_bak_bytes: std::cell::Cell<usize>,
+    /// INK_LOOP_KV `l02` verify: one owner slot's rows for the verification block
+    verify_kv_bak: Buf,
     /// `INK_PAGED_KV=1`: paged prefill and decode (docs/paged-kv.md). Set at load; `paged` is the pool,
     /// allocated at load and filled by the prefill. Off is the default (dense) path.
     pub paged_mode: bool,
@@ -1156,6 +1237,36 @@ fn check_mv_segment(role: &str, ty: u32, k: usize) {
 
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+}
+
+/// K/V row layout of the 48 execution slots: (is sliding-window, row index among its kind) per slot,
+/// whether the slot owns its rows, and the number of distinct rows of each kind. Reader slots alias
+/// their group owner's `(kind, index)`, so `kv_slot`, `paged_geometry` and the page pools see one
+/// row, while `cs_off` and the `.qualia`/probe slot ids keep one per execution.
+pub(crate) fn kv_slot_layout(swa_phys: &[bool], mode: LoopKv) -> (Vec<(bool, usize)>, Vec<bool>, usize, usize) {
+    let pass_ip = |s: usize| if s < N_PHYS { (0usize, s) } else {
+        let k = s - N_PHYS;
+        (1 + k / (LOOP_END - LOOP_START), LOOP_START + k % (LOOP_END - LOOP_START))
+    };
+    let owner_slot = |s: usize| {
+        let (pass, ip) = pass_ip(s);
+        let owner = if (LOOP_START..LOOP_END).contains(&ip) { mode.owner(pass) } else { pass };
+        slot_of(owner, ip)
+    };
+    let mut kind = vec![(false, 0usize); N_SLOT];
+    let mut writes = vec![true; N_SLOT];
+    let (mut n_swa, mut n_full) = (0usize, 0usize);
+    for s in 0..N_SLOT {
+        if owner_slot(s) != s { continue; }
+        let (_, ip) = pass_ip(s);
+        if swa_phys[ip] { kind[s] = (true, n_swa); n_swa += 1; } else { kind[s] = (false, n_full); n_full += 1; }
+    }
+    for s in 0..N_SLOT {
+        let o = owner_slot(s);
+        kind[s] = kind[o];
+        writes[s] = o == s;
+    }
+    (kind, writes, n_swa, n_full)
 }
 
 /// Slot execution order of a decode step, matching `encode_step_cx`. With `--loop-cd`, the contrast
@@ -1382,13 +1493,21 @@ impl Engine {
         assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
-        // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
+        // K/V cache layout: per row [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full rows in separate
         // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
-        let mut slot_kind = Vec::new();
-        let (mut n_swa, mut n_full) = (0usize, 0usize);
-        for s in 0..N_SLOT {
-            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
-            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
+        let loop_kv = LoopKv::from_env();
+        assert!(loop_kv == LoopKv::PerLoop || !kv4,
+                "INK_LOOP_KV={} is not implemented with --kv4: WHT-KV4 rows are packed per page/slot",
+                loop_kv.name());
+        let swa_phys: Vec<bool> = layers.iter().map(|l| l.swa).collect();
+        let (slot_kind, kv_writes, n_swa, n_full) = kv_slot_layout(&swa_phys, loop_kv);
+        // a reader that runs after its owner: the owner's chunk is already in the ring when the reader
+        // copies the window, so keep one chunk of slack in the dense sliding-window ring
+        let late_reader = loop_kv.has_late_reader();
+        let swa_ring = EXT + if late_reader && !paged_mode { chunk } else { 0 };
+        if loop_kv != LoopKv::PerLoop {
+            eprintln!("[inkling] INK_LOOP_KV={}: {} K/V rows ({n_swa} SWA + {n_full} full) instead of {N_SLOT}; SWA ring {}",
+                      loop_kv.name(), n_swa + n_full, swa_ring);
         }
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
         // paged mode has no dense rings: the page pool is the K/V cache and these are placeholders
@@ -1405,6 +1524,10 @@ impl Engine {
         // two halves (sliding-window slots and full-attention slots live in different K/V buffers), 12
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
+        // INK_LOOP_KV: a reader pass runs after its owner and must put the owner's row at `pos` back
+        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies.
+        let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * HD * kvb);
+        let verify_kv_bak = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * HD * kvb);
         let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
         let rng = gpu.buffer_host(streams.max(1) * 8);
         let ctr = gpu.buffer(4096 * 4);
@@ -1439,6 +1562,8 @@ impl Engine {
             crate::pgdisk::open_temp_uncached(&path).expect("create the K/V file")
         };
         let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(loop_kv == LoopKv::PerLoop || paged_mode || !disk,
+                "--kv-disk (dense) assumes a one-window SWA ring; run INK_PAGED_KV=1 with INK_LOOP_KV={}", loop_kv.name());
         let tier = if disk && !paged_mode {
             let file = kv_file();
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
@@ -1497,15 +1622,16 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind,
+            loop_kv, kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
             qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
             qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
             qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
-            tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kv4, kvb, ba: Default::default(), chunk,
+            tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
+            ar, kv8, kv4, kvb, ba: Default::default(), chunk, swa_ring,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None), spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
             rng, packed_meta: Default::default(),
             embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
@@ -1520,7 +1646,8 @@ impl Engine {
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
-            cs_bak, kv_bak,
+            cs_bak, verify_kv_bak,
+            packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab, rope_dim,
         };
@@ -1685,9 +1812,8 @@ impl Engine {
         };
         // paged: the pages live in the pool allocated at load, and there is no dense ring to grow
         if self.paged_mode { return; }
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
-        grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        let (n_swa, n_full) = (self.kv_n_swa, self.kv_n_full);
+        grow(&self.kv_swa, &self.swa_cap, n.min(self.swa_ring), self.swa_ring, n_swa);
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
     }
@@ -1722,10 +1848,9 @@ impl Engine {
     }
     /// Release the engine's own K/V buffers back to minimum size (e.g. after copying prefix KV into BatchEngine). GPU idle.
     pub fn shrink_kv(&self) {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cap0 = KV_CAP0.min(self.max_ctx);
-        *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
-        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_swa.borrow_mut() = self.gpu.buffer(self.kv_n_swa * 2 * NKV * cap0.min(self.swa_ring) * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer(self.kv_n_full * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
     }
@@ -1910,6 +2035,42 @@ mod tests {
     }
 
     #[test]
+    fn kv_slot_layouts_share_rows_without_sharing_state() {
+        // the real model's full-attention physical layers
+        let swa: Vec<bool> = (0..N_PHYS).map(|p| !matches!(p, 5 | 11 | 17 | 23)).collect();
+        let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, LoopKv::PerLoop);
+        assert_eq!((n_swa, n_full), (40, 8));
+        assert!(writes.iter().all(|&w| w));
+        // per_loop keeps one row per execution slot
+        let rows: std::collections::BTreeSet<(bool, usize)> = kind.iter().copied().collect();
+        assert_eq!(rows.len(), N_SLOT);
+
+        let cases = [
+            (LoopKv::L02, 30usize, 6usize, &[1usize][..]),
+            (LoopKv::L12, 30, 6, &[0][..]),
+            (LoopKv::Last, 20, 4, &[0, 1][..]),
+        ];
+        for (mode, want_swa, want_full, readers) in cases {
+            let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, mode);
+            assert_eq!((n_swa, n_full), (want_swa, want_full), "{}", mode.name());
+            assert_eq!(mode.has_late_reader(), mode == LoopKv::L02);
+            for pass in 0..N_PASS {
+                for ip in LOOP_START..LOOP_END {
+                    let slot = slot_of(pass, ip);
+                    let owner = slot_of(mode.owner(pass), ip);
+                    assert_eq!(kind[slot], kind[owner], "{} pass {pass} layer {ip}", mode.name());
+                    assert_eq!(writes[slot], pass == mode.owner(pass), "{} pass {pass} layer {ip}", mode.name());
+                    if readers.contains(&pass) { assert!(!writes[slot]); }
+                }
+            }
+            // prelude/tail always own their rows, and only owners allocate row indices
+            for s in (0..LOOP_START).chain(LOOP_END..N_PHYS) { assert!(writes[s]); }
+            // every distinct row has exactly one owner execution slot
+            let owner_rows: usize = (0..N_SLOT).filter(|&s| writes[s]).count();
+            assert_eq!(owner_rows, want_swa + want_full);
+        }
+    }
+
     fn tier_exec_order_matches_encode_step() {
         let plain = tier_exec_order(false, 0);
         assert_eq!(plain.len(), N_SLOT);

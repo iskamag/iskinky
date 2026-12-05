@@ -524,6 +524,9 @@ kernel void k_kvprep_b(device const uchar * PB [[buffer(1)]], device float * A [
 struct AttnBArgs {
     uint T, p0, ring, cap, k_base, v_base, window, qp_off;
     uint rp_off, sink_off, gate_off, out_off, relbias_w, ghalf; int kpos0; uint pad2;   // ghalf: half gate array; kpos0: position of K/V index 0
+// K/V reader pass (docs/loop-kv.md): positions >= p0_2 read rows from the chunk scratch at
+// k2/v2 (kv_t elements into the activation arena), stride cap2; cap2 == 0 disables it.
+    uint k2, v2, cap2, p0_2;
 };
 kernel void k_attn_b(device const uchar * PB [[buffer(1)]], device float * A [[buffer(2)]], device kv_t * KV [[buffer(3)]],
                      constant AttnBArgs & a [[buffer(5)]],
