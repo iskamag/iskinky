@@ -1,8 +1,8 @@
 # Loop K/V sharing (`INK_LOOP_KV`)
 
 Status: experimental, opt-in. Works on the dense and paged single-stream paths, batched multi-stream
-decode and packed multi-sequence prefill. The verification plumbing exists but currently segfaults;
-`--kv4`, dense `--kv-disk`, CPU demotion and the `--spec-loop` probes are not implemented yet.
+decode, packed multi-sequence prefill, and speculative verify in the fp16/kv8 paths.
+`--kv4`, dense `--kv-disk` and CPU demotion are not implemented yet.
 `per_loop` is the default and unchanged. The exact remaining work is in `HANDOFF-loop-kv.md`.
 
 The loop block (layers 6-17) runs three times, and `per_loop` gives every execution its own K/V
@@ -59,10 +59,9 @@ a reader's execution slot aliases its owner's `(kind, row)` in `slot_kind`, so `
   the owner's chunk rows through `k_loopkv_bak_packed` (the kernel maps the packed token index to
   `(seq, pos)` with the prefill's META) and restores them after the reader pass. The packed backup is
   sized to the largest packed batch seen (`packed_kv_bak`).
-- Verification (WIP, currently segfaults in `specdec_exact`): a reader's packed K/V prep writes the
-  owner's slots; `l02` saves/restores the owner's row for the verification block around the prep
-  (`k_loopkv_bak_spans`). The dual-tail contrast is disabled for loop sharing; tail layers are not
-  readers, so that disable can probably be removed (see the handoff).
+- Verification: a late reader writes its block's K/V rows into a per-token scratch bound at slot 6;
+  the paged attention reads them only for its own diagonal, leaving the owner's rows at earlier
+  positions in the block intact. Multi-span verify uses the contiguous read path for late readers.
 - Memory: dense buffers and paged page blocks are sized by the distinct row counts. `l02`'s ring
   slack applies to the 30 SWA rows only; in paged mode `l02` and `l12` have the same footprint.
 
@@ -70,14 +69,15 @@ a reader's execution slot aliases its owner's `(kind, row)` in `slot_kind`, so `
 
 Implemented and validated: dense and paged single-stream prefill and decode, batched decode, packed
 prefill, fp16 and `--kv8`, paged `--kv-disk`, `--sparse-topk` (same reader/writer routing; not
-separately measured yet). Verification plumbing is present but broken.
+separately measured yet), and speculative verify with rollback in the fp16/kv8 paths.
 
 Refused with a panic:
 
 - `--kv4`: full-attention rows are WHT-KV4 packed per page/slot; the local scratch path has no KV4
   row format.
 - dense `--kv-disk`: the tier assumes a one-window SWA ring. Use `INK_PAGED_KV=1` with the disk tier.
-- the `--spec-loop` / `l2t` dev probes: they are built around pass 2's physical slots.
+- `--spec-loop` probes: `l2t` runs under any loop-KV mode (pass 2 owns its rows);
+  `loop0_to_loop2` is allowed for `l02` and `per_loop` only, because pass 0 must own its rows.
 - CPU demotion/promotion (`--cpu-offload`): the AVX2 decoder still assumes one K/V row per
   execution.
 

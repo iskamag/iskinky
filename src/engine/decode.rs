@@ -149,8 +149,8 @@ impl Engine {
     /// Single-token draft step skipping Loop 1 (`Prelude -> Loop 0 -> Loop 2 -> Tail`, no loopcd).
     /// Feeds Loop 0's `bank0` directly into Pass 2's KV/CS slots (`slot_of(2, ip)`).
     pub fn step_loop0_to_loop2_on(&self, seq: usize, pos: usize) -> u32 {
-        assert!(self.loop_kv == LoopKv::PerLoop,
-                "step_loop0_to_loop2_on is a dev probe over per-pass slots; it does not combine with INK_LOOP_KV");
+        assert!(matches!(self.loop_kv, LoopKv::PerLoop | LoopKv::L02),
+                "step_loop0_to_loop2_on needs pass 0 to own its rows (INK_LOOP_KV=l02 or per_loop)");
         assert!(self.paged_decode(), "step_loop0_to_loop2_on requires paged KV");
         let cb = self.gpu.cmd();
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
@@ -202,8 +202,6 @@ impl Engine {
     /// When `self_msg` is true, passes `Some((prelude_blocks[0], prelude))` through the loop controllers;
     /// when false, runs with `msg = None` directly into Pass 2's KV/CS slots.
     pub fn step_l2t_on(&self, seq: usize, pos: usize, self_msg: bool) -> u32 {
-        assert!(self.loop_kv == LoopKv::PerLoop,
-                "step_l2t_on is a dev probe over pass 2's slots; it does not combine with INK_LOOP_KV");
         assert!(self.paged_decode(), "step_l2t_on requires paged KV");
         let cb = self.gpu.cmd();
         let mut cx = Cx { e: Enc::new(&cb), cb: None };

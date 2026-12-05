@@ -795,7 +795,7 @@ impl Engine {
     /// when a `.qualia` bias/gate/lowrank distinguishes real vs contrast tail layers).
     pub(super) fn dual_tail_enabled(&self, ntok: usize) -> bool {
         static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if ntok == 0 || ntok > MVB_MAX_NT || strict_parity() || self.loop_kv != LoopKv::PerLoop {
+        if ntok == 0 || ntok > MVB_MAX_NT || strict_parity() {
             return false;
         }
         // `ntok > 4` (`2 * ntok = 10..=16`) relies on the chunked `t0 += NT` loop in the IQ4_XS/IQ4_NL
