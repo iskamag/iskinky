@@ -148,6 +148,8 @@ pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// paged sparse full-attention wide read-ahead cutoff (`--sparse-prefetch-k K` / `INK_SPARSE_PREFETCH_K=K`)
+pub static SPARSE_PREFETCH_K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// always-kept trailing recent full-attention pages for sparse decode (`--sparse-recent R` / `INK_SPARSE_RECENT=R`)
 pub static SPARSE_RECENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(crate::sparse::DEFAULT_RECENT_PAGES);
 /// one position of one slot in the K/V file is K then V, 8 groups of HD values; its bytes are
@@ -462,6 +464,7 @@ struct SparseState {
     /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
+    disk_pages_prefetched: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -1334,9 +1337,11 @@ impl Default for LoadOpts {
 fn env_sparse_cfg() -> crate::sparse::SparseCfg {
     let top_k = SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed)
         .max(std::env::var("INK_SPARSE_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let prefetch_k = SPARSE_PREFETCH_K.load(std::sync::atomic::Ordering::Relaxed)
+        .max(std::env::var("INK_SPARSE_PREFETCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     let recent_pages = std::env::var("INK_SPARSE_RECENT").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| SPARSE_RECENT.load(std::sync::atomic::Ordering::Relaxed));
-    crate::sparse::SparseCfg { top_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
+    crate::sparse::SparseCfg { top_k, prefetch_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
 }
 
 impl Engine {
@@ -1767,6 +1772,7 @@ impl Engine {
                     summarized_to: (0..streams.max(1)).map(|_| Cell::new(0)).collect(),
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
+                    disk_pages_prefetched: Cell::new(0),
                 });
             }
         }

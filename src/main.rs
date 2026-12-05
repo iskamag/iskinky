@@ -65,6 +65,7 @@ options:
   --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
   --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
+  --sparse-prefetch-k K wide read-ahead cutoff: top-K is attended; the extra ranked pages are prefetched, not read by attention
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
   --spec-draft D    max draft tokens per speculative verify step (1..=7, default 3 when --spec-lookup is set)
@@ -183,6 +184,7 @@ fn parse() -> (String, Opts) {
                 kv_explicit = true;
             }
             "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
+            "--sparse-prefetch-k" => engine::SPARSE_PREFETCH_K.store(v().parse().expect("sparse-prefetch-k"), std::sync::atomic::Ordering::Relaxed),
             "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }

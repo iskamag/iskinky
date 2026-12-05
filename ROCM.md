@@ -82,7 +82,9 @@ cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libi
 engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
 
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
-`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--prefill-fast`
+`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping),
+`--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
+are prefetched and never read by attention), `--prefill-fast`
 (opt-in MoE top-6 + 256-token SWA outside the trailing 512-token exact window across single-stream and packed
 multi-stream prefill; trailing 512 tokens, logit chunks, and decode stay exact), `--swa-replay <W>` (bounded SWA
 replay window after seam-less NoPE chunk stitches in `batch-paged`/`serve-paged`, default `EXT=1024`),

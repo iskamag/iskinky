@@ -26,8 +26,19 @@ adapters. Validation run here: `tools/inkdev.sh unit`, `tools/inkdev.sh build`, 
 `tools/kv_native_http_smoke.sh` inside `ink` (token publish, page-aligned mount, an unaligned plan
 refused with 400).
 
+It also adds dual top-K (`--sparse-prefetch-k`) as one Quest ranking with two cutoffs: top-K is the
+only attention read; the wider cutoff issues `POSIX_FADV_WILLNEED` on cold page blocks. A focused GPU
+test asserts that the wide cutoff leaves disk attention bit-identical and issues hints. Fixing the
+test exposed a pre-existing rebase fault: `k_score_pages_quest` declares slot 10, but the disk path
+left it unbound and HIP launched the 11-argument kernel with 10 arguments. The disk path now binds
+an unused slot 10 value and unbinds it after launch.
+
 Not done: stop policy and output span handles on the native endpoint, tier demotion (`kv_demote` is
 still `Unsupported`), and verify-or-refuse restore.
+
+Known failing gate: `disk_tier_e2e::kv4_sparse::paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io`
+reaches its quality check after the crash fix and fails its KLD bound with `prefetch_k=0` as well.
+The focused dual-top-K test passes; the quality bound was not changed here.
 
 Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`, `page_set_list`,
 `span_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
@@ -84,7 +95,8 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **Attention is MoE over memory.** Page summaries are router logits, top-K is the gate, the listed
   page set is dispatch, attention is the combine. Top-K keeps the K/V read path saturated with
   high-value pages. Mapped, resident and selected are separate states; selection grants no lifetime
-  and changes no page table. Dual top-K uses a narrow dispatch set and a wider promotion target.
+  and changes no page table. Dual top-K ranks once and splits it: top-K is the only attention read,
+  the wider cutoff issues host read-ahead hints under `--kv-disk`.
 - **Padding over refusal.** A boundary page costs ≤ `KV_BLK-1` neutral tokens, model-contract, not a
   fallback (`pad_token()` must be infallible).
 - **The reader interface is a page set, chosen on the host.** Contiguous and listed are instantiations

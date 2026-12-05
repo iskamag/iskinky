@@ -258,8 +258,10 @@ this step. In-flight reads pin what they read; everything else follows residency
 controls fetch order and read pressure, not existence. Cold pages on disk are the spill case. Sink,
 recent, trailing SWA and the conv seam are mandatory state, not droppable experts.
 
-Dual top-K follows from the split. The narrow set is dispatched to attention; the wider set is only a
-promotion target for the next step's likely reads. Neither set grants a lifetime. SpeCache
+Dual top-K follows from the split. `--sparse-topk K` dispatches the narrow set to attention;
+`--sparse-prefetch-k W` ranks the same candidates once and uses `K..W` as read-ahead hints. The hints
+only warm the host file cache under `--kv-disk`; they never enter `sel` or change logits. Neither set
+grants a lifetime. SpeCache
 (<https://arxiv.org/abs/2503.16163>) is the closest prior work: speculative next-token top-K prefetch
 from a low-bit GPU cache to full K/V on the host. Quest supplies the page scorer. The page-keyed,
 two-width, tiered form is this design's contribution; speculative KV prefetch itself is not.

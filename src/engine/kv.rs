@@ -1389,6 +1389,11 @@ impl Engine {
         self.sparse.borrow().as_ref().map_or((0, 0), |s| (s.disk_pages_read.get(), s.disk_pages_skipped.get()))
     }
 
+    /// Cold-page read-ahead hints issued by dual top-K.
+    pub fn sparse_prefetch_stats(&self) -> u64 {
+        self.sparse.borrow().as_ref().map_or(0, |s| s.disk_pages_prefetched.get())
+    }
+
     /// Build always-resident Quest min/max summaries for the mapped complete full-attention pages
     /// `[summarized_to[seq] .. upto_pages)` of `seq`. A summary belongs to the page: keyed by pid
     /// (resident pool) or by logical page (disk tier, where pids are transient). Called after
@@ -1527,10 +1532,11 @@ impl Engine {
         cb
     }
 
-    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select top-K on CPU
-    /// (used for `--kv-disk` cold-page staging or >128K contexts), and write the sorted logical pages into
-    /// the page-set list of `list_slot`. Returns the selection (= the pages at that slot).
+    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select the narrow
+    /// attended set and the wide read-ahead set on CPU (one ranking, two cutoffs). Writes only the
+    /// attended pages into `list_slot`; returns both sets.
     pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
+        let res_page = self.pgd().as_ref().filter(|d| d.on.get()).map_or(usize::MAX, |d| d.res_page.get());
         let (cfg, n_slots, key_by_pid, c0, c1, pt_wrap) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
@@ -1563,10 +1569,15 @@ impl Engine {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("paged pool");
                 e.buf(&p.tables[parity], p.seqs[seq].full.off * 4, 10);
+            } else {
+                // k_score_pages_quest declares slot 10 even when it scores logical pages. HIP needs
+                // all declared arguments, so bind an unused value rather than truncating the list.
+                let unused = 0u32;
+                e.bytes(&unused, 10);
             }
             let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
             self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
-            if key_by_pid { e.unbind(10); }
+            e.unbind(10);
             e.unbind(8);
             e.unbind(9);
         }
@@ -1579,7 +1590,7 @@ impl Engine {
         ocb.waitUntilCompleted();
         self.bind(&cx.e);
 
-        let sel = {
+        let selection = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
             let raw = unsafe { std::slice::from_raw_parts(st.scores_buf.dev_ptr() as *const f32, n_cand * NKV) };
@@ -1589,15 +1600,38 @@ impl Engine {
                 for g in 0..NKV { mx = mx.max(raw[ci * NKV + g]); }
                 cand_scores.push(mx);
             }
-            let sel = crate::sparse::select_pages(total_pages, cfg, &cand_scores);
+            let selection = crate::sparse::select_pages_dual(total_pages, cfg, &cand_scores);
             let dst = unsafe {
                 std::slice::from_raw_parts_mut((self.page_sets.as_ref().expect("page sets").dev_ptr() as *mut u32)
-                    .add(list_slot * self.list_stride()), sel.len())
+                    .add(list_slot * self.list_stride()), selection.active.len())
             };
-            dst.copy_from_slice(&sel);
-            sel
+            dst.copy_from_slice(&selection.active);
+            selection
         };
-        sel
+        self.pg_prefetch_pages(&selection.prefetch, slot_i, res_page);
+        selection.active
+    }
+
+    /// Warm the host page cache with the pages outside the attended set. Only cold pages (below the
+    /// paged disk tier's resident floor) have a file range; hints are issued once per selection and
+    /// change nothing the kernel reads.
+    fn pg_prefetch_pages(&self, pages: &[u32], slot_i: usize, res_page: usize) {
+        if pages.is_empty() { return; }
+        let dref = self.pgd();
+        let Some(d) = dref.as_ref().filter(|d| d.on.get()) else { return };
+        let mut n = 0u64;
+        for &page in pages {
+            let page = page as usize;
+            if page >= res_page { continue; }
+            let off = crate::pgdisk::file_off(d.n_pages_max, d.page_bytes, slot_i, page);
+            crate::pgdisk::advise_willneed(&d.file, off, d.page_bytes as u64);
+            n += 1;
+        }
+        if n > 0 {
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.disk_pages_prefetched.set(st.disk_pages_prefetched.get() + n);
+            }
+        }
     }
 
     /// Stage ONLY the selected cold pages `cold_sel[r.sel0..r.sel1]` from `--kv-disk` into staging half `r.half`,
@@ -1775,6 +1809,7 @@ impl Engine {
             for s in &st.summarized_to { s.set(0); }
             st.disk_pages_read.set(0);
             st.disk_pages_skipped.set(0);
+            st.disk_pages_prefetched.set(0);
         }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
         for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
@@ -1876,6 +1911,7 @@ impl Engine {
             if seq == 0 {
                 st.disk_pages_read.set(0);
                 st.disk_pages_skipped.set(0);
+                st.disk_pages_prefetched.set(0);
             }
         }
         if seq == 0 {
