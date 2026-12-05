@@ -125,6 +125,8 @@ pub(super) struct IncomingReq {
 pub(super) enum BusCmd {
     Publish { tokens: Vec<u32>, sender: String, summary: String, ttl: u64, mode: String, tx: mpsc::Sender<Result<String, String>> },
     Release { id: u64, tx: mpsc::Sender<Result<String, String>> },
+    Demote { id: u64, tx: mpsc::Sender<Result<String, String>> },
+    Info { id: u64, tx: mpsc::Sender<Result<String, String>> },
     List { tx: mpsc::Sender<Result<String, String>> },
 }
 
@@ -375,14 +377,29 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         .map(|_| format!("{{\"status\":\"released\",\"id\":{id}}}\n"));
                     let _ = tx.send(res);
                 }
+                BusCmd::Demote { id, tx } => {
+                    use crate::kv_native::KvNative;
+                    let res = engine.kv_demote(id)
+                        .map(|_| format!("{{\"status\":\"demoted\",\"id\":{id},\"tier\":\"{}\"}}\n",
+                                         engine.kv_tier(id).map_or("unknown", |t| t.label())));
+                    let _ = tx.send(res.map_err(|e| e.to_string()));
+                }
+                BusCmd::Info { id, tx } => {
+                    let body = engine.shared_list().into_iter().find(|c| c.id == id)
+                        .map(|c| format!(
+                            "{{\"id\":{},\"tier\":\"{}\",\"tokens\":{},\"pages\":{},\"refcount\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\"}}\n",
+                            c.id, c.tier.label(), c.tokens, c.pages, c.refcount, c.leases, c.ttl, c.kind.label()))
+                        .ok_or_else(|| format!("unknown context {id}"));
+                    let _ = tx.send(body);
+                }
                 BusCmd::List { tx } => {
                     let mut body = String::from("[");
                     for (i, c) in engine.shared_list().into_iter().enumerate() {
                         if i > 0 { body.push(','); }
                         body.push_str(&format!(
-                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\"}}",
+                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\",\"tier\":\"{}\"}}",
                             c.id, json_escape(&c.sender), json_escape(&c.summary), c.tokens, c.pages,
-                            c.refcount, c.leases, c.ttl, c.kind.label()));
+                            c.refcount, c.leases, c.ttl, c.kind.label(), c.tier.label()));
                     }
                     body.push(']');
                     let _ = tx.send(Ok(body + "\n"));
@@ -590,7 +607,27 @@ pub(super) fn handle_http_conn(
         return;
     }
 
-    if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/kv/serve" | "/v1/ikv/mount" | "/v1/ikv/pack" | "/context/publish" | "/context/release") {
+    if method == "GET" && path.starts_with("/kv/") {
+        let Some(id) = path.strip_prefix("/kv/").and_then(|s| s.parse::<u64>().ok()) else {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"bad span id\"}\n");
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.bus_cmds.push_back(BusCmd::Info { id, tx });
+            cvar.notify_one();
+        }
+        match rx.recv() {
+            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
+            Ok(Err(e)) => write_http_response(&mut stream, "404 Not Found", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
+            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
+        }
+        return;
+    }
+
+    if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/kv/serve" | "/v1/ikv/mount" | "/v1/ikv/pack" | "/context/publish" | "/context/release" | "/context/demote") {
         write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}\n");
         return;
     }
@@ -787,6 +824,23 @@ pub(super) fn handle_http_conn(
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
             g.bus_cmds.push_back(BusCmd::Release { id, tx });
+            cvar.notify_one();
+        }
+        match rx.recv() {
+            Ok(Ok(body)) => write_http_response(&mut stream, "200 OK", "application/json", &body),
+            Ok(Err(e)) => write_http_response(&mut stream, "400 Bad Request", "application/json", &format!("{{\"error\":{}}}\n", json_escape(&e))),
+            Err(_) => write_http_response(&mut stream, "500 Internal Server Error", "application/json", "{\"error\":\"scheduler closed\"}\n"),
+        }
+        return;
+    }
+
+    if path == "/context/demote" {
+        let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.bus_cmds.push_back(BusCmd::Demote { id, tx });
             cvar.notify_one();
         }
         match rx.recv() {

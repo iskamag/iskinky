@@ -45,6 +45,13 @@ assert len(res["tokens"]) == 4 and res["prompt_tokens"] == 65, res
 assert res["cached_tokens"] >= 32, res
 print("serve:", res)
 
+# The span can leave VRAM without losing its handle or lease; GET /kv/{id} exposes residency.
+dem = post("/context/demote", {"id": sid})
+assert dem["status"] == "demoted" and dem["tier"] == "host", dem
+info = json.loads(urllib.request.urlopen(f"{base}/kv/{sid}", timeout=60).read())
+assert info["tier"] == "host" and info["leases"] == 1, info
+print("demote:", dem, "info:", info)
+
 # A bad plan is a clean 4xx with a reason, never a hang or a GPU fault.
 try:
     post("/v1/kv/serve", {"steps": [{"write": [1, 2]}, {"map": {"id": sid}}], "max_new": 2})

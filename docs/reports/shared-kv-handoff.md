@@ -33,8 +33,14 @@ test exposed a pre-existing rebase fault: `k_score_pages_quest` declares slot 10
 left it unbound and HIP launched the 11-argument kernel with 10 arguments. The disk path now binds
 an unused slot 10 value and unbinds it after launch.
 
-Not done: stop policy and output span handles on the native endpoint, tier demotion (`kv_demote` is
-still `Unsupported`), and verify-or-refuse restore.
+Residency now has a real VRAM→Host operation. `ChunkCache::demote` copies the span's raw full pages,
+window tail, conv seam and first logits to host RAM, releases its pins, and keeps the id, lease and
+token indexes. `attach_impl` promotes in place under the same id. `POST /context/demote` and
+`GET /kv/{id}` expose the operation and its residency; mounted spans keep their VRAM pages until
+detach. Host eviction and release now share one byte-accounting path.
+
+Not done: stop policy and output span handles on the native endpoint, Host→disk demotion, and
+verify-or-refuse restore.
 
 Known failing gate: `disk_tier_e2e::kv4_sparse::paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io`
 reaches its quality check after the crash fix and fails its KLD bound with `prefetch_k=0` as well.

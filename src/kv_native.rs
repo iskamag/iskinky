@@ -52,6 +52,12 @@ pub enum Tier {
     Disk,
 }
 
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self { Tier::Vram => "vram", Tier::Host => "host", Tier::Disk => "disk" }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
     UnknownSpan(SpanId),

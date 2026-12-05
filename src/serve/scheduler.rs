@@ -4140,13 +4140,11 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
     }
 
     fn kv_tier(&self, id: crate::kv_native::SpanId) -> Option<crate::kv_native::Tier> {
-        self.chunk_cache.get(id).map(|_| crate::kv_native::Tier::Vram)
+        self.chunk_cache.get(id).map(|e| e.tier())
     }
 
-    fn kv_demote(&mut self, _id: crate::kv_native::SpanId) -> Result<(), crate::kv_native::ApiError> {
-        Err(crate::kv_native::ApiError::Unsupported(
-            "context demotion to host/disk is not implemented (SharedKv pins)",
-        ))
+    fn kv_demote(&mut self, id: crate::kv_native::SpanId) -> Result<(), crate::kv_native::ApiError> {
+        self.chunk_cache.demote(self.eng, id).map_err(|e| crate::kv_native::ApiError::Message(e.to_string()))
     }
 }
 

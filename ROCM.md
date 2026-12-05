@@ -63,7 +63,9 @@ SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`)
 plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
 `INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
 The KV-native endpoint `POST /v1/kv/serve` takes `write`/`map` plan steps and returns token IDs;
-`/context/publish` accepts a `tokens` array instead of text. See [docs/shared-kv.md](docs/shared-kv.md).
+`/context/publish` accepts a `tokens` array instead of text. `/context/demote` moves an unmounted span
+to Host RAM under the same id; `GET /kv/{id}` reports its tier, leases and refcount.
+See [docs/shared-kv.md](docs/shared-kv.md).
 `ChunkCache` combines GPU
 refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling & auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`),
 multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching

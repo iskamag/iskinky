@@ -141,6 +141,7 @@ pub struct CtxInfo {
     pub leases: usize,
     pub ttl: u64,
     pub kind: Publish,
+    pub tier: crate::kv_native::Tier,
 }
 
 pub fn assert_mounted_dense(eng: &Engine, m: &Mount) -> Result<(), KvError> {

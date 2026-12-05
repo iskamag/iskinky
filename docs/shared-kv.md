@@ -268,7 +268,8 @@ two-width, tiered form is this design's contribution; speculative KV prefetch it
 
 ## 10. Residency and persistence
 
-**Residency — specified, not implemented.** Pages demote under pressure; the lease does not change.
+**Residency — VRAM→Host implemented; Host→disk remains.** Pages demote under pressure; the lease does
+not change.
 
 | pressure | pages | next mount pays |
 |---|---|---|
@@ -277,8 +278,11 @@ two-width, tiered form is this design's contribution; speculative KV prefetch it
 | host tight | `.ikv` chunk on disk | a disk read |
 
 Pressure costs latency, never a silent recompute. `GET /kv/{id}` reports residency, leases and mounts.
-Today `SharedKv` pins; `ChunkCache` already holds host/disk tiers. Promotion recomputes the summaries
-with the rows, so a tier change is invisible to selection.
+`POST /context/demote` moves an unmounted span to Host RAM; mounting promotes it in place under the
+same id. Host entries evict by LRU only while they hold no lease. A mounted span keeps its VRAM pages
+until the last mount detaches, because its reader already maps those pids. Promotion recomputes the
+summaries with the rows, so a tier change is invisible to selection. Disk spills remain the
+`.ikv`/`--kv-disk` tiers, not a context demotion yet.
 
 **Persistence: identity, never residency.** Per snapshot:
 
@@ -316,7 +320,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
    prefill allocator still needs it.
 3. The seam is captured per span, not per frontier policy (§4).
 4. `forget` is an engine operation with no endpoint.
-5. Residency demotion (§10) is specified, not implemented.
+5. Host→disk demotion of a published span (§10) is specified, not implemented.
 
 ## 13. Validation
 
@@ -325,6 +329,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 | `kv_native_stress` (CPU) | plan tiling; `demand` against an independent page-table replay across chunk sizes (the final-footprint transient, a seam-less mount and random page ranges of a span included); a mid-range mount is charged for the window it replays; unaligned mount refusal; control spans map without a token vector |
 | `serve/http` (CPU) | a plan's `write`/`map` steps parse without text; non-numeric, out-of-range and ambiguous steps are refused |
 | `shared_kv` | a mount maps the publisher's pages and allocates none; near maps the window, far does not; TTL frees only unattached; the lease survives a live mount; an edit's recomputed rows equal a from-scratch prefill; a mid-range mount replays its window (bit-exact against a from-scratch prefill under the same prefix, bounded with its floor raised past a window, `Far` replays nothing, a control is refused) |
+| `shared_kv` (`demote_to_host_and_promote_on_mount`) | a private copy demotes to Host RAM, releases its VRAM pages and keeps its id, lease and continuation; remount promotes in place with bit-identical logits |
 | `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits, and one ending on a range short of the tail is refused; a written page range between two shares; a plan serves a mid-range mount, after a written run too; through the request surface, a page range of a context (`from_page`, `pages`) mounts like the whole (the turn's tokens equal a from-scratch prefill of the same tokens) and a range ending the prompt fails with its reason instead of sampling |
 | `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous) and with `--sparse-topk` (one selected, one short) |
 | `serve_e2e` | `production_stack`: `--sparse-topk` end to end, pid-keyed summaries and mapped-page geometry. `cpu_offload_promote`: a context-mounted stream demotes, keeps decoding on the CPU copy, detaches its mount, and promotes back without leaks |

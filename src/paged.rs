@@ -65,6 +65,7 @@ impl PageFreelist {
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
+
     /// the free page ids in the order allocations will take them (a snapshot's meta blob stores it)
     pub fn free_ids(&self) -> impl Iterator<Item = u32> + '_ { self.free.iter().copied() }
     /// rebuild an allocator from owner counts and a free list, e.g. a snapshot restore: every pid must

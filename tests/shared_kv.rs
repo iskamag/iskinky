@@ -487,3 +487,57 @@ fn publishing_the_same_content_interns_it() {
     assert_eq!(live_pages(&eng), base, "pages leaked");
     println!("[shared_kv] interning: same pids -> one entry, no pages; copy/control/other pages -> new");
 }
+
+/// Residency is a tier of a span, not a new span. Publishing a private copy, demoting it to host
+/// RAM and mounting it again must keep the id and lease and reproduce the same continuation.
+#[test]
+#[ignore]
+fn demote_to_host_and_promote_on_mount() {
+    use inkling::kv_native::Tier;
+
+    let eng = engine(2, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        &"The ferry leaves the harbour at dawn and returns before the lamps are lit. ".repeat(4), true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    assert!(aligned >= 2 * KV_BLK);
+    let passage = &raw[..aligned];
+
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+    let base = live_pages(&eng);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "ferry", "", 0, Publish::Copy, true).expect("publish copy");
+    let resident = live_pages(&eng);
+    assert!(resident.0 > base.0, "a private copy owns VRAM pages before demotion");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Vram);
+
+    let instr = tk.encode("When does the ferry return?", true);
+    let run = |kv: &mut SharedKv| -> Vec<f32> {
+        eng.reset_stream(1);
+        let m = kv.attach(&eng, 1, id, 0, 1, Aperture::Near).expect("attach");
+        shared_kv::assert_mounted_dense(&eng, &m).unwrap();
+        shared_kv::prefill_stream(&eng, 1, &instr, aligned, 0);
+        let lg = logits(&eng);
+        kv.detach(&eng, &m);
+        lg
+    };
+    let vram = run(&mut kv);
+    // The test reader's own instruction page is not part of the span; retire it before measuring.
+    eng.reset_stream(1);
+
+    kv.demote(&eng, id).expect("demote to host");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Host, "demotion changes tier, not identity");
+    assert_eq!(kv.get(id).unwrap().leases(), 1, "the lease survives demotion");
+    assert_eq!(kv.get(id).unwrap().refcount(), 1, "no mount was held");
+    assert_eq!(live_pages(&eng), base, "demotion releases the copy's VRAM pages");
+
+    let promoted = run(&mut kv);
+    assert_eq!(vram, promoted, "a demoted span must promote in place without changing rows");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Vram, "mount promotes the span");
+    kv.release(&eng, id).expect("release after promotion");
+    eng.reset_stream(1);
+    eng.reset_stream(0);
+    assert_eq!(live_pages(&eng), (0, 0), "promotion leaked pages");
+    println!("[shared_kv] demote/promote: id {id} kept its lease and continuation across tiers");
+}
