@@ -338,7 +338,7 @@ struct AttnArgs {
 /// paged decode attention (`k_attn_paged_d`): the dense argument block plus the pool geometry. The
 /// page table itself is a bound buffer (slot 8), not an inline pointer.
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32 }
+struct PagedAttnArgs { a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32, local_n: u32, local_idx: u32, local_row_bytes: u32 }
 /// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table; flags bit 0 = skip_kv_write)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, flags: u32 }
@@ -383,7 +383,7 @@ struct VerifyKvPrepMultiArgs {
     n_spans: u32, tstride: u32, n_pages: u32, slot: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
     k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32,
     kdyn_off: i32, vdyn_off: i32,
-    is_kv4: u32, save_hist: u32, hist_slot: u32,
+    is_kv4: u32, save_hist: u32, hist_slot: u32, is_local: u32, row_bytes: u32, pad0: u32, pad1: u32,
     seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
 }
 /// Multi-span packed verify post-conv (`k_verify_postconv_multi`)

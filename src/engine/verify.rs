@@ -894,7 +894,6 @@ impl Engine {
         let ar = self.ar;
         let pass = crate::qualia::slot_to_pass(slot);
         let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass) < pass;
-        if late_reader { self.verify_loopkv_bak(e, spans, 0, slot, ip); }
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = !l.swa && self.kv4;
         let slot_i = self.slot_kind[slot].1 as u32;
@@ -921,6 +920,7 @@ impl Engine {
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
             vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
             is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32,
+            is_local: late_reader as u32, row_bytes: (HD * self.kvb) as u32,
             ..Default::default()
         };
         for (i, &sp) in spans.iter().enumerate() {
@@ -934,6 +934,7 @@ impl Engine {
             let pg = self.paged.borrow();
             let p = pg.as_ref().unwrap();
             e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+            if late_reader { e.buf(&self.verify_kv_bak, 0, 6); }
             e.buf(&p.tables[0], 0, 8);
             let spec_b = self.spec.borrow();
             if save_hist {
@@ -943,12 +944,13 @@ impl Engine {
             }
         }
         self.go(e, C_ATTN, "k_verify_kvprep_multi", &vkpm, (NKV, 2, spans.len()), 128);
+        if late_reader { e.buf(&self.toks, 0, 6); }
         e.unbind(8);
         e.unbind(9);
 
         // Each span's read is a page set, chosen on the host (`span_read`, docs/shared-kv.md §4.1).
         let stride = self.list_stride();
-        if !strict_parity() && (spans.len() > 1 || spans[0].ntok >= 2) {
+        if !strict_parity() && self.loop_kv == LoopKv::PerLoop && (spans.len() > 1 || spans[0].ntok >= 2) {
             let mut any_listed = false;
             // Rebase `slice0` into `0..8` when running `dual_early` spans (`slice0 >= ntok`)
             // so `vam.first_pos[8]` and `vam.tau[8]` stay strictly in-bounds for `T = 5..=8`.
@@ -978,8 +980,12 @@ impl Engine {
                 let lo = vam.first_pos[rel_s0] as usize / crate::paged::KV_BLK;
                 let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
                 let select = (!l.swa).then(|| (vam.tau[rel_s0 + sp.ntok - 1], sp.slice0 + sp.ntok - 1));
-                let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
-                                         ar.q, l.q_clip, select);
+                // A late reader uses the local chunk rows on the diagonal; a listed read would
+                // bypass that scratch, so keep the contiguous instantiation for these layers.
+                let set = if late_reader { None } else {
+                    self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
+                                   ar.q, l.q_clip, select)
+                };
                 let (fpu, nkeys_u) = match set {
                     Some((_, n_set)) => { vam.n_sel[i] = n_set; any_listed = true; (0usize, n_set as usize * crate::paged::KV_BLK) }
                     None => {
@@ -1024,7 +1030,11 @@ impl Engine {
         } else {
             for (i, &sp) in spans.iter().enumerate() {
                 let mut ba = PagedAttnBArgs {
-                    pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+                    pa: PagedAttnArgs {
+                        a: base, n_pages, slot: slot_i, pt_wrap, pad: 0,
+                        local_n: late_reader as u32, local_idx: 0,
+                        local_row_bytes: (HD * self.kvb) as u32,
+                    },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8],
                 };
@@ -1064,6 +1074,7 @@ impl Engine {
                     let pg = self.paged.borrow();
                     let p = pg.as_ref().unwrap();
                     e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
+                    if late_reader { e.buf(&self.verify_kv_bak, 0, 6); }
                     e.buf(&p.tables[0], 0, 8);
                     e.buf(&p.tables[1], 0, 9);
                 }
@@ -1075,12 +1086,12 @@ impl Engine {
                     (true, true) => "k_attn_paged_kv4_listed_b",
                 };
                 self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
+                if late_reader { e.buf(&self.toks, 0, 6); }
                 e.unbind(8);
                 e.unbind(9);
                 if set.is_some() { e.unbind(10); }
             }
         }
-        if late_reader { self.verify_loopkv_bak(e, spans, 1, slot, ip); }
     }
 
     /// Packed multi-span sequential 4-tap post-conv (+ residual + optional MoE tiled down sum).

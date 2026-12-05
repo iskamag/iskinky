@@ -703,7 +703,7 @@ impl Engine {
                                     a: AttnArgs { nkeys: ((r.sel1 - r.sel0) * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
                                                   kps: (pps_c * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: r.split0 as u32,
                                                   noown: 1, pad: 1, ..base },
-                                    n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32,
+                                    n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32, local_n: 0, local_idx: 0, local_row_bytes: 0,
                                 },
                                 n_sel: (r.sel1 - r.sel0) as u32, pps: pps_c as u32, sel_off: sel_base + r.sel0 as u32, pad0: 0,
                             };
@@ -726,6 +726,7 @@ impl Engine {
                                               kps: (pps_h * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: nsp_c as u32,
                                               pad: 1, ..base },
                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                                local_n: 0, local_idx: 0, local_row_bytes: 0,
                             },
                             n_sel: hot_sel.len() as u32, pps: pps_h as u32, sel_off: sel_base + cold_sel.len() as u32, pad0: 0,
                         };
@@ -752,7 +753,7 @@ impl Engine {
                             pa: PagedAttnArgs {
                                 a: AttnArgs { nkeys: (n_sel * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
                                               kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsp as u32, pad: 0, ..base },
-                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0,
                             },
                             n_sel: n_sel as u32, pps: pps as u32, sel_off, pad0: 0,
                         };
@@ -775,7 +776,7 @@ impl Engine {
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: ((r.split1 - r.split0) * rkps) as u32, first_pos: (r.split0 * rkps) as u32,
                                                                ring: 0, kps: rkps as u32, nsplit: nsplit_local as u32, sp0: r.split0 as u32,
                                                                noown: 1, pad: 1, ..base },
-                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32 };
+                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                         e.buf(&db.stg.borrow(), 0, 3);
                         e.buf(&db.tabs[parity], 0, 8);
                         drop(d);
@@ -789,7 +790,7 @@ impl Engine {
                     };
                     let pa = PagedAttnArgs { a: AttnArgs { nkeys: (pos + 1 - b) as u32, first_pos: b as u32, ring: 0,
                                                            kps: rkps as u32, nsplit: nsplit_local as u32, sp0: sp0 as u32, pad: 1, ..base },
-                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                     self.bind_paged(e, seq, false, parity);
                     self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
@@ -814,7 +815,7 @@ impl Engine {
                             // page may hold keys older than the window, which the kernel's lower bound drops
                             pa: PagedAttnArgs { a: AttnArgs { nkeys: n_sel * crate::paged::KV_BLK as u32, first_pos: first_pos as u32, ring: 0,
                                                               kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
-                                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 },
+                                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0},
                             n_sel, pps: pps as u32, sel_off, pad0: 0,
                         };
                         e.buf(self.page_sets.as_ref().unwrap(), 0, 9);
@@ -825,7 +826,7 @@ impl Engine {
                         let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
                                                                kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
-                                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                         self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
                     }
                     e.unbind(8);

@@ -810,12 +810,13 @@ struct VerifyKvPrepMultiArgs {
     uint n_spans, tstride, n_pages, slot, pt_wrap, pt_base, pt_stride;
     uint k_off, v_off, kconv_w, vconv_w;
     int kdyn_off, vdyn_off;
-    uint is_kv4, save_hist, hist_slot;
+    uint is_kv4, save_hist, hist_slot, is_local, row_bytes, pad0, pad1;
     uint seq[8], pos0[8], ntok[8], slice0[8], cs_off[8];
 };
 
 // Grid = (NKV, 2, n_spans), block = 128.
-// Slot 1 = PB, 2 = A, 3 = KV pool, 4 = CS, 5 = VerifyKvPrepMultiArgs, 8 = ptab_base, 9 = HIST.
+// Slot 1 = PB, 2 = A, 3 = KV pool, 4 = CS, 5 = VerifyKvPrepMultiArgs, 6 = local reader rows,
+// 8 = ptab_base, 9 = HIST.
 extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                  void * __b6, void * __b7, void * __b8, void * __b9) {
     const uchar * PB = (const uchar *) __b1;
@@ -825,6 +826,7 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
     const uint sp_i = blockIdx.z;
     if (sp_i >= a.n_spans) return;
     const uint * ptab = (const uint *) __b8 + a.pt_base + a.seq[sp_i] * a.pt_stride;
+    kv_t * LOCAL = (kv_t *) __b6;
     float * HIST = (float *) __b9;
 
     __shared__ float red[4][2];
@@ -903,12 +905,16 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
         } else {
             kv_t * KV = (kv_t *) __b3;
             const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+            // A late loop-KV reader keeps this chunk's rows beside the block: the pool must retain
+            // the owner's rows for earlier tokens in the same verify block (docs/loop-kv.md).
+            const ulong lrow = ((ulong) (slice0_i + b) * 2u * NKV + (is_v ? NKV : 0u) + g) * a.row_bytes;
+            kv_t * dst = a.is_local ? LOCAL + lrow / sizeof(kv_t) : KV + base;
 #ifdef KV8
             const uint ck = kv_code(max(max(red[0][1], red[1][1]), max(red[2][1], red[3][1])) * f);
             const float sk = kv_scale(ck);
-            KV[base + tid] = (kv_t) (int) kv_quant(val, sk, ck, tid);
+            dst[tid] = (kv_t) (int) kv_quant(val, sk, ck, tid);
 #else
-            KV[base + tid] = (h16) ((double) vx * (double) f);
+            dst[tid] = (h16) ((double) vx * (double) f);
 #endif
         }
         threadgroup_barrier(0);

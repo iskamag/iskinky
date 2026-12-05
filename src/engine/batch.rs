@@ -742,7 +742,7 @@ impl Engine {
     fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, base: AttnArgs,
                         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool) {
         let Some(maxsplit) = group.iter().map(|t| t.nsplit as usize).max() else { return };
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                                        pt_base, pt_stride, tok: [AttnTok::default(); 8] };
         ba.tok[..group.len()].copy_from_slice(group);

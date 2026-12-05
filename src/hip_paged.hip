@@ -25,7 +25,10 @@ struct PagedAttnArgs {
     uint n_pages;      // page ids available in the pool (a pid is < n_pages)
     uint slot;         // index of this slot among the slots of its kind
     uint pt_wrap;      // swa: 33 (table index = page % 33); full: 0 (table index = page)
-    uint pad;
+    uint pad;          // KV4 reader slot override (0 = pa.slot)
+    uint local_n;      // INK_LOOP_KV verify: number of reader rows kept in slot 6 (0 disables)
+    uint local_idx;    // token index of this query inside the block
+    uint local_row_bytes;
 };
 
 struct PageIoArgs { uint n, pos0, cap, ring, n_pages, pt_wrap, dir, slot0, n_slots; };
@@ -73,7 +76,7 @@ __device__ __forceinline__ ulong pg_row_staged(const PagedAttnArgs & pa, const u
 // key index `i` (sparse selection, or any non-contiguous set); otherwise the key position is
 // `first_pos + i`. The wrappers fill `a.nkeys`/`a.kps` with the listed counts.
 template <bool LISTED>
-__device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A, kv_t * KV, const uint * ptab, const uint * sel, uint sel_off, float * CS, PagedAttnArgs & pa, atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane) {
+__device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A, kv_t * KV, const uint * ptab, const uint * sel, uint sel_off, const uchar * LOCAL, float * CS, PagedAttnArgs & pa, atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane) {
     AttnArgs & a = pa.a;
     __shared__ v4f qs4[3][HD / 4];
     __shared__ float rs[3][NREL];
@@ -176,14 +179,18 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         const uint p = LISTED ? sel[sel_off + (jc / KV_PAGE)] * KV_PAGE + (jc % KV_PAGE) : a.first_pos + jc;
         const bool valid = (j < j1) && (!LISTED || (p <= a.pos && p >= a.first_pos));
         float acc[3] = {0, 0, 0};
-        if (p == a.pos && owns) {
+        const bool klocal = pa.local_n != 0u && p == a.pos;
+        const ulong kro = LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p);
+        const kv_t * krow = klocal
+            ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + g) * pa.local_row_bytes)
+            : KV + kro;
+        if (p == a.pos && owns && !klocal) {
             for (int c = 0; c < 8; c++) {
                 const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
 #ifdef KV8
-            const kv_t * krow = KV + (LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p));
             const p_c4 * kr = (const p_c4 *) (krow + pp * 32);
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(mk_v4c(kr[c]));
@@ -192,7 +199,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             const float ks = kv_vscale(krow);
             for (int h = 0; h < 3; h++) acc[h] *= ks;
 #else
-            const v4h * kr = (const v4h *) (KV + (LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p)) + pp * 32);
+            const v4h * kr = (const v4h *) krow + pp * 32;
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(kr[c]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -218,7 +225,15 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             o[h] *= sc_[h];
         }
 #ifdef KV8
-        { const float vsc = (p == a.pos && owns) ? 1.0f : kv_vscale(KV + (LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p))); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
+        {
+            const bool vlocal = pa.local_n != 0u && p == a.pos;
+            const ulong vro = LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p);
+            const kv_t * vrow = vlocal
+                ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + NKV + g) * pa.local_row_bytes)
+                : KV + vro;
+            const float vsc = (p == a.pos && owns && !vlocal) ? 1.0f : kv_vscale(vrow);
+            for (int h = 0; h < 3; h++) pr[h] *= vsc;
+        }
 #endif
 
         // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
@@ -227,18 +242,22 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         for (int q = 0; q < 8; q++) {
             const uint jq = min(jb + (uint) q, j1 - 1);
             const uint vp = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
-            const ulong vr = (LISTED ? pg_row(pa, ptab, 1, g, vp) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, vp)) + lane * 4;
+            const bool vl = pa.local_n != 0u && vp == a.pos;
+            const ulong vro = LISTED ? pg_row(pa, ptab, 1, g, vp) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, vp);
+            const kv_t * vrow = vl
+                ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + NKV + g) * pa.local_row_bytes)
+                : KV + vro;
 #ifdef KV8
-            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) (KV + vr)));
+            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) (vrow + lane * 4)));
 #else
-            vv[q] = mk_v4f(*(const v4h *) (KV + vr));
+            vv[q] = mk_v4f(*(const v4h *) (vrow + lane * 4));
 #endif
         }
         for (ushort q = 0; q < 8; q++) {
             const uint jq = jb + q;
             if (jq >= j1) break;
             const uint pq = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
-            const v4f v = (pq == a.pos && owns) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
+            const v4f v = (pq == a.pos && owns && pa.local_n == 0u) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
             for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
         }
     }
@@ -289,7 +308,7 @@ extern "C" __global__ void k_attn_paged_d(void * __b0, void * __b1, void * __b2,
     PagedAttnArgs & pa = *(PagedAttnArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint * ptab = (const uint *) __b8;
-    k_attn_paged_d_impl<false>(PB, A, KV, ptab, nullptr, 0, CS, pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+    k_attn_paged_d_impl<false>(PB, A, KV, ptab, nullptr, 0, nullptr, CS, pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -325,10 +344,11 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
     PagedAttnArgs pa = B.pa;
+    pa.local_idx = T.slice;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, nullptr, 0, CS + seq * B.cs_stride,
+    k_attn_paged_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, nullptr, 0, (const uchar *) __b6, CS + seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -350,11 +370,12 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
     PagedAttnArgs pa = B.pa;
+    pa.local_idx = T.slice;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
     k_attn_paged_d_impl<true>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride,
-                        (const uint *) __b10, T.sel_off, CS + seq * B.cs_stride,
+                        (const uint *) __b10, T.sel_off, nullptr, CS + seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 

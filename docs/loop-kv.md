@@ -89,7 +89,9 @@ Refused with a panic:
   `per_loop`; dense/paged prefill is bit-identical at a 512-token chunk; and packed prefill plus one
   batched decode step is bit-identical to single-stream paged prefill/decode with the same chunk
   boundaries. Runs for `l02` and `last`.
-- `specdec_exact` with `INK_LOOP_KV` currently SIGSEGVs; fix before shipping (see the handoff).
+- `specdec_exact` with `INK_LOOP_KV=l02`: multi-token verify keeps the reader's row for its own
+  diagonal and the owner's rows for earlier tokens in the block (a per-block scratch beside the
+  pool), so verify and rollback match serial decode in the fp16/kv8 paths. `--kv4` is still refused.
 - With the mode env set, the existing `prefill_bitexact` suite runs the same dense-vs-paged
   comparison across chunk sizes and prompt lengths (it is what caught the ring-wrap bug).
 - `gate` (no env) must still pass in both parity modes: `per_loop` is untouched.
