@@ -691,7 +691,7 @@ extern "C" __global__ void k_attn_paged_sparse_d(void * __b0, void * __b1, void 
     PagedAttnArgs pa = sa.pa;
     pa.a.nkeys = sa.n_sel * KV_PAGE;
     pa.a.kps = sa.pps * KV_PAGE;
-    k_attn_paged_d_impl<true>(PB, A, KV, ptab, sel_pages, sa.sel_off, nullptr, CS, pa, CTR,
+    k_attn_paged_d_impl<true>(PB, A, KV, ptab, sel_pages, sa.sel_off, CS, pa, CTR,
                               mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 

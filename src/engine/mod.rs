@@ -632,12 +632,6 @@ struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
 /// --loop-cd (prefill): the tail slots' K/V row at the prefill's last position, saved and restored
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KvBakArgs { n: u32, dir: u32, stride: u32, nu: u32, src: [u32; 24], dst: [u32; 24] }
-/// INK_LOOP_KV `l02` verify: one owner slot's rows for the flat verify token list
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct KvBakSpansArgs {
-    dir: u32, n_pages: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, n: u32, row_bytes: u32,
-    slot: [u32; 2], dst: [u32; 2], seq: [u32; 8], pos: [u32; 8],
-}
 /// the same row through a page table (`k_loopcd_kv_paged`): pool at 3, backup at 8, table at 9
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KvBakPagedArgs { n: u32, dir: u32, n_pages: u32, pt_wrap: u32, pos: u32, pad: [u32; 3], slot: [u32; 24], dst: [u32; 24] }
@@ -1208,8 +1202,8 @@ pub struct Engine {
     loop_kv_bak: Buf,
     /// INK_LOOP_KV `l02` packed prefill: the owner's chunk rows, sized to the largest packed batch seen
     packed_kv_bak: RefCell<Option<Buf>>, packed_kv_bak_bytes: std::cell::Cell<usize>,
-    /// INK_LOOP_KV `l02` verify: one owner slot's rows for the verification block
-    verify_kv_bak: Buf,
+    /// INK_LOOP_KV `l02` verify: the late reader's own rows for the block (the owner's rows stay in the pool)
+    verify_loopkv_scratch: Buf,
     /// `INK_PAGED_KV=1`: paged prefill and decode (docs/paged-kv.md). Set at load; `paged` is the pool,
     /// allocated at load and filled by the prefill. Off is the default (dense) path.
     pub paged_mode: bool,
@@ -1545,7 +1539,7 @@ impl Engine {
         // INK_LOOP_KV: a reader pass runs after its owner and must put the owner's row at `pos` back
         // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies.
         let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * HD * kvb);
-        let verify_kv_bak = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * HD * kvb);
+        let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * HD * kvb);
         let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
         let rng = gpu.buffer_host(streams.max(1) * 8);
         let ctr = gpu.buffer(4096 * 4);
@@ -1674,7 +1668,7 @@ impl Engine {
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
-            cs_bak, verify_kv_bak,
+            cs_bak, verify_loopkv_scratch,
             packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab, rope_dim,

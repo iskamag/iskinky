@@ -822,45 +822,6 @@ impl Engine {
         !has_tail_qualia_asym
     }
 
-    /// INK_LOOP_KV `l02`: save (dir 0) or restore (dir 1) the owner's row for the verify spans around a
-    /// late reader's prep, which writes the reader's K/V into the owner's slots (docs/loop-kv.md).
-    fn verify_loopkv_bak(&self, e: &Enc, spans: &[VerifySpan], dir: u32, slot: usize, ip: usize) {
-        let pass = crate::qualia::slot_to_pass(slot);
-        let owner = self.loop_kv.owner(pass);
-        if self.kv_writes[slot] || owner >= pass { return; }
-        let oslot = slot_of(owner, ip);
-        let l = &self.layers[ip];
-        let kind = if l.swa { 0 } else { 1 };
-        let row_bytes = (HD * self.kvb) as u32;
-        let (n_pages, pt_wrap, pt_base, pt_stride) = {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged verify without a pool");
-            let n = if l.swa { p.swa.n_pages } else { p.full.n_pages };
-            let (b, s) = p.pt_stripe(kind);
-            (n as u32, if l.swa { p.seqs[0].swa.wrap } else { p.seqs[0].full.wrap }, b, s)
-        };
-        let mut a = KvBakSpansArgs { dir, n_pages, pt_wrap, pt_base, pt_stride, row_bytes, ..Default::default() };
-        a.slot = [self.slot_kind[oslot].1 as u32; 2];
-        for sp in spans {
-            for t in 0..sp.ntok {
-                let n = a.n as usize;
-                assert!(n < crate::specdec::SPEC_MAX_VERIFY, "verify span list too long");
-                a.seq[n] = sp.seq as u32;
-                a.pos[n] = (sp.pos0 + t) as u32;
-                a.n += 1;
-            }
-        }
-        a.dst = [0, a.n * NKV as u32 * row_bytes];
-        let pg = self.paged.borrow();
-        let p = pg.as_ref().expect("paged verify without a pool");
-        e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-        e.buf(&self.verify_kv_bak, 0, 8);
-        e.buf(&p.tables[0], 0, 9);
-        self.go(e, C_LOOPCD, "k_loopkv_bak_spans", &a, (a.n as usize, NKV, 2), 128);
-        e.unbind(8);
-        e.unbind(9);
-    }
-
     /// The page set one span reads (docs/shared-kv.md §4.1): the Quest selection when every page of
     /// the span's context exists and the selector is ready, otherwise the pages that exist in
     /// `lo ..= hi` when the stream's context does not cover it (a stream that forgot pages). `None`
@@ -934,7 +895,7 @@ impl Engine {
             let pg = self.paged.borrow();
             let p = pg.as_ref().unwrap();
             e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-            if late_reader { e.buf(&self.verify_kv_bak, 0, 6); }
+            if late_reader { e.buf(&self.verify_loopkv_scratch, 0, 6); }
             e.buf(&p.tables[0], 0, 8);
             let spec_b = self.spec.borrow();
             if save_hist {
@@ -1074,16 +1035,20 @@ impl Engine {
                     let pg = self.paged.borrow();
                     let p = pg.as_ref().unwrap();
                     e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-                    if late_reader { e.buf(&self.verify_kv_bak, 0, 6); }
+                    if late_reader { e.buf(&self.verify_loopkv_scratch, 0, 6); }
                     e.buf(&p.tables[0], 0, 8);
                     e.buf(&p.tables[1], 0, 9);
                 }
                 if set.is_some() { e.buf(self.page_sets.as_ref().unwrap(), 0, 10); }
-                let attn_k = match (use_kv4, set.is_some()) {
-                    (false, false) => "k_attn_paged_b",
-                    (false, true) => "k_attn_paged_listed_b",
-                    (true, false) => "k_attn_paged_kv4_b",
-                    (true, true) => "k_attn_paged_kv4_listed_b",
+                let attn_k = if late_reader {
+                    "k_loopkv_attn_b"
+                } else {
+                    match (use_kv4, set.is_some()) {
+                        (false, false) => "k_attn_paged_b",
+                        (false, true) => "k_attn_paged_listed_b",
+                        (true, false) => "k_attn_paged_kv4_b",
+                        (true, true) => "k_attn_paged_kv4_listed_b",
+                    }
                 };
                 self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
                 if late_reader { e.buf(&self.toks, 0, 6); }
