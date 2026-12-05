@@ -611,16 +611,42 @@ impl<'a> PagedBatchEngine<'a> {
     pub fn publish_context(&mut self, tokens: &[u32], sender: &str, summary: &str, ttl: u64, mode: &str)
         -> Result<(shared_kv::CtxId, String), String>
     {
+        self.publish_native(tokens, &[], "", sender, summary, ttl, mode)
+    }
+
+    /// Token-first publication. `embd` carries explicit per-position vectors; `encoder_fp` binds
+    /// their producer into the cache identity. No text or tokenizer enters this path.
+    pub fn publish_native(&mut self, tokens: &[u32], embd: &[(usize, Vec<f32>)], encoder_fp: &str,
+                          sender: &str, summary: &str, ttl: u64, mode: &str)
+        -> Result<(shared_kv::CtxId, String), String>
+    {
         let aligned = (tokens.len() / KV_BLK) * KV_BLK;
         if aligned == 0 { return Err(format!("context is {} tokens, need at least {KV_BLK}", tokens.len())); }
         let t = &tokens[..aligned];
         if t.len() >= self.eng.max_ctx {
             return Err(format!("context {} tok >= max_ctx {}", t.len(), self.eng.max_ctx));
         }
+        for &(pos, _) in embd {
+            if pos >= t.len() { return Err(format!("embedding at {pos} is outside the published {}-token range", t.len())); }
+        }
+        let keys = crate::vision::build_vision_cache_keys(t, embd);
+        let keys = if encoder_fp.is_empty() {
+            keys
+        } else {
+            // Bind the encoder identity as one extra key at every overridden position.
+            let mut h = 0xcbf29ce484222325u64;
+            for b in encoder_fp.as_bytes() { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
+            let mut out = keys;
+            for &(pos, _) in embd {
+                out[pos] ^= (h as u32) | 0x8000_0000;
+            }
+            out
+        };
         let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for publish_context".to_string())?;
         self.eng.gpu.sync();
         self.eng.reset_stream(slot);
         self.eng.set_tokens_on(slot, 0, &t);
+        self.eng.set_embd_overrides(slot, embd);
         self.eng.ensure_batch(t.len().min(self.eng.chunk));
         let mut p0 = 0usize;
         while p0 < t.len() {
@@ -635,7 +661,7 @@ impl<'a> PagedBatchEngine<'a> {
             Some(p) => p,
             None => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {mode}")); }
         };
-        let res = self.chunk_cache.publish(self.eng, slot, t, 0, t.len(), sender, summary, ttl, pm, true);
+        let res = self.chunk_cache.publish_native(self.eng, slot, t, &keys, 0, t.len(), sender, summary, ttl, pm, true);
         let id = match res {
             Ok(id) => id,
             Err(e) => {
@@ -3115,7 +3141,7 @@ impl<'a> PagedBatchEngine<'a> {
                         };
                         if fs >= 2 && ff >= 2 { break; }
                         let skip_ids: Vec<CacheId> = self.chunk_cache.entries.values()
-                            .filter(|e| e.is_gpu() && e.has_seam() && e.tokens.as_slice() == self.active[ai].cache_keys())
+                            .filter(|e| e.is_gpu() && e.has_seam() && e.keys.as_slice() == self.active[ai].cache_keys())
                             .map(|e| e.id)
                             .collect();
                         if !self.chunk_cache.evict_one_lru(self.eng, &skip_ids) {
@@ -3572,7 +3598,7 @@ impl<'a> PagedBatchEngine<'a> {
             };
             if fs >= need_pg && ff >= need_pg { break; }
             let skip_ids: Vec<CacheId> = self.chunk_cache.entries.values()
-                .filter(|e| e.is_gpu() && e.has_seam() && dec_idx.iter().any(|&ai| e.tokens.as_slice() == self.active[ai].cache_keys()))
+                .filter(|e| e.is_gpu() && e.has_seam() && dec_idx.iter().any(|&ai| e.keys.as_slice() == self.active[ai].cache_keys()))
                 .map(|e| e.id)
                 .collect();
             if !self.chunk_cache.evict_one_lru(self.eng, &skip_ids) {

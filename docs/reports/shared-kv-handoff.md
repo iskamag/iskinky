@@ -18,13 +18,15 @@ and the CPU-demotion mount case in `serve_e2e`.
 `tests/paged_core/prefill_page_set.rs`, `tests/paged_core/batch_page_set.rs`, and the tile's and the
 listed batch's cases in `pagedtest.hip`.
 
-This branch adds the native wire boundary: `POST /v1/kv/serve` parses a `Write`/`Map` plan in
-`src/serve/http.rs`, builds `Placement` on the GPU thread, and returns token IDs and the charged
-cached pages. `/context/publish` accepts `tokens` as well as `text`; no tokenizer or chat template
-touches a token-native publish. Chat and completions still render into the same plan and stay as
-adapters. Validation run here: `tools/inkdev.sh unit`, `tools/inkdev.sh build`, and
-`tools/kv_native_http_smoke.sh` inside `ink` (token publish, page-aligned mount, an unaligned plan
-refused with 400).
+This branch adds the native wire boundary: `POST /v1/kv/serve` parses a `Write`/`Map` plan,
+builds `Placement` on the GPU thread, and returns token IDs and the charged cached pages.
+`POST /v1/kv/publish` is token-first with explicit `embd` records and encoder fingerprint;
+`CacheEntry.keys` carries vision content identity while `tokens` remain the logical model tokens.
+`/context/publish` and chat/image input are adapters into it. `src/serve/http/` is split into
+routing, parsers, scheduler commands, generation/SSE and I/O; the connection handler only parses
+request lines and dispatches a typed `Route`. Validation: `tools/inkdev.sh unit`,
+`tools/inkdev.sh build`, both HTTP smoke scripts, `serve_e2e production_stack_unified_e2e`, and
+the one-load gate.
 
 It also adds dual top-K (`--sparse-prefetch-k`) as one Quest ranking with two cutoffs: top-K is the
 only attention read; the wider cutoff issues `POSIX_FADV_WILLNEED` on cold page blocks. A focused GPU

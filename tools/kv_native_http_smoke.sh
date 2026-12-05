@@ -27,7 +27,7 @@ def post(path, body):
 
 # Token-level publish: no text, no chat template, no tokenizer round trip.
 tokens = [1] * 64
-pub = post("/context/publish", {"tokens": tokens, "sender": "plan", "summary": "64 tokens", "mode": "real"})
+pub = post("/v1/kv/publish", {"tokens": tokens, "sender": "plan", "summary": "64 tokens", "mode": "real"})
 assert pub["tokens"] == len(tokens), pub
 sid = pub["id"]
 
@@ -44,6 +44,12 @@ res = post("/v1/kv/serve", {
 assert len(res["tokens"]) == 4 and res["prompt_tokens"] == 65, res
 assert res["cached_tokens"] >= 32, res
 print("serve:", res)
+
+# Explicit embeddings publish as content, never text by default.
+emb = post("/v1/kv/publish", {"tokens": tokens, "embd": [{"pos": 0, "vectors": [0.0] * 2304}],
+                             "encoder_fp": "smoke-encoder", "sender": "vision"})
+eid = emb["id"]
+assert post("/context/release", {"id": eid})["status"] == "released"
 
 # The span can leave VRAM without losing its handle or lease; GET /kv/{id} exposes residency.
 dem = post("/context/demote", {"id": sid})

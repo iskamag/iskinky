@@ -1,0 +1,278 @@
+//! Typed HTTP routes. Parsing, command submission and generation live in sibling modules.
+
+use std::net::TcpStream;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+
+use crate::engine::BatchSample;
+use crate::json::{json_escape, JVal};
+use crate::tokenizer::Tokenizer;
+
+use super::generation;
+use super::parse::{parse_embd, parse_kv_steps, parse_tokens};
+use super::types::{BusCmd, HttpShared, IkvCmd, KvCmd};
+use super::write_http_response;
+
+pub(super) enum Route {
+    Options,
+    Get(Get),
+    Post(Post),
+    NotFound,
+}
+
+pub(super) enum Get {
+    Health,
+    Models,
+    ContextStats,
+    Stats,
+    ContextList,
+    KvInfo(u64),
+}
+
+pub(super) enum Post {
+    KvServe,
+    KvPublish,
+    IkvMount,
+    IkvPack,
+    ContextPublish,
+    ContextRelease,
+    ContextDemote,
+    Generate,
+}
+
+impl Route {
+    pub(super) fn parse(method: &str, path: &str) -> Self {
+        if method == "OPTIONS" { return Self::Options; }
+        if method == "GET" {
+            let get = match path {
+                "/health" => Get::Health,
+                "/v1/models" | "/models" => Get::Models,
+                "/context/stats" => Get::ContextStats,
+                "/stats" => Get::Stats,
+                "/context" => Get::ContextList,
+                _ => match path.strip_prefix("/kv/").and_then(|id| id.parse().ok()) {
+                    Some(id) => Get::KvInfo(id),
+                    None => return Self::NotFound,
+                },
+            };
+            return Self::Get(get);
+        }
+        if method != "POST" { return Self::NotFound; }
+        let post = match path {
+            "/v1/kv/serve" => Post::KvServe,
+            "/v1/kv/publish" => Post::KvPublish,
+            "/v1/ikv/mount" => Post::IkvMount,
+            "/v1/ikv/pack" => Post::IkvPack,
+            "/context/publish" => Post::ContextPublish,
+            "/context/release" => Post::ContextRelease,
+            "/context/demote" => Post::ContextDemote,
+            "/generate" | "/v1/completions" | "/v1/chat/completions" => Post::Generate,
+            _ => return Self::NotFound,
+        };
+        Self::Post(post)
+    }
+}
+
+type Shared = Arc<(Mutex<HttpShared>, Condvar)>;
+
+/// Submit a scheduler command and map its reply to an HTTP response.
+fn command_to(stream: &mut TcpStream, shared: &Shared,
+              mut enqueue: impl FnMut(&mut HttpShared, mpsc::Sender<Result<String, String>>)) {
+    let (tx, rx) = mpsc::channel();
+    {
+        let (lock, cvar) = &**shared;
+        let mut g = lock.lock().unwrap();
+        enqueue(&mut g, tx);
+        cvar.notify_one();
+    }
+    reply(stream, rx.recv(), "404 Not Found");
+}
+
+fn reply(stream: &mut TcpStream, result: Result<Result<String, String>, mpsc::RecvError>, error_status: &str) {
+    match result {
+        Ok(Ok(body)) => write_http_response(stream, "200 OK", "application/json", &body),
+        Ok(Err(e)) => write_http_response(stream, error_status, "application/json",
+                                          &format!("{{\"error\":{}}}\n", json_escape(&e))),
+        Err(_) => write_http_response(stream, "500 Internal Server Error", "application/json",
+                                      "{\"error\":\"scheduler closed\"}\n"),
+    }
+}
+
+fn bad(stream: &mut TcpStream, e: &str) {
+    write_http_response(stream, "400 Bad Request", "application/json",
+                        &format!("{{\"error\":{}}}\n", json_escape(&e)));
+}
+
+pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &super::ServeHttpCfg) {
+    match route {
+        Get::Health => {
+            let g = shared.0.lock().unwrap();
+            let body = format!(
+                "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"kv4\":{},\"loop_cd\":{}}}\n",
+                g.streams, g.max_ctx, g.kv8, g.kv4, g.loop_cd);
+            write_http_response(stream, "200 OK", "application/json", &body);
+        }
+        Get::Models => {
+            let max_ctx = shared.0.lock().unwrap().max_ctx;
+            let def_eff = match cfg.default_effort.trim() {
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" => cfg.default_effort.trim(),
+                "max" => "xhigh",
+                _ => "high",
+            };
+            let in_mods = if cfg.vision.is_some() { "[\"text\",\"image\"]" } else { "[\"text\"]" };
+            let body = format!(
+                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"inkling\",\"context_length\":{max_ctx},\"context_window\":{max_ctx},\"max_model_len\":{max_ctx},\"max_output_tokens\":{max_ctx},\"capabilities\":{{\"reasoning_efforts\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_effort\":{}}},\"supported_reasoning_levels\":[\"none\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"],\"default_reasoning_level\":{},\"interleaved\":{{\"field\":\"reasoning_content\"}},\"modalities\":{{\"input\":{in_mods},\"output\":[\"text\"]}}}}]}}\n",
+                json_escape(&cfg.model_id), json_escape(def_eff), json_escape(def_eff));
+            write_http_response(stream, "200 OK", "application/json", &body);
+        }
+        Get::ContextStats => {
+            let st = shared.0.lock().unwrap().bus_stats.clone();
+            let body = format!(
+                "{{\"published\":{},\"copied\":{},\"zeroed\":{},\"released\":{},\"attached\":{},\"detached\":{},\"expired\":{},\"denied\":{},\"live\":{},\"live_pages\":{},\"live_cs_bytes\":{},\"attached_contexts\":{}}}\n",
+                st.published, st.copied, st.zeroed, st.released, st.attached, st.detached, st.expired,
+                st.denied, st.live, st.live_pages, st.live_cs_bytes, st.attached_ctx);
+            write_http_response(stream, "200 OK", "application/json", &body);
+        }
+        Get::Stats => {
+            let s = shared.0.lock().unwrap().stats;
+            let body = format!(
+                "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+                s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
+                s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
+                s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
+                s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits,
+                s.scr_replayed_tokens, s.mount_replayed_tokens, s.host_spills, s.host_promotions,
+                s.host_prefix_entries, s.host_chunk_entries, s.host_cache_bytes, s.mounted_ikv,
+                s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
+                s.reserved_swa_pages, s.reserved_full_pages, s.cpu_demotions, s.cpu_promotions,
+                s.cpu_decode_tokens, s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted);
+            write_http_response(stream, "200 OK", "application/json", &body);
+        }
+        Get::ContextList => command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::List { tx })),
+        Get::KvInfo(id) => command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Info { id: *id, tx })),
+    }
+}
+
+pub(super) fn post(route: &Post, stream: &mut TcpStream, shared: &Shared,
+                   tk: &Arc<Tokenizer>, cfg: super::ServeHttpCfg, seed_bump: u64, json: &JVal, path: &str) {
+    match route {
+        Post::Generate => generation::handle(stream, shared, tk, cfg, seed_bump, path, json),
+        Post::KvServe => kv_serve(stream, shared, cfg, seed_bump, json),
+        Post::KvPublish | Post::ContextPublish => publish(stream, shared, tk, cfg, matches!(route, Post::KvPublish), json),
+        Post::IkvMount => ikv_mount(stream, shared, json),
+        Post::IkvPack => ikv_pack(stream, shared, json),
+        Post::ContextRelease => {
+            let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Release { id, tx }));
+        }
+        Post::ContextDemote => {
+            let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Demote { id, tx }));
+        }
+    }
+}
+
+fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, seed_bump: u64, json: &JVal) {
+    let steps = match parse_kv_steps(json) {
+        Ok(s) => s,
+        Err(e) => return bad(stream, &e),
+    };
+    let cap = shared.0.lock().unwrap().max_ctx;
+    let max_new = json.get("max_new").and_then(|v| v.as_f64())
+        .map(|x| (x.max(1.0) as usize).min(cap)).unwrap_or(16);
+    let seed = json.get("seed").and_then(|v| v.as_f64())
+        .map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
+    let sample = BatchSample {
+        temp: json.get("temperature").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_temp),
+        top_k: json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k),
+        top_p: json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p),
+    };
+    let (tx, rx) = mpsc::channel();
+    {
+        let (lock, cvar) = &**shared;
+        let mut g = lock.lock().unwrap();
+        g.kv_cmds.push_back(KvCmd::Serve { steps, max_new, seed, sample, tx });
+        cvar.notify_one();
+    }
+    loop {
+        match rx.recv() {
+            Ok(super::ClientMsg::Done(o)) => {
+                let ids = o.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                let body = format!(
+                    "{{\"id\":{},\"tokens\":[{ids}],\"prompt_tokens\":{},\"cached_tokens\":{}}}\n",
+                    o.id, o.prompt_tokens, o.cached_tokens);
+                write_http_response(stream, "200 OK", "application/json", &body);
+                break;
+            }
+            Ok(super::ClientMsg::Error(e)) | Ok(super::ClientMsg::Unavailable(e)) => { bad(stream, &e); break; }
+            Ok(super::ClientMsg::Token(_)) => {}
+            Err(_) => {
+                write_http_response(stream, "500 Internal Server Error", "application/json",
+                                    "{\"error\":\"scheduler closed\"}\n");
+                break;
+            }
+        }
+    }
+}
+
+fn publish(stream: &mut TcpStream, shared: &Shared, tk: &Arc<Tokenizer>, cfg: super::ServeHttpCfg,
+           native: bool, json: &JVal) {
+    let tokens = if native {
+        let Some(arr) = json.get("tokens") else { return bad(stream, "a native publish needs tokens"); };
+        match parse_tokens(arr, "tokens") { Ok(t) => t, Err(e) => return bad(stream, &e) }
+    } else {
+        let Some(text) = json.get("text").and_then(|v| v.as_str()) else {
+            return bad(stream, "a text publish needs text; use /v1/kv/publish for tokens");
+        };
+        tk.encode(text, true)
+    };
+    if tokens.is_empty() { return bad(stream, "tokens are empty"); }
+    let (embd, encoder_fp) = if native {
+        match parse_embd(json, tk, &cfg) { Ok(v) => v, Err(e) => return bad(stream, &e) }
+    } else { (Vec::new(), String::new()) };
+    let sender = json.get("sender").and_then(|v| v.as_str()).unwrap_or("peer").to_string();
+    let summary = json.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ttl = json.get("ttl").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as u64).unwrap_or(0);
+    let mode = json.get("mode").and_then(|v| v.as_str()).unwrap_or("real").to_string();
+    command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Publish {
+        tokens: tokens.clone(), embd: embd.clone(), encoder_fp: encoder_fp.clone(),
+        sender: sender.clone(), summary: summary.clone(), ttl, mode: mode.clone(), tx,
+    }));
+}
+
+fn ikv_mount(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
+    let Some(path) = json.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+        return bad(stream, "missing path");
+    };
+    let number = |key: &str| json.get(key).and_then(|v| v.as_f64()).map(|x| x.max(0.0) as usize);
+    let (start_tok, end_tok) = (number("start_tok"), number("end_tok"));
+    if start_tok.is_some() != end_tok.is_some() {
+        return bad(stream, "both start_tok and end_tok are required for slice mount");
+    }
+    command_to(stream, shared, |g, tx| g.ikv_cmds.push_back(IkvCmd::Mount {
+        path: path.to_string(), start_tok, end_tok, tx,
+    }));
+}
+
+fn ikv_pack(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
+    let out_path = json.get("out").or_else(|| json.get("path")).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let Some(out_path) = out_path else { return bad(stream, "missing out path"); };
+    let text = if let Some(t) = json.get("text").and_then(|v| v.as_str()) {
+        t.to_string()
+    } else if let Some(fp) = json.get("file").and_then(|v| v.as_str()) {
+        match std::fs::read_to_string(fp) {
+            Ok(s) => s,
+            Err(e) => return bad(stream, &e.to_string()),
+        }
+    } else {
+        return bad(stream, "missing text or file");
+    };
+    let label = json.get("label").and_then(|v| v.as_str())
+        .or_else(|| json.get("file").and_then(|v| v.as_str()))
+        .unwrap_or(out_path).to_string();
+    let bos_sink = json.get("bos_sink").and_then(|v| v.as_f64())
+        .map(|x| x.max(0.0) as usize).unwrap_or(crate::ikv::DEFAULT_BOS_SINK);
+    let mount = json.get("mount").and_then(|v| v.as_bool()).unwrap_or(true);
+    command_to(stream, shared, |g, tx| g.ikv_cmds.push_back(IkvCmd::Pack {
+        text: text.clone(), label: label.clone(), bos_sink, out_path: out_path.to_string(), mount, tx,
+    }));
+}

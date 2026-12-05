@@ -109,6 +109,8 @@ pub(super) enum CacheTier {
 pub struct CacheEntry {
     pub id: CacheId,
     pub tokens: Vec<u32>,
+    /// Content-identity vector: vision positions carry hashed embeddings, not placeholder ids.
+    pub keys: Vec<u32>,
     pub(super) tier: CacheTier,
     pub(super) pinned: bool,
     pub(super) label: String,
@@ -386,13 +388,14 @@ impl ChunkCache {
         }
     }
 
-    fn insert_entry(&mut self, tokens: Vec<u32>, tier: CacheTier, pinned: bool, label: String, last_used: u64) -> CacheId {
+    fn insert_entry(&mut self, tokens: Vec<u32>, keys: Vec<u32>, tier: CacheTier, pinned: bool, label: String, last_used: u64) -> CacheId {
+        assert_eq!(tokens.len(), keys.len(), "cache tokens and identity keys differ in length");
         let id = self.next_id;
         self.next_id += 1;
         self.adjust_counts(&tier, 1);
-        self.index_entry(id, &tokens);
+        self.index_entry(id, &keys);
         self.entries.insert(id, CacheEntry {
-            id, tokens, tier, pinned, label, last_used,
+            id, tokens, keys, tier, pinned, label, last_used,
             kind: Publish::Share, refs: 0, leases: 0, ttl: 0,
             sender: String::new(), summary: String::new(),
         });
@@ -402,7 +405,7 @@ impl ChunkCache {
     fn remove_entry(&mut self, id: CacheId) -> Option<CacheEntry> {
         let e = self.entries.remove(&id)?;
         self.adjust_counts(&e.tier, -1);
-        self.unindex_entry(id, &e.tokens);
+        self.unindex_entry(id, &e.keys);
         if let CacheTier::Host { bytes, .. } = e.tier {
             self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
             if e.pinned { self.mounted_ikv = self.mounted_ikv.saturating_sub(1); }
@@ -419,7 +422,7 @@ impl ChunkCache {
     pub(super) fn insert_gpu_chunk(&mut self, tokens: Vec<u32>, full_pids: Vec<u32>) -> CacheId {
         self.clock += 1;
         let clk = self.clock;
-        self.insert_entry(tokens, CacheTier::Gpu { full_pids, seam: None }, false, String::new(), clk)
+        self.insert_entry(tokens.clone(), tokens, CacheTier::Gpu { full_pids, seam: None }, false, String::new(), clk)
     }
 
     /// Insert a GPU-resident NoPE entry with a position-0 continuation seam (prefix special case).
@@ -435,9 +438,10 @@ impl ChunkCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_gpu_seam_ex(
+    pub(super) fn insert_gpu_seam_with_keys(
         &mut self,
         tokens: Vec<u32>,
+        keys: Vec<u32>,
         full_pids: Vec<u32>,
         swa_pids: Vec<(usize, u32)>,
         cs_seam: Vec<u8>,
@@ -450,6 +454,7 @@ impl ChunkCache {
         let clk = self.clock;
         self.insert_entry(
             tokens,
+            keys,
             CacheTier::Gpu {
                 full_pids,
                 seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, pos0_valid }),
@@ -457,6 +462,32 @@ impl ChunkCache {
             pinned,
             label,
             clk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_gpu_seam_ex(
+        &mut self,
+        tokens: Vec<u32>,
+        full_pids: Vec<u32>,
+        swa_pids: Vec<(usize, u32)>,
+        cs_seam: Vec<u8>,
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        pos0_valid: bool,
+        pinned: bool,
+        label: String,
+    ) -> CacheId {
+        let keys = tokens.clone();
+        self.insert_gpu_seam_with_keys(
+            tokens,
+            keys,
+            full_pids,
+            swa_pids,
+            cs_seam,
+            first_logits,
+            pos0_valid,
+            pinned,
+            label,
         )
     }
 
@@ -469,7 +500,7 @@ impl ChunkCache {
         let ids = self.exact_index.get(&eh)?;
         for &id in ids {
             if let Some(e) = self.entries.get(&id) {
-                if e.tokens.as_slice() == tokens && pred(e) {
+                if e.keys.as_slice() == tokens && pred(e) {
                     return Some(id);
                 }
             }
@@ -586,8 +617,10 @@ impl ChunkCache {
         }
         self.clock += 1;
         let clk = self.clock;
+        let keys = tokens.clone();
         self.insert_entry(
             tokens,
+            keys,
             CacheTier::Host { full_pages, seam, bytes },
             pinned,
             label,
@@ -616,11 +649,11 @@ impl ChunkCache {
             if gpu_only && on_host {
                 return;
             }
-            let elen = e.tokens.len();
+            let elen = e.keys.len();
             if elen == 0 || elen > prompt.len() {
                 return;
             }
-            if &prompt[..elen] != e.tokens.as_slice() {
+            if &prompt[..elen] != e.keys.as_slice() {
                 return;
             }
             let exact = elen == prompt.len();
@@ -672,8 +705,8 @@ impl ChunkCache {
             let Some((bid, brun, btail)) = best else { return true };
             if run != brun { return run > brun; }
             if tail != btail { return tail; }
-            let (blen, bgpu) = entries.get(&bid).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
-            let (clen, cgpu) = entries.get(&id).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
+            let (blen, bgpu) = entries.get(&bid).map_or((0, false), |e| (e.keys.len(), e.is_gpu()));
+            let (clen, cgpu) = entries.get(&id).map_or((0, false), |e| (e.keys.len(), e.is_gpu()));
             (cgpu && !bgpu) || (cgpu == bgpu && clen > blen)
         }
 
@@ -689,10 +722,10 @@ impl ChunkCache {
         if let Some(ids) = self.head_index.get(&hh) {
             for &id in ids.iter().take(16) {
                 let Some(e) = self.entries.get(&id) else { continue };
-                let n = e.tokens.len().min(prompt.len());
+                let n = e.keys.len().min(prompt.len());
                 let mut k = 0;
-                while k < n && e.tokens[k] == prompt[k] { k += 1; }
-                consider(id, k, k == e.tokens.len());
+                while k < n && e.keys[k] == prompt[k] { k += 1; }
+                consider(id, k, k == e.keys.len());
             }
         }
 
@@ -712,7 +745,7 @@ impl ChunkCache {
                         let diag = s as isize - p as isize;
                         if !seen.insert((id, diag)) { continue; }
                         let Some(e) = self.entries.get(&id) else { continue };
-                        let toks = e.tokens.as_slice();
+                        let toks = e.keys.as_slice();
                         if s + STITCH_ANCHOR > toks.len()
                             || toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] { continue; }
                         let mut ls = s;
@@ -774,8 +807,9 @@ impl ChunkCache {
         for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&seam.swa_pages) {
             eng.write_page_all_slots_raw(0, pid, raw);
         }
-        let gid = self.insert_gpu_seam_ex(
+        let gid = self.insert_gpu_seam_with_keys(
             removed.tokens,
+            removed.keys,
             full_pids,
             swa_pids,
             seam.cs_seam,
@@ -806,8 +840,8 @@ impl ChunkCache {
                 if !matches!(e.tier, CacheTier::Gpu { seam: None, .. }) {
                     continue;
                 }
-                let clen = e.tokens.len();
-                if clen > 0 && clen <= rem.len() && &rem[..clen] == e.tokens.as_slice() {
+                let clen = e.keys.len();
+                if clen > 0 && clen <= rem.len() && &rem[..clen] == e.keys.as_slice() {
                     if best.map_or(true, |(_, bl)| clen > bl) {
                         best = Some((id, clen));
                     }
@@ -865,16 +899,16 @@ impl ChunkCache {
                         continue;
                     }
                     let Some(entry) = self.entries.get(&eid) else { continue };
-                    let has_tail_seam = entry.has_seam() && entry.tokens.len() % KV_BLK == 0;
+                    let has_tail_seam = entry.has_seam() && entry.keys.len() % KV_BLK == 0;
                     let ext_limit = if has_tail_seam { seam_limit } else { nope_limit };
                     if p + STITCH_ANCHOR > ext_limit {
                         continue;
                     }
-                    let slen = (entry.tokens.len() / KV_BLK) * KV_BLK;
+                    let slen = (entry.keys.len() / KV_BLK) * KV_BLK;
                     if s + STITCH_ANCHOR > slen {
                         continue;
                     }
-                    let toks = entry.tokens.as_slice();
+                    let toks = entry.keys.as_slice();
                     if toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] {
                         continue;
                     }
@@ -893,7 +927,7 @@ impl ChunkCache {
                         rs += 1;
                         rp += 1;
                     }
-                    let use_tail_seam = has_tail_seam && rs == entry.tokens.len();
+                    let use_tail_seam = has_tail_seam && rs == entry.keys.len();
                     if !use_tail_seam && rp > nope_limit {
                         if lp >= nope_limit {
                             continue;
@@ -1103,8 +1137,10 @@ impl ChunkCache {
                     .iter()
                     .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
                     .collect();
+                let keys = removed.keys.clone();
                 self.insert_entry(
                     removed.tokens,
+                    keys,
                     CacheTier::Host {
                         full_pages,
                         seam: Some(HostSeam {
@@ -1138,8 +1174,10 @@ impl ChunkCache {
                             .iter()
                             .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
                             .collect();
+                        let keys = removed.keys.clone();
                         self.insert_entry(
                             removed.tokens,
+                            keys,
                             CacheTier::Host {
                                 full_pages,
                                 seam: Some(HostSeam {
@@ -1186,8 +1224,10 @@ impl ChunkCache {
                         .iter()
                         .map(|&pid| eng.read_page_all_slots_raw(1, pid))
                         .collect();
+                    let keys = removed.keys.clone();
                     self.insert_entry(
                         removed.tokens,
+                        keys,
                         CacheTier::Host { full_pages, seam: None, bytes },
                         removed.pinned,
                         removed.label,
@@ -1271,9 +1311,28 @@ fn kv_release_pages(eng: &Engine, full: &[u32], swa: &[(usize, u32)]) {
 }
 
 impl ChunkCache {
+    /// Publish a span whose content identity differs from its logical token ids (vision overrides
+    /// replace the overridden positions in `keys`). Direct callers without overrides use
+    /// [`Self::publish`], which passes `tokens` as the identity.
+    pub fn publish_native(&mut self, eng: &Engine, src: usize, tokens: &[u32], keys: &[u32],
+                          start: usize, end: usize, sender: &str, summary: &str, ttl: u64,
+                          kind: Publish, seam: bool) -> Result<CtxId, KvError> {
+        if keys.len() != tokens.len() {
+            return Err(KvError::TokenCount { got: keys.len(), want: tokens.len() });
+        }
+        self.publish_inner(eng, src, tokens, keys, start, end, sender, summary, ttl, kind, seam)
+    }
+
     pub fn publish(&mut self, eng: &Engine, src: usize, tokens: &[u32], start: usize, end: usize,
                    sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
                    -> Result<CtxId, KvError> {
+        self.publish_inner(eng, src, tokens, tokens, start, end, sender, summary, ttl, kind, seam)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_inner(&mut self, eng: &Engine, src: usize, tokens: &[u32], keys: &[u32], start: usize, end: usize,
+                     sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
+                     -> Result<CtxId, KvError> {
         if end <= start { return Err(KvError::EmptyRange); }
         if start % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context start", value: start }); }
         if end % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context end", value: end }); }
@@ -1377,7 +1436,8 @@ impl ChunkCache {
             Some(GpuSeam { swa_pids: swa, cs_seam: cs, first_logits: None, pos0_valid: false })
         };
         self.by_pages.insert((full.clone(), kind), self.next_id);
-        let id = self.insert_entry(tokens.to_vec(), CacheTier::Gpu { full_pids: full, seam: seam_pages }, false, String::new(), clk);
+        let keys = if keys.is_empty() { tokens.to_vec() } else { keys.to_vec() };
+        let id = self.insert_entry(tokens.to_vec(), keys, CacheTier::Gpu { full_pids: full, seam: seam_pages }, false, String::new(), clk);
         if let Some(e) = self.entries.get_mut(&id) {
             e.kind = kind;
             e.refs = 1;
@@ -1705,9 +1765,9 @@ impl ChunkCache {
     pub fn edit(&mut self, eng: &Engine, scratch: usize, id: CtxId, at: usize, remove: usize,
                 insert: &[u32], sender: &str, summary: &str, ttl: u64, cfg: crate::scr::ScrConfig)
                 -> Result<CtxId, KvError> {
-        let (e_tokens, e_full, e_swa, e_cs) = {
+        let (e_tokens, e_keys, e_full, e_swa, e_cs) = {
             let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
-            (e.tokens.clone(), e.full().to_vec(), e.swa().to_vec(), e.cs().to_vec())
+            (e.tokens.clone(), e.keys.clone(), e.full().to_vec(), e.swa().to_vec(), e.cs().to_vec())
         };
         if at > e_tokens.len() || at + remove > e_tokens.len() {
             return Err(KvError::OutOfRange { what: "edit range", value: at + remove, max: e_tokens.len() });
@@ -1736,7 +1796,12 @@ impl ChunkCache {
         eng.restore_stream_cs(scratch, &e_cs);
         eng.sync_stream_tables(scratch);
         let _ = eng.scr_apply(scratch, &e_tokens, &new_tokens, cfg);
-        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, sender, summary, ttl, Publish::Share, true);
+        let mut new_keys = Vec::with_capacity(new_tokens.len());
+        new_keys.extend_from_slice(&e_keys[..at.min(e_keys.len())]);
+        new_keys.extend_from_slice(insert);
+        if at + remove < e_keys.len() { new_keys.extend_from_slice(&e_keys[at + remove..]); }
+        new_keys.truncate(aligned);
+        let out = self.publish_native(eng, scratch, &new_tokens, &new_keys, 0, aligned, sender, summary, ttl, Publish::Share, true);
         eng.reset_stream(scratch);
         out
     }
@@ -1745,9 +1810,9 @@ impl ChunkCache {
         let mut best: Option<(CacheId, usize)> = None;
         for e in self.entries.values() {
             if !matches!(e.kind, Publish::Share | Publish::Copy) { continue; }
-            let n = e.tokens.len();
+            let n = e.keys.len();
             if n == 0 || n > tokens.len() { continue; }
-            if &tokens[..n] == e.tokens.as_slice() && best.map_or(true, |(_, b)| n > b) {
+            if &tokens[..n] == e.keys.as_slice() && best.map_or(true, |(_, b)| n > b) {
                 best = Some((e.id, n));
             }
         }

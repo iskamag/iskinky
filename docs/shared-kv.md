@@ -304,6 +304,10 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 - The text/chat (OpenAI) surface is an adapter that renders a prompt and builds a prefix plan, not a
   second shape in the engine. `POST /v1/kv/serve` is the same plan without the adapter; stops and
   sampling stay on the text adapter until they are named as policy in the plan itself.
+- `POST /v1/kv/publish` is token-first: `tokens` are required, `embd` carries explicit per-position
+  vectors (or `image_ref` resolved by the adapter), and `fingerprint.encoder` binds the producer.
+  `CacheEntry.keys` is the content identity; a vision override changes keys, never the reader's
+  logical token ids. `/context/publish` and chat/image input are adapters into it.
 - `.ikv`'s position-0 convention (`bos_stripped`, `pos0_valid`, the sink page): position 0 genuinely
   changes the rows.
 - The conv seam and the bounded replay are content-local (§4).
