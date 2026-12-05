@@ -39,17 +39,41 @@ pub enum SeqState {
 
 /// Mount a published shared context at `at` in this request's prompt. Each context contributes its
 /// own tokens, `gain` copies; the request's prompt fills the gaps, so nothing mounted is
-/// re-prefilled. `at` is page-aligned and contexts are mounted whole.
+/// re-prefilled. `at` is page-aligned. A context is mounted whole, or as `pages` pages from
+/// `from_page` (`pages == 0`: through its end); a range that stops short of the tail carries no
+/// seam and replays its window instead (docs/shared-kv.md §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CtxAttach {
     pub id: u64,
     pub gain: usize,
     /// Logical position the context is inserted at; a multiple of `KV_BLK`.
     pub at: usize,
+    /// first page of the context to mount
+    pub from_page: usize,
+    /// pages to mount; 0 = through the context's end
+    pub pages: usize,
 }
 
 impl CtxAttach {
-    pub fn new(id: u64, gain: usize, at: usize) -> CtxAttach { CtxAttach { id, gain: gain.max(1), at } }
+    pub fn new(id: u64, gain: usize, at: usize) -> CtxAttach {
+        CtxAttach { id, gain: gain.max(1), at, from_page: 0, pages: 0 }
+    }
+    pub fn range(id: u64, gain: usize, at: usize, from_page: usize, pages: usize) -> CtxAttach {
+        CtxAttach { from_page, pages, ..CtxAttach::new(id, gain, at) }
+    }
+}
+
+/// Pages of a context with `page_count` pages that `c` mounts, or why it cannot: the range lies
+/// inside the context and leaves it something to mount.
+pub(super) fn ctx_range_pages(c: &CtxAttach, page_count: usize) -> Result<usize, String> {
+    if c.from_page >= page_count {
+        return Err(format!("context {} has no page {} (it has {})", c.id, c.from_page, page_count));
+    }
+    let pages = if c.pages == 0 { page_count - c.from_page } else { c.pages };
+    if c.from_page + pages > page_count {
+        return Err(format!("context {} range {}+{pages} exceeds its {page_count} pages", c.id, c.from_page));
+    }
+    Ok(pages)
 }
 
 #[derive(Clone, Debug)]
@@ -318,8 +342,10 @@ pub(super) fn shift_overrides(ctxs: &[(usize, usize)], overrides: &mut [(usize, 
     }
 }
 
-/// Insert each context's tokens at its `at` in the request's prompt. `at` is the final position
-/// (page-aligned); contexts ascend and never overlap; the prompt fills the gaps.
+/// Insert each context's tokens (its range's) at its `at` in the request's prompt. `at` is the final
+/// position (page-aligned); contexts ascend and never overlap; the prompt fills the gaps. The
+/// surface mounts page-aligned contexts only: an entry with a partial last page is a captured
+/// prefix, not a published context.
 pub(super) fn splice_contexts(kv: &ChunkCache, prompt: &mut Vec<u32>, ctxs: &[CtxAttach], max_ctx: usize)
                               -> Result<(), String> {
     let mut out = Vec::with_capacity(prompt.len());
@@ -327,11 +353,9 @@ pub(super) fn splice_contexts(kv: &ChunkCache, prompt: &mut Vec<u32>, ctxs: &[Ct
     let mut prev_end = 0usize;
     for c in ctxs {
         let e = kv.get(c.id).ok_or_else(|| format!("unknown context {}", c.id))?;
-        let mount_len = e.page_count() * KV_BLK;
-        if mount_len == 0 {
-            return Err(format!("context {} has no full-attention pages", c.id));
-        }
-        if e.tokens.len() != mount_len {
+        let np = ctx_range_pages(c, e.page_count())?;
+        let mount_len = np * KV_BLK;
+        if e.tokens.len() != e.page_count() * KV_BLK {
             return Err(format!("context {} is {} tokens, not whole pages", c.id, e.tokens.len()));
         }
         let at = c.at;
@@ -348,7 +372,7 @@ pub(super) fn splice_contexts(kv: &ChunkCache, prompt: &mut Vec<u32>, ctxs: &[Ct
         }
         out.extend_from_slice(&prompt[src..src + gap]);
         src += gap;
-        for _ in 0..c.gain { out.extend_from_slice(&e.tokens); }
+        for _ in 0..c.gain { out.extend_from_slice(&e.tokens[c.from_page * KV_BLK..(c.from_page + np) * KV_BLK]); }
         prev_end = at + mount_len * c.gain;
     }
     out.extend_from_slice(&prompt[src..]);
@@ -976,6 +1000,27 @@ mod context_splice {
         let unaligned = cc.insert_gpu_seam(vec![1; 33], vec![0, 1], vec![(0, 0)], vec![0; 16], None);
         assert_eq!(SpanLookup::span_near(&cc, aligned), Some(1));
         assert_eq!(SpanLookup::span_near(&cc, unaligned), Some(0));
+    }
+
+    #[test]
+    fn a_range_of_a_context_inserts_only_its_pages() {
+        let mut cc = ChunkCache::new();
+        let toks: Vec<u32> = (0..3 * KV_BLK).map(|i| 100 + i as u32).collect();
+        let a = cc.insert_gpu_chunk(toks.clone(), vec![0, 1, 2]);
+        let mut prompt = vec![7u32; 32 + 16];
+        splice_contexts(&cc, &mut prompt, &[CtxAttach::range(a, 1, 32, 1, 1)], 4096).unwrap();
+        assert_eq!(prompt.len(), 32 + KV_BLK + 16);
+        assert_eq!(&prompt[32..64], &toks[32..64], "page 1 of the context, not its start");
+        assert!(prompt[..32].iter().all(|&t| t == 7) && prompt[64..].iter().all(|&t| t == 7));
+        // from_page alone runs through the end
+        let mut through = vec![7u32; 16];
+        splice_contexts(&cc, &mut through, &[CtxAttach::range(a, 1, 0, 1, 0)], 4096).unwrap();
+        assert_eq!(through.len(), 2 * KV_BLK + 16);
+        assert_eq!(&through[..64], &toks[32..]);
+        // a range past the end, or starting beyond it, is refused before admission
+        assert!(splice_contexts(&cc, &mut vec![7u32; 16], &[CtxAttach::range(a, 1, 0, 1, 3)], 4096).is_err());
+        assert!(splice_contexts(&cc, &mut vec![7u32; 16], &[CtxAttach::range(a, 1, 0, 3, 1)], 4096).is_err());
+        assert_eq!(super::ctx_range_pages(&CtxAttach::new(a, 1, 0), 3), Ok(3));
     }
 
     #[test]

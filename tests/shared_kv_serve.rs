@@ -4,7 +4,7 @@
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test shared_kv_serve --paged
 
 use inkling::engine::{Engine, LoadOpts};
-use inkling::paged::PageBudget;
+use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::{CtxAttach, PagedBatchEngine, ServeReq};
 use inkling::tokenizer::Tokenizer;
 
@@ -219,4 +219,64 @@ fn contexts_insert_at_their_offsets() {
     let live = eng.paged.borrow().as_ref().unwrap().full.pages.live();
     assert_eq!(live, live0, "context pages leaked: {live0} -> {live}");
     println!("[shared_kv_serve] mounted {a_len}+{b_len} tokens at offsets in a {final_len}-token prompt");
+}
+
+/// A page range of a context mounts like the whole context: its rows are the publisher's, its
+/// window is replayed from its own tokens, and where those rows were computed under the reader's
+/// prefix the turn is a from-scratch prefill of the same tokens. A range that ends the prompt has
+/// no `first_logits` and fails cleanly instead of sampling the publisher's.
+#[test]
+#[ignore]
+fn a_context_range_mounts_like_a_whole_context() {
+    let eng = Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: 2048, streams: 4, page_budget: Some(PageBudget::from_env()), ..Default::default()
+    });
+    let tk = Tokenizer::load(&eng.g);
+    let live0 = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+    let mut srv = PagedBatchEngine::new(&eng, 4);
+    srv.set_prefix_sharing(false);                       // isolate the mount path from cache hits
+
+    let text = "The night train leaves platform nine at 23:40 and reaches the coast at 06:15, stopping \
+                only at the salt marsh and the old ferry pier, where the guard hands the mail to the \
+                ferryman and the ferryman signs for it in a book that lives in a tin box under the bench. ";
+    let (id, _) = srv.publish_context(&tk.encode(&text.repeat(2), true), "rail", "range", 0, "real").expect("publish");
+    let ctx_len = srv.shared_list().into_iter().find(|c| c.id == id).expect("listed").tokens;
+    let raw = tk.encode(&text.repeat(2), true);
+    let ctx = &raw[..ctx_len];
+    assert!(ctx_len >= 3 * KV_BLK && ctx_len % KV_BLK == 0, "the context is {ctx_len} tokens");
+    let question = tk.encode("What time does the train reach the coast?", true);
+
+    // final: page 0 written | page 1 mounted | the rest of the context and the question written
+    let mut client = ctx[..KV_BLK].to_vec();
+    client.extend_from_slice(&ctx[2 * KV_BLK..]);
+    client.extend_from_slice(&question);
+    let final_len = ctx_len + question.len();
+    let before = srv.stats();
+    let rid = srv.admit(ServeReq { contexts: vec![CtxAttach::range(id, 1, KV_BLK, 1, 1)],
+                                   ..ServeReq::greedy(client, 8, None) }).expect("admit a range");
+    let out = srv.run().into_iter().find(|o| o.id == rid).expect("outcome");
+    let ctl = srv.admit(ServeReq::greedy(ctx.to_vec().iter().copied().chain(question.iter().copied()).collect(), 8, None))
+        .expect("admit the control");
+    let ctl = srv.run().into_iter().find(|o| o.id == ctl).expect("control outcome");
+    assert_eq!(out.tokens.len(), 8);
+    assert_eq!(out.tokens, ctl.tokens, "a range under the reader's own prefix must continue exactly");
+    let st = srv.stats();
+    assert_eq!(st.cached_tokens - before.cached_tokens, KV_BLK, "the mounted page is cached");
+    assert_eq!(st.mount_replayed_tokens - before.mount_replayed_tokens, KV_BLK, "its window is replayed");
+    assert_eq!(st.prompt_tokens - before.prompt_tokens, final_len + final_len, "each turn accounts its prompt once");
+    assert_eq!(srv.peer_stats().attached_ctx, 0, "the mount detaches when the turn ends");
+
+    // a range that ends the prompt has no first logits of its own
+    let rid2 = srv.admit(ServeReq { contexts: vec![CtxAttach::range(id, 1, KV_BLK, 1, 1)],
+                                    ..ServeReq::greedy(ctx[..KV_BLK].to_vec(), 4, None) }).expect("admit a frontier range");
+    let out2 = srv.run().into_iter().find(|o| o.id == rid2).expect("frontier outcome");
+    assert_eq!(out2.state, inkling::serve::SeqState::Failed);
+    let why = srv.take_fail(rid2).expect("a failure reason");
+    assert!(why.contains("no first logits"), "{why}");
+    assert_eq!(srv.peer_stats().attached_ctx, 0);
+
+    drop(srv);
+    let live = eng.paged.borrow().as_ref().unwrap().full.pages.live();
+    assert_eq!(live, live0, "context pages leaked: {live0} -> {live}");
+    println!("[shared_kv_serve] range mount of page 1 of {ctx_len} tokens in a {final_len}-token prompt: tokens equal a from-scratch prefill");
 }

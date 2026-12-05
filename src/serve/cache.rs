@@ -1455,7 +1455,9 @@ impl ChunkCache {
             }
             None => (0..np).collect(),
         };
-        let reaches_tail = from + np == np_all;
+        // an unaligned entry's seam ends past its last full page: a page-granular range of it never
+        // reaches the tail that seam belongs to (§2), so it replays instead of pasting it
+        let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
         let full: Vec<u32> = full_all[from..from + np].to_vec();
         let swa: Vec<(usize, u32)> = seam.map(|s| s.swa_pids.clone()).unwrap_or_default();
         let cs: Vec<u8> = seam.map(|s| s.cs_seam.clone()).unwrap_or_default();

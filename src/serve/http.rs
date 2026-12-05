@@ -17,7 +17,9 @@ use super::*;
 // Zero-dependency HTTP/SSE server for `inkling serve-paged` (no persona adapter)
 // ============================================================================
 /// `contexts` entries name a published context, a copy count and the page-aligned position it is
-/// inserted at. The adapter invents no offset: a missing `at` is an error, not a prefix.
+/// inserted at; `from_page` and `pages` mount a page range of it instead of the whole (`pages`
+/// absent or 0: through its end). The adapter invents no offset: a missing `at` is an error, not a
+/// prefix.
 fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
     let Some(arr) = json.get("contexts").and_then(|v| v.as_arr()) else { return Ok(Vec::new()); };
     let mut out = Vec::with_capacity(arr.len());
@@ -25,7 +27,10 @@ fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
         let id = c.get("id").and_then(|x| x.as_u64()).ok_or("each context needs an id")?;
         let gain = c.get("gain").and_then(|x| x.as_u64()).map(|g| g.max(1) as usize).unwrap_or(1);
         let at = c.get("at").and_then(|x| x.as_u64()).ok_or("each context needs a page-aligned at")? as usize;
-        out.push(CtxAttach::new(id, gain, at));
+        let field = |k: &str| c.get(k).and_then(|x| x.as_u64()).map(|v| v as usize);
+        let (from_page, pages) = (field("from_page").unwrap_or(0), field("pages").unwrap_or(0));
+        out.push(if from_page == 0 && pages == 0 { CtxAttach::new(id, gain, at) }
+                 else { CtxAttach::range(id, gain, at, from_page, pages) });
     }
     Ok(out)
 }

@@ -80,11 +80,13 @@ pub(super) struct QueuedReq {
     pub(super) demand: Demand,
 }
 
-/// A context this request mounts once the prefill frontier reaches its position.
+/// A context range this request mounts once the prefill frontier reaches its position.
 pub(super) struct PendingMount {
     pub(super) at: usize,
     pub(super) id: shared_kv::CtxId,
     pub(super) gain: usize,
+    pub(super) from_page: usize,
+    pub(super) pages: usize,
 }
 
 impl QueuedReq {
@@ -512,8 +514,12 @@ impl<'a> PagedBatchEngine<'a> {
         mut embd_overrides: Vec<(usize, Vec<f32>)>,
     ) -> Result<u64, String> {
         if !req.contexts.is_empty() {
+            // `(at, len)` in final coordinates for the embedding overrides; `splice_contexts`
+            // refuses a range that does not lie inside its context
             let ctx_spans: Vec<(usize, usize)> = req.contexts.iter()
-                .map(|c| (c.at, self.chunk_cache.get(c.id).map_or(0, |e| e.page_count() * KV_BLK * c.gain)))
+                .map(|c| (c.at, self.chunk_cache.get(c.id)
+                    .and_then(|e| super::ctx_range_pages(c, e.page_count()).ok())
+                    .map_or(0, |np| np * KV_BLK * c.gain)))
                 .collect();
             super::splice_contexts(&self.chunk_cache, &mut req.prompt, &req.contexts, self.eng.max_ctx)?;
             super::shift_overrides(&ctx_spans, &mut embd_overrides);
@@ -645,18 +651,21 @@ impl<'a> PagedBatchEngine<'a> {
         Ok((id, text))
     }
 
-    /// The final position of the last mount (all contexts ascend).
-    fn context_end(&self, ctxs: &[crate::serve::CtxAttach]) -> usize {
-        ctxs.iter()
-            .map(|c| c.at + self.chunk_cache.get(c.id).map_or(0, |e| e.page_count() * KV_BLK * c.gain))
-            .max().unwrap_or(0)
+    /// The pages of `c`'s range; contexts are validated by `splice_contexts` before admission.
+    fn ctx_pages(&self, c: &crate::serve::CtxAttach) -> usize {
+        self.chunk_cache.get(c.id).and_then(|e| super::ctx_range_pages(c, e.page_count()).ok()).unwrap_or(0)
     }
 
-    /// Contexts resolved to mount lengths, in request order.
+    /// The final position of the last mount (all contexts ascend).
+    fn context_end(&self, ctxs: &[crate::serve::CtxAttach]) -> usize {
+        ctxs.iter().map(|c| c.at + self.ctx_pages(c) * KV_BLK * c.gain).max().unwrap_or(0)
+    }
+
+    /// Contexts resolved to mount ranges, in request order.
     fn pending_mounts(&self, ctxs: &[crate::serve::CtxAttach]) -> VecDeque<PendingMount> {
         ctxs.iter().filter_map(|c| {
-            let np = self.chunk_cache.get(c.id)?.page_count();
-            (np > 0).then(|| PendingMount { at: c.at, id: c.id, gain: c.gain })
+            let np = self.ctx_pages(c);
+            (np > 0).then(|| PendingMount { at: c.at, id: c.id, gain: c.gain, from_page: c.from_page, pages: c.pages })
         }).collect()
     }
 
@@ -860,7 +869,7 @@ impl<'a> PagedBatchEngine<'a> {
         let mut n_past = 0usize;
         while pending.front().is_some_and(|p| p.at == n_past) {
             let p = pending.pop_front().unwrap();
-            let m = match self.chunk_cache.attach(self.eng, slot, p.id, p.at, p.gain, Aperture::Near) {
+            let m = match self.chunk_cache.attach_range(self.eng, slot, p.id, p.from_page, p.pages, p.at, p.gain, Aperture::Near) {
                 Ok(m) => m,
                 Err(e) => return self.retire_unmountable(q, slot, mounts, e.to_string(), ev),
             };
@@ -1625,13 +1634,14 @@ impl<'a> PagedBatchEngine<'a> {
                 // the contexts are mounts; the prompt fills the gaps between them
                 let mut cursor = 0usize;
                 for c in &head.req.contexts {
-                    let np = self.chunk_cache.get(c.id).expect("contexts are validated before admission").page_count();
+                    let np = self.ctx_pages(c);
                     if np == 0 { continue; }
                     let at = c.at;
                     if at > cursor {
                         placement.append(&head.req.prompt[cursor..at]).expect("written gap");
                     }
-                    placement.map(&self.chunk_cache, c.id, 0, 0, c.gain as u32).expect("a context is whole pages");
+                    placement.map(&self.chunk_cache, c.id, c.from_page as u32, c.pages as u32, c.gain as u32)
+                        .expect("a context range is whole pages");
                     cursor = at + np * KV_BLK * c.gain;
                 }
                 if cursor < prompt_len {
@@ -2685,7 +2695,7 @@ impl<'a> PagedBatchEngine<'a> {
         while i < self.active.len() {
             let mut failed: Option<String> = None;
             loop {
-                let (slot, at, id, gain) = {
+                let (slot, at, id, gain, from_page, pages) = {
                     let a = &self.active[i];
                     if a.state != SeqState::Prefilling { break; }
                     let Some(p) = a.pending.front() else { break; };
@@ -2694,9 +2704,9 @@ impl<'a> PagedBatchEngine<'a> {
                         break;
                     }
                     if p.at != a.n_past { break; }
-                    (a.slot, p.at, p.id, p.gain)
+                    (a.slot, p.at, p.id, p.gain, p.from_page, p.pages)
                 };
-                match self.chunk_cache.attach(self.eng, slot, id, at, gain, Aperture::Near) {
+                match self.chunk_cache.attach_range(self.eng, slot, id, from_page, pages, at, gain, Aperture::Near) {
                     Ok(m) => {
                         if let Err(e) = shared_kv::assert_mounted_dense(self.eng, &m) {
                             self.chunk_cache.detach(self.eng, &m);
