@@ -91,7 +91,9 @@ def kld(corpus: str, *, qualia: str | Path | None = None, n: int = 98304,
     ref_arg = container_path(ref)
 
     def _run(with_qualia: str | None) -> str:
-        argv = ["docker", "exec", container, "flock", lock, "env", f"INK_VRAM_RESERVE={vram_reserve}",
+        # a wrapper that holds the lock for us (`tools.mi.gpuq run`) says so: do not wait on it
+        holder = [] if os.environ.get("MI_LOCK_HELD") else ["flock", lock]
+        argv = ["docker", "exec", container, *holder, "env", f"INK_VRAM_RESERVE={vram_reserve}",
                 bin_path, "kld", "-m", model, "-f", container_path(src), "--ref", ref_arg, "-n", str(n),
                 # a tracked corpus is taken verbatim: the engine's default floors exist for raw dumps
                 "--min-tokens", "0", "--min-chars", "0"]

@@ -58,6 +58,9 @@ EOF
 
 # Run a command inside the container (or directly if already in it), with optional extra -e VAR=VAL args.
 # Usage: run_in_ink [--gpu] [-e K=V ...] -- <cmd...>
+# A GPU job takes /w/.inkling-gpu.lock here, unless a wrapper already holds it for us: `tools.mi.gpuq
+# run` holds the lock for its whole command and sets MI_LOCK_HELD=1, so taking it again would wait
+# on ourselves. (Any wrapper will do: the variable is what is honoured, not the command's name.)
 run_in_ink() {
   local need_gpu=0
   local envs=(
@@ -75,6 +78,8 @@ run_in_ink() {
     esac
   done
 
+  # the lock is ours only if no wrapper holds it for us
+  if [[ $need_gpu -eq 1 && -n "${MI_LOCK_HELD:-}" ]]; then need_gpu=0; fi
   if [[ $IN_CONTAINER -eq 1 ]]; then
     local kv
     for ((i=0; i<${#envs[@]}; i+=2)); do

@@ -4,7 +4,7 @@
 - Read `ROCM.md`, `docs/roadmap.md`, `docs/research.md`, `docs/paged-kv.md`, `docs/iq4-xs-kernels.md` first.
 - Target file: `Inkling-2-Mini-AD-IQ4_XS.gguf` (clean unmodified base, 13.97 GiB — single active checkpoint for gate, tests, and live serving with `.qualia` so it stays hot in RAM without 28 GiB page-cache thrashing).
 - Work in the `ink` container: workspace `/w`, repo `/w/erisinky`, models `/models`. One GPU job at a time; `flock /w/.inkling-gpu.lock` (via `tools/inkdev.sh`); kill leftovers.
-- Several agents share the dev card, and `flock` gives the lock to whoever asks next, not the longest waiter: wrap long jobs in `python3 -m tools.mi.gpuq run --eta <s> --note <what> -- <cmd>` (it defers the lock to commands that take it themselves, so it cannot deadlock), and read `gpuq status` (holder + ETA) instead of polling. One lock hold per model load, not per prompt.
+- Several agents share the dev card, and `flock` gives the lock to whoever asks next, not the longest waiter: wrap long jobs in `python3 -m tools.mi.gpuq run --eta <s> --note <what> -- <cmd>`. It holds the lock for the whole command and runs it with `MI_LOCK_HELD=1`, which `tools/inkdev.sh` and the `tools/mi` drivers honour instead of taking the lock again, so any wrapper (a script, `bash -c`, make) is safe; read `gpuq status` (holder, waiters, ETA) instead of polling. One lock hold per model load, not per prompt.
 - Never edit generated `src/kernels.hip`; regenerate via `tools/inkdev.sh gen` and require `git diff --exit-code` on it.
 - Hand-written kernels live in `src/hip_*.hip`.
 - Scope validation to what changed (run once when done, not after every edit; never re-run unrelated harnesses/gates):
