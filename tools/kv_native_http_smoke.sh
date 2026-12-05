@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# KV-native HTTP smoke: publish tokens -> serve a Write/Map/Write plan -> release.
+# Run inside the ink container from the repo root; it takes the GPU lock itself.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PORT="${KV_HTTP_PORT:-8094}"
+MODEL="${INK_MODEL:-/models/Inkling-2-Mini-AD-IQ4_XS.gguf}"
+export INK_VRAM_RESERVE="${INK_VRAM_RESERVE:-536870912}"
+exec 9>/w/.inkling-gpu.lock
+flock 9
+./target/release/inkling serve-paged -m "$MODEL" -c 4096 -b 2 --kv4 \
+  --port "$PORT" >/tmp/kv-native-http.log 2>&1 &
+SRV=$!
+trap 'kill -9 "$SRV" 2>/dev/null || true' EXIT
+for _ in $(seq 60); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 1; done
+curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { tail -30 /tmp/kv-native-http.log; exit 1; }
+
+python3 - "$PORT" <<'PY'
+import json, sys, urllib.error, urllib.request
+port = sys.argv[1]
+base = f"http://127.0.0.1:{port}"
+
+def post(path, body):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=300).read())
+
+# Token-level publish: no text, no chat template, no tokenizer round trip.
+tokens = [1] * 64
+pub = post("/context/publish", {"tokens": tokens, "sender": "plan", "summary": "64 tokens", "mode": "real"})
+assert pub["tokens"] == len(tokens), pub
+sid = pub["id"]
+
+# A canonical plan: write one page, map one page of the span, then write a frontier token.
+res = post("/v1/kv/serve", {
+    "steps": [
+        {"write": [1] * 32},
+        {"map": {"id": sid, "from_page": 0, "pages": 1}},
+        {"write": [1]},
+    ],
+    "max_new": 4,
+    "seed": 7,
+})
+assert len(res["tokens"]) == 4 and res["prompt_tokens"] == 65, res
+assert res["cached_tokens"] >= 32, res
+print("serve:", res)
+
+# A bad plan is a clean 4xx with a reason, never a hang or a GPU fault.
+try:
+    post("/v1/kv/serve", {"steps": [{"write": [1, 2]}, {"map": {"id": sid}}], "max_new": 2})
+    raise SystemExit("unaligned map was accepted")
+except urllib.error.HTTPError as e:
+    print("unaligned map ->", e.code, json.loads(e.read())["error"])
+
+post("/context/release", {"id": sid})
+print("[kv_native_http] PASS")
+PY

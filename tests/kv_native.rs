@@ -5,7 +5,7 @@
 //!
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test kv_native --paged
 
-use inkling::engine::{Engine, LoadOpts};
+use inkling::engine::{BatchSample, Engine, LoadOpts};
 use inkling::kv_native::{KvNative, Lane, Placement};
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::PagedBatchEngine;
@@ -92,7 +92,7 @@ fn kv_serve_runs_a_context_plus_prompt() {
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
     p.append(&tk.encode("The tide at dawn was", true)).expect("a written prompt");
-    let req = srv.kv_serve(&p, 4, 7).expect("serve the placement");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("serve the placement");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -125,7 +125,7 @@ fn a_written_page_range_between_shares_is_served() {
     p.append(&gap).expect("a written page between the shares");
     p.map(&srv, ib, 0, 0, 1).expect("mount b");
     p.append(&prompt).expect("a written prompt");
-    let req = srv.kv_serve(&p, 4, 11).expect("a written page range between shares must serve");
+    let req = srv.kv_serve(&p, 4, 11, BatchSample::greedy()).expect("a written page range between shares must serve");
     let out = srv.run();
     let o = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(o.state, inkling::serve::SeqState::Done, "placement run: {:?}", o.state);
@@ -149,7 +149,7 @@ fn kv_serve_samples_from_a_mount_at_the_frontier() {
 
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
-    let req = srv.kv_serve(&p, 4, 7).expect("a plan may end on a mount");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("a plan may end on a mount");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -187,7 +187,7 @@ fn a_mid_range_mount_is_served_in_a_plan() {
     assert_eq!(d_tail.swa, 1, "a range reaching the tail supplies its window: {d_tail:?}");
     assert_eq!(d.swa, 3, "a mid-range mount is charged for the window it replays: {d:?}");
     let before = srv.stats();
-    let req = srv.kv_serve(&p, 4, 7).expect("serve the mid-range placement");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("serve the mid-range placement");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -204,13 +204,13 @@ fn a_mid_range_mount_is_served_in_a_plan() {
     q.append(&ctx[..KV_BLK]).expect("a written run");
     q.map(&srv, id, 1, 2, 1).expect("a mid-range mount after a run");
     q.append(&prompt).expect("a written prompt");
-    let req = srv.kv_serve(&q, 4, 7).expect("serve the mid-range placement after a run");
+    let req = srv.kv_serve(&q, 4, 7, BatchSample::greedy()).expect("serve the mid-range placement after a run");
     let out = srv.run();
     assert_eq!(out.into_iter().find(|o| o.id == req).map(|o| o.state), Some(inkling::serve::SeqState::Done));
 
     // a plan that ends on a range short of the span's tail has no first logits
     let mut e = Placement::new();
     e.map(&srv, id, 1, 2, 1).expect("a mid-range mount");
-    assert!(srv.kv_serve(&e, 4, 7).is_err(), "a plan ending on a mid-range mount must be refused");
+    assert!(srv.kv_serve(&e, 4, 7, BatchSample::greedy()).is_err(), "a plan ending on a mid-range mount must be refused");
     assert_eq!(srv.peer_stats().attached_ctx, 0, "the refused plan left no mount behind");
 }

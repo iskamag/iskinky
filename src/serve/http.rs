@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use crate::engine::{BatchSample, Engine};
-use crate::json::{json_escape, parse_json};
+use crate::json::{json_escape, parse_json, JVal};
+use crate::kv_native::{KvNative, Placement};
 use crate::paged::KV_BLK;
 use crate::specdec::SpecCfg;
 use crate::tokenizer::Tokenizer;
@@ -31,6 +32,53 @@ fn parse_contexts(json: &crate::json::JVal) -> Result<Vec<CtxAttach>, String> {
         let (from_page, pages) = (field("from_page").unwrap_or(0), field("pages").unwrap_or(0));
         out.push(if from_page == 0 && pages == 0 { CtxAttach::new(id, gain, at) }
                  else { CtxAttach::range(id, gain, at, from_page, pages) });
+    }
+    Ok(out)
+}
+
+/// One step of the canonical token/span request. `write` supplies the tokens this request computes;
+/// `map` supplies whole pages of a published span at the plan's current frontier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum KvStep {
+    Write(Vec<u32>),
+    Map { id: u64, from_page: u32, pages: u32 },
+}
+
+fn parse_tokens(v: &JVal, what: &str) -> Result<Vec<u32>, String> {
+    let arr = v.as_arr().ok_or_else(|| format!("{what} must be an array of token ids"))?;
+    arr.iter().map(|x| {
+        if x.as_f64().is_some_and(|n| n < 0.0) { return Err(format!("{what} has a negative token id")); }
+        let n = x.as_u64().ok_or_else(|| format!("{what} has a non-numeric token id"))?;
+        if n > u32::MAX as u64 { return Err(format!("{what} token id {n} is not a u32")); }
+        Ok(n as u32)
+    }).collect()
+}
+
+fn parse_kv_steps(json: &JVal) -> Result<Vec<KvStep>, String> {
+    let arr = json.get("steps").and_then(|v| v.as_arr())
+        .ok_or("a kv request needs a steps array")?;
+    if arr.is_empty() { return Err("a kv request needs at least one step".into()); }
+    let mut out = Vec::with_capacity(arr.len());
+    for s in arr {
+        if s.get("write").is_some() && s.get("map").is_some() {
+            return Err("a step cannot be both write and map".into());
+        }
+        if let Some(t) = s.get("write") {
+            let toks = parse_tokens(t, "write")?;
+            if toks.is_empty() { return Err("a write step needs at least one token".into()); }
+            out.push(KvStep::Write(toks));
+        } else if let Some(m) = s.get("map") {
+            let id = m.get("id").and_then(|x| x.as_u64())
+                .ok_or("a map step needs an id")?;
+            let u32_field = |k: &str| -> Result<u32, String> {
+                let n = m.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                if n > u32::MAX as u64 { return Err(format!("map {k} {n} is not a u32")); }
+                Ok(n as u32)
+            };
+            out.push(KvStep::Map { id, from_page: u32_field("from_page")?, pages: u32_field("pages")? });
+        } else {
+            return Err("each step needs write or map".into());
+        }
     }
     Ok(out)
 }
@@ -75,9 +123,19 @@ pub(super) struct IncomingReq {
 }
 
 pub(super) enum BusCmd {
-    Publish { text: String, sender: String, summary: String, ttl: u64, mode: String, tx: mpsc::Sender<Result<String, String>> },
+    Publish { tokens: Vec<u32>, sender: String, summary: String, ttl: u64, mode: String, tx: mpsc::Sender<Result<String, String>> },
     Release { id: u64, tx: mpsc::Sender<Result<String, String>> },
     List { tx: mpsc::Sender<Result<String, String>> },
+}
+
+pub(super) enum KvCmd {
+    Serve {
+        steps: Vec<KvStep>,
+        max_new: usize,
+        seed: u64,
+        sample: BatchSample,
+        tx: mpsc::Sender<ClientMsg>,
+    },
 }
 
 pub(super) enum IkvCmd {
@@ -101,6 +159,7 @@ pub(super) struct HttpShared {
     pub(super) incoming: VecDeque<IncomingReq>,
     pub(super) ikv_cmds: VecDeque<IkvCmd>,
     pub(super) bus_cmds: VecDeque<BusCmd>,
+    pub(super) kv_cmds: VecDeque<KvCmd>,
     pub(super) stats: ServeStats,
     pub(super) bus_stats: crate::shared_kv::KvStats,
     pub(super) max_ctx: usize,
@@ -134,6 +193,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             incoming: VecDeque::new(),
             ikv_cmds: VecDeque::new(),
             bus_cmds: VecDeque::new(),
+            kv_cmds: VecDeque::new(),
             stats: ServeStats::default(),
             bus_stats: crate::shared_kv::KvStats::default(),
             max_ctx: eng.max_ctx,
@@ -184,14 +244,19 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         // then newly submitted HTTP inference requests.
         let mut pending_ikv: Vec<IkvCmd> = Vec::new();
         let mut pending_bus: Vec<BusCmd> = Vec::new();
+        let mut pending_kv: Vec<KvCmd> = Vec::new();
         let mut pending_inc: Vec<IncomingReq> = Vec::new();
         {
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
-            while g.incoming.is_empty() && g.ikv_cmds.is_empty() && g.bus_cmds.is_empty() && !engine.has_work() {
+            while g.incoming.is_empty() && g.ikv_cmds.is_empty() && g.bus_cmds.is_empty()
+                && g.kv_cmds.is_empty() && !engine.has_work() {
                 g.stats = engine.stats();
                 g.bus_stats = engine.peer_stats();
                 g = cvar.wait(g).unwrap();
+            }
+            while let Some(cmd) = g.kv_cmds.pop_front() {
+                pending_kv.push(cmd);
             }
             while let Some(cmd) = g.ikv_cmds.pop_front() {
                 pending_ikv.push(cmd);
@@ -265,11 +330,34 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                 }
             }
         }
+        for cmd in pending_kv {
+            match cmd {
+                KvCmd::Serve { steps, max_new, seed, sample, tx } => {
+                    let mut plan = Placement::new();
+                    let mut build = Ok(());
+                    for step in steps {
+                        build = match step {
+                            KvStep::Write(toks) => plan.append(&toks).map_err(|e| e.to_string()),
+                            KvStep::Map { id, from_page, pages } =>
+                                plan.map(&engine, id, from_page, pages, 1).map_err(|e| e.to_string()),
+                        };
+                        if build.is_err() { break; }
+                    }
+                    let result = build.and_then(|_| engine.kv_serve(&plan, max_new, seed, sample)
+                        .map_err(|e| e.to_string()));
+                    match result {
+                        Ok(id) => {
+                            clients.insert(id, (tx, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+                        }
+                        Err(e) => { let _ = tx.send(ClientMsg::Error(e)); }
+                    }
+                }
+            }
+        }
         for cmd in pending_bus {
             match cmd {
-                BusCmd::Publish { text, sender, summary, ttl, mode, tx } => {
-                    let toks = tk_arc.encode(&text, true);
-                    let body = match engine.publish_context(&toks, &sender, &summary, ttl, &mode) {
+                BusCmd::Publish { tokens, sender, summary, ttl, mode, tx } => {
+                    let body = match engine.publish_context(&tokens, &sender, &summary, ttl, &mode) {
                         Ok((id, notice)) => {
                             let info = engine.shared_list().into_iter().find(|c| c.id == id);
                             Ok(match info {
@@ -502,7 +590,7 @@ pub(super) fn handle_http_conn(
         return;
     }
 
-    if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/ikv/mount" | "/v1/ikv/pack" | "/context/publish" | "/context/release") {
+    if method != "POST" || !matches!(path, "/generate" | "/v1/completions" | "/v1/chat/completions" | "/v1/kv/serve" | "/v1/ikv/mount" | "/v1/ikv/pack" | "/context/publish" | "/context/release") {
         write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}\n");
         return;
     }
@@ -533,6 +621,61 @@ pub(super) fn handle_http_conn(
             return;
         }
     };
+
+    if path == "/v1/kv/serve" {
+        let steps = match parse_kv_steps(&json) {
+            Ok(s) => s,
+            Err(e) => {
+                write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                    &format!("{{\"error\":{}}}\n", json_escape(&e)));
+                return;
+            }
+        };
+        let cap = shared.0.lock().unwrap().max_ctx;
+        let max_new = json.get("max_new").and_then(|v| v.as_f64())
+            .map(|x| (x.max(1.0) as usize).min(cap)).unwrap_or(16);
+        let seed = json.get("seed").and_then(|v| v.as_f64())
+            .map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
+        let sample = BatchSample {
+            temp: json.get("temperature").and_then(|v| v.as_f64()).map(|x| x as f32)
+                .unwrap_or(cfg.default_temp),
+            top_k: json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize)
+                .unwrap_or(cfg.default_top_k),
+            top_p: json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32)
+                .unwrap_or(cfg.default_top_p),
+        };
+        let (tx, rx) = mpsc::channel();
+        {
+            let (lock, cvar) = &*shared;
+            let mut g = lock.lock().unwrap();
+            g.kv_cmds.push_back(KvCmd::Serve { steps, max_new, seed, sample, tx });
+            cvar.notify_one();
+        }
+        loop {
+            match rx.recv() {
+                Ok(ClientMsg::Done(o)) => {
+                    let ids = o.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                    let body = format!(
+                        "{{\"id\":{},\"tokens\":[{ids}],\"prompt_tokens\":{},\"cached_tokens\":{}}}\n",
+                        o.id, o.prompt_tokens, o.cached_tokens);
+                    write_http_response(&mut stream, "200 OK", "application/json", &body);
+                    break;
+                }
+                Ok(ClientMsg::Error(e)) | Ok(ClientMsg::Unavailable(e)) => {
+                    write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                        &format!("{{\"error\":{}}}\n", json_escape(&e)));
+                    break;
+                }
+                Ok(ClientMsg::Token(_)) => {}
+                Err(_) => {
+                    write_http_response(&mut stream, "500 Internal Server Error", "application/json",
+                                        "{\"error\":\"scheduler closed\"}\n");
+                    break;
+                }
+            }
+        }
+        return;
+    }
 
     if path == "/v1/ikv/mount" {
         let Some(p) = json.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
@@ -600,9 +743,22 @@ pub(super) fn handle_http_conn(
     }
 
     if path == "/context/publish" {
-        let text = json.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if text.is_empty() {
-            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing text\"}\n");
+        let tokens = if let Some(arr) = json.get("tokens") {
+            match parse_tokens(arr, "tokens") {
+                Ok(t) => t,
+                Err(e) => {
+                    write_http_response(&mut stream, "400 Bad Request", "application/json",
+                                        &format!("{{\"error\":{}}}\n", json_escape(&e)));
+                    return;
+                }
+            }
+        } else if let Some(text) = json.get("text").and_then(|v| v.as_str()) {
+            tk.encode(text, true)
+        } else {
+            Vec::new()
+        };
+        if tokens.is_empty() {
+            write_http_response(&mut stream, "400 Bad Request", "application/json", "{\"error\":\"missing tokens or text\"}\n");
             return;
         }
         let sender = json.get("sender").and_then(|v| v.as_str()).unwrap_or("peer").to_string();
@@ -613,7 +769,7 @@ pub(super) fn handle_http_conn(
         {
             let (lock, cvar) = &*shared;
             let mut g = lock.lock().unwrap();
-            g.bus_cmds.push_back(BusCmd::Publish { text, sender, summary, ttl, mode, tx });
+            g.bus_cmds.push_back(BusCmd::Publish { tokens, sender, summary, ttl, mode, tx });
             cvar.notify_one();
         }
         match rx.recv() {
@@ -1192,6 +1348,27 @@ mod tests {
         }
         assert_eq!(out, emoji);
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn a_kv_request_parses_writes_and_span_maps_without_text() {
+        let json = parse_json(r#"{"steps":[{"write":[1,2,3]},{"map":{"id":7,"from_page":2,"pages":0}}],"max_new":4,"seed":9}"#).unwrap();
+        assert_eq!(parse_kv_steps(&json).unwrap(), vec![
+            KvStep::Write(vec![1, 2, 3]),
+            KvStep::Map { id: 7, from_page: 2, pages: 0 },
+        ]);
+    }
+
+    #[test]
+    fn a_kv_request_refuses_steps_that_are_not_writes_or_maps() {
+        let json = parse_json(r#"{"steps":[{"text":"hello"}]}"#).unwrap();
+        assert!(parse_kv_steps(&json).is_err());
+        let json = parse_json(r#"{"steps":[{"write":[4294967296]}]}"#).unwrap();
+        assert!(parse_kv_steps(&json).is_err());
+        let json = parse_json(r#"{"steps":[{"map":{"from_page":0}}]}"#).unwrap();
+        assert!(parse_kv_steps(&json).is_err());
+        let json = parse_json(r#"{"steps":[{"write":[1],"map":{"id":7}}]}"#).unwrap();
+        assert!(parse_kv_steps(&json).is_err());
     }
 }
 

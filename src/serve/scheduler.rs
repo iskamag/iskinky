@@ -3968,6 +3968,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         placement: &crate::kv_native::Placement,
         max_new: usize,
         seed: u64,
+        sample: BatchSample,
     ) -> Result<u64, crate::kv_native::ApiError> {
         use crate::kv_native::ApiError;
         let resolved = placement.resolve(self)?;
@@ -4065,7 +4066,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                         p0,
                         len: n,
                         want_logits: want_logits && p0 + n == end,
-                        sample: BatchSample::greedy(),
+                        sample,
                         swa_min_kpos: floor,
                     };
                     self.eng.prefill_packed(&[seg]).waitUntilCompleted();
@@ -4090,7 +4091,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                 self.free_slots.push_back(slot);
                 return Err(ApiError::Message("the placement ends on a mount with no first logits".into()));
             };
-            self.sample_first(slot, BatchSample::greedy(), seed, &lg)
+            self.sample_first(slot, sample, seed, &lg)
         } else {
             self.eng.token_at_on(slot, len)
         };
@@ -4103,7 +4104,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
             state: SeqState::Decoding,
             prompt: flat,
             max_new,
-            sample: BatchSample::greedy(),
+            sample,
             seed,
             eos: None,
             n_past: len,

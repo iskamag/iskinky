@@ -61,7 +61,10 @@ capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loade
 `thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
 SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=8`
 plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
-`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation. `ChunkCache` combines GPU
+`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
+The KV-native endpoint `POST /v1/kv/serve` takes `write`/`map` plan steps and returns token IDs;
+`/context/publish` accepts a `tokens` array instead of text. See [docs/shared-kv.md](docs/shared-kv.md).
+`ChunkCache` combines GPU
 refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling & auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`),
 multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching
 (`--chunk-reuse`, `--swa-replay`, `--ikv`, `pack-ikv`, `inspect-ikv`). By default (`--no-swa-seam` opts out), `.ikv` v2

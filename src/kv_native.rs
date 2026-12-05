@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 
+use crate::engine::BatchSample;
 use crate::paged::{prefill_range_from, seq_page_demand, KV_BLK, SWA_PAGES};
 
 /// Opaque, content-addressed handle to a span.
@@ -337,7 +338,8 @@ pub trait KvNative {
     /// Resolve a plan into mounts and written runs.
     fn kv_resolve(&self, placement: &Placement) -> Result<Resolved, ApiError>;
     /// Serve a plan: mount its spans, compute its written pages, decode `max_new`.
-    fn kv_serve(&mut self, placement: &Placement, max_new: usize, seed: u64) -> Result<u64, ApiError>;
+    fn kv_serve(&mut self, placement: &Placement, max_new: usize, seed: u64, sample: BatchSample)
+        -> Result<u64, ApiError>;
     /// The pages this plan must allocate before it runs.
     fn kv_demand(&self, placement: &Placement) -> Result<Demand, ApiError>;
     fn kv_tier(&self, id: SpanId) -> Option<Tier>;

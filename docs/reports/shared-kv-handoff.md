@@ -2,7 +2,8 @@
 
 The protocol is `docs/shared-kv.md`; this file is where the code stands and what is left.
 
-Three branches are unmerged into `rocm` (`eb0ee53`):
+`feat/kv-native-shape` rebases the three branches below from `rocm` (`eb0ee53`) onto
+`feat/mi-arousal-neuralese`; their commit content is unchanged and the MI tools survive.
 
 | branch | what |
 |---|---|
@@ -16,6 +17,17 @@ and the CPU-demotion mount case in `serve_e2e`.
 `feat/listed-prefill` also adds `hip/gemmtest/pattnbench.hip` (the tile's throughput probe),
 `tests/paged_core/prefill_page_set.rs`, `tests/paged_core/batch_page_set.rs`, and the tile's and the
 listed batch's cases in `pagedtest.hip`.
+
+This branch adds the native wire boundary: `POST /v1/kv/serve` parses a `Write`/`Map` plan in
+`src/serve/http.rs`, builds `Placement` on the GPU thread, and returns token IDs and the charged
+cached pages. `/context/publish` accepts `tokens` as well as `text`; no tokenizer or chat template
+touches a token-native publish. Chat and completions still render into the same plan and stay as
+adapters. Validation run here: `tools/inkdev.sh unit`, `tools/inkdev.sh build`, and
+`tools/kv_native_http_smoke.sh` inside `ink` (token publish, page-aligned mount, an unaligned plan
+refused with 400).
+
+Not done: stop policy and output span handles on the native endpoint, tier demotion (`kv_demote` is
+still `Unsupported`), and verify-or-refuse restore.
 
 Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`, `page_set_list`,
 `span_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
@@ -69,6 +81,10 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
   for spans it finds by token prefix; an explicit mount is not gated.
 - **No needle, no forced `sel` inclusion.** A written page needs nothing; a mounted page needs a
   summary, which the page-keyed table gives it.
+- **Attention is MoE over memory.** Page summaries are router logits, top-K is the gate, the listed
+  page set is dispatch, attention is the combine. Top-K keeps the K/V read path saturated with
+  high-value pages. Mapped, resident and selected are separate states; selection grants no lifetime
+  and changes no page table. Dual top-K uses a narrow dispatch set and a wider promotion target.
 - **Padding over refusal.** A boundary page costs ≤ `KV_BLK-1` neutral tokens, model-contract, not a
   fallback (`pad_token()` must be infallible).
 - **The reader interface is a page set, chosen on the host.** Contiguous and listed are instantiations
@@ -79,6 +95,10 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
   replay, quantised rows, sink/recent policy, a published span being fully mapped, `n_sel ≤ 4096`.
 
 ## 3. Open work, in order
+
+**0. Route batched reads for saturation.** Batched decode currently groups by contiguous/listed;
+the next step groups streams by overlapping selected pids so shared pages are fetched once and the
+read stream stays long. Top-K is the read dispatcher, not a filter appended to attention.
 
 **1. Collapse the batch `any_sparse` fork. Done.** Batched decode builds each token's read on the host
 (the Quest selection when the table maps the range whole, else `page_set_list`) and dispatches one
