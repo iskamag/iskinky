@@ -827,7 +827,7 @@ extern "C" __global__ void k_loopcd_row(void * __b0, void * __b1, void * __b2, v
 // contrast tail, exactly like the conv state. One table entry is a (slot, K or V) pair; the row of one kv
 // group is `nu` uints, and the groups are `stride` uints apart (cap * HD kv_t elements). dir = 0 saves,
 // dir = 1 restores; the KV buffer is bound where a kernel normally finds it (slot 3), the backup in slot 8.
-struct KvBakArgs { uint n, dir, stride, nu; uint src[12]; uint dst[12]; };
+struct KvBakArgs { uint n, dir, stride, nu; uint src[24]; uint dst[24]; };
 
 extern "C" __global__ void k_loopcd_kv(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                        void * __b6, void * __b7, void * __b8) {

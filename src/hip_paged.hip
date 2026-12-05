@@ -25,7 +25,10 @@ struct PagedAttnArgs {
     uint n_pages;      // page ids available in the pool (a pid is < n_pages)
     uint slot;         // index of this slot among the slots of its kind
     uint pt_wrap;      // swa: 33 (table index = page % 33); full: 0 (table index = page)
-    uint pad;
+    uint pad;          // KV4 reader slot override (0 = pa.slot)
+    uint local_n;      // INK_LOOP_KV verify: number of reader rows kept in slot 6 (0 disables)
+    uint local_idx;    // token index of this query inside the block
+    uint local_row_bytes;
 };
 
 struct PageIoArgs { uint n, pos0, cap, ring, n_pages, pt_wrap, dir, slot0, n_slots; };
@@ -292,6 +295,231 @@ extern "C" __global__ void k_attn_paged_d(void * __b0, void * __b1, void * __b2,
     k_attn_paged_d_impl<false>(PB, A, KV, ptab, nullptr, 0, CS, pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
+template <bool LISTED>
+__device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A, kv_t * KV, const uint * ptab, const uint * sel, uint sel_off, const uchar * LOCAL, float * CS, PagedAttnArgs & pa, atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane) {
+    AttnArgs & a = pa.a;
+    __shared__ v4f qs4[3][HD / 4];
+    __shared__ float rs[3][NREL];
+    __shared__ float kc[HD], vc[HD];
+    __shared__ float red[4][8];
+    __shared__ ulong pgs[PG_STAGE];
+    const uint sp = tgp.x, g = tgp.y;
+    const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
+    const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    // stage this split's page bases before the kernel's first barrier; every row the split reads (the
+    // owned row at a.pos included) is in [first_pos + j0, first_pos + j1)
+    const uint pg0 = (a.first_pos + j0) / KV_PAGE;
+    const uint npages = (a.first_pos + j1 - 1) / KV_PAGE - pg0 + 1;
+    const uint npg = npages <= PG_STAGE ? npages : 0;
+    const uint woff = NKV * (KV_PAGE * HD);      // K -> V distance inside one page
+    if (!LISTED) {
+        for (uint t = tid; t < npg; t += 128)
+            pgs[t] = (((ulong) pa.slot * pa.n_pages + ptab[pg_index(pg0 + t, pa.pt_wrap)]) * 2 * NKV + g) * (ulong) (KV_PAGE * HD);
+    }
+    const float * qclip = (const float *) (PB + a.qclip_w);
+
+    float q[3];
+    for (int h = 0; h < 3; h++) { const uint H = g * 3 + h; q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid]; }
+    float kx = 0, vx = 0;
+    if (owns) {
+        const uint c = g * HD + tid;
+        const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
+        for (int which = 0; which < 2; which++) {
+            const uint ch = which * (NKV * HD) + c;
+            const float * w = (const float *) (PB + (which == 0 ? a.kconv_w : a.vconv_w)) + c * 4;
+            float * hh = CS + a.cs_off + ch * 3;
+            const float x = A[(which == 0 ? a.k_off : a.v_off) + c], h0 = hh[0], h1 = hh[1], h2 = hh[2];
+            float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+            const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
+            if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
+            hh[0] = h1; hh[1] = h2; hh[2] = x;
+            if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
+        }
+    }
+    float r = 0;
+    if (tid < 48) {
+        const uint h = tid / 16, i = tid % 16, H = g * 3 + h;
+        r = A[a.r_off + H * NREL + i] * ((const float *) (PB + a.relclip_w))[H * NREL + i];
+    }
+    float rn = r * r;
+    rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
+    {
+        const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
+        const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
+        const float s5 = simd_max(fabs(kx)), s6 = simd_max(fabs(vx));
+        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
+    }
+    threadgroup_barrier(0);
+    float tot[5];
+    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+
+    for (int h = 0; h < 3; h++) {
+        const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+        ((float *) qs4[h])[tid] = q[h] * f;
+    }
+    if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
+    if (owns) {
+        const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
+        const float k = kx * kf, v = vx * vf;
+        const ulong kb = LISTED ? pg_row(pa, ptab, 0, g, a.pos) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, a.pos);
+        const ulong vb = LISTED ? pg_row(pa, ptab, 1, g, a.pos) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, a.pos);
+#ifdef KV8
+        // the same code, scale and quantisation as k_attn_d's row (src/hip_attn.hip); the scale lives in
+        // the low bit of the row's first eight bytes, so the write is the whole row
+        const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+        const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+        const float sk = kv_scale(ck), sv = kv_scale(cv);
+        const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
+        kc[tid] = qk * sk; vc[tid] = qv * sv;
+        KV[kb + tid] = (kv_t) (int) qk;
+        KV[vb + tid] = (kv_t) (int) qv;
+#else
+        kc[tid] = k; vc[tid] = v;
+        // The fp16 row must be byte-identical to k_attn_d's. That kernel's codegen contracts
+        // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
+        // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
+        // f32*f32 is exact in double, so this is the same single rounding.
+        KV[kb + tid] = (h16) ((double) kx * (double) kf);
+        KV[vb + tid] = (h16) ((double) vx * (double) vf);
+#endif
+    }
+    float sink[3];
+    for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
+    threadgroup_barrier(0);
+    const float * relb = (const float *) (PB + a.relbias_w);
+
+    const ushort kk = lane / 4, pp = lane % 4;
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
+    v4f o[3] = {0, 0, 0};
+    v4f rl[3];
+    for (int h = 0; h < 3; h++) rl[h] = *(const v4f *) (&rs[h][pp * 4]);
+    for (uint jb = j0 + sg * 8; jb < j1; jb += 32) {
+        const uint j = jb + kk;
+        const uint jc = min(j, j1 - 1);
+        const uint p = LISTED ? sel[sel_off + (jc / KV_PAGE)] * KV_PAGE + (jc % KV_PAGE) : a.first_pos + jc;
+        const bool valid = (j < j1) && (!LISTED || (p <= a.pos && p >= a.first_pos));
+        float acc[3] = {0, 0, 0};
+        const bool klocal = pa.local_n != 0u && p == a.pos;
+        const ulong kro = LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p);
+        const kv_t * krow = klocal
+            ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + g) * pa.local_row_bytes)
+            : KV + kro;
+        if (p == a.pos && owns && !klocal) {
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+        } else {
+#ifdef KV8
+            const p_c4 * kr = (const p_c4 *) (krow + pp * 32);
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = mk_v4f(mk_v4c(kr[c]));
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+            const float ks = kv_vscale(krow);
+            for (int h = 0; h < 3; h++) acc[h] *= ks;
+#else
+            const v4h * kr = (const v4h *) krow + pp * 32;
+            for (int c = 0; c < 8; c++) {
+                const v4f kf = mk_v4f(kr[c]);
+                for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
+            }
+#endif
+        }
+        const uint d = a.pos - p;
+        if (d < EXT) {
+            const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
+            for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
+        }
+        if (a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
+        float pr[3], sc_[3];
+        for (int h = 0; h < 3; h++) {
+            float t = acc[h];
+            t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
+            t = valid ? t - sink[h] : -INFINITY;
+            const float mx = max(m[h], simd_max(t));
+            sc_[h] = exp(m[h] - mx);
+            pr[h] = exp(t - mx);
+            l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+            m[h] = mx;
+            o[h] *= sc_[h];
+        }
+#ifdef KV8
+        {
+            const bool vlocal = pa.local_n != 0u && p == a.pos;
+            const ulong vro = LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p);
+            const kv_t * vrow = vlocal
+                ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + NKV + g) * pa.local_row_bytes)
+                : KV + vro;
+            const float vsc = (p == a.pos && owns && !vlocal) ? 1.0f : kv_vscale(vrow);
+            for (int h = 0; h < 3; h++) pr[h] *= vsc;
+        }
+#endif
+
+        // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
+        v4f vv[8];
+        #pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const uint jq = min(jb + (uint) q, j1 - 1);
+            const uint vp = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
+            const bool vl = pa.local_n != 0u && vp == a.pos;
+            const ulong vro = LISTED ? pg_row(pa, ptab, 1, g, vp) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, vp);
+            const kv_t * vrow = vl
+                ? ((const kv_t *) LOCAL + ((ulong) pa.local_idx * 2u * NKV + NKV + g) * pa.local_row_bytes)
+                : KV + vro;
+#ifdef KV8
+            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) (vrow + lane * 4)));
+#else
+            vv[q] = mk_v4f(*(const v4h *) (vrow + lane * 4));
+#endif
+        }
+        for (ushort q = 0; q < 8; q++) {
+            const uint jq = jb + q;
+            if (jq >= j1) break;
+            const uint pq = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
+            const v4f v = (pq == a.pos && owns && pa.local_n == 0u) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
+            for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
+        }
+    }
+
+    __shared__ float ms_[4][3], ls_[4][3];
+    __shared__ v4f os_[4][3][32];
+    if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
+    threadgroup_barrier(0);
+    for (int h = 0; h < 3; h++) {
+        float M = -INFINITY;
+        for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
+        float L = 0, O = 0;
+        for (int s2 = 0; s2 < 4; s2++) {
+            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M);
+            L += w * ls_[s2][h];
+            O += w * ((const float *) os_[s2][h])[tid];
+        }
+        float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
+        if (tid == 0) { P[0] = M; P[1] = L; }
+        P[2 + tid] = O;
+    }
+
+    __shared__ uint flag;
+    if (a.pad == 0 && last_tg(CTR + a.ctr + g, a.nsplit, tid, &flag)) {
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3 + h;
+            const float * P = A + a.part_off + H * a.nsplit * (HD + 2);
+            float M = 0.0f;
+            for (uint s2 = 0; s2 < a.nsplit; s2++) M = max(M, P[s2 * (HD + 2)]);
+            float L = exp(-M), O = 0;
+            for (uint s2 = 0; s2 < a.nsplit; s2++) {
+                const float w = exp(P[s2 * (HD + 2)] - M);
+                L += w * P[s2 * (HD + 2) + 1];
+                O += w * P[s2 * (HD + 2) + 2 + tid];
+            }
+            const uint i = H * HD + tid;
+            A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // Batched decode attention (docs/multi-stream.md phase 3b): one token per sequence, so the kernel
 // builds that token's argument block and calls the same impl -- the split-K geometry, softmax and
@@ -329,6 +557,33 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
     k_attn_paged_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, nullptr, 0, CS + seq * B.cs_stride,
+                        pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+}
+
+// The listed instantiation of the same token block: slot 10 is the page-set list pool, and each token
+// reads `sel_off .. sel_off + nkeys / KV_PAGE` of it (`nkeys`/`kps` are whole pages). Same impl, same
+// split geometry, so a listed batch is bit-identical to the contiguous one over the same rows.
+extern "C" __global__ void k_loopkv_attn_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    float * CS = (float *) __b4;
+    PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint tok = blockIdx.z;
+    const AttnTok & T = B.tok[tok];
+    if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
+    const uint par = T.par & 1u;
+    const uint sm = (T.par >> 8) & 0xFFu;
+    const uint seq = sm ? (sm - 1u) : tok;
+    const uint * ptab = (const uint *) (par ? __b9 : __b8);
+    PagedAttnArgs pa = B.pa;
+    pa.local_idx = T.slice;
+    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
+    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    k_loopkv_attn_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride,
+                        nullptr, 0, (const uchar *) __b6, CS + seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -427,18 +682,24 @@ __device__ __forceinline__ void k_kvprep_paged_b_impl(const uchar * PB, float * 
     if ((pa.flags & 1u) == 0u) {
         const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
         const float k = kv[0] * kf, v = kv[1] * vf;
+        // K/V reader (docs/loop-kv.md): bit 1 sends this chunk's own rows to the activation arena
+        // (bound at slot 3) instead of the owner's pages, at (g, pos - kpos0) with stride cap.
         const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
         const uint pid = pt[pg_index(page, pa.pt_wrap)];
-        const ulong base = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+        const bool loc = (pa.flags & 2u) != 0u;
+        const uint idx = (uint) ((int) pos - a.kpos0);
+        const ulong pb_ = (((ulong) pa.slot * pa.n_pages + pid) * 2 * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+        const ulong base = loc ? (ulong) a.k_base + (ulong) (g * a.cap + idx) * HD : pb_;
+        const ulong vbase = loc ? (ulong) a.v_base + (ulong) (g * a.cap + idx) * HD : pb_ + NKV * (KV_PAGE * HD);
 #ifdef KV8
         // the same code, scale and quantisation as k_kvprep_b's row (src/kernels.hip)
         const uint ck = kv_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
         const uint cv = kv_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
         KV[base + tid] = (kv_t) (int) kv_quant(k, kv_scale(ck), ck, tid);
-        KV[base + NKV * (KV_PAGE * HD) + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
+        KV[vbase + tid] = (kv_t) (int) kv_quant(v, kv_scale(cv), cv, tid);
 #else
         KV[base + tid] = h16(k);
-        KV[base + NKV * (KV_PAGE * HD) + tid] = h16(v);
+        KV[vbase + tid] = h16(v);
 #endif
     }
 }
@@ -548,7 +809,7 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
 // byte backup. One entry per (slot, K or V); the pool is bound at 3, the backup at 8, the stream's page
 // table at 9. dir 0: pool -> backup, dir 1: backup -> pool. Byte copies only: a kv8 row moves as it is.
 // `dst` is a byte offset; an entry's copy is NKV rows of HD * sizeof(kv_t) bytes.
-struct KvBakPagedArgs { uint n, dir, n_pages, pt_wrap, pos, pad[3]; uint slot[12]; uint dst[12]; };
+struct KvBakPagedArgs { uint n, dir, n_pages, pt_wrap, pos, pad[3]; uint slot[24]; uint dst[24]; };
 
 extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                              void * __b6, void * __b7, void * __b8, void * __b9) {

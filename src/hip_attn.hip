@@ -155,11 +155,26 @@ template <RowSrc RS> struct Rows;
 // the dense position rings (k_attn_b, k_attn_b_16): `key` is a position
 template <> struct Rows<ROWS_DENSE> {
     template <int QT, int TH, bool LISTED>
-    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const PagedBRow *, uint g, uint key, uint du) {
+    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow *, uint g, uint key, uint du) {
         static_assert(!LISTED, "the dense rings have no page set");
         const uint idx = (uint) ((int) key - a.kpos0);
-        const kv_t * kr = KV + a.k_base + (g * a.cap + idx) * HD, * vr = KV + a.v_base + (g * a.cap + idx) * HD;
+        // INK_LOOP_KV reader pass: this chunk's own rows live in the activation arena, older rows in
+        // the ring. cap2 == 0 disables the reader (docs/loop-kv.md).
+        const bool loc = a.cap2 != 0u && key >= a.p0_2;
+        const uint lp = loc ? key - a.p0_2 : 0u;
+        const kv_t * kr = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD : KV + a.k_base + (g * a.cap + idx) * HD;
+        const kv_t * vr = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD : KV + a.v_base + (g * a.cap + idx) * HD;
+#ifdef KV8
+        if (loc) {
+            u.k = at_fetch_row_unit<true>(kr, du); u.v = at_fetch_row_unit<true>(vr, du);
+            u.k.z = *(const uint *) kr; u.k.w = *(const uint *) (kr + 4);
+            u.v.z = *(const uint *) vr; u.v.w = *(const uint *) (vr + 4);
+        } else {
+            u.k = at_fetch_row_unit<false>(kr, du); u.v = at_fetch_row_unit<false>(vr, du);
+        }
+#else
         u.k = at_fetch_row_unit<false>(kr, du); u.v = at_fetch_row_unit<false>(vr, du);
+#endif
     }
     template <int QT> static __device__ __forceinline__ void store(AttnStageT<QT> & S, const KvUnit & u, uint j, uint du) {
         at_store_unit<QT>(S, u, j, du);
@@ -174,10 +189,15 @@ template <> struct Rows<ROWS_DENSE> {
 // the contiguous range and sel[i >> 5] * 32 + (i & 31) for a list
 template <> struct Rows<ROWS_PAGED> {
     template <int QT, int TH, bool LISTED>
-    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint key, uint du) {
+    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow * pb, uint g, uint key, uint du) {
+        // INK_LOOP_KV reader pass: listed reads have no local chunk rows (they use a page set).
+        const bool loc = !LISTED && a.cap2 != 0u && key >= a.p0_2;
+        const uint lp = loc ? key - a.p0_2 : 0u;
+        const kv_t * lk = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD : nullptr;
+        const kv_t * lv = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD : nullptr;
         const uint page = LISTED ? pb->sel[pb->sel_off + (key >> 5)] : (key >> 5), off = key & 31u;
-        const kv_t * kr = at_page_row(KV, *pb, g, page, off, 0);
-        const kv_t * vr = kr + NKV * (KV_PAGE * HD);          // at_page_row's `which` = 1
+        const kv_t * kr = loc ? lk : at_page_row(KV, *pb, g, page, off, 0);
+        const kv_t * vr = loc ? lv : kr + NKV * (KV_PAGE * HD);   // at_page_row's `which` = 1
 #ifdef KV8
         u.k = at_fetch_row_unit<true>(kr, du); u.v = at_fetch_row_unit<true>(vr, du);
         u.k.z = *(const uint *) kr; u.k.w = *(const uint *) (kr + 4);
@@ -238,11 +258,11 @@ __device__ __forceinline__ uint at_list_upper(const PagedBRow & pb, uint pos) {
 
 // the `nk` keys of block `kc` (index space; lanes past nk-1 repeat the last key, which the mask drops)
 template <int QT, int TH, RowSrc RS, bool LISTED>
-__device__ __forceinline__ void at_fetch(KvUnit (&u)[AT_NK * AT_NU / TH], kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
+__device__ __forceinline__ void at_fetch(KvUnit (&u)[AT_NK * AT_NU / TH], kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow * pb, uint g, uint kc, uint nk, uint tid) {
     #pragma unroll
     for (uint q = 0; q < AT_NK * AT_NU / TH; q++) {
         const uint i = tid + q * TH, j = i >> 4, du = i & 15;
-        Rows<RS>::template fetch<QT, TH, LISTED>(u[q], KV, a, pb, g, kc + min(j, nk - 1), du);
+        Rows<RS>::template fetch<QT, TH, LISTED>(u[q], KV, a, A, pb, g, kc + min(j, nk - 1), du);
     }
 }
 
@@ -279,14 +299,14 @@ __device__ __forceinline__ void k_attn_b_tile_t(const uchar * PB, float * A, kv_
     KvUnit u[NU];
     #pragma unroll
     for (uint q = 0; q < NU; q++) u[q] = KvUnit{{0, 0, 0, 0}, {0, 0, 0, 0}, 0.f, 0.f};
-    if (kc0 < kc_end) at_fetch<QT, TH, RS, LISTED>(u, KV, a, pb, g, kc0, min((uint) AT_NK, kc_end - kc0), tid);
+    if (kc0 < kc_end) at_fetch<QT, TH, RS, LISTED>(u, KV, a, A, pb, g, kc0, min((uint) AT_NK, kc_end - kc0), tid);
     threadgroup_barrier(0);
     for (uint kc = kc0; kc < kc_end; kc += AT_NK) {
         const uint nk = min((uint) AT_NK, kc_end - kc);
         at_store<QT, TH, RS>(S, u, tid);
         threadgroup_barrier(0);
         // the next block's loads are in flight during this block's arithmetic
-        if (kc + AT_NK < kc_end) at_fetch<QT, TH, RS, LISTED>(u, KV, a, pb, g, kc + AT_NK, min((uint) AT_NK, kc_end - kc - AT_NK), tid);
+        if (kc + AT_NK < kc_end) at_fetch<QT, TH, RS, LISTED>(u, KV, a, A, pb, g, kc + AT_NK, min((uint) AT_NK, kc_end - kc - AT_NK), tid);
         // ---- 6 scores: 3 rows (one query position, 3 heads) x 2 keys
         float s[3][2];
         #pragma unroll

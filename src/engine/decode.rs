@@ -149,6 +149,8 @@ impl Engine {
     /// Single-token draft step skipping Loop 1 (`Prelude -> Loop 0 -> Loop 2 -> Tail`, no loopcd).
     /// Feeds Loop 0's `bank0` directly into Pass 2's KV/CS slots (`slot_of(2, ip)`).
     pub fn step_loop0_to_loop2_on(&self, seq: usize, pos: usize) -> u32 {
+        assert!(matches!(self.loop_kv, LoopKv::PerLoop | LoopKv::L02),
+                "step_loop0_to_loop2_on needs pass 0 to own its rows (INK_LOOP_KV=l02 or per_loop)");
         assert!(self.paged_decode(), "step_loop0_to_loop2_on requires paged KV");
         let cb = self.gpu.cmd();
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
@@ -269,9 +271,18 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            // INK_LOOP_KV: a reader that runs after its owner overwrites the owner's row at this
+            // position. Keep that write (the reader needs its own diagonal), then put the owner's row
+            // back so the history the next tokens read is the owner's (docs/loop-kv.md).
+            let owner_pass = self.loop_kv.owner(pass);
+            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
+                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
+            } else { Vec::new() };
+            if !bak_slots.is_empty() { self.loop_kv_row_bak(&cx.e, seq, pos, 0, &bak_slots, 0); }
             for ip in LOOP_START..LOOP_END {
                 cur = self.layer(cx, seq, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
+            if !bak_slots.is_empty() { self.loop_kv_row_bak(&cx.e, seq, pos, 1, &bak_slots, 0); }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             // the contrast snapshot (the pass's hidden state and block list) has to be consumed here: the
             // next pass resets `blocks` and hands these arena vectors to the allocator again
@@ -477,6 +488,68 @@ impl Engine {
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
+    /// INK_LOOP_KV decode: save (dir 0) or put back (dir 1) the owner's K/V row at `pos` for the loop
+    /// slots a later reader pass overwrites. The reader keeps the row write on (so the kernel computes
+    /// its own diagonal); restoring the owner's row keeps the history the next tokens read
+    /// (docs/loop-kv.md).
+    pub(super) fn loop_kv_row_bak(&self, e: &Enc, seq: usize, pos: usize, dir: u32, slots: &[usize], bak_group: usize) {
+        if self.paged_decode() { return self.loop_kv_row_bak_paged(e, seq, pos, dir, slots, bak_group); }
+        let nu = (HD * self.kvb / 4) as u32;
+        for (kind, swa) in [(0usize, true), (1usize, false)] {
+            let mut a = KvBakArgs { dir, nu, ..Default::default() };
+            for &slot in slots {
+                if self.slot_kind[slot].0 != swa { continue; }
+                let (kb, vb, cap) = self.kv_slot(slot);
+                let idx = if swa { pos % cap as usize } else { pos };
+                let row = ((idx * HD) * self.kvb / 4) as u32;
+                a.stride = (cap as usize * HD * self.kvb / 4) as u32;
+                for base in [kb, vb] {
+                    let n = a.n as usize;
+                    a.src[n] = base * self.kvb as u32 / 4 + row;
+                    a.dst[n] = (((bak_group * 2 + kind) * 24 + n) * NKV * nu as usize) as u32;
+                    a.n += 1;
+                }
+            }
+            if a.n == 0 { continue; }
+            assert!(a.n as usize <= 24);
+            let buf = if swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
+            e.buf(&buf, 0, 3);
+            e.buf(&self.loop_kv_bak, 0, 8);
+            self.go(e, C_LOOPCD, "k_loopcd_kv", &a, (NKV, a.n as usize, 1), 64);
+            e.unbind(8);
+            drop(buf);
+        }
+    }
+
+    pub(super) fn loop_kv_row_bak_paged(&self, e: &Enc, seq: usize, pos: usize, dir: u32, slots: &[usize], bak_group: usize) {
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        for (kind, swa) in [(0usize, true), (1usize, false)] {
+            let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+            let use_kv4 = !swa && self.kv4;
+            let row = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
+            for &slot in slots {
+                if self.slot_kind[slot].0 != swa { continue; }
+                for _ in 0..2 {                                    // K and V
+                    let n = a.n as usize;
+                    a.slot[n] = self.slot_kind[slot].1 as u32;
+                    a.dst[n] = (((bak_group * 2 + kind) as u32 * 24 + n as u32)) * NKV as u32 * row;
+                    a.n += 1;
+                }
+            }
+            if a.n == 0 { continue; }
+            assert!(a.n as usize <= 24);
+            e.buf(&class.buf, 0, 3);
+            e.buf(&self.loop_kv_bak, 0, 8);
+            e.buf(&p.tables[pos & 1], table.off * 4, 9);      // this stream's stripe of the table
+            self.go(e, C_LOOPCD, if use_kv4 { "k_loopcd_kv4_paged" } else { "k_loopcd_kv_paged" }, &a, (NKV, a.n as usize, 1), if use_kv4 { 32 } else { 128 });
+            e.unbind(8);
+            e.unbind(9);
+        }
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer(&self, cx: &mut Cx, seq: usize, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
@@ -628,7 +701,7 @@ impl Engine {
                                     a: AttnArgs { nkeys: ((r.sel1 - r.sel0) * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
                                                   kps: (pps_c * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: r.split0 as u32,
                                                   noown: 1, pad: 1, ..base },
-                                    n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32,
+                                    n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32, local_n: 0, local_idx: 0, local_row_bytes: 0,
                                 },
                                 n_sel: (r.sel1 - r.sel0) as u32, pps: pps_c as u32, sel_off: sel_base + r.sel0 as u32, pad0: 0,
                             };
@@ -651,6 +724,7 @@ impl Engine {
                                               kps: (pps_h * crate::paged::KV_BLK) as u32, nsplit: tot_sp as u32, sp0: nsp_c as u32,
                                               pad: 1, ..base },
                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                                local_n: 0, local_idx: 0, local_row_bytes: 0,
                             },
                             n_sel: hot_sel.len() as u32, pps: pps_h as u32, sel_off: sel_base + cold_sel.len() as u32, pad0: 0,
                         };
@@ -677,7 +751,7 @@ impl Engine {
                             pa: PagedAttnArgs {
                                 a: AttnArgs { nkeys: (n_sel * crate::paged::KV_BLK) as u32, first_pos: 0, ring: 0,
                                               kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsp as u32, pad: 0, ..base },
-                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0,
+                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0,
                             },
                             n_sel: n_sel as u32, pps: pps as u32, sel_off, pad0: 0,
                         };
@@ -700,7 +774,7 @@ impl Engine {
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: ((r.split1 - r.split0) * rkps) as u32, first_pos: (r.split0 * rkps) as u32,
                                                                ring: 0, kps: rkps as u32, nsplit: nsplit_local as u32, sp0: r.split0 as u32,
                                                                noown: 1, pad: 1, ..base },
-                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32 };
+                                                 n_pages: stage_pages as u32, slot: 0, pt_wrap: 0, pad: (slot_i + 1) as u32 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                         e.buf(&db.stg.borrow(), 0, 3);
                         e.buf(&db.tabs[parity], 0, 8);
                         drop(d);
@@ -714,7 +788,7 @@ impl Engine {
                     };
                     let pa = PagedAttnArgs { a: AttnArgs { nkeys: (pos + 1 - b) as u32, first_pos: b as u32, ring: 0,
                                                            kps: rkps as u32, nsplit: nsplit_local as u32, sp0: sp0 as u32, pad: 1, ..base },
-                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                                             n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                     self.bind_paged(e, seq, false, parity);
                     self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
@@ -739,7 +813,7 @@ impl Engine {
                             // page may hold keys older than the window, which the kernel's lower bound drops
                             pa: PagedAttnArgs { a: AttnArgs { nkeys: n_sel * crate::paged::KV_BLK as u32, first_pos: first_pos as u32, ring: 0,
                                                               kps: (pps * crate::paged::KV_BLK) as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
-                                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 },
+                                                n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0},
                             n_sel, pps: pps as u32, sel_off, pad0: 0,
                         };
                         e.buf(self.page_sets.as_ref().unwrap(), 0, 9);
@@ -750,7 +824,7 @@ impl Engine {
                         let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
                                                                kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
-                                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 };
+                                                 n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0 , local_n: 0, local_idx: 0, local_row_bytes: 0};
                         self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
                     }
                     e.unbind(8);

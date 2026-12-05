@@ -12,8 +12,7 @@ impl Engine {
     // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
     pub(crate) fn paged_slots(&self) -> (usize, usize) {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa, N_SLOT - n_swa)
+        (self.kv_n_swa, self.kv_n_full)
     }
     /// Copy `self.pb` (norms, conv weights, fp16 router/controllers, rel_bias) to host for `CpuModel`.
     pub(crate) fn pb_bytes(&self) -> Vec<u8> {
@@ -23,6 +22,8 @@ impl Engine {
     /// Demote a live GPU paged sequence `seq` to host RAM (`CpuStreamState`) and release all of its
     /// GPU KV pages immediately so VRAM and the GPU stream slot become free for prefill or other streams.
     pub fn demote_stream_to_cpu(&self, seq: usize, next_tok: u32) -> crate::cpu_decode::CpuStreamState {
+        assert!(self.loop_kv == LoopKv::PerLoop,
+                "INK_LOOP_KV={} is not implemented on the CPU demotion path yet", self.loop_kv.name());
         assert!(self.paged_decode(), "demote_stream_to_cpu requires paged KV");
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
         assert!(!self.tier_on(), "demote_stream_to_cpu does not support active --kv-disk tier");
@@ -729,28 +730,24 @@ impl Engine {
     /// the dense `--kv-disk` tier (position rings streaming from a file)
     pub fn dense_tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
     pub(super) fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, self.kv_n_swa) } else { (&self.kv_full, &self.full_cap, self.kv_n_full) }
     }
     /// what the cache would hold in memory for `n` positions without the tier, bytes
     /// bytes of one K/V record (one position of one slot, K then V)
     pub(super) fn rec(&self) -> usize { REC_ELEMS * self.kvb }
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
         if self.paged_decode() { return self.pg_exact_bytes(); }
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * self.rec()
+        (self.kv_n_swa * n.min(EXT) + self.kv_n_full * n) * self.rec()
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
         if let Some(l) = self.pg_disk_layout() {
-            let n_full = N_SLOT - self.slot_kind.iter().filter(|k| k.0).count();
-            return l.disk_bytes(n_full);
+            return l.disk_bytes(self.kv_n_full);
         }
         let Some(t) = &self.tier else { return 0 };
         if !t.on.get() { return 0; }
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
-        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * self.rec()
+        (self.kv_n_swa * cold(0, n.saturating_sub(EXT)) + self.kv_n_full * cold(1, 0)) * self.rec()
     }
     /// (bytes read from the K/V file, time spent reading) since the engine was loaded
     pub fn tier_io(&self) -> (u64, std::time::Duration) {
@@ -768,8 +765,7 @@ impl Engine {
         ((n.min(EXT) * hot / c / 64 * 64).max(64), (n * hot / c / 64 * 64).max(64), s)
     }
     pub(super) fn tier_foff(&self, kind: usize, i: usize, p: usize) -> u64 {
-        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * self.rec()) as u64
+        ((if kind == 0 { i * EXT + p % EXT } else { self.kv_n_swa * EXT + i * self.max_ctx + p }) * self.rec()) as u64
     }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
     /// the same keys in the same order)

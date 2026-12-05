@@ -435,10 +435,35 @@ impl Engine {
         // and the final window copied into the ring.
         let (kb, vb, kcap) = self.kv_slot(slot);
         let scap = (EXT + b.cap + 2 * KGUARD) as u32;
-        let (pk, pv, cap, kpos0) = if self.paged_mode {
+        // A K/V reader pass (docs/loop-kv.md) writes its own chunk rows into the arena scratch and
+        // attends to the owner's rows for older positions (`at_stage_t` switches at `p0_2`). It never
+        // writes the owner's cache: no page write, no ring write-back.
+        let reader = !self.kv_writes[slot];
+        // dense sliding-window prefill attention addresses its linear scratch, not a ring, so a dense
+        // reader keeps the history+chunk scratch (the owner's chunk cannot clobber the window: the
+        // ring has one chunk of slack, `Engine::swa_ring`). Paged and dense full-attention readers use
+        // the local-chunk switch in `at_stage_t` instead.
+        let loc = reader && (self.paged_mode || !l.swa);
+        let lcap = self.chunk as u32;
+        let (lk, lv) = (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32);
+        // K/V prep destination: a reader always computes its own chunk into the arena scratch.
+        let (pk, pv, cap, kpos0) = if loc {
+            (lk, lv, lcap, p0 as i32)
+        } else if self.paged_mode {
             (0, 0, 0, 0)
         } else if l.swa {
-            (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32, scap, p0 as i32 - (EXT + KGUARD) as i32)
+            (lk, lv, scap, p0 as i32 - (EXT + KGUARD) as i32)
+        } else {
+            (kb, vb, kcap, 0)
+        };
+        // attention source for positions < p0: a reader reads the owner's cache (pages or ring), a
+        // dense non-reader reads its scratch (which already holds history + chunk)
+        let (akb, avb, acap, akpos0) = if loc {
+            if self.paged_mode { (0, 0, 0, 0) } else { (kb, vb, kcap, 0) }
+        } else if self.paged_mode {
+            (0, 0, 0, 0)
+        } else if l.swa {
+            (lk, lv, scap, p0 as i32 - (EXT + KGUARD) as i32)
         } else {
             (kb, vb, kcap, 0)
         };
@@ -450,8 +475,11 @@ impl Engine {
         };
         if self.paged_mode {
             self.bind_paged(e, seq, l.swa, 0);
+            if loc { e.buf(&self.act.borrow(), 0, 3); }
         } else if l.swa {
             if p0 > 0 { kcopy(p0.min(EXT), p0 - p0.min(EXT), 0); }
+            e.buf(&self.act.borrow(), 0, 3);
+        } else if loc {
             e.buf(&self.act.borrow(), 0, 3);
         } else {
             self.bind_kv(e, false);
@@ -469,22 +497,28 @@ impl Engine {
                 let p = pg.as_ref().expect("paged prefill without a pool");
                 if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
             };
-            let flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
+            let mut flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
+            if loc { flags |= 2; }
             let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
             let kname = if !l.swa && self.kv4 { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
             self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
         } else {
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         }
-        if !self.paged_mode && l.swa { kcopy(t.min(EXT), p0 + t - t.min(EXT), 1); }
+        if !self.paged_mode && l.swa && !reader { kcopy(t.min(EXT), p0 + t - t.min(EXT), 1); }
         let su = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
         self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
         let su = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
         self.go(e, C_KVPREP, "k_state_upd", &su, (NKV * HD / 256, 1, 1), 256);
         // ---- attention (causal, query-tiled)
-        let aa = AttnBArgs { t: tt, p0: p0 as u32, ring: 0, cap, k_base: pk, v_base: pv,
+        let aa = AttnBArgs { t: tt, p0: p0 as u32, ring: 0, cap: acap, k_base: akb, v_base: avb, k2: lk, v2: lv,
+                             cap2: if loc { lcap } else { 0 }, p0_2: p0 as u32,
                              window: if l.swa { swin as u32 } else { 0 }, qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
-                             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0, pad: 0 };
+                             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: akpos0, pad: 0 };
+        // the reader's prep wrote the chunk rows into buffer 3; attention reads the owner's cache
+        if self.paged_mode { self.bind_paged(e, seq, l.swa, 0); }
+        else if l.swa && !loc { /* slot 3 still holds the arena scratch */ }
+        else { self.bind_kv(e, l.swa); }
         if self.paged_mode {
             let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
             let wrap = {
@@ -963,11 +997,18 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            // INK_LOOP_KV `l02`: the late reader's prep overwrites the owner's chunk rows
+            let owner_pass = self.loop_kv.owner(pass);
+            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
+                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
+            } else { Vec::new() };
+            if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 0, total_t, &bak_slots, &meta_offs); }
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 2); }
                 cur = self.layer_b_packed(&e, total_t, meta_offs, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
+            if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 1, total_t, &bak_slots, &meta_offs); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if cd && pass == cd_pass {
                 // Save each want_logits segment's last-token (blocks..., cur) into unused b.sk.
@@ -1051,6 +1092,54 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// INK_LOOP_KV `l02` packed prefill: save (dir 0) or restore (dir 1) the owner's chunk rows that a
+    /// late reader's prep overwrites. The kernel maps the flat packed token index to (seq, pos) through
+    /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
+    fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8])) {
+        let (tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
+        let row_bytes = (HD * self.kvb) as u32;
+        let need = 2 * 24 * t * NKV * row_bytes as usize;
+        if need > self.packed_kv_bak_bytes.get() {
+            *self.packed_kv_bak.borrow_mut() = Some(self.gpu.buffer(need));
+            self.packed_kv_bak_bytes.set(need);
+        }
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("packed prefill without a pool");
+        let meta = self.packed_meta.borrow();
+        let mb = meta.as_ref().expect("packed prefill without META");
+        for kind in 0..2usize {
+            let swa = kind == 0;
+            let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
+            let (pt_base, pt_stride) = p.pt_stripe(kind);
+            let mut a = PackedKvBakArgs {
+                dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pt_base, pt_stride,
+                tok_seg_off: tok_seg_off as u32, seg_seq_off: seg_seq_off as u32,
+                seg_t0_off: seg_t0_off as u32, seg_p0_off: seg_p0_off as u32,
+                row_bytes, ..Default::default()
+            };
+            for &slot in slots {
+                if self.slot_kind[slot].0 != swa { continue; }
+                for _ in 0..2 {
+                    let n = a.n_entries as usize;
+                    a.slot[n] = self.slot_kind[slot].1 as u32;
+                    a.dst[n] = ((kind * 24 + n) * t * NKV * row_bytes as usize) as u32;
+                    a.n_entries += 1;
+                }
+            }
+            if a.n_entries == 0 { continue; }
+            assert!(a.n_entries as usize <= 24);
+            e.buf(&class.buf, 0, 3);
+            e.buf(&self.packed_kv_bak.borrow().as_ref().unwrap(), 0, 6);
+            e.buf(&p.tables[0], 0, 8);
+            e.buf(mb, 0, 9);
+            self.go(e, C_LOOPCD, "k_loopkv_bak_packed", &a, (t, NKV, a.n_entries as usize), 128);
+            e.buf(&self.toks, 0, 6);   // slot 6 is the token table for the prefill's other kernels
+            e.unbind(8); e.unbind(9);
+        }
+        drop(meta);
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
+
     pub(super) fn layer_b_packed(
         &self,
         e: &Enc,
@@ -1156,6 +1245,7 @@ impl Engine {
             window: if l.swa { swin as u32 } else { 0 },
             qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
+            k2: 0, v2: 0, cap2: 0, p0_2: 0,   // packed picture: no local reader rows
         };
         let use_qt16 = t > 16 && (!l.swa || !any_swa_wrap);
         let (q_off, klo_off, nq_grid) = if use_qt16 {

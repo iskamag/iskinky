@@ -246,10 +246,22 @@ impl Engine {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            // INK_LOOP_KV `l02`: a reader that runs after its owner overwrites the owner's row; keep
+            // one per-stream backup group and put the owner's rows back after the pass
+            let owner_pass = self.loop_kv.owner(pass);
+            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
+                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
+            } else { Vec::new() };
+            if !bak_slots.is_empty() {
+                for (b, &(seq, pos)) in items.iter().enumerate() { self.loop_kv_row_bak(&e, seq, pos, 0, &bak_slots, b); }
+            }
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
                 cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            if !bak_slots.is_empty() {
+                for (b, &(seq, pos)) in items.iter().enumerate() { self.loop_kv_row_bak(&e, seq, pos, 1, &bak_slots, b); }
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             if cd && pass == cd_pass {
@@ -730,7 +742,7 @@ impl Engine {
     fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, base: AttnArgs,
                         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool) {
         let Some(maxsplit) = group.iter().map(|t| t.nsplit as usize).max() else { return };
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0 },
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                                        pt_base, pt_stride, tok: [AttnTok::default(); 8] };
         ba.tok[..group.len()].copy_from_slice(group);

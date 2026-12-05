@@ -202,7 +202,7 @@ extern "C" __global__ void k_kvprep_kv4_b(void * __b0, void * __b1, void * __b2,
 template <> struct Rows<ROWS_KV4> {
     // the nibble word (8 dims) and the row scale of one unit; `key` is a key index (see Rows<ROWS_PAGED>)
     template <int QT, int TH, bool LISTED>
-    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const PagedBRow * pb, uint g, uint key, uint du) {
+    static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow * pb, uint g, uint key, uint du) {
         const uchar * KV4 = (const uchar *) KV;
         const uint page = LISTED ? pb->sel[pb->sel_off + (key >> 5)] : (key >> 5), off = key & 31u;
         const uint pid = pb->pt[pg_index(page, pb->wrap)];

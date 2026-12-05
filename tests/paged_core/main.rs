@@ -4,6 +4,7 @@
 //!   bit-exactness (plain + `--loop-cd` identity & default contrast).
 //! - `bitexact`: dense vs paged single-stream decode bit-exactness (subprocess-isolated).
 //! - `prefill_bitexact`: dense vs paged prefill bit-exactness (subprocess-isolated).
+//! - `loop_kv`: `INK_LOOP_KV` reader passes are invariant to prefill chunking (subprocess-isolated).
 //! - `prefill_page_set`: the prefill's page-set reader: identity list == contiguous range (single and
 //!   packed), `forget` leaves pages unmapped and the next prefill reads the set.
 //! - `batch_page_set`: the batched decode's page-set reader: a stream whose context no longer covers
@@ -15,6 +16,7 @@
 
 mod batch_page_set;
 mod bitexact;
+mod loop_kv;
 mod prefill_bitexact;
 mod prefill_page_set;
 mod streams_snap_batch;

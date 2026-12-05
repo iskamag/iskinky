@@ -392,7 +392,7 @@ fn specdec_exact_suite() {
     }
 
     // 2. Shared --kv4 hybrid engine: boundary+rollback+SWA-wrap + --spec-loop (L2t/L02/L0) exactness
-    {
+    if std::env::var("INK_LOOP_KV").map_or(true, |v| v == "per_loop") {
         let eng = Engine::load_with_opts(
             &model(),
             LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 2, ..Default::default() },
@@ -401,5 +401,8 @@ fn specdec_exact_suite() {
             check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv4-hybrid");
         check_spec_loop_all_modes(&eng, &tk);
+    } else {
+        eprintln!("[specdec] skip --kv4 case: INK_LOOP_KV={} is gated for packed KV4 rows",
+                  std::env::var("INK_LOOP_KV").unwrap_or_default());
     }
 }

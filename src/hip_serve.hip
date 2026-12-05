@@ -30,6 +30,43 @@ struct PackedKvPrepArgs {
     uint pad0, pad1;
 };
 
+// INK_LOOP_KV `l02` packed prefill: the late reader's prep overwrites the owner's chunk rows, so
+// save them before the pass and put them back after it. One entry per (slot, K or V); a token index t
+// maps to (seq, pos) through the same META the packed prep reads. `dst[e]` is the byte offset of the
+// first token's row; the row for (t, g) is `dst[e] + (t * NKV + g) * row_bytes`.
+struct PackedKvBakArgs {
+    uint dir, n_pages, pt_wrap, pt_base, pt_stride;
+    uint tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off;
+    uint n_entries, row_bytes;
+    uint slot[24];
+    uint dst[24];
+};
+
+extern "C" __global__ void k_loopkv_bak_packed(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    kv_t * P = (kv_t *) __b3;
+    const PackedKvBakArgs & a = *(const PackedKvBakArgs *) __b5;
+    uchar * BAK = (uchar *) __b6;
+    const uint * ptab = (const uint *) __b8;
+    const uint * META = (const uint *) __b9;
+    const uint t = blockIdx.x, g = blockIdx.y, e = blockIdx.z;
+    if (e >= a.n_entries) return;
+    const uint s = META[a.tok_seg_off + t];
+    const uint seq = META[a.seg_seq_off + s];
+    const uint pos = META[a.seg_p0_off + s] + (t - META[a.seg_t0_off + s]);
+    const uint which = e & 1u, slot = a.slot[e];
+    const uint * pt = ptab + a.pt_base + seq * a.pt_stride;
+    const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    const ulong row = (((ulong) slot * a.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    uchar * p = (uchar *) (P + row);
+    uchar * b = BAK + (ulong) a.dst[e] + (ulong) (t * NKV + g) * a.row_bytes;
+    for (uint i = threadIdx.x; i < a.row_bytes; i += blockDim.x)
+        if (a.dir) p[i] = b[i]; else b[i] = p[i];
+}
+
 struct PackedPostConvArgs {
     ConvBArgs a;         // a.cs_off = slot * NCH * 3 + branch_off
     uint cs_stride, tok_seg_off, seg_seq_off, seg_t0_off;
