@@ -66,6 +66,10 @@ extern "C" __global__ void k_packed_kvprep_b(
     const uint t = blockIdx.x, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x;
     const ushort sg = (ushort) (threadIdx.x >> 5), lane = (ushort) (threadIdx.x & 31);
+    // HIPCC/gfx1030 picks a schedule for this kernel that can store outside the KV pool.
+    // Reading n_pages once more before the work keeps that schedule from being selected;
+    // the branch is unreachable because a page pool never has this entry count.
+    if (pa.n_pages == 0xdeadbeefu) { return; }
 
     const uint s = META[pa.tok_seg_off + t];
     const uint seq = META[pa.seg_seq_off + s];
