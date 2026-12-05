@@ -543,7 +543,7 @@ extern "C" __global__ void k_loopcd_kv_paged(void * __b0, void * __b1, void * __
 
 // INK_LOOP_KV `l02` verify: save/restore one owner slot's K/V rows for the verify spans' positions.
 // `seq[i]`/`pos[i]` are the flat token list (<= SPEC_MAX_VERIFY); each entry is one (slot, K|V).
-// Pool at 3, backup at 6, page table at 8. `dst[e]` is a byte offset; the row for (i, g) is
+// Pool at 3, backup at 8, page table at 9 (as k_loopcd_kv_paged). `dst[e]` is a byte offset; the row for (i, g) is
 // `dst[e] + (i * NKV + g) * row_bytes`.
 struct KvBakSpansArgs {
     uint dir, n_pages, pt_wrap, pt_base, pt_stride, n, row_bytes;
@@ -555,10 +555,10 @@ struct KvBakSpansArgs {
 
 extern "C" __global__ void k_loopkv_bak_spans(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
                                               void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
-    kv_t * P = (kv_t *) __b3;
+    uchar * KV = (uchar *) __b3;
     const KvBakSpansArgs & a = *(const KvBakSpansArgs *) __b5;
-    uchar * BAK = (uchar *) __b6;
-    const uint * ptab = (const uint *) __b8;
+    uchar * BAK = (uchar *) __b8;
+    const uint * ptab = (const uint *) __b9;
     const uint i = blockIdx.x, g = blockIdx.y, e = blockIdx.z;
     if (i >= a.n || e >= 2u) return;
     const uint seq = a.seq[i], pos = a.pos[i];
@@ -566,7 +566,7 @@ extern "C" __global__ void k_loopkv_bak_spans(void * __b0, void * __b1, void * _
     const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
     const uint pid = pt[pg_index(page, a.pt_wrap)];
     const ulong row = (((ulong) a.slot[e] * a.n_pages + pid) * 2 * NKV + e * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
-    uchar * p = (uchar *) (P + row);
+    uchar * p = KV + row * sizeof(kv_t);
     uchar * b = BAK + (ulong) a.dst[e] + (ulong) (i * NKV + g) * a.row_bytes;
     for (uint x = threadIdx.x; x < a.row_bytes; x += blockDim.x)
         if (a.dir) p[x] = b[x]; else b[x] = p[x];

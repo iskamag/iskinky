@@ -834,21 +834,21 @@ impl Engine {
         for sp in spans {
             for t in 0..sp.ntok {
                 let n = a.n as usize;
+                assert!(n < crate::specdec::SPEC_MAX_VERIFY, "verify span list too long");
                 a.seq[n] = sp.seq as u32;
                 a.pos[n] = (sp.pos0 + t) as u32;
                 a.n += 1;
             }
         }
-        assert!(a.n as usize <= crate::specdec::SPEC_MAX_VERIFY, "verify span list too long");
         a.dst = [0, a.n * NKV as u32 * row_bytes];
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged verify without a pool");
         e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
-        e.buf(&self.verify_kv_bak, 0, 6);
-        e.buf(&p.tables[0], 0, 8);
+        e.buf(&self.verify_kv_bak, 0, 8);
+        e.buf(&p.tables[0], 0, 9);
         self.go(e, C_LOOPCD, "k_loopkv_bak_spans", &a, (a.n as usize, NKV, 2), 128);
-        e.buf(&self.toks, 0, 6);
         e.unbind(8);
+        e.unbind(9);
     }
 
     /// Packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention.
