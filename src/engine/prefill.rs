@@ -998,10 +998,7 @@ impl Engine {
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             // INK_LOOP_KV `l02`: the late reader's prep overwrites the owner's chunk rows
-            let owner_pass = self.loop_kv.owner(pass);
-            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
-                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
-            } else { Vec::new() };
+            let bak_slots = self.loop_kv_late_bak_slots(pass);
             if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 0, total_t, &bak_slots, &meta_offs); }
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }

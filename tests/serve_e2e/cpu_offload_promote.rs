@@ -301,7 +301,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
         },
     );
     std::env::remove_var("INK_LOOP_KV");
-    assert_eq!(eng.loop_kv.name(), mode);
+    assert_eq!(eng.loop_kv.describe(), mode);
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(prompt, true);

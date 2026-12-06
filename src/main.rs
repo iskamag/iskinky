@@ -29,6 +29,7 @@ commands:
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
+  loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kv4|--kv8|--fp16-kv])
   gate              run the 4-prompt quality gate against ref/ baselines
   swarm-fit         fit the latent-step projection W_a from the GGUF (--out PATH [--rho R] [--threads N])
   swarm-rollout     one agent's latent rollout, all three injection arms (--wa PATH -p TEXT --steps N)
@@ -792,6 +793,196 @@ fn kld(o: &Opts) {
     println!("  KLD(ref || ours) = {:.6}", kld_ab / npos.max(1) as f64);
     println!("  KLD(ours || ref) = {:.6}", kld_ba / npos.max(1) as f64);
     println!("  worst position {worst_at}: KLD {worst:.6}; argmax agreement {agree}/{npos}");
+}
+
+fn loopkv_sweep(o: &Opts) {
+    use engine::{LoopKv, LoopKvPlan, LOOP_END, LOOP_START};
+    std::env::set_var("INK_PAGED_KV", "1");
+    std::env::set_var("INK_LOOP_KV", "per_loop");
+    let mut eng = Engine::load(&o.model, o.ctx);
+    if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }
+    let decode_steps: usize = std::env::var("INK_SWEEP_DECODE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if decode_steps > 0 {
+        set_loop_cd(&eng, o);
+    } else {
+        eng.loop_cd.set(0.0);
+    }
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.prompt.len() > 1 && std::path::Path::new(&o.prompt).is_file() {
+        std::fs::read_to_string(&o.prompt).unwrap()
+    } else { o.prompt.clone() };
+    let want: usize = if o.n_set { o.n } else { 8192 };
+    let chunk = eng.chunk;
+    let mut docs: Vec<Vec<u32>> = Vec::new();
+    let mut total = 0usize;
+    let min_doc_len = if decode_steps > 0 { chunk + decode_steps } else { chunk + 1 };
+    for line in text.lines() {
+        if total >= want { break; }
+        let l = line.trim();
+        if l.len() < o.min_chars { continue; }
+        let mut t = tk.encode(l, o.special);
+        if t.len() < min_doc_len { continue; }
+        let cap = (o.ctx - 8).min(4096);
+        if t.len() > cap { t.truncate(cap); }
+        total += t.len();
+        docs.push(t);
+    }
+    assert!(!docs.is_empty(), "loopkv-sweep needs at least one line >= {min_doc_len} tokens");
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(chunk);
+    let nv = eng.n_vocab;
+    let swa_phys: Vec<bool> = eng.layers.iter().map(|l| l.swa).collect();
+
+    let lse = |v: &[f32]| -> f32 {
+        let m = v.iter().cloned().fold(f32::MIN, f32::max);
+        m + v.iter().map(|&x| (x - m).exp()).sum::<f32>().ln()
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0
+    };
+
+    let run_eval = |eng: &Engine, on_logits: &mut dyn FnMut(&[f32])| {
+        for doc in &docs {
+            eng.reset();
+            if decode_steps > 0 {
+                let pf_len = doc.len() - decode_steps;
+                eng.set_tokens(0, &doc[..pf_len]);
+                let mut p0 = 0usize;
+                while p0 < pf_len {
+                    let t = chunk.min(pf_len - p0);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_prefill(&cb, p0, t, false, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    p0 += t;
+                }
+                for step_i in 0..decode_steps {
+                    let pos = pf_len + step_i;
+                    eng.set_tokens(pos, &[doc[pos]]);
+                    eng.step(pos, true, false).waitUntilCompleted();
+                    on_logits(eng.logits());
+                }
+            } else {
+                eng.set_tokens(0, doc);
+                let mut p0 = 0usize;
+                while p0 < doc.len() {
+                    let t = chunk.min(doc.len() - p0);
+                    let want_lg = p0 > 0 && (p0 + t == doc.len() || t == chunk);
+                    let cb = eng.gpu.cmd();
+                    eng.encode_prefill(&cb, p0, t, want_lg, false);
+                    cb.commit();
+                    cb.waitUntilCompleted();
+                    if want_lg { on_logits(eng.logits()); }
+                    p0 += t;
+                }
+            }
+        }
+    };
+
+    // 1. Load external fp16 reference from --ref P.kld if it exists, or capture per_loop baseline (and write P.kld if --ref given).
+    let ref_path = if !o.reference.is_empty() { Some(format!("{}.kld", o.reference)) } else { None };
+    let mut refs: Vec<(Vec<f32>, f32, usize)> = Vec::new();
+    if let Some(rp) = ref_path.as_ref().filter(|p| std::path::Path::new(p).exists()) {
+        let raw = std::fs::read(rp).expect("read --ref .kld");
+        assert!(raw.len() % (nv * 4) == 0 && !raw.is_empty(), "bad .kld size {}", raw.len());
+        for ch in raw.chunks_exact(nv * 4) {
+            let lg: Vec<f32> = ch.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let l = lse(&lg);
+            let am = argmax(&lg);
+            refs.push((lg, l, am));
+        }
+        eprintln!("[loopkv-sweep] loaded {} reference positions from {rp}", refs.len());
+    } else {
+        run_eval(&eng, &mut |raw_lg| {
+            let lg: Vec<f32> = raw_lg.iter().map(|&x| softcap(x, eng.softcap)).collect();
+            let l = lse(&lg);
+            let am = argmax(&lg);
+            refs.push((lg, l, am));
+        });
+        if let Some(rp) = ref_path.as_ref() {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(rp).expect("create --ref .kld"));
+            for (lg, _, _) in &refs {
+                for &x in lg { f.write_all(&x.to_le_bytes()).unwrap(); }
+            }
+            f.flush().unwrap();
+            eprintln!("[loopkv-sweep] wrote {} reference positions to {rp}", refs.len());
+        }
+    }
+    let npos = refs.len();
+    eprintln!(
+        "[loopkv-sweep] {} docs ({total} tok), {npos} eval positions (mode={}, chunk={chunk}, cd={:.2}, kv4={}, kv8={})",
+        docs.len(), if decode_steps > 0 { format!("decode({decode_steps}/doc)") } else { "prefill".into() },
+        eng.loop_cd.get(), eng.kv4, eng.kv8
+    );
+
+    // 2. Build sweep plan list (INK_SWEEP_PLANS="spec1|spec2|..." overrides default full battery)
+    let mut plans: Vec<(String, LoopKvPlan)> = Vec::new();
+    if let Ok(raw) = std::env::var("INK_SWEEP_PLANS") {
+        for s in raw.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = LoopKvPlan::parse(s).unwrap_or_else(|e| panic!("INK_SWEEP_PLANS {s:?}: {e}"));
+            plans.push((s.to_string(), p));
+        }
+    } else {
+        for name in ["l02", "p12", "l12", "l01", "first", "mid", "last", "l02r", "l02f", "no_swa"] {
+            plans.push((format!("preset:{name}"), LoopKvPlan::parse(name).unwrap()));
+        }
+        for mode in [LoopKv::L02, LoopKv::P12, LoopKv::L12, LoopKv::L01, LoopKv::Mid, LoopKv::Last] {
+            for ip in LOOP_START..LOOP_END {
+                let mut arr = [LoopKv::PerLoop; engine::N_LOOP_LAYERS];
+                arr[ip - LOOP_START] = mode;
+                let kind = if swa_phys[ip] { "SWA" } else { "FULL" };
+                plans.push((format!("only:{}:L{ip:02}({kind})", mode.name()), LoopKvPlan(arr)));
+            }
+        }
+    }
+
+    println!("{:<28} {:>9} {:>10} {:>10} {:>10} {:>8}  spec",
+             "label", "rows(S+F)", "KLD(r||o)", "KLD(o||r)", "worst", "argmax");
+    let mut json_rows: Vec<String> = Vec::new();
+    let mut lg = vec![0f32; nv];
+    for (label, plan) in &plans {
+        eng.set_loop_kv_probe(*plan);
+        let (_, _, n_swa, n_full) = engine::kv_slot_layout(&swa_phys, *plan);
+        let (mut kld_ab, mut kld_ba, mut worst) = (0f64, 0f64, 0f64);
+        let mut agree = 0usize;
+        let mut idx = 0usize;
+        run_eval(&eng, &mut |raw_lg| {
+            for (i, &x) in raw_lg.iter().enumerate() { lg[i] = softcap(x, eng.softcap); }
+            let (ref ra, la, am_r) = refs[idx];
+            let lb = lse(&lg);
+            if argmax(&lg) == am_r { agree += 1; }
+            let (mut ab, mut ba) = (0f64, 0f64);
+            for i in 0..nv {
+                let (pa, pb) = (ra[i], lg[i]);
+                let xa = (pa - la).exp();
+                let xb = (pb - lb).exp();
+                if xa > 0.0 { ab += (xa as f64) * ((pa - la) - (pb - lb)) as f64; }
+                if xb > 0.0 { ba += (xb as f64) * ((pb - lb) - (pa - la)) as f64; }
+            }
+            kld_ab += ab;
+            kld_ba += ba;
+            if ab > worst { worst = ab; }
+            idx += 1;
+        });
+        assert_eq!(idx, npos, "eval position count mismatch");
+        let ab_m = kld_ab / npos as f64;
+        let ba_m = kld_ba / npos as f64;
+        let spec = plan.describe();
+        println!(
+            "{:<28} {:>2}({:>2}+{:>1}) {:>10.6} {:>10.6} {:>10.6} {:>3}/{:<4} {}",
+            label, n_swa + n_full, n_swa, n_full, ab_m, ba_m, worst, agree, npos, spec
+        );
+        json_rows.push(format!(
+            "  {{\"label\":{:?},\"spec\":{:?},\"n_swa\":{},\"n_full\":{},\"kld_ref_ours\":{:.8},\"kld_ours_ref\":{:.8},\"worst\":{:.8},\"agree\":{},\"npos\":{}}}",
+            label, spec, n_swa, n_full, ab_m, ba_m, worst, agree, npos
+        ));
+    }
+    if !o.out_path.is_empty() {
+        let js = format!("{{\n\"docs\":{},\"tokens\":{},\"npos\":{},\"chunk\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\"kv4\":{},\"kv8\":{},\n\"results\":[\n{}\n]\n}}\n",
+                         docs.len(), total, npos, chunk, decode_steps, eng.loop_cd.get(), eng.kv4, eng.kv8, json_rows.join(",\n"));
+        std::fs::write(&o.out_path, js).unwrap();
+        eprintln!("[loopkv-sweep] wrote {}", o.out_path);
+    }
 }
 
 fn check(o: &Opts) {
@@ -1576,6 +1767,7 @@ fn main() {
     match cmd.as_str() {
         "check" => check(&o),
         "kld" => kld(&o),
+        "loopkv-sweep" => loopkv_sweep(&o),
         "debug" => debug(&o),
         "routes" => routes(&o),
         "mmproj-encode" => mmproj_encode(&o),

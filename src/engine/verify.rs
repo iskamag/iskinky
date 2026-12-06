@@ -853,7 +853,7 @@ impl Engine {
         let l = &self.layers[ip];
         let ar = self.ar;
         let pass = crate::qualia::slot_to_pass(slot);
-        let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass) < pass;
+        let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass, ip) < pass;
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = !l.swa && self.kv4;
         let slot_i = self.slot_kind[slot].1 as u32;
@@ -911,7 +911,7 @@ impl Engine {
 
         // Each span's read is a page set, chosen on the host (`span_read`, docs/shared-kv.md §4.1).
         let stride = self.list_stride();
-        if !strict_parity() && self.loop_kv == LoopKv::PerLoop && (spans.len() > 1 || spans[0].ntok >= 2) {
+        if !strict_parity() && self.loop_kv.is_per_loop() && (spans.len() > 1 || spans[0].ntok >= 2) {
             let mut any_listed = false;
             // Rebase `slice0` into `0..8` when running `dual_early` spans (`slice0 >= ntok`)
             // so `vam.first_pos[8]` and `vam.tau[8]` stay strictly in-bounds for `T = 5..=8`.
