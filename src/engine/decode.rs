@@ -793,7 +793,7 @@ impl Engine {
                     self.bind_paged(e, seq, false, parity);
                     self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
-                    if !in_cd {
+                    if !in_cd && self.kv_writes[slot] {
                         self.fakequant_paged(e, seq, l.swa, slot, parity, pos, 1);
                     }
                 } else {
@@ -832,7 +832,7 @@ impl Engine {
                         self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
                     }
                     e.unbind(8);
-                    if !in_cd {
+                    if !in_cd && self.kv_writes[slot] {
                         self.fakequant_paged(e, seq, l.swa, slot, parity, pos, 1);
                     }
                 }

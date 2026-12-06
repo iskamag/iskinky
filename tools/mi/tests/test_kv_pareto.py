@@ -65,6 +65,12 @@ class TestKvPareto(unittest.TestCase):
             estimate_kld("kv4", "l02", "w1024", 0, False),
         )
 
+    def test_joint_subadditivity_table_loaded(self):
+        # Measured joint l02f|w128|all48_kv4 (0.0252) is strongly sub-additive vs marginal sum (>0.05)
+        k_joint = estimate_kld("all48_kv4", "l02f", "w128", 0, False)
+        self.assertLess(k_joint, 0.030)
+        self.assertGreater(k_joint, 0.015)
+
 
 if __name__ == "__main__":
     unittest.main()

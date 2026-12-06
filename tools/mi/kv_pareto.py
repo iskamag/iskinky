@@ -54,21 +54,61 @@ LOOP_KV_TABLE: dict[str, tuple[int, int, float, float, int, bool]] = {
 KV_MODES: dict[str, tuple[str, int, int, float, bool]] = {
     "fp16": ("--fp16-kv", 256, 256, 0.0000, True),
     "kv8":  ("--kv8",     128, 128, 0.0108, True),
-    "kv4":       ("--kv4",     128,  68, 0.0080, True),   # Lloyd-Max WHT-128 full + KV8 SWA
-    "all48_kv4": ("--kv4-all",  68,  68, 0.0140, True),   # Lloyd-Max WHT-128 on all 48 slots (full + SWA)
+    "kv4":        ("--kv4",              128,  68, 0.0089, True),   # Lloyd-Max WHT-128 full + KV8 SWA
+    "all48_kv4":  ("--kv4-all",           68,  68, 0.0144, True),   # Lloyd-Max WHT-128 on all 48 slots (full + SWA)
     # Atlas research modes (--include-atlas):
-    "all48_kv3":   ("--kv3-all [atlas]",     52, 52, 0.0237, False),
-    "full_k4v2":   ("--kv4-v2 [atlas]",      68, 52, 0.0182, False),  # avg(68,36)=52 B/row
+    "full4_swa3": ("--kv4-swa3 [atlas]",  52,  68, 0.0142, False),  # 4-bit full + 3-bit SWA (worst=0.082)
+    "all48_kv3":  ("--kv3-all [atlas]",   52,  52, 0.0277, False),
+    "full_k4v2":  ("--kv4-v2 [atlas]",    68,  52, 0.0182, False),  # avg(68,36)=52 B/row
 }
 
 # SWA window profiles: (avg_window_tokens, add_kld, shipped)
 SWA_PROFILES: dict[str, tuple[int, float, bool]] = {
-    "w1024": (1024, 0.0000, True),
-    # Atlas research modes (--include-atlas):
-    "taper_512_256_128": (320, 0.0085, False),  # Pre+P0=512, P1=256, P2+Tail=128
-    "w512":  (512, 0.0210, False),
-    "w256":  (256, 0.0243, False),
-    "w128":  (128, 0.0267, False),
+    "w1024":      (1024, 0.0000, True),
+    # Atlas research modes (--include-atlas; all W >= 128 per literature floor):
+    "taper_mild": (464,  0.0231, False),  # Pre=1024, P0/P1=512, P2=256, Tail=128
+    "taper_med":  (304,  0.0284, False),  # Pre/P0=512, P1=256, P2/Tail=128
+    "taper_grad": (253,  0.0345, False),  # per-layer depth-graded 512/256/128
+    "taper_agg":  (208,  0.0246, False),  # Pre=512, P0=256, P1/P2/Tail=128
+    "w512":       (512,  0.0210, False),
+    "w256":       (256,  0.0243, False),
+    "w128":       (128,  0.0267, False),
+}
+
+# Direct joint Loop-KV x SWA-Atlas x Quant measurements (64 real decode tokens, --loop-cd 0.35,
+# vs fp16 per_loop W=1024; median joint/additive ratio = 0.64x across 57 measured triples).
+JOINT_KLD_TABLE: dict[tuple[str, str, str], float] = {
+    # Key Pareto points from 1-load `INK_ATLAS_MODE=joint inkling kv-atlas`
+    ("per_loop", "w1024", "kv4"):        0.0089,
+    ("per_loop", "w1024", "all48_kv4"):  0.0144,
+    ("per_loop", "w1024", "full4_swa3"): 0.0142,
+    ("per_loop", "w1024", "all48_kv3"):  0.0277,
+    ("per_loop", "w256",  "all48_kv4"):  0.0175,
+    ("per_loop", "w128",  "all48_kv4"):  0.0307,
+    ("per_loop", "taper_mild", "all48_kv3"): 0.0238,
+    ("l02f", "w1024", "kv4"):            0.0226,
+    ("l02f", "w1024", "all48_kv4"):      0.0173,
+    ("l02f", "w1024", "full4_swa3"):     0.0314,
+    ("l02f", "w1024", "all48_kv3"):      0.0303,
+    ("l02f", "taper_med", "all48_kv4"):  0.0284,
+    ("l02f", "w128",  "all48_kv4"):      0.0252,
+    ("l02r", "w1024", "kv4"):            0.0380,
+    ("l02r", "w1024", "all48_kv4"):      0.0244,
+    ("l02r", "w1024", "full4_swa3"):     0.0237,
+    ("l02r", "w1024", "all48_kv3"):      0.0428,
+    ("l02r", "w512",  "all48_kv4"):      0.0298,
+    ("l02r", "w256",  "all48_kv4"):      0.0348,
+    ("l02r", "w128",  "all48_kv4"):      0.0419,
+    ("l02r", "taper_med", "all48_kv3"):  0.0486,
+    ("l02r", "taper_agg", "all48_kv3"):  0.0492,
+    ("no_swa", "w1024", "kv4"):          0.0445,
+    ("no_swa", "w1024", "all48_kv4"):    0.0228,
+    ("no_swa", "w1024", "full4_swa3"):   0.0310,
+    ("no_swa", "w1024", "all48_kv3"):    0.0431,
+    ("no_swa", "w512",  "all48_kv4"):    0.0280,
+    ("no_swa", "w256",  "all48_kv4"):    0.0341,
+    ("no_swa", "w128",  "all48_kv4"):    0.0486,
+    ("no_swa", "taper_grad", "all48_kv3"): 0.0389,
 }
 
 # Sparse full-attention top-k pages (only meaningful when ctx > 4096): (topk_pages, add_kld, kv_read_frac_at_16k)
@@ -145,24 +185,42 @@ def load_atlas_overrides(atlas_dir: Path | None) -> None:
         for w, key in [(512, "grp:all_swa(40):W512"), (256, "grp:all_swa(40):W256"), (128, "grp:all_swa(40):W128")]:
             if key in sm:
                 SWA_PROFILES[f"w{w}"] = (w, float(sm[key]), False)
+    j_path = atlas_dir / "kv_atlas_joint.json"
+    if j_path.is_file():
+        q_alias = {
+            "fp16": "fp16",
+            "full4_swa8": "kv4",
+            "all_kv4": "all48_kv4",
+            "full4_swa3": "full4_swa3",
+            "all_kv3": "all48_kv3",
+        }
+        for r in json.loads(j_path.read_text()).get("results", []):
+            lk = r.get("loop_kv")
+            sw = r.get("swa_profile")
+            qp = q_alias.get(r.get("quant_profile", ""))
+            if lk and sw and qp:
+                JOINT_KLD_TABLE[(lk, sw, qp)] = float(r["kld_ref_ours"])
 
 
 def estimate_kld(kv_mode: str, loop_kv: str, swa_profile: str, sparse_topk: int, prefill_fast: bool) -> float:
     """Combine empirical decode KLD components (using direct joint measurement when available)."""
-    _, _, _, kv_base_kld, _ = KV_MODES[kv_mode]
-    _, _, lkv_fp16, lkv_kv4, _, _ = LOOP_KV_TABLE[loop_kv]
-    if kv_mode == "fp16":
-        kld = lkv_fp16
-    elif kv_mode == "kv4":
-        kld = lkv_kv4
-    else:
-        # Sub-additive quadrature + linear blend for unmeasured joint pairs (conservative upper bound)
-        kld = kv_base_kld + lkv_fp16
-    _, swa_add, _ = SWA_PROFILES[swa_profile]
-    # Sparse top-k delta
     sp_add = next(a for k, a, _ in SPARSE_OPTIONS if k == sparse_topk)
     pf_add = 0.0065 if prefill_fast else 0.0
-    return kld + swa_add + sp_add + pf_add
+    if (loop_kv, swa_profile, kv_mode) in JOINT_KLD_TABLE:
+        return JOINT_KLD_TABLE[(loop_kv, swa_profile, kv_mode)] + sp_add + pf_add
+    _, _, _, kv_base_kld, _ = KV_MODES[kv_mode]
+    _, _, lkv_fp16, lkv_kv4, _, _ = LOOP_KV_TABLE[loop_kv]
+    _, swa_add, _ = SWA_PROFILES[swa_profile]
+    if kv_mode == "fp16":
+        base = lkv_fp16 + swa_add
+    elif kv_mode == "kv4":
+        base = lkv_kv4 + (0.64 * swa_add if swa_add > 0.0 else 0.0)
+    else:
+        # Calibrated sub-additivity (median joint/additive = 0.64x across 57 measured triples)
+        active = sum(1 for x in (kv_base_kld, lkv_fp16, swa_add) if x > 0.0)
+        raw = kv_base_kld + lkv_fp16 + swa_add
+        base = 0.68 * raw if active >= 2 else raw
+    return base + sp_add + pf_add
 
 
 def enumerate_candidates(
