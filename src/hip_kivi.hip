@@ -1052,8 +1052,11 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
         if (page_p0 < tail_pos0) {
             // ---- FAST PATH: sealed PF-KIVI64 / LS-KIVI72 page (ZERO LUT, ZERO per-token scale!) ----
             const uint pid = ptab[pg_index(page, pa.pt_wrap)];
-            const uchar * kh = kivi_half_cptr(KV, pa.n_pages, pid, pa.slot, 0u, g, kivi_bits);
-            const uchar * vh = kivi_half_cptr(KV, pa.n_pages, pid, pa.slot, 1u, g, kivi_bits);
+            const uchar * rbuf;
+            uint rnp, rpid;
+            hot_resolve(pa_hot_desc(pa), pa.slot, pid, KV, pa.n_pages, rbuf, rnp, rpid);
+            const uchar * kh = kivi_half_cptr(rbuf, rnp, rpid, pa.slot, 0u, g, kivi_bits);
+            const uchar * vh = kivi_half_cptr(rbuf, rnp, rpid, pa.slot, 1u, g, kivi_bits);
 
             // Step 1 (once per 32-token page): load K FP8 header -> pre-scaled Q*s_k & kbias[3]
             const float kz = KIVI_E3M4_LUT[kh[tid]];

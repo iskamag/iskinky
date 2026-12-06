@@ -556,3 +556,150 @@ fn kivi_inplace_quest_and_kv_host_e2e() {
     assert!(m_host < 0.08, "kv-host KIVI Quest mean KLD too high: {m_host}");
     assert!(m_pair < 0.02, "in-place vs host-quest diverged too much: {m_pair}");
 }
+
+/// 4. GPU-resident VRAM hot-page cache + async dual-topK prefetch (`--kv-host --sparse-topk --sparse-prefetch-k`):
+///    - Bit-identical (`0e0`) across all decode steps vs `--kv-host-cache-pages 0` (no hot cache) for:
+///      (a) `--kivi64 --kv-host --sparse-topk 6` (on-demand hot-page caching)
+///      (b) `--kivi64 --kv-host --sparse-topk 6 --sparse-prefetch-k 14` (async dual-topK prefetch on `pf_stream`)
+///      (c) Stream reset + different prompt reusing physical pids (proves `k_hot_cache_inval` leaves 0 stale lines)
+///      (d) `--kv4 --kv-host --sparse-topk 6 --sparse-prefetch-k 14` (format-agnostic hot-cache on WHT-KV4)
+///    - Verifies high VRAM cache hit rate and real dual-topK prefetch activity (`pf_queued > 0`, fewer active misses).
+#[test]
+#[ignore]
+fn kv_host_hot_cache_and_dual_topk_e2e() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = 1280;
+    let prompt_len = 1024;
+    let steps = 12;
+    let steps2 = 6;
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    let run_seq = |eng: &Engine, toks: &[u32], teacher: Option<&[u32]>, n: usize| -> (Vec<Vec<f32>>, Vec<u32>) {
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(eng, &tk);
+        let mut gen = vec![sess.prefill(toks)];
+        let mut lgs = Vec::with_capacity(n);
+        let mut pos = toks.len();
+        for s in 0..n {
+            let tok = teacher.map_or(*gen.last().unwrap(), |t| t[s]);
+            eng.set_tokens(pos, &[tok]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            lgs.push(eng.logits().to_vec());
+            gen.push(eng.token_at(pos + 1));
+            pos += 1;
+        }
+        (lgs, gen)
+    };
+
+    // (a) Baseline: --kivi64 --kv-host --sparse-topk 6 with hot-cache OFF (`Some(0)`), plus a 2nd reset prompt
+    let (toks1, toks2, gen1, gen2, base_lgs1, base_lgs2) = {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            sparse: SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
+            kv_host: true,
+            kv_host_cache_pages: Some(0),
+            streams: 1,
+            ..Default::default()
+        });
+        assert_eq!(eng.hot_cache_bytes(), 0);
+        let t1 = prompt_tokens(&eng, prompt_len);
+        // Second distinct prompt (reversed middle slice) that recycles the exact same physical pids after reset!
+        let mut t2 = t1.clone();
+        t2[16..prompt_len - 16].reverse();
+        let (l1, g1) = run_seq(&eng, &t1, None, steps);
+        eng.reset();
+        let (l2, g2) = run_seq(&eng, &t2, None, steps2);
+        (t1, t2, g1, g2, l1, l2)
+    };
+
+    // (b) On-demand VRAM hot-cache (`prefetch_k = 0`, `cap = 32` lines/slot)
+    let misses_ondemand = {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            sparse: SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
+            kv_host: true,
+            kv_host_cache_pages: Some(32),
+            streams: 1,
+            ..Default::default()
+        });
+        assert!(eng.hot_cache_bytes() > 0 && eng.hot_cache_cap_pages() == 32);
+        let (l1, _) = run_seq(&eng, &toks1, Some(&gen1[..steps]), steps);
+        for s in 0..steps {
+            let d = base_lgs1[s].iter().zip(&l1[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kivi64 hot-cache on-demand step {s} diverged: {d:e}");
+        }
+        let (hits, misses, pf) = eng.hot_cache_stats();
+        let hit_pct = 100.0 * hits as f64 / (hits + misses).max(1) as f64;
+        eprintln!("[kv-host hot-cache kivi64 on-demand] 0e0 BIT-EXACT | {hits}/{} ({hit_pct:.1}% hit, {misses} miss, {pf} pf)", hits + misses);
+        assert!(hits > 0 && hit_pct > 60.0, "expected >60% hot-cache hit rate, got {hit_pct:.1}%");
+        assert_eq!(pf, 0, "prefetch_k=0 must not queue dual-topK prefetches");
+        // Reset + distinct prompt recycling the same physical pids -> must remain 0e0 bit-exact!
+        eng.reset();
+        let (l2, _) = run_seq(&eng, &toks2, Some(&gen2[..steps2]), steps2);
+        for s in 0..steps2 {
+            let d = base_lgs2[s].iter().zip(&l2[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kivi64 hot-cache post-reset pid-reuse step {s} diverged (stale line!): {d:e}");
+        }
+        misses
+    };
+
+    // (c) Async dual-topK prefetch (`prefetch_k = 14` on non-blocking `pf_stream`, `cap = 32`)
+    {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            sparse: SparseCfg { top_k: 6, prefetch_k: 14, sink_pages: 1, recent_pages: 4 },
+            kv_host: true,
+            kv_host_cache_pages: Some(32),
+            streams: 1,
+            ..Default::default()
+        });
+        let (l1, _) = run_seq(&eng, &toks1, Some(&gen1[..steps]), steps);
+        for s in 0..steps {
+            let d = base_lgs1[s].iter().zip(&l1[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kivi64 hot-cache dual-topK step {s} diverged: {d:e}");
+        }
+        let (hits, misses, pf) = eng.hot_cache_stats();
+        let hit_pct = 100.0 * hits as f64 / (hits + misses).max(1) as f64;
+        eprintln!("[kv-host hot-cache kivi64 dual-topK(14)] 0e0 BIT-EXACT | {hits}/{} ({hit_pct:.1}% hit, {misses} miss vs {misses_ondemand} on-demand, {pf} async pf)", hits + misses);
+        assert!(pf > 0, "dual-topK prefetch_k=14 must queue async Host->VRAM prefetches");
+        assert!(misses <= misses_ondemand, "dual-topK prefetch should not increase active misses ({misses} > {misses_ondemand})");
+        eng.reset();
+        let (l2, _) = run_seq(&eng, &toks2, Some(&gen2[..steps2]), steps2);
+        for s in 0..steps2 {
+            let d = base_lgs2[s].iter().zip(&l2[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kivi64 dual-topK post-reset pid-reuse step {s} diverged: {d:e}");
+        }
+    }
+
+    // (d) Format-agnostic check: WHT-KV4 (`--kv4 --kv-host --sparse-topk 6 --sparse-prefetch-k 14`) 0e0 vs hot-cache OFF
+    {
+        let eng0 = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx, kv4: true,
+            sparse: SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
+            kv_host: true, kv_host_cache_pages: Some(0), streams: 1, ..Default::default()
+        });
+        let (kv4_base, kv4_gen) = run_seq(&eng0, &toks1, None, 6);
+        drop(eng0);
+
+        let eng1 = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx, kv4: true,
+            sparse: SparseCfg { top_k: 6, prefetch_k: 14, sink_pages: 1, recent_pages: 4 },
+            kv_host: true, kv_host_cache_pages: Some(32), streams: 1, ..Default::default()
+        });
+        let (kv4_hot, _) = run_seq(&eng1, &toks1, Some(&kv4_gen[..6]), 6);
+        for s in 0..6 {
+            let d = kv4_base[s].iter().zip(&kv4_hot[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kv4 hot-cache dual-topK step {s} diverged: {d:e}");
+        }
+        let (hits, misses, pf) = eng1.hot_cache_stats();
+        eprintln!("[kv-host hot-cache kv4 dual-topK(14)] 0e0 BIT-EXACT | {hits}/{} hit, {misses} miss, {pf} async pf", hits + misses);
+        assert!(hits > 0 && pf > 0);
+    }
+}

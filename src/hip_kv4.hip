@@ -608,7 +608,10 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
                 kv4_dot_k32((const uint *) kr, ksc, pp, qs4, acc);
             } else {
                 const uint pid = ptab[pg_index(page, pa.pt_wrap)];
-                const uchar * kb = kv4_blk_cptr(KV4, pa.n_pages, pid, pa.slot, 0u, g);
+                const uchar * rbuf;
+                uint rnp, rpid;
+                hot_resolve(pa_hot_desc(pa), pa.slot, pid, KV4, pa.n_pages, rbuf, rnp, rpid);
+                const uchar * kb = kv4_blk_cptr(rbuf, rnp, rpid, pa.slot, 0u, g);
                 const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
                 kv4_dot_k32((const uint *) (kb + off * 64u), ksc, pp, qs4, acc);
             }
@@ -653,7 +656,10 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
                 v = kv4_load_v4((const uint *) vr, vsc, lane);
             } else {
                 const uint pid = ptab[pg_index(pq_page, pa.pt_wrap)];
-                const uchar * vb = kv4_blk_cptr(KV4, pa.n_pages, pid, pa.slot, 1u, g);
+                const uchar * rbuf;
+                uint rnp, rpid;
+                hot_resolve(pa_hot_desc(pa), pa.slot, pid, KV4, pa.n_pages, rbuf, rnp, rpid);
+                const uchar * vb = kv4_blk_cptr(rbuf, rnp, rpid, pa.slot, 1u, g);
                 const float vsc = ((const float *) (vb + KV4_BLK_WORDS_B))[pq_off];
                 v = kv4_load_v4((const uint *) (vb + pq_off * 64u), vsc, lane);
             }
@@ -911,20 +917,23 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
 }
 
 struct QuestSelectArgs {
-    uint n_mapped, n_sinks, n_cand, top_k, sel_off, pad0, pad1, pad2;
+    uint n_mapped, n_sinks, n_cand, top_k, sel_off, prefetch_k, pf_off, pad2;
 };
 
-// Zero-sync GPU top-K page selector after `k_score_pages_quest` (bit-identical tie-breaking to CPU
-// `sparse::select_mapped_dual`, sorted ascending output). Supports `n_cand <= 4096` (up to 128K ctx).
+// Zero-sync GPU top-K (and optional dual-topK prefetch) page selector after `k_score_pages_quest` /
+// `k_score_pages_kivi` (bit-identical tie-breaking to CPU `sparse::select_mapped_dual`, sorted ascending).
+// Supports `n_cand <= 4096` (up to 128K ctx).
 // Hole-free: slot 10 (`MAPPED[0..n_mapped)`) holds the ascending mapped logical pages partitioned as
 // `[sinks (0..n_sinks) | cands (n_sinks..n_sinks+n_cand) | recent (n_sinks+n_cand..n_mapped)]`.
-// Slot 5 = QuestSelectArgs, Slot 8 = SCORES[n_cand * NKV], Slot 9 = SEL (u32 array), Slot 10 = MAPPED.
+// When `prefetch_k > top_k`, writes `[count, pf_page_0, ...]` into `SEL_BASE + pf_off` (`top_k..prefetch_k`).
+// Slot 5 = QuestSelectArgs, Slot 8 = SCORES[n_cand * NKV], Slot 9 = SEL_BASE (u32 array), Slot 10 = MAPPED.
 // Grid = (1, 1, 1), block = 256.
 extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                      void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
     const QuestSelectArgs & a = *(const QuestSelectArgs *) __b5;
     const float * SCORES = (const float *) __b8;
-    uint * SEL = (uint *) __b9 + a.sel_off;
+    uint * SEL_BASE = (uint *) __b9;
+    uint * SEL = SEL_BASE + a.sel_off;
     const uint * MAPPED = (const uint *) __b10;
     const uint tid = threadIdx.x;
     const uint sg = tid >> 5, lane = tid & 31u;
@@ -946,7 +955,8 @@ extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, v
     threadgroup_barrier(0);
 
     const uint k_pick = min(a.top_k, nc);
-    for (uint k = 0u; k < k_pick; k++) {
+    const uint k_wide = (a.prefetch_k > a.top_k) ? min(a.prefetch_k, nc) : k_pick;
+    for (uint k = 0u; k < k_wide; k++) {
         float bv = -INFINITY;
         uint bi = 0xFFFFFFFFu;
         for (uint ci = tid; ci < nc; ci += 256u) {
@@ -982,7 +992,7 @@ extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, v
                 }
             }
             if (gi < nc) {
-                picked[gi] = 1u;
+                picked[gi] = (k < k_pick) ? 1u : 2u;
                 sc[gi] = -INFINITY;
             }
         }
@@ -993,9 +1003,17 @@ extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, v
         uint out = 0u;
         for (uint i = 0u; i < a.n_sinks; i++) SEL[out++] = MAPPED[i];
         for (uint ci = 0u; ci < nc; ci++) {
-            if (picked[ci]) SEL[out++] = MAPPED[a.n_sinks + ci];
+            if (picked[ci] == 1u) SEL[out++] = MAPPED[a.n_sinks + ci];
         }
         for (uint i = a.n_sinks + a.n_cand; i < a.n_mapped; i++) SEL[out++] = MAPPED[i];
+        if (a.prefetch_k > a.top_k) {
+            uint * PF = SEL_BASE + a.pf_off;
+            uint pcnt = 0u;
+            for (uint ci = 0u; ci < nc; ci++) {
+                if (picked[ci] == 2u) PF[1u + pcnt++] = MAPPED[a.n_sinks + ci];
+            }
+            PF[0] = pcnt;
+        }
     }
 }
 

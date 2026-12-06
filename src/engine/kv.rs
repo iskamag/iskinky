@@ -210,8 +210,13 @@ impl Engine {
     }
 
 
-    /// u32s between the page-set lists of `page_sets`: one stream's logical pages
-    pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) }
+    /// `page_sets` slot holding dual-topK prefetch pages (`[count, pf_page_0, ...]`) for `seq`.
+    pub(super) fn pf_list_slot(&self, seq: usize) -> usize {
+        page_set_slots(self.streams) + super::verify::page_set_slots() + seq
+    }
+
+    /// u32s between the page-set lists of `page_sets`: one stream's logical pages (+1 header word for prefetch lists)
+    pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) + 1 }
 
     /// Whether the stream maps every page of `seq`'s `kind` range `lo ..= hi` (the identity page set).
     pub(super) fn maps_range(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> bool {
@@ -2081,14 +2086,16 @@ impl Engine {
             self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
         }
         let sel_off = (list_slot * self.list_stride()) as u32;
+        let emit_pf = st.hot_cache.is_some() && st.cfg.prefetch_k > st.cfg.top_k;
+        let pf_off = if emit_pf { (self.pf_list_slot(seq) * self.list_stride()) as u32 } else { 0 };
         let sa = QuestSelectArgs {
             n_mapped: n_mapped as u32,
             n_sinks: n_sinks as u32,
             n_cand: n_cand as u32,
             top_k: k_pick as u32,
             sel_off,
-            pad0: 0,
-            pad1: 0,
+            prefetch_k: if emit_pf { st.cfg.prefetch_k.min(n_cand) as u32 } else { 0 },
+            pf_off,
             pad2: 0,
         };
         e.buf(&st.scores_buf, 0, 8);
@@ -2099,6 +2106,143 @@ impl Engine {
         e.unbind(9);
         e.unbind(10);
         (sel_off, n_sinks + k_pick + recent.len())
+    }
+
+    /// Device pointer `(lo, hi)` of `HotCacheDesc` for `PagedAttnArgs` (`(0, 0)` when hot cache is inactive).
+    pub(super) fn hot_cache_desc_ptr(&self) -> (u32, u32) {
+        let sref = self.sparse.borrow();
+        let Some(hc) = sref.as_ref().and_then(|s| s.hot_cache.as_ref()) else { return (0, 0); };
+        let p = hc.desc_buf.dev_ptr() as u64;
+        (p as u32, (p >> 32) as u32)
+    }
+
+    /// Flush any recycled/mutated full-attention physical page IDs out of the VRAM hot-page cache.
+    /// Waits on any in-flight async `pf_stream` prefetches via GPU events before invalidating (zero CPU sync).
+    fn hot_cache_flush_inval(&self) {
+        let (clear_all, pids) = {
+            let mut pg = self.paged.borrow_mut();
+            let Some(p) = pg.as_mut() else { return };
+            if !p.full.pages.has_pending_inval() { return; }
+            p.full.pages.take_inval()
+        };
+        let sref = self.sparse.borrow();
+        let Some(hc) = sref.as_ref().and_then(|s| s.hot_cache.as_ref()) else { return };
+        let sub = self.gpu.sub_enc();
+        for s in 0..hc.n_slots {
+            if hc.pf_inflight[s].get() {
+                sub.wait_event(&hc.ev_pf_done[s]);
+                hc.pf_inflight[s].set(false);
+            }
+        }
+        sub.buf(&hc.desc_buf, 0, 0);
+        let dummy = [0u32];
+        let slice = if clear_all || pids.is_empty() { &dummy[..] } else { &pids[..] };
+        sub.bytes_slice(slice, 1);
+        let ia = HotInvalArgs {
+            clear_all: clear_all as u32,
+            n_pids: if clear_all { 0 } else { pids.len() as u32 },
+            pad0: 0,
+            pad1: 0,
+        };
+        sub.bytes(&ia, 2);
+        sub.pso(&self.gpu.pso("k_hot_cache_inval"));
+        sub.dispatch((hc.n_slots, 1, 1), 256);
+        sub.end();
+    }
+
+    /// Zero-sync GPU hot-page cache plan + active-miss Host->VRAM fill + async dual-topK prefetch
+    /// on the non-blocking `pf_stream` for full-attention slot `slot_i` across `reqs` (`1..=8` streams).
+    pub(super) fn hot_cache_sync_and_prefetch(&self, slot_i: usize, reqs: &[HotReq]) {
+        if reqs.is_empty() { return; }
+        {
+            let sref = self.sparse.borrow();
+            if sref.as_ref().and_then(|s| s.hot_cache.as_ref()).is_none() { return; }
+        }
+        self.hot_cache_flush_inval();
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().unwrap();
+        let hc = st.hot_cache.as_ref().unwrap();
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("hot_cache without paged pool");
+        let (pt_base, pt_stride) = p.pt_stripe(1);
+        let max_act_miss = reqs.iter().map(|r| r.n_sel).sum::<usize>().min(hc.cap_pages).min(256);
+        let pf_extra = st.cfg.prefetch_k.saturating_sub(st.cfg.top_k);
+        let has_pf = pf_extra > 0;
+        let max_pf_miss = if has_pf { (reqs.len() * pf_extra).min(hc.cap_pages).min(128) } else { 0 };
+
+        let mut pa = HotPlanArgs {
+            slot: slot_i as u32,
+            n_reqs: reqs.len() as u32,
+            max_act_miss: max_act_miss as u32,
+            max_pf_miss: max_pf_miss as u32,
+            pt_base,
+            pt_stride,
+            has_pf: has_pf as u32,
+            pad0: 0,
+            ..Default::default()
+        };
+        for (i, r) in reqs.iter().enumerate() {
+            pa.seq[i] = r.seq as u32;
+            pa.sel_off[i] = r.sel_off;
+            pa.n_sel[i] = r.n_sel as u32;
+            pa.sealed_lim[i] = r.sealed_lim as u32;
+            pa.pf_off[i] = r.pf_off;
+            pa.par[i] = r.par as u32;
+        }
+
+        let sub = self.gpu.sub_enc();
+        // Wait for any previous step's async prefetch on this slot before reading/mutating its metadata.
+        if hc.pf_inflight[slot_i].get() {
+            sub.wait_event(&hc.ev_pf_done[slot_i]);
+            hc.pf_inflight[slot_i].set(false);
+        }
+        // 1. Plan active promotions + dual-topK prefetch victims (1 block of 256 threads, zero CPU sync).
+        sub.buf(&hc.desc_buf, 0, 0);
+        sub.buf(&hc.miss_act, 0, 1);
+        sub.buf(&hc.miss_pf[slot_i], 0, 2);
+        sub.buf(&p.tables[0], 0, 3);
+        sub.buf(&p.tables[1], 0, 4);
+        sub.buf(self.page_sets.as_ref().expect("hot_cache without page sets"), 0, 5);
+        sub.bytes(&pa, 6);
+        sub.pso(&self.gpu.pso("k_hot_cache_plan"));
+        sub.dispatch((1, 1, 1), 256);
+
+        // 2. Synchronously fill only the active misses on `main_stream` at full PCIe bandwidth before attention runs.
+        if max_act_miss > 0 {
+            sub.unbind(4);
+            sub.unbind(5);
+            sub.unbind(6);
+            sub.buf(&p.full.buf, 0, 0);
+            sub.buf(&hc.desc_buf, 0, 1);
+            sub.buf(&hc.miss_act, 0, 2);
+            let fa = HotFillArgs { slot: slot_i as u32, publish_map: 0, max_items: max_act_miss as u32, pad0: 0 };
+            sub.bytes(&fa, 3);
+            sub.pso(&self.gpu.pso("k_hot_cache_fill"));
+            sub.dispatch((max_act_miss, 1, 1), 256);
+        }
+
+        // 3. Signal `pf_stream` right after active fills so dual-topK Host->VRAM prefetch overlaps
+        //    with BOTH this layer's attention AND the next 5 SWA + MoE layers with zero PCIe contention!
+        if has_pf && max_pf_miss > 0 {
+            sub.record_event(&hc.ev_plan_done[slot_i]);
+        }
+        sub.end();
+
+        // 4. Launch async dual-topK prefetch on non-blocking `pf_stream` (publishes `pid_to_line` after copy).
+        if has_pf && max_pf_miss > 0 {
+            let pf = self.gpu.pf_enc();
+            pf.wait_event(&hc.ev_plan_done[slot_i]);
+            pf.buf(&p.full.buf, 0, 0);
+            pf.buf(&hc.desc_buf, 0, 1);
+            pf.buf(&hc.miss_pf[slot_i], 0, 2);
+            let fa = HotFillArgs { slot: slot_i as u32, publish_map: 1, max_items: max_pf_miss as u32, pad0: 0 };
+            pf.bytes(&fa, 3);
+            pf.pso(&self.gpu.pso("k_hot_cache_fill"));
+            pf.dispatch((max_pf_miss, 1, 1), 256);
+            pf.record_event(&hc.ev_pf_done[slot_i]);
+            pf.end();
+            hc.pf_inflight[slot_i].set(true);
+        }
     }
 
     /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` for `--kv-disk` fallback).
