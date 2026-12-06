@@ -129,6 +129,7 @@ pub struct HttpShared {
     pub(super) kv4: bool,
     pub(super) kv4_swa: bool,
     pub(super) kv_fmt: &'static str,
+    pub(super) kv_host: bool,
     pub(super) swa_window: usize,
     pub(super) loop_cd: f32,
 }

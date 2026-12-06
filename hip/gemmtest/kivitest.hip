@@ -33,6 +33,11 @@ static void launch(hipFunction_t f, uint gx, uint gy, uint gz, uint bx, void * b
                       &bufs[5], &bufs[6], &bufs[7], &bufs[8], &bufs[9] };
     CK(hipModuleLaunchKernel(f, gx, gy, gz, bx, 1, 1, 0, nullptr, kp, nullptr));
 }
+static void launch11(hipFunction_t f, uint gx, uint gy, uint gz, uint bx, void * bufs[11]) {
+    void * kp[11] = { &bufs[0], &bufs[1], &bufs[2], &bufs[3], &bufs[4],
+                      &bufs[5], &bufs[6], &bufs[7], &bufs[8], &bufs[9], &bufs[10] };
+    CK(hipModuleLaunchKernel(f, gx, gy, gz, bx, 1, 1, 0, nullptr, kp, nullptr));
+}
 static bool report(const char * what, bool ok, float detail = 0.0f) {
     printf("  %-58s %s (err=%.3g)\n", what, ok ? "ok" : "FAIL", detail);
     return ok;
@@ -469,9 +474,49 @@ static bool test_prefill_and_utils() {
     }
     bool ok3 = report("k_summarize_full_kivi upper/lower bounds sound", q_viol == 0.0f, q_viol);
 
+    // Check zero-VRAM in-place k_score_pages_kivi directly against FP32 reference over K's FP8 header
+    uint h_pids[2] = { h_pt[0], h_pt[1] };
+    void * d_pids = dev_alloc(sizeof(h_pids)); CK(hipMemcpy(d_pids, h_pids, sizeof(h_pids), hipMemcpyHostToDevice));
+    void * d_scores = dev_alloc(2 * NKV * sizeof(float));
+    KiviQuestScoreArgs kqsa = { slot, n_slots, 2u, q_off, (uint) (qcw * 4), n_pages, kivi_bits, 1.0f };
+    void * d_kqsa = dev_alloc(sizeof(kqsa)); CK(hipMemcpy(d_kqsa, &kqsa, sizeof(kqsa), hipMemcpyHostToDevice));
+    void * kqargs[11] = {nullptr, d_pb, d_a, nullptr, nullptr, d_kqsa, nullptr, nullptr, d_kv, d_scores, d_pids};
+    launch11(fn((const void *) k_score_pages_kivi), 1, NKV, 1, 128, kqargs);
+    CK(hipDeviceSynchronize());
+    float h_scores[2 * NKV];
+    CK(hipMemcpy(h_scores, d_scores, sizeof(h_scores), hipMemcpyDeviceToHost));
+    float sc_err = 0.0f;
+    for (uint ci = 0; ci < 2; ci++) {
+        uint pid = h_pids[ci];
+        for (uint g = 0; g < NKV; g++) {
+            const uchar * kh = &h_kv[(((size_t) slot * n_pages + pid) * NKV + g) * hb + kivi_half_sub_off(0u, kivi_bits)];
+            float best = -1e30f;
+            for (int h = 0; h < 3; h++) {
+                uint H = g * 3 + h;
+                double q2 = 0.0;
+                float qv[HD];
+                for (int d = 0; d < HD; d++) {
+                    qv[d] = A[q_off + H * HD + d] * PB[qcw + H * HD + d];
+                    q2 += (double) qv[d] * qv[d];
+                }
+                float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf((float) q2) + 1e-6f))) * 0.08838834764831845f;
+                double acc = 0.0;
+                for (int d = 0; d < HD; d++) {
+                    float qd = qv[d] * f;
+                    float z = h_dec_e3m4(kh[d]), r = h_dec_ufp8(kh[HD + d]);
+                    acc += fmaxf(qd * z, qd * (z + r));
+                }
+                if ((float) acc > best) best = (float) acc;
+            }
+            sc_err = fmaxf(sc_err, fabsf(h_scores[ci * NKV + g] - best));
+        }
+    }
+    bool ok4 = report("k_score_pages_kivi in-place FP8 header exact", sc_err < 1e-5f, sc_err);
+
     CK(hipFree(d_kv)); CK(hipFree(d_pt)); CK(hipFree(d_pb)); CK(hipFree(d_a)); CK(hipFree(d_cs));
     CK(hipFree(d_tmp)); CK(hipFree(d_kp)); CK(hipFree(d_sp)); CK(hipFree(d_ba)); CK(hipFree(d_sum)); CK(hipFree(d_qsa));
-    return ok1 && ok2 && ok3;
+    CK(hipFree(d_pids)); CK(hipFree(d_scores)); CK(hipFree(d_kqsa));
+    return ok1 && ok2 && ok3 && ok4;
 }
 
 int main() {
