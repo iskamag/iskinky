@@ -5,13 +5,15 @@ mount/lease API; `src/kv_native.rs` the request plan. Serving, `.ikv` and the sw
 say what is implemented; §12 lists what is not. Readers: `Engine::page_set` (§4.1) → prefill tile
 `k_attn_b_tile_t` → single decode `k_attn_paged[_kv4]_d` / `..._sparse_d`.
 
-Direction. A request is a placement of written tokens and mapped pages, never a message history.
-`POST /v1/kv/serve` takes `steps` (`write` or `map`) and returns token IDs; text endpoints render
-into the same plan and are adapters, not the source of identity. Publishing accepts `tokens` as
-well as `text` (§12). In-process identity is the live page set — two runs that write the same tokens
-into different pages are different entries, which is a dedup false negative, never an aliasing bug.
-Persisted cartridges bind a model/configuration fingerprint. Residency and TTL are properties of one
-entry with one refcount; a mismatch verifies or refuses.
+Direction. A request is a placement of written tokens, pad runs, and mapped pages, never a message
+history. `POST /v1/kv/serve` takes `steps` (`write`, `pad`, or `map`), optional stop policy (`eos`,
+`stop_tokens`), and optional `publish_output`, and returns token IDs, `finish_reason`, action metrics,
+and (when requested) a reusable `span_id`; text endpoints render into the same plan and are adapters,
+not the source of identity. Publishing accepts `tokens` as well as `text`. In-process identity is the
+live page set — two runs that write the same tokens into different pages are different entries, which
+is a dedup false negative, never an aliasing bug. Persisted cartridges bind a model/configuration
+fingerprint. Residency (VRAM, Host RAM, or `.ikv` on disk) and TTL are properties of one entry with
+one refcount; a mismatch verifies or refuses.
 
 The shared pool is the expert store. Attention over it is mixture-of-experts over memory: page
 summaries are router logits, top-K is the gate, the listed page set is the dispatch, attention is the
@@ -56,28 +58,30 @@ the same live pages, so the id is a handle and the pages are the identity.
   slices snap inward, seam only for the tail slice, replay bounded by `nope_replay_start`. It does
   not persist `first_logits`, so a plan that ends on a cartridge mount has nothing to sample.
 
-A **request plan** tiles `[0, len)` with `Write(tokens) | Map{span, from_page, pages}`: `Write` is
-computed by this request, `Map` is a refcount plus a table write. A plan starts a stream; it does not
-edit one. A live stream's table may not map every page (after `forget`); that is the table's property,
-and the reader is handed the mapped pages (§4.1).
+A **request plan** tiles `[0, len)` with `Write(tokens) | Pad(n) | Map{span, from_page, pages}`:
+`Write` and `Pad` are computed by this request, `Map` is a refcount plus a table write. A plan starts
+a stream; it does not edit one. A live stream's table may not map every page (after `forget`); that is
+the table's property, and the reader is handed the mapped pages (§4.1).
 
 **Padding.** A mount starts page-aligned; a position that is not one gets ≤ `KV_BLK - 1` pad tokens
-(`tokenizer.ggml.padding_token_id`) per edit. A pad is a `Write`: attended like any other token,
-reported as `padded_tokens`. Checked once at load; there is no fallback.
+(`tokenizer.ggml.padding_token_id`) via `Step::Pad(n)` / `Placement::pad_to_page()`. A pad is attended
+like any other token and reported separately as `padded_tokens` alongside `prefilled_tokens` and
+`mounted_pages`. `padding_token_id` is validated once at `Engine::load` time; there is no fallback.
 
 ## 3. Operations
 
 ```
 Placement::append(tokens)                  -> plan'                                [implemented]
-Placement::map(span, from_page, pages, n)  -> plan' (page-aligned end)               [implemented]
-resolve(plan)                              -> mounts, written runs                  [implemented]
-publish(producer, range)                   -> span {tokens, pages, seam, logits}    [implemented]
+Placement::pad(n) / pad_to_page()          -> plan' (page-aligned pad run)         [implemented]
+Placement::map(span, from_page, pages, n)  -> plan' (page-aligned end)             [implemented]
+resolve_with_pad(plan, pad_tok)            -> mounts, written runs, padded_tokens  [implemented]
+publish(producer, range)                   -> span {tokens, pages, seam, logits}   [implemented]
 map(stream, span, at[, from_page, pages])  -> table write + refcount, no alloc; a
-                                             range short of the tail also replays
-                                             its last ≤ EXT tokens (§4)              [implemented]
-serve(plan, max_new)                       -> mount + fill gaps + decode            [implemented]
-POST /v1/kv/serve                          -> the same plan, token IDs out           [implemented]
-forget(stream, at, remove)                 -> unmap whole pages, length unchanged   [implemented]
+                                              range short of the tail also replays
+                                              its last ≤ EXT tokens (§4)           [implemented]
+kv_serve / kv_serve_ex(plan, opts)         -> ActiveSeq chunked prefill + decode   [implemented]
+POST /v1/kv/serve                          -> the same plan, token IDs + span_id   [implemented]
+forget(stream, at, remove)                 -> unmap whole pages, length unchanged  [implemented]
 ```
 
 `serve` finishes a plan that ends on a mount by sampling that mount's `first_logits`.
@@ -141,15 +145,18 @@ Listed       an ascending list of the pages that exist  (--sparse-topk, or a ran
   1 full attention. `force` also lists a fully mapped **full-attention** range (`INK_PF_LISTED`, a
   differential): that list only grows at the end, so forcing it is safe across in-flight chunks; the
   sliding-window tile's listed read is covered by the harness instead.
-  A Quest selection is the other builder and only runs over a context that holds every page it
-  indexes: its sink and recent pages are emitted by logical index, not filtered through the table.
+  A Quest selection is the other builder and composes cleanly with `forget`: the host supplies dense
+  mapped candidate keys and an ascending mapped-page list (`[sinks | cands | recent]`), so the Quest
+  scorer and selector never index an unmapped page and carry no hole checks.
 - Wired: the **prefill tile** (`k_attn_b_tile_t<QT, TH, RS, LISTED>`; `RS` = dense rings / fp16-KV8
   pool / WHT-KV4 pool, the same arithmetic, bit-identical on the same rows), the **single decode**
   (`k_attn_paged[_kv4]_d` contiguous, `..._sparse_d` listed), the **batched decode**
-  (`k_attn_paged[_kv4]_b` contiguous, `..._listed_b` listed: one dispatch per kind over the readers
-  that chose it) and **verify** (`k_attn_verify[_kv4]_gqa_multi` takes a set per span, or the batch
-  kernel when it is the decode-identical geometry). The `--loop-cd` contrast runs the single decode
-  inside the prefill's command buffer, so prefill and decode lists use different slots.
+  (`k_attn_paged[_kv4]_b` contiguous, `..._listed_b` listed, plus `k_attn_paged[_kv4]_shared_b` +
+  `k_attn_shared_combine_b` for full-attention shared-PID multi-query reads — SWA stays private local
+  working memory and is never scraped for sharing), and **verify** (`k_attn_verify[_kv4]_gqa_multi`
+  takes a set per span, or the batch kernel when it is the decode-identical geometry). The `--loop-cd`
+  contrast runs the single decode inside the prefill's command buffer, so prefill and decode lists use
+  different slots.
 - Slots: prefill `2 * seq + kind`, decode `2 * streams + 2 * seq + kind`, then one per verify span
   (the real and the dual-tail early rows are separate host writes, so separate regions).
 
@@ -226,11 +233,11 @@ that wrote it. The table is keyed by the page's stable identity: **pid** while p
   leaves it untouched.
 
 Every page a reader's set names exists in the stream's context: `page_set` lists the pages the
-context holds, and a Quest selection only runs over a context that holds every page it indexes, so
-the scorer never indexes an absent page and the selector never emits one. The dense (`top_k == 0`) read and the sliding window are contiguous;
-`--sparse-topk` is listed. Visibility is observed, not forced: the harness checks that a query matching
-a mounted page selects it; stats report `sel_pages` / `total_pages`, `mounted_pages`,
-`prefilled_tokens`, `padded_tokens`.
+context holds, and Quest scoring/selection runs over the dense mapped candidate list (so `forget` and
+`--sparse-topk` compose cleanly without `INVALID` hole checks inside the GPU kernels). The dense
+(`top_k == 0`) read and the sliding window are contiguous; `--sparse-topk` is listed. Visibility is
+observed, not forced: the harness checks that a query matching a mounted page selects it; stats report
+`sel_pages` / `total_pages`, `mounted_pages`, `prefilled_tokens`, `padded_tokens`.
 
 ### 9.1 Routed reads
 
@@ -268,21 +275,24 @@ two-width, tiered form is this design's contribution; speculative KV prefetch it
 
 ## 10. Residency and persistence
 
-**Residency — VRAM→Host implemented; Host→disk remains.** Pages demote under pressure; the lease does
-not change.
+**Residency — VRAM ↔ Host ↔ Disk implemented.** Pages demote under pressure or explicit request; the
+span id, lease, and indexes do not change.
 
 | pressure | pages | next mount pays |
 |---|---|---|
-| none | VRAM | nothing |
+| none | VRAM (`CacheTier::Gpu`) | nothing |
 | VRAM tight | host RAM (`CacheTier::Host`) | a promotion |
-| host tight | `.ikv` chunk on disk | a disk read |
+| host tight / cold | `.ikv` v2 spill file on disk (`CacheTier::Disk`) | a disk read + promotion |
 
-Pressure costs latency, never a silent recompute. `GET /kv/{id}` reports residency, leases and mounts.
-`POST /context/demote` moves an unmounted span to Host RAM; mounting promotes it in place under the
-same id. Host entries evict by LRU only while they hold no lease. A mounted span keeps its VRAM pages
-until the last mount detaches, because its reader already maps those pids. Promotion recomputes the
-summaries with the rows, so a tier change is invisible to selection. Disk spills remain the
-`.ikv`/`--kv-disk` tiers, not a context demotion yet.
+Pressure costs latency, never a silent recompute. `GET /kv/{id}` and `GET /context` report residency
+(`tier`, `bytes`, `has_seam`, `has_first_logits`), leases, and mounts; `GET /stats` reports host and
+disk tier entry/byte counts. `POST /context/demote` accepts `"tier": "host"` (default) or `"disk"`
+and moves an unmounted span under the same id; mounting promotes it in place back to VRAM (unlinking
+the spill file on disk promotion). Spill files live under `INK_KV_SPILL_DIR` (or a per-process temp
+directory) and are unlinked on release, eviction, and `ChunkCache` drop. Host entries evict by LRU
+only while they hold no lease. A mounted span keeps its VRAM pages until the last mount detaches,
+because its reader already maps those pids. Promotion recomputes Quest summaries via per-pid
+generation tracking (`PageFreelist::gen`), so a tier change is invisible to selection.
 
 **Persistence: identity, never residency.** Per snapshot:
 
@@ -317,14 +327,12 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 
 ## 12. Not generalized yet
 
-1. `/v1/kv/serve` accepts a full `Write`/`Map` plan with `temperature`/`top_k`/`top_p`, but returns
-   token IDs, not new span handles. Stop sequences stay on the chat adapter; the native request will
-   publish its result as a span without re-tokenizing text.
-2. `swa_min_kpos` is a per-stream scalar for SCR's bounded replay, not a row of the page table; the
+1. `swa_min_kpos` is a per-stream scalar for SCR's bounded replay, not a row of the page table; the
    prefill allocator still needs it.
-3. The seam is captured per span, not per frontier policy (§4).
-4. `forget` is an engine operation with no endpoint.
-5. Host→disk demotion of a published span (§10) is specified, not implemented.
+2. The seam is captured per span, not per frontier policy (§4).
+3. `forget` is an engine/scheduler operation (`Engine::forget`, `PagedBatchEngine::forget`) with no
+   HTTP endpoint yet.
+4. Persisted snapshot restore with `pages_hash` verify-or-refuse (§10) is specified, not implemented.
 
 ## 13. Validation
 
@@ -333,9 +341,9 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 | `kv_native_stress` (CPU) | plan tiling; `demand` against an independent page-table replay across chunk sizes (the final-footprint transient, a seam-less mount and random page ranges of a span included); a mid-range mount is charged for the window it replays; unaligned mount refusal; control spans map without a token vector |
 | `serve/http` (CPU) | a plan's `write`/`map` steps parse without text; non-numeric, out-of-range and ambiguous steps are refused |
 | `shared_kv` | a mount maps the publisher's pages and allocates none; near maps the window, far does not; TTL frees only unattached; the lease survives a live mount; an edit's recomputed rows equal a from-scratch prefill; a mid-range mount replays its window (bit-exact against a from-scratch prefill under the same prefix, bounded with its floor raised past a window, `Far` replays nothing, a control is refused) |
-| `shared_kv` (`demote_to_host_and_promote_on_mount`) | a private copy demotes to Host RAM, releases its VRAM pages and keeps its id, lease and continuation; remount promotes in place with bit-identical logits |
-| `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits, and one ending on a range short of the tail is refused; a written page range between two shares; a plan serves a mid-range mount, after a written run too; through the request surface, a page range of a context (`from_page`, `pages`) mounts like the whole (the turn's tokens equal a from-scratch prefill of the same tokens) and a range ending the prompt fails with its reason instead of sampling |
-| `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous) and with `--sparse-topk` (one selected, one short) |
+| `shared_kv` (`demote_to_host_and_promote_on_mount`, `demote_to_disk_and_promote_on_mount`) | a private copy demotes VRAM→Host→Disk (`.ikv` v2) and VRAM→Disk, releasing VRAM/Host bytes while keeping its id, lease, and continuation; remount promotes in place with bit-identical logits, cleans up spill files, leaks zero pages, and populates real `KvStats` |
+| `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits, and one ending on a range short of the tail is refused; a written page range between two shares; a plan serves a mid-range mount, after a written run too; `Step::Pad` (`pad_to_page`), `stop_tokens` / `finish_reason`, `publish_output` returning a mountable `span_id`, action metrics (`mounted_pages`, `prefilled_tokens`, `padded_tokens`), and `PagedBatchEngine::forget` on an active stream |
+| `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous), with `forget` + `--sparse-topk` composed bit-exactly, and with full-attention shared-PID batched decode (`k_attn_paged[_kv4]_shared_b` + `k_attn_shared_combine_b`) |
 | `serve_e2e` | `production_stack`: `--sparse-topk` end to end, pid-keyed summaries and mapped-page geometry. `cpu_offload_promote`: a context-mounted stream demotes, keeps decoding on the CPU copy, detaches its mount, and promotes back without leaks |
 | `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets in fp16/KV8 and WHT-KV4); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
 

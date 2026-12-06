@@ -62,12 +62,14 @@ capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loade
 SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=8`
 plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
 `INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
-The KV-native endpoint `POST /v1/kv/serve` takes `write`/`map` plan steps and returns token IDs;
-`/context/publish` accepts a `tokens` array instead of text. `/context/demote` moves an unmounted span
-to Host RAM under the same id; `GET /kv/{id}` reports its tier, leases and refcount.
+The KV-native endpoint `POST /v1/kv/serve` takes `write`/`pad`/`map` plan steps (with optional `eos`,
+`stop_tokens`, and `publish_output`) and returns token IDs, `finish_reason`, action metrics, and
+optional `span_id`; `POST /v1/kv/publish` and `/context/publish` publish spans. `/context/demote`
+moves an unmounted span to `"host"` (default) or `"disk"` (`.ikv` v2 spill) under the same id;
+`GET /kv/{id}` reports its tier, bytes, seam/logits availability, leases, and refcount.
 See [docs/shared-kv.md](docs/shared-kv.md).
 `ChunkCache` combines GPU
-refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling & auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`),
+refcounted prefixes, three-tier GPU↔Host-RAM↔Disk spilling & in-place auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`, `INK_KV_SPILL_DIR`),
 multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching
 (`--chunk-reuse`, `--swa-replay`, `--ikv`, `pack-ikv`, `inspect-ikv`). By default (`--no-swa-seam` opts out), `.ikv` v2
 stores the trailing SWA window (up to 32 pages / 1024 tokens, KV8 under `--kv4`/`--kv8` or fp16) and 48-slot 3-tap conv

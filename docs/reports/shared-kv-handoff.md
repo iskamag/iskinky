@@ -45,12 +45,30 @@ Static admission charges a mounted span for its table edge, not its tokens: `adm
 subtracts the spliced span length from the prefill page demand while max-ctx still covers the whole
 logical stream.
 
-Not done: stop policy and output span handles on the native endpoint, Host→disk demotion, and
-verify-or-refuse restore.
+Not done: persisted snapshot restore with `pages_hash` verify-or-refuse, HTTP endpoint for `forget`.
 
-Known failing gate: `disk_tier_e2e::kv4_sparse::paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io`
-reaches its quality check after the crash fix and fails its KLD bound with `prefetch_k=0` as well.
-The focused dual-top-K test passes; the quality bound was not changed here.
+Completed on `feat/batched-read-grouping` (rebased onto `rocm`):
+- **HTTP route/SSE cleanup:** typed routes, `StopWindow`, `ChatSseEmitter`, strict integer parsing,
+  413 body cap, `inflight_b1` drain before KV/bus commands.
+- **LISTED empty-wave fix & per-pid Quest summaries:** restored empty-wave/tail guards in
+  `k_attn_paged_d_impl<true>` (fixing `disk_tier_e2e::kv4_sparse`), added `PageFreelist::gen` and
+  direct pid-list summarization in `k_summarize_full_pages`.
+- **Hole-free `forget` + `--sparse-topk` composition:** `k_score_pages_quest` and
+  `k_select_sparse_pages_gpu` operate on dense mapped candidate/page lists on slot 10 with zero
+  `INVALID` hole checks; CPU dual-cutoff selection unified in `src/sparse.rs::select_mapped_dual`.
+- **Full-attention shared-PID batched decode:** `k_attn_paged[_kv4]_shared_b` +
+  `k_attn_shared_combine_b` partition shared full-attention pids across active batch streams so shared
+  KV pages are read once per group; SWA stays private local working memory (prefix forks copy on
+  write).
+- **One-plan scheduler & unified `kv_serve`:** `try_fit_queued` returns `RequestPlan` executed
+  verbatim by `try_admit_fcfs`; all sequence retirements share `finish_active_seq`; `kv_serve_ex` runs
+  chunked prefill on `ActiveSeq` with `Step::Pad`, `stop_tokens`, `finish_reason`, `publish_output`
+  (`span_id`), and action metrics (`mounted_pages`, `prefilled_tokens`, `padded_tokens`); load-time
+  `padding_token_id` validation; `Engine::forget` + `PagedBatchEngine::forget`.
+- **3-tier residency & real `KvStats`:** `CacheTier::Disk` (`.ikv` v2 spill/load + cleanup on drop and
+  release), `demote_to` (`VRAM <-> Host <-> Disk`), unified `promote` / `promote_host_prefix`,
+  `POST /context/demote` `"tier": "host" | "disk"`, residency fields on `GET /kv/{id}` / `GET /context`
+  / `GET /stats`, and real cumulative `KvStats` counters.
 
 Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`, `page_set_list`,
 `span_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
@@ -120,9 +138,11 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 
 ## 3. Open work, in order
 
-**0. Route batched reads for saturation.** Batched decode currently groups by contiguous/listed;
-the next step groups streams by overlapping selected pids so shared pages are fetched once and the
-read stream stays long. Top-K is the read dispatcher, not a filter appended to attention.
+**0. Route batched reads for saturation. Done (full-attention shared-PID grouping).**
+Full-attention batched decode partitions shared pids across streams (`build_shared_read_plan` /
+`attn_batch_shared_group` -> `k_attn_paged[_kv4]_shared_b` + `k_attn_shared_combine_b`) so shared
+context pages are read once per group while private pages use the standard listed kernel. SWA
+(`EXT = 1024`, 33 pages) stays private local working memory and is never scraped for sharing.
 
 **1. Collapse the batch `any_sparse` fork. Done.** Batched decode builds each token's read on the host
 (the Quest selection when the table maps the range whole, else `page_set_list`) and dispatches one
@@ -193,15 +213,16 @@ index), `try_scr_edit` decides on `plan_scr`'s spans (`Span::Compute` before the
 ancestor and its window is replayed. Admission still charges the whole prompt for an edit, so a
 tight pool can refuse one SCR could serve; that is item 2's plan accounting.
 
-**5. Pads as a kind (G).** Pads are ordinary `Write` tokens, so they cannot be dropped, counted or
-excluded by a second reader later. A `Step::Pad` (or a per-token mask) is the general form; keep the
-pad's token vector so positions and sampling stay right.
+**5. Pads as a kind (G). Done.** `Step::Pad(usize)` + `Placement::pad` / `pad_to_page` +
+`resolve_with_pad` / `tokens_with_pad` + `{"pad": N}` on `POST /v1/kv/serve`, backed by load-time
+validated `Engine::pad_token()` and reported as `padded_tokens` separately from `prefilled_tokens`.
 
-**6. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
-page's summary at write/mount time removes the O(context) re-sweep `sync_stream_tables` does on an edit.
-Not needed for correctness today.
+**6. Summary high-water. Done (per-pid generation tracking).** `PageFreelist::gen` tracks per-pid
+generations so `k_summarize_full_pages` summarizes newly written/promoted pids directly via pid list.
 
-**7. Residency demotion** (§10 of the design) is specified, not implemented.
+**7. Residency demotion. Done (VRAM ↔ Host ↔ Disk).** `CacheTier::Disk` backs cold spans with `.ikv`
+v2 files, `demote_to` / `POST /context/demote` accepts `"host"` or `"disk"`, `promote` promotes both
+Host and Disk in place under the same id, and `GET /kv/{id}` / `GET /stats` report residency and bytes.
 
 ## 4. Contracts
 
