@@ -228,7 +228,7 @@ impl Engine {
             let (need, free) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("INK_PAGED_KV prefill without a page pool");
-                (p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos), p.free_pages(0))
+                (p.prefill_need(seq, 0, p0, t), p.free_pages(0))
             };
             if need > free {
                 self.gpu.sync();
@@ -245,7 +245,7 @@ impl Engine {
                     if p.seqs[s].swa_min_kpos > 0 { lo = lo.max(p.seqs[s].swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s, 0, lo);
                 }
-                assert!(p.prefill_need_from(seq, 0, p0, t, opts.swa_min_kpos) <= p.free_pages(0),
+                assert!(p.prefill_need(seq, 0, p0, t) <= p.free_pages(0),
                     "sliding-window page pool too small for a {t}-token prefill chunk");
             }
         }
@@ -265,7 +265,7 @@ impl Engine {
                 let cs = if opts.skip_swa_kv_write {
                     Vec::new()
                 } else {
-                    p.prepare_prefill_cow_from(seq, 0, p0, t, opts.swa_min_kpos)
+                    p.prepare_prefill_cow(seq, 0, p0, t)
                 };
                 p.seqs[seq].n_pos = p.seqs[seq].n_pos.max(p0 + t);
                 p.seqs[seq].swa_min_kpos = opts.swa_min_kpos;
@@ -820,7 +820,7 @@ impl Engine {
             let (need, free) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("packed prefill without a page pool");
-                let n: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                let n: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
                 (n, p.free_pages(0))
             };
             if need > free {
@@ -843,7 +843,7 @@ impl Engine {
                     if p.seqs[seq].swa_min_kpos > 0 { lo = lo.max(p.seqs[seq].swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(seq, 0, lo);
                 }
-                let need2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                let need2: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
                 assert!(need2 <= p.free_pages(0),
                     "sliding-window page pool too small for packed prefill ({need2} pages needed, {} free)", p.free_pages(0));
             }
@@ -926,7 +926,7 @@ impl Engine {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("packed prefill without a page pool");
                 let cf = p.prepare_prefill_cow(s.seq, 1, s.p0, s.len);
-                let cs = p.prepare_prefill_cow_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos);
+                let cs = p.prepare_prefill_cow(s.seq, 0, s.p0, s.len);
                 p.seqs[s.seq].n_pos = s.p0 + s.len;
                 p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
                 (cf, cs)

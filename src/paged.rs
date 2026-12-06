@@ -504,15 +504,9 @@ impl PagedKv {
         if kind == 0 { self.swa.pages.free_count() } else { self.full.pages.free_count() }
     }
 
-    /// pages of a prefill chunk's read range that are not mapped yet
-    pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
-        self.prefill_need_from(seq, kind, p0, t, 0)
-    }
-    /// Like `prefill_need`, clamping SWA (`kind == 0`) read-range lower bound to `min_kpos / KV_BLK`
-    /// for bounded SWA replay so pages strictly before `min_kpos` are not counted or allocated.
     /// Pages a chunk of `t` positions at `p0` allocates: the unmapped pages of the range it *writes*
     /// (the rest of its read range is whatever the stream maps, and the reader gets that set).
-    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> usize {
+    pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
         (p0 / KV_BLK..=(p0 + t - 1) / KV_BLK).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
     }
@@ -576,10 +570,7 @@ impl PagedKv {
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
     /// maps — its rows are then appended into the existing page.
     pub fn prepare_prefill(&mut self, seq: usize, kind: usize, p0: usize, t: usize) {
-        self.prepare_prefill_from(seq, kind, p0, t, 0);
-    }
-    pub fn prepare_prefill_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) {
-        let copies = self.prepare_prefill_cow_from(seq, kind, p0, t, min_kpos);
+        let copies = self.prepare_prefill_cow(seq, kind, p0, t);
         assert!(copies.is_empty(),
             "prepare_prefill cannot write to a shared page without COW copy; use prepare_prefill_cow");
     }
@@ -588,12 +579,6 @@ impl PagedKv {
     /// is already mapped and shared (`refs > 1`), allocates a private copy via `cow` and returns
     /// `(src_pid, dst_pid)` pairs for `k_page_copy` to execute before the write kernels run.
     pub fn prepare_prefill_cow(&mut self, seq: usize, kind: usize, p0: usize, t: usize) -> Vec<(u32, u32)> {
-        self.prepare_prefill_cow_from(seq, kind, p0, t, 0)
-    }
-
-    /// Like `prepare_prefill_cow`. `min_kpos` is kept for the signature the callers share with the
-    /// read-side accounting; the written range does not depend on it.
-    pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> Vec<(u32, u32)> {
         let (_, hi) = prefill_range_from(kind, p0, t, 0);
         let mut copies = Vec::new();
         for page in p0 / KV_BLK..=hi {

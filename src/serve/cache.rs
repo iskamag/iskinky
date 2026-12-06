@@ -1555,10 +1555,12 @@ impl ChunkCache {
                 }
                 full.push(p.seqs[src].full.entries[idx]);
             }
-            for lp in swa_lo..=swa_hi {
-                let idx = p.seqs[src].swa.index_of(lp);
-                if p.seqs[src].swa.page_of[idx] == lp as i64 && p.seqs[src].swa.entries[idx] != INVALID {
-                    swa.push((lp - base, p.seqs[src].swa.entries[idx]));
+            if seam {
+                for lp in swa_lo..=swa_hi {
+                    let idx = p.seqs[src].swa.index_of(lp);
+                    if p.seqs[src].swa.page_of[idx] == lp as i64 && p.seqs[src].swa.entries[idx] != INVALID {
+                        swa.push((lp - base, p.seqs[src].swa.entries[idx]));
+                    }
                 }
             }
             drop(pg);
@@ -1582,7 +1584,9 @@ impl ChunkCache {
                 (out_full, out_swa, cs)
             }
             Publish::Header | Publish::Zero => {
-                let win: Vec<usize> = if swa.is_empty() {
+                let win: Vec<usize> = if !seam {
+                    Vec::new()
+                } else if swa.is_empty() {
                     (swa_lo..=swa_hi).map(|lp| lp - base).collect()
                 } else {
                     swa.iter().map(|&(lp, _)| lp).collect()
@@ -1760,9 +1764,12 @@ impl ChunkCache {
                 return Err(KvError::TokenCount { got: e.tokens.len(), want: (from + np) * KV_BLK });
             }
             // an unaligned entry's seam ends past its last full page: a page-granular range of it never
-            // reaches the tail that seam belongs to (§2), so it replays instead of pasting it
+            // reaches the tail that seam belongs to (§2), so it replays instead of pasting it.
+            // Likewise, a span published without a seam (`seam: false`) replays its trailing window
+            // on a `Near` mount (and costs zero SWA VRAM while stored).
             let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
-            let replay = if aperture == Aperture::Near && !reaches_tail { (len * gain).min(EXT) } else { 0 };
+            let has_window = reaches_tail && e.has_seam() && e.swa_page_count() > 0;
+            let replay = if aperture == Aperture::Near && !has_window { (len * gain).min(EXT) } else { 0 };
             if replay > 0 && !matches!(e.kind, Publish::Share | Publish::Copy) {
                 return Err(KvError::MidRangeControl(id));
             }

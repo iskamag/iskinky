@@ -74,6 +74,7 @@ pub enum BusCmd {
         summary: String,
         ttl: u64,
         mode: String,
+        seam: bool,
         tx: mpsc::Sender<Result<String, CmdErr>>,
     },
     Release { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
@@ -88,6 +89,12 @@ pub enum KvCmd {
         opts: KvServeOpts,
         tx: mpsc::Sender<ClientMsg>,
         cancel_flag: Arc<AtomicBool>,
+    },
+    Forget {
+        id: u64,
+        at: usize,
+        remove: usize,
+        tx: mpsc::Sender<Result<String, CmdErr>>,
     },
 }
 

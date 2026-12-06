@@ -18,7 +18,7 @@ use super::types::*;
 use super::handle_http_conn;
 
 fn classify_bus_err(e: String) -> CmdErr {
-    if e.starts_with("unknown context") || e.starts_with("unknown span") {
+    if e.starts_with("unknown context") || e.starts_with("unknown span") || e.starts_with("unknown or inactive request") {
         CmdErr::not_found(e)
     } else if e.contains("no free stream slot") || e.contains("insufficient") {
         CmdErr::unavailable(e)
@@ -225,12 +225,18 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         }
                     }
                 }
+                KvCmd::Forget { id, at, remove, tx } => {
+                    let res = engine.forget(id, at, remove)
+                        .map(|pages| format!("{{\"status\":\"forgotten\",\"id\":{id},\"pages\":{pages}}}\n"))
+                        .map_err(classify_bus_err);
+                    let _ = tx.send(res);
+                }
             }
         }
         for cmd in pending_bus {
             match cmd {
-                BusCmd::Publish { tokens, embd, encoder_fp, sender, summary, ttl, mode, tx } => {
-                    let body = match engine.publish_native(&tokens, &embd, &encoder_fp, &sender, &summary, ttl, &mode) {
+                BusCmd::Publish { tokens, embd, encoder_fp, sender, summary, ttl, mode, seam, tx } => {
+                    let body = match engine.publish_native_ex(&tokens, &embd, &encoder_fp, &sender, &summary, ttl, &mode, seam) {
                         Ok((id, notice)) => {
                             let info = engine.shared_info(id);
                             Ok(match info {

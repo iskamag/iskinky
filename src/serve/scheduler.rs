@@ -79,7 +79,7 @@ pub(super) struct QueuedReq {
     /// Pages this request writes for its prompt, from the admission plan.
     pub(super) demand: Demand,
     pub(super) stop_tokens: Vec<u32>,
-    pub(super) publish_output: Option<(String, String, u64)>,
+    pub(super) publish_output: Option<(String, String, u64, bool)>,
     pub(super) mounted_pages: usize,
     pub(super) prefilled_tokens: usize,
     pub(super) padded_tokens: usize,
@@ -136,8 +136,6 @@ pub(super) struct ActiveSeq {
     pub(super) output: Vec<u32>,
     /// Optional explicit prefix split point `P` (multiple of 32) to cache once reached.
     pub(super) cache_split_at: Option<usize>,
-    /// Lower SWA key position bound when prefilling after NoPE full-slot chunk assembly (0 = disabled).
-    pub(super) swa_min_kpos: usize,
     /// Optional hard thinking-token budget tracker.
     pub(super) thinking_budget: Option<ThinkingBudgetState>,
     /// Content-addressed cache-key tokens for multimodal prompts (`None` for text-only prompts).
@@ -153,8 +151,9 @@ pub(super) struct ActiveSeq {
     pub(super) pending: VecDeque<PendingMount>,
     /// Additional stop token ids beyond `eos`.
     pub(super) stop_tokens: Vec<u32>,
-    /// If set, publish the committed page-aligned range as a reusable span on completion.
-    pub(super) publish_output: Option<(String, String, u64)>,
+    /// If set, publish the committed page-aligned range as a reusable span on completion:
+    /// `(sender, summary, ttl, capture_seam)`.
+    pub(super) publish_output: Option<(String, String, u64, bool)>,
     /// Action metrics recorded for `kv_serve` placements.
     pub(super) mounted_pages: usize,
     pub(super) prefilled_tokens: usize,
@@ -714,10 +713,19 @@ impl<'a> PagedBatchEngine<'a> {
         self.publish_native(tokens, &[], "", sender, summary, ttl, mode)
     }
 
-    /// Token-first publication. `embd` carries explicit per-position vectors; `encoder_fp` binds
-    /// their producer into the cache identity. No text or tokenizer enters this path.
+    /// Token-first publication with default trailing SWA+CS seam capture (`seam = true`).
     pub fn publish_native(&mut self, tokens: &[u32], embd: &[(usize, Vec<f32>)], encoder_fp: &str,
                           sender: &str, summary: &str, ttl: u64, mode: &str)
+        -> Result<(shared_kv::CtxId, String), String>
+    {
+        self.publish_native_ex(tokens, embd, encoder_fp, sender, summary, ttl, mode, true)
+    }
+
+    /// Token-first publication with explicit seam capture policy (`seam = false` pins full-attention
+    /// NoPE pages only, costing zero SWA VRAM; readers mounting `Near` replay the window on demand).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_native_ex(&mut self, tokens: &[u32], embd: &[(usize, Vec<f32>)], encoder_fp: &str,
+                             sender: &str, summary: &str, ttl: u64, mode: &str, seam: bool)
         -> Result<(shared_kv::CtxId, String), String>
     {
         let aligned = (tokens.len() / KV_BLK) * KV_BLK;
@@ -753,10 +761,12 @@ impl<'a> PagedBatchEngine<'a> {
         }
         let (base_swa, base_full) = crate::paged::seq_page_demand(t.len());
         // `Copy`/`Header` prefill on `slot` (1x) AND allocate private output pages (2x) before `slot`
-        // resets; `Zero` does not prefill `slot` at all (1x only).
+        // resets; `Zero` does not prefill `slot` at all (1x only). `seam = false` allocates 0 SWA output pages.
+        let out_swa = if seam { base_swa } else { 0 };
         let (need_swa, need_full) = match pm {
-            shared_kv::Publish::Copy | shared_kv::Publish::Header => (base_swa * 2, base_full * 2),
-            shared_kv::Publish::Share | shared_kv::Publish::Zero => (base_swa, base_full),
+            shared_kv::Publish::Copy | shared_kv::Publish::Header => (base_swa + out_swa, base_full * 2),
+            shared_kv::Publish::Share => (base_swa, base_full),
+            shared_kv::Publish::Zero => (out_swa, base_full),
         };
         let (res_swa, res_full) = self.tracker.reserved_remaining(&self.active_demands());
         loop {
@@ -777,7 +787,7 @@ impl<'a> PagedBatchEngine<'a> {
         if pm == shared_kv::Publish::Zero {
             // `Zero` allocates private zero-filled pages without reading any stream slot.
             self.eng.gpu.sync();
-            let id = self.chunk_cache.publish_native(self.eng, 0, t, &keys, 0, t.len(), sender, summary, ttl, pm, true)
+            let id = self.chunk_cache.publish_native(self.eng, 0, t, &keys, 0, t.len(), sender, summary, ttl, pm, seam)
                 .map_err(|e| e.to_string())?;
             let text = self.chunk_cache.get(id).map(|e| e.notice()).unwrap_or_default();
             return Ok((id, text));
@@ -791,13 +801,13 @@ impl<'a> PagedBatchEngine<'a> {
         let mut p0 = 0usize;
         while p0 < t.len() {
             let n = (t.len() - p0).min(self.eng.chunk);
-            let seg = PackedSeg { seq: slot, p0, len: n, want_logits: p0 + n == t.len(),
+            let seg = PackedSeg { seq: slot, p0, len: n, want_logits: seam && p0 + n == t.len(),
                                   sample: BatchSample::greedy(), swa_min_kpos: 0 };
             self.eng.prefill_packed(&[seg]).waitUntilCompleted();
             p0 += n;
         }
         self.eng.paged_finish_prefill_on(slot);
-        let res = self.chunk_cache.publish_native(self.eng, slot, t, &keys, 0, t.len(), sender, summary, ttl, pm, true);
+        let res = self.chunk_cache.publish_native(self.eng, slot, t, &keys, 0, t.len(), sender, summary, ttl, pm, seam);
         let id = match res {
             Ok(id) => id,
             Err(e) => {
@@ -806,7 +816,7 @@ impl<'a> PagedBatchEngine<'a> {
                 return Err(e.to_string());
             }
         };
-        if pm == shared_kv::Publish::Share {
+        if seam && pm == shared_kv::Publish::Share {
             let fl = (self.eng.logits().to_vec(), self.eng.loop_cd.get().to_bits(), self.eng.loop_cd_pass.get());
             if let Err(e) = self.chunk_cache.set_first_logits(id, fl) {
                 self.eng.reset_stream(slot);
@@ -919,7 +929,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: 0,
             thinking_budget: ThinkingBudgetState::from_opt(thinking_budget),
             cache_keys,
             sam,
@@ -955,7 +964,7 @@ impl<'a> PagedBatchEngine<'a> {
     fn finish_active_seq(&mut self, a: ActiveSeq, consumed_final: bool, ev: &mut StepEvent) {
         let reason = if a.finish_reason.is_empty() { "length" } else { a.finish_reason };
         let hit_stop = reason == "eos" || reason == "stop";
-        if self.prefix_sharing && a.swa_min_kpos == 0 && !a.has_control_mount {
+        if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount {
             if !consumed_final
                 && a.n_past > a.prompt.len()
                 && a.n_past >= KV_BLK
@@ -973,7 +982,7 @@ impl<'a> PagedBatchEngine<'a> {
                 self.capture_prefix_from_slot(a.slot, &full_toks, None);
             }
         }
-        let span_id = if let Some((ref sender, ref summary, ttl)) = a.publish_output {
+        let span_id = if let Some((ref sender, ref summary, ttl, seam)) = a.publish_output {
             let committed = if consumed_final {
                 a.prompt.len() + a.output.len()
             } else {
@@ -991,7 +1000,7 @@ impl<'a> PagedBatchEngine<'a> {
                 if toks.len() >= aligned {
                     self.chunk_cache.publish_native(
                         self.eng, a.slot, &toks[..aligned], &keys[..aligned],
-                        0, aligned, sender, summary, ttl, shared_kv::Publish::Share, true,
+                        0, aligned, sender, summary, ttl, shared_kv::Publish::Share, seam,
                     ).ok()
                 } else {
                     None
@@ -1045,7 +1054,6 @@ impl<'a> PagedBatchEngine<'a> {
         let plen = q.req.prompt.len();
         self.eng.set_tokens_on(slot, plen, &[first_tok]);
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[first_tok]);
-        let floor = self.eng.swa_min_kpos(slot);
         let mut seq = ActiveSeq {
             id: q.id,
             slot,
@@ -1061,7 +1069,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: floor,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -1133,7 +1140,6 @@ impl<'a> PagedBatchEngine<'a> {
         if n_past > 0 {
             self.stats.prefix_hits += 1;
         }
-        let floor = self.eng.swa_min_kpos(slot);
         if pending.is_empty() && n_past == q.req.prompt.len() {
             return self.start_after_mount(q, slot, mounts, pending, n_past, has_control_mount, ev);
         }
@@ -1153,7 +1159,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: floor,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -1493,7 +1498,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: p.output,
             cache_split_at: None,
-            swa_min_kpos: p.state.swa_min_kpos,
             thinking_budget: p.thinking_budget,
             cache_keys: p.cache_keys,
             sam,
@@ -2140,7 +2144,6 @@ impl<'a> PagedBatchEngine<'a> {
                         needs_cow_tail: false,
                         output: Vec::new(),
                         cache_split_at: None,
-                        swa_min_kpos: 0,
                         thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                         cache_keys: q.cache_keys,
                         sam,
@@ -2717,7 +2720,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: final_swa_min_kpos,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -2752,6 +2754,7 @@ impl<'a> PagedBatchEngine<'a> {
         }
         assert_eq!(full_pids.len(), n_reuse_pages);
         self.eng.assemble_full_pages(slot, &full_pids);
+        self.eng.set_swa_min_kpos(slot, nm.replay_start);
         self.eng.set_tokens_on(slot, 0, &q.req.prompt);
         self.stats.chunk_hits += 1;
         self.stats.chunk_reused_tokens += nm.replay_start;
@@ -2772,7 +2775,6 @@ impl<'a> PagedBatchEngine<'a> {
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
-            swa_min_kpos: nm.replay_start,
             thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
             cache_keys: q.cache_keys,
             sam,
@@ -2862,7 +2864,6 @@ impl<'a> PagedBatchEngine<'a> {
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
-                swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                 cache_keys: q.cache_keys,
                 sam,
@@ -2910,7 +2911,6 @@ impl<'a> PagedBatchEngine<'a> {
                 needs_cow_tail: needs_cow,
                 output: Vec::new(),
                 cache_split_at: None,
-                swa_min_kpos: 0,
                 thinking_budget: ThinkingBudgetState::from_opt(q.thinking_budget),
                 cache_keys: q.cache_keys,
                 sam,
@@ -3077,8 +3077,6 @@ impl<'a> PagedBatchEngine<'a> {
                         a.has_control_mount |= is_ctrl;
                         a.n_past += n;
                         a.cached_tokens += n;
-                        // a replay longer than a window leaves the stream a floor nothing reads below
-                        a.swa_min_kpos = self.eng.swa_min_kpos(a.slot);
                         self.stats.mount_replayed_tokens += m.replay;
                         a.mounts.push(m);
                         a.pending.pop_front();
@@ -3160,9 +3158,10 @@ impl<'a> PagedBatchEngine<'a> {
             let a = &mut self.active[ai];
             a.cache_split_at = Some(aligned);
             let take = aligned.min(self.eng.chunk);
+            let floor = self.eng.swa_min_kpos(a.slot);
             segs.push(PackedSeg {
                 seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
-                swa_min_kpos: a.swa_min_kpos,
+                swa_min_kpos: floor,
             });
             active_indices.push(ai);
             if a.n_past + take == aligned {
@@ -3181,10 +3180,11 @@ impl<'a> PagedBatchEngine<'a> {
                 let take = limit.min(budget);
                 if take == 0 { continue; }
                 let finishes_prompt = a.n_past + take == a.prompt.len();
+                let floor = self.eng.swa_min_kpos(a.slot);
                 segs.push(PackedSeg {
                     seq: a.slot, p0: a.n_past, len: take,
                     want_logits: finishes_prompt, sample: a.sample,
-                    swa_min_kpos: a.swa_min_kpos,
+                    swa_min_kpos: floor,
                 });
                 active_indices.push(i);
                 if a.cache_split_at == Some(a.n_past + take) {
@@ -3204,8 +3204,8 @@ impl<'a> PagedBatchEngine<'a> {
             let (swa_need, swa_free, full_need, full_free) = {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().expect("paged pool");
-                let sn: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
-                let fn_: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 1, s.p0, s.len, 0)).sum();
+                let sn: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
+                let fn_: usize = segs.iter().map(|s| p.prefill_need(s.seq, 1, s.p0, s.len)).sum();
                 (sn, p.free_pages(0), fn_, p.free_pages(1))
             };
             if swa_need <= swa_free && full_need <= full_free {
@@ -3221,7 +3221,7 @@ impl<'a> PagedBatchEngine<'a> {
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
                 }
-                let sn2: usize = segs.iter().map(|s| p.prefill_need_from(s.seq, 0, s.p0, s.len, s.swa_min_kpos)).sum();
+                let sn2: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
                 if sn2 <= p.free_pages(0) && full_need <= p.free_pages(1) {
                     break;
                 }
@@ -3279,7 +3279,7 @@ impl<'a> PagedBatchEngine<'a> {
             if seg.want_logits {
                 self.eng.paged_finish_prefill_on(a.slot);
                 let first_tok = self.eng.token_at_on(a.slot, a.n_past);
-                if self.prefix_sharing && a.swa_min_kpos == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
+                if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
                     let fl = captured_logits.as_ref().and_then(|v| v[si].clone()).map(|lg| (lg, cd_bits, cd_pass));
                     cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
                 }
@@ -3334,7 +3334,7 @@ impl<'a> PagedBatchEngine<'a> {
         let slot = self.active[ai].slot;
         let p0 = self.active[ai].n_past;
         let sample = self.active[ai].sample;
-        let swa_min_kpos = self.active[ai].swa_min_kpos;
+        let swa_min_kpos = self.eng.swa_min_kpos(slot);
         let last_tok = *self.active[ai].output.last().unwrap();
         let mut inject = Vec::with_capacity(1 + close_toks.len());
         inject.push(last_tok);
@@ -4272,6 +4272,7 @@ impl<'a> PagedBatchEngine<'a> {
                 opts.publish_sender,
                 opts.publish_summary,
                 opts.publish_ttl,
+                opts.publish_seam,
             )),
             mounted_pages,
             prefilled_tokens,

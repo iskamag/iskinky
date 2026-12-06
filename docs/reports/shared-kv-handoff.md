@@ -45,7 +45,7 @@ Static admission charges a mounted span for its table edge, not its tokens: `adm
 subtracts the spliced span length from the prefill page demand while max-ctx still covers the whole
 logical stream.
 
-Not done: persisted snapshot restore with `pages_hash` verify-or-refuse, HTTP endpoint for `forget`.
+Not done: persisted snapshot restore with `pages_hash` verify-or-refuse.
 
 Completed on `feat/batched-read-grouping` (rebased onto `rocm`):
 - **HTTP route/SSE cleanup:** typed routes, `StopWindow`, `ChatSseEmitter`, strict integer parsing,

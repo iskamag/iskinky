@@ -81,7 +81,8 @@ map(stream, span, at[, from_page, pages])  -> table write + refcount, no alloc; 
                                               its last ≤ EXT tokens (§4)           [implemented]
 kv_serve / kv_serve_ex(plan, opts)         -> ActiveSeq chunked prefill + decode   [implemented]
 POST /v1/kv/serve                          -> the same plan, token IDs + span_id   [implemented]
-forget(stream, at, remove)                 -> unmap whole pages, length unchanged  [implemented]
+POST /v1/kv/publish                        -> token-first publish (`seam` policy)  [implemented]
+forget(stream, at, remove) / /v1/kv/forget -> unmap whole pages, length unchanged  [implemented]
 ```
 
 `serve` finishes a plan that ends on a mount by sampling that mount's `first_logits`.
@@ -327,12 +328,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 
 ## 12. Not generalized yet
 
-1. `swa_min_kpos` is a per-stream scalar for SCR's bounded replay, not a row of the page table; the
-   prefill allocator still needs it.
-2. The seam is captured per span, not per frontier policy (§4).
-3. `forget` is an engine/scheduler operation (`Engine::forget`, `PagedBatchEngine::forget`) with no
-   HTTP endpoint yet.
-4. Persisted snapshot restore with `pages_hash` verify-or-refuse (§10) is specified, not implemented.
+1. Persisted snapshot restore with `pages_hash` verify-or-refuse (§10) is specified, not implemented.
 
 ## 13. Validation
 

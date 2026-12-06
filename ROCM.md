@@ -63,8 +63,8 @@ SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`)
 plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
 `INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
 The KV-native endpoint `POST /v1/kv/serve` takes `write`/`pad`/`map` plan steps (with optional `eos`,
-`stop_tokens`, and `publish_output`) and returns token IDs, `finish_reason`, action metrics, and
-optional `span_id`; `POST /v1/kv/publish` and `/context/publish` publish spans. `/context/demote`
+`stop_tokens`, `publish_output`, and `publish_seam`) and returns token IDs, `finish_reason`, action metrics, and
+optional `span_id`; `POST /v1/kv/publish` and `/context/publish` publish spans (optional `"seam": true|false`), and `POST /v1/kv/forget` unmaps pages from an active request. `/context/demote`
 moves an unmounted span to `"host"` (default) or `"disk"` (`.ikv` v2 spill) under the same id;
 `GET /kv/{id}` reports its tier, bytes, seam/logits availability, leases, and refcount.
 See [docs/shared-kv.md](docs/shared-kv.md).

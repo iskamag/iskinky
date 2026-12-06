@@ -11,7 +11,7 @@ use crate::tokenizer::Tokenizer;
 use super::generation::{self, GenMode};
 use super::parse::{
     opt_u32_strict, opt_u64_strict, opt_usize_strict, parse_embd, parse_kv_steps, parse_tokens,
-    parse_u64_strict,
+    parse_u64_strict, parse_usize_strict,
 };
 use super::super::KvServeOpts;
 use super::types::{BusCmd, CmdErr, HttpShared, IkvCmd, KvCmd};
@@ -36,6 +36,7 @@ pub(super) enum Get {
 pub(super) enum Post {
     KvServe,
     KvPublish,
+    KvForget,
     IkvMount,
     IkvPack,
     ContextPublish,
@@ -66,6 +67,7 @@ impl Route {
         let post = match path {
             "/v1/kv/serve" => Post::KvServe,
             "/v1/kv/publish" => Post::KvPublish,
+            "/v1/kv/forget" => Post::KvForget,
             "/v1/ikv/mount" => Post::IkvMount,
             "/v1/ikv/pack" => Post::IkvPack,
             "/context/publish" => Post::ContextPublish,
@@ -186,6 +188,7 @@ pub(super) fn post(
         Post::TextGenerate => generation::handle(stream, shared, tk, cfg, seed_bump, GenMode::Text, json),
         Post::KvServe => kv_serve(stream, shared, cfg, seed_bump, json),
         Post::KvPublish | Post::ContextPublish => publish(stream, shared, tk, cfg, matches!(route, Post::KvPublish), json),
+        Post::KvForget => kv_forget(stream, shared, json),
         Post::IkvMount => ikv_mount(stream, shared, json),
         Post::IkvPack => ikv_pack(stream, shared, json),
         Post::ContextRelease => {
@@ -248,6 +251,7 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         },
     };
     let publish_output = json.get("publish_output").and_then(|v| v.as_bool()).unwrap_or(false);
+    let publish_seam = json.get("publish_seam").and_then(|v| v.as_bool()).unwrap_or(true);
     let publish_sender = json.get("publish_sender").and_then(|v| v.as_str()).unwrap_or("kv").to_string();
     let publish_summary = json.get("publish_summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let publish_ttl = match opt_u64_strict(json, "publish_ttl", "publish_ttl") {
@@ -261,6 +265,7 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         eos,
         stop_tokens,
         publish_output,
+        publish_seam,
         publish_sender,
         publish_summary,
         publish_ttl,
@@ -333,9 +338,26 @@ fn publish(stream: &mut TcpStream, shared: &Shared, tk: &Arc<Tokenizer>, cfg: su
         Err(e) => return bad(stream, &e),
     };
     let mode = json.get("mode").and_then(|v| v.as_str()).unwrap_or("real").to_string();
+    let seam = json.get("seam").and_then(|v| v.as_bool()).unwrap_or(true);
     command_to(stream, shared, move |g, tx| g.bus_cmds.push_back(BusCmd::Publish {
-        tokens, embd, encoder_fp, sender, summary, ttl, mode, tx,
+        tokens, embd, encoder_fp, sender, summary, ttl, mode, seam, tx,
     }));
+}
+
+fn kv_forget(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
+    let id = match json.get("id").ok_or_else(|| "missing request id".to_string()).and_then(|v| parse_u64_strict(v, "id")) {
+        Ok(id) => id,
+        Err(e) => return bad(stream, &e),
+    };
+    let at = match json.get("at").ok_or_else(|| "missing at".to_string()).and_then(|v| parse_usize_strict(v, "at")) {
+        Ok(v) => v,
+        Err(e) => return bad(stream, &e),
+    };
+    let remove = match json.get("remove").ok_or_else(|| "missing remove".to_string()).and_then(|v| parse_usize_strict(v, "remove")) {
+        Ok(v) => v,
+        Err(e) => return bad(stream, &e),
+    };
+    command_to(stream, shared, move |g, tx| g.kv_cmds.push_back(KvCmd::Forget { id, at, remove, tx }));
 }
 
 fn ikv_mount(stream: &mut TcpStream, shared: &Shared, json: &JVal) {

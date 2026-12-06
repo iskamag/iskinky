@@ -81,6 +81,27 @@ assert info_back["tier"] == "vram", info_back
 assert post("/context/release", {"id": res_disk["span_id"]})["status"] == "released"
 print("demote/promote:", dem, dem_disk, "serve_disk:", res_disk)
 
+# Explicit seam policy: `seam: false` publishes full-attention pages only (0 SWA pinned), and Near mount replays.
+noseam = post("/v1/kv/publish", {"tokens": tokens, "sender": "plan", "summary": "no-seam", "mode": "real", "seam": False})
+nsid = noseam["id"]
+ns_info = json.loads(urllib.request.urlopen(f"{base}/kv/{nsid}", timeout=60).read())
+assert ns_info["has_seam"] is False and ns_info["has_first_logits"] is False, ns_info
+res_ns = post("/v1/kv/serve", {"steps": [{"map": {"id": nsid}}, {"write": [1]}], "max_new": 2, "seed": 7})
+assert len(res_ns["tokens"]) == 2 and res_ns["mounted_pages"] == 2, res_ns
+assert post("/context/release", {"id": nsid})["status"] == "released"
+
+# POST /v1/kv/forget: 404 on unknown/inactive request, 400 on invalid params.
+try:
+    post("/v1/kv/forget", {"id": 99999, "at": 0, "remove": 32})
+    raise SystemExit("unknown forget id was accepted")
+except urllib.error.HTTPError as e:
+    assert e.code == 404, f"expected 404 for unknown forget id, got {e.code}"
+try:
+    post("/v1/kv/forget", {"id": 1, "at": -1, "remove": 32})
+    raise SystemExit("negative forget offset was accepted")
+except urllib.error.HTTPError as e:
+    assert e.code == 400, f"expected 400 for negative forget offset, got {e.code}"
+
 # A bad plan is a clean 4xx with a reason, never a hang or a GPU fault.
 try:
     post("/v1/kv/serve", {"steps": [{"write": [1, 2]}, {"map": {"id": sid}}], "max_new": 2})
