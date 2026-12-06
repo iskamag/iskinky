@@ -68,6 +68,35 @@ The slot id of pass `p > 0` layer `ip` is `N_PHYS + (p-1)*(LOOP_END-LOOP_START) 
     three passes per layer, then issue one grouped GEMM per expert.
   * **Speculation:** layers 16/17 pass-2 divergence is the acceptance cap for early-pass drafts.
 
+## KV sensitivity atlas (`inkling kv-atlas`)
+
+1-load per-slot decode probes (`--loop-cd 0.35`, `pos > 1024` so all SWA windows are full) map two
+axes across all 48 executions alongside `inkling loopkv-sweep`:
+
+- **Monotonic depth gradient (both SWA window length and KV quantization):**
+  - *Prelude (`L00-L05`) & early Pass 0 (`L06-L08`)* are the only slots sensitive to either window
+    truncation (`1024 -> 128`) or low-bit quantization, because early perturbations cascade across
+    40+ downstream MoE routing steps.
+  - *Pass 1 (`L06-L16`)* drops ~3x in sensitivity; *Pass 2 SWA (`L06-L16`)* drops ~10x; *Tail SWA
+    (`L18-L22`)* drops ~25x (`L19-L22` are nearly invariant at `W = 128` and 3-bit WHT Lloyd-Max).
+  - Shrinking all 40 SWA slots 8x (`1024 -> 128`) stays around `KLD ~ 0.027`; a depth-tapered SWA
+    window (`Pre+P0` long, `P1` medium, `P2+Tail` `128-256`) saves most SWA VRAM at `< 0.01` KLD.
+- **Full-48 WHT-128 Gaussian Lloyd-Max 4-bit KV:**
+  - Applying WHT-128 Lloyd-Max 4-bit to *all 48 slots* (including all 40 SWA slots) matches hybrid
+    `full-4bit + swa-8bit` in KLD (`~0.014` vs `~0.0125`) with lower worst-token KLD, cutting SWA
+    storage nearly in half without losing accuracy. Even 3-bit WHT Lloyd-Max across all 48 slots
+    stays at `KLD ~ 0.024`.
+- **Opposite K vs V asymmetry on full attention vs SWA:**
+  - *Full attention (8 slots):* **K** is more sensitive than **V** (`k4_v2` stays at `KLD ~ 0.018`,
+    while `k2_v4` doubles to `~0.037`), because K dot products govern global retrieval.
+  - *SWA (40 slots):* **V** is more sensitive than **K** (`k2_v4` stays at `KLD ~ 0.020`, while
+    `k4_v2` doubles to `~0.041`), because the 16-dim fp32 relative bias anchors local attention
+    weights while V carries local token semantics.
+- **Pass-1 chord geometry (`L06-L17`):**
+  - Under `l02`/`p12` (which keep Pass 0 and Pass 2 K/V), Pass 1 lies on the chord `(1-a)*KV_0 + a*KV_2`
+    (`a ~ 0.60-0.65` on `L06-L15`, `~0.50` on `L16`, `a_V ~ 0.35` on `L17`), beating both endpoints
+    on all 12 loop layers.
+
 ## External: Betelgeuse
 
 - Repo: <https://github.com/Betelgeuse-AI/Betelgeuse>; oracle docs: `docs/oracle.md`.
