@@ -1093,7 +1093,7 @@ fn kv_atlas(o: &Opts) {
         docs.len(), eng.loop_cd.get()
     );
 
-    type Cfg = (String, [u32; N_SLOT], [(u8, u8); N_SLOT]);
+    type Cfg = (String, String, String, String, [u32; N_SLOT], [(u8, u8); N_SLOT]);
     let mut cfgs: Vec<Cfg> = Vec::new();
     let base_win = [EXT as u32; N_SLOT];
     let base_q = [(0u8, 0u8); N_SLOT];
@@ -1123,7 +1123,7 @@ fn kv_atlas(o: &Opts) {
             for w in [512u32, 256, 128] {
                 let mut win = base_win;
                 for &s in sls { win[s] = w; }
-                cfgs.push((format!("grp:{gname}:W{w}"), win, base_q));
+                cfgs.push((format!("grp:{gname}:W{w}"), "per_loop".into(), format!("{gname}:W{w}"), "fp16".into(), win, base_q));
             }
         }
         // Per-slot W=128 sensitivity map across all 40 SWA slots
@@ -1131,7 +1131,7 @@ fn kv_atlas(o: &Opts) {
             if !*is_swa { continue; }
             let mut win = base_win;
             win[*s] = 128;
-            cfgs.push((format!("only:{name}:W128"), win, base_q));
+            cfgs.push((format!("only:{name}:W128"), "per_loop".into(), format!("{name}:W128"), "fp16".into(), win, base_q));
         }
     } else if mode == "quant" {
         let all48 = slots_in(&|_, _, _| true);
@@ -1149,7 +1149,7 @@ fn kv_atlas(o: &Opts) {
         let mut add_q = |label: String, sls: &[usize], kb: u8, vb: u8| {
             let mut q = base_q;
             for &s in sls { q[s] = (kb, vb); }
-            cfgs.push((label, base_win, q));
+            cfgs.push((label.clone(), "per_loop".into(), "w1024".into(), label, base_win, q));
         };
         for b in [8u8, 4, 3, 2] {
             add_q(format!("all48:kv{b}"), &all48, b, b);
@@ -1174,45 +1174,150 @@ fn kv_atlas(o: &Opts) {
         drop(add_q);
         // Practical production hybrid combos!
         {
-            // Current production: full=4b, swa=8b
             let mut q = base_q;
             for &s in &full8 { q[s] = (4, 4); }
             for &s in &swa40 { q[s] = (8, 8); }
-            cfgs.push(("combo:full4_swa8(prod)".into(), base_win, q));
+            cfgs.push(("combo:full4_swa8(prod)".into(), "per_loop".into(), "w1024".into(), "full4_swa8".into(), base_win, q));
         }
         {
-            // full=4b, loop-swa=4b, pre/tail-swa=8b
             let mut q = base_q;
             for &s in &full8 { q[s] = (4, 4); }
             for &s in &loop_swa { q[s] = (4, 4); }
             for &s in &pre_swa { q[s] = (8, 8); }
             for &s in &tail_swa { q[s] = (8, 8); }
-            cfgs.push(("combo:full4_loopswa4_pt8".into(), base_win, q));
+            cfgs.push(("combo:full4_loopswa4_pt8".into(), "per_loop".into(), "w1024".into(), "full4_loopswa4_pt8".into(), base_win, q));
         }
         {
-            // full=4b, loop-swa=3b, pre/tail-swa=8b
             let mut q = base_q;
             for &s in &full8 { q[s] = (4, 4); }
             for &s in &loop_swa { q[s] = (3, 3); }
             for &s in &pre_swa { q[s] = (8, 8); }
             for &s in &tail_swa { q[s] = (8, 8); }
-            cfgs.push(("combo:full4_loopswa3_pt8".into(), base_win, q));
+            cfgs.push(("combo:full4_loopswa3_pt8".into(), "per_loop".into(), "w1024".into(), "full4_loopswa3_pt8".into(), base_win, q));
         }
         {
-            // full=3b, swa=4b
             let mut q = base_q;
             for &s in &full8 { q[s] = (3, 3); }
             for &s in &swa40 { q[s] = (4, 4); }
-            cfgs.push(("combo:full3_swa4".into(), base_win, q));
+            cfgs.push(("combo:full3_swa4".into(), "per_loop".into(), "w1024".into(), "full3_swa4".into(), base_win, q));
+        }
+    } else if mode == "joint" {
+        // Joint Loop-KV x SWA-Atlas (W >= 128) x Quantization atlas in ONE load!
+        // Build named SWA window profiles (all >= 128 per literature floor).
+        let build_win = |f: &dyn Fn(usize, usize) -> u32| -> [u32; N_SLOT] {
+            let mut w = base_win;
+            for ip in 0..LOOP_START { if swa_phys[ip] { w[ip] = f(0, ip); } }
+            for pass in 0..3 {
+                for ip in LOOP_START..LOOP_END {
+                    if swa_phys[ip] { w[slot_of(pass, ip)] = f(pass + 1, ip); }
+                }
+            }
+            for ip in LOOP_END..N_PHYS { if swa_phys[ip] { w[ip] = f(4, ip); } }
+            w
+        };
+        // stage: 0=Pre, 1=P0, 2=P1, 3=P2, 4=Tail
+        let swa_profiles: Vec<(&str, [u32; N_SLOT])> = vec![
+            ("w1024",      base_win),
+            ("taper_mild", build_win(&|st, _| match st { 0 => 1024, 1 | 2 => 512, 3 => 256, _ => 128 })),
+            ("taper_med",  build_win(&|st, _| match st { 0 | 1 => 512, 2 => 256, _ => 128 })),
+            ("taper_grad", build_win(&|st, ip| match st {
+                0 => if ip <= 3 { 512 } else { 256 },
+                1 => if ip <= 8 { 512 } else { 256 },
+                2 => 256,
+                _ => 128,
+            })),
+            ("taper_agg",  build_win(&|st, _| match st { 0 => 512, 1 => 256, _ => 128 })),
+            ("w512",       build_win(&|_, _| 512)),
+            ("w256",       build_win(&|_, _| 256)),
+            ("w128",       build_win(&|_, _| 128)),
+        ];
+
+        let build_q = |f: &dyn Fn(usize, usize, bool) -> (u8, u8)| -> [(u8, u8); N_SLOT] {
+            let mut q = base_q;
+            for ip in 0..LOOP_START { q[ip] = f(0, ip, swa_phys[ip]); }
+            for pass in 0..3 {
+                for ip in LOOP_START..LOOP_END { q[slot_of(pass, ip)] = f(pass + 1, ip, swa_phys[ip]); }
+            }
+            for ip in LOOP_END..N_PHYS { q[ip] = f(4, ip, swa_phys[ip]); }
+            q
+        };
+        let q_profiles: Vec<(&str, [(u8, u8); N_SLOT])> = vec![
+            ("fp16",       base_q),
+            ("full4_swa8", build_q(&|_, _, s| if s { (8, 8) } else { (4, 4) })),
+            ("all_kv4",    build_q(&|_, _, _| (4, 4))),
+            ("depth_q43",  build_q(&|st, _, s| if !s || st <= 1 { (4, 4) } else { (3, 3) })),
+            ("depth_k2v4", build_q(&|st, _, s| if !s || st <= 1 { (4, 4) } else { (2, 4) })),
+            ("full4_swa3", build_q(&|_, _, s| if s { (3, 3) } else { (4, 4) })),
+            ("all_kv3",    build_q(&|_, _, _| (3, 3))),
+        ];
+
+        // 1. Full 3-way joint grid across Loop-KV x SWA-Atlas x Quant!
+        for plan in ["per_loop", "l02f", "l02r", "no_swa"] {
+            for (sname, win) in &swa_profiles {
+                for (qname, q) in &q_profiles {
+                    // Keep grid compact (~115 configs): full cross on key SWA tapers, plus fp16/kv4/all_kv4 on all SWA profiles
+                    let key_s = matches!(*sname, "w1024" | "taper_mild" | "taper_med" | "taper_grad" | "taper_agg");
+                    let key_q = matches!(*qname, "fp16" | "full4_swa8" | "all_kv4");
+                    if !(key_s || key_q) { continue; }
+                    if plan == "per_loop" && *sname == "w1024" && *qname == "fp16" { continue; }
+                    cfgs.push((
+                        format!("{plan}|{sname}|{qname}"),
+                        plan.into(), (*sname).into(), (*qname).into(), *win, *q,
+                    ));
+                }
+            }
+        }
+        // 2. Per-layer loop quantization sensitivity INSIDE l02f and no_swa (kv3 on each L06..L17)
+        for plan in ["l02f", "no_swa"] {
+            for ip in LOOP_START..LOOP_END {
+                let mut q = base_q;
+                for pass in 0..3 { q[slot_of(pass, ip)] = (3, 3); }
+                let kind = if swa_phys[ip] { "SWA" } else { "FULL" };
+                cfgs.push((
+                    format!("loopq:{plan}:L{ip:02}({kind}):kv3"),
+                    plan.into(), "w1024".into(), format!("only_L{ip:02}_kv3"), base_win, q,
+                ));
+            }
         }
     } else {
-        panic!("unknown INK_ATLAS_MODE={mode:?} (expected swa or quant)");
+        panic!("unknown INK_ATLAS_MODE={mode:?} (expected swa, quant, or joint)");
     }
 
-    println!("{:<32} {:>10} {:>10} {:>10} {:>8}", "label", "KLD(r||o)", "KLD(o||r)", "worst", "argmax");
+    println!("{:<34} {:>7} {:>6} {:>10} {:>10} {:>10} {:>8}", "label", "rows", "avgW", "KLD(r||o)", "KLD(o||r)", "worst", "argmax");
     let mut json_rows: Vec<String> = Vec::new();
     let mut lg = vec![0f32; nv];
-    for (label, win, q) in &cfgs {
+    let row_b = |bits: u8| -> f64 {
+        match bits { 0 => 256.0, 8 => 128.0, 4 => 68.0, 3 => 52.0, 2 => 36.0, _ => 256.0 }
+    };
+    for (label, plan_s, swa_s, q_s, win, q) in &cfgs {
+        let plan = engine::LoopKvPlan::parse(plan_s).unwrap();
+        eng.set_loop_kv_probe(plan);
+        let (slot_kind, _, n_swa, n_full) = engine::kv_slot_layout(&swa_phys, plan);
+        // Compute REAL physical owner window (max across all passes sharing a physical SWA slot)
+        // and REAL physical owner byte cost (max bits across sharing passes, so VRAM is never understated!).
+        let mut phys_w = vec![0u32; n_swa];
+        let mut phys_swa_rb = vec![0f64; n_swa];
+        let mut phys_full_rb = vec![0f64; n_full];
+        for slot in 0..N_SLOT {
+            let (is_swa, idx) = slot_kind[slot];
+            let (kb, vb) = q[slot];
+            let rb = 0.5 * (row_b(kb) + row_b(vb)); // avg bytes per K or V row (128 dims)
+            if is_swa {
+                phys_w[idx] = phys_w[idx].max(win[slot]);
+                phys_swa_rb[idx] = phys_swa_rb[idx].max(rb);
+            } else {
+                phys_full_rb[idx] = phys_full_rb[idx].max(rb);
+            }
+        }
+        let avg_w: f64 = phys_w.iter().map(|&x| x as f64).sum::<f64>() / n_swa.max(1) as f64;
+        // Exact SWA MiB/stream (each physical slot needs ceil(W/32)+1 pages x 2*NKV*32*rb)
+        let swa_mib: f64 = (0..n_swa)
+            .map(|i| ((phys_w[i] as usize).div_ceil(32) + 1) as f64 * (2.0 * 8.0 * 32.0 * phys_swa_rb[i]))
+            .sum::<f64>() / 1048576.0;
+        let full_mib_per_1k: f64 = (0..n_full)
+            .map(|i| 1024.0 * 2.0 * 8.0 * phys_full_rb[i])
+            .sum::<f64>() / 1048576.0;
+
         eng.swa_win_probe = *win;
         eng.kv_qbits_probe = *q;
         let (mut kld_ab, mut kld_ba, mut worst) = (0f64, 0f64, 0f64);
@@ -1239,10 +1344,13 @@ fn kv_atlas(o: &Opts) {
         assert_eq!(idx, npos);
         let ab_m = kld_ab / npos as f64;
         let ba_m = kld_ba / npos as f64;
-        println!("{:<32} {:>10.6} {:>10.6} {:>10.6} {:>3}/{:<4}", label, ab_m, ba_m, worst, agree, npos);
+        println!(
+            "{:<34} {:>2}({:>2}+{}) {:>5.0} {:>10.6} {:>10.6} {:>10.6} {:>3}/{:<4}",
+            label, n_swa + n_full, n_swa, n_full, avg_w, ab_m, ba_m, worst, agree, npos
+        );
         json_rows.push(format!(
-            "  {{\"label\":{:?},\"kld_ref_ours\":{:.8},\"kld_ours_ref\":{:.8},\"worst\":{:.8},\"agree\":{},\"npos\":{}}}",
-            label, ab_m, ba_m, worst, agree, npos
+            "  {{\"label\":{:?},\"loop_kv\":{:?},\"swa_profile\":{:?},\"quant_profile\":{:?},\"n_swa\":{},\"n_full\":{},\"avg_swa_w\":{:.1},\"swa_mib_stream\":{:.3},\"full_mib_1k\":{:.3},\"kld_ref_ours\":{:.8},\"kld_ours_ref\":{:.8},\"worst\":{:.8},\"agree\":{},\"npos\":{}}}",
+            label, plan_s, swa_s, q_s, n_swa, n_full, avg_w, swa_mib, full_mib_per_1k, ab_m, ba_m, worst, agree, npos
         ));
     }
     if !o.out_path.is_empty() {

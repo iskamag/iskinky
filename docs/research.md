@@ -95,7 +95,26 @@ axes across all 48 executions alongside `inkling loopkv-sweep`:
 - **Pass-1 chord geometry (`L06-L17`):**
   - Under `l02`/`p12` (which keep Pass 0 and Pass 2 K/V), Pass 1 lies on the chord `(1-a)*KV_0 + a*KV_2`
     (`a ~ 0.60-0.65` on `L06-L15`, `~0.50` on `L16`, `a_V ~ 0.35` on `L17`), beating both endpoints
-    on all 12 loop layers.
+    in offline cosine, though causal decode evaluation rejected chord blending due to norm shrinkage
+    and off-manifold key distortion (see `ROCM.md`).
+- **Joint Loop-KV x SWA-Atlas x Quantization (`INK_ATLAS_MODE=joint inkling kv-atlas`, `--loop-cd 0.35`,
+  64 real decode tokens vs fp16 `per_loop W=1024`):**
+  - **Strong sub-additivity:** combining Loop-KV sharing, SWA window truncation (`W >= 128`), and
+    WHT quantization yields a median **0.64x** of the additive sum of marginals across 57 measured
+    triples (`0.45x-1.20x`).
+  - **Uniform SWA-256 / SWA-128 beats multi-tier tapering on the Pareto frontier:**
+    - `per_loop | W=1024 | full4+swa3`: `KLD = 0.0142`, worst `0.082` (`61/64`, `33.5 MiB/stream` SWA).
+    - `per_loop | W=256 | all48:kv4`: `KLD = 0.0175`, worst `0.330` (`61/64`, `12.0 MiB/stream` SWA) —
+      dominates multi-tier SWA tapers (`taper_mild/med/grad`, `0.025-0.031`).
+    - `l02f | W=128 | all48:kv4`: `KLD = 0.0252`, worst `0.323` (`62/64`, **`5.0 MiB/stream` SWA**,
+      16.5x smaller than `per_loop kv8` with a single uniform SWA pool).
+    - `no_swa | W=128 | all48:kv4`: `KLD = 0.0486`, worst `0.383` (`61/64`, **`3.5 MiB/stream` SWA**).
+  - **Per-layer loop quantization inside Loop-KV plans:** under `l02f`, `L06(SWA)` (`+0.0167`) is the
+    dominant 3-bit bottleneck while `L15`/`L16` are insensitive (`<= +0.0011`); under `no_swa`,
+    3-bit quantization on any individual shared loop SWA layer adds near-zero delta (`-0.0043` to
+    `+0.0003`, only `L17(FULL)` moves at `+0.0023`).
+  - `tools/mi/kv_pareto.py` loads `kv_atlas_joint.json` directly when present and uses the
+    calibrated joint table for target-KLD Pareto autoconfiguration.
 
 ## External: Betelgeuse
 
