@@ -53,12 +53,26 @@ fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
+/// Interleaved outer-layer spill order (Tail/Stem alternated with max spacing so async SDMA
+/// weight streaming hides DMA behind the 36-layer VRAM loop core and Tail/Stem compute):
+/// first to spill -> last to spill: `[18, 0, 21, 3, 19, 1, 22, 4, 20, 2, 23, 5]`.
+pub const OUTER_SPILL_ORDER: [usize; 12] = [18, 0, 21, 3, 19, 1, 22, 4, 20, 2, 23, 5];
+
+/// Higher return value = earlier spill to Host RAM (placed later in the greedy Device fill).
+fn outer_spill_rank(layer: usize) -> u32 {
+    match OUTER_SPILL_ORDER.iter().position(|&l| l == layer) {
+        // First to spill (pos 0 = L18) gets largest key so it lands at the tail of `ts`.
+        Some(pos) => (OUTER_SPILL_ORDER.len() - pos) as u32,
+        None => 0,
+    }
+}
+
 /// Execution-count priority for expert placement on `inkling2_loop`:
 /// - Non-expert tensors always stay on `Device` (priority 0).
 /// - Loop-core layers (`LOOP_START..LOOP_END` = `6..18`) execute `N_PASS = 3` times per token, so
 ///   they are pinned to `Device` ahead of 1x stem (`0..6`) and tail (`18..24`) layers (priority 1).
-/// - 1x stem/tail layers spill first (priority 2), grouped by layer (`gu` + `dn` stay paired so
-///   `CpuMoe` can run whole offloaded layers without split-side PCIe traffic).
+/// - 1x stem/tail layers spill first (priority 2) in interleaved Tail/Stem order (`OUTER_SPILL_ORDER`),
+///   grouped by layer (`gu` + `dn` stay paired so both `WeightStream` and `CpuMoe` handle whole layers).
 fn expert_tier_key(name: &str, expert: bool) -> (u8, u32, &str) {
     if !expert {
         return (0, 0, name);
@@ -68,21 +82,29 @@ fn expert_tier_key(name: &str, expert: bool) -> (u8, u32, &str) {
     if in_loop {
         (1, u32::MAX - l as u32, name)
     } else {
-        (2, u32::MAX - l as u32, name)
+        (2, outer_spill_rank(l), name)
     }
 }
 
 /// Decide where every tensor lives. `budget` is the number of bytes available for weights.
 pub fn plan(g: &Gguf, budget: usize) -> Weights {
+    plan_with_spill(g, budget, 0)
+}
+
+/// Same as `plan`, optionally forcing at least `min_outer_spill` outer MoE layers (from
+/// `OUTER_SPILL_ORDER`) into pinned Host RAM for async SDMA weight streaming (`--weight-stream-layers`).
+pub fn plan_with_spill(g: &Gguf, budget: usize, min_outer_spill: usize) -> Weights {
     let mut ts: Vec<Tensor> = g.tensors.values().map(|t| Tensor {
         name: t.name.clone(), file_off: t.file_off, bytes: t.nbytes, off: 0,
         tier: Tier::Device, expert: is_expert(&t.name),
     }).collect();
     ts.sort_by(|a, b| expert_tier_key(&a.name, a.expert).cmp(&expert_tier_key(&b.name, b.expert)));
+    let forced: &[usize] = &OUTER_SPILL_ORDER[..min_outer_spill.min(OUTER_SPILL_ORDER.len())];
     let (mut dev, mut host) = (0usize, 0usize);
     for t in ts.iter_mut() {
         let n = ((t.bytes as usize) + 255) / 256 * 256;
-        if is_host_always(&t.name) {
+        let force_host = t.expert && forced.contains(&(layer_of(&t.name) as usize));
+        if is_host_always(&t.name) || force_host {
             t.tier = Tier::Host;
             t.off = host as u64;
             host += n;
@@ -112,6 +134,21 @@ impl Weights {
     pub fn summary(&self) -> (usize, usize, usize, usize) {
         let nhost = self.tensors.iter().filter(|t| t.tier == Tier::Host).count();
         (self.dev_bytes, self.host_bytes, nhost, self.tensors.len())
+    }
+    /// Count distinct outer MoE layers (`0..LOOP_START` or `LOOP_END..N_PHYS`) that have at least
+    /// one expert tensor (`gu` or `dn`) placed in `Tier::Host`, and return `(n_layers, max_gu_bytes, max_dn_bytes)`.
+    pub fn outer_host_moe_stats(&self) -> (usize, usize, usize) {
+        let mut seen = [false; crate::engine::N_PHYS];
+        let (mut max_gu, mut max_dn) = (0usize, 0usize);
+        for t in &self.tensors {
+            if !t.expert || t.tier != Tier::Host { continue; }
+            let l = layer_of(&t.name) as usize;
+            if l >= crate::engine::LOOP_START && l < crate::engine::LOOP_END { continue; }
+            if l < seen.len() { seen[l] = true; }
+            if t.name.contains("gate_up") { max_gu = max_gu.max(t.bytes as usize); }
+            else if t.name.contains("down") { max_dn = max_dn.max(t.bytes as usize); }
+        }
+        (seen.iter().filter(|&&b| b).count(), max_gu, max_dn)
     }
 }
 
@@ -169,12 +206,15 @@ mod tests {
         ];
         names.sort_by(|a, b| expert_tier_key(a.0, a.1).cmp(&expert_tier_key(b.0, b.1)));
         let ordered: Vec<&str> = names.into_iter().map(|(n, _)| n).collect();
-        // Non-expert first, then 3x loop core (17, 6), then 1x tail/stem (23, 18, 5, 0)
+        // Non-expert first, then 3x loop core (17, 6), then 1x outer layers with interleaved spill
+        // order at the tail (L5/L23 stay resident longest; L0 and L18 spill first!).
         assert_eq!(ordered[0], "token_embd.weight");
         assert_eq!(ordered[1], "blk.17.ffn_down_exps.weight");
         assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
-        assert_eq!(ordered[3], "blk.23.ffn_down_exps.weight");
-        assert_eq!(ordered[6], "blk.0.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[3], "blk.5.ffn_down_exps.weight");
+        assert_eq!(ordered[4], "blk.23.ffn_down_exps.weight");
+        assert_eq!(ordered[5], "blk.0.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[6], "blk.18.ffn_gate_up_exps.weight");
         assert!(is_host_always("token_embd.weight"));
         assert!(!is_host_always("output.weight"));
     }

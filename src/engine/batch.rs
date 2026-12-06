@@ -279,6 +279,7 @@ impl Engine {
         if let Some(vecs) = cfg.inject { self.batch_inject(&e, d, ntok, vecs); }
 
         self.done.set(0);
+        self.wstream_begin(ntok);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -400,6 +401,7 @@ impl Engine {
         // after the sampler: the chosen token is the stats row's `chosen` entry
         cfg.stats &= logits && sampling.is_some();
         if cfg.stats { self.encode_logit_stats(&e, &d.buf, ntok, d.logits_stride as u32, d.logits_off, true); }
+        self.wstream_end();
         e.end();
     }
 
@@ -1317,18 +1319,25 @@ impl Engine {
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
+        let ws_acq = self.wstream_acquire(e, ip);
+        let gu_addr = ws_acq.and_then(|(_, g, _)| g).unwrap_or(l.gu.off);
+        let dn_addr = ws_acq.and_then(|(_, _, d)| d).unwrap_or(l.dn.off);
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_lo: gu_addr as u32, gu_hi: (gu_addr >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
             gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
-            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_lo: dn_addr as u32, dn_hi: (dn_addr >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 0],
         };
-        let cpu_side = self.cpu_moe.borrow().as_ref()
-            .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off));
+        let cpu_side = if ws_acq.is_some() {
+            crate::cpu_moe::MoeSide::None
+        } else {
+            self.cpu_moe.borrow().as_ref()
+                .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off))
+        };
         if cpu_side == crate::cpu_moe::MoeSide::Both {
             self.moe_cpu_batch(d, ntok, x_off, sel, Arena::vec(out), l);
             let spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
@@ -1398,6 +1407,9 @@ impl Engine {
             }
             if ntok > MVB_NT { e.buf(&d.buf, 0, 2); }
         }
+        }
+        if let Some((slot_idx, _, _)) = ws_acq {
+            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
@@ -1638,6 +1650,7 @@ impl Engine {
         *self.qualia_gates.borrow_mut() = QualiaGates::build(&self.gpu, &self.qualia_gates_src.borrow());
         *self.qualia_lowranks.borrow_mut() = QualiaLowRanks::build(&self.gpu, &self.qualia_lowranks_src.borrow());
         *self.qualia_logits.borrow_mut() = QualiaLogits::build(&self.gpu, &self.qualia_logits_src.borrow());
+        if let Some(ws) = self.weight_stream.as_ref() { ws.invalidate(); }
         self.gpu.sync();
         let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
         eprintln!(

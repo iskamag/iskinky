@@ -552,3 +552,277 @@ fn gigabatch_decode_parity() {
     }
     println!("  [gigabatch B={streams} top-k/top-p] 4 steps x {streams} streams OK");
 }
+
+#[test]
+#[ignore]
+fn outer_weight_stream_parity() {
+    use inkling::engine::{BatchSample, DEFAULT_LOOP_CD};
+    use inkling::kivi::KvFmt;
+    use inkling::paged::PageBudget;
+    use inkling::sparse::SparseCfg;
+
+    // Force 4 interleaved outer MoE layers (L18, L0, L21, L3) to Host RAM with a 2-slot async
+    // SDMA staging ring and verify 0.00e0 bit-exact parity against GPU direct PCIe reads across
+    // prefill and B=16 batched decode (plain + --loop-cd). Disable CpuMoe so direct PCIe runs
+    // the exact same GPU sdot4 MoE kernels as the VRAM-staged weight_stream path!
+    unsafe { std::env::set_var("INK_CPU_MOE", "0"); }
+    let streams = 16usize;
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            kv8: true,
+            full_fmt: Some(KvFmt::Kivi64),
+            swa_fmt: Some(KvFmt::Kivi64),
+            swa_window: Some(512),
+            sparse: SparseCfg { top_k: 16, prefetch_k: 20, sink_pages: 4, recent_pages: 4 },
+            kv_host: true,
+            kv_host_mib: Some(256),
+            streams,
+            page_budget: Some(PageBudget::from_env()),
+            weight_stream_layers: 4,
+            ..Default::default()
+        },
+    );
+    let (nl, ns, _, _, _) = eng.weight_stream_stats().expect("weight_stream must be active");
+    assert!(nl >= 4, "expected >= 4 offloaded outer layers, got {nl}");
+    assert_eq!(ns, 2, "expected 2-slot double-buffered ring for >= 3 outer layers");
+
+    let tk = Tokenizer::load(&eng.g);
+    let prompts: Vec<Vec<u32>> = (0..streams).map(|s| prompt(200 + (s * 19) % 120, s + 300)).collect();
+    let steps = 6usize;
+
+    for &(label, cd) in &[("plain", 0.0f32), ("loop_cd", DEFAULT_LOOP_CD)] {
+        eng.loop_cd.set(cd);
+        eng.loop_cd_pass.set(0);
+
+        // 1. Direct PCIe baseline (`INK_NO_WEIGHT_STREAM=1`, same exact host weights)
+        unsafe { std::env::set_var("INK_NO_WEIGHT_STREAM", "1"); }
+        eng.reset();
+        let mut poss_a = vec![0usize; streams];
+        let mut cur_a = vec![0u32; streams];
+        for s in 0..streams {
+            cur_a[s] = Session::with_stream(&eng, &tk, s).prefill(&prompts[s]);
+            poss_a[s] = prompts[s].len();
+        }
+        let mut ref_logits = Vec::new();
+        let mut ref_toks: Vec<Vec<u32>> = (0..streams).map(|s| vec![cur_a[s]]).collect();
+        let greedy = vec![BatchSample::greedy(); streams];
+        for step in 1..steps {
+            let items: Vec<(usize, usize)> = (0..streams).map(|s| {
+                eng.set_tokens_on(s, poss_a[s], &[cur_a[s]]);
+                (s, poss_a[s])
+            }).collect();
+            if step == 1 {
+                eng.step_batch_seqs(&items, true, None).waitUntilCompleted();
+                for s in [0usize, 7, 15] { ref_logits.push((s, eng.batch_logits(s))); }
+                for s in 0..streams {
+                    let t = argmax(&eng.batch_logits(s));
+                    cur_a[s] = t; poss_a[s] += 1; ref_toks[s].push(t);
+                }
+            } else {
+                eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+                let em = eng.read_compact_tokens(streams);
+                for s in 0..streams { cur_a[s] = em[s]; poss_a[s] += 1; ref_toks[s].push(em[s]); }
+            }
+        }
+
+        // 2. Async SDMA double-buffered outer-layer weight streaming (`w_stream`)
+        unsafe { std::env::remove_var("INK_NO_WEIGHT_STREAM"); }
+        eng.reset();
+        let mut poss_b = vec![0usize; streams];
+        let mut cur_b = vec![0u32; streams];
+        for s in 0..streams {
+            cur_b[s] = Session::with_stream(&eng, &tk, s).prefill(&prompts[s]);
+            poss_b[s] = prompts[s].len();
+        }
+        let mut got_toks: Vec<Vec<u32>> = (0..streams).map(|s| vec![cur_b[s]]).collect();
+        let mut max_diff = 0.0f32;
+        for step in 1..steps {
+            let items: Vec<(usize, usize)> = (0..streams).map(|s| {
+                eng.set_tokens_on(s, poss_b[s], &[cur_b[s]]);
+                (s, poss_b[s])
+            }).collect();
+            if step == 1 {
+                eng.step_batch_seqs(&items, true, None).waitUntilCompleted();
+                for (s, exp_l) in &ref_logits {
+                    let got_l = eng.batch_logits(*s);
+                    for (&a, &b) in got_l.iter().zip(exp_l) { max_diff = max_diff.max((a - b).abs()); }
+                }
+                for s in 0..streams {
+                    let t = argmax(&eng.batch_logits(s));
+                    cur_b[s] = t; poss_b[s] += 1; got_toks[s].push(t);
+                }
+            } else {
+                eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+                let em = eng.read_compact_tokens(streams);
+                for s in 0..streams { cur_b[s] = em[s]; poss_b[s] += 1; got_toks[s].push(em[s]); }
+            }
+        }
+        assert_eq!(max_diff, 0.0, "{label}: weight_stream vs direct PCIe logit diff {max_diff:.4e}");
+        assert_eq!(got_toks, ref_toks, "{label}: weight_stream vs direct PCIe token mismatch");
+        let (nl, ns, bytes, copies, hits) = eng.weight_stream_stats().unwrap();
+        assert!(copies > 0 && hits > 0, "{label}: expected active SDMA copies/hits");
+        println!(
+            "  [weight_stream {label}] B={streams} x {steps} steps: 0.00e0 BIT-EXACT vs direct PCIe | {nl}L/{ns}s {:.2} GiB ({copies} dma, {hits} hit)",
+            bytes as f64 / (1u64 << 30) as f64
+        );
+    }
+    unsafe { std::env::remove_var("INK_CPU_MOE"); }
+}
+
+#[test]
+#[ignore]
+fn gigabatch_40x32k_bench() {
+    use inkling::engine::{BatchSample, PackedSeg};
+    use inkling::kivi::KvFmt;
+    use inkling::paged::{PageBudget, KV_BLK};
+    use inkling::sparse::SparseCfg;
+    use std::time::Instant;
+
+    // Steady-state gigabatch A/B at B=40, c=32K on ONE 16 GiB RX 6800:
+    // PF-KIVI64 + SWA=512 + pinned Host-RAM full KV (10.5 GiB) + VRAM Quest + VRAM hot-cache +
+    // async double-buffered SDMA outer-layer weight streaming (`w_stream`).
+    unsafe { std::env::set_var("INK_CPU_MOE", "0"); }
+    let streams: usize = std::env::var("INK_BENCH_B").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let target_ctx: usize = std::env::var("INK_BENCH_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+    let steps: usize = std::env::var("INK_BENCH_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    let host_mib: usize = std::env::var("INK_BENCH_HOST_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(11264);
+    let suffix_len = 512usize;
+    let base_pages = (target_ctx - suffix_len - 256) / KV_BLK; // ~992 sealed full pages/stream (~31,744 tok)
+    let p0_suffix = base_pages * KV_BLK;
+
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: target_ctx,
+            kv8: true,
+            full_fmt: Some(KvFmt::Kivi64),
+            swa_fmt: Some(KvFmt::Kivi64),
+            swa_window: Some(512),
+            sparse: SparseCfg { top_k: 16, prefetch_k: 20, sink_pages: 4, recent_pages: 4 },
+            kv_host: true,
+            kv_host_mib: Some(host_mib),
+            streams,
+            page_budget: Some(PageBudget::from_env()),
+            ..Default::default()
+        },
+    );
+    eng.loop_cd.set(0.0);
+    let tk = Tokenizer::load(&eng.g);
+
+    // 1. Prefill a real 32K-token code corpus from this repo on stream 0 (~18s) so all ~1,000
+    //    pages have genuine, distinct real-world KV distributions (zero cyclic duplicate ties!).
+    let t_setup = Instant::now();
+    let mut corpus = String::new();
+    for p in ["src/engine/batch.rs", "src/engine/prefill.rs", "src/engine/kv.rs", "src/serve/scheduler.rs"] {
+        if let Ok(s) = std::fs::read_to_string(p) { corpus.push_str(&s); corpus.push('\n'); }
+    }
+    let mut seed_prompt = tk.encode(&corpus, false);
+    while seed_prompt.len() < p0_suffix {
+        let cur = seed_prompt.clone();
+        seed_prompt.extend_from_slice(&cur);
+    }
+    seed_prompt.truncate(p0_suffix);
+    let _ = Session::with_stream(&eng, &tk, 0).prefill(&seed_prompt);
+    let base_raw: Vec<Vec<u8>> = (0..base_pages as u32).map(|lp| {
+        eng.read_page_all_slots_raw(1, lp)
+    }).collect();
+    eng.reset();
+
+    // 2. Populate `streams x base_pages` UNIQUE physical Host-RAM full pages (~10 GiB real Host KV
+    //    + ~640 MiB real VRAM Quest summaries) with distinct page permutations and a unique 512-tok
+    //    real-code suffix per stream!
+    eng.ensure_batch(suffix_len);
+    let mut poss = vec![0usize; streams];
+    let mut cur_toks = vec![0u32; streams];
+    for s in 0..streams {
+        for lp in 0..base_pages {
+            let pid = eng.alloc_page_at(s, 1, lp);
+            let src_lp = (lp + s * 23) % base_pages;
+            eng.write_page_all_slots_raw(1, pid, &base_raw[src_lp]);
+        }
+        eng.sync_stream_tables(s);
+        let mut suf = tk.encode(&format!("// Agent #{s:02}: Refactor and optimize function group {s} from the context above.\nfn optimize_task_{s}() {{\n"), false);
+        let tail_start = (s * 197) % (seed_prompt.len().saturating_sub(suffix_len).max(1));
+        suf.extend_from_slice(&seed_prompt[tail_start..]);
+        suf.truncate(suffix_len);
+        eng.set_tokens_on(s, p0_suffix, &suf);
+        let seg = [PackedSeg {
+            seq: s, p0: p0_suffix, len: suffix_len, want_logits: true,
+            sample: BatchSample::greedy(), swa_min_kpos: p0_suffix,
+        }];
+        eng.prefill_packed(&seg).waitUntilCompleted();
+        cur_toks[s] = eng.read_token_dev_on(s, p0_suffix + suffix_len);
+        poss[s] = p0_suffix + suffix_len;
+    }
+    eprintln!(
+        "[40x32k setup] B={streams} at pos={} ({} unique Host-RAM full pages = {:.2} GiB) ready in {:.2?}",
+        poss[0],
+        streams * base_pages,
+        (streams * base_pages * 8 * 32768) as f64 / (1u64 << 30) as f64,
+        t_setup.elapsed()
+    );
+
+    // 3. Warm up hot-cache (8 steps) so steady-state A/B measures hot steady-state throughput.
+    let greedy = vec![BatchSample::greedy(); streams];
+    for _ in 0..8 {
+        let items: Vec<(usize, usize)> = (0..streams).map(|s| {
+            eng.set_tokens_on(s, poss[s], &[cur_toks[s]]);
+            (s, poss[s])
+        }).collect();
+        eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+        let em = eng.read_compact_tokens(streams);
+        for s in 0..streams { cur_toks[s] = em[s]; poss[s] += 1; }
+    }
+
+    // 4. Interleaved A/B (`INK_BENCH_PAIRS`, default 3): A = direct PCIe vs B = async SDMA `w_stream`!
+    let pairs: usize = std::env::var("INK_BENCH_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let only_ws = std::env::var("INK_BENCH_ONLY_WS").map_or(false, |v| v != "0");
+    let mut a_tps = Vec::new();
+    let mut b_tps = Vec::new();
+    for pair in 1..=pairs {
+        let arms: &[(&str, bool)] = if only_ws { &[("wstream_sdma", false)] } else { &[("direct_pcie", true), ("wstream_sdma", false)] };
+        for &(tag, no_ws) in arms {
+            if no_ws { unsafe { std::env::set_var("INK_NO_WEIGHT_STREAM", "1"); } }
+            else     { unsafe { std::env::remove_var("INK_NO_WEIGHT_STREAM"); } }
+            let (h0, m0, p0) = eng.hot_cache_stats();
+            let t0 = Instant::now();
+            for _ in 0..steps {
+                let items: Vec<(usize, usize)> = (0..streams).map(|s| {
+                    eng.set_tokens_on(s, poss[s], &[cur_toks[s]]);
+                    (s, poss[s])
+                }).collect();
+                eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+                let em = eng.read_compact_tokens(streams);
+                for s in 0..streams { cur_toks[s] = em[s]; poss[s] += 1; }
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let (h1, m1, p1) = eng.hot_cache_stats();
+            let dh = h1 - h0; let dm = m1 - m0; let dp = p1 - p0;
+            let hit_pct = 100.0 * dh as f64 / (dh + dm).max(1) as f64;
+            let tps = (streams * steps) as f64 / dt;
+            let ms_step = dt * 1e3 / steps as f64;
+            let ws_str = eng.weight_stream_stats()
+                .map(|(nl, ns, bytes, copies, hits)| format!(" | wstream {nl}L/{ns}s {:.1} GiB ({copies} dma, {hits} hit)", bytes as f64 / (1u64 << 30) as f64))
+                .unwrap_or_default();
+            println!(
+                "  [Pair {pair} {tag:12}] B={streams} c={} | {tps:6.1} tok/s ({ms_step:6.2} ms/step) | hot-cache {hit_pct:.1}% ({dh}/{}, +{dp} pf){ws_str}",
+                poss[0], dh + dm
+            );
+            if no_ws { a_tps.push(tps); } else { b_tps.push(tps); }
+        }
+    }
+    if !a_tps.is_empty() && !b_tps.is_empty() {
+        let avg_a = a_tps.iter().sum::<f64>() / a_tps.len() as f64;
+        let avg_b = b_tps.iter().sum::<f64>() / b_tps.len() as f64;
+        println!(
+            "=== {pairs}-pair A/B summary (B={streams}, c~{target_ctx}): direct_pcie={avg_a:.1} tok/s vs wstream_sdma={avg_b:.1} tok/s ({:+.1}%) ===",
+            100.0 * (avg_b - avg_a) / avg_a
+        );
+    }
+    unsafe {
+        std::env::remove_var("INK_NO_WEIGHT_STREAM");
+        std::env::remove_var("INK_CPU_MOE");
+    }
+}

@@ -60,6 +60,7 @@ options:
   --kv-host         offload paged full-attention K/V pool to zero-copy pinned Host RAM (0 B VRAM for full KV; SWA stays in VRAM)
   --kv-host-mib N   pinned Host-RAM budget in MiB for --kv-host in batch-paged/serve-paged (default 2048)
   --kv-host-cache-pages N  VRAM hot-page cache lines per full slot for --kv-host --sparse-topk (0 = off, default auto)
+  --weight-stream-layers N spill at least N outer MoE layers (0..6, 18..24) to Host RAM for async SDMA weight streaming (0 = auto)
   --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
   --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
   --swa-replay N    SWA bounded replay window in tokens on --kv-cache-load (default 1024; 0 = exact paste if SWA saved)
@@ -293,6 +294,9 @@ fn parse() -> (String, Opts) {
             }
             "--kv-host-cache-pages" => {
                 engine::KV_HOST_CACHE_PAGES.store(v().parse::<isize>().expect("kv-host-cache-pages").max(0), std::sync::atomic::Ordering::Relaxed);
+            }
+            "--weight-stream-layers" => {
+                engine::WEIGHT_STREAM_LAYERS.store(v().parse::<usize>().expect("weight-stream-layers"), std::sync::atomic::Ordering::Relaxed);
             }
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -2953,8 +2957,11 @@ fn run_batch_paged(o: &Opts) {
             format!(" | hot-cache {:.0} MiB: {hits}/{tot} ({pct:.1}% hit, {misses} miss, {pf} pf)", eng.hot_cache_bytes() as f64 / 1048576.0)
         } else { String::new() }
     } else { String::new() };
+    let ws_note = if let Some((nl, ns, bytes, copies, hits)) = eng.weight_stream_stats() {
+        format!(" | wstream {nl}L/{ns}s: {:.1} GiB ({copies} dma, {hits} hit)", bytes as f64 / (1u64 << 30) as f64)
+    } else { String::new() };
     eprintln!(
-        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}",
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}",
         outcomes.len(), st.peak_batch,
         st.prompt_tokens, st.cached_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
@@ -2963,7 +2970,7 @@ fn run_batch_paged(o: &Opts) {
         st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
         elapsed,
         st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
-        cpu_note, hot_note,
+        cpu_note, hot_note, ws_note,
     );
 }
 

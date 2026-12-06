@@ -297,6 +297,7 @@ impl Engine {
              self.prefill_page_set(seq, 1, p0, t, opts.swa_min_kpos, self.page_set_slot(seq, 1, false))]
         } else { [None, None] };
         let tap_on = self.dspark_enabled();
+        self.wstream_begin(t);
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -368,6 +369,7 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
         }
+        self.wstream_end();
         e.end();
     }
 
@@ -665,8 +667,11 @@ impl Engine {
         }
         let max_tiles = (t * topk).div_ceil(tile) + NEXP;
         let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
+        let ws_acq = self.wstream_acquire(e, ip);
+        let gu_addr = ws_acq.and_then(|(_, g, _)| g).unwrap_or(l.gu.off);
+        let dn_addr = ws_acq.and_then(|(_, _, d)| d).unwrap_or(l.dn.off);
         let mut gu = MoeGemmArgs {
-            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+            w_lo: gu_addr as u32, w_hi: (gu_addr >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
@@ -690,7 +695,7 @@ impl Engine {
         let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
-            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+            w_lo: dn_addr as u32, w_hi: (dn_addr >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
@@ -701,6 +706,9 @@ impl Engine {
         else if dn_xq { dn.pad = 1; }
         self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
+        if let Some((slot_idx, _, _)) = ws_acq {
+            self.wstream_release(e, ip, slot_idx, true);
+        }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
@@ -1096,6 +1104,7 @@ impl Engine {
         let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc);
 
         let tap_on = self.dspark_enabled();
+        self.wstream_begin(total_t);
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
             cur = self.layer_b_packed(&e, total_t, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
@@ -1195,6 +1204,7 @@ impl Engine {
             self.encode_batch_sample(&e, &item, &samp, 0, ar.logits, ar.amax, None);
             wi += 1;
         }
+        self.wstream_end();
         e.end();
     }
 
@@ -1528,8 +1538,11 @@ impl Engine {
         }
         let max_tiles = (t * topk).div_ceil(tile) + NEXP;
         let (gtiles, gntiles) = if mg == "k_moe_gemm_q10" { (b.tiles_gu, b.ntiles_gu) } else { (b.tiles, b.ntiles) };
+        let ws_acq = self.wstream_acquire(e, ip);
+        let gu_addr = ws_acq.and_then(|(_, g, _)| g).unwrap_or(l.gu.off);
+        let dn_addr = ws_acq.and_then(|(_, _, d)| d).unwrap_or(l.dn.off);
         let mut gu = MoeGemmArgs {
-            w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
+            w_lo: gu_addr as u32, w_hi: (gu_addr >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
             wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles,
             out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
@@ -1552,7 +1565,7 @@ impl Engine {
         let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
         let mut dn = MoeGemmArgs {
-            w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
+            w_lo: dn_addr as u32, w_hi: (dn_addr >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
             wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: dtiles, ntiles_off: dntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
@@ -1563,6 +1576,9 @@ impl Engine {
         else if dn_xq { dn.pad = 1; }
         self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
+        if let Some((slot_idx, _, _)) = ws_acq {
+            self.wstream_release(e, ip, slot_idx, true);
+        }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
 

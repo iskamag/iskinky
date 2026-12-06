@@ -156,6 +156,7 @@ impl Engine {
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
         let e = &cx.e;
         self.bind(e);
+        self.wstream_begin(1);
         self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         self.paged_step_prepare(e, seq, pos);
         let ar = self.ar;
@@ -210,6 +211,7 @@ impl Engine {
         let mut cx = Cx { e: Enc::new(&cb), cb: None };
         let e = &cx.e;
         self.bind(e);
+        self.wstream_begin(1);
         self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         self.paged_step_prepare(e, seq, pos);
         let ar = self.ar;
@@ -251,6 +253,7 @@ impl Engine {
             "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
         let e = &cx.e;
         self.bind(e);
+        self.wstream_begin(1);
         self.encode_qualia_think_gpu(e, &[(seq, pos)]);
         // paged: allocate this step's page and refresh its page tables before any layer reads them
         if self.paged_decode() { self.paged_step_prepare(e, seq, pos); }
@@ -315,6 +318,7 @@ impl Engine {
             self.go(e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
         }
+        self.wstream_end();
     }
 
     /// Final output mix + RMSNorm on a hidden state, into `dst` (2304 floats).
@@ -1003,12 +1007,15 @@ impl Engine {
         if !in_cd { self.record_probe_tap(e, "sel", exec, sel, 2 * TOPK); }
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
+        let ws_acq = self.wstream_acquire(e, ip);
+        let gu_addr = ws_acq.and_then(|(_, g, _)| g).unwrap_or(l.gu.off);
+        let dn_addr = ws_acq.and_then(|(_, _, d)| d).unwrap_or(l.dn.off);
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_lo: gu_addr as u32, gu_hi: (gu_addr >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
             gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
-            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_lo: dn_addr as u32, dn_hi: (dn_addr >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv, pad: [0; 3],
         };
@@ -1016,7 +1023,11 @@ impl Engine {
         // ---- host-tiered experts: the weights are in pinned host RAM already, so compute the whole branch
         // there (src/cpu_moe.rs) and leave the GPU only the short-conv epilogue. 9 KiB down + 9 KiB up
         // instead of ~46 MiB of expert weights per layer.
-        let cpu_side = self.cpu_moe.borrow().as_ref().map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off));
+        let cpu_side = if ws_acq.is_some() {
+            crate::cpu_moe::MoeSide::None
+        } else {
+            self.cpu_moe.borrow().as_ref().map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off))
+        };
         if cpu_side == crate::cpu_moe::MoeSide::Both {
             self.moe_cpu(e, &ma, l);
         } else {
@@ -1031,6 +1042,9 @@ impl Engine {
             let dn_exact: u32 = strict_parity() as u32;
             let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
+        }
+        if let Some((slot_idx, _, _)) = ws_acq {
+            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), 0, 1);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1, 0);

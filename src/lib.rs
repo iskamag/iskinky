@@ -30,3 +30,4 @@ pub mod tier;
 pub mod tokenizer;
 pub mod unicode_tables;
 pub mod vision;
+pub mod wstream;
