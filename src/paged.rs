@@ -55,16 +55,24 @@ pub const INVALID: u32 = u32::MAX;
 /// The free list is first-in-first-out: a pid is handed out again only after every other free pid. The
 /// paged disk tier depends on that (a page released while a decode step is in flight must not be the
 /// next one written), so `alloc` must not return the pid `release` just put back.
-pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, free: std::collections::VecDeque<u32> }
+pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, gen: Vec<u64>, free: std::collections::VecDeque<u32> }
 
 impl PageFreelist {
     pub fn new(n_pages: usize) -> PageFreelist {
         assert!(n_pages <= INVALID as usize, "too many pages");
-        PageFreelist { n_pages, refs: vec![0; n_pages], free: (0..n_pages as u32).collect() }
+        PageFreelist { n_pages, refs: vec![0; n_pages], gen: vec![0; n_pages], free: (0..n_pages as u32).collect() }
     }
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
+    /// Monotonic per-pid generation counter bumped on every allocation and in-place row overwrite.
+    pub fn gen(&self, pid: u32) -> u64 { self.gen[pid as usize] }
+    pub fn bump_gen(&mut self, pid: u32) {
+        if (pid as usize) < self.gen.len() {
+            self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
+        }
+    }
+
     /// the free page ids in the order allocations will take them (a snapshot's meta blob stores it)
     pub fn free_ids(&self) -> impl Iterator<Item = u32> + '_ { self.free.iter().copied() }
     /// rebuild an allocator from owner counts and a free list, e.g. a snapshot restore: every pid must
@@ -79,13 +87,15 @@ impl PageFreelist {
                     "snapshot free list repeats or frees a live page");
             seen[pid as usize] = true;
         }
-        PageFreelist { n_pages, refs, free: free.into_iter().collect() }
+        let gen: Vec<u64> = refs.iter().map(|&r| if r > 0 { 1 } else { 0 }).collect();
+        PageFreelist { n_pages, refs, gen, free: free.into_iter().collect() }
     }
     /// a fresh page has one owner
     pub fn alloc(&mut self) -> u32 {
         let pid = self.free.pop_front().expect("paged KV pool exhausted: no free page id");
         debug_assert_eq!(self.refs[pid as usize], 0);
         self.refs[pid as usize] = 1;
+        self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
         pid
     }
     pub fn incref(&mut self, pid: u32) {
@@ -494,15 +504,9 @@ impl PagedKv {
         if kind == 0 { self.swa.pages.free_count() } else { self.full.pages.free_count() }
     }
 
-    /// pages of a prefill chunk's read range that are not mapped yet
-    pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
-        self.prefill_need_from(seq, kind, p0, t, 0)
-    }
-    /// Like `prefill_need`, clamping SWA (`kind == 0`) read-range lower bound to `min_kpos / KV_BLK`
-    /// for bounded SWA replay so pages strictly before `min_kpos` are not counted or allocated.
     /// Pages a chunk of `t` positions at `p0` allocates: the unmapped pages of the range it *writes*
     /// (the rest of its read range is whatever the stream maps, and the reader gets that set).
-    pub fn prefill_need_from(&self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> usize {
+    pub fn prefill_need(&self, seq: usize, kind: usize, p0: usize, t: usize) -> usize {
         let tab = if kind == 0 { &self.seqs[seq].swa } else { &self.seqs[seq].full };
         (p0 / KV_BLK..=(p0 + t - 1) / KV_BLK).filter(|&pg| tab.page_of[tab.index_of(pg)] != pg as i64).count()
     }
@@ -566,10 +570,7 @@ impl PagedKv {
     /// resumed prefill) can end anywhere, so the first/last page can be one an earlier chunk already
     /// maps — its rows are then appended into the existing page.
     pub fn prepare_prefill(&mut self, seq: usize, kind: usize, p0: usize, t: usize) {
-        self.prepare_prefill_from(seq, kind, p0, t, 0);
-    }
-    pub fn prepare_prefill_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize) {
-        let copies = self.prepare_prefill_cow_from(seq, kind, p0, t, min_kpos);
+        let copies = self.prepare_prefill_cow(seq, kind, p0, t);
         assert!(copies.is_empty(),
             "prepare_prefill cannot write to a shared page without COW copy; use prepare_prefill_cow");
     }
@@ -578,21 +579,22 @@ impl PagedKv {
     /// is already mapped and shared (`refs > 1`), allocates a private copy via `cow` and returns
     /// `(src_pid, dst_pid)` pairs for `k_page_copy` to execute before the write kernels run.
     pub fn prepare_prefill_cow(&mut self, seq: usize, kind: usize, p0: usize, t: usize) -> Vec<(u32, u32)> {
-        self.prepare_prefill_cow_from(seq, kind, p0, t, 0)
-    }
-
-    /// Like `prepare_prefill_cow`. `min_kpos` is kept for the signature the callers share with the
-    /// read-side accounting; the written range does not depend on it.
-    pub fn prepare_prefill_cow_from(&mut self, seq: usize, kind: usize, p0: usize, t: usize, _min_kpos: usize) -> Vec<(u32, u32)> {
         let (_, hi) = prefill_range_from(kind, p0, t, 0);
         let mut copies = Vec::new();
         for page in p0 / KV_BLK..=hi {
             let idx = self.table(seq, kind).index_of(page);
             let old = self.table(seq, kind).page_of[idx];
             if old == page as i64 {
-                // a page shared with another stream is copied before this chunk writes into it
+                // a page shared with another stream is copied before this chunk writes into it;
+                // an existing private full page being written/overwritten bumps its generation so
+                // per-pid Quest summarization re-scores it.
                 if let Some(pair) = self.cow(seq, kind, page) {
                     copies.push(pair);
+                } else if kind == 1 {
+                    let pid = self.table(seq, 1).entries[idx];
+                    if pid != INVALID {
+                        self.full.pages.bump_gen(pid);
+                    }
                 }
                 continue;
             }

@@ -157,6 +157,27 @@ pub fn advise_sequential(file: &std::fs::File, off: u64, len: u64) {
     }
 }
 
+/// Hint that a future read will use this page block. Dual top-K uses this for the pages outside the
+/// attended set: the narrow set stays the only attention read, the wide set warms the host path.
+pub fn advise_willneed(file: &std::fs::File, off: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let _ = libc::posix_fadvise(
+                file.as_raw_fd(),
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_WILLNEED,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, off, len);
+    }
+}
+
 /// Open a temporary uncached K/V tier file (unlinked immediately so it lives as long as the process).
 /// Uses `F_NOCACHE` on macOS and `posix_fadvise(POSIX_FADV_DONTNEED)` on Linux (avoiding the
 /// `F_NOCACHE == 0 == F_DUPFD` bug on Linux).

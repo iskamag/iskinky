@@ -61,8 +61,15 @@ capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loade
 `thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
 SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=8`
 plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
-`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation. `ChunkCache` combines GPU
-refcounted prefixes, two-tier GPU↔Host-RAM LRU spilling & auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`),
+`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
+The KV-native endpoint `POST /v1/kv/serve` takes `write`/`pad`/`map` plan steps (with optional `eos`,
+`stop_tokens`, `publish_output`, and `publish_seam`) and returns token IDs, `finish_reason`, action metrics, and
+optional `span_id`; `POST /v1/kv/publish` and `/context/publish` publish spans (optional `"seam": true|false`), and `POST /v1/kv/forget` unmaps pages from an active request. `/context/demote`
+moves an unmounted span to `"host"` (default) or `"disk"` (`.ikv` v2 spill) under the same id;
+`GET /kv/{id}` reports its tier, bytes, seam/logits availability, leases, and refcount.
+See [docs/shared-kv.md](docs/shared-kv.md).
+`ChunkCache` combines GPU
+refcounted prefixes, three-tier GPU↔Host-RAM↔Disk spilling & in-place auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`, `INK_KV_SPILL_DIR`),
 multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching
 (`--chunk-reuse`, `--swa-replay`, `--ikv`, `pack-ikv`, `inspect-ikv`). By default (`--no-swa-seam` opts out), `.ikv` v2
 stores the trailing SWA window (up to 32 pages / 1024 tokens, KV8 under `--kv4`/`--kv8` or fp16) and 48-slot 3-tap conv
@@ -79,7 +86,9 @@ cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libi
 engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
 
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
-`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping), `--prefill-fast`
+`--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping),
+`--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
+are prefetched and never read by attention), `--prefill-fast`
 (opt-in MoE top-6 + 256-token SWA outside the trailing 512-token exact window across single-stream and packed
 multi-stream prefill; trailing 512 tokens, logit chunks, and decode stay exact), `--swa-replay <W>` (bounded SWA
 replay window after seam-less NoPE chunk stitches in `batch-paged`/`serve-paged`, default `EXT=1024`),

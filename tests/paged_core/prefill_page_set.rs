@@ -116,8 +116,7 @@ fn forget_leaves_pages_unmapped_and_the_next_prefill_reads_the_set() {
         eng.ensure_batch(256);
         let _ = prefill_chunk(&eng, 0, 0, &toks[..256]);
         let free_before = eng.paged.borrow().as_ref().unwrap().free_pages(1);
-        let unmapped = if forget { eng.paged.borrow_mut().as_mut().unwrap().forget(0, 2 * KV_BLK, 2 * KV_BLK) } else { 0 };
-        eng.sync_stream_tables(0);
+        let unmapped = if forget { eng.forget(0, 2 * KV_BLK, 2 * KV_BLK) } else { 0 };
         eng.listed_prefills.set(0);
         let logits = prefill_chunk(&eng, 0, 256, &toks[256..320]);
         (logits, unmapped, free_before, eng.listed_prefills.get())

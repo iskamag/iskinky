@@ -148,6 +148,8 @@ pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// paged sparse full-attention wide read-ahead cutoff (`--sparse-prefetch-k K` / `INK_SPARSE_PREFETCH_K=K`)
+pub static SPARSE_PREFETCH_K: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// always-kept trailing recent full-attention pages for sparse decode (`--sparse-recent R` / `INK_SPARSE_RECENT=R`)
 pub static SPARSE_RECENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(crate::sparse::DEFAULT_RECENT_PAGES);
 /// one position of one slot in the K/V file is K then V, 8 groups of HD values; its bytes are
@@ -295,6 +297,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
     "k_verify_kvprep_multi", "k_verify_postconv_multi",
     "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_combine_multi",
+    "k_attn_paged_shared_b", "k_attn_paged_kv4_shared_b", "k_attn_shared_combine_b",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
@@ -370,10 +373,10 @@ struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, p
 struct QuestSumArgs { n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32, is_kv4: u32 }
 /// Quest candidate page scorer (`k_score_pages_quest`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestScoreArgs { slot: u32, n_slots: u32, cand_start: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, key_by_pid: u32, pt_wrap: u32, tau: f32, pad1: [u32; 2] }
+struct QuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, tau: f32, pad0: u32 }
 /// Zero-sync GPU top-K page selector (`k_select_sparse_pages_gpu`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestSelectArgs { total_pages: u32, sink_pages: u32, cand_start: u32, n_cand: u32, top_k: u32, sel_off: u32, pad0: u32, pad1: u32 }
+struct QuestSelectArgs { n_mapped: u32, n_sinks: u32, n_cand: u32, top_k: u32, sel_off: u32, pad0: u32, pad1: u32, pad2: u32 }
 /// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, slice0: u32 }
@@ -406,6 +409,24 @@ struct VerifyAttnMultiArgs {
     tau: [f32; 8],
     sel_stride: u32,
     n_sel: [u32; 8],
+}
+/// One shared physical full-attention page descriptor for `k_attn_paged[_kv4]_shared_b`
+#[repr(C)] #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct SharedPageDesc {
+    pub(super) pid: u32,
+    pub(super) mask: u32,
+    pub(super) lpage: [u32; 8],
+}
+/// Multi-query shared-PID batched decode attention (`k_attn_paged[_kv4]_shared_b`, `k_attn_shared_combine_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct SharedAttnBArgs {
+    a: AttnArgs,
+    n_pages: u32, slot: u32, ntok: u32, tstride: u32,
+    n_desc: u32, pps: u32, is_kv4: u32, pad: u32,
+    slice: [u32; 8],
+    pos: [u32; 8],
+    total_nsplit: [u32; 8],
+    tau: [f32; 8],
 }
 /// Generic D2D float slice copy (`k_copy_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -450,6 +471,7 @@ struct SparseState {
     cfg: crate::sparse::SparseCfg,
     /// one stream's logical pages: the selector's index space
     max_pages: usize,
+    streams: usize,
     n_slots: usize,
     /// `true`: the summary is keyed by pid; `false`: by logical page (disk tier)
     key_by_pid: bool,
@@ -457,11 +479,21 @@ struct SparseState {
     sum_buf: Buf,
     /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
     scores_buf: Buf,
+    /// double-buffered host-pinned `[2][streams][max_pages]` u32 dense candidate summary keys
+    cand_keys_buf: Buf,
+    /// double-buffered host-pinned `[2][streams][max_pages]` u32 dense ascending mapped logical pages
+    mapped_pages_buf: Buf,
     /// per-stream count of complete logical pages `[0 .. summarized_to[seq])` already summarized
+    /// (authoritative in disk-tier logical-page mode; updated in pid-keyed mode for `sparse_can_select`)
     summarized_to: Vec<Cell<usize>>,
+    /// last summarized `PageFreelist::gen(pid)` for each physical full-attention pid (pid-keyed mode)
+    pid_gen: RefCell<Vec<u64>>,
+    /// scratch host-visible buffer holding a direct list of physical pids to summarize
+    pid_list_buf: RefCell<Option<Buf>>,
     /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
+    disk_pages_prefetched: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -1126,6 +1158,8 @@ pub struct Engine {
     /// `max_ctx / KV_BLK` u32): the ascending mapped pages of a read range the stream does not map whole
     /// (`Engine::page_set`, docs/shared-kv.md §4.1)
     page_sets: Option<Buf>,
+    /// host-pinned `SharedPageDesc` buffer for multi-query shared-pid batched decode attention
+    shared_read_buf: RefCell<Option<Buf>>,
     /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill's full-attention
     /// layers read their identity page list through the listed instantiation (a differential of the
     /// contiguous one: bit-identical). Full attention only: its list grows at the end, so a forced list
@@ -1226,6 +1260,8 @@ pub struct Engine {
     /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
     pub streams: usize,
     pub n_vocab: usize,
+    /// GGUF `tokenizer.ggml.padding_token_id` (checked once at load; no fallback).
+    pub pad_tok: u32,
     /// GGUF `rope.dimension_count`: must be 0 (NoPE) for page sharing / relocation
     pub rope_dim: u64,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub situ_beta: f32, pub situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -1334,9 +1370,11 @@ impl Default for LoadOpts {
 fn env_sparse_cfg() -> crate::sparse::SparseCfg {
     let top_k = SPARSE_TOPK.load(std::sync::atomic::Ordering::Relaxed)
         .max(std::env::var("INK_SPARSE_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let prefetch_k = SPARSE_PREFETCH_K.load(std::sync::atomic::Ordering::Relaxed)
+        .max(std::env::var("INK_SPARSE_PREFETCH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     let recent_pages = std::env::var("INK_SPARSE_RECENT").ok().and_then(|v| v.parse().ok())
         .unwrap_or_else(|| SPARSE_RECENT.load(std::sync::atomic::Ordering::Relaxed));
-    crate::sparse::SparseCfg { top_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
+    crate::sparse::SparseCfg { top_k, prefetch_k, sink_pages: crate::sparse::DEFAULT_SINK_PAGES, recent_pages }
 }
 
 impl Engine {
@@ -1631,6 +1669,11 @@ impl Engine {
             let slots = kv::page_set_slots(streams) + verify::page_set_slots();
             Some(gpu.buffer_host(slots * max_ctx.div_ceil(crate::paged::KV_BLK) * 4))
         } else { None };
+        let pad_tok = match g.kv.get("tokenizer.ggml.padding_token_id") {
+            Some(crate::gguf::Value::U(u)) if (*u as usize) < n_vocab => *u as u32,
+            Some(other) => panic!("invalid tokenizer.ggml.padding_token_id in GGUF: {other:?} (n_vocab={n_vocab})"),
+            None => panic!("GGUF checkpoint is missing required tokenizer.ggml.padding_token_id"),
+        };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -1652,6 +1695,7 @@ impl Engine {
             ar, kv8, kv4, kvb, ba: Default::default(), chunk, swa_ring,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None),
             page_sets,
+            shared_read_buf: RefCell::new(None),
             pf_listed: std::cell::Cell::new(std::env::var("INK_PF_LISTED").is_ok()),
             listed_prefills: std::cell::Cell::new(0),
             spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
@@ -1671,7 +1715,7 @@ impl Engine {
             cs_bak, verify_loopkv_scratch,
             packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, streams, n_vocab, rope_dim,
+            max_ctx, streams, n_vocab, pad_tok, rope_dim,
         };
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
@@ -1757,16 +1801,23 @@ impl Engine {
                     }
                 };
                 let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
+                let n_str = streams.max(1);
                 *eng.sparse.borrow_mut() = Some(SparseState {
                     cfg: sparse,
                     max_pages,
+                    streams: n_str,
                     n_slots: n_full,
                     key_by_pid,
                     sum_buf: eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::QUEST_SUM_BYTES),
                     scores_buf: eng.gpu.buffer_host(max_pages * NKV * 4),
-                    summarized_to: (0..streams.max(1)).map(|_| Cell::new(0)).collect(),
+                    cand_keys_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
+                    mapped_pages_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
+                    summarized_to: (0..n_str).map(|_| Cell::new(0)).collect(),
+                    pid_gen: RefCell::new(vec![0u64; if key_by_pid { n_pages } else { 0 }]),
+                    pid_list_buf: RefCell::new(None),
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
+                    disk_pages_prefetched: Cell::new(0),
                 });
             }
         }
@@ -2091,6 +2142,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn tier_exec_order_matches_encode_step() {
         let plain = tier_exec_order(false, 0);
         assert_eq!(plain.len(), N_SLOT);

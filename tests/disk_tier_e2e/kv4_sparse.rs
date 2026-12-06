@@ -251,7 +251,8 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
     let ctx = 1280;
     let prompt_len = 1024; // 32 full pages -> disk tier spills ~16 pages; sparse topk=6 + sink=1 + recent=4 keeps 11/32 pages!
     let steps = 8;
-    let sparse_cfg = SparseCfg { top_k: 6, sink_pages: 1, recent_pages: 4 };
+    // The wide cutoff adds read-ahead hints without changing the attended set.
+    let sparse_cfg = SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 };
     std::env::set_var("INK_PAGED_KV", "1");
 
     for &kv4 in &[false, true] {
@@ -344,4 +345,52 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
         assert!(skip_pct > 40.0, "{mode}: expected >40% cold disk pages skipped, got {skip_pct:.1}%");
         assert!(mean_kl < 0.08, "{mode}: sparse mean KLD too high: {mean_kl}");
     }
+}
+
+#[test]
+#[ignore]
+fn dual_topk_wide_cutoff_does_not_change_disk_attention() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = 1280;
+    let prompt_len = 1024;
+    let steps = 4;
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    let run = |prefetch_k: usize, toks: &[u32], teacher: Option<&[u32]>, ctx: usize, steps: usize| -> (Vec<Vec<f32>>, Vec<u32>, u64) {
+        KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
+        let sparse = SparseCfg { top_k: 6, prefetch_k, sink_pages: 1, recent_pages: 4 };
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx, kv8: true, kv4: false, sparse, streams: 1, ..Default::default()
+        });
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(&eng, &tk);
+        let mut gen = vec![sess.prefill(toks)];
+        let mut logits = Vec::with_capacity(steps);
+        let mut pos = toks.len();
+        for s in 0..steps {
+            let tok = teacher.map_or(*gen.last().unwrap(), |t| t[s]);
+            eng.set_tokens(pos, &[tok]);
+            eng.gen_reserve(pos);
+            eng.step(pos, true, true).waitUntilCompleted();
+            logits.push(eng.logits().to_vec());
+            gen.push(eng.token_at(pos + 1));
+            pos += 1;
+        }
+        assert!(eng.pg_tier_on(), "dual top-K needs the paged disk tier");
+        (logits, gen, eng.sparse_prefetch_stats())
+    };
+
+    let base = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, sparse: SparseCfg::default(), ..Default::default() });
+    let toks = prompt_tokens(&base, prompt_len);
+    drop(base);
+
+    let (narrow, gen, prefetched0) = run(0, &toks, None, ctx, steps);
+    let (wide, _, prefetched24) = run(24, &toks, Some(&gen[..steps]), ctx, steps);
+    assert_eq!(prefetched0, 0, "narrow selection has no read-ahead hints");
+    assert!(prefetched24 > 0, "wide cutoff must issue read-ahead hints");
+    for (s, (a, b)) in narrow.iter().zip(&wide).enumerate() {
+        let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert_eq!(d, 0.0, "step {s}: wide read-ahead changed attention");
+    }
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
 }

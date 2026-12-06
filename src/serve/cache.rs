@@ -1,8 +1,100 @@
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engine::{Engine, PrefillOpts, EXT};
+use crate::ikv::{IkvHeader, IkvMode, IkvTailSeam, IKV_ALIGN, IKV_VERSION};
+use crate::kv_native::Tier;
+use crate::kvcache_disk::hash_tokens;
 use crate::paged::{KV_BLK, INVALID};
 use crate::shared_kv::{Aperture, CtxId, CtxInfo, KvError, KvStats, Mount, Publish};
+
+static SPILL_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn align_up_ikv(n: usize) -> usize {
+    (n + IKV_ALIGN - 1) & !(IKV_ALIGN - 1)
+}
+
+fn write_span_to_ikv(
+    eng: &Engine,
+    path: &Path,
+    tokens: &[u32],
+    full_pages: &[Vec<u8>],
+    seam: Option<&HostSeam>,
+    label: &str,
+) -> Result<(usize, bool, usize), KvError> {
+    let n_pages = full_pages.len();
+    if n_pages == 0 {
+        return Err(KvError::EmptyRange);
+    }
+    let aligned_n = n_pages * KV_BLK;
+    // `.ikv` requires `n_tokens == n_pages * KV_BLK`; for unaligned prefix entries, zero-pad
+    // the file's token vector (the entry's exact `tokens` stays in `CacheEntry.tokens`).
+    let mut padded_toks: Vec<u32>;
+    let file_toks: &[u32] = if tokens.len() == aligned_n {
+        tokens
+    } else {
+        padded_toks = Vec::with_capacity(aligned_n);
+        padded_toks.extend_from_slice(&tokens[..tokens.len().min(aligned_n)]);
+        padded_toks.resize(aligned_n, 0);
+        &padded_toks
+    };
+    let (n_swa, n_full) = eng.paged_slot_counts();
+    let page_bytes = eng.kind_page_bytes(1);
+    let swa_page_bytes = eng.kind_page_bytes(0);
+    let payload_off = IKV_ALIGN + align_up_ikv(aligned_n * 4);
+    let payload_end = payload_off + n_pages * (n_full * page_bytes);
+
+    let ikv_seam = seam.and_then(|s| {
+        if !s.swa_pages.is_empty() && s.cs_seam.len() == crate::engine::CS_SEQ * 4 {
+            Some(IkvTailSeam {
+                swa_pages: s.swa_pages.clone(),
+                cs_seam: s.cs_seam.clone(),
+            })
+        } else {
+            None
+        }
+    });
+    let wrote_seam = ikv_seam.is_some();
+    let wrote_swa_pages = ikv_seam.as_ref().map_or(0, |s| s.swa_pages.len());
+    let (n_swa_pages, n_swa_slots, swa_pb_hdr, cs_bytes, seam_off) = match &ikv_seam {
+        Some(s) => (
+            s.swa_pages.len() as u32,
+            n_swa as u32,
+            swa_page_bytes as u32,
+            s.cs_seam.len() as u32,
+            align_up_ikv(payload_end) as u64,
+        ),
+        None => (0, 0, 0, 0, 0),
+    };
+    let bos_stripped = if seam.is_some_and(|s| s.pos0_valid) { 0 } else { 1 };
+    let hdr = IkvHeader {
+        version: IKV_VERSION,
+        mode: IkvMode::from_engine(eng),
+        bos_stripped,
+        n_tokens: aligned_n as u32,
+        n_pages: n_pages as u32,
+        n_full: n_full as u32,
+        page_bytes: page_bytes as u32,
+        model_fp: eng.model_fingerprint(),
+        token_hash: hash_tokens(file_toks),
+        payload_off: payload_off as u64,
+        n_swa_pages,
+        n_swa_slots,
+        swa_page_bytes: swa_pb_hdr,
+        cs_bytes,
+        seam_off,
+        label: label.to_string(),
+    };
+    if let Err(e) = crate::ikv::write_ikv_file(path, &hdr, file_toks, full_pages, ikv_seam.as_ref()) {
+        let _ = std::fs::remove_file(path);
+        return Err(KvError::Io(format!("write {}: {e}", path.display())));
+    }
+    let len = std::fs::metadata(path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(payload_end);
+    Ok((len, wrote_seam, wrote_swa_pages))
+}
 
 // ============================================================================
 // Unified Content-Addressed NoPE KV Map (GPU VRAM <-> Host RAM / .ikv)
@@ -88,7 +180,7 @@ impl HostSeam {
     }
 }
 
-/// Storage tier of a unified NoPE KV entry (either GPU-pinned `pid`s or Host-RAM raw page bytes).
+/// Storage tier of a unified NoPE KV entry (GPU-pinned `pid`s, Host-RAM page bytes, or `.ikv` on disk).
 #[derive(Clone)]
 pub(super) enum CacheTier {
     Gpu {
@@ -100,6 +192,14 @@ pub(super) enum CacheTier {
         seam: Option<HostSeam>,
         bytes: usize,
     },
+    Disk {
+        path: PathBuf,
+        has_seam: bool,
+        swa_pages: usize,
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        pos0_valid: bool,
+        bytes: usize,
+    },
 }
 
 /// One unified cached NoPE KV entry (position-free full-attention pages, optionally with a
@@ -109,7 +209,11 @@ pub(super) enum CacheTier {
 pub struct CacheEntry {
     pub id: CacheId,
     pub tokens: Vec<u32>,
+    /// Content-identity vector: vision positions carry hashed embeddings, not placeholder ids.
+    pub keys: Vec<u32>,
     pub(super) tier: CacheTier,
+    /// Resident VRAM footprint when on `CacheTier::Gpu` (0 when unknown in GPU-free unit tests).
+    pub(super) vram_bytes: usize,
     pub(super) pinned: bool,
     pub(super) label: String,
     pub(super) last_used: u64,
@@ -125,19 +229,21 @@ pub struct CacheEntry {
 }
 
 impl CacheEntry {
-    /// The full-attention pids of a GPU entry (`&[]` for a host-tier or control entry).
+    /// The full-attention pids of a GPU entry (`&[]` for a host/disk-tier entry).
     pub fn full(&self) -> &[u32] {
-        match &self.tier { CacheTier::Gpu { full_pids, .. } => full_pids, CacheTier::Host { .. } => &[] }
+        match &self.tier {
+            CacheTier::Gpu { full_pids, .. } => full_pids,
+            CacheTier::Host { .. } | CacheTier::Disk { .. } => &[],
+        }
     }
     /// The captured sliding-window pages `(logical page, pid)`, if any.
     pub fn swa(&self) -> &[(usize, u32)] {
         match &self.tier {
             CacheTier::Gpu { seam: Some(s), .. } => &s.swa_pids,
-            CacheTier::Host { seam: Some(_), .. } => &[], // host pages are raw bytes, not pids
             _ => &[],
         }
     }
-    /// The captured 3-tap conv seam, if any.
+    /// The captured 3-tap conv seam, if any (in memory on GPU/Host; empty while on Disk).
     pub fn cs(&self) -> &[u8] {
         match &self.tier {
             CacheTier::Gpu { seam: Some(s), .. } => &s.cs_seam,
@@ -149,7 +255,7 @@ impl CacheEntry {
     pub fn refcount(&self) -> usize { self.refs }
     pub fn leases(&self) -> usize { self.leases }
     /// Full-attention pages of the span's token range. A tier is storage, not geometry, so a Host
-    /// entry answers the same as its GPU twin (`full()` is empty there because it holds no pids).
+    /// or Disk entry answers the same as its GPU twin (`full()` is empty there because it holds no pids).
     pub fn page_count(&self) -> usize { self.tokens.len() / KV_BLK }
     pub fn pages(&self) -> usize { self.full().len() }
     pub fn n_pages(&self) -> usize { self.full().len() + self.swa().len() }
@@ -166,6 +272,7 @@ impl CacheEntry {
         match &self.tier {
             CacheTier::Gpu { seam, .. } => seam.is_some(),
             CacheTier::Host { seam, .. } => seam.is_some(),
+            CacheTier::Disk { has_seam, .. } => *has_seam,
         }
     }
 
@@ -173,6 +280,16 @@ impl CacheEntry {
         match &self.tier {
             CacheTier::Gpu { seam: Some(s), .. } => s.pos0_valid,
             CacheTier::Host { seam: Some(s), .. } => s.pos0_valid,
+            CacheTier::Disk { has_seam: true, pos0_valid, .. } => *pos0_valid,
+            _ => false,
+        }
+    }
+
+    pub(super) fn has_first_logits(&self) -> bool {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => s.first_logits.is_some(),
+            CacheTier::Host { seam: Some(s), .. } => s.first_logits.is_some(),
+            CacheTier::Disk { first_logits, .. } => first_logits.is_some(),
             _ => false,
         }
     }
@@ -181,6 +298,7 @@ impl CacheEntry {
         match &self.tier {
             CacheTier::Gpu { seam: Some(s), .. } => s.first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
             CacheTier::Host { seam: Some(s), .. } => s.first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
+            CacheTier::Disk { first_logits, .. } => first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
             _ => None,
         }
     }
@@ -188,14 +306,49 @@ impl CacheEntry {
     pub(super) fn gpu_pids(&self) -> Option<(&[u32], Option<&GpuSeam>)> {
         match &self.tier {
             CacheTier::Gpu { full_pids, seam } => Some((full_pids.as_slice(), seam.as_ref())),
-            CacheTier::Host { .. } => None,
+            CacheTier::Host { .. } | CacheTier::Disk { .. } => None,
         }
     }
 
+    pub fn tier(&self) -> Tier {
+        match self.tier {
+            CacheTier::Gpu { .. } => Tier::Vram,
+            CacheTier::Host { .. } => Tier::Host,
+            CacheTier::Disk { .. } => Tier::Disk,
+        }
+    }
+
+    pub(super) fn tier_bytes(&self) -> usize {
+        match &self.tier {
+            CacheTier::Gpu { .. } => self.vram_bytes,
+            CacheTier::Host { bytes, .. } | CacheTier::Disk { bytes, .. } => *bytes,
+        }
+    }
+
+    pub(super) fn swa_page_count(&self) -> usize {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => s.swa_pids.len(),
+            CacheTier::Host { seam: Some(s), .. } => s.swa_pages.len(),
+            CacheTier::Disk { swa_pages, .. } => *swa_pages,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn promote_page_need(&self) -> (usize, usize) {
+        match &self.tier {
+            CacheTier::Gpu { .. } => (0, 0),
+            CacheTier::Host { full_pages, seam, .. } => {
+                (full_pages.len(), seam.as_ref().map_or(0, |s| s.swa_pages.len()))
+            }
+            CacheTier::Disk { swa_pages, .. } => (self.tokens.len().div_ceil(KV_BLK), *swa_pages),
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn host_pages(&self) -> Option<(&[Vec<u8>], Option<&HostSeam>)> {
         match &self.tier {
             CacheTier::Host { full_pages, seam, .. } => Some((full_pages.as_slice(), seam.as_ref())),
-            CacheTier::Gpu { .. } => None,
+            CacheTier::Gpu { .. } | CacheTier::Disk { .. } => None,
         }
     }
 }
@@ -258,15 +411,35 @@ pub struct ChunkCache {
     pub(super) gpu_chunk_count: usize,
     pub(super) host_seam_count: usize,
     pub(super) host_chunk_count: usize,
+    pub(super) disk_seam_count: usize,
+    pub(super) disk_chunk_count: usize,
 
     pub(super) host_budget_bytes: usize,
     pub(super) host_used_bytes: usize,
     pub(super) host_spills: usize,
     pub(super) host_promotions: usize,
+    pub(super) disk_used_bytes: usize,
+    pub(super) disk_spills: usize,
+    pub(super) disk_promotions: usize,
+    pub(super) spill_dir: Option<(PathBuf, bool)>,
     pub(super) mounted_ikv: usize,
     pub(super) next_id: CacheId,
     pub(super) clock: u64,
     pub(super) evictions: usize,
+    pub(super) kv_counters: KvStats,
+}
+
+impl Drop for ChunkCache {
+    fn drop(&mut self) {
+        for e in self.entries.values() {
+            if let CacheTier::Disk { path, .. } = &e.tier {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        if let Some((ref dir, true)) = self.spill_dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 }
 
 impl ChunkCache {
@@ -284,14 +457,21 @@ impl ChunkCache {
             gpu_chunk_count: 0,
             host_seam_count: 0,
             host_chunk_count: 0,
+            disk_seam_count: 0,
+            disk_chunk_count: 0,
             host_budget_bytes: default_host_cache_bytes(),
             host_used_bytes: 0,
             host_spills: 0,
             host_promotions: 0,
+            disk_used_bytes: 0,
+            disk_spills: 0,
+            disk_promotions: 0,
+            spill_dir: None,
             mounted_ikv: 0,
             next_id: 1,
             clock: 0,
             evictions: 0,
+            kv_counters: KvStats::default(),
         }
     }
 
@@ -299,6 +479,22 @@ impl ChunkCache {
         self.entries.get(&id)
     }
     pub fn live(&self) -> usize { self.entries.len() }
+
+    fn ensure_spill_dir(&mut self) -> Result<PathBuf, KvError> {
+        if let Some((ref dir, _)) = self.spill_dir {
+            return Ok(dir.clone());
+        }
+        let (dir, owns_dir) = if let Ok(v) = std::env::var("INK_KV_SPILL_DIR") {
+            (PathBuf::from(v), false)
+        } else {
+            let seq = SPILL_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            (std::env::temp_dir().join(format!("inkling-kv-spill-{}-{seq}", std::process::id())), true)
+        };
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| KvError::Io(format!("create spill dir {}: {e}", dir.display())))?;
+        self.spill_dir = Some((dir.clone(), owns_dir));
+        Ok(dir)
+    }
 
     fn adjust_counts(&mut self, tier: &CacheTier, delta: isize) {
         let upd = |c: &mut usize, d: isize| {
@@ -313,6 +509,8 @@ impl ChunkCache {
             CacheTier::Gpu { seam: None, .. } => upd(&mut self.gpu_chunk_count, delta),
             CacheTier::Host { seam: Some(_), .. } => upd(&mut self.host_seam_count, delta),
             CacheTier::Host { seam: None, .. } => upd(&mut self.host_chunk_count, delta),
+            CacheTier::Disk { has_seam: true, .. } => upd(&mut self.disk_seam_count, delta),
+            CacheTier::Disk { has_seam: false, .. } => upd(&mut self.disk_chunk_count, delta),
         }
     }
 
@@ -379,26 +577,53 @@ impl ChunkCache {
         }
     }
 
-    fn insert_entry(&mut self, tokens: Vec<u32>, tier: CacheTier, pinned: bool, label: String, last_used: u64) -> CacheId {
+    fn insert_entry(&mut self, tokens: Vec<u32>, keys: Vec<u32>, tier: CacheTier, kind: Publish, pinned: bool, label: String, last_used: u64) -> CacheId {
+        assert_eq!(tokens.len(), keys.len(), "cache tokens and identity keys differ in length");
         let id = self.next_id;
         self.next_id += 1;
         self.adjust_counts(&tier, 1);
-        self.index_entry(id, &tokens);
+        // Control-lane spans (`Zero`/`Header`) must never enter real-content lookup indexes (§6).
+        if matches!(kind, Publish::Share | Publish::Copy) {
+            self.index_entry(id, &keys);
+        }
         self.entries.insert(id, CacheEntry {
-            id, tokens, tier, pinned, label, last_used,
-            kind: Publish::Share, refs: 0, leases: 0, ttl: 0,
+            id, tokens, keys, tier, vram_bytes: 0, pinned, label, last_used,
+            kind, refs: 0, leases: 0, ttl: 0,
             sender: String::new(), summary: String::new(),
         });
         id
     }
 
+    pub(super) fn set_vram_bytes(&mut self, id: CacheId, eng: &Engine) {
+        if let Some(e) = self.entries.get_mut(&id) {
+            if let CacheTier::Gpu { ref full_pids, ref seam } = e.tier {
+                e.vram_bytes = full_pids.len() * kv_page_bytes(eng, 1)
+                    + seam.as_ref().map_or(0, |s| s.swa_pids.len() * kv_page_bytes(eng, 0) + s.cs_seam.len());
+            }
+        }
+    }
+
     fn remove_entry(&mut self, id: CacheId) -> Option<CacheEntry> {
         let e = self.entries.remove(&id)?;
         self.adjust_counts(&e.tier, -1);
-        self.unindex_entry(id, &e.tokens);
-        if let CacheTier::Gpu { full_pids, .. } = &e.tier {
-            if self.by_pages.get(&(full_pids.clone(), e.kind)).copied() == Some(id) {
-                self.by_pages.remove(&(full_pids.clone(), e.kind));
+        if matches!(e.kind, Publish::Share | Publish::Copy) {
+            self.unindex_entry(id, &e.keys);
+        }
+        if e.pinned {
+            self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
+        }
+        match &e.tier {
+            CacheTier::Host { bytes, .. } => {
+                self.host_used_bytes = self.host_used_bytes.saturating_sub(*bytes);
+            }
+            CacheTier::Disk { path, bytes, .. } => {
+                self.disk_used_bytes = self.disk_used_bytes.saturating_sub(*bytes);
+                let _ = std::fs::remove_file(path);
+            }
+            CacheTier::Gpu { full_pids, .. } => {
+                if self.by_pages.get(&(full_pids.clone(), e.kind)).copied() == Some(id) {
+                    self.by_pages.remove(&(full_pids.clone(), e.kind));
+                }
             }
         }
         Some(e)
@@ -408,7 +633,7 @@ impl ChunkCache {
     pub(super) fn insert_gpu_chunk(&mut self, tokens: Vec<u32>, full_pids: Vec<u32>) -> CacheId {
         self.clock += 1;
         let clk = self.clock;
-        self.insert_entry(tokens, CacheTier::Gpu { full_pids, seam: None }, false, String::new(), clk)
+        self.insert_entry(tokens.clone(), tokens, CacheTier::Gpu { full_pids, seam: None }, Publish::Share, false, String::new(), clk)
     }
 
     /// Insert a GPU-resident NoPE entry with a position-0 continuation seam (prefix special case).
@@ -424,9 +649,10 @@ impl ChunkCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_gpu_seam_ex(
+    pub(super) fn insert_gpu_seam_with_keys(
         &mut self,
         tokens: Vec<u32>,
+        keys: Vec<u32>,
         full_pids: Vec<u32>,
         swa_pids: Vec<(usize, u32)>,
         cs_seam: Vec<u8>,
@@ -439,13 +665,41 @@ impl ChunkCache {
         let clk = self.clock;
         self.insert_entry(
             tokens,
+            keys,
             CacheTier::Gpu {
                 full_pids,
                 seam: Some(GpuSeam { swa_pids, cs_seam, first_logits, pos0_valid }),
             },
+            Publish::Share,
             pinned,
             label,
             clk,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_gpu_seam_ex(
+        &mut self,
+        tokens: Vec<u32>,
+        full_pids: Vec<u32>,
+        swa_pids: Vec<(usize, u32)>,
+        cs_seam: Vec<u8>,
+        first_logits: Option<(Vec<f32>, u32, usize)>,
+        pos0_valid: bool,
+        pinned: bool,
+        label: String,
+    ) -> CacheId {
+        let keys = tokens.clone();
+        self.insert_gpu_seam_with_keys(
+            tokens,
+            keys,
+            full_pids,
+            swa_pids,
+            cs_seam,
+            first_logits,
+            pos0_valid,
+            pinned,
+            label,
         )
     }
 
@@ -458,7 +712,7 @@ impl ChunkCache {
         let ids = self.exact_index.get(&eh)?;
         for &id in ids {
             if let Some(e) = self.entries.get(&id) {
-                if e.tokens.as_slice() == tokens && pred(e) {
+                if e.keys.as_slice() == tokens && pred(e) {
                     return Some(id);
                 }
             }
@@ -472,15 +726,11 @@ impl ChunkCache {
             let unpinned_host: Vec<CacheId> = self
                 .entries
                 .values()
-                .filter(|e| !e.pinned && matches!(e.tier, CacheTier::Host { .. }))
+                .filter(|e| !e.pinned && e.leases == 0 && matches!(e.tier, CacheTier::Host { .. }))
                 .map(|e| e.id)
                 .collect();
             for id in unpinned_host {
-                if let Some(e) = self.remove_entry(id) {
-                    if let CacheTier::Host { bytes, .. } = e.tier {
-                        self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
-                    }
-                }
+                let _ = self.remove_entry(id);
             }
         } else {
             let _ = self.host_evict_to(budget, false);
@@ -494,7 +744,7 @@ impl ChunkCache {
             let mut victim: Option<(CacheId, u64)> = None;
             for e in self.entries.values() {
                 if matches!(e.tier, CacheTier::Host { .. }) {
-                    if e.pinned && !allow_pinned {
+                    if !allow_pinned && (e.pinned || e.leases > 0) {
                         continue;
                     }
                     if victim.map_or(true, |(_, t)| e.last_used < t) {
@@ -505,14 +755,7 @@ impl ChunkCache {
             let Some((vid, _)) = victim else {
                 return false;
             };
-            if let Some(removed) = self.remove_entry(vid) {
-                if let CacheTier::Host { bytes, .. } = removed.tier {
-                    self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
-                    if removed.pinned {
-                        self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
-                    }
-                }
-            }
+            let _ = self.remove_entry(vid);
         }
         true
     }
@@ -572,14 +815,7 @@ impl ChunkCache {
                 }
                 return true;
             }
-            if let Some(old) = self.remove_entry(eid) {
-                if let CacheTier::Host { bytes, .. } = old.tier {
-                    self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
-                }
-                if old.pinned {
-                    self.mounted_ikv = self.mounted_ikv.saturating_sub(1);
-                }
-            }
+            let _ = self.remove_entry(eid);
         }
         let seam_bytes = seam.as_ref().map_or(0, |s| {
             s.swa_pages.iter().map(|(_, p)| p.len()).sum::<usize>() + s.cs_seam.len()
@@ -593,9 +829,12 @@ impl ChunkCache {
         }
         self.clock += 1;
         let clk = self.clock;
+        let keys = tokens.clone();
         self.insert_entry(
             tokens,
+            keys,
             CacheTier::Host { full_pages, seam, bytes },
+            Publish::Share,
             pinned,
             label,
             clk,
@@ -616,18 +855,18 @@ impl ChunkCache {
         let mut best: Option<(CacheId, bool, usize, bool)> = None; // (id, on_host, len, exact)
         let mut check_id = |id: CacheId| {
             let Some(e) = self.entries.get(&id) else { return };
-            if !e.has_pos0_seam() {
+            if !matches!(e.kind, Publish::Share | Publish::Copy) || !e.has_pos0_seam() {
                 return;
             }
             let on_host = !e.is_gpu();
             if gpu_only && on_host {
                 return;
             }
-            let elen = e.tokens.len();
+            let elen = e.keys.len();
             if elen == 0 || elen > prompt.len() {
                 return;
             }
-            if &prompt[..elen] != e.tokens.as_slice() {
+            if &prompt[..elen] != e.keys.as_slice() {
                 return;
             }
             let exact = elen == prompt.len();
@@ -679,15 +918,15 @@ impl ChunkCache {
             let Some((bid, brun, btail)) = best else { return true };
             if run != brun { return run > brun; }
             if tail != btail { return tail; }
-            let (blen, bgpu) = entries.get(&bid).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
-            let (clen, cgpu) = entries.get(&id).map_or((0, false), |e| (e.tokens.len(), e.is_gpu()));
+            let (blen, bgpu) = entries.get(&bid).map_or((0, false), |e| (e.keys.len(), e.is_gpu()));
+            let (clen, cgpu) = entries.get(&id).map_or((0, false), |e| (e.keys.len(), e.is_gpu()));
             (cgpu && !bgpu) || (cgpu == bgpu && clen > blen)
         }
 
         let mut best: Option<(CacheId, usize, bool)> = None;
         let mut consider = |id: CacheId, run: usize, tail: bool| {
             let Some(e) = self.entries.get(&id) else { return };
-            if run < STITCH_ANCHOR || !(e.is_gpu() || e.has_seam()) { return; }
+            if !matches!(e.kind, Publish::Share | Publish::Copy) || run < STITCH_ANCHOR || !(e.is_gpu() || e.has_seam()) { return; }
             if better(&self.entries, best, id, run, tail) { best = Some((id, run, tail)); }
         };
 
@@ -696,10 +935,10 @@ impl ChunkCache {
         if let Some(ids) = self.head_index.get(&hh) {
             for &id in ids.iter().take(16) {
                 let Some(e) = self.entries.get(&id) else { continue };
-                let n = e.tokens.len().min(prompt.len());
+                let n = e.keys.len().min(prompt.len());
                 let mut k = 0;
-                while k < n && e.tokens[k] == prompt[k] { k += 1; }
-                consider(id, k, k == e.tokens.len());
+                while k < n && e.keys[k] == prompt[k] { k += 1; }
+                consider(id, k, k == e.keys.len());
             }
         }
 
@@ -719,7 +958,7 @@ impl ChunkCache {
                         let diag = s as isize - p as isize;
                         if !seen.insert((id, diag)) { continue; }
                         let Some(e) = self.entries.get(&id) else { continue };
-                        let toks = e.tokens.as_slice();
+                        let toks = e.keys.as_slice();
                         if s + STITCH_ANCHOR > toks.len()
                             || toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] { continue; }
                         let mut ls = s;
@@ -753,47 +992,12 @@ impl ChunkCache {
             .map(|(id, on_host, exact)| (on_host, id, exact))
     }
 
-    /// Promote a Host-RAM seam entry back into GPU VRAM (keeping the same logical content, returning
-    /// its GPU `CacheId`). Caller must ensure `eng.paged` has enough free SWA and full pages.
+    /// Promote a Host-RAM or Disk-tier seam entry back into GPU VRAM in place, preserving its
+    /// `CacheId`, leases, and indexes. Caller must ensure `eng.paged` has enough free SWA and full pages.
     pub(super) fn promote_host_prefix(&mut self, eng: &Engine, host_id: CacheId) -> CacheId {
-        let removed = self.remove_entry(host_id).expect("promote_host_prefix: missing host entry");
-        let (full_pages, seam, bytes) = match removed.tier {
-            CacheTier::Host { full_pages, seam: Some(s), bytes, .. } => (full_pages, s, bytes),
-            _ => panic!("promote_host_prefix called on non-host-seam entry"),
-        };
-        self.host_used_bytes = self.host_used_bytes.saturating_sub(bytes);
-        let (full_pids, swa_pids) = {
-            let mut pg = eng.paged.borrow_mut();
-            let p = pg.as_mut().expect("paged pool");
-            let mut fp = Vec::with_capacity(full_pages.len());
-            for _ in 0..full_pages.len() {
-                fp.push(p.full.alloc());
-            }
-            let mut sp = Vec::with_capacity(seam.swa_pages.len());
-            for &(lp, _) in &seam.swa_pages {
-                sp.push((lp, p.swa.alloc()));
-            }
-            (fp, sp)
-        };
-        eng.gpu.sync();
-        for (&pid, raw) in full_pids.iter().zip(&full_pages) {
-            eng.write_page_all_slots_raw(1, pid, raw);
-        }
-        for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&seam.swa_pages) {
-            eng.write_page_all_slots_raw(0, pid, raw);
-        }
-        let gid = self.insert_gpu_seam_ex(
-            removed.tokens,
-            full_pids,
-            swa_pids,
-            seam.cs_seam,
-            seam.first_logits,
-            seam.pos0_valid,
-            removed.pinned,
-            removed.label,
-        );
-        self.host_promotions += 1;
-        gid
+        self.promote(eng, host_id).expect("promote_host_prefix: promote failed");
+        self.touch(host_id);
+        host_id
     }
 
     /// Greedily match a contiguous sequence of GPU cached NoPE full-slot chunks from offset 0 of
@@ -811,11 +1015,13 @@ impl ChunkCache {
             let mut best: Option<(CacheId, usize)> = None;
             for &id in cands {
                 let Some(e) = self.entries.get(&id) else { continue };
-                if !matches!(e.tier, CacheTier::Gpu { seam: None, .. }) {
+                if !matches!(e.kind, Publish::Share | Publish::Copy)
+                    || !matches!(e.tier, CacheTier::Gpu { seam: None, .. })
+                {
                     continue;
                 }
-                let clen = e.tokens.len();
-                if clen > 0 && clen <= rem.len() && &rem[..clen] == e.tokens.as_slice() {
+                let clen = e.keys.len();
+                if clen > 0 && clen <= rem.len() && &rem[..clen] == e.keys.as_slice() {
                     if best.map_or(true, |(_, bl)| clen > bl) {
                         best = Some((id, clen));
                     }
@@ -844,7 +1050,7 @@ impl ChunkCache {
                                    allow_injected: bool) -> Vec<StitchedSpan> {
         let nope_limit = prompt.len().saturating_sub(swa_replay);
         let seam_limit = prompt.len().saturating_sub(1);
-        let has_any_seam = self.gpu_seam_count > 0 || self.host_seam_count > 0;
+        let has_any_seam = self.gpu_seam_count > 0 || self.host_seam_count > 0 || self.disk_seam_count > 0;
         let scan_limit = if has_any_seam { seam_limit.max(nope_limit) } else { nope_limit };
         if scan_limit < start_pos + MIN_STITCH_LEN || self.anchor_index.is_empty() {
             return Vec::new();
@@ -873,16 +1079,17 @@ impl ChunkCache {
                         continue;
                     }
                     let Some(entry) = self.entries.get(&eid) else { continue };
-                    let has_tail_seam = entry.has_seam() && entry.tokens.len() % KV_BLK == 0;
+                    if !matches!(entry.kind, Publish::Share | Publish::Copy) { continue; }
+                    let has_tail_seam = entry.has_seam() && entry.keys.len() % KV_BLK == 0;
                     let ext_limit = if has_tail_seam { seam_limit } else { nope_limit };
                     if p + STITCH_ANCHOR > ext_limit {
                         continue;
                     }
-                    let slen = (entry.tokens.len() / KV_BLK) * KV_BLK;
+                    let slen = (entry.keys.len() / KV_BLK) * KV_BLK;
                     if s + STITCH_ANCHOR > slen {
                         continue;
                     }
-                    let toks = entry.tokens.as_slice();
+                    let toks = entry.keys.as_slice();
                     if toks[s..s + STITCH_ANCHOR] != prompt[p..p + STITCH_ANCHOR] {
                         continue;
                     }
@@ -901,7 +1108,7 @@ impl ChunkCache {
                         rs += 1;
                         rp += 1;
                     }
-                    let use_tail_seam = has_tail_seam && rs == entry.tokens.len();
+                    let use_tail_seam = has_tail_seam && rs == entry.keys.len();
                     if !use_tail_seam && rp > nope_limit {
                         if lp >= nope_limit {
                             continue;
@@ -1069,7 +1276,7 @@ impl ChunkCache {
         let removed = self.remove_entry(vid).expect("evict_one_lru: missing victim");
         let (full_pids, seam) = match removed.tier {
             CacheTier::Gpu { full_pids, seam } => (full_pids, seam),
-            CacheTier::Host { .. } => unreachable!(),
+            CacheTier::Host { .. } | CacheTier::Disk { .. } => unreachable!(),
         };
 
         if let Some(seam) = seam {
@@ -1077,8 +1284,8 @@ impl ChunkCache {
                 + seam.swa_pids.len() * swa_stride
                 + seam.cs_seam.len()
                 + removed.tokens.len() * 4;
-            // Safe surgical deduplication in Host RAM for seam-attached entries:
-            if let Some(hid) = self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: Some(_), .. })) {
+            // Safe surgical deduplication in Host RAM for seam-attached entries (keyed by content `keys`):
+            if let Some(hid) = self.find_exact_id(&removed.keys, |e| matches!(e.tier, CacheTier::Host { seam: Some(_), .. })) {
                 if let Some(existing) = self.entries.get_mut(&hid) {
                     if let CacheTier::Host { seam: Some(ref mut hs), .. } = existing.tier {
                         if hs.first_logits.is_none() && seam.first_logits.is_some() {
@@ -1111,8 +1318,10 @@ impl ChunkCache {
                     .iter()
                     .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
                     .collect();
+                let keys = removed.keys.clone();
                 self.insert_entry(
                     removed.tokens,
+                    keys,
                     CacheTier::Host {
                         full_pages,
                         seam: Some(HostSeam {
@@ -1123,6 +1332,7 @@ impl ChunkCache {
                         }),
                         bytes,
                     },
+                    removed.kind,
                     true,
                     removed.label,
                     removed.last_used,
@@ -1146,8 +1356,10 @@ impl ChunkCache {
                             .iter()
                             .map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid)))
                             .collect();
+                        let keys = removed.keys.clone();
                         self.insert_entry(
                             removed.tokens,
+                            keys,
                             CacheTier::Host {
                                 full_pages,
                                 seam: Some(HostSeam {
@@ -1158,6 +1370,7 @@ impl ChunkCache {
                                 }),
                                 bytes,
                             },
+                            removed.kind,
                             false,
                             removed.label,
                             removed.last_used,
@@ -1177,7 +1390,7 @@ impl ChunkCache {
             }
         } else {
             if (removed.pinned || self.host_budget_bytes > 0)
-                && self.find_exact_id(&removed.tokens, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })).is_none()
+                && self.find_exact_id(&removed.keys, |e| matches!(e.tier, CacheTier::Host { seam: None, .. })).is_none()
             {
                 let bytes = full_pids.len() * full_stride + removed.tokens.len() * 4;
                 let ok = if removed.pinned {
@@ -1194,9 +1407,12 @@ impl ChunkCache {
                         .iter()
                         .map(|&pid| eng.read_page_all_slots_raw(1, pid))
                         .collect();
+                    let keys = removed.keys.clone();
                     self.insert_entry(
                         removed.tokens,
+                        keys,
                         CacheTier::Host { full_pages, seam: None, bytes },
+                        removed.kind,
                         removed.pinned,
                         removed.label,
                         removed.last_used,
@@ -1219,19 +1435,29 @@ impl ChunkCache {
         let mut pg = eng.paged.borrow_mut();
         if let Some(p) = pg.as_mut() {
             for (_, e) in self.entries.drain() {
-                if let CacheTier::Gpu { full_pids, seam } = e.tier {
-                    if let Some(s) = seam {
-                        for &(_, pid) in &s.swa_pids {
-                            p.unpin_pid(0, pid);
+                match e.tier {
+                    CacheTier::Gpu { full_pids, seam } => {
+                        if let Some(s) = seam {
+                            for &(_, pid) in &s.swa_pids {
+                                p.unpin_pid(0, pid);
+                            }
+                        }
+                        for &pid in &full_pids {
+                            p.unpin_pid(1, pid);
                         }
                     }
-                    for &pid in &full_pids {
-                        p.unpin_pid(1, pid);
+                    CacheTier::Disk { path, .. } => {
+                        let _ = std::fs::remove_file(path);
                     }
+                    CacheTier::Host { .. } => {}
                 }
             }
         } else {
-            self.entries.clear();
+            for (_, e) in self.entries.drain() {
+                if let CacheTier::Disk { path, .. } = e.tier {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
         self.by_pages.clear();
         self.anchor_index.clear();
@@ -1242,7 +1468,10 @@ impl ChunkCache {
         self.gpu_chunk_count = 0;
         self.host_seam_count = 0;
         self.host_chunk_count = 0;
+        self.disk_seam_count = 0;
+        self.disk_chunk_count = 0;
         self.host_used_bytes = 0;
+        self.disk_used_bytes = 0;
         self.mounted_ikv = 0;
     }
 }
@@ -1279,9 +1508,28 @@ fn kv_release_pages(eng: &Engine, full: &[u32], swa: &[(usize, u32)]) {
 }
 
 impl ChunkCache {
+    /// Publish a span whose content identity differs from its logical token ids (vision overrides
+    /// replace the overridden positions in `keys`). Direct callers without overrides use
+    /// [`Self::publish`], which passes `tokens` as the identity.
+    pub fn publish_native(&mut self, eng: &Engine, src: usize, tokens: &[u32], keys: &[u32],
+                          start: usize, end: usize, sender: &str, summary: &str, ttl: u64,
+                          kind: Publish, seam: bool) -> Result<CtxId, KvError> {
+        if keys.len() != tokens.len() {
+            return Err(KvError::TokenCount { got: keys.len(), want: tokens.len() });
+        }
+        self.publish_inner(eng, src, tokens, keys, start, end, sender, summary, ttl, kind, seam)
+    }
+
     pub fn publish(&mut self, eng: &Engine, src: usize, tokens: &[u32], start: usize, end: usize,
                    sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
                    -> Result<CtxId, KvError> {
+        self.publish_inner(eng, src, tokens, tokens, start, end, sender, summary, ttl, kind, seam)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_inner(&mut self, eng: &Engine, src: usize, tokens: &[u32], keys: &[u32], start: usize, end: usize,
+                     sender: &str, summary: &str, ttl: u64, kind: Publish, seam: bool)
+                     -> Result<CtxId, KvError> {
         if end <= start { return Err(KvError::EmptyRange); }
         if start % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context start", value: start }); }
         if end % KV_BLK != 0 { return Err(KvError::Misaligned { what: "context end", value: end }); }
@@ -1307,10 +1555,12 @@ impl ChunkCache {
                 }
                 full.push(p.seqs[src].full.entries[idx]);
             }
-            for lp in swa_lo..=swa_hi {
-                let idx = p.seqs[src].swa.index_of(lp);
-                if p.seqs[src].swa.page_of[idx] == lp as i64 && p.seqs[src].swa.entries[idx] != INVALID {
-                    swa.push((lp - base, p.seqs[src].swa.entries[idx]));
+            if seam {
+                for lp in swa_lo..=swa_hi {
+                    let idx = p.seqs[src].swa.index_of(lp);
+                    if p.seqs[src].swa.page_of[idx] == lp as i64 && p.seqs[src].swa.entries[idx] != INVALID {
+                        swa.push((lp - base, p.seqs[src].swa.entries[idx]));
+                    }
                 }
             }
             drop(pg);
@@ -1334,7 +1584,9 @@ impl ChunkCache {
                 (out_full, out_swa, cs)
             }
             Publish::Header | Publish::Zero => {
-                let win: Vec<usize> = if swa.is_empty() {
+                let win: Vec<usize> = if !seam {
+                    Vec::new()
+                } else if swa.is_empty() {
                     (swa_lo..=swa_hi).map(|lp| lp - base).collect()
                 } else {
                     swa.iter().map(|&(lp, _)| lp).collect()
@@ -1364,17 +1616,54 @@ impl ChunkCache {
                 (out_full, out_swa, vec![0u8; n])
             }
         };
+        let vram_bytes = full.len() * kv_page_bytes(eng, 1)
+            + swa.len() * kv_page_bytes(eng, 0)
+            + cs.len();
         if let Some(&id) = self.by_pages.get(&(full.clone(), kind)) {
-            kv_release_pages(eng, &full, &swa);
-            if let Some(e) = self.entries.get_mut(&id) {
-                e.refs += 1;
-                e.leases += 1;
-                if e.cs().is_empty() && !cs.is_empty() {
+            let upgrade_seam = self.entries.get(&id).is_some_and(|e| e.is_gpu() && e.cs().is_empty() && !cs.is_empty());
+            if upgrade_seam {
+                // Keep the newly pinned `swa` pids for the upgraded seam; release only the duplicate `full` pins
+                // and any previously held `swa_pids` from the old seam.
+                kv_release_pages(eng, &full, &[]);
+                let mut old_swa: Vec<(usize, u32)> = Vec::new();
+                let mut added_seam = false;
+                if let Some(e) = self.entries.get_mut(&id) {
+                    e.refs += 1;
+                    e.leases += 1;
                     if let CacheTier::Gpu { seam, .. } = &mut e.tier {
-                        *seam = Some(GpuSeam { swa_pids: swa, cs_seam: cs, first_logits: None, pos0_valid: false });
+                        let old_fl = seam.as_ref().and_then(|s| s.first_logits.clone());
+                        let old_pos0 = seam.as_ref().is_some_and(|s| s.pos0_valid);
+                        if let Some(prev) = seam.take() {
+                            old_swa = prev.swa_pids;
+                        } else {
+                            added_seam = true;
+                        }
+                        *seam = Some(GpuSeam {
+                            swa_pids: swa,
+                            cs_seam: cs,
+                            first_logits: old_fl,
+                            pos0_valid: old_pos0,
+                        });
+                        e.vram_bytes = vram_bytes;
                     }
                 }
+                if !old_swa.is_empty() {
+                    kv_release_pages(eng, &[], &old_swa);
+                }
+                if added_seam {
+                    self.gpu_chunk_count = self.gpu_chunk_count.saturating_sub(1);
+                    self.gpu_seam_count += 1;
+                }
+                self.kv_counters.published += 1;
                 return Ok(id);
+            } else {
+                kv_release_pages(eng, &full, &swa);
+                if let Some(e) = self.entries.get_mut(&id) {
+                    e.refs += 1;
+                    e.leases += 1;
+                    self.kv_counters.published += 1;
+                    return Ok(id);
+                }
             }
         }
         self.clock += 1;
@@ -1385,15 +1674,19 @@ impl ChunkCache {
             Some(GpuSeam { swa_pids: swa, cs_seam: cs, first_logits: None, pos0_valid: false })
         };
         self.by_pages.insert((full.clone(), kind), self.next_id);
-        let id = self.insert_entry(tokens.to_vec(), CacheTier::Gpu { full_pids: full, seam: seam_pages }, false, String::new(), clk);
+        let keys = if keys.is_empty() { tokens.to_vec() } else { keys.to_vec() };
+        let id = self.insert_entry(tokens.to_vec(), keys, CacheTier::Gpu { full_pids: full, seam: seam_pages }, kind, false, String::new(), clk);
         if let Some(e) = self.entries.get_mut(&id) {
-            e.kind = kind;
+            e.vram_bytes = vram_bytes;
             e.refs = 1;
             e.leases = 1;
             e.sender = sender.into();
             e.summary = summary.into();
             e.ttl = if ttl == 0 { 0 } else { self.clock + ttl };
         }
+        self.kv_counters.published += 1;
+        if kind == Publish::Copy { self.kv_counters.copied += 1; }
+        if matches!(kind, Publish::Zero | Publish::Header) { self.kv_counters.zeroed += 1; }
         Ok(id)
     }
 
@@ -1409,7 +1702,7 @@ impl ChunkCache {
                 s.first_logits = Some(fl);
                 Ok(())
             }
-            CacheTier::Host { .. } => Err(KvError::NoPagedKv),
+            CacheTier::Host { .. } | CacheTier::Disk { .. } => Err(KvError::NoPagedKv),
         }
     }
 
@@ -1428,58 +1721,78 @@ impl ChunkCache {
     #[allow(clippy::too_many_arguments)]
     fn attach_impl(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
                    at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
+        let res = self.attach_inner(eng, reader, id, from_page, pages, at, gain, aperture, order);
+        match &res {
+            Ok(_) => self.kv_counters.attached += 1,
+            Err(_) => self.kv_counters.denied += 1,
+        }
+        res
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attach_inner(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
+                    at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
+        // Validate all arguments BEFORE promoting a Host/Disk span so rejected attaches never
+        // mutate residency or unlink spill files.
+        let (np_all, from, np, len, end, base, perm, reaches_tail, replay, needs_promote) = {
+            let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
+            let np_all = e.page_count();
+            let from = from_page.min(np_all);
+            let np = if pages == 0 { np_all - from } else { pages };
+            if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
+            if at % KV_BLK != 0 { return Err(KvError::Misaligned { what: "attach position", value: at }); }
+            if np == 0 || from + np > np_all {
+                return Err(KvError::OutOfRange { what: "attach pages", value: from + np, max: np_all });
+            }
+            let len = np * KV_BLK;
+            let end = at + len * gain;
+            if end > eng.max_ctx { return Err(KvError::OutOfRange { what: "attached end", value: end, max: eng.max_ctx }); }
+            let cap = { let pg = eng.paged.borrow(); let p = pg.as_ref().ok_or(KvError::NoPagedKv)?; p.full.n_pages };
+            let base = at / KV_BLK;
+            if base + np * gain > cap {
+                return Err(KvError::OutOfRange { what: "attached pages", value: base + np * gain, max: cap });
+            }
+            let perm: Vec<usize> = match order {
+                Some(o) => {
+                    assert_eq!(o.len(), np, "attach order must cover every page of the range");
+                    let mut seen = vec![false; np];
+                    for &x in o { assert!(x < np && !seen[x], "attach order is not a permutation"); seen[x] = true; }
+                    o.to_vec()
+                }
+                None => (0..np).collect(),
+            };
+            if e.tokens.len() < (from + np) * KV_BLK {
+                return Err(KvError::TokenCount { got: e.tokens.len(), want: (from + np) * KV_BLK });
+            }
+            // an unaligned entry's seam ends past its last full page: a page-granular range of it never
+            // reaches the tail that seam belongs to (§2), so it replays instead of pasting it.
+            // Likewise, a span published without a seam (`seam: false`) replays its trailing window
+            // on a `Near` mount (and costs zero SWA VRAM while stored).
+            let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
+            let has_window = reaches_tail && e.has_seam() && e.swa_page_count() > 0;
+            let replay = if aperture == Aperture::Near && !has_window { (len * gain).min(EXT) } else { 0 };
+            if replay > 0 && !matches!(e.kind, Publish::Share | Publish::Copy) {
+                return Err(KvError::MidRangeControl(id));
+            }
+            (np_all, from, np, len, end, base, perm, reaches_tail, replay, !e.is_gpu())
+        };
+        if needs_promote {
+            self.promote(eng, id)?;
+        }
         let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
         let (full_all, seam) = e.gpu_pids().ok_or(KvError::NoPagedKv)?;
-        let np_all = full_all.len();
-        let from = from_page.min(np_all);
-        let np = if pages == 0 { np_all - from } else { pages };
-        if gain == 0 { return Err(KvError::OutOfRange { what: "gain", value: 0, max: 1 }); }
-        if at % KV_BLK != 0 { return Err(KvError::Misaligned { what: "attach position", value: at }); }
-        if np == 0 || from + np > np_all {
-            return Err(KvError::OutOfRange { what: "attach pages", value: from + np, max: np_all });
-        }
-        let len = np * KV_BLK;
-        let end = at + len * gain;
-        if end > eng.max_ctx { return Err(KvError::OutOfRange { what: "attached end", value: end, max: eng.max_ctx }); }
-        let cap = { let pg = eng.paged.borrow(); let p = pg.as_ref().ok_or(KvError::NoPagedKv)?; p.full.n_pages };
-        let base = at / KV_BLK;
-        if base + np * gain > cap {
-            return Err(KvError::OutOfRange { what: "attached pages", value: base + np * gain, max: cap });
-        }
-        let perm: Vec<usize> = match order {
-            Some(o) => {
-                assert_eq!(o.len(), np, "attach order must cover every page of the range");
-                let mut seen = vec![false; np];
-                for &x in o { assert!(x < np && !seen[x], "attach order is not a permutation"); seen[x] = true; }
-                o.to_vec()
-            }
-            None => (0..np).collect(),
-        };
-        // an unaligned entry's seam ends past its last full page: a page-granular range of it never
-        // reaches the tail that seam belongs to (§2), so it replays instead of pasting it
-        let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
+        debug_assert!(full_all.len() >= np_all);
         let full: Vec<u32> = full_all[from..from + np].to_vec();
         let swa: Vec<(usize, u32)> = seam.map(|s| s.swa_pids.clone()).unwrap_or_default();
         let cs: Vec<u8> = seam.map(|s| s.cs_seam.clone()).unwrap_or_default();
         // the range's tokens in the order its pages are mapped, so the stream's token buffer and
         // think state describe what it reads
         let mut range_toks = Vec::with_capacity(len * gain);
-        if e.tokens.len() < (from + np) * KV_BLK {
-            return Err(KvError::TokenCount { got: e.tokens.len(), want: (from + np) * KV_BLK });
-        }
         for _ in 0..gain {
             for &src_page in &perm {
                 // `perm` indexes the range's pages; the tokens are the span's, from `from_page` on
                 let lo = (from + src_page) * KV_BLK;
                 range_toks.extend_from_slice(&e.tokens[lo..lo + KV_BLK]);
             }
-        }
-        // A range that stops short of the span's tail has no seam (§4): its last `EXT` tokens are
-        // re-run with the full-attention writes skipped, which rebuilds the sliding window and the
-        // conv state at the mount's end from the mounted tokens. A control span has no rows to replay.
-        let replay = if aperture == Aperture::Near && !reaches_tail { (len * gain).min(EXT) } else { 0 };
-        if replay > 0 && !matches!(e.kind, Publish::Share | Publish::Copy) {
-            return Err(KvError::MidRangeControl(id));
         }
         let (frontier, floor) = {
             let pg = eng.paged.borrow();
@@ -1569,12 +1882,15 @@ impl ChunkCache {
             let Some(p) = pg.as_mut() else { return };
             for &(kind, page, pid) in m.refs.iter().rev() {
                 let tab = if kind == 0 { &mut p.seqs[m.reader].swa } else { &mut p.seqs[m.reader].full };
-                if tab.unset(page) == Some(pid) {
+                let idx = tab.index_of(page);
+                if tab.page_of[idx] == page as i64 && tab.entries[idx] == pid {
+                    let _ = tab.unset(page);
                     if kind == 0 { p.swa.pages.release(pid); } else { p.full.pages.release(pid); }
                 }
             }
         }
         eng.sync_stream_tables(m.reader);
+        self.kv_counters.detached += 1;
         let free = match self.entries.get_mut(&m.id) {
             Some(e) => { e.refs = e.refs.saturating_sub(1); e.refs == 0 }
             None => false,
@@ -1591,6 +1907,7 @@ impl ChunkCache {
         if e.leases == 0 { return Err(KvError::AlreadyReleased(id)); }
         e.leases -= 1;
         e.refs -= 1;
+        self.kv_counters.released += 1;
         if e.refs == 0 {
             let e = self.remove_entry(id).unwrap();
             kv_release_pages(eng, e.full(), e.swa());
@@ -1607,7 +1924,289 @@ impl ChunkCache {
                 kv_release_pages(eng, e.full(), e.swa());
             }
         }
+        self.kv_counters.expired += due.len() as u64;
         due
+    }
+
+    /// Move an unmounted span's rows from VRAM to Host RAM. Leases, refcounts, the span id and the
+    /// token index stay unchanged; only the storage tier of the value changes.
+    pub fn demote(&mut self, eng: &Engine, id: CtxId) -> Result<(), KvError> {
+        self.demote_to(eng, id, Tier::Host)
+    }
+
+    /// Move an unmounted span's rows to `target` (`Tier::Host` or `Tier::Disk`). Leases, refcounts,
+    /// the span id, and all token indexes stay unchanged; only storage residency changes.
+    pub fn demote_to(&mut self, eng: &Engine, id: CtxId, target: Tier) -> Result<(), KvError> {
+        let (cur_tier, mounted, tokens, label, kind) = {
+            let entry = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
+            (entry.tier(), entry.refs != entry.leases, entry.tokens.clone(), entry.label.clone(), entry.kind)
+        };
+        if cur_tier == target {
+            return Ok(());
+        }
+        if target == Tier::Vram {
+            return self.promote(eng, id);
+        }
+        if mounted {
+            let e = self.entries.get(&id).unwrap();
+            return Err(KvError::OutOfRange { what: "mounts on span", value: e.refs - e.leases, max: 0 });
+        }
+
+        match (cur_tier, target) {
+            (Tier::Vram, Tier::Host) => {
+                let (full_pids, seam, swa_pids, bytes) = {
+                    let entry = self.entries.get(&id).unwrap();
+                    let (full_pids, seam) = match &entry.tier {
+                        CacheTier::Gpu { full_pids, seam } => (full_pids.clone(), seam.clone()),
+                        _ => unreachable!(),
+                    };
+                    let (n_swa, n_full) = eng.paged_slot_counts();
+                    let swa_pids: Vec<(usize, u32)> = seam.as_ref().map(|s| s.swa_pids.clone()).unwrap_or_default();
+                    let bytes = full_pids.len() * n_full * eng.kind_page_bytes(1)
+                        + swa_pids.len() * n_swa * eng.kind_page_bytes(0)
+                        + seam.as_ref().map_or(0, |s| s.cs_seam.len())
+                        + entry.tokens.len() * 4;
+                    (full_pids, seam, swa_pids, bytes)
+                };
+                if !self.host_make_room(bytes, false) {
+                    return Err(KvError::OutOfRange {
+                        what: "host cache bytes",
+                        value: bytes,
+                        max: self.host_budget_bytes.saturating_sub(self.host_used_bytes),
+                    });
+                }
+                eng.gpu.sync();
+                let full_pages: Vec<Vec<u8>> = full_pids.iter().map(|&pid| eng.read_page_all_slots_raw(1, pid)).collect();
+                let host_seam = seam.map(|s| HostSeam {
+                    swa_pages: s.swa_pids.iter().map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid))).collect(),
+                    cs_seam: s.cs_seam,
+                    first_logits: s.first_logits,
+                    pos0_valid: s.pos0_valid,
+                });
+                let old_tier = self.entries.get(&id).unwrap().tier.clone();
+                let new_tier = CacheTier::Host { full_pages, seam: host_seam, bytes };
+                self.adjust_counts(&old_tier, -1);
+                self.adjust_counts(&new_tier, 1);
+                self.host_used_bytes += bytes;
+                self.host_spills += 1;
+                let e = self.entries.get_mut(&id).unwrap();
+                e.tier = new_tier;
+                e.vram_bytes = 0;
+                if let CacheTier::Gpu { full_pids: old, .. } = &old_tier {
+                    if self.by_pages.get(&(old.clone(), kind)).copied() == Some(id) {
+                        self.by_pages.remove(&(old.clone(), kind));
+                    }
+                }
+                kv_release_pages(eng, &full_pids, &swa_pids);
+                Ok(())
+            }
+            (Tier::Host, Tier::Disk) => {
+                let (full_pages, host_seam, old_bytes) = match &self.entries.get(&id).unwrap().tier {
+                    CacheTier::Host { full_pages, seam, bytes } => (full_pages.clone(), seam.clone(), *bytes),
+                    _ => unreachable!(),
+                };
+                let dir = self.ensure_spill_dir()?;
+                self.clock += 1;
+                let path = dir.join(format!("span-{id}-{}.ikv", self.clock));
+                let (disk_bytes, wrote_seam, wrote_swa_pages) =
+                    write_span_to_ikv(eng, &path, &tokens, &full_pages, host_seam.as_ref(), &label)?;
+                let (first_logits, pos0_valid) = match host_seam {
+                    Some(s) => (s.first_logits, s.pos0_valid),
+                    None => (None, false),
+                };
+                let old_tier = self.entries.get(&id).unwrap().tier.clone();
+                let new_tier = CacheTier::Disk {
+                    path,
+                    has_seam: wrote_seam,
+                    swa_pages: wrote_swa_pages,
+                    first_logits,
+                    pos0_valid,
+                    bytes: disk_bytes,
+                };
+                self.adjust_counts(&old_tier, -1);
+                self.adjust_counts(&new_tier, 1);
+                self.host_used_bytes = self.host_used_bytes.saturating_sub(old_bytes);
+                self.disk_used_bytes += disk_bytes;
+                self.disk_spills += 1;
+                self.entries.get_mut(&id).unwrap().tier = new_tier;
+                Ok(())
+            }
+            (Tier::Vram, Tier::Disk) => {
+                let (full_pids, seam, swa_pids) = {
+                    let entry = self.entries.get(&id).unwrap();
+                    let (full_pids, seam) = match &entry.tier {
+                        CacheTier::Gpu { full_pids, seam } => (full_pids.clone(), seam.clone()),
+                        _ => unreachable!(),
+                    };
+                    let swa_pids: Vec<(usize, u32)> = seam.as_ref().map(|s| s.swa_pids.clone()).unwrap_or_default();
+                    (full_pids, seam, swa_pids)
+                };
+                eng.gpu.sync();
+                let full_pages: Vec<Vec<u8>> = full_pids.iter().map(|&pid| eng.read_page_all_slots_raw(1, pid)).collect();
+                let host_seam = seam.map(|s| HostSeam {
+                    swa_pages: s.swa_pids.iter().map(|&(lp, pid)| (lp, eng.read_page_all_slots_raw(0, pid))).collect(),
+                    cs_seam: s.cs_seam,
+                    first_logits: s.first_logits,
+                    pos0_valid: s.pos0_valid,
+                });
+                let dir = self.ensure_spill_dir()?;
+                self.clock += 1;
+                let path = dir.join(format!("span-{id}-{}.ikv", self.clock));
+                let (disk_bytes, wrote_seam, wrote_swa_pages) =
+                    write_span_to_ikv(eng, &path, &tokens, &full_pages, host_seam.as_ref(), &label)?;
+                let (first_logits, pos0_valid) = match host_seam {
+                    Some(s) => (s.first_logits, s.pos0_valid),
+                    None => (None, false),
+                };
+                let old_tier = self.entries.get(&id).unwrap().tier.clone();
+                let new_tier = CacheTier::Disk {
+                    path,
+                    has_seam: wrote_seam,
+                    swa_pages: wrote_swa_pages,
+                    first_logits,
+                    pos0_valid,
+                    bytes: disk_bytes,
+                };
+                self.adjust_counts(&old_tier, -1);
+                self.adjust_counts(&new_tier, 1);
+                self.disk_used_bytes += disk_bytes;
+                self.disk_spills += 1;
+                let e = self.entries.get_mut(&id).unwrap();
+                e.tier = new_tier;
+                e.vram_bytes = 0;
+                if let CacheTier::Gpu { full_pids: old, .. } = &old_tier {
+                    if self.by_pages.get(&(old.clone(), kind)).copied() == Some(id) {
+                        self.by_pages.remove(&(old.clone(), kind));
+                    }
+                }
+                kv_release_pages(eng, &full_pids, &swa_pids);
+                Ok(())
+            }
+            (Tier::Disk, Tier::Host) => {
+                let (path, has_seam, first_logits, pos0_valid, disk_bytes) = match &self.entries.get(&id).unwrap().tier {
+                    CacheTier::Disk { path, has_seam, first_logits, pos0_valid, bytes, .. } => {
+                        (path.clone(), *has_seam, first_logits.clone(), *pos0_valid, *bytes)
+                    }
+                    _ => unreachable!(),
+                };
+                let cart = crate::ikv::load_ikv(&path)
+                    .map_err(|e| KvError::Io(format!("read {}: {e}", path.display())))?;
+                cart.validate_for_engine(eng).map_err(KvError::Io)?;
+                let host_seam = match cart.seam {
+                    Some(s) => Some(HostSeam {
+                        swa_pages: s.swa_pages,
+                        cs_seam: s.cs_seam,
+                        first_logits,
+                        pos0_valid,
+                    }),
+                    None if has_seam || first_logits.is_some() => Some(HostSeam {
+                        swa_pages: Vec::new(),
+                        cs_seam: Vec::new(),
+                        first_logits,
+                        pos0_valid,
+                    }),
+                    None => None,
+                };
+                let seam_bytes = host_seam.as_ref().map_or(0, |s| {
+                    s.swa_pages.iter().map(|(_, p)| p.len()).sum::<usize>() + s.cs_seam.len()
+                });
+                let bytes: usize = cart.pages.iter().map(|p| p.len()).sum::<usize>() + seam_bytes + tokens.len() * 4;
+                if !self.host_make_room(bytes, false) {
+                    return Err(KvError::OutOfRange {
+                        what: "host cache bytes",
+                        value: bytes,
+                        max: self.host_budget_bytes.saturating_sub(self.host_used_bytes),
+                    });
+                }
+                let old_tier = self.entries.get(&id).unwrap().tier.clone();
+                let new_tier = CacheTier::Host { full_pages: cart.pages, seam: host_seam, bytes };
+                self.adjust_counts(&old_tier, -1);
+                self.adjust_counts(&new_tier, 1);
+                self.disk_used_bytes = self.disk_used_bytes.saturating_sub(disk_bytes);
+                self.host_used_bytes += bytes;
+                self.disk_promotions += 1;
+                self.entries.get_mut(&id).unwrap().tier = new_tier;
+                let _ = std::fs::remove_file(&path);
+                Ok(())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Promote a Host-RAM or Disk-tier span back into VRAM in place: same id, leases, mounts
+    /// (none) and indexes. Caller owns the page budget; a failed promotion leaves the entry untouched.
+    pub fn promote(&mut self, eng: &Engine, id: CtxId) -> Result<(), KvError> {
+        let entry = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
+        if entry.is_gpu() { return Ok(()); }
+        let (full_pages, host_seam, from_disk, old_bytes, disk_path) = match &entry.tier {
+            CacheTier::Host { full_pages, seam, bytes } => {
+                (full_pages.clone(), seam.clone(), false, *bytes, None)
+            }
+            CacheTier::Disk { path, has_seam, first_logits, pos0_valid, bytes, .. } => {
+                let cart = crate::ikv::load_ikv(path)
+                    .map_err(|e| KvError::Io(format!("read {}: {e}", path.display())))?;
+                cart.validate_for_engine(eng).map_err(KvError::Io)?;
+                let hs = match cart.seam {
+                    Some(s) => Some(HostSeam {
+                        swa_pages: s.swa_pages,
+                        cs_seam: s.cs_seam,
+                        first_logits: first_logits.clone(),
+                        pos0_valid: *pos0_valid,
+                    }),
+                    None if *has_seam || first_logits.is_some() => Some(HostSeam {
+                        swa_pages: Vec::new(),
+                        cs_seam: Vec::new(),
+                        first_logits: first_logits.clone(),
+                        pos0_valid: *pos0_valid,
+                    }),
+                    None => None,
+                };
+                (cart.pages, hs, true, *bytes, Some(path.clone()))
+            }
+            CacheTier::Gpu { .. } => unreachable!(),
+        };
+        let swa_pages: Vec<(usize, Vec<u8>)> = host_seam.as_ref().map(|s| s.swa_pages.clone()).unwrap_or_default();
+        kv_reserve_pages(eng, 1, full_pages.len())?;
+        kv_reserve_pages(eng, 0, swa_pages.len())?;
+        let (full_pids, swa_pids) = {
+            let mut pg = eng.paged.borrow_mut();
+            let p = pg.as_mut().ok_or(KvError::NoPagedKv)?;
+            let fp: Vec<u32> = (0..full_pages.len()).map(|_| p.full.alloc()).collect();
+            let sp: Vec<(usize, u32)> = swa_pages.iter().map(|&(lp, _)| (lp, p.swa.alloc())).collect();
+            (fp, sp)
+        };
+        eng.gpu.sync();
+        for (&pid, raw) in full_pids.iter().zip(&full_pages) {
+            eng.write_page_all_slots_raw(1, pid, raw);
+        }
+        for (&(_, pid), (_, raw)) in swa_pids.iter().zip(&swa_pages) {
+            eng.write_page_all_slots_raw(0, pid, raw);
+        }
+        let vram_bytes = full_pids.len() * kv_page_bytes(eng, 1)
+            + swa_pids.len() * kv_page_bytes(eng, 0)
+            + host_seam.as_ref().map_or(0, |s| s.cs_seam.len());
+        let old_tier = self.entries.get(&id).unwrap().tier.clone();
+        let gpu_seam = host_seam.map(|s| GpuSeam {
+            swa_pids, cs_seam: s.cs_seam, first_logits: s.first_logits, pos0_valid: s.pos0_valid,
+        });
+        let new_tier = CacheTier::Gpu { full_pids: full_pids.clone(), seam: gpu_seam };
+        self.adjust_counts(&old_tier, -1);
+        self.adjust_counts(&new_tier, 1);
+        if from_disk {
+            self.disk_used_bytes = self.disk_used_bytes.saturating_sub(old_bytes);
+            self.disk_promotions += 1;
+            if let Some(p) = disk_path {
+                let _ = std::fs::remove_file(p);
+            }
+        } else {
+            self.host_used_bytes = self.host_used_bytes.saturating_sub(old_bytes);
+            self.host_promotions += 1;
+        }
+        let e = self.entries.get_mut(&id).unwrap();
+        e.tier = new_tier;
+        e.vram_bytes = vram_bytes;
+        self.by_pages.insert((full_pids, e.kind), id);
+        Ok(())
     }
 
     /// Longest prefix of `tokens` held as real content, regardless of cached logits. Use this for
@@ -1618,9 +2217,12 @@ impl ChunkCache {
     pub fn edit(&mut self, eng: &Engine, scratch: usize, id: CtxId, at: usize, remove: usize,
                 insert: &[u32], sender: &str, summary: &str, ttl: u64, cfg: crate::scr::ScrConfig)
                 -> Result<CtxId, KvError> {
-        let (e_tokens, e_full, e_swa, e_cs) = {
+        if !self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?.is_gpu() {
+            self.promote(eng, id)?;
+        }
+        let (e_tokens, e_keys, e_full, e_swa, e_cs) = {
             let e = self.entries.get(&id).ok_or(KvError::UnknownCtx(id))?;
-            (e.tokens.clone(), e.full().to_vec(), e.swa().to_vec(), e.cs().to_vec())
+            (e.tokens.clone(), e.keys.clone(), e.full().to_vec(), e.swa().to_vec(), e.cs().to_vec())
         };
         if at > e_tokens.len() || at + remove > e_tokens.len() {
             return Err(KvError::OutOfRange { what: "edit range", value: at + remove, max: e_tokens.len() });
@@ -1649,7 +2251,12 @@ impl ChunkCache {
         eng.restore_stream_cs(scratch, &e_cs);
         eng.sync_stream_tables(scratch);
         let _ = eng.scr_apply(scratch, &e_tokens, &new_tokens, cfg);
-        let out = self.publish(eng, scratch, &new_tokens, 0, aligned, sender, summary, ttl, Publish::Share, true);
+        let mut new_keys = Vec::with_capacity(new_tokens.len());
+        new_keys.extend_from_slice(&e_keys[..at.min(e_keys.len())]);
+        new_keys.extend_from_slice(insert);
+        if at + remove < e_keys.len() { new_keys.extend_from_slice(&e_keys[at + remove..]); }
+        new_keys.truncate(aligned);
+        let out = self.publish_native(eng, scratch, &new_tokens, &new_keys, 0, aligned, sender, summary, ttl, Publish::Share, true);
         eng.reset_stream(scratch);
         out
     }
@@ -1658,9 +2265,9 @@ impl ChunkCache {
         let mut best: Option<(CacheId, usize)> = None;
         for e in self.entries.values() {
             if !matches!(e.kind, Publish::Share | Publish::Copy) { continue; }
-            let n = e.tokens.len();
+            let n = e.keys.len();
             if n == 0 || n > tokens.len() { continue; }
-            if &tokens[..n] == e.tokens.as_slice() && best.map_or(true, |(_, b)| n > b) {
+            if &tokens[..n] == e.keys.as_slice() && best.map_or(true, |(_, b)| n > b) {
                 best = Some((e.id, n));
             }
         }
@@ -1671,20 +2278,31 @@ impl ChunkCache {
         self.by_pages.get(&(full.to_vec(), kind)).and_then(|id| self.entries.get(id))
     }
 
+    pub fn info(&self, id: CtxId) -> Option<CtxInfo> {
+        self.entries.get(&id).map(|e| CtxInfo {
+            id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
+            pages: e.page_count(), refcount: e.refs, leases: e.leases, ttl: e.ttl, kind: e.kind,
+            tier: e.tier(), bytes: e.tier_bytes(), has_seam: e.has_seam(),
+            has_first_logits: e.has_first_logits(),
+        })
+    }
+
     pub fn list(&self) -> Vec<CtxInfo> {
         self.entries.values().map(|e| CtxInfo {
             id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
-            pages: e.full().len(), refcount: e.refs, leases: e.leases, ttl: e.ttl, kind: e.kind,
+            pages: e.page_count(), refcount: e.refs, leases: e.leases, ttl: e.ttl, kind: e.kind,
+            tier: e.tier(), bytes: e.tier_bytes(), has_seam: e.has_seam(),
+            has_first_logits: e.has_first_logits(),
         }).collect()
     }
 
     pub fn kv_stats(&mut self) -> KvStats {
-        // Kept as a snapshot; the cache counters remain the authoritative serving stats.
         KvStats {
             live: self.entries.len(),
-            live_pages: self.entries.values().map(|e| e.full().len() + e.swa().len()).sum(),
+            live_pages: self.entries.values().filter(|e| e.is_gpu()).map(|e| e.full().len() + e.swa().len()).sum(),
             attached_ctx: self.entries.values().filter(|e| e.refs > e.leases).count(),
-            ..Default::default()
+            live_cs_bytes: self.entries.values().map(|e| e.cs().len()).sum(),
+            ..self.kv_counters
         }
     }
 }
@@ -1780,5 +2398,39 @@ mod ancestor_tests {
         let mut prompt = toks(64, 9_000);
         prompt.extend_from_slice(&ancestor[32..]);
         assert_eq!(c.find_ancestor(&prompt), Some((id, 96)));
+    }
+
+    #[test]
+    fn control_lane_spans_never_match_real_content_lookups() {
+        let mut c = ChunkCache::new();
+        let ctrl_toks = toks(128, 3_000);
+        let pages = ctrl_toks.len() / KV_BLK;
+        let seam = Some(GpuSeam { swa_pids: Vec::new(), cs_seam: Vec::new(), first_logits: None, pos0_valid: true });
+        let _zid = c.insert_entry(
+            ctrl_toks.clone(),
+            ctrl_toks.clone(),
+            CacheTier::Gpu { full_pids: (0..pages as u32).collect(), seam: seam.clone() },
+            Publish::Zero,
+            false,
+            String::new(),
+            1,
+        );
+        let _hid = c.insert_entry(
+            ctrl_toks.clone(),
+            ctrl_toks.clone(),
+            CacheTier::Gpu { full_pids: (pages as u32..2 * pages as u32).collect(), seam: None },
+            Publish::Header,
+            false,
+            String::new(),
+            2,
+        );
+        let mut prompt = ctrl_toks.clone();
+        prompt.extend(toks(64, 9_000));
+        assert_eq!(c.find_prefix(&prompt, 0, 0), None);
+        assert_eq!(c.find_prefix_any_tier(&prompt, 0, 0), None);
+        assert_eq!(c.find_ancestor(&prompt), None);
+        assert!(c.match_nope_chunks(&prompt).is_none());
+        assert!(c.match_nope_spans(&prompt, 0, 32, true).is_empty());
+        assert_eq!(c.find_content_prefix(&prompt), None);
     }
 }

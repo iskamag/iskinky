@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 
+use crate::engine::BatchSample;
 use crate::paged::{prefill_range_from, seq_page_demand, KV_BLK, SWA_PAGES};
 
 /// Opaque, content-addressed handle to a span.
@@ -49,6 +50,12 @@ pub enum Tier {
     Vram,
     Host,
     Disk,
+}
+
+impl Tier {
+    pub fn label(self) -> &'static str {
+        match self { Tier::Vram => "vram", Tier::Host => "host", Tier::Disk => "disk" }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +106,9 @@ pub fn context_digest_at(causal: &[u32], start: usize, len: usize) -> u64 {
 pub enum Step {
     /// Tokens this request writes. Only the stream's last page may hold fewer than [`KV_BLK`].
     Write(Vec<u32>),
+    /// `n` model padding tokens (`tokenizer.ggml.padding_token_id`) written for alignment or framing.
+    /// Attended like any written token and reported separately as `padded_tokens` (§3).
+    Pad(usize),
     /// `pages` whole pages of a published span, mapped at the current end. `pages == 0` maps
     /// through the span's end.
     Map { id: SpanId, from_page: u32, pages: u32 },
@@ -124,9 +134,10 @@ impl Placement {
 
     pub fn steps(&self) -> &[Step] { &self.steps }
 
-    /// True if the plan ends with a written page, i.e. the request can sample its frontier token.
+    /// True if the plan ends with a written or padded token, i.e. the request can sample its frontier token.
     pub fn ends_with_write(&self) -> bool {
         matches!(self.steps.last(), Some(Step::Write(t)) if !t.is_empty())
+            || matches!(self.steps.last(), Some(Step::Pad(n)) if *n > 0)
     }
 
     /// Append tokens this request writes at the end of the plan.
@@ -138,6 +149,28 @@ impl Placement {
         }
         self.len += tokens.len();
         Ok(())
+    }
+
+    /// Append `n` neutral padding tokens (`Step::Pad(n)`). Materialized with the engine's
+    /// `pad_token()` at resolve/execution time and reported separately as `padded_tokens`.
+    pub fn pad(&mut self, n: usize) -> Result<(), ApiError> {
+        if n == 0 { return Ok(()); }
+        match self.steps.last_mut() {
+            Some(Step::Pad(prev)) => *prev += n,
+            _ => self.steps.push(Step::Pad(n)),
+        }
+        self.len += n;
+        Ok(())
+    }
+
+    /// Pad up to the next [`KV_BLK`] page boundary (`0..KV_BLK` tokens) so a subsequent [`Self::map`]
+    /// is page-aligned. Returns the number of padding tokens added.
+    pub fn pad_to_page(&mut self) -> usize {
+        let rem = (KV_BLK - (self.len % KV_BLK)) % KV_BLK;
+        if rem > 0 {
+            let _ = self.pad(rem);
+        }
+        rem
     }
 
     /// Map `pages` pages of a span (through its end when `pages == 0`), `copies` times, at the end of
@@ -162,12 +195,14 @@ impl Placement {
         Ok(())
     }
 
-    /// The plan's tokens; `None` if a span has no token vector (a control lane's rows are synthetic).
-    pub fn tokens_opt(&self, spans: &dyn SpanLookup) -> Option<Vec<u32>> {
-        let mut out = Vec::new();
+    /// The plan's tokens with `Step::Pad(n)` filled using `pad_tok`; `None` if a span has no token
+    /// vector (a control lane's rows are synthetic).
+    pub fn tokens_with_pad(&self, spans: &dyn SpanLookup, pad_tok: u32) -> Option<Vec<u32>> {
+        let mut out = Vec::with_capacity(self.len);
         for step in &self.steps {
             match step {
                 Step::Write(t) => out.extend_from_slice(t),
+                Step::Pad(n) => out.extend(std::iter::repeat_n(pad_tok, *n)),
                 Step::Map { id, from_page, pages } => {
                     let t = spans.span_tokens(*id)?;
                     let lo = *from_page as usize * KV_BLK;
@@ -179,6 +214,12 @@ impl Placement {
         Some(out)
     }
 
+    /// The plan's tokens (using `0` for `Step::Pad` when no model pad token is supplied);
+    /// `None` if a span has no token vector (a control lane's rows are synthetic).
+    pub fn tokens_opt(&self, spans: &dyn SpanLookup) -> Option<Vec<u32>> {
+        self.tokens_with_pad(spans, 0)
+    }
+
     pub fn tokens(&self, spans: &dyn SpanLookup) -> Vec<u32> {
         self.tokens_opt(spans).unwrap_or_default()
     }
@@ -187,28 +228,39 @@ impl Placement {
     pub fn shape(&self, _spans: &dyn SpanLookup) -> String {
         self.steps.iter().map(|s| match s {
             Step::Write(t) => format!("write({})", t.len()),
+            Step::Pad(n) => format!("pad({n})"),
             Step::Map { id, from_page, pages } => format!("map({id}@{from_page},{pages})"),
         }).collect::<Vec<_>>().join(" ")
     }
 
-    /// Resolve the plan into page-table writes and written runs (§3).
-    pub fn resolve(&self, _spans: &dyn SpanLookup) -> Result<Resolved, ApiError> {
+    /// Resolve the plan into page-table writes and written runs (§3), materializing `Step::Pad(n)`
+    /// with `pad_tok` and recording `padded_tokens` separately.
+    pub fn resolve_with_pad(&self, _spans: &dyn SpanLookup, pad_tok: u32) -> Result<Resolved, ApiError> {
         let mut mounts: Vec<MountPlan> = Vec::new();
         let mut gaps: Vec<Gap> = Vec::new();
+        let mut padded_tokens = 0usize;
         let mut at = 0usize;
         let mut i = 0usize;
         while i < self.steps.len() {
             match &self.steps[i] {
-                Step::Write(t) => {
-                    let mut toks = t.clone();
-                    i += 1;
-                    while let Some(Step::Write(t2)) = self.steps.get(i) {
-                        toks.extend_from_slice(t2);
-                        i += 1;
+                Step::Write(_) | Step::Pad(_) => {
+                    let mut toks = Vec::new();
+                    while let Some(st) = self.steps.get(i) {
+                        match st {
+                            Step::Write(t) => { toks.extend_from_slice(t); i += 1; }
+                            Step::Pad(n) => {
+                                toks.extend(std::iter::repeat_n(pad_tok, *n));
+                                padded_tokens += *n;
+                                i += 1;
+                            }
+                            Step::Map { .. } => break,
+                        }
                     }
                     let n = toks.len();
-                    gaps.push(Gap { at, tokens: toks });
-                    at += n;
+                    if n > 0 {
+                        gaps.push(Gap { at, tokens: toks });
+                        at += n;
+                    }
                 }
                 Step::Map { id, from_page, pages } => {
                     let (id, from, mut pages) = (*id, *from_page, *pages);
@@ -226,7 +278,13 @@ impl Placement {
                 }
             }
         }
-        Ok(Resolved { mounts, gaps, len: at })
+        Ok(Resolved { mounts, gaps, len: at, padded_tokens })
+    }
+
+    /// Resolve the plan into page-table writes and written runs (§3), using `0` for `Step::Pad`
+    /// (call `resolve_with_pad` with `eng.pad_token()` when executing on a model).
+    pub fn resolve(&self, spans: &dyn SpanLookup) -> Result<Resolved, ApiError> {
+        self.resolve_with_pad(spans, 0)
     }
 
     fn span_np(spans: &dyn SpanLookup, id: SpanId) -> Result<usize, ApiError> {
@@ -269,6 +327,20 @@ pub struct Resolved {
     pub mounts: Vec<MountPlan>,
     pub gaps: Vec<Gap>,
     pub len: usize,
+    /// Padding tokens contributed by `Step::Pad` (included in `gaps` and `len`, reported separately).
+    pub padded_tokens: usize,
+}
+
+impl Resolved {
+    /// Total pages supplied by zero-copy span mounts.
+    pub fn mounted_pages(&self) -> usize {
+        self.mounts.iter().map(|m| m.pages).sum()
+    }
+
+    /// Non-padding tokens written by prefill.
+    pub fn prefilled_tokens(&self) -> usize {
+        self.gaps.iter().map(|g| g.tokens.len()).sum::<usize>().saturating_sub(self.padded_tokens)
+    }
 }
 
 /// Pages a plan must allocate (§5): the pages it writes.
@@ -337,7 +409,8 @@ pub trait KvNative {
     /// Resolve a plan into mounts and written runs.
     fn kv_resolve(&self, placement: &Placement) -> Result<Resolved, ApiError>;
     /// Serve a plan: mount its spans, compute its written pages, decode `max_new`.
-    fn kv_serve(&mut self, placement: &Placement, max_new: usize, seed: u64) -> Result<u64, ApiError>;
+    fn kv_serve(&mut self, placement: &Placement, max_new: usize, seed: u64, sample: BatchSample)
+        -> Result<u64, ApiError>;
     /// The pages this plan must allocate before it runs.
     fn kv_demand(&self, placement: &Placement) -> Result<Demand, ApiError>;
     fn kv_tier(&self, id: SpanId) -> Option<Tier>;
@@ -427,5 +500,26 @@ mod tests {
         assert_eq!(d.full, 40);
         assert_eq!(d.swa, 40, "the last chunk reads 32 window + 8 own pages");
         assert_eq!(seq_page_demand(1280).0, 34, "the decode footprint is smaller");
+    }
+
+    #[test]
+    fn pad_steps_align_mounts_and_report_action_metrics() {
+        let spans = Store(vec![(1, toks(64), Lane::Real)]);
+        let mut p = Placement::new();
+        p.append(&toks(19)).unwrap();
+        assert_eq!(p.pad_to_page(), 13);
+        p.map(&spans, 1, 0, 0, 1).unwrap();
+        p.append(&toks(5)).unwrap();
+        let r = p.resolve_with_pad(&spans, 199_999).unwrap();
+        assert_eq!(r.len, 32 + 64 + 5);
+        assert_eq!(r.padded_tokens, 13);
+        assert_eq!(r.mounted_pages(), 2);
+        assert_eq!(r.prefilled_tokens(), 19 + 5);
+        assert_eq!(r.gaps.len(), 2);
+        assert_eq!(r.gaps[0].tokens.len(), 32);
+        assert!(r.gaps[0].tokens[19..].iter().all(|&t| t == 199_999));
+        let full = p.tokens_with_pad(&spans, 199_999).unwrap();
+        assert_eq!(full.len(), r.len);
+        assert!(full[19..32].iter().all(|&t| t == 199_999));
     }
 }

@@ -5,7 +5,7 @@
 //!
 //!   INK_PAGED_KV=1 ./tools/inkdev.sh test kv_native --paged
 
-use inkling::engine::{Engine, LoadOpts};
+use inkling::engine::{BatchSample, Engine, LoadOpts};
 use inkling::kv_native::{KvNative, Lane, Placement};
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::PagedBatchEngine;
@@ -92,7 +92,7 @@ fn kv_serve_runs_a_context_plus_prompt() {
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
     p.append(&tk.encode("The tide at dawn was", true)).expect("a written prompt");
-    let req = srv.kv_serve(&p, 4, 7).expect("serve the placement");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("serve the placement");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -125,7 +125,7 @@ fn a_written_page_range_between_shares_is_served() {
     p.append(&gap).expect("a written page between the shares");
     p.map(&srv, ib, 0, 0, 1).expect("mount b");
     p.append(&prompt).expect("a written prompt");
-    let req = srv.kv_serve(&p, 4, 11).expect("a written page range between shares must serve");
+    let req = srv.kv_serve(&p, 4, 11, BatchSample::greedy()).expect("a written page range between shares must serve");
     let out = srv.run();
     let o = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(o.state, inkling::serve::SeqState::Done, "placement run: {:?}", o.state);
@@ -149,7 +149,7 @@ fn kv_serve_samples_from_a_mount_at_the_frontier() {
 
     let mut p = Placement::new();
     p.map(&srv, id, 0, 0, 1).expect("mount the published context");
-    let req = srv.kv_serve(&p, 4, 7).expect("a plan may end on a mount");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("a plan may end on a mount");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -187,7 +187,7 @@ fn a_mid_range_mount_is_served_in_a_plan() {
     assert_eq!(d_tail.swa, 1, "a range reaching the tail supplies its window: {d_tail:?}");
     assert_eq!(d.swa, 3, "a mid-range mount is charged for the window it replays: {d:?}");
     let before = srv.stats();
-    let req = srv.kv_serve(&p, 4, 7).expect("serve the mid-range placement");
+    let req = srv.kv_serve(&p, 4, 7, BatchSample::greedy()).expect("serve the mid-range placement");
     let out = srv.run();
     let a = out.into_iter().find(|o| o.id == req).expect("placement result");
     assert_eq!(a.state, inkling::serve::SeqState::Done, "placement run: {:?}", a.state);
@@ -204,13 +204,101 @@ fn a_mid_range_mount_is_served_in_a_plan() {
     q.append(&ctx[..KV_BLK]).expect("a written run");
     q.map(&srv, id, 1, 2, 1).expect("a mid-range mount after a run");
     q.append(&prompt).expect("a written prompt");
-    let req = srv.kv_serve(&q, 4, 7).expect("serve the mid-range placement after a run");
+    let req = srv.kv_serve(&q, 4, 7, BatchSample::greedy()).expect("serve the mid-range placement after a run");
     let out = srv.run();
     assert_eq!(out.into_iter().find(|o| o.id == req).map(|o| o.state), Some(inkling::serve::SeqState::Done));
 
     // a plan that ends on a range short of the span's tail has no first logits
     let mut e = Placement::new();
     e.map(&srv, id, 1, 2, 1).expect("a mid-range mount");
-    assert!(srv.kv_serve(&e, 4, 7).is_err(), "a plan ending on a mid-range mount must be refused");
+    assert!(srv.kv_serve(&e, 4, 7, BatchSample::greedy()).is_err(), "a plan ending on a mid-range mount must be refused");
     assert_eq!(srv.peer_stats().attached_ctx, 0, "the refused plan left no mount behind");
+}
+
+/// `Step::Pad` aligns arbitrary writes before a mount, `kv_serve_ex` honors `stop_tokens` and
+/// `publish_output` (returning a mountable `span_id`), and `PagedBatchEngine::forget` unmaps pages
+/// cleanly on an active stream.
+#[test]
+#[ignore]
+fn kv_serve_pad_stop_publish_output_and_forget() {
+    use inkling::serve::KvServeOpts;
+
+    let eng = engine(2, 4096);
+    let tk = Tokenizer::load(&eng.g);
+    let ctx = passage(&tk);
+    let ctx_pages = ctx.len() / KV_BLK;
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, &ctx, 0, 0);
+    let mut srv = PagedBatchEngine::new(&eng, 2);
+    let id = srv.kv_publish(0, 0, &ctx, Lane::Real, true, None).expect("publish the context");
+
+    // 1. Short unaligned prefix + `pad_to_page()` + mount + short suffix + `publish_output`.
+    let head = tk.encode("Harbour log:", true);
+    assert!(head.len() < KV_BLK, "expected short prefix < 1 page, got {}", head.len());
+    let tail = tk.encode("Next arrival:", true);
+    let mut p = Placement::new();
+    p.append(&head).expect("unaligned prefix");
+    let padded = p.pad_to_page();
+    assert_eq!((head.len() + padded) % KV_BLK, 0);
+    p.map(&srv, id, 0, 0, 1).expect("mount aligned by Step::Pad");
+    p.append(&tail).expect("suffix prompt");
+
+    let req = srv.kv_serve_ex(&p, KvServeOpts {
+        max_new: 4,
+        seed: 7,
+        sample: BatchSample::greedy(),
+        publish_output: true,
+        publish_sender: "worker".into(),
+        publish_summary: "padded turn".into(),
+        ..Default::default()
+    }).expect("serve padded placement");
+    let out = srv.run();
+    let o = out.into_iter().find(|x| x.id == req).expect("padded outcome");
+    assert_eq!(o.state, inkling::serve::SeqState::Done);
+    assert_eq!(o.finish_reason, "length");
+    assert_eq!(o.mounted_pages, ctx_pages);
+    assert_eq!(o.padded_tokens, padded);
+    assert_eq!(o.prefilled_tokens, head.len() + tail.len());
+    let pub_id = o.span_id.expect("publish_output must return a reusable span_id");
+
+    // 2. Deterministic stop_tokens check: re-run the same placement stopping on `o.tokens[0]`.
+    let stop_tok = o.tokens[0];
+    let req_stop = srv.kv_serve_ex(&p, KvServeOpts {
+        max_new: 4,
+        seed: 7,
+        sample: BatchSample::greedy(),
+        stop_tokens: vec![stop_tok],
+        ..Default::default()
+    }).expect("serve stop_tokens check");
+    let o_stop = srv.run().into_iter().find(|x| x.id == req_stop).expect("stop outcome");
+    assert_eq!(o_stop.finish_reason, "stop");
+    assert_eq!(o_stop.tokens, vec![stop_tok]);
+
+    // 3. Mount the auto-published output span and exercise `PagedBatchEngine::forget` on an active stream.
+    let mut p2 = Placement::new();
+    p2.map(&srv, pub_id, 0, 0, 1).expect("mount auto-published span");
+    p2.append(&tail).expect("follow-up");
+    let req2 = srv.kv_serve_ex(&p2, KvServeOpts {
+        max_new: 4,
+        seed: 7,
+        sample: BatchSample::greedy(),
+        ..Default::default()
+    }).expect("serve follow-up");
+    // Step once to prefill and enter Decoding, then exercise `PagedBatchEngine::forget` on page 0.
+    let mut forgot = false;
+    while srv.has_work() {
+        let ev = srv.step();
+        if !ev.emitted.is_empty() && ev.finished.is_empty() {
+            let freed = srv.forget(req2, 0, KV_BLK).expect("forget page 0 on active stream");
+            assert_eq!(freed, 2, "expected 1 full + 1 SWA page unmapped");
+            forgot = true;
+            break;
+        }
+    }
+    assert!(forgot, "expected stream to enter Decoding and run forget");
+    let out2 = srv.run();
+    let o2 = out2.into_iter().find(|x| x.id == req2).expect("follow-up outcome");
+    assert_eq!(o2.state, inkling::serve::SeqState::Done);
+    assert_eq!(o2.finish_reason, "length");
+    println!("[kv_native] pad={padded}, pub_span={pub_id}, stop={} ok, forget ok ({} tok)", stop_tok, o2.tokens.len());
 }

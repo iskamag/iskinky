@@ -69,6 +69,7 @@ pub enum KvError {
     /// A control span has no seam and no rows a mid-range mount could replay.
     MidRangeControl(CtxId),
     NoPagedKv,
+    Io(String),
 }
 
 impl std::fmt::Display for KvError {
@@ -84,6 +85,7 @@ impl std::fmt::Display for KvError {
             KvError::OutOfRange { what, value, max } => write!(f, "{what} {value} exceeds {max}"),
             KvError::MidRangeControl(id) => write!(f, "control context {id} cannot be mounted mid-range: it has no seam and no rows to replay"),
             KvError::NoPagedKv => write!(f, "sharing requires paged K/V"),
+            KvError::Io(msg) => write!(f, "disk tier I/O error: {msg}"),
         }
     }
 }
@@ -128,7 +130,7 @@ pub struct KvStats {
     pub live_cs_bytes: usize,
 }
 
-/// Public view of one context (the discovery surface: `GET /context`).
+/// Public view of one context (the discovery surface: `GET /context`, `GET /kv/{id}`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CtxInfo {
     pub id: CtxId,
@@ -141,6 +143,13 @@ pub struct CtxInfo {
     pub leases: usize,
     pub ttl: u64,
     pub kind: Publish,
+    pub tier: crate::kv_native::Tier,
+    /// Resident footprint on the span's current tier (VRAM, Host RAM, or `.ikv` bytes on disk).
+    pub bytes: usize,
+    /// True when the span carries a trailing SWA + conv continuation seam.
+    pub has_seam: bool,
+    /// True when the span carries cached next-token logits (may end a placement without a write step).
+    pub has_first_logits: bool,
 }
 
 pub fn assert_mounted_dense(eng: &Engine, m: &Mount) -> Result<(), KvError> {

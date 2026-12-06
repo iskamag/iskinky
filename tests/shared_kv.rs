@@ -487,3 +487,150 @@ fn publishing_the_same_content_interns_it() {
     assert_eq!(live_pages(&eng), base, "pages leaked");
     println!("[shared_kv] interning: same pids -> one entry, no pages; copy/control/other pages -> new");
 }
+
+/// Residency is a tier of a span, not a new span. Publishing a private copy, demoting it to host
+/// RAM and mounting it again must keep the id and lease and reproduce the same continuation.
+#[test]
+#[ignore]
+fn demote_to_host_and_promote_on_mount() {
+    use inkling::kv_native::Tier;
+
+    let eng = engine(2, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        &"The ferry leaves the harbour at dawn and returns before the lamps are lit. ".repeat(4), true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    assert!(aligned >= 2 * KV_BLK);
+    let passage = &raw[..aligned];
+
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+    let base = live_pages(&eng);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "ferry", "", 0, Publish::Copy, true).expect("publish copy");
+    let resident = live_pages(&eng);
+    assert!(resident.0 > base.0, "a private copy owns VRAM pages before demotion");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Vram);
+
+    let instr = tk.encode("When does the ferry return?", true);
+    let run = |kv: &mut SharedKv| -> Vec<f32> {
+        eng.reset_stream(1);
+        let m = kv.attach(&eng, 1, id, 0, 1, Aperture::Near).expect("attach");
+        shared_kv::assert_mounted_dense(&eng, &m).unwrap();
+        shared_kv::prefill_stream(&eng, 1, &instr, aligned, 0);
+        let lg = logits(&eng);
+        kv.detach(&eng, &m);
+        lg
+    };
+    let vram = run(&mut kv);
+    // The test reader's own instruction page is not part of the span; retire it before measuring.
+    eng.reset_stream(1);
+
+    kv.demote(&eng, id).expect("demote to host");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Host, "demotion changes tier, not identity");
+    assert_eq!(kv.get(id).unwrap().leases(), 1, "the lease survives demotion");
+    assert_eq!(kv.get(id).unwrap().refcount(), 1, "no mount was held");
+    assert_eq!(live_pages(&eng), base, "demotion releases the copy's VRAM pages");
+
+    let promoted = run(&mut kv);
+    assert_eq!(vram, promoted, "a demoted span must promote in place without changing rows");
+    assert_eq!(kv.get(id).unwrap().tier(), Tier::Vram, "mount promotes the span");
+    kv.release(&eng, id).expect("release after promotion");
+    eng.reset_stream(1);
+    eng.reset_stream(0);
+    assert_eq!(live_pages(&eng), (0, 0), "promotion leaked pages");
+    println!("[shared_kv] demote/promote: id {id} kept its lease and continuation across tiers");
+}
+
+/// Full 3-tier residency round-trip (`VRAM -> Host -> Disk -> VRAM`, plus `VRAM -> Disk -> release`),
+/// verifying bit-exact logits after disk promotion, spill-file cleanup, zero page leaks, and real
+/// `KvStats` counters.
+#[test]
+#[ignore]
+fn demote_to_disk_and_promote_on_mount() {
+    use inkling::kv_native::Tier;
+
+    let eng = engine(2, 2048);
+    let tk = Tokenizer::load(&eng.g);
+    let raw = tk.encode(
+        &"The lighthouse keeper trims the wick at dusk and records every ship in the ledger. ".repeat(4), true);
+    let aligned = (raw.len() / KV_BLK) * KV_BLK;
+    assert!(aligned >= 2 * KV_BLK);
+    let passage = &raw[..aligned];
+
+    eng.reset_stream(0);
+    shared_kv::prefill_stream(&eng, 0, passage, 0, 0);
+    let base = live_pages(&eng);
+    let mut kv = SharedKv::new();
+    let id = kv.publish(&eng, 0, passage, 0, aligned, "lighthouse", "ledger", 0, Publish::Copy, true)
+        .expect("publish copy");
+    let info_vram = kv.info(id).expect("vram info");
+    assert_eq!(info_vram.tier, Tier::Vram);
+    assert!(info_vram.bytes > 0 && info_vram.has_seam);
+
+    let instr = tk.encode("When does the keeper trim the wick?", true);
+    let run = |kv: &mut SharedKv| -> Vec<f32> {
+        eng.reset_stream(1);
+        let m = kv.attach(&eng, 1, id, 0, 1, Aperture::Near).expect("attach");
+        shared_kv::assert_mounted_dense(&eng, &m).unwrap();
+        shared_kv::prefill_stream(&eng, 1, &instr, aligned, 0);
+        let lg = logits(&eng);
+        kv.detach(&eng, &m);
+        lg
+    };
+    let vram = run(&mut kv);
+    eng.reset_stream(1);
+
+    // VRAM -> Host -> Disk
+    kv.demote_to(&eng, id, Tier::Host).expect("demote to host");
+    assert_eq!(kv.info(id).unwrap().tier, Tier::Host);
+    assert_eq!(live_pages(&eng), base, "host demotion releases VRAM pages");
+
+    kv.demote_to(&eng, id, Tier::Disk).expect("demote host -> disk");
+    let info_disk = kv.info(id).expect("disk info");
+    assert_eq!(info_disk.tier, Tier::Disk);
+    assert!(info_disk.bytes > 0 && info_disk.has_seam, "disk info must report bytes & seam: {info_disk:?}");
+    assert_eq!(info_disk.leases, 1);
+    assert_eq!(live_pages(&eng), base, "disk demotion holds zero VRAM pages");
+
+    // Mount from Disk auto-promotes in-place to VRAM with bit-exact logits.
+    let promoted = run(&mut kv);
+    assert_eq!(vram, promoted, "disk-demoted span must promote in place without changing rows");
+    assert_eq!(kv.info(id).unwrap().tier, Tier::Vram);
+    eng.reset_stream(1);
+
+    // Direct VRAM -> Disk -> rejected attach must keep span on Disk (no premature promote) and
+    // increment `denied`; release from Disk cleans up spill file with zero page leaks.
+    kv.demote_to(&eng, id, Tier::Disk).expect("demote vram -> disk");
+    assert_eq!(kv.info(id).unwrap().tier, Tier::Disk);
+    assert_eq!(live_pages(&eng), base);
+    assert!(kv.attach(&eng, 1, id, 1, 1, Aperture::Near).is_err(), "unaligned attach must fail");
+    assert_eq!(kv.info(id).unwrap().tier, Tier::Disk, "rejected attach must not promote from disk");
+    kv.release(&eng, id).expect("release from disk");
+    assert!(kv.info(id).is_none());
+
+    // Regression: `by_pages` dedup seam upgrade (`seam: false` then `seam: true` on the same live
+    // pages) must neither double-free nor leak SWA pages.
+    let u0 = kv.publish(&eng, 0, passage, 0, aligned, "lighthouse", "no-seam", 0, Publish::Share, false)
+        .expect("publish share without seam");
+    let u1 = kv.publish(&eng, 0, passage, 0, aligned, "lighthouse", "with-seam", 0, Publish::Share, true)
+        .expect("upgrade share with seam");
+    assert_eq!(u0, u1, "same live pages must intern");
+    assert!(kv.info(u0).unwrap().has_seam, "dedup upgrade must install seam");
+    kv.release(&eng, u0).expect("release lease 1");
+    kv.release(&eng, u1).expect("release lease 2");
+
+    let st = kv.kv_stats();
+    assert_eq!(st.published, 3);
+    assert_eq!(st.copied, 1);
+    assert_eq!(st.attached, 2);
+    assert_eq!(st.detached, 2);
+    assert_eq!(st.denied, 1);
+    assert_eq!(st.released, 3);
+    assert_eq!(st.live, 0);
+    assert_eq!(st.attached_ctx, 0);
+
+    eng.reset_stream(0);
+    assert_eq!(live_pages(&eng), (0, 0), "disk demote/promote or seam upgrade leaked pages");
+    println!("[shared_kv] disk tier round-trip + seam upgrade + KvStats verified ({} bytes on disk)", info_disk.bytes);
+}

@@ -505,7 +505,7 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
     const AttnTok & T = B.tok[tok];
-    if (blockIdx.x >= T.nsplit) return;
+    if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
@@ -532,7 +532,7 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
     const AttnTok & T = B.tok[tok];
-    if (blockIdx.x >= T.nsplit) return;
+    if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
@@ -1227,6 +1227,246 @@ extern "C" __global__ void k_attn_verify_combine_multi(void * __b0, void * __b1,
             kv4_rademacher_sign(va.slot, g, lane * 4u + 1u),
             kv4_rademacher_sign(va.slot, g, lane * 4u + 2u),
             kv4_rademacher_sign(va.slot, g, lane * 4u + 3u));
+        out4 = kv4_wht128_wave(out4, lane) * sg4;
+    }
+    const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);
+    *(v4f *) (At + a.out_off + H * HD + lane * 4u) = out4 * mk_v4f(sigm(gt.x), sigm(gt.y), sigm(gt.z), sigm(gt.w));
+}
+
+// ============================================================================
+// Multi-Query Shared-PID Batched Decode Attention (MoE-over-memory read grouping):
+// Every physical full-attention page shared by >=2 streams in a decode batch is
+// read from VRAM and dequantized ONCE into 8 KiB LDS per KV group, then dotted
+// simultaneously against every stream whose page table maps it (at its own NoPE
+// logical page `lpage[qb]`). Private pages + tail row write run through the
+// existing listed batched kernel with `sp0 = shared_splits` and `pad = 1`,
+// followed by `k_attn_shared_combine_b`.
+// ============================================================================
+
+struct SharedPageDesc {
+    uint pid;
+    uint mask;
+    uint lpage[8];
+};
+
+struct SharedAttnBArgs {
+    AttnArgs a;
+    uint n_pages, slot, ntok, tstride;
+    uint n_desc, pps, is_kv4, pad;
+    uint slice[8];
+    uint pos[8];
+    uint total_nsplit[8];
+    float tau[8];
+};
+
+template <bool IS_KV4>
+__device__ __forceinline__ void k_attn_paged_shared_b_impl(
+    const uchar * PB, float * A, const void * KV_raw, const SharedPageDesc * DESCS, const SharedAttnBArgs & sa)
+{
+    const AttnArgs & a = sa.a;
+    __shared__ v4f ks[8][32];
+    __shared__ v4f vs[8][32];
+
+    const uint sp = blockIdx.x, g = blockIdx.y;
+    const uint tid = threadIdx.x;
+    const uint nthreads = blockDim.x;
+    const uint qb = tid >> 5;
+    const ushort lane = (ushort) (tid & 31u);
+
+    const uint pi0 = sp * sa.pps;
+    const uint pi1 = min(sa.n_desc, pi0 + sa.pps);
+    if (pi0 >= pi1) return;
+    // Block-uniform barrier safety: all waves participate in `threadgroup_barrier(0)` even if
+    // launched wider than `sa.ntok * 32`; only active waves (`active_q`) read/write query state.
+    const bool active_q = qb < sa.ntok;
+    const uint qb_safe = active_q ? qb : 0u;
+
+    float * At = A + (ulong) sa.slice[qb_safe] * sa.tstride;
+    const uint qpos = sa.pos[qb_safe];
+    const float q_tau = sa.tau[qb_safe];
+    const float * qclip = (const float *) (PB + a.qclip_w);
+    const float * relclip = (const float *) (PB + a.relclip_w);
+    const float * relb = (const float *) (PB + a.relbias_w);
+
+    const v4f sg4 = IS_KV4 ? mk_v4f(
+        kv4_rademacher_sign(sa.slot, g, lane * 4u + 0u),
+        kv4_rademacher_sign(sa.slot, g, lane * 4u + 1u),
+        kv4_rademacher_sign(sa.slot, g, lane * 4u + 2u),
+        kv4_rademacher_sign(sa.slot, g, lane * 4u + 3u)) : mk_v4f(1.0f, 1.0f, 1.0f, 1.0f);
+
+    v4f q[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        const v4f qv = *(const v4f *) (At + a.q_off + H * HD + lane * 4u);
+        const v4f qc = *(const v4f *) (qclip + H * HD + lane * 4u);
+        const v4f prod = qv * qc;
+        const float s2 = simd_sum(dot(prod, prod));
+        const float f = clamp(QK_CLIP / (sqrt(s2) + 1e-6f), 0.0f, 1.0f) * q_tau * 0.08838834764831845f;
+        v4f qh = prod * f;
+        if (IS_KV4) qh = kv4_wht128_wave(qh * sg4, lane);
+        q[h] = qh;
+    }
+
+    float r[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        const float rv = (lane < 16u) ? (At[a.r_off + H * NREL + lane] * relclip[H * NREL + lane]) : 0.0f;
+        float rn = rv * rv;
+        rn += simd_shuffle_xor(rn, 1);
+        rn += simd_shuffle_xor(rn, 2);
+        rn += simd_shuffle_xor(rn, 4);
+        rn += simd_shuffle_xor(rn, 8);
+        r[h] = (lane < 16u) ? (rv * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * q_tau) : 0.0f;
+    }
+
+    float sink[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) sink[h] = At[a.sink_off + g * 3u + (uint) h];
+
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float l[3] = {0.0f, 0.0f, 0.0f};
+    v4f o[3] = {mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f), mk_v4f(0.0f, 0.0f, 0.0f, 0.0f)};
+
+    const kv_t * KV = (const kv_t *) KV_raw;
+    const uchar * KV4 = (const uchar *) KV_raw;
+    const uint woff = NKV * (KV_PAGE * HD);
+
+    for (uint pi = pi0; pi < pi1; pi++) {
+        const SharedPageDesc & desc = DESCS[pi];
+        const uint pid = desc.pid;
+        const bool mine = active_q && (((desc.mask >> qb) & 1u) != 0u);
+        const uint my_lp = active_q ? desc.lpage[qb] : 0u;
+
+        const ulong base_kv4 = IS_KV4
+            ? ((((ulong) sa.slot * (ulong) sa.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES)
+            : 0ul;
+        const ulong base_kv = IS_KV4
+            ? 0ul
+            : ((((ulong) sa.slot * (ulong) sa.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD));
+
+        for (uint off0 = 0u; off0 < KV_PAGE; off0 += 8u) {
+            for (uint idx = tid; idx < 8u * 32u; idx += nthreads) {
+                const uint kr = idx >> 5;
+                const ushort kl = (ushort) (idx & 31u);
+                const uint off = off0 + kr;
+                if (IS_KV4) {
+                    const uchar * kb = KV4 + base_kv4;
+                    const uchar * vb = kb + (ulong) (NKV * KV4_BLK_BYTES);
+                    const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
+                    const float vsc = ((const float *) (vb + KV4_BLK_WORDS_B))[off];
+                    ks[kr][kl] = kv4_load_v4((const uint *) (kb + off * 64u), ksc, kl);
+                    vs[kr][kl] = kv4_load_v4((const uint *) (vb + off * 64u), vsc, kl);
+                } else {
+                    const kv_t * krow = KV + base_kv + (ulong) off * HD;
+                    const kv_t * vrow = KV + base_kv + (ulong) woff + (ulong) off * HD;
+#ifdef KV8
+                    const float ksc = kv_vscale(krow);
+                    const float vsc = kv_vscale(vrow);
+                    ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * ksc;
+                    vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * vsc;
+#else
+                    ks[kr][kl] = mk_v4f(((const v4h *) krow)[kl]);
+                    vs[kr][kl] = mk_v4f(((const v4h *) vrow)[kl]);
+#endif
+                }
+            }
+            threadgroup_barrier(0);
+
+            if (mine) {
+                const uint p_base = my_lp * KV_PAGE + off0;
+                for (uint kr = 0u; kr < 8u; kr++) {
+                    const uint p = p_base + kr;
+                    const v4f kv = ks[kr][lane];
+                    const v4f vv = vs[kr][lane];
+                    const uint dist = qpos - p;
+                    const float rb = (dist < EXT && lane < 16u) ? relb[dist * NREL + lane] : 0.0f;
+                    #pragma unroll
+                    for (int h = 0; h < 3; h++) {
+                        const float acc = dot(q[h], kv) + r[h] * rb;
+                        const float score = simd_sum(acc) - sink[h];
+                        const float mx = max(m[h], score);
+                        const float sc = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
+                        const float pr = exp(score - mx);
+                        l[h] = l[h] * sc + pr;
+                        m[h] = mx;
+                        o[h] = o[h] * sc + vv * pr;
+                    }
+                }
+            }
+            threadgroup_barrier(0);
+        }
+    }
+
+    if (!active_q) return;
+    const uint nsplit_q = sa.total_nsplit[qb];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3u + (uint) h;
+        float * P = At + a.part_off + (H * nsplit_q + sp) * (HD + 2u);
+        if (lane == 0u) { P[0] = m[h]; P[1] = l[h]; }
+        const uint d0 = 2u + lane * 4u;
+        P[d0 + 0u] = o[h].x;
+        P[d0 + 1u] = o[h].y;
+        P[d0 + 2u] = o[h].z;
+        P[d0 + 3u] = o[h].w;
+    }
+}
+
+// Grid = (shared_splits, NKV, 1), block = ntok * 32.
+// Slot 1 = PB, 2 = A, 3 = KV, 5 = SharedAttnBArgs, 8 = SharedPageDesc[n_desc].
+extern "C" __global__ void k_attn_paged_shared_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                 void * __b6, void * __b7, void * __b8) {
+    k_attn_paged_shared_b_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
+                                      *(const SharedAttnBArgs *) __b5);
+}
+
+// Grid = (shared_splits, NKV, 1), block = ntok * 32.
+// Slot 1 = PB, 2 = A, 3 = KV4, 5 = SharedAttnBArgs, 8 = SharedPageDesc[n_desc].
+extern "C" __global__ void k_attn_paged_kv4_shared_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                     void * __b6, void * __b7, void * __b8) {
+    k_attn_paged_shared_b_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
+                                     *(const SharedAttnBArgs *) __b5);
+}
+
+// Atomic-free split-K combine for shared + private splits of `k_attn_paged[_kv4]_shared_b`.
+// Grid = (NH, ntok, 1), block = 32 (1 wave32 per (head, token), 4 dims/lane).
+// Slot 2 = A, 5 = SharedAttnBArgs.
+extern "C" __global__ void k_attn_shared_combine_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const SharedAttnBArgs & sa = *(const SharedAttnBArgs *) __b5;
+    const AttnArgs & a = sa.a;
+    const uint H = blockIdx.x;
+    const uint qb = blockIdx.y;
+    if (qb >= sa.ntok) return;
+    const ushort lane = (ushort) threadIdx.x;
+
+    const uint nsplit_i = sa.total_nsplit[qb];
+    float * At = A + (ulong) sa.slice[qb] * sa.tstride;
+    const float * P = At + a.part_off + H * nsplit_i * (HD + 2u);
+    float M = 0.0f;
+    for (uint s = 0u; s < nsplit_i; s++) M = max(M, P[s * (HD + 2u)]);
+    float L = exp(-M);
+    v4f O = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint d0 = 2u + lane * 4u;
+    for (uint s = 0u; s < nsplit_i; s++) {
+        const float ms = P[s * (HD + 2u)];
+        if (ms != -INFINITY) {
+            const float w = exp(ms - M);
+            L += w * P[s * (HD + 2u) + 1u];
+            const float * Ps = P + s * (HD + 2u) + d0;
+            O += mk_v4f(Ps[0], Ps[1], Ps[2], Ps[3]) * w;
+        }
+    }
+    v4f out4 = O * (1.0f / L);
+    if (sa.is_kv4) {
+        const uint g = H / 3u;
+        const v4f sg4 = mk_v4f(
+            kv4_rademacher_sign(sa.slot, g, lane * 4u + 0u),
+            kv4_rademacher_sign(sa.slot, g, lane * 4u + 1u),
+            kv4_rademacher_sign(sa.slot, g, lane * 4u + 2u),
+            kv4_rademacher_sign(sa.slot, g, lane * 4u + 3u));
         out4 = kv4_wht128_wave(out4, lane) * sg4;
     }
     const v4f gt = *(const v4f *) (At + a.gate_off + H * HD + lane * 4u);

@@ -2,7 +2,8 @@
 
 The protocol is `docs/shared-kv.md`; this file is where the code stands and what is left.
 
-Three branches are unmerged into `rocm` (`eb0ee53`):
+`feat/kv-native-shape` rebases the three branches below from `rocm` (`eb0ee53`) onto
+`feat/mi-arousal-neuralese`; their commit content is unchanged and the MI tools survive.
 
 | branch | what |
 |---|---|
@@ -16,6 +17,58 @@ and the CPU-demotion mount case in `serve_e2e`.
 `feat/listed-prefill` also adds `hip/gemmtest/pattnbench.hip` (the tile's throughput probe),
 `tests/paged_core/prefill_page_set.rs`, `tests/paged_core/batch_page_set.rs`, and the tile's and the
 listed batch's cases in `pagedtest.hip`.
+
+This branch adds the native wire boundary: `POST /v1/kv/serve` parses a `Write`/`Map` plan,
+builds `Placement` on the GPU thread, and returns token IDs and the charged cached pages.
+`POST /v1/kv/publish` is token-first with explicit `embd` records and encoder fingerprint;
+`CacheEntry.keys` carries vision content identity while `tokens` remain the logical model tokens.
+`/context/publish` and chat/image input are adapters into it. `src/serve/http/` is split into
+routing, parsers, scheduler commands, generation/SSE and I/O; the connection handler only parses
+request lines and dispatches a typed `Route`. Validation: `tools/inkdev.sh unit`,
+`tools/inkdev.sh build`, both HTTP smoke scripts, `serve_e2e production_stack_unified_e2e`, and
+the one-load gate.
+
+It also adds dual top-K (`--sparse-prefetch-k`) as one Quest ranking with two cutoffs: top-K is the
+only attention read; the wider cutoff issues `POSIX_FADV_WILLNEED` on cold page blocks. A focused GPU
+test asserts that the wide cutoff leaves disk attention bit-identical and issues hints. Fixing the
+test exposed a pre-existing rebase fault: `k_score_pages_quest` declares slot 10, but the disk path
+left it unbound and HIP launched the 11-argument kernel with 10 arguments. The disk path now binds
+an unused slot 10 value and unbinds it after launch.
+
+Residency now has a real VRAM→Host operation. `ChunkCache::demote` copies the span's raw full pages,
+window tail, conv seam and first logits to host RAM, releases its pins, and keeps the id, lease and
+token indexes. `attach_impl` promotes in place under the same id. `POST /context/demote` and
+`GET /kv/{id}` expose the operation and its residency; mounted spans keep their VRAM pages until
+detach. Host eviction and release now share one byte-accounting path.
+
+Static admission charges a mounted span for its table edge, not its tokens: `admit_multimodal`
+subtracts the spliced span length from the prefill page demand while max-ctx still covers the whole
+logical stream.
+
+Not done: persisted snapshot restore with `pages_hash` verify-or-refuse.
+
+Completed on `feat/batched-read-grouping` (rebased onto `rocm`):
+- **HTTP route/SSE cleanup:** typed routes, `StopWindow`, `ChatSseEmitter`, strict integer parsing,
+  413 body cap, `inflight_b1` drain before KV/bus commands.
+- **LISTED empty-wave fix & per-pid Quest summaries:** restored empty-wave/tail guards in
+  `k_attn_paged_d_impl<true>` (fixing `disk_tier_e2e::kv4_sparse`), added `PageFreelist::gen` and
+  direct pid-list summarization in `k_summarize_full_pages`.
+- **Hole-free `forget` + `--sparse-topk` composition:** `k_score_pages_quest` and
+  `k_select_sparse_pages_gpu` operate on dense mapped candidate/page lists on slot 10 with zero
+  `INVALID` hole checks; CPU dual-cutoff selection unified in `src/sparse.rs::select_mapped_dual`.
+- **Full-attention shared-PID batched decode:** `k_attn_paged[_kv4]_shared_b` +
+  `k_attn_shared_combine_b` partition shared full-attention pids across active batch streams so shared
+  KV pages are read once per group; SWA stays private local working memory (prefix forks copy on
+  write).
+- **One-plan scheduler & unified `kv_serve`:** `try_fit_queued` returns `RequestPlan` executed
+  verbatim by `try_admit_fcfs`; all sequence retirements share `finish_active_seq`; `kv_serve_ex` runs
+  chunked prefill on `ActiveSeq` with `Step::Pad`, `stop_tokens`, `finish_reason`, `publish_output`
+  (`span_id`), and action metrics (`mounted_pages`, `prefilled_tokens`, `padded_tokens`); load-time
+  `padding_token_id` validation; `Engine::forget` + `PagedBatchEngine::forget`.
+- **3-tier residency & real `KvStats`:** `CacheTier::Disk` (`.ikv` v2 spill/load + cleanup on drop and
+  release), `demote_to` (`VRAM <-> Host <-> Disk`), unified `promote` / `promote_host_prefix`,
+  `POST /context/demote` `"tier": "host" | "disk"`, residency fields on `GET /kv/{id}` / `GET /context`
+  / `GET /stats`, and real cumulative `KvStats` counters.
 
 Read in this order: `docs/shared-kv.md` §1/§4.1/§7 → `src/engine/kv.rs` (`page_set`, `page_set_list`,
 `span_set_slot`) → `src/engine/prefill.rs` (`encode_prefill_ex`, `encode_prefill_packed_inner`,
@@ -33,9 +86,9 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **A read is over a page set**: `Contiguous` (identity list) or `Listed` (ascending mapped pages).
   The list never holds an unmapped page, so no kernel tests `INVALID`, carries a sparse flag or masks
   a key. The host chooses, never the kernel.
-- **Two builders of a list, one pool**: `--sparse-topk` (Quest scores) and `Engine::page_set` (the
-  mapped pages of a logical range), both writing `sel_off` pages into `page_sets`. `None` = read
-  contiguous. A selection runs only over a range the table maps whole.
+- **Two builders of a list, one pool**: `--sparse-topk` (Quest scores over dense mapped candidate
+  lists, composing cleanly with `forget`) and `Engine::page_set` (the mapped pages of a logical
+  range), both writing `sel_off` pages into `page_sets`. `None` = read contiguous.
 - **One implementation per dtype, two instantiations**: the prefill tile
   `k_attn_b_tile_t<QT, TH, RS, LISTED>` (`RS` = dense rings / fp16-KV8 pool / WHT-KV4 pool, same
   arithmetic, bit-identical on the same rows) and the decode `k_attn_paged_d_impl<LISTED>` /
@@ -69,6 +122,11 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
   for spans it finds by token prefix; an explicit mount is not gated.
 - **No needle, no forced `sel` inclusion.** A written page needs nothing; a mounted page needs a
   summary, which the page-keyed table gives it.
+- **Attention is MoE over memory.** Page summaries are router logits, top-K is the gate, the listed
+  page set is dispatch, attention is the combine. Top-K keeps the K/V read path saturated with
+  high-value pages. Mapped, resident and selected are separate states; selection grants no lifetime
+  and changes no page table. Dual top-K ranks once and splits it: top-K is the only attention read,
+  the wider cutoff issues host read-ahead hints under `--kv-disk`.
 - **Padding over refusal.** A boundary page costs ≤ `KV_BLK-1` neutral tokens, model-contract, not a
   fallback (`pad_token()` must be infallible).
 - **The reader interface is a page set, chosen on the host.** Contiguous and listed are instantiations
@@ -79,6 +137,12 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
   replay, quantised rows, sink/recent policy, a published span being fully mapped, `n_sel ≤ 4096`.
 
 ## 3. Open work, in order
+
+**0. Route batched reads for saturation. Done (full-attention shared-PID grouping).**
+Full-attention batched decode partitions shared pids across streams (`build_shared_read_plan` /
+`attn_batch_shared_group` -> `k_attn_paged[_kv4]_shared_b` + `k_attn_shared_combine_b`) so shared
+context pages are read once per group while private pages use the standard listed kernel. SWA
+(`EXT = 1024`, 33 pages) stays private local working memory and is never scraped for sharing.
 
 **1. Collapse the batch `any_sparse` fork. Done.** Batched decode builds each token's read on the host
 (the Quest selection when the table maps the range whole, else `page_set_list`) and dispatches one
@@ -99,9 +163,9 @@ same per span in both of its paths, and `sel_buf` is gone: a selection writes th
   it, and `active_demands` uses it (`held_written_*` and the output growth stay). The final SWA
   footprint keeps the pages a seam does not cover; a NoPE chunk carries no window, so it pays its
   replay. `cached_tokens` is a metric, not a charge input.
-- Still one plan: `try_fit_queued` builds the placement once, but the attach paths still re-derive
-  their mounts from the cache. `RequestPlan { placement, decision, demand, transient }` remains the
-  shape.
+- **One plan:** `try_fit_queued` builds the placement and returns `RequestPlan { demand, plan }`
+  (accounting for Host/Disk promotion headroom), which `try_admit_fcfs` executes verbatim without
+  re-querying `ChunkCache`.
 - A plan may end on a mount: `kv_publish` carries the publisher's `first_logits` (and
   `publish_context` fills them), so `kv_serve` and `admit_peer_bus` sample the first token from the
   mount. `capture_prefix_from_slot` still captures only `0..n_pos`.
@@ -116,8 +180,7 @@ Validated with `tools/inkdev.sh unit` (`a_range_of_a_context_inserts_only_its_pa
 `shared_kv_serve` (`a_context_range_mounts_like_a_whole_context`: page 1 of a 4-page context at 32
 gives the same 8 tokens as a from-scratch prefill of the same final tokens, 32 cached + 32 replayed,
 and a range ending the prompt fails with "no first logits"), `shared_kv`, `kv_native`, `swarm_core`,
-`serve_e2e cpu_offload_promote`. Remaining in D: the one-plan refactor (`RequestPlan { placement,
-decision, demand, transient }`) and `capture_prefix_from_slot` capturing only `0..n_pos`.
+`serve_e2e cpu_offload_promote`.
 
 An earlier intermittent fault in `k_packed_kvprep_b` after context mounts was a HIPCC/gfx1030
 scheduling hazard: an unreachable branch in that kernel changes the generated schedule and keeps
@@ -149,15 +212,16 @@ index), `try_scr_edit` decides on `plan_scr`'s spans (`Span::Compute` before the
 ancestor and its window is replayed. Admission still charges the whole prompt for an edit, so a
 tight pool can refuse one SCR could serve; that is item 2's plan accounting.
 
-**5. Pads as a kind (G).** Pads are ordinary `Write` tokens, so they cannot be dropped, counted or
-excluded by a second reader later. A `Step::Pad` (or a per-token mask) is the general form; keep the
-pad's token vector so positions and sampling stay right.
+**5. Pads as a kind (G). Done.** `Step::Pad(usize)` + `Placement::pad` / `pad_to_page` +
+`resolve_with_pad` / `tokens_with_pad` + `{"pad": N}` on `POST /v1/kv/serve`, backed by load-time
+validated `Engine::pad_token()` and reported as `padded_tokens` separately from `prefilled_tokens`.
 
-**6. Summary high-water.** `summarized_to` is a sweep mark, not the table's identity. Producing each
-page's summary at write/mount time removes the O(context) re-sweep `sync_stream_tables` does on an edit.
-Not needed for correctness today.
+**6. Summary high-water. Done (per-pid generation tracking).** `PageFreelist::gen` tracks per-pid
+generations so `k_summarize_full_pages` summarizes newly written/promoted pids directly via pid list.
 
-**7. Residency demotion** (§10 of the design) is specified, not implemented.
+**7. Residency demotion. Done (VRAM ↔ Host ↔ Disk).** `CacheTier::Disk` backs cold spans with `.ikv`
+v2 files, `demote_to` / `POST /context/demote` accepts `"host"` or `"disk"`, `promote` promotes both
+Host and Disk in place under the same id, and `GET /kv/{id}` / `GET /stats` report residency and bytes.
 
 ## 4. Contracts
 
@@ -172,8 +236,8 @@ Not needed for correctness today.
   wrappers are the one place that multiplies by `KV_BLK`.
 - A packed batch token names its stream in `AttnTok.par`, `(seq + 1) << 8`, and its arena slice in
   `AttnTok.slice`; `par == 0` means the grid index (an unpacked token).
-- A Quest selection runs only over a range the table maps whole; its sink and recent pages are
-  emitted by logical index.
+- A Quest selection runs over dense mapped candidate/page lists (`[sinks | cands | recent]`), so
+  `forget` and `--sparse-topk` compose without `INVALID` hole checks in GPU kernels.
 - `swa_min_kpos` is a transient window floor for a replay, not a row of the page table.
 - A mount leaves a continuable stream: `Mount.tail` (the range reaches the span's tail, so its seam
   and `first_logits` apply), `Mount.seam` (installed), `Mount.replay` (tokens re-run; the range's
