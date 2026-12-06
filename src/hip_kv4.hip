@@ -1089,4 +1089,92 @@ extern "C" __global__ void k_loopkv_bak_kv4_packed(
     }
 }
 
+// ================================================================================================
+// 6. Per-slot KV quantization probe (`inkling kv-atlas`): in-place WHT-128 Gaussian Lloyd-Max
+//    (2/3/4-bit with least-squares optimal scale) or symmetric int8 fake-quant on fp16 pages.
+//    Never dispatched during production serving; zero effect on any production kernel.
+struct FakeQuantArgs {
+    uint n_pages, slot, pt_wrap, pos0;
+    uint k_bits, v_bits, pad0, pad1;
+};
+
+__device__ __constant__ float KV2_LUT[4] = {
+    -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f
+};
+__device__ __constant__ float KV3_LUT[8] = {
+    -2.1519457f, -1.3439093f, -0.7560053f, -0.2450942f,
+     0.2450942f,  0.7560053f,  1.3439093f,  2.1519457f
+};
+
+// Grid = (ntok, NKV, 2), block = 128. Slot 3 = fp16 paged KV pool, 5 = FakeQuantArgs, 8 = ptab.
+extern "C" __global__ void k_kv_fakequant_paged(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+#ifndef KV8
+    const FakeQuantArgs & a = *(const FakeQuantArgs *) __b5;
+    const uint is_v = blockIdx.z;
+    const uint bits = is_v ? a.v_bits : a.k_bits;
+    if (bits == 0u) return;
+    const uint pos = a.pos0 + blockIdx.x;
+    const uint g = blockIdx.y;
+    const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    const uint * pt = (const uint *) __b8;
+    const uint pid = pt[pg_index(pos / KV_PAGE, a.pt_wrap)];
+    const uint off = pos % KV_PAGE;
+    kv_t * KV = (kv_t *) __b3;
+    const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    const float x = (float) KV[base + tid];
+    __shared__ float r4[4], r4b[4], wsh[HD];
+
+    if (bits == 8u) {
+        const float sm = simd_max(fabsf(x));
+        if (lane == 0) r4[sg] = sm;
+        threadgroup_barrier(0);
+        const float mx = fmaxf(fmaxf(r4[0], r4[1]), fmaxf(r4[2], r4[3]));
+        const float sc = mx / 127.0f;
+        const float xh = (sc > 0.0f) ? (clamp(rintf(x / sc), -127.0f, 127.0f) * sc) : 0.0f;
+        KV[base + tid] = (h16) xh;
+        return;
+    }
+
+    const float sign = kv4_rademacher_sign(a.slot, g, tid);
+    const float y = kv4_wht128_tg(x * sign, tid, sg, lane, wsh);
+    const float s2 = simd_sum(y * y);
+    if (lane == 0) r4[sg] = s2;
+    threadgroup_barrier(0);
+    const float norm2 = r4[0] + r4[1] + r4[2] + r4[3];
+    const float inv_rms = (norm2 > 1e-24f) ? rsqrtf(norm2 * (1.0f / (float) HD)) : 0.0f;
+    const float z = y * inv_rms;
+    const float az = fabsf(z);
+
+    float c = 0.0f;
+    if (bits == 2u) {
+        uint mag = (uint) (az >= 0.9815988f);
+        uint q = (z >= 0.0f) ? (2u + mag) : (1u - mag);
+        c = KV2_LUT[q];
+    } else if (bits == 3u) {
+        uint mag = (uint) (az >= 0.5005497f) + (uint) (az >= 1.0499573f) + (uint) (az >= 1.7479275f);
+        uint q = (z >= 0.0f) ? (4u + mag) : (3u - mag);
+        c = KV3_LUT[q];
+    } else if (bits == 4u) {
+        uint mag = (uint) (az >= 0.2582217f) + (uint) (az >= 0.5224037f) + (uint) (az >= 0.7995498f)
+                 + (uint) (az >= 1.0992858f) + (uint) (az >= 1.4371388f) + (uint) (az >= 1.8435318f)
+                 + (uint) (az >= 2.4008034f);
+        uint q = (z >= 0.0f) ? (8u + mag) : (7u - mag);
+        c = KV4_LUT[q];
+    }
+    const float syc = simd_sum(y * c);
+    const float scc = simd_sum(c * c);
+    if (lane == 0) { r4[sg] = syc; r4b[sg] = scc; }
+    threadgroup_barrier(0);
+    const float dot_yc = r4[0] + r4[1] + r4[2] + r4[3];
+    const float dot_cc = r4b[0] + r4b[1] + r4b[2] + r4b[3];
+    const float sc = (norm2 > 1e-24f && dot_cc > 0.0f) ? (dot_yc / dot_cc) : 0.0f;
+    const float yh = c * sc;
+    const float xh = kv4_wht128_tg(yh, tid, sg, lane, wsh) * sign;
+    KV[base + tid] = (h16) xh;
+#endif
+}
+
 #endif

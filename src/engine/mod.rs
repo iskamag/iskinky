@@ -458,7 +458,7 @@ pub const KERNELS: &[&str] = &[
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_loopkv_bak_packed", "k_loopkv_bak_kv4_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
-    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b",
+    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b", "k_kv_fakequant_paged",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
     "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
@@ -533,6 +533,8 @@ struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_w
 /// deferred split-K combine for WHT-KV4 (`k_attn_combine_kv4`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct FakeQuantArgs { n_pages: u32, slot: u32, pt_wrap: u32, pos0: u32, k_bits: u32, v_bits: u32, pad0: u32, pad1: u32 }
 /// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged[_kv4]_sparse_d`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
@@ -1314,6 +1316,10 @@ pub struct Engine {
     base_slot_kind: Vec<(bool, usize)>,
     /// `INK_LOOP_KV`: per-layer loop K/V sharing policy (docs/loop-kv.md)
     pub loop_kv: LoopKvPlan,
+    /// Per-slot SWA window override for 1-load `kv-atlas` probes (default `[EXT; N_SLOT]`).
+    pub swa_win_probe: [u32; N_SLOT],
+    /// Per-slot `(k_bits, v_bits)` fake-quant override on fp16 paged pools (`0 = fp16`, `2|3|4|8`).
+    pub kv_qbits_probe: [(u8, u8); N_SLOT],
     /// per execution slot: true when this pass owns the K/V rows it addresses (false = reader)
     pub kv_writes: Vec<bool>,
     /// distinct K/V rows of each kind (the buffers and page pools are sized by these)
@@ -1453,7 +1459,7 @@ fn check_mv_segment(role: &str, ty: u32, k: usize) {
          XQ_MAX in both files.");
 }
 
-pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
+pub fn slot_of(pass: usize, ip: usize) -> usize {
     if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
 }
 
@@ -1853,7 +1859,7 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, base_slot_kind,
-            loop_kv, kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
+            loop_kv, swa_win_probe: [EXT as u32; N_SLOT], kv_qbits_probe: [(0, 0); N_SLOT], kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
             qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
@@ -2014,6 +2020,27 @@ impl Engine {
             self.kv_writes[s] = os == s;
         }
         self.loop_kv = plan;
+    }
+
+    /// Apply in-place fake-quantization on fp16 paged rows `[pos0 .. pos0 + ntok)` when
+    /// `kv_qbits_probe[slot] != (0, 0)`. Used only by `inkling kv-atlas` quantization sweeps.
+    pub(super) fn fakequant_paged(&self, e: &Enc, seq: usize, swa: bool, slot: usize, parity: usize, pos0: usize, ntok: usize) {
+        if !self.paged_mode || self.kv8 || self.kv4 { return; }
+        let (kb, vb) = self.kv_qbits_probe[slot];
+        if kb == 0 && vb == 0 { return; }
+        let (n_pages, slot_i) = self.paged_geometry(swa, slot);
+        let wrap = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().unwrap();
+            if swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
+        };
+        let fa = FakeQuantArgs {
+            n_pages, slot: slot_i, pt_wrap: wrap, pos0: pos0 as u32,
+            k_bits: kb as u32, v_bits: vb as u32, pad0: 0, pad1: 0,
+        };
+        self.bind_paged(e, seq, swa, parity);
+        self.go(e, C_KVPREP, "k_kv_fakequant_paged", &fa, (ntok, NKV, 2), 128);
+        e.unbind(8);
     }
 
     /// Owner slots in `LOOP_START..LOOP_END` whose row at `pos` would be overwritten by a late reader

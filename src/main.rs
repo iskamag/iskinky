@@ -30,6 +30,7 @@ commands:
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
   loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kv4|--kv8|--fp16-kv])
+  kv-atlas          1-load per-slot SWA window (1024->128) & KV quant (kv8/4/3/2) Atlas (-f FILE [--out JSON])
   gate              run the 4-prompt quality gate against ref/ baselines
   swarm-fit         fit the latent-step projection W_a from the GGUF (--out PATH [--rho R] [--threads N])
   swarm-rollout     one agent's latent rollout, all three injection arms (--wa PATH -p TEXT --steps N)
@@ -985,6 +986,263 @@ fn loopkv_sweep(o: &Opts) {
     }
 }
 
+fn kv_atlas(o: &Opts) {
+    use engine::{slot_of, EXT, LOOP_END, LOOP_START, N_PHYS, N_SLOT};
+    std::env::set_var("INK_PAGED_KV", "1");
+    std::env::set_var("INK_LOOP_KV", "per_loop");
+    engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut eng = Engine::load(&o.model, o.ctx);
+    if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }
+    set_loop_cd(&eng, o);
+    let decode_steps: usize = std::env::var("INK_SWEEP_DECODE").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+    let mode = std::env::var("INK_ATLAS_MODE").unwrap_or_else(|_| "swa".into());
+    let tk = Tokenizer::load(&eng.g);
+    let text = if o.prompt.len() > 1 && std::path::Path::new(&o.prompt).is_file() {
+        std::fs::read_to_string(&o.prompt).unwrap()
+    } else { o.prompt.clone() };
+    let want: usize = if o.n_set { o.n } else { 3200 };
+    let chunk = eng.chunk;
+    let mut docs: Vec<Vec<u32>> = Vec::new();
+    let mut total = 0usize;
+    let min_doc_len = (EXT + decode_steps + 64).min(o.ctx - 16);
+    for line in text.lines() {
+        if total >= want { break; }
+        let l = line.trim();
+        if l.len() < o.min_chars { continue; }
+        let mut t = tk.encode(l, o.special);
+        if t.len() < min_doc_len { continue; }
+        let cap = (o.ctx - 8).min(1600);
+        if t.len() > cap { t.truncate(cap); }
+        total += t.len();
+        docs.push(t);
+    }
+    assert!(!docs.is_empty(), "kv-atlas needs at least one line >= {min_doc_len} tokens (so SWA-1024 is full)");
+    eng.reserve(o.ctx, false);
+    eng.ensure_batch(chunk);
+    let nv = eng.n_vocab;
+    let swa_phys: Vec<bool> = eng.layers.iter().map(|l| l.swa).collect();
+
+    let exec_slots: Vec<(String, usize, bool)> = {
+        let mut v = Vec::with_capacity(N_SLOT);
+        for ip in 0..LOOP_START {
+            v.push((format!("Pre:L{ip:02}({})", if swa_phys[ip] { "SWA" } else { "FULL" }), ip, swa_phys[ip]));
+        }
+        for pass in 0..3 {
+            for ip in LOOP_START..LOOP_END {
+                v.push((format!("P{pass}:L{ip:02}({})", if swa_phys[ip] { "SWA" } else { "FULL" }), slot_of(pass, ip), swa_phys[ip]));
+            }
+        }
+        for ip in LOOP_END..N_PHYS {
+            v.push((format!("Tail:L{ip:02}({})", if swa_phys[ip] { "SWA" } else { "FULL" }), ip, swa_phys[ip]));
+        }
+        v
+    };
+
+    let lse = |v: &[f32]| -> f32 {
+        let m = v.iter().cloned().fold(f32::MIN, f32::max);
+        m + v.iter().map(|&x| (x - m).exp()).sum::<f32>().ln()
+    };
+    let argmax = |v: &[f32]| -> usize {
+        v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0
+    };
+    let run_eval = |eng: &Engine, on_logits: &mut dyn FnMut(&[f32])| {
+        for doc in &docs {
+            eng.reset();
+            let pf_len = doc.len() - decode_steps;
+            eng.set_tokens(0, &doc[..pf_len]);
+            let mut p0 = 0usize;
+            while p0 < pf_len {
+                let t = chunk.min(pf_len - p0);
+                let cb = eng.gpu.cmd();
+                eng.encode_prefill(&cb, p0, t, false, false);
+                cb.commit();
+                cb.waitUntilCompleted();
+                p0 += t;
+            }
+            for step_i in 0..decode_steps {
+                let pos = pf_len + step_i;
+                eng.set_tokens(pos, &[doc[pos]]);
+                eng.step(pos, true, false).waitUntilCompleted();
+                on_logits(eng.logits());
+            }
+        }
+    };
+
+    // Capture fp16 full-window (1024) baseline in RAM
+    let mut refs: Vec<(Vec<f32>, f32, usize)> = Vec::new();
+    run_eval(&eng, &mut |raw_lg| {
+        let lg: Vec<f32> = raw_lg.iter().map(|&x| softcap(x, eng.softcap)).collect();
+        let l = lse(&lg);
+        let am = argmax(&lg);
+        refs.push((lg, l, am));
+    });
+    let npos = refs.len();
+    eprintln!(
+        "[kv-atlas:{mode}] {} docs ({total} tok), {npos} decode positions (cd={:.2})",
+        docs.len(), eng.loop_cd.get()
+    );
+
+    type Cfg = (String, [u32; N_SLOT], [(u8, u8); N_SLOT]);
+    let mut cfgs: Vec<Cfg> = Vec::new();
+    let base_win = [EXT as u32; N_SLOT];
+    let base_q = [(0u8, 0u8); N_SLOT];
+
+    let slots_in = |pred: &dyn Fn(usize, usize, bool) -> bool| -> Vec<usize> {
+        let mut out = Vec::new();
+        for ip in 0..LOOP_START { if pred(0, ip, swa_phys[ip]) { out.push(ip); } }
+        for pass in 0..3 {
+            for ip in LOOP_START..LOOP_END { if pred(pass, ip, swa_phys[ip]) { out.push(slot_of(pass, ip)); } }
+        }
+        for ip in LOOP_END..N_PHYS { if pred(3, ip, swa_phys[ip]) { out.push(ip); } }
+        out
+    };
+
+    if mode == "swa" {
+        let groups: Vec<(&str, Vec<usize>)> = vec![
+            ("all_swa(40)", slots_in(&|_, _, s| s)),
+            ("pre_swa(5)",  slots_in(&|_, ip, s| s && ip < LOOP_START)),
+            ("p0_swa(10)",  slots_in(&|p, ip, s| s && (LOOP_START..LOOP_END).contains(&ip) && p == 0)),
+            ("p1_swa(10)",  slots_in(&|p, ip, s| s && (LOOP_START..LOOP_END).contains(&ip) && p == 1)),
+            ("p2_swa(10)",  slots_in(&|p, ip, s| s && (LOOP_START..LOOP_END).contains(&ip) && p == 2)),
+            ("tail_swa(5)", slots_in(&|_, ip, s| s && ip >= LOOP_END)),
+            ("p01_swa(20)", slots_in(&|p, ip, s| s && (LOOP_START..LOOP_END).contains(&ip) && p < 2)),
+            ("loop_swa(30)",slots_in(&|_, ip, s| s && (LOOP_START..LOOP_END).contains(&ip))),
+        ];
+        for &(gname, ref sls) in &groups {
+            for w in [512u32, 256, 128] {
+                let mut win = base_win;
+                for &s in sls { win[s] = w; }
+                cfgs.push((format!("grp:{gname}:W{w}"), win, base_q));
+            }
+        }
+        // Per-slot W=128 sensitivity map across all 40 SWA slots
+        for (name, s, is_swa) in &exec_slots {
+            if !*is_swa { continue; }
+            let mut win = base_win;
+            win[*s] = 128;
+            cfgs.push((format!("only:{name}:W128"), win, base_q));
+        }
+    } else if mode == "quant" {
+        let all48 = slots_in(&|_, _, _| true);
+        let full8 = slots_in(&|_, _, s| !s);
+        let swa40 = slots_in(&|_, _, s| s);
+        let pre_swa = slots_in(&|_, ip, s| s && ip < LOOP_START);
+        let tail_swa = slots_in(&|_, ip, s| s && ip >= LOOP_END);
+        let loop_swa = slots_in(&|_, ip, s| s && (LOOP_START..LOOP_END).contains(&ip));
+        let p0_all = slots_in(&|p, ip, _| (LOOP_START..LOOP_END).contains(&ip) && p == 0);
+        let p1_all = slots_in(&|p, ip, _| (LOOP_START..LOOP_END).contains(&ip) && p == 1);
+        let p2_all = slots_in(&|p, ip, _| (LOOP_START..LOOP_END).contains(&ip) && p == 2);
+        let pre_all = slots_in(&|_, ip, _| ip < LOOP_START);
+        let tail_all = slots_in(&|_, ip, _| ip >= LOOP_END);
+
+        let mut add_q = |label: String, sls: &[usize], kb: u8, vb: u8| {
+            let mut q = base_q;
+            for &s in sls { q[s] = (kb, vb); }
+            cfgs.push((label, base_win, q));
+        };
+        for b in [8u8, 4, 3, 2] {
+            add_q(format!("all48:kv{b}"), &all48, b, b);
+            add_q(format!("full8:kv{b}"), &full8, b, b);
+            add_q(format!("swa40:kv{b}"), &swa40, b, b);
+        }
+        // Asymmetric K vs V sensitivity on FULL and SWA
+        for (kb, vb) in [(4u8, 3u8), (4, 2), (3, 4), (2, 4), (8, 4), (4, 8)] {
+            add_q(format!("full8:k{kb}_v{vb}"), &full8, kb, vb);
+            add_q(format!("swa40:k{kb}_v{vb}"), &swa40, kb, vb);
+        }
+        // Per-pass sensitivity at kv4 / kv3 / kv2
+        for (pname, sls) in [("pre", &pre_all), ("p0", &p0_all), ("p1", &p1_all), ("p2", &p2_all), ("tail", &tail_all)] {
+            for b in [4u8, 3, 2] {
+                add_q(format!("pass:{pname}:kv{b}"), sls, b, b);
+            }
+        }
+        // Per-slot kv3 map across ALL 48 slots (exposes every single quantization-sensitive layer!)
+        for (name, s, _) in &exec_slots {
+            add_q(format!("only:{name}:kv3"), &[*s], 3, 3);
+        }
+        drop(add_q);
+        // Practical production hybrid combos!
+        {
+            // Current production: full=4b, swa=8b
+            let mut q = base_q;
+            for &s in &full8 { q[s] = (4, 4); }
+            for &s in &swa40 { q[s] = (8, 8); }
+            cfgs.push(("combo:full4_swa8(prod)".into(), base_win, q));
+        }
+        {
+            // full=4b, loop-swa=4b, pre/tail-swa=8b
+            let mut q = base_q;
+            for &s in &full8 { q[s] = (4, 4); }
+            for &s in &loop_swa { q[s] = (4, 4); }
+            for &s in &pre_swa { q[s] = (8, 8); }
+            for &s in &tail_swa { q[s] = (8, 8); }
+            cfgs.push(("combo:full4_loopswa4_pt8".into(), base_win, q));
+        }
+        {
+            // full=4b, loop-swa=3b, pre/tail-swa=8b
+            let mut q = base_q;
+            for &s in &full8 { q[s] = (4, 4); }
+            for &s in &loop_swa { q[s] = (3, 3); }
+            for &s in &pre_swa { q[s] = (8, 8); }
+            for &s in &tail_swa { q[s] = (8, 8); }
+            cfgs.push(("combo:full4_loopswa3_pt8".into(), base_win, q));
+        }
+        {
+            // full=3b, swa=4b
+            let mut q = base_q;
+            for &s in &full8 { q[s] = (3, 3); }
+            for &s in &swa40 { q[s] = (4, 4); }
+            cfgs.push(("combo:full3_swa4".into(), base_win, q));
+        }
+    } else {
+        panic!("unknown INK_ATLAS_MODE={mode:?} (expected swa or quant)");
+    }
+
+    println!("{:<32} {:>10} {:>10} {:>10} {:>8}", "label", "KLD(r||o)", "KLD(o||r)", "worst", "argmax");
+    let mut json_rows: Vec<String> = Vec::new();
+    let mut lg = vec![0f32; nv];
+    for (label, win, q) in &cfgs {
+        eng.swa_win_probe = *win;
+        eng.kv_qbits_probe = *q;
+        let (mut kld_ab, mut kld_ba, mut worst) = (0f64, 0f64, 0f64);
+        let mut agree = 0usize;
+        let mut idx = 0usize;
+        run_eval(&eng, &mut |raw_lg| {
+            for (i, &x) in raw_lg.iter().enumerate() { lg[i] = softcap(x, eng.softcap); }
+            let (ref ra, la, am_r) = refs[idx];
+            let lb = lse(&lg);
+            if argmax(&lg) == am_r { agree += 1; }
+            let (mut ab, mut ba) = (0f64, 0f64);
+            for i in 0..nv {
+                let (pa, pb) = (ra[i], lg[i]);
+                let xa = (pa - la).exp();
+                let xb = (pb - lb).exp();
+                if xa > 0.0 { ab += (xa as f64) * ((pa - la) - (pb - lb)) as f64; }
+                if xb > 0.0 { ba += (xb as f64) * ((pb - lb) - (pa - la)) as f64; }
+            }
+            kld_ab += ab;
+            kld_ba += ba;
+            if ab > worst { worst = ab; }
+            idx += 1;
+        });
+        assert_eq!(idx, npos);
+        let ab_m = kld_ab / npos as f64;
+        let ba_m = kld_ba / npos as f64;
+        println!("{:<32} {:>10.6} {:>10.6} {:>10.6} {:>3}/{:<4}", label, ab_m, ba_m, worst, agree, npos);
+        json_rows.push(format!(
+            "  {{\"label\":{:?},\"kld_ref_ours\":{:.8},\"kld_ours_ref\":{:.8},\"worst\":{:.8},\"agree\":{},\"npos\":{}}}",
+            label, ab_m, ba_m, worst, agree, npos
+        ));
+    }
+    if !o.out_path.is_empty() {
+        let js = format!("{{\n\"mode\":{:?},\"docs\":{},\"tokens\":{},\"npos\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\n\"results\":[\n{}\n]\n}}\n",
+                         mode, docs.len(), total, npos, decode_steps, eng.loop_cd.get(), json_rows.join(",\n"));
+        std::fs::write(&o.out_path, js).unwrap();
+        eprintln!("[kv-atlas:{mode}] wrote {}", o.out_path);
+    }
+}
+
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     // this tool walks positions one decode step at a time and prints a bit hash over every logit of every
@@ -1768,6 +2026,7 @@ fn main() {
         "check" => check(&o),
         "kld" => kld(&o),
         "loopkv-sweep" => loopkv_sweep(&o),
+        "kv-atlas" => kv_atlas(&o),
         "debug" => debug(&o),
         "routes" => routes(&o),
         "mmproj-encode" => mmproj_encode(&o),

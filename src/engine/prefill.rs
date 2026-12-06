@@ -384,7 +384,7 @@ impl Engine {
         let es = E as u32;
         let exec = crate::qualia::exec_of(ip, crate::qualia::slot_to_pass(slot));
         let topk = self.pf_topk_now();
-        let swin = self.pf_swa_now();
+        let swin = self.pf_swa_now().min(self.swa_win_probe[slot] as usize);
         // ---- attention inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
         let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect(); st.push(vo(cur));
@@ -502,6 +502,9 @@ impl Engine {
             let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
             let kname = if !l.swa && self.kv4 { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
             self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
+            if !loc && flags == 0 {
+                self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
+            }
         } else {
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
         }
@@ -1239,7 +1242,7 @@ impl Engine {
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
         let topk = self.pf_topk_now();
-        let swin = self.pf_swa_now();
+        let swin = self.pf_swa_now().min(self.swa_win_probe[slot] as usize);
         let aa = AttnBArgs {
             t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0,
             window: if l.swa { swin as u32 } else { 0 },

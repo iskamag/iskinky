@@ -26,6 +26,7 @@ layer plus a pass mask.
 | `modules.py` | split a composed cartridge into flips / neuralese / affect parts (classified by cosine), so a module can be scored part by part |
 | `eval_harness.py` | local or remote OpenAI-compatible evaluation with programmatic graders |
 | `kls.py` | teacher-forced KL of a cartridge over a tracked corpus (`inkling kld`; no generation) |
+| `kv_pareto.py` | target-KLD Pareto autoconfigurator across KV precision, `INK_LOOP_KV`, SWA window, sparse-topk, prefill-fast, speculation, and CPU offload |
 | `directions.py` | per-exec contrast directions from two probe captures: DoM -> CCS -> RARE -> held-out cosine |
 | `probes.py` | fit engine gates (RouteSoft / CtrlProbe / ResProbe) from two captures; emit QUALIA02 |
 | `arm.py` | run one cartridge through the whole ladder (KL per corpus + batteries) into one record |

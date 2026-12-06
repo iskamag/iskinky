@@ -645,8 +645,9 @@ impl Engine {
             let total = x.nsplit;
             nsplit = total;
         } else {
+            let swa_win = self.swa_win_probe[slot] as usize;
             let swa_floor = if l.swa && self.paged_decode() { self.swa_min_kpos(seq).min(pos) } else { 0 };
-            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(swa_win).max(swa_floor) } else { 0 };
             let nkeys = pos + 1 - first_pos;
             let kps = Self::split_kps(nkeys);
             let mut nsplit_local = nkeys.div_ceil(kps);
@@ -792,6 +793,9 @@ impl Engine {
                     self.bind_paged(e, seq, false, parity);
                     self.go(e, C_ATTN, kname, &pa, (nsplit_local - sp0, NKV, 1), 128);
                     e.unbind(8);
+                    if !in_cd {
+                        self.fakequant_paged(e, seq, l.swa, slot, parity, pos, 1);
+                    }
                 } else {
                     let (n_pages, wrap) = {
                         let pg = self.paged.borrow();
@@ -828,6 +832,9 @@ impl Engine {
                         self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
                     }
                     e.unbind(8);
+                    if !in_cd {
+                        self.fakequant_paged(e, seq, l.swa, slot, parity, pos, 1);
+                    }
                 }
             } else {
                 // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group

@@ -1,0 +1,67 @@
+import unittest
+
+from tools.mi.kv_pareto import (
+    enumerate_candidates,
+    estimate_kld,
+    pareto_frontier,
+    select_best,
+)
+
+
+class TestKvPareto(unittest.TestCase):
+    def test_shipped_frontier_and_selection(self):
+        cands = enumerate_candidates(ctx=16384, batch=4, include_atlas=False)
+        self.assertTrue(cands)
+        self.assertTrue(all(c.shipped for c in cands))
+        # Tight KLD budget picks fp16/kv4 per_loop
+        tight = select_best(cands, target_kld=0.010, objective="vram")
+        self.assertIsNotNone(tight)
+        self.assertEqual(tight.kv_mode, "kv4")
+        self.assertEqual(tight.loop_kv, "per_loop")
+        # 0.025 KLD budget unlocks l02f (30+8) for lower VRAM than per_loop
+        mid = select_best(cands, target_kld=0.025, objective="vram")
+        self.assertIsNotNone(mid)
+        self.assertLess(mid.total_vram_mib, tight.total_vram_mib)
+        self.assertLessEqual(mid.est_kld, 0.025)
+        # 0.050 KLD budget unlocks no_swa / l02r for even lower VRAM
+        lo = select_best(cands, target_kld=0.050, objective="vram")
+        self.assertIsNotNone(lo)
+        self.assertLessEqual(lo.total_vram_mib, mid.total_vram_mib)
+
+    def test_atlas_modes_strictly_expand_vram_frontier(self):
+        shipped = enumerate_candidates(ctx=16384, batch=4, include_atlas=False, allow_dspark=False)
+        atlas = enumerate_candidates(ctx=16384, batch=4, include_atlas=True, allow_dspark=False)
+        min_ship = min(c.total_vram_mib for c in shipped if c.est_kld <= 0.05)
+        min_atlas = min(c.total_vram_mib for c in atlas if c.est_kld <= 0.05)
+        self.assertLess(min_atlas, min_ship * 0.7)
+
+    def test_pareto_frontier_has_no_dominated_points(self):
+        cands = enumerate_candidates(ctx=16384, batch=2, include_atlas=False)
+        front = pareto_frontier(cands)
+        self.assertTrue(front)
+        for a in front:
+            for b in front:
+                if a is b:
+                    continue
+                self.assertFalse(
+                    b.est_kld <= a.est_kld
+                    and b.total_vram_mib <= a.total_vram_mib
+                    and b.decode_score >= a.decode_score
+                    and b.prefill_score >= a.prefill_score
+                    and (
+                        b.est_kld < a.est_kld
+                        or b.total_vram_mib < a.total_vram_mib
+                        or b.decode_score > a.decode_score
+                        or b.prefill_score > a.prefill_score
+                    )
+                )
+
+    def test_l02f_beats_uniform_l02_on_kld(self):
+        self.assertLess(
+            estimate_kld("kv4", "l02f", "w1024", 0, False),
+            estimate_kld("kv4", "l02", "w1024", 0, False),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
