@@ -77,7 +77,7 @@ pub enum BusCmd {
         tx: mpsc::Sender<Result<String, CmdErr>>,
     },
     Release { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
-    Demote { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
+    Demote { id: u64, tier: crate::kv_native::Tier, tx: mpsc::Sender<Result<String, CmdErr>> },
     Info { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
     List { tx: mpsc::Sender<Result<String, CmdErr>> },
 }

@@ -204,6 +204,10 @@ pub struct ServeStats {
     pub host_prefix_entries: usize,
     pub host_chunk_entries: usize,
     pub host_cache_bytes: usize,
+    pub disk_spills: usize,
+    pub disk_promotions: usize,
+    pub disk_entries: usize,
+    pub disk_cache_bytes: usize,
     pub mounted_ikv: usize,
     /// Action metrics across `kv_serve` placements: mounted pages, non-pad prefilled tokens, and pad tokens.
     pub mounted_pages: usize,

@@ -6,12 +6,14 @@ cd "$(dirname "$0")/.."
 PORT="${KV_HTTP_PORT:-8094}"
 MODEL="${INK_MODEL:-/models/Inkling-2-Mini-AD-IQ4_XS.gguf}"
 export INK_VRAM_RESERVE="${INK_VRAM_RESERVE:-536870912}"
-exec 9>/w/.inkling-gpu.lock
-flock 9
+if [ "${MI_LOCK_HELD:-0}" != "1" ]; then
+  exec 9>/w/.inkling-gpu.lock
+  flock 9
+fi
 ./target/release/inkling serve-paged -m "$MODEL" -c 4096 -b 2 --kv4 \
   --port "$PORT" >/tmp/kv-native-http.log 2>&1 &
 SRV=$!
-trap 'kill -9 "$SRV" 2>/dev/null || true' EXIT
+trap 'kill -9 "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT
 for _ in $(seq 60); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 1; done
 curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { tail -30 /tmp/kv-native-http.log; exit 1; }
 
@@ -51,12 +53,33 @@ emb = post("/v1/kv/publish", {"tokens": tokens, "embd": [{"pos": 0, "vectors": [
 eid = emb["id"]
 assert post("/context/release", {"id": eid})["status"] == "released"
 
-# The span can leave VRAM without losing its handle or lease; GET /kv/{id} exposes residency.
+# The span can leave VRAM -> Host -> Disk without losing its handle or lease; GET /kv/{id} exposes residency.
 dem = post("/context/demote", {"id": sid})
 assert dem["status"] == "demoted" and dem["tier"] == "host", dem
 info = json.loads(urllib.request.urlopen(f"{base}/kv/{sid}", timeout=60).read())
-assert info["tier"] == "host" and info["leases"] == 1, info
-print("demote:", dem, "info:", info)
+assert info["tier"] == "host" and info["leases"] == 1 and info["bytes"] > 0 and info["has_seam"], info
+dem_disk = post("/context/demote", {"id": sid, "tier": "disk"})
+assert dem_disk["status"] == "demoted" and dem_disk["tier"] == "disk", dem_disk
+info_disk = json.loads(urllib.request.urlopen(f"{base}/kv/{sid}", timeout=60).read())
+assert info_disk["tier"] == "disk" and info_disk["leases"] == 1 and info_disk["bytes"] > 0, info_disk
+# Serving from a Disk-tier span auto-promotes it back to VRAM; Step::Pad aligns a short write before map.
+res_disk = post("/v1/kv/serve", {
+    "steps": [
+        {"write": [1, 2, 3]},
+        {"pad": 29},
+        {"map": {"id": sid, "from_page": 0, "pages": 1}},
+        {"write": [1]},
+    ],
+    "max_new": 2,
+    "seed": 7,
+    "publish_output": True,
+})
+assert len(res_disk["tokens"]) == 2 and res_disk["padded_tokens"] == 29 and res_disk["mounted_pages"] == 1, res_disk
+assert res_disk["finish_reason"] == "length" and "span_id" in res_disk, res_disk
+info_back = json.loads(urllib.request.urlopen(f"{base}/kv/{sid}", timeout=60).read())
+assert info_back["tier"] == "vram", info_back
+assert post("/context/release", {"id": res_disk["span_id"]})["status"] == "released"
+print("demote/promote:", dem, dem_disk, "serve_disk:", res_disk)
 
 # A bad plan is a clean 4xx with a reason, never a hang or a GPU fault.
 try:

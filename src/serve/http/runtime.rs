@@ -249,8 +249,8 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         .map_err(classify_bus_err);
                     let _ = tx.send(res);
                 }
-                BusCmd::Demote { id, tx } => {
-                    let res = engine.kv_demote(id)
+                BusCmd::Demote { id, tier, tx } => {
+                    let res = engine.kv_demote_to(id, tier)
                         .map(|_| format!("{{\"status\":\"demoted\",\"id\":{id},\"tier\":\"{}\"}}\n",
                                          engine.kv_tier(id).map_or("unknown", |t| t.label())))
                         .map_err(|e| classify_bus_err(e.to_string()));
@@ -259,8 +259,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                 BusCmd::Info { id, tx } => {
                     let body = engine.shared_info(id)
                         .map(|c| format!(
-                            "{{\"id\":{},\"tier\":\"{}\",\"tokens\":{},\"pages\":{},\"refcount\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\"}}\n",
-                            c.id, c.tier.label(), c.tokens, c.pages, c.refcount, c.leases, c.ttl, c.kind.label()))
+                            "{{\"id\":{},\"tier\":\"{}\",\"tokens\":{},\"pages\":{},\"bytes\":{},\"has_seam\":{},\"has_first_logits\":{},\"refcount\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\"}}\n",
+                            c.id, c.tier.label(), c.tokens, c.pages, c.bytes, c.has_seam, c.has_first_logits,
+                            c.refcount, c.leases, c.ttl, c.kind.label()))
                         .ok_or_else(|| CmdErr::not_found(format!("unknown context {id}")));
                     let _ = tx.send(body);
                 }
@@ -269,8 +270,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     for (i, c) in engine.shared_list().into_iter().enumerate() {
                         if i > 0 { body.push(','); }
                         body.push_str(&format!(
-                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"attached\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\",\"tier\":\"{}\"}}",
+                            "{{\"id\":{},\"sender\":{},\"summary\":{},\"tokens\":{},\"pages\":{},\"bytes\":{},\"has_seam\":{},\"has_first_logits\":{},\"attached\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\",\"tier\":\"{}\"}}",
                             c.id, json_escape(&c.sender), json_escape(&c.summary), c.tokens, c.pages,
+                            c.bytes, c.has_seam, c.has_first_logits,
                             c.refcount, c.leases, c.ttl, c.kind.label(), c.tier.label()));
                     }
                     body.push(']');

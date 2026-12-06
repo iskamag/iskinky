@@ -4,12 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT=8093
 export INK_VRAM_RESERVE=536870912 INK_PAGE_SPLIT=0.45
-exec 9>/w/.inkling-gpu.lock
-flock 9
+if [ "${MI_LOCK_HELD:-0}" != "1" ]; then
+  exec 9>/w/.inkling-gpu.lock
+  flock 9
+fi
 ./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -c 4096 -b 2 --kv4 \
   --port "$PORT" > /tmp/skv-server.log 2>&1 &
 SRV=$!
-trap 'kill -9 $SRV 2>/dev/null || true' EXIT
+trap 'kill -9 "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT
 for _ in $(seq 60); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && break; sleep 1; done
 curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { tail -20 /tmp/skv-server.log; exit 1; }
 
@@ -70,7 +72,8 @@ print("release:", rel)
 lst = get("/context")
 assert all(c["id"] != pub["id"] for c in lst), lst
 st = get("/context/stats")
-print("stats:", {k: st[k] for k in ("published", "attached", "detached", "live", "live_pages", "attached_contexts")})
+print("stats:", {k: st[k] for k in ("published", "attached", "detached", "released", "live", "live_pages", "attached_contexts")})
+assert st["published"] >= 1 and st["attached"] >= 2 and st["detached"] >= 2 and st["released"] >= 1, st
 assert st["attached_contexts"] == 0, st
 print("[shared_kv_http] PASS")
 PY

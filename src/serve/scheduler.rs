@@ -831,8 +831,7 @@ impl<'a> PagedBatchEngine<'a> {
         let on_host = !e.is_gpu();
         let cid = if on_host {
             // promotion allocates the entry's pages; fall back instead of exhausting the pool
-            let (need_full, need_swa) = e.host_pages()
-                .map_or((0, 0), |(f, s)| (f.len(), s.map_or(0, |s| s.swa_pages.len())));
+            let (need_full, need_swa) = e.promote_page_need();
             let fits = {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().expect("paged pool");
@@ -1711,6 +1710,10 @@ impl<'a> PagedBatchEngine<'a> {
             host_prefix_entries: self.chunk_cache.host_seam_count,
             host_chunk_entries: self.chunk_cache.host_chunk_count,
             host_cache_bytes: self.chunk_cache.host_used_bytes,
+            disk_spills: self.chunk_cache.disk_spills,
+            disk_promotions: self.chunk_cache.disk_promotions,
+            disk_entries: self.chunk_cache.disk_seam_count + self.chunk_cache.disk_chunk_count,
+            disk_cache_bytes: self.chunk_cache.disk_used_bytes,
             mounted_ikv: self.chunk_cache.mounted_ikv,
             free_swa_pages: free_swa,
             free_full_pages: free_full,
@@ -1828,7 +1831,7 @@ impl<'a> PagedBatchEngine<'a> {
             let need_host_swa_reloc_tmp = spans.iter().any(|sp| !sp.src_is_gpu && sp.use_tail_seam);
             let extra_swa = match pm_any {
                 Some((true, hid, _)) if !spans.is_empty() => {
-                    self.chunk_cache.get(hid).and_then(|e| e.host_pages()).and_then(|(_, s)| s).map_or(0, |s| s.swa_pages.len())
+                    self.chunk_cache.get(hid).map_or(0, |e| e.swa_page_count())
                 }
                 _ => 0,
             } + if need_host_swa_reloc_tmp { 2 } else { 0 };
@@ -2182,6 +2185,23 @@ impl<'a> PagedBatchEngine<'a> {
                         None
                     };
                     (ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec()), ts)
+                }
+                CacheTier::Disk { path, .. } => {
+                    let cart = crate::ikv::load_ikv(path).expect("stitched disk span read failed");
+                    cart.validate_for_engine(self.eng).expect("stitched disk span format mismatch");
+                    let ts = if sp.use_tail_seam {
+                        cart.seam.and_then(|s| {
+                            let lp0 = s.swa_pages.first()?.0;
+                            if !s.swa_pages.iter().enumerate().all(|(i, (lp, _))| *lp == lp0 + i) {
+                                return None;
+                            }
+                            let spages: Vec<Vec<u8>> = s.swa_pages.into_iter().map(|(_, raw)| raw).collect();
+                            Some(ResolvedTailSeam::Host { swa_lp0: lp0, swa_pages: spages, cs_seam: s.cs_seam })
+                        })
+                    } else {
+                        None
+                    };
+                    (ResolvedSrc::HostPages(cart.pages[src_p0..src_p1].to_vec()), ts)
                 }
             };
             resolved.push(ResolvedSpan {
@@ -4188,6 +4208,15 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.peak_batch = self.stats.peak_batch.max(self.active.len());
         Ok(id)
     }
+    /// Demote a span to an explicit target tier (`Tier::Host` or `Tier::Disk`).
+    pub fn kv_demote_to(
+        &mut self,
+        id: crate::kv_native::SpanId,
+        target: crate::kv_native::Tier,
+    ) -> Result<(), crate::kv_native::ApiError> {
+        self.chunk_cache.demote_to(self.eng, id, target)
+            .map_err(|e| crate::kv_native::ApiError::Message(e.to_string()))
+    }
 }
 
 
@@ -4321,7 +4350,6 @@ impl crate::kv_native::SpanLookup for ChunkCache {
         // A seam ends on the token tail; a page-granular mount of an unaligned entry stops at the
         // floor page and cannot paste it, so it carries no near window.
         if e.tokens.len() % KV_BLK != 0 { return Some(0); }
-        if let Some((_, seam)) = e.gpu_pids() { return Some(seam.map_or(0, |s| s.swa_pids.len())); }
-        e.host_pages().map(|(_, seam)| seam.map_or(0, |s| s.swa_pages.len()))
+        Some(e.swa_page_count())
     }
 }
