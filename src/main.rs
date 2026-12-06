@@ -66,6 +66,10 @@ options:
   --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
   --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
   --kv4-all         all-48 WHT-KV4 (4-bit Gaussian Lloyd-Max on both full-attention and SWA slots; implies paged)
+  --kivi64          Polarity-Flipped LS-KIVI-64 all-48 (32 KiB/page, 64 B/row avg: SWA K3/V4, Full K4/V3; implies paged)
+  --kivi72          LS-KIVI-72 all-48 (36 KiB/page, 72 B/row: K4/V4 on all 48 slots; implies paged)
+  --swa-kivi64      PF-KIVI64 (K3/V4, 64 B/row) on SWA slots only (composes with any Full KV format)
+  --swa-kivi72      LS-KIVI72 (K4/V4, 72 B/row) on SWA slots only (composes with any Full KV format)
   --swa-window N    active SWA sliding window in tokens (128..=1024, multiple of 32, default 1024)
   --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
@@ -177,17 +181,55 @@ fn parse() -> (String, Opts) {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--kv4" => {
                 engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--kv4-all" => {
                 engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4_SWA.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
+            }
+            "--kivi64" => {
+                engine::KIVI64.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
+            "--kivi72" => {
+                engine::KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
+            "--swa-kivi64" => {
+                engine::SWA_KIVI64.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            "--swa-kivi72" => {
+                engine::SWA_KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             "--swa-window" => {
                 let w = engine::validate_swa_window(v().parse().expect("--swa-window N"));
@@ -197,6 +239,8 @@ fn parse() -> (String, Opts) {
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
@@ -687,7 +731,20 @@ fn bench(o: &Opts) {
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
-    let tag = if eng.kv4_swa { " [kv4-all]" } else if eng.kv4 { " [kv4-full+kv8-swa]" } else if eng.kv8 { " [kv8]" } else { "" };
+    let tag = match (eng.full_fmt, eng.swa_fmt) {
+        (inkling::kivi::KvFmt::Kivi64, inkling::kivi::KvFmt::Kivi64) => " [kivi64]",
+        (inkling::kivi::KvFmt::Kivi72, inkling::kivi::KvFmt::Kivi72) => " [kivi72]",
+        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi64) => " [kv4-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi64) => " [kv8-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi64) => " [fp16-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi72) => " [kv4-full+kivi72-swa]",
+        (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi72) => " [kv8-full+kivi72-swa]",
+        (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi72) => " [fp16-full+kivi72-swa]",
+        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kv4) => " [kv4-all]",
+        (inkling::kivi::KvFmt::Kv4, _) => " [kv4-full+kv8-swa]",
+        (inkling::kivi::KvFmt::Kv8, _) => " [kv8]",
+        _ => "",
+    };
     if eng.tier_on() {
         let sp = if eng.sparse_on() {
             let (rp, sp) = eng.sparse_disk_stats();

@@ -86,12 +86,23 @@ axes across all 48 executions alongside `inkling loopkv-sweep`:
     `full-4bit + swa-8bit` in KLD (`~0.014` vs `~0.0125`) with lower worst-token KLD, cutting SWA
     storage nearly in half without losing accuracy. Even 3-bit WHT Lloyd-Max across all 48 slots
     stays at `KLD ~ 0.024`.
-- **Opposite K vs V asymmetry on full attention vs SWA:**
+- **Opposite K vs V asymmetry on full attention vs SWA -> Polarity-Flipped LS-KIVI-64 (`--kivi64`) & LS-KIVI-72 (`--kivi72`):**
   - *Full attention (8 slots):* **K** is more sensitive than **V** (`k4_v2` stays at `KLD ~ 0.018`,
     while `k2_v4` doubles to `~0.037`), because K dot products govern global retrieval.
   - *SWA (40 slots):* **V** is more sensitive than **K** (`k2_v4` stays at `KLD ~ 0.020`, while
     `k4_v2` doubles to `~0.041`), because the 16-dim fp32 relative bias anchors local attention
     weights while V carries local token semantics.
+  - **PF-KIVI-64 (`--kivi64`, `--swa-kivi64`):** exploits this asymmetry with channel-wise per-32-token-page
+    FP8 `(z_E3M4, rng_UFP8)` headers + asymmetric 3-bit/4-bit packing (**SWA K3/V4**, **Full K4/V3**),
+    landing at an exact **32 KiB/page** (`4096 B` = 64 cache lines/head, **64 B/row avg** — smaller than
+    WHT-KV4's `68 B/row`, exact `O_DIRECT` page alignment, zero WHT-128 rotation, zero LUT gathers, zero
+    per-token scales, and zero-token-scan Quest min/max summaries directly from K's FP8 header).
+  - **LS-KIVI-72 (`--kivi72`, `--swa-kivi72`):** symmetric **K4/V4** (`36 KiB/page`, **72 B/row**,
+    72 cache lines/head) using the same page-wise FP8 header and pure-integer decode path for ultra-low
+    KLD workloads.
+  - Both formats compose with every engine feature (`--loop-cd`, `INK_LOOP_KV`, `--swa-window`,
+    `--sparse-topk`, `--kv-disk`, `.inkd` exact/replay disk cache, `.ikv` cartridges, SCR, `--cpu-offload`,
+    `--qualia`, `--spec-lookup`, `--spec-loop`, `--dspark`, and `B=1..8` `serve-paged`/`batch-paged`).
 - **Pass-1 chord geometry (`L06-L17`):**
   - Under `l02`/`p12` (which keep Pass 0 and Pass 2 K/V), Pass 1 lies on the chord `(1-a)*KV_0 + a*KV_2`
     (`a ~ 0.60-0.65` on `L06-L15`, `~0.50` on `L16`, `a_V ~ 0.35` on `L17`), beating both endpoints

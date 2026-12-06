@@ -55,7 +55,7 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
     float h0 = hp[0], h1 = hp[1], h2 = hp[2];
     const float cw0 = cw[0], cw1 = cw[1], cw2 = cw[2], cw3 = cw[3];
 
-    const float rsign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
+    const float rsign = (a.is_kv4 == 1u) ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
 
     for (uint b = 0; b < a.ntok; b++) {
         const uint sb = a.slice0 + b;
@@ -74,14 +74,10 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
 
         const float vx = (x + ax) * scl;
         const float s2 = simd_sum(vx * vx);
-#ifdef KV8
         const float sm = simd_max(fabsf(vx));
-#endif
         if (lane == 0) {
             red[sg][0] = s2;
-#ifdef KV8
             red[sg][1] = sm;
-#endif
         }
         threadgroup_barrier(0);
         const float tot = red[0][0] + red[1][0] + red[2][0] + red[3][0];
@@ -92,7 +88,16 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
         const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
         const uint pid = ptab[pg_index(page, a.pt_wrap)];
 
-        if (a.is_kv4) {
+        if (a.is_kv4 >= 2u) {
+            const uint kivi_bits = (a.is_kv4 >> 2) & 3u;
+            const uint n_slots = (a.is_kv4 >> 4) & 0xFFu;
+            const uint seq = a.is_kv4 >> 12;
+            const uint trow = pos - (a.pos0 & ~31u);
+            const uint ck = kivi_kv8_code(max(max(red[0][1], red[1][1]), max(red[2][1], red[3][1])) * f);
+            const float sk = kivi_kv8_scale(ck);
+            kivi_tail_row_ptr((uchar *) __b3, n_slots, a.n_pages, kivi_bits, seq, a.slot, is_v, g, trow)[tid]
+                = (signed char) (int) kivi_kv8_quant(val, sk, ck, tid);
+        } else if (a.is_kv4 == 1u) {
             const float vr = kv4_wht128_tg(val * rsign, tid, sg, lane, wsh);
             __shared__ float r4[4];
             uchar * blk = kv4_blk_ptr((uchar *) __b3, a.n_pages, pid, a.slot, is_v, g);
@@ -621,10 +626,16 @@ __device__ __forceinline__ v4f kv4_wht128_wave(v4f x, ushort lane) {
     return v * 0.08838834764831845f; // 1 / sqrt(128)
 }
 
-template <bool IS_KV4>
+template <int FMT>
 __device__ __forceinline__ void k_attn_verify_gqa_impl(
     const uchar * PB, float * A, const void * KV_raw, const uint * ptab, const VerifyAttnArgs & va)
 {
+    constexpr bool IS_KV4 = (FMT == 1);
+    constexpr bool IS_KIVI = (FMT == 2);
+    const uint kivi_bits = IS_KIVI ? ((va.is_kv4 >> 2) & 3u) : 0u;
+    const uint kivi_nslots = IS_KIVI ? ((va.is_kv4 >> 4) & 0xFFu) : 0u;
+    const uint kivi_seq = IS_KIVI ? (va.is_kv4 >> 12) : 0u;
+    const uint kivi_tail_pos0 = va.pos0 & ~31u;
     const AttnArgs & a = va.a;
     __shared__ v4f ks[8][32];
     __shared__ v4f vs[8][32];
@@ -646,7 +657,9 @@ __device__ __forceinline__ void k_attn_verify_gqa_impl(
     const uint woff = NKV * (KV_PAGE * HD);
     for (uint t = tid; t < npg; t += nthreads) {
         const uint pid = ptab[pg_index(pg0 + t, va.pt_wrap)];
-        if (IS_KV4) {
+        if (IS_KIVI) {
+            pgs[t] = (ulong) pid;
+        } else if (IS_KV4) {
             pgs[t] = ((((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
         } else {
             pgs[t] = (((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD);
@@ -715,7 +728,21 @@ __device__ __forceinline__ void k_attn_verify_gqa_impl(
             const uint p = va.first_pos_u + jb + kr;
             const uint page = p / KV_PAGE, off = p % KV_PAGE;
             const uint pi = page - pg0;
-            if (IS_KV4) {
+            if (IS_KIVI) {
+                if (p >= kivi_tail_pos0) {
+                    const uint trow = p - kivi_tail_pos0;
+                    const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 0u, g, trow);
+                    const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 1u, g, trow);
+                    ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
+                    vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                } else {
+                    const uint pid = (pi < npg) ? (uint) pgs[pi] : ptab[pg_index(page, va.pt_wrap)];
+                    const uchar * kh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 0u, g, kivi_bits);
+                    const uchar * vh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 1u, g, kivi_bits);
+                    ks[kr][kl] = kivi_load_v4_half(kh, kivi_half_is_4b(0u, kivi_bits), off, kl);
+                    vs[kr][kl] = kivi_load_v4_half(vh, kivi_half_is_4b(1u, kivi_bits), off, kl);
+                }
+            } else if (IS_KV4) {
                 const ulong kb_off = (pi < npg) ? pgs[pi]
                     : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(page, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
                 const uchar * kb = KV4 + kb_off;
@@ -794,13 +821,19 @@ __device__ __forceinline__ void k_attn_verify_gqa_impl(
 // Grid = (nsplit, NKV, 1), block = ntok * 32. Slot 1 = PB, 2 = A, 3 = KV, 5 = VerifyAttnArgs, 8 = ptab.
 extern "C" __global__ void k_attn_verify_gqa(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                              void * __b6, void * __b7, void * __b8) {
-    k_attn_verify_gqa_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
+    k_attn_verify_gqa_impl<0>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
 }
 
 // Grid = (nsplit, NKV, 1), block = ntok * 32. Slot 1 = PB, 2 = A, 3 = KV4, 5 = VerifyAttnArgs, 8 = ptab.
 extern "C" __global__ void k_attn_verify_kv4_gqa(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                  void * __b6, void * __b7, void * __b8) {
-    k_attn_verify_gqa_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
+    k_attn_verify_gqa_impl<1>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
+}
+
+// Grid = (nsplit, NKV, 1), block = ntok * 32. Slot 1 = PB, 2 = A, 3 = KIVI, 5 = VerifyAttnArgs, 8 = ptab.
+extern "C" __global__ void k_attn_verify_kivi_gqa(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                  void * __b6, void * __b7, void * __b8) {
+    k_attn_verify_gqa_impl<2>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, *(const VerifyAttnArgs *) __b5);
 }
 
 // Atomic-free split-K combine for `k_attn_verify[_kv4]_gqa` when `nsplit > 1`.
@@ -831,7 +864,7 @@ extern "C" __global__ void k_attn_verify_combine(void * __b0, void * __b1, void 
         }
     }
     v4f out4 = O * (1.0f / L);
-    if (va.is_kv4) {
+    if (va.is_kv4 == 1u) {
         const uint g = H / 3u;
         const v4f sg4 = mk_v4f(
             kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
@@ -888,7 +921,7 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
     float * hp = CS + a.cs_off[sp_i] + (ch_base + c) * 3;
     float h0 = hp[0], h1 = hp[1], h2 = hp[2];
     const float cw0 = cw[0], cw1 = cw[1], cw2 = cw[2], cw3 = cw[3];
-    const float rsign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
+    const float rsign = (a.is_kv4 == 1u) ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
 
     const uint ntok_i = a.ntok[sp_i];
     const uint slice0_i = a.slice0[sp_i];
@@ -911,14 +944,10 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
 
         const float vx = (x + ax) * scl;
         const float s2 = simd_sum(vx * vx);
-#ifdef KV8
         const float sm = simd_max(fabsf(vx));
-#endif
         if (lane == 0) {
             red[sg][0] = s2;
-#ifdef KV8
             red[sg][1] = sm;
-#endif
         }
         threadgroup_barrier(0);
         const float tot = red[0][0] + red[1][0] + red[2][0] + red[3][0];
@@ -929,7 +958,20 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
         const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
         const uint pid = ptab[pg_index(page, a.pt_wrap)];
 
-        if (a.is_kv4) {
+        if (a.is_kv4 >= 2u) {
+            const uint kivi_bits = (a.is_kv4 >> 2) & 3u;
+            const uint n_slots = (a.is_kv4 >> 4) & 0xFFu;
+            const uint ck = kivi_kv8_code(max(max(red[0][1], red[1][1]), max(red[2][1], red[3][1])) * f);
+            const float sk = kivi_kv8_scale(ck);
+            const signed char qv = (signed char) (int) kivi_kv8_quant(val, sk, ck, tid);
+            if (a.is_local) {
+                const ulong lrow = ((ulong) (slice0_i + b) * 2u * NKV + (is_v ? NKV : 0u) + g) * a.row_bytes;
+                ((signed char *) __b6 + lrow)[tid] = qv;
+            } else {
+                const uint trow = pos - (pos0_i & ~31u);
+                kivi_tail_row_ptr((uchar *) __b3, n_slots, a.n_pages, kivi_bits, a.seq[sp_i], a.slot, is_v, g, trow)[tid] = qv;
+            }
+        } else if (a.is_kv4 == 1u) {
             const float vr = kv4_wht128_tg(val * rsign, tid, sg, lane, wsh);
             __shared__ float r4[4];
             if (a.is_local) {
@@ -1025,10 +1067,14 @@ struct VerifyAttnMultiArgs {
     uint n_sel[8];
 };
 
-template <bool IS_KV4>
+template <int FMT>
 __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     const uchar * PB, float * A, const void * KV_raw, const uint * ptab_all, const uint * sel_all, const VerifyAttnMultiArgs & va)
 {
+    constexpr bool IS_KV4 = (FMT == 1);
+    constexpr bool IS_KIVI = (FMT == 2);
+    const uint kivi_bits = IS_KIVI ? ((va.is_kv4 >> 2) & 3u) : 0u;
+    const uint kivi_nslots = IS_KIVI ? ((va.is_kv4 >> 4) & 0xFFu) : 0u;
     const AttnArgs & a = va.a;
     __shared__ v4f ks[8][32];
     __shared__ v4f vs[8][32];
@@ -1060,7 +1106,9 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     for (uint t = tid; t < npg; t += nthreads) {
         const uint lp = is_sparse ? sel_sp[pg0 + t] : (pg0 + t);
         const uint pid = ptab[pg_index(lp, va.pt_wrap)];
-        if (IS_KV4) {
+        if (IS_KIVI) {
+            pgs[t] = (ulong) pid;
+        } else if (IS_KV4) {
             pgs[t] = ((((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
         } else {
             pgs[t] = (((ulong) va.slot * (ulong) va.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) (KV_PAGE * HD);
@@ -1133,8 +1181,24 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
             const uint vpage = is_sparse ? (vk / KV_PAGE) : ((fpu_i + vk) / KV_PAGE);
             const uint off = is_sparse ? (vk % KV_PAGE) : ((fpu_i + vk) % KV_PAGE);
             const uint pi = vpage - pg0;
-            const uint lp = (pi < npg) ? 0u : (is_sparse ? sel_sp[vpage] : vpage);
-            if (IS_KV4) {
+            const uint lp = is_sparse ? sel_sp[vpage] : vpage;
+            if (IS_KIVI) {
+                const uint p_abs = lp * KV_PAGE + off;
+                const uint kivi_tail_pos0 = va.pos0[sp_i] & ~31u;
+                if (p_abs >= kivi_tail_pos0) {
+                    const uint trow = p_abs - kivi_tail_pos0;
+                    const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 0u, g, trow);
+                    const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 1u, g, trow);
+                    ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
+                    vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                } else {
+                    const uint pid = (pi < npg) ? (uint) pgs[pi] : ptab[pg_index(lp, va.pt_wrap)];
+                    const uchar * kh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 0u, g, kivi_bits);
+                    const uchar * vh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 1u, g, kivi_bits);
+                    ks[kr][kl] = kivi_load_v4_half(kh, kivi_half_is_4b(0u, kivi_bits), off, kl);
+                    vs[kr][kl] = kivi_load_v4_half(vh, kivi_half_is_4b(1u, kivi_bits), off, kl);
+                }
+            } else if (IS_KV4) {
                 const ulong kb_off = (pi < npg) ? pgs[pi]
                     : ((((ulong) va.slot * (ulong) va.n_pages + (ulong) ptab[pg_index(lp, va.pt_wrap)]) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES);
                 const uchar * kb = KV4 + kb_off;
@@ -1220,13 +1284,19 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
 // Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV, 5=VerifyAttnMultiArgs, 8=ptab_all, 9=SEL.
 extern "C" __global__ void k_attn_verify_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                    void * __b6, void * __b7, void * __b8, void * __b9) {
-    k_attn_verify_gqa_multi_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
+    k_attn_verify_gqa_multi_impl<0>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
 }
 
 // Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KV4, 5=VerifyAttnMultiArgs, 8=ptab_all, 9=SEL.
 extern "C" __global__ void k_attn_verify_kv4_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                        void * __b6, void * __b7, void * __b8, void * __b9) {
-    k_attn_verify_gqa_multi_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
+    k_attn_verify_gqa_multi_impl<1>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
+}
+
+// Grid = (max_nsplit, NKV, n_spans), block = max_ntok * 32. Slot 1=PB, 2=A, 3=KIVI, 5=VerifyAttnMultiArgs, 8=ptab_all, 9=SEL.
+extern "C" __global__ void k_attn_verify_kivi_gqa_multi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                        void * __b6, void * __b7, void * __b8, void * __b9) {
+    k_attn_verify_gqa_multi_impl<2>((const uchar *) __b1, (float *) __b2, __b3, (const uint *) __b8, (const uint *) __b9, *(const VerifyAttnMultiArgs *) __b5);
 }
 
 // Grid = (NH, max_ntok, n_spans), block = 32. Slot 2=A, 5=VerifyAttnMultiArgs.
@@ -1258,7 +1328,7 @@ extern "C" __global__ void k_attn_verify_combine_multi(void * __b0, void * __b1,
         }
     }
     v4f out4 = O * (1.0f / L);
-    if (va.is_kv4) {
+    if (va.is_kv4 == 1u) {
         const uint g = H / 3u;
         const v4f sg4 = mk_v4f(
             kv4_rademacher_sign(va.slot, g, lane * 4u + 0u),
@@ -1297,10 +1367,13 @@ struct SharedAttnBArgs {
     float tau[8];
 };
 
-template <bool IS_KV4>
+template <int FMT>
 __device__ __forceinline__ void k_attn_paged_shared_b_impl(
     const uchar * PB, float * A, const void * KV_raw, const SharedPageDesc * DESCS, const SharedAttnBArgs & sa)
 {
+    constexpr bool IS_KV4 = (FMT == 1);
+    constexpr bool IS_KIVI = (FMT == 2);
+    const uint kivi_bits = IS_KIVI ? ((sa.is_kv4 >> 2) & 3u) : 0u;
     const AttnArgs & a = sa.a;
     __shared__ v4f ks[8][32];
     __shared__ v4f vs[8][32];
@@ -1389,7 +1462,12 @@ __device__ __forceinline__ void k_attn_paged_shared_b_impl(
                 const uint kr = idx >> 5;
                 const ushort kl = (ushort) (idx & 31u);
                 const uint off = off0 + kr;
-                if (IS_KV4) {
+                if (IS_KIVI) {
+                    const uchar * kh = kivi_half_cptr(KV4, sa.n_pages, pid, sa.slot, 0u, g, kivi_bits);
+                    const uchar * vh = kivi_half_cptr(KV4, sa.n_pages, pid, sa.slot, 1u, g, kivi_bits);
+                    ks[kr][kl] = kivi_load_v4_half(kh, kivi_half_is_4b(0u, kivi_bits), off, kl);
+                    vs[kr][kl] = kivi_load_v4_half(vh, kivi_half_is_4b(1u, kivi_bits), off, kl);
+                } else if (IS_KV4) {
                     const uchar * kb = KV4 + base_kv4;
                     const uchar * vb = kb + (ulong) (NKV * KV4_BLK_BYTES);
                     const float ksc = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
@@ -1456,19 +1534,27 @@ __device__ __forceinline__ void k_attn_paged_shared_b_impl(
 // Slot 1 = PB, 2 = A, 3 = KV, 5 = SharedAttnBArgs, 8 = SharedPageDesc[n_desc].
 extern "C" __global__ void k_attn_paged_shared_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                  void * __b6, void * __b7, void * __b8) {
-    k_attn_paged_shared_b_impl<false>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
-                                      *(const SharedAttnBArgs *) __b5);
+    k_attn_paged_shared_b_impl<0>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
+                                  *(const SharedAttnBArgs *) __b5);
 }
 
 // Grid = (shared_splits, NKV, 1), block = ntok * 32.
 // Slot 1 = PB, 2 = A, 3 = KV4, 5 = SharedAttnBArgs, 8 = SharedPageDesc[n_desc].
 extern "C" __global__ void k_attn_paged_kv4_shared_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                                      void * __b6, void * __b7, void * __b8) {
-    k_attn_paged_shared_b_impl<true>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
-                                     *(const SharedAttnBArgs *) __b5);
+    k_attn_paged_shared_b_impl<1>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
+                                  *(const SharedAttnBArgs *) __b5);
 }
 
-// Atomic-free split-K combine for shared + private splits of `k_attn_paged[_kv4]_shared_b`.
+// Grid = (shared_splits, NKV, 1), block = ntok * 32.
+// Slot 1 = PB, 2 = A, 3 = KIVI, 5 = SharedAttnBArgs, 8 = SharedPageDesc[n_desc].
+extern "C" __global__ void k_attn_paged_kivi_shared_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                      void * __b6, void * __b7, void * __b8) {
+    k_attn_paged_shared_b_impl<2>((const uchar *) __b1, (float *) __b2, __b3, (const SharedPageDesc *) __b8,
+                                  *(const SharedAttnBArgs *) __b5);
+}
+
+// Atomic-free split-K combine for shared + private splits of `k_attn_paged[_kv4|_kivi]_shared_b`.
 // Grid = (NH, ntok, 1), block = 32 (1 wave32 per (head, token), 4 dims/lane).
 // Slot 2 = A, 5 = SharedAttnBArgs.
 extern "C" __global__ void k_attn_shared_combine_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
@@ -1498,7 +1584,7 @@ extern "C" __global__ void k_attn_shared_combine_b(void * __b0, void * __b1, voi
         }
     }
     v4f out4 = O * (1.0f / L);
-    if (sa.is_kv4) {
+    if (sa.is_kv4 == 1u) {
         const uint g = H / 3u;
         const v4f sg4 = mk_v4f(
             kv4_rademacher_sign(sa.slot, g, lane * 4u + 0u),

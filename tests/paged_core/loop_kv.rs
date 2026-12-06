@@ -208,6 +208,25 @@ fn kv4_cached_bytes(eng: &Engine, n: usize) -> Vec<u8> {
         let (class, tbl, pos0) = if swa { (&p.swa, &p.seqs[0].swa, lo) } else { (&p.full, &p.seqs[0].full, 0) };
         let base_ptr = class.buf.contents().as_ptr() as *const u8;
         let is_kv4 = eng.slot_kv4(swa);
+        let is_kivi = eng.slot_kivi(swa);
+        if is_kivi {
+            let tail_pos0 = p.seqs[0].n_pos & !(KV_BLK - 1);
+            let pb = class.page_bytes;
+            let p0 = pos0 / KV_BLK;
+            let p1 = n / KV_BLK;
+            for pg_i in p0..p1 {
+                let pid = tbl.entries[tbl.index_of(pg_i)];
+                assert!(pid != u32::MAX, "page {pg_i} (swa={swa}) not mapped");
+                out.extend_from_slice(&class.buf.read_range::<u8>((i * class.n_pages + pid as usize) * pb, pb));
+            }
+            if n > tail_pos0 {
+                for which in 0..2 {
+                    let toff = class.tail_base() + inkling::kivi::tail_row_rel_off(class.n_slots, 0, i, which, 0, 0);
+                    out.extend_from_slice(&class.buf.read_range::<u8>(toff, (n - tail_pos0) * HD));
+                }
+            }
+            continue;
+        }
         for pos in pos0..n {
             let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
             assert!(pid != u32::MAX, "page {pos} (swa={swa}) not mapped");
@@ -345,6 +364,8 @@ fn run_kv4_role(case: &str, role: &str, mode: &str) {
     }
     let cs0 = eng.snapshot_stream_cs(0);
     eng.restore_stream_cs(1, &cs0);
+    eng.gpu_tail_copy(0, 0, 1);
+    eng.gpu_tail_copy(1, 0, 1);
     eng.sync_stream_tables(1);
     eng.set_tokens_on(0, n, &[42]);
     eng.set_tokens_on(1, n, &[99]);

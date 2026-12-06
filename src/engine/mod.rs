@@ -314,6 +314,14 @@ pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// all-48 WHT-KV4 (both full-attention and SWA slots use 4-bit Gaussian Lloyd-Max, `--kv4-all` / `INK_KV4_SWA=1`)
 pub static KV4_SWA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// all-48 Polarity-Flipped LS-KIVI-64 (`--kivi64` / `INK_KIVI64=1`: 32 KiB/page, SWA K3/V4 + Full K4/V3)
+pub static KIVI64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// all-48 LS-KIVI-72 (`--kivi72` / `INK_KIVI72=1`: 36 KiB/page, symmetric K4/V4)
+pub static KIVI72: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// SWA-only PF-KIVI-64 (`--swa-kivi64` / `INK_SWA_KIVI64=1`: SWA K3/V4, Full keeps its selected format)
+pub static SWA_KIVI64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// SWA-only LS-KIVI-72 (`--swa-kivi72` / `INK_SWA_KIVI72=1`: SWA K4/V4, Full keeps its selected format)
+pub static SWA_KIVI72: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// active sliding-window size in tokens (`--swa-window N` / `INK_SWA_WINDOW=N`, multiple of 32 in `128..=1024`)
 pub static SWA_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(EXT);
 
@@ -475,8 +483,14 @@ pub const KERNELS: &[&str] = &[
     "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
     "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
     "k_verify_kvprep_multi", "k_verify_postconv_multi",
-    "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_combine_multi",
-    "k_attn_paged_shared_b", "k_attn_paged_kv4_shared_b", "k_attn_shared_combine_b",
+    "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_kivi_gqa_multi", "k_attn_verify_combine_multi",
+    "k_attn_paged_shared_b", "k_attn_paged_kv4_shared_b", "k_attn_paged_kivi_shared_b", "k_attn_shared_combine_b",
+    "k_kivi_seal_tail", "k_kvprep_kivi_b", "k_kivi_seal_prefill", "k_packed_kvprep_kivi_b", "k_kivi_seal_packed", "k_kivi_tmp_to_tail",
+    "k_attn_b_kivi", "k_attn_b_kivi_16", "k_attn_b_kivi_packed", "k_attn_b_kivi_packed16",
+    "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
+    "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
+    "k_summarize_full_kivi", "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
+    "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
     "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
@@ -546,6 +560,31 @@ struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_w
 struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct FakeQuantArgs { n_pages: u32, slot: u32, pt_wrap: u32, pos0: u32, k_bits: u32, v_bits: u32, pad0: u32, pad1: u32 }
+// ---- Polarity-Flipped LS-KIVI-64 & LS-KIVI-72 arg structs (src/hip_kivi.hip)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviSealTailArgs { n_pages: u32, n_slots: u32, seq: u32, pt_wrap: u32, lp: u32, shift_rem: u32, kivi_bits: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviPrepArgs { pa: PagedPrepArgs, n_slots: u32, seq: u32, kivi_bits: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviSealPrefillArgs { p0: u32, t: u32, pg0: u32, n_seal: u32, n_pages: u32, n_slots: u32, slot: u32, seq: u32, pt_wrap: u32, kivi_bits: u32, pad0: u32, pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedKiviPrepArgs { pa: PackedKvPrepArgs, n_slots: u32, total_t: u32, kivi_bits: u32, seg_len_off: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviSealPackedArgs { n_desc: u32, desc_off: u32, total_t: u32, n_pages: u32, n_slots: u32, slot: u32, kivi_bits: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviTmpToTailArgs { t0_tmp: u32, n_rows: u32, total_t: u32, n_pages: u32, n_slots: u32, slot: u32, seq: u32, kivi_bits: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviBAttnArgs { pa: PagedBAttnArgs, n_slots: u32, seq: u32, tail_pos0: u32, kivi_bits: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PackedKiviBAttnArgs { pa: PackedBAttnArgs, n_slots: u32, kivi_bits: u32, tail_pos0_off: u32, pad0: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviAttnArgs { pa: PagedAttnArgs, n_slots: u32, seq: u32, tail_pos0: u32, kivi_bits: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviSparseAttnArgs { sa: SparseAttnArgs, n_slots: u32, seq: u32, tail_pos0: u32, kivi_bits: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviAttnBArgs { ba: PagedAttnBArgs, n_slots: u32, kivi_bits: u32, pad0: u32, pad1: u32 }
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct KiviTailCopyArgs { n_pages: u32, n_slots: u32, src_seq: u32, dst_seq: u32, kivi_bits: u32, pad0: u32, pad1: u32, pad2: u32 }
 /// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged[_kv4]_sparse_d`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
@@ -1400,7 +1439,11 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub kv4: bool, pub kv4_swa: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
+    pub kv8: bool, pub kv4: bool, pub kv4_swa: bool, pub full_fmt: crate::kivi::KvFmt, pub swa_fmt: crate::kivi::KvFmt, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
+    /// reusable fp16 chunk staging `[2][chunk][NKV][HD]` for lossless KIVI prefill sealing (2 MiB at chunk=512)
+    kivi_chunk_tmp: RefCell<Option<Buf>>,
+    /// active `tail_pos0` override during `--spec-loop` draft rounds crossing a 32-token page boundary
+    kivi_tail_pos0_override: Cell<Option<usize>>,
     /// dense sliding-window ring capacity: `EXT` (one window), or `EXT + chunk` when a loop pass reads
     /// a cache its owner already wrote in the same prefill chunk, so the owner's chunk cannot clobber
     /// the window the reader still needs (`INK_LOOP_KV=l02`, docs/loop-kv.md)
@@ -1532,8 +1575,12 @@ pub struct LoadOpts {
     pub kv8: bool,
     /// hybrid WHT-KV4 for the 8 full-attention slots while 40 SWA slots stay 8-bit (`--kv4`; implies paged + kv8)
     pub kv4: bool,
-    /// all-48 WHT-KV4: also quantize the SWA slots with WHT-128 4-bit Gaussian Lloyd-Max (`--kv4-all`; implies kv4 + kv8)
+    /// all-48 WHT-KV4: also quantize the SWA slots with WHT-128 4-bit Gaussian Lloyd-Max (`--kv4-all` / `INK_KV4_SWA=1`)
     pub kv4_swa: bool,
+    /// optional explicit full-attention KV format override (`Kivi64`, `Kivi72`, `Kv4`, `Kv8`, `Fp16`)
+    pub full_fmt: Option<crate::kivi::KvFmt>,
+    /// optional explicit SWA KV format override (`Kivi64`, `Kivi72`, `Kv4`, `Kv8`, `Fp16`)
+    pub swa_fmt: Option<crate::kivi::KvFmt>,
     /// optional sliding-window size override (`128..=1024`, multiple of 32; `None` = env/CLI/default 1024)
     pub swa_window: Option<usize>,
     /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
@@ -1553,6 +1600,8 @@ impl Default for LoadOpts {
             kv8: false,
             kv4: false,
             kv4_swa: false,
+            full_fmt: None,
+            swa_fmt: None,
             swa_window: None,
             sparse: crate::sparse::SparseCfg::default(),
             streams: 1,
@@ -1574,9 +1623,63 @@ fn env_sparse_cfg() -> crate::sparse::SparseCfg {
 
 impl Engine {
     #[inline]
-    pub fn slot_kv4(&self, swa: bool) -> bool { if swa { self.kv4_swa } else { self.kv4 } }
+    pub fn slot_fmt(&self, swa: bool) -> crate::kivi::KvFmt { if swa { self.swa_fmt } else { self.full_fmt } }
     #[inline]
-    pub fn kind_kv4(&self, kind: usize) -> bool { if kind == 0 { self.kv4_swa } else { self.kv4 } }
+    pub fn kind_fmt(&self, kind: usize) -> crate::kivi::KvFmt { if kind == 0 { self.swa_fmt } else { self.full_fmt } }
+    #[inline]
+    pub fn slot_kv4(&self, swa: bool) -> bool { self.slot_fmt(swa).is_kv4() }
+    #[inline]
+    pub fn kind_kv4(&self, kind: usize) -> bool { self.kind_fmt(kind).is_kv4() }
+    #[inline]
+    pub fn slot_kivi(&self, swa: bool) -> bool { self.slot_fmt(swa).is_kivi() }
+    #[inline]
+    pub fn kind_kivi(&self, kind: usize) -> bool { self.kind_fmt(kind).is_kivi() }
+    #[inline]
+    pub fn any_kivi(&self) -> bool { self.full_fmt.is_kivi() || self.swa_fmt.is_kivi() }
+    #[inline]
+    pub fn kivi_bits(&self, swa: bool) -> u32 { self.slot_fmt(swa).kivi_mode_bits(swa) }
+    #[inline]
+    pub fn kind_kivi_bits(&self, kind: usize) -> u32 { self.kind_fmt(kind).kivi_mode_bits(kind == 0) }
+    #[inline]
+    pub(super) fn kivi_tail_pos0(&self, pos: usize) -> u32 {
+        self.kivi_tail_pos0_override.get().unwrap_or(pos & !(crate::paged::KV_BLK - 1)) as u32
+    }
+    pub(super) fn ensure_kivi_chunk_tmp(&self, t: usize) {
+        let need = 2 * t.max(self.chunk) * NKV * HD * 2;
+        let mut slot = self.kivi_chunk_tmp.borrow_mut();
+        if slot.as_ref().map_or(true, |b| b.length() < need) {
+            if slot.is_some() { self.gpu.sync(); }
+            *slot = Some(self.gpu.buffer(need));
+        }
+    }
+    /// Seal completed logical page `lp` from stream `seq`'s KIVI active `kv8` tail staging into
+    /// packed PF-KIVI64 / LS-KIVI72 storage across all KIVI kinds (SWA and/or Full).
+    /// `shift_rem`: number of already-written rows in `[32 .. 32 + shift_rem)` to shift down to
+    /// `[0 .. shift_rem)` after sealing (0 for single/batched decode; `(pos0 + acc) % 32` for specdec).
+    pub(super) fn kivi_seal_tail_on(&self, e: &Enc, seq: usize, lp: usize, shift_rem: usize, parity: usize) {
+        if !self.any_kivi() { return; }
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return };
+        for (_kind, swa) in [(0usize, true), (1usize, false)] {
+            if !self.slot_kivi(swa) { continue; }
+            let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
+            let sa = KiviSealTailArgs {
+                n_pages: class.n_pages as u32,
+                n_slots: class.n_slots as u32,
+                seq: seq as u32,
+                pt_wrap: table.wrap,
+                lp: lp as u32,
+                shift_rem: shift_rem as u32,
+                kivi_bits: self.kivi_bits(swa),
+                pad0: 0,
+            };
+            e.buf(&class.buf, 0, 3);
+            e.buf(&p.tables[parity], table.off * 4, 8);
+            self.go(e, C_KVPREP, "k_kivi_seal_tail", &sa, (class.n_slots, NKV, 2), 128);
+            e.unbind(8);
+        }
+        e.buf(&self.kv_swa.borrow(), 0, 3);
+    }
     #[inline]
     pub fn swa_window(&self) -> usize { self.swa_win }
     #[inline]
@@ -1586,27 +1689,50 @@ impl Engine {
         let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, swa_window: None, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, sparse: env_sparse_cfg(), ..Default::default() })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, swa_window: None, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, sparse: env_sparse_cfg(), ..Default::default() })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, swa_window, sparse, streams, page_budget, extra_reserve_bytes } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, full_fmt: full_fmt_in, swa_fmt: swa_fmt_in, swa_window, sparse, streams, page_budget, extra_reserve_bytes } = o;
         let swa_win = validate_swa_window(
             swa_window
                 .or_else(|| std::env::var("INK_SWA_WINDOW").ok().and_then(|v| v.parse().ok()))
                 .unwrap_or_else(|| SWA_WINDOW.load(std::sync::atomic::Ordering::Relaxed))
         );
         let swa_keep = crate::paged::swa_keep_pages(swa_win);
-        let kv4_swa = kv4_swa_in || KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
-        let kv4 = kv4_in || kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        // Hybrid KV4: 8 full-attention slots use WHT-KV4 while SWA slots stay 8-bit (`--kv8`), or
-        // all-48 WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`) quantizes SWA slots to WHT-KV4 as well.
-        let kv8 = kv8_in || kv4;
+        let kv4_swa_flag = kv4_swa_in || KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
+        let kv4_flag = kv4_in || kv4_swa_flag || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        let kivi64_flag = KIVI64.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KIVI64");
+        let kivi72_flag = KIVI72.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KIVI72");
+        let swa_kivi64_flag = SWA_KIVI64.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_SWA_KIVI64");
+        let swa_kivi72_flag = SWA_KIVI72.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_SWA_KIVI72");
+
+        let base_kv8 = kv8_in || kv4_flag || KV8.load(std::sync::atomic::Ordering::Relaxed);
+        let full_fmt = full_fmt_in.unwrap_or_else(|| {
+            if kivi72_flag { crate::kivi::KvFmt::Kivi72 }
+            else if kivi64_flag { crate::kivi::KvFmt::Kivi64 }
+            else if kv4_flag { crate::kivi::KvFmt::Kv4 }
+            else if base_kv8 { crate::kivi::KvFmt::Kv8 }
+            else { crate::kivi::KvFmt::Fp16 }
+        });
+        let swa_fmt = swa_fmt_in.unwrap_or_else(|| {
+            if swa_kivi72_flag || kivi72_flag { crate::kivi::KvFmt::Kivi72 }
+            else if swa_kivi64_flag || kivi64_flag { crate::kivi::KvFmt::Kivi64 }
+            else if kv4_swa_flag { crate::kivi::KvFmt::Kv4 }
+            else if base_kv8 { crate::kivi::KvFmt::Kv8 }
+            else { crate::kivi::KvFmt::Fp16 }
+        });
+        let kv4 = full_fmt.is_kv4();
+        let kv4_swa = swa_fmt.is_kv4();
+        let any_kivi = full_fmt.is_kivi() || swa_fmt.is_kivi();
+        // Use the -DKV8 kernel .so whenever neither kind is fp16 (keeps BArena & kv_bak compact).
+        // When --swa-kivi64/72 is paired with fp16 Full, keep kv8=false so Full stays exact fp16!
+        let kv8 = base_kv8 || (full_fmt != crate::kivi::KvFmt::Fp16 && swa_fmt != crate::kivi::KvFmt::Fp16);
         let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
         assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
@@ -1630,19 +1756,42 @@ impl Engine {
         // must hold the window plus one unaligned slack page for decode, and a prefill chunk's own
         // pages beside it (paged::swa_pages). Both kinds write and read pages directly; there is no
         // dense ring in paged mode.
-        let paged_mode = page_budget.is_some() || kv4 || sparse.enabled() || env_flag("INK_PAGED_KV");
+        let paged_mode = page_budget.is_some() || kv4 || kv4_swa || any_kivi || sparse.enabled() || env_flag("INK_PAGED_KV");
         if paged_mode {
             assert_eq!(rope_dim, 0,
                 "INK_PAGED_KV needs a NoPE model: page rows are relocatable only if K/V carry no position");
             assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
-            let kv_tag = if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
+            let fmt_name = |f: crate::kivi::KvFmt| match f {
+                crate::kivi::KvFmt::Fp16 => "fp16",
+                crate::kivi::KvFmt::Kv8 => "kv8",
+                crate::kivi::KvFmt::Kv4 => "kv4",
+                crate::kivi::KvFmt::Kivi64 => "kivi64",
+                crate::kivi::KvFmt::Kivi72 => "kivi72",
+            };
+            let kv_tag = if full_fmt == swa_fmt {
+                match full_fmt {
+                    crate::kivi::KvFmt::Fp16 => String::new(),
+                    crate::kivi::KvFmt::Kv8 => " (kv8 pages)".into(),
+                    crate::kivi::KvFmt::Kv4 => " (all-48 kv4)".into(),
+                    crate::kivi::KvFmt::Kivi64 => " (all-48 pf-kivi64: 32 KiB/pg)".into(),
+                    crate::kivi::KvFmt::Kivi72 => " (all-48 ls-kivi72: 36 KiB/pg)".into(),
+                }
+            } else {
+                format!(" (hybrid {}-full + {}-swa)", fmt_name(full_fmt), fmt_name(swa_fmt))
+            };
             let win_tag = if swa_win != EXT { format!(" (swa={swa_win})") } else { String::new() };
             let sp_tag = if sparse.enabled() { format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages) } else { String::new() };
-            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{win_tag}{sp_tag}",
-                if page_budget.is_some() { "page-budgeted" } else if kv4_swa { "--kv4-all" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
-                streams);
+            let src_tag = if page_budget.is_some() { "page-budgeted" }
+                else if full_fmt == crate::kivi::KvFmt::Kivi64 && swa_fmt == crate::kivi::KvFmt::Kivi64 { "--kivi64" }
+                else if full_fmt == crate::kivi::KvFmt::Kivi72 && swa_fmt == crate::kivi::KvFmt::Kivi72 { "--kivi72" }
+                else if swa_fmt.is_kivi() { "--swa-kivi" }
+                else if kv4_swa { "--kv4-all" }
+                else if kv4 { "--kv4" }
+                else if sparse.enabled() { "--sparse-topk" }
+                else { "INK_PAGED_KV=1" };
+            eprintln!("[inkling] paged KV: {src_tag}, paged prefill and decode, {streams} sequence(s){kv_tag}{win_tag}{sp_tag}");
         }
         assert!(paged_mode || streams == 1,
             "the dense K/V rings are one sequence's; {streams} streams need INK_PAGED_KV=1");
@@ -1788,8 +1937,8 @@ impl Engine {
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
         // INK_LOOP_KV: a reader pass runs after its owner and must put the owner's row at `pos` back
-        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies (KV4 row = 68 B <= HD * kvb).
-        let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 });
+        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies (KV4=68 B, KIVI tail=128 B).
+        let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 }).max(if any_kivi { HD } else { 0 });
         let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * bak_row);
         let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * bak_row);
         let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
@@ -1841,7 +1990,7 @@ impl Engine {
         let pgd = if disk && paged_mode {
             assert_eq!(streams, 1, "--kv-disk is a single-stream K/V cache");
             let pages = max_ctx.div_ceil(crate::paged::KV_BLK);
-            let page_bytes = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb) };
+            let page_bytes = full_fmt.page_bytes();
             let per_half = crate::pgdisk::per_half(Engine::split_kps(max_ctx));
             Some(PgDiskState {
                 file: kv_file(), n_pages_max: pages, hold: crate::pgdisk::hold_pages(pages), page_bytes, n_slots: n_full,
@@ -1906,7 +2055,8 @@ impl Engine {
             qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kv4, kv4_swa, kvb, ba: Default::default(), chunk, swa_ring,
+            ar, kv8, kv4, kv4_swa, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,
+            kivi_chunk_tmp: RefCell::new(None), kivi_tail_pos0_override: Cell::new(None),
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None),
             page_sets,
             shared_read_buf: RefCell::new(None),
@@ -1933,8 +2083,11 @@ impl Engine {
         };
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
-            let swa_pb = if kv4_swa { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
-            let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
+            let swa_pb = swa_fmt.page_bytes();
+            let full_pb = full_fmt.page_bytes();
+            let tail_overhead = (if swa_fmt.is_kivi() { crate::kivi::tail_region_bytes(streams, n_swa) } else { 0 })
+                + (if full_fmt.is_kivi() { crate::kivi::tail_region_bytes(streams, n_full) } else { 0 });
+            let kivi_tmp_bytes = if any_kivi { 2 * chunk * NKV * HD * 2 } else { 0 };
             // A prefill keeps its chunk's own pages live beside the window, so each sequence's
             // sliding-window table length is `swa_pages_for(swa_win, chunk)`.
             let swa_tbl = crate::paged::swa_pages_for(swa_win, chunk);
@@ -1957,7 +2110,7 @@ impl Engine {
                 let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
                 let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
                 let xq_bytes = xq_moe.max(xq_dense).max(1 << 20);
-                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes;
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes + kivi_tmp_bytes;
                 let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
                     Some(mib) => {
@@ -1969,13 +2122,15 @@ impl Engine {
                     }
                     None => avail,
                 };
+                let page_budget_bytes = budget_bytes.saturating_sub(tail_overhead);
                 // every stream can hold its 33-page window at once; packed prefill adds at most
                 // one chunk of pages in total. Under-provisioning below this floor used to fail
                 // mid-prefill ("page pool too small"); fail at load instead.
                 let swa_min = swa_tbl.max(swa_keep * streams + chunk.div_ceil(crate::paged::KV_BLK));
                 let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
+                let compact_full = full_fmt.is_kv4() || full_fmt.is_kivi();
                 let (swa_max, swa_split) = crate::paged::dynamic_swa_plan_for(
-                    budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, swa_keep, pb.swa_split,
+                    page_budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, compact_full, swa_keep, pb.swa_split,
                 );
                 let full_max = (full_tbl * streams).max(full_min) * 2;
                 // the Quest summary is part of a full page's cost: charge it before sizing the pool
@@ -1983,29 +2138,32 @@ impl Engine {
                     n_full * NKV * crate::sparse::QUEST_SUM_BYTES
                 } else { 0 };
                 let (n_swa_pages, n_full_pages) = crate::paged::budget_pages_hybrid(
-                    budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_unit, swa_split,
+                    page_budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_unit, swa_split,
                 ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
-                let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
-                let full_mib = (n_full * n_full_pages * full_unit) as f64 / 1048576.0;
+                let swa_mib = (n_swa * n_swa_pages * swa_pb + if swa_fmt.is_kivi() { crate::kivi::tail_region_bytes(streams, n_swa) } else { 0 }) as f64 / 1048576.0;
+                let full_mib = (n_full * n_full_pages * full_unit + if full_fmt.is_kivi() { crate::kivi::tail_region_bytes(streams, n_full) } else { 0 }) as f64 / 1048576.0;
                 let win_tag = if swa_win != EXT { format!(", swa={swa_win}") } else { String::new() };
+                let fmt_tag = if full_fmt == crate::kivi::KvFmt::Kivi64 && swa_fmt == crate::kivi::KvFmt::Kivi64 { " (pf-kivi64)" }
+                    else if full_fmt == crate::kivi::KvFmt::Kivi72 && swa_fmt == crate::kivi::KvFmt::Kivi72 { " (ls-kivi72)" }
+                    else if any_kivi { " (hybrid kivi)" }
+                    else if kv4_swa { " (all-48 kv4)" }
+                    else if kv4 { " (hybrid kv4-full + kv8-swa)" }
+                    else if kv8 { " (kv8)" }
+                    else { "" };
                 eprintln!(
                     "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}{}",
-                    budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
-                    if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
-                    win_tag,
+                    budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams, fmt_tag, win_tag,
                 );
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid_all(
-                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4, kv4_swa,
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_with_fmts(
+                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, full_fmt, swa_fmt,
                 ).with_swa_keep(swa_keep));
             } else {
-                let full_unit = full_pb + if sparse.enabled() {
-                    n_full * NKV * crate::sparse::QUEST_SUM_BYTES
-                } else { 0 };
-                let pool = crate::paged::pool_bytes_hybrid(max_ctx, n_swa, n_full, streams, swa_tbl, swa_pb, full_unit);
+                let full_extra = if sparse.enabled() { n_full * NKV * crate::sparse::QUEST_SUM_BYTES } else { 0 };
+                let pool = crate::paged::pool_bytes_with_fmts(max_ctx, n_swa, n_full, streams, swa_tbl, swa_fmt, full_fmt, full_extra);
                 assert!(pool + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
                     pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid_all(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4, kv4_swa).with_swa_keep(swa_keep));
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_with_fmts(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, full_fmt, swa_fmt).with_swa_keep(swa_keep));
             }
             // The summary table is sized by the pool (resident) or by one context (disk tier).
             if sparse.enabled() {
@@ -2066,7 +2224,7 @@ impl Engine {
     /// Apply in-place fake-quantization on fp16 paged rows `[pos0 .. pos0 + ntok)` when
     /// `kv_qbits_probe[slot] != (0, 0)`. Used only by `inkling kv-atlas` quantization sweeps.
     pub(super) fn fakequant_paged(&self, e: &Enc, seq: usize, swa: bool, slot: usize, parity: usize, pos0: usize, ntok: usize) {
-        if !self.paged_mode || self.kv8 || self.kv4 { return; }
+        if !self.paged_mode || self.kv8 || self.kv4 || self.any_kivi() { return; }
         let (kb, vb) = self.kv_qbits_probe[slot];
         if kb == 0 && vb == 0 { return; }
         let (n_pages, slot_i) = self.paged_geometry(swa, slot);

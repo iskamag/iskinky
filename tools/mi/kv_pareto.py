@@ -56,6 +56,8 @@ KV_MODES: dict[str, tuple[str, int, int, float, bool]] = {
     "kv8":  ("--kv8",     128, 128, 0.0108, True),
     "kv4":        ("--kv4",              128,  68, 0.0089, True),   # Lloyd-Max WHT-128 full + KV8 SWA
     "all48_kv4":  ("--kv4-all",           68,  68, 0.0144, True),   # Lloyd-Max WHT-128 on all 48 slots (full + SWA)
+    "kivi72":     ("--kivi72",            72,  72, 0.0090, True),   # LS-KIVI-72 all-48 (K4/V4, 36 KiB/page, 0 WHT)
+    "kivi64":     ("--kivi64",            64,  64, 0.0094, True),   # PF-KIVI-64 all-48 (SWA K3/V4, Full K4/V3, 32 KiB/page, 64B CL)
     # Atlas research modes (--include-atlas):
     "full4_swa3": ("--kv4-swa3 [atlas]",  52,  68, 0.0142, False),  # 4-bit full + 3-bit SWA (worst=0.082)
     "all48_kv3":  ("--kv3-all [atlas]",   52,  52, 0.0277, False),
@@ -80,6 +82,8 @@ SWA_PROFILES: dict[str, tuple[int, float, bool]] = {
 JOINT_KLD_TABLE: dict[tuple[str, str, str], float] = {
     # Key Pareto points from 1-load `INK_ATLAS_MODE=joint inkling kv-atlas`
     ("per_loop", "w1024", "kv4"):        0.0089,
+    ("per_loop", "w1024", "kivi72"):     0.0090,
+    ("per_loop", "w1024", "kivi64"):     0.0094,
     ("per_loop", "w1024", "all48_kv4"):  0.0144,
     ("per_loop", "w1024", "full4_swa3"): 0.0142,
     ("per_loop", "w1024", "all48_kv3"):  0.0277,
@@ -185,6 +189,17 @@ def load_atlas_overrides(atlas_dir: Path | None) -> None:
         for w, key in [(512, "grp:all_swa(40):W512"), (256, "grp:all_swa(40):W256"), (128, "grp:all_swa(40):W128")]:
             if key in sm:
                 SWA_PROFILES[f"w{w}"] = (w, float(sm[key]), True)
+    kivi_path = atlas_dir / "kv_atlas_kivi_final.json"
+    if kivi_path.is_file():
+        km = {r["label"]: r["kld_ref_ours"] for r in json.loads(kivi_path.read_text()).get("results", [])}
+        if "PF-KIVI64_fp8m" in km:
+            cli, sb, fb, _, sh = KV_MODES["kivi64"]
+            KV_MODES["kivi64"] = (cli, sb, fb, float(km["PF-KIVI64_fp8m"]), sh)
+            JOINT_KLD_TABLE[("per_loop", "w1024", "kivi64")] = float(km["PF-KIVI64_fp8m"])
+        if "KIVI72_all" in km:
+            cli, sb, fb, _, sh = KV_MODES["kivi72"]
+            KV_MODES["kivi72"] = (cli, sb, fb, float(km["KIVI72_all"]), sh)
+            JOINT_KLD_TABLE[("per_loop", "w1024", "kivi72")] = float(km["KIVI72_all"])
     j_path = atlas_dir / "kv_atlas_joint.json"
     if j_path.is_file():
         q_alias = {

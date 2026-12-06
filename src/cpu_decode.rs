@@ -131,6 +131,8 @@ pub struct CpuModel {
     pub kv8: bool,
     pub kv4: bool,
     pub kv4_swa: bool,
+    pub full_fmt: crate::kivi::KvFmt,
+    pub swa_fmt: crate::kivi::KvFmt,
     pub swa_win: usize,
     pub swa_page_bytes: usize,
     pub full_page_bytes: usize,
@@ -379,6 +381,8 @@ impl CpuModel {
             kv8: eng.kv8,
             kv4: eng.kv4,
             kv4_swa: eng.kv4_swa,
+            full_fmt: eng.full_fmt,
+            swa_fmt: eng.swa_fmt,
             swa_win: eng.swa_win,
             swa_page_bytes,
             full_page_bytes,
@@ -527,6 +531,8 @@ pub struct CpuStreamState {
     pub kv8: bool,
     pub kv4: bool,
     pub kv4_swa: bool,
+    pub full_fmt: crate::kivi::KvFmt,
+    pub swa_fmt: crate::kivi::KvFmt,
     pub swa_win: usize,
     pub n_swa: usize,
     pub n_full: usize,
@@ -538,6 +544,10 @@ pub struct CpuStreamState {
     pub swa_pages: HashMap<usize, Vec<u8>>,
     /// Live full-attention pages: logical page index -> `[n_full * full_page_bytes]` raw bytes
     pub full_pages: HashMap<usize, Vec<u8>>,
+    /// Active unsealed KIVI SWA tail (`n_swa * KIVI_TAIL_SLOT_BYTES`), empty if SWA is not KIVI.
+    pub swa_tail: Vec<u8>,
+    /// Active unsealed KIVI full tail (`n_full * KIVI_TAIL_SLOT_BYTES`), empty if full is not KIVI.
+    pub full_tail: Vec<u8>,
 }
 
 impl CpuStreamState {
@@ -551,6 +561,8 @@ impl CpuStreamState {
             kv8: m.kv8,
             kv4: m.kv4,
             kv4_swa: m.kv4_swa,
+            full_fmt: m.full_fmt,
+            swa_fmt: m.swa_fmt,
             swa_win: m.swa_win,
             n_swa: m.n_swa,
             n_full: m.n_full,
@@ -559,6 +571,8 @@ impl CpuStreamState {
             cs: vec![0.0; N_SLOT * NCH * 3],
             swa_pages: HashMap::new(),
             full_pages: HashMap::new(),
+            swa_tail: if m.swa_fmt.is_kivi() { vec![0u8; m.n_swa * crate::kivi::KIVI_TAIL_SLOT_BYTES] } else { Vec::new() },
+            full_tail: if m.full_fmt.is_kivi() { vec![0u8; m.n_full * crate::kivi::KIVI_TAIL_SLOT_BYTES] } else { Vec::new() },
         }
     }
 
@@ -1131,7 +1145,9 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
     let st = &mut *c.state;
     let l = &m.layers[c.layer_idx];
     let (is_swa, slot_i) = m.slot_kind[c.slot];
-    let use_kv4 = if is_swa { m.kv4_swa } else { m.kv4 };
+    let fmt = if is_swa { m.swa_fmt } else { m.full_fmt };
+    let use_kv4 = fmt.is_kv4();
+    let use_kivi = fmt.is_kivi();
     let pos = c.pos;
     let tau = c.tau;
 
@@ -1249,6 +1265,20 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
         }
         kv4_unpack_128_avx2(k_words.as_ptr(), k_sc, k_cur.as_mut_ptr());
         kv4_unpack_128_avx2(v_words.as_ptr(), v_sc, v_cur.as_mut_ptr());
+    } else if use_kivi {
+        let mut kq = [0u8; HD];
+        let mut vq = [0u8; HD];
+        f32_to_row(&k_now, 1, &mut kq);
+        f32_to_row(&v_now, 1, &mut vq);
+        if c.write_kv {
+            let tail = if is_swa { &mut st.swa_tail } else { &mut st.full_tail };
+            let k_off = (slot_i * 2 * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES + cur_off * HD;
+            let v_off = (slot_i * 2 * NKV + NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES + cur_off * HD;
+            tail[k_off..k_off + HD].copy_from_slice(&kq);
+            tail[v_off..v_off + HD].copy_from_slice(&vq);
+        }
+        row_to_f32(&kq, 1, &mut k_cur);
+        row_to_f32(&vq, 1, &mut v_cur);
     } else if m.kv8 {
         let mut kq = [0u8; HD];
         let mut vq = [0u8; HD];
@@ -1336,6 +1366,24 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
                     let vsc = *(vp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
                     kv4_unpack_128_avx2(kp.add(off * 64) as *const u32, ksc, k_tmp.as_mut_ptr());
                     kv4_unpack_128_avx2(vp.add(off * 64) as *const u32, vsc, v_tmp.as_mut_ptr());
+                } else if use_kivi {
+                    if page == cur_page {
+                        let tail = if is_swa { &st.swa_tail } else { &st.full_tail };
+                        let k_off = (slot_i * 2 * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES + off * HD;
+                        let v_off = (slot_i * 2 * NKV + NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES + off * HD;
+                        row_to_f32(&tail[k_off..k_off + HD], 1, &mut k_tmp);
+                        row_to_f32(&tail[v_off..v_off + HD], 1, &mut v_tmp);
+                    } else {
+                        let hb = fmt.head_bytes();
+                        let k_4b = fmt.k_is_4b(is_swa);
+                        let v_4b = fmt.v_is_4b(is_swa);
+                        let k_len = if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES };
+                        let v_len = if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES };
+                        let base = slot_i * pb + g * hb;
+                        let v_sub = crate::kivi::half_sub_off(1, k_4b);
+                        crate::kivi::unpack_row(&pbuf[base..base + k_len], k_4b, off, &mut k_tmp);
+                        crate::kivi::unpack_row(&pbuf[base + v_sub..base + v_sub + v_len], v_4b, off, &mut v_tmp);
+                    }
                 } else if m.kv8 {
                     let k_off = slot_i * pb + (g * KV_BLK + off) * HD;
                     let v_off = slot_i * pb + ((NKV + g) * KV_BLK + off) * HD;
@@ -2108,6 +2156,43 @@ impl CpuDecoder {
         for ip in LOOP_END..N_PHYS {
             self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None, &mut next);
             std::mem::swap(&mut cur, &mut next);
+        }
+        // Seal KIVI tail into the completed 32-token page at page boundaries (exact match to GPU `k_kivi_seal_tail`).
+        if (pos + 1) % KV_BLK == 0 {
+            let seal_pg = pos / KV_BLK;
+            for is_swa in [true, false] {
+                let fmt = if is_swa { self.model.swa_fmt } else { self.model.full_fmt };
+                if !fmt.is_kivi() { continue; }
+                let n_slots = if is_swa { state.n_swa } else { state.n_full };
+                let pb = fmt.page_bytes();
+                let hb = fmt.head_bytes();
+                let k_4b = fmt.k_is_4b(is_swa);
+                let v_4b = fmt.v_is_4b(is_swa);
+                let half_len = [
+                    if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                    if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                ];
+                let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+                let (tail, pbuf) = if is_swa {
+                    (&state.swa_tail, state.swa_pages.get_mut(&seal_pg).expect("missing cpu swa page to seal"))
+                } else {
+                    (&state.full_tail, state.full_pages.get_mut(&seal_pg).expect("missing cpu full page to seal"))
+                };
+                let mut mat = [[0.0f32; HD]; KV_BLK];
+                for s in 0..n_slots {
+                    for which in 0..2usize {
+                        let is_4b = if which == 0 { k_4b } else { v_4b };
+                        for g in 0..NKV {
+                            let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                            for r in 0..KV_BLK {
+                                row_to_f32(&tail[tbase + r * HD..tbase + (r + 1) * HD], 1, &mut mat[r]);
+                            }
+                            let hoff = s * pb + g * hb + half_sub[which];
+                            crate::kivi::pack_half_block(&mat, is_4b, &mut pbuf[hoff..hoff + half_len[which]]);
+                        }
+                    }
+                }
+            }
         }
 
         Self::output_mix_into(&self.model, &cur, &blocks, &mut self.fout_buf);

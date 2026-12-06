@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::{Engine, PrefillOpts, EXT, HD, NKV};
-use crate::paged::{page_bytes, INVALID, KV_BLK};
+use crate::paged::{INVALID, KV_BLK};
 
 /// Default cap on relocated spans (Context Language Models, arXiv:2609.37725 §4.3).
 pub const DEFAULT_MAX_SPANS: usize = 6;
@@ -438,8 +438,8 @@ pub fn plan_full_reloc(plan: &ScrPlan) -> FullRelocPlan {
 
 /// Apply `FullRelocPlan` in-place to stream `seq`'s full-attention page table & pool.
 /// Returns `true` if GPU `k_page_reloc_rows` was used for row copies.
-fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: usize) -> bool {
-    let pb = if eng.kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(eng.kvb) };
+fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, old_n_pos: usize, new_len: usize) -> bool {
+    let pb = eng.kind_page_bytes(1);
     let (_, n_full_slots) = eng.paged_slot_counts();
     let new_n_pages = reloc.new_n_pages;
 
@@ -509,7 +509,8 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: 
             }
         }
         if !reloc.row_copies.is_empty() {
-            eng.gpu_reloc_paged_rows(1, &old_entries, &new_entries, 0, 0, &reloc.row_copies);
+            let dst_tail = Some((seq, 0, (new_len % KV_BLK != 0).then_some(new_len / KV_BLK)));
+            eng.gpu_reloc_paged_rows_ex(1, &old_entries, &new_entries, 0, 0, &reloc.row_copies, Some((seq, old_n_pos)), dst_tail);
             used_gpu_reloc = true;
         } else {
             used_gpu_reloc = false;
@@ -533,8 +534,10 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: 
         }
     } else {
         // Tight-pool fallback: stage only the source pages of row_copies on host, release old pids,
-        // allocate destination pids, and pack raw fp16/kv8 rows without OOMing.
+        // allocate destination pids, and pack raw fp16/kv8/kv4/kivi rows without OOMing.
         used_gpu_reloc = false;
+        let orig_src_tail = (eng.kind_kivi(1) && old_n_pos % KV_BLK != 0)
+            .then(|| eng.read_tail_stream_raw(1, seq));
         let mut staged: HashMap<u32, Vec<u8>> = HashMap::with_capacity(rc_old_pids.len());
         {
             let pg = eng.paged.borrow();
@@ -574,9 +577,79 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: 
             p.seqs[seq].last_page[1] = if new_n_pages == 0 { -1 } else { new_n_pages as i64 - 1 };
             p.seqs[seq].n_pos = new_len;
         }
-        // Pack rows per destination page on host and write H2D (supports fp16, --kv8, and --kv4)
+        // Pack rows per destination page on host and write H2D (supports fp16, --kv8, --kv4, and KIVI)
         let mut dst_pages: HashMap<usize, Vec<u8>> = HashMap::new();
-        if eng.kv4 {
+        let mut kivi_dst_tail: Option<Vec<u8>> = None;
+        if eng.kind_kivi(1) {
+            let fmt = eng.full_fmt;
+            let hb = fmt.head_bytes();
+            let k_4b = fmt.k_is_4b(false);
+            let v_4b = fmt.v_is_4b(false);
+            let half_len = [
+                if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+            ];
+            let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+            let src_tail_pos0 = (old_n_pos % KV_BLK != 0).then_some(old_n_pos & !(KV_BLK - 1));
+            let write_tail_pg = (new_len % KV_BLK != 0).then_some(new_len / KV_BLK);
+            let mut per_dpg: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = std::collections::BTreeMap::new();
+            for rc in &reloc.row_copies {
+                for i in 0..rc.len {
+                    let sp = rc.old_pos + i;
+                    let dp = rc.new_pos + i;
+                    per_dpg.entry(dp / KV_BLK).or_default().push((dp % KV_BLK, sp));
+                }
+            }
+            for (dpg, rows) in per_dpg {
+                let mut dst_blk = vec![0u8; n_full_slots * pb];
+                let is_tail_pg = write_tail_pg == Some(dpg);
+                if is_tail_pg && kivi_dst_tail.is_none() {
+                    kivi_dst_tail = Some(vec![0u8; n_full_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES]);
+                }
+                for s in 0..n_full_slots {
+                    for which in 0..2usize {
+                        let is_4b = if which == 0 { k_4b } else { v_4b };
+                        for g in 0..NKV {
+                            let mut mat = [[0.0f32; HD]; KV_BLK];
+                            let mut written = [false; KV_BLK];
+                            let mut first_w: Option<usize> = None;
+                            for &(doff, sp) in &rows {
+                                if let Some(t0) = src_tail_pos0.filter(|&t0| sp >= t0) {
+                                    let st = orig_src_tail.as_ref().unwrap();
+                                    let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                                    let srow = sp - t0;
+                                    crate::kvrec::row_to_f32(&st[tbase + srow * HD..tbase + (srow + 1) * HD], 1, &mut mat[doff]);
+                                } else {
+                                    let spid = old_entries[sp / KV_BLK];
+                                    let src_blk = &staged[&spid];
+                                    let hoff = s * pb + g * hb + half_sub[which];
+                                    crate::kivi::unpack_row(&src_blk[hoff..hoff + half_len[which]], is_4b, sp % KV_BLK, &mut mat[doff]);
+                                }
+                                written[doff] = true;
+                                if first_w.is_none() { first_w = Some(doff); }
+                            }
+                            if let Some(fw) = first_w {
+                                let fill = mat[fw];
+                                for r in 0..KV_BLK { if !written[r] { mat[r] = fill; } }
+                            }
+                            let dhoff = s * pb + g * hb + half_sub[which];
+                            crate::kivi::pack_half_block(&mat, is_4b, &mut dst_blk[dhoff..dhoff + half_len[which]]);
+                            if is_tail_pg {
+                                if let Some(ref mut dt) = kivi_dst_tail {
+                                    let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                                    for r in 0..KV_BLK {
+                                        if written[r] {
+                                            crate::kvrec::f32_to_row(&mat[r], 1, &mut dt[tbase + r * HD..tbase + (r + 1) * HD]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                dst_pages.insert(dpg, dst_blk);
+            }
+        } else if eng.kv4 {
             const KV4_BLK_BYTES: usize = crate::kv4::KV4_BLK_BYTES;
             const KV4_WORDS_B: usize = crate::kv4::KV4_BLK_WORDS_BYTES;
             for rc in &reloc.row_copies {
@@ -633,6 +706,9 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, new_len: 
                     p.full.buf.write_range((s * pool_cap + dpid as usize) * pb, &blk[s * pb..(s + 1) * pb]);
                 }
             }
+        }
+        if let Some(dt) = kivi_dst_tail {
+            eng.write_tail_stream_raw(1, seq, &dt);
         }
     }
 
@@ -756,8 +832,11 @@ pub fn apply_scr_plan(
         None
     };
 
+    let saved_swa_tail = (pinned_tail_swa.is_some() && eng.kind_kivi(0) && old_toks.len() % KV_BLK != 0)
+        .then(|| eng.read_tail_stream_raw(0, seq));
+
     // 1. Relocate all reused full-attention pages/rows
-    let used_gpu_reloc = execute_full_reloc(eng, seq, &reloc, new_len);
+    let used_gpu_reloc = execute_full_reloc(eng, seq, &reloc, old_toks.len(), new_len);
 
     // 2. Write new token IDs to device token buffer
     eng.set_tokens_on(seq, 0, new_toks);
@@ -844,12 +923,111 @@ pub fn apply_scr_plan(
             }
         }
         let min_kpos = swa_valid_from.unwrap_or(c0);
+        // For KIVI full slots, preserve untouched leading/trailing rows when a mid-context Compute span
+        // starts or ends inside an existing page, and preserve the final partial page tail across mid edits.
+        let kivi_full = eng.kind_kivi(1);
+        let mut saved_full_tail = (kivi_full && c1 < new_len && new_len % KV_BLK != 0)
+            .then(|| eng.read_tail_stream_raw(1, seq));
+        let kivi_hi_saved: Option<(usize, usize, Vec<u8>)> = if kivi_full && c1 < new_len && c1 % KV_BLK != 0 {
+            let pg_hi = (c1 - 1) / KV_BLK;
+            let hi_end = ((pg_hi + 1) * KV_BLK).min(new_len) - pg_hi * KV_BLK;
+            if pg_hi < new_len / KV_BLK {
+                let pid = eng.paged.borrow().as_ref().unwrap().seqs[seq].full.entry(pg_hi);
+                Some((pg_hi, hi_end, eng.read_page_all_slots_raw(1, pid)))
+            } else {
+                Some((pg_hi, hi_end, Vec::new()))
+            }
+        } else {
+            None
+        };
+        if kivi_full && c0 % KV_BLK != 0 {
+            let pg_lo = c0 / KV_BLK;
+            if pg_lo < new_len / KV_BLK {
+                let pid = eng.paged.borrow().as_ref().unwrap().seqs[seq].full.entry(pg_lo);
+                let raw = eng.read_page_all_slots_raw(1, pid);
+                let (_, n_full_slots) = eng.paged_slot_counts();
+                let fmt = eng.full_fmt;
+                let pb = fmt.page_bytes();
+                let hb = fmt.head_bytes();
+                let k_4b = fmt.k_is_4b(false);
+                let v_4b = fmt.v_is_4b(false);
+                let half_len = [
+                    if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                    if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                ];
+                let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+                let mut tbuf = vec![0u8; n_full_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES];
+                let mut frow = [0.0f32; HD];
+                for s in 0..n_full_slots {
+                    for which in 0..2usize {
+                        let is_4b = if which == 0 { k_4b } else { v_4b };
+                        for g in 0..NKV {
+                            let hoff = s * pb + g * hb + half_sub[which];
+                            let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                            for r in 0..(c0 % KV_BLK) {
+                                crate::kivi::unpack_row(&raw[hoff..hoff + half_len[which]], is_4b, r, &mut frow);
+                                crate::kvrec::f32_to_row(&frow, 1, &mut tbuf[tbase + r * HD..tbase + (r + 1) * HD]);
+                            }
+                        }
+                    }
+                }
+                eng.write_tail_stream_raw(1, seq, &tbuf);
+            }
+        }
         run_range(
             c0,
             c1,
             PrefillOpts { skip_full_kv_write: false, skip_swa_kv_write: false, swa_min_kpos: min_kpos },
             is_final_end,
         );
+        if let Some((pg_hi, hi_end, old_page_raw)) = kivi_hi_saved {
+            let new_tail = eng.read_tail_stream_raw(1, seq);
+            let (_, n_full_slots) = eng.paged_slot_counts();
+            let fmt = eng.full_fmt;
+            let pb = fmt.page_bytes();
+            let hb = fmt.head_bytes();
+            let k_4b = fmt.k_is_4b(false);
+            let v_4b = fmt.v_is_4b(false);
+            let half_len = [
+                if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+                if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+            ];
+            let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+            let split_r = c1 % KV_BLK;
+            if pg_hi < new_len / KV_BLK {
+                let mut merged = vec![0u8; n_full_slots * pb];
+                let mut mat = [[0.0f32; HD]; KV_BLK];
+                for s in 0..n_full_slots {
+                    for which in 0..2usize {
+                        let is_4b = if which == 0 { k_4b } else { v_4b };
+                        for g in 0..NKV {
+                            let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                            let hoff = s * pb + g * hb + half_sub[which];
+                            for r in 0..split_r {
+                                crate::kvrec::row_to_f32(&new_tail[tbase + r * HD..tbase + (r + 1) * HD], 1, &mut mat[r]);
+                            }
+                            for r in split_r..KV_BLK {
+                                crate::kivi::unpack_row(&old_page_raw[hoff..hoff + half_len[which]], is_4b, r, &mut mat[r]);
+                            }
+                            crate::kivi::pack_half_block(&mat, is_4b, &mut merged[hoff..hoff + half_len[which]]);
+                        }
+                    }
+                }
+                let pid = eng.paged.borrow().as_ref().unwrap().seqs[seq].full.entry(pg_hi);
+                eng.write_page_all_slots_raw(1, pid, &merged);
+            } else if let Some(ref mut st) = saved_full_tail {
+                for s in 0..n_full_slots {
+                    for wg in 0..(2 * NKV) {
+                        let tbase = (s * 2 * NKV + wg) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                        let nbytes = split_r.min(hi_end) * HD;
+                        st[tbase..tbase + nbytes].copy_from_slice(&new_tail[tbase..tbase + nbytes]);
+                    }
+                }
+            }
+        }
+        if let Some(st) = saved_full_tail {
+            eng.write_tail_stream_raw(1, seq, &st);
+        }
         swa_valid_to = c1;
         if is_final_end {
             logits_computed = true;
@@ -876,6 +1054,9 @@ pub fn apply_scr_plan(
                 p.seqs[seq].last_page[0] = max_pg;
             }
             eng.sync_paged_tables(seq);
+            if let Some(st) = saved_swa_tail {
+                eng.write_tail_stream_raw(0, seq, &st);
+            }
             eng.zero_cs_stream(seq);
             let seam_start = new_len.saturating_sub(cfg.repair_w.max(3) + 3).max(tail_kpos0);
             run_range(

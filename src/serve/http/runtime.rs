@@ -34,9 +34,10 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         let pg = eng.paged.borrow();
         pg.as_ref().map(|p| p.full.n_pages * KV_BLK).unwrap_or(eng.max_ctx)
     };
+    let kv_fmt = eng.kv_format().label();
     eprintln!(
-        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv8={}, kv4={}, kv4_swa={}, swa_window={}, loop_cd={}, prefill_fast={}, prefix_sharing={}, chunk_reuse={}, swa_replay={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
-        cfg.model_id, cfg.max_batch, eng.max_ctx, eng.kv8, eng.kv4, eng.kv4_swa, eng.swa_window(), eng.loop_cd.get(), eng.prefill_fast(),
+        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv_fmt={}, kv8={}, kv4={}, kv4_swa={}, swa_window={}, loop_cd={}, prefill_fast={}, prefix_sharing={}, chunk_reuse={}, swa_replay={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
+        cfg.model_id, cfg.max_batch, eng.max_ctx, kv_fmt, eng.kv8, eng.kv4, eng.kv4_swa, eng.swa_window(), eng.loop_cd.get(), eng.prefill_fast(),
         cfg.prefix_sharing, cfg.chunk_reuse, cfg.chunk_swa_replay, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
     );
 
@@ -54,6 +55,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             kv8: eng.kv8,
             kv4: eng.kv4,
             kv4_swa: eng.kv4_swa,
+            kv_fmt,
             swa_window: eng.swa_window(),
             loop_cd: eng.loop_cd.get(),
         }),

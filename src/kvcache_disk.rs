@@ -24,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::engine::{Engine, PrefillOpts, EXT, NCH, N_SLOT};
-use crate::paged::{page_bytes, KV_BLK};
+use crate::paged::KV_BLK;
 use crate::pgdisk::{
     advise_dontneed, align_up, align_up_u64, open_persistent_read, open_persistent_write,
     AlignedBuf, DISK_ALIGN,
@@ -39,6 +39,10 @@ pub const FLAG_KV8: u32 = 1 << 2;
 pub const FLAG_HAS_LOGITS: u32 = 1 << 3;
 pub const FLAG_KV4: u32 = 1 << 4;
 pub const FLAG_KV4_SWA: u32 = 1 << 5;
+pub const FLAG_KIVI64: u32 = 1 << 6;
+pub const FLAG_KIVI72: u32 = 1 << 7;
+pub const FLAG_KIVI64_SWA: u32 = 1 << 8;
+pub const FLAG_KIVI72_SWA: u32 = 1 << 9;
 
 /// FNV-1a 64-bit hash for token sequence and model-geometry fingerprinting.
 pub fn fnv64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
@@ -117,13 +121,17 @@ pub struct DiskCacheHeader {
 /// The blob's format as far as its header records it; one predicate ([`crate::engine::KvFormat::check`])
 /// decides compatibility for the whole cache and for each chunk.
 fn disk_blob_format(hdr: &DiskCacheHeader) -> crate::engine::KvFormat {
+    let full_fmt = hdr.full_fmt();
+    let swa_fmt = hdr.swa_fmt();
     crate::engine::KvFormat {
         kvb: hdr.kvb as usize,
         kv4: hdr.is_kv4(),
+        full_fmt,
+        swa_fmt,
         n_full_slots: hdr.n_full_slots as usize,
         n_swa_slots: if hdr.has_swa() { hdr.n_swa_slots as usize } else { 0 },
         full_page_bytes: hdr.page_bytes as usize,
-        swa_page_bytes: if hdr.is_kv4_swa() { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(hdr.kvb as usize) },
+        swa_page_bytes: if hdr.has_swa() { swa_fmt.page_bytes() } else { 0 },
         cs_bytes: if hdr.has_cs() { crate::engine::CS_SEQ * 4 } else { 0 },
         fingerprint: hdr.model_fp,
     }
@@ -136,6 +144,20 @@ impl DiskCacheHeader {
     pub fn is_kv4(&self) -> bool { (self.flags & FLAG_KV4) != 0 }
     pub fn is_kv4_swa(&self) -> bool { (self.flags & FLAG_KV4_SWA) != 0 }
     pub fn has_logits(&self) -> bool { (self.flags & FLAG_HAS_LOGITS) != 0 }
+    pub fn full_fmt(&self) -> crate::kivi::KvFmt {
+        if (self.flags & FLAG_KIVI64) != 0 { crate::kivi::KvFmt::Kivi64 }
+        else if (self.flags & FLAG_KIVI72) != 0 { crate::kivi::KvFmt::Kivi72 }
+        else if self.is_kv4() { crate::kivi::KvFmt::Kv4 }
+        else if self.kvb == 1 { crate::kivi::KvFmt::Kv8 }
+        else { crate::kivi::KvFmt::Fp16 }
+    }
+    pub fn swa_fmt(&self) -> crate::kivi::KvFmt {
+        if (self.flags & FLAG_KIVI64_SWA) != 0 { crate::kivi::KvFmt::Kivi64 }
+        else if (self.flags & FLAG_KIVI72_SWA) != 0 { crate::kivi::KvFmt::Kivi72 }
+        else if self.is_kv4_swa() { crate::kivi::KvFmt::Kv4 }
+        else if self.kvb == 1 { crate::kivi::KvFmt::Kv8 }
+        else { crate::kivi::KvFmt::Fp16 }
+    }
 
     /// Compute 4096-byte aligned section offsets for a given cache geometry.
     #[allow(clippy::too_many_arguments)]
@@ -175,15 +197,50 @@ impl DiskCacheHeader {
         model_fp: u64,
         toks_hash: u64,
     ) -> DiskCacheHeader {
-        let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
-        let swa_pb = if kv4_swa { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
+        let base = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
+        let full_fmt = if kv4 { crate::kivi::KvFmt::Kv4 } else { base };
+        let swa_fmt = if kv4_swa { crate::kivi::KvFmt::Kv4 } else { base };
+        Self::build_with_fmts(
+            n_tokens, kvb, full_fmt, swa_fmt, n_full_slots, n_swa_slots, n_swa_pages,
+            save_cs, n_vocab, rope_dim, next_token, model_fp, toks_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_fmts(
+        n_tokens: usize,
+        kvb: usize,
+        full_fmt: crate::kivi::KvFmt,
+        swa_fmt: crate::kivi::KvFmt,
+        n_full_slots: usize,
+        n_swa_slots: usize,
+        n_swa_pages: usize,
+        save_cs: bool,
+        n_vocab: usize,
+        rope_dim: u32,
+        next_token: u32,
+        model_fp: u64,
+        toks_hash: u64,
+    ) -> DiskCacheHeader {
+        let full_pb = full_fmt.page_bytes();
+        let swa_pb = swa_fmt.page_bytes();
         let n_full_pages = n_tokens.div_ceil(KV_BLK);
         let mut flags = 0u32;
         if save_cs { flags |= FLAG_HAS_CS; }
         if n_swa_pages > 0 { flags |= FLAG_HAS_SWA; }
         if kvb == 1 { flags |= FLAG_KV8; }
-        if kv4 { flags |= FLAG_KV4; }
-        if kv4_swa { flags |= FLAG_KV4_SWA; }
+        match full_fmt {
+            crate::kivi::KvFmt::Kv4 => flags |= FLAG_KV4,
+            crate::kivi::KvFmt::Kivi64 => flags |= FLAG_KIVI64,
+            crate::kivi::KvFmt::Kivi72 => flags |= FLAG_KIVI72,
+            _ => {}
+        }
+        match swa_fmt {
+            crate::kivi::KvFmt::Kv4 => flags |= FLAG_KV4_SWA,
+            crate::kivi::KvFmt::Kivi64 => flags |= FLAG_KIVI64_SWA,
+            crate::kivi::KvFmt::Kivi72 => flags |= FLAG_KIVI72_SWA,
+            _ => {}
+        }
 
         let a = DISK_ALIGN as u64;
         let mut cur = a; // 4096-byte header block
@@ -548,11 +605,11 @@ pub fn save_stream(
         Vec::new()
     };
 
-    let hdr = DiskCacheHeader::build_with_swa_kv4(
+    let hdr = DiskCacheHeader::build_with_fmts(
         n_tokens,
         eng.kvb,
-        eng.kv4,
-        eng.kv4_swa,
+        eng.full_fmt,
+        eng.swa_fmt,
         n_full_slots,
         n_swa_slots,
         swa_live.len(),
@@ -577,12 +634,19 @@ pub fn save_stream(
     }
     write_aligned_section(&file, hdr.toks_off, &tok_bytes)?;
 
-    // 3. Full-attention pages: [slot][page][full_pb] — raw fp16, kv8, or WHT-KV4 bytes.
+    // 3. Full-attention pages: [slot][page][full_pb] — raw fp16, kv8, WHT-KV4, or KIVI bytes.
+    //    For KIVI with an unaligned partial final page, pack the active kv8 tail into the final page block.
+    let kivi_full_tail = (eng.full_fmt.is_kivi() && n_tokens % KV_BLK != 0)
+        .then(|| pack_kivi_tail_to_pages(eng.full_fmt, false, n_full_slots, n_tokens % KV_BLK, &eng.read_tail_stream_raw(1, seq)));
     if full_pb % DISK_ALIGN == 0 {
         let mut page_ab = AlignedBuf::zeroed(full_pb);
         for s in 0..n_full_slots {
             for page in 0..n_full_pages {
-                eng.read_full_page_raw(seq, s, page, &mut page_ab.as_mut_slice()[..full_pb]);
+                if let Some(ref packed) = kivi_full_tail.as_ref().filter(|_| page + 1 == n_full_pages) {
+                    page_ab.as_mut_slice()[..full_pb].copy_from_slice(&packed[s * full_pb..(s + 1) * full_pb]);
+                } else {
+                    eng.read_full_page_raw(seq, s, page, &mut page_ab.as_mut_slice()[..full_pb]);
+                }
                 let off = hdr.full_off + ((s * n_full_pages + page) * full_pb) as u64;
                 file.write_all_at(&page_ab.as_slice()[..full_pb], off)?;
             }
@@ -592,7 +656,11 @@ pub fn save_stream(
         for s in 0..n_full_slots {
             for page in 0..n_full_pages {
                 let dst = (s * n_full_pages + page) * full_pb;
-                eng.read_full_page_raw(seq, s, page, &mut full_raw[dst..dst + full_pb]);
+                if let Some(ref packed) = kivi_full_tail.as_ref().filter(|_| page + 1 == n_full_pages) {
+                    full_raw[dst..dst + full_pb].copy_from_slice(&packed[s * full_pb..(s + 1) * full_pb]);
+                } else {
+                    eng.read_full_page_raw(seq, s, page, &mut full_raw[dst..dst + full_pb]);
+                }
             }
         }
         write_aligned_section(&file, hdr.full_off, &full_raw)?;
@@ -612,14 +680,21 @@ pub fn save_stream(
             meta.extend_from_slice(&lpg.to_le_bytes());
         }
         write_aligned_section(&file, hdr.swa_meta_off, &meta)?;
+        let kivi_swa_tail = (eng.swa_fmt.is_kivi() && n_tokens % KV_BLK != 0)
+            .then(|| pack_kivi_tail_to_pages(eng.swa_fmt, true, n_swa_slots, n_tokens % KV_BLK, &eng.read_tail_stream_raw(0, seq)));
+        let tail_lpg = ((n_tokens - 1) / KV_BLK) as i64;
         let mut page_ab = AlignedBuf::zeroed(swa_pb);
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
         let n_swa_pool = p.swa.n_pages;
         for s in 0..n_swa_slots {
-            for (idx, &(_, pid)) in swa_live.iter().enumerate() {
-                let raw = p.swa.buf.read_range::<u8>((s * n_swa_pool + pid as usize) * swa_pb, swa_pb);
-                page_ab.as_mut_slice()[..swa_pb].copy_from_slice(&raw);
+            for (idx, &(lpg, pid)) in swa_live.iter().enumerate() {
+                if let Some(ref packed) = kivi_swa_tail.as_ref().filter(|_| lpg == tail_lpg) {
+                    page_ab.as_mut_slice()[..swa_pb].copy_from_slice(&packed[s * swa_pb..(s + 1) * swa_pb]);
+                } else {
+                    let raw = p.swa.buf.read_range::<u8>((s * n_swa_pool + pid as usize) * swa_pb, swa_pb);
+                    page_ab.as_mut_slice()[..swa_pb].copy_from_slice(&raw);
+                }
                 let off = hdr.swa_off + ((s * swa_live.len() + idx) * swa_pb) as u64;
                 file.write_all_at(&page_ab.as_slice()[..swa_pb], off)?;
             }
@@ -752,6 +827,12 @@ pub fn load_stream(
         }
     }
     // Publish full-attention page table entries to both device parities
+    if eng.full_fmt.is_kivi() && n_tokens % KV_BLK != 0 {
+        let last_pid = *full_pids.last().unwrap();
+        let last_raw = eng.read_page_all_slots_raw(1, last_pid);
+        let tail = unpack_kivi_pages_to_tail(eng.full_fmt, false, n_full_slots, n_tokens % KV_BLK, &last_raw);
+        eng.write_tail_stream_raw(1, seq, &tail);
+    }
     eng.sync_paged_tables(seq);
 
     let replay = if opts.skip_replay { None } else { bounded_replay_range(n_tokens, opts.swa_replay, hdr.has_swa()) };
@@ -797,6 +878,14 @@ pub fn load_stream(
                     file.read_exact_at(&mut page_ab.as_mut_slice()[..swa_pb], off)?;
                     p.swa.buf.write_range((s * stride + pid as usize) * swa_pb, &page_ab.as_slice()[..swa_pb]);
                 }
+            }
+        }
+        if eng.swa_fmt.is_kivi() && n_tokens % KV_BLK != 0 {
+            let tail_lpg = ((n_tokens - 1) / KV_BLK) as i64;
+            if let Some(pos_i) = logical_pages.iter().position(|&l| l == tail_lpg) {
+                let last_raw = eng.read_page_all_slots_raw(0, swa_pids[pos_i]);
+                let tail = unpack_kivi_pages_to_tail(eng.swa_fmt, true, n_swa_slots, n_tokens % KV_BLK, &last_raw);
+                eng.write_tail_stream_raw(0, seq, &tail);
             }
         }
         pasted_swa_pages = n_swa_saved;
@@ -931,11 +1020,11 @@ impl DiskChunkStore {
         let start_page = start_pos / KV_BLK;
         let pb = eng.kind_page_bytes(1);
         let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
-        let hdr = DiskCacheHeader::build_with_swa_kv4(
+        let hdr = DiskCacheHeader::build_with_fmts(
             n_tokens,
             eng.kvb,
-            eng.kv4,
-            eng.kv4_swa,
+            eng.full_fmt,
+            eng.swa_fmt,
             n_full_slots,
             n_swa_slots,
             0,
@@ -1151,6 +1240,70 @@ impl DiskChunkStore {
             first_token,
         }))
     }
+}
+
+/// Pack a stream's active partial KIVI kv8 tail (`n_rows` in `1..32`) into a sealed KIVI page block
+/// `[n_slots * page_bytes]` so unaligned `.inkd` caches keep the exact 4096 B `O_DIRECT` file layout.
+fn pack_kivi_tail_to_pages(fmt: crate::kivi::KvFmt, is_swa: bool, n_slots: usize, n_rows: usize, tail: &[u8]) -> Vec<u8> {
+    use crate::engine::{HD, NKV};
+    let pb = fmt.page_bytes();
+    let hb = fmt.head_bytes();
+    let k_4b = fmt.k_is_4b(is_swa);
+    let v_4b = fmt.v_is_4b(is_swa);
+    let half_len = [
+        if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+        if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+    ];
+    let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+    let mut out = vec![0u8; n_slots * pb];
+    let mut mat = [[0.0f32; HD]; KV_BLK];
+    for s in 0..n_slots {
+        for which in 0..2usize {
+            let is_4b = if which == 0 { k_4b } else { v_4b };
+            for g in 0..NKV {
+                let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                for r in 0..n_rows {
+                    crate::kvrec::row_to_f32(&tail[tbase + r * HD..tbase + (r + 1) * HD], 1, &mut mat[r]);
+                }
+                let fill = mat[0];
+                for r in n_rows..KV_BLK { mat[r] = fill; }
+                let hoff = s * pb + g * hb + half_sub[which];
+                crate::kivi::pack_half_block(&mat, is_4b, &mut out[hoff..hoff + half_len[which]]);
+            }
+        }
+    }
+    out
+}
+
+/// Unpack the first `n_rows` (`1..32`) of a sealed KIVI page block `[n_slots * page_bytes]` into
+/// a stream's active kv8 tail buffer (`n_slots * KIVI_TAIL_SLOT_BYTES`).
+fn unpack_kivi_pages_to_tail(fmt: crate::kivi::KvFmt, is_swa: bool, n_slots: usize, n_rows: usize, page_raw: &[u8]) -> Vec<u8> {
+    use crate::engine::{HD, NKV};
+    let pb = fmt.page_bytes();
+    let hb = fmt.head_bytes();
+    let k_4b = fmt.k_is_4b(is_swa);
+    let v_4b = fmt.v_is_4b(is_swa);
+    let half_len = [
+        if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+        if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+    ];
+    let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+    let mut tail = vec![0u8; n_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES];
+    let mut frow = [0.0f32; HD];
+    for s in 0..n_slots {
+        for which in 0..2usize {
+            let is_4b = if which == 0 { k_4b } else { v_4b };
+            for g in 0..NKV {
+                let hoff = s * pb + g * hb + half_sub[which];
+                let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                for r in 0..n_rows {
+                    crate::kivi::unpack_row(&page_raw[hoff..hoff + half_len[which]], is_4b, r, &mut frow);
+                    crate::kvrec::f32_to_row(&frow, 1, &mut tail[tbase + r * HD..tbase + (r + 1) * HD]);
+                }
+            }
+        }
+    }
+    tail
 }
 
 #[cfg(test)]

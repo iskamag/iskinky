@@ -288,15 +288,22 @@ impl Engine {
                 }
             }
         }
-        if commits.iter().any(|&(_, _, _, acc, ntok)| acc < ntok) {
+        let any_rollback = commits.iter().any(|&(_, _, _, acc, ntok)| acc < ntok);
+        let any_kivi_seal = self.any_kivi() && commits.iter().any(|&(_, pos, _, acc, _)| {
+            (pos + acc) / crate::paged::KV_BLK > pos / crate::paged::KV_BLK
+        });
+        if any_rollback || any_kivi_seal {
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
             self.bind(&e);
-            for &(seq, _pos, slice0, acc, ntok) in commits {
+            for &(seq, pos, slice0, acc, ntok) in commits {
                 if acc < ntok {
                     self.paged_write_dirty(&e, seq, 0);
                     self.paged_write_dirty(&e, seq, 1);
                     self.spec_cs_restore(&e, seq, acc, slice0);
+                }
+                if self.any_kivi() && (pos + acc) / crate::paged::KV_BLK > pos / crate::paged::KV_BLK {
+                    self.kivi_seal_tail_on(&e, seq, pos / crate::paged::KV_BLK, (pos + acc) % crate::paged::KV_BLK, 0);
                 }
             }
             e.end();
@@ -385,6 +392,12 @@ impl Engine {
 
         let mut cb_fused = if greedy { Some(self.gpu.cmd()) } else { None };
         let mut cx_fused = cb_fused.as_ref().map(|cb| Cx { e: Enc::new(cb), cb: None });
+
+        // Under KIVI, pin `tail_pos0` to `pos0 & !31` for the whole draft+verify round so cross-page
+        // draft blocks keep all `<= 8` tokens inside the 40-row `tail_buf` until `commit_spec_loop_on` seals!
+        let prev_kivi_tp0 = self.kivi_tail_pos0_override.replace(
+            self.any_kivi().then_some(pos0 & !(crate::paged::KV_BLK - 1))
+        );
 
         // 0. Snapshot all 48 slots' CS at pos0 and prepare paged KV tables for [pos0 .. pos0 + ntok).
         {
@@ -698,6 +711,7 @@ impl Engine {
             cb.commit();
             cb.waitUntilCompleted();
         }
+        self.kivi_tail_pos0_override.set(prev_kivi_tp0);
         let target_am = self.read_compact_tokens(ntok);
         (drafts, draft_dists, target_am)
     }
@@ -714,34 +728,40 @@ impl Engine {
         if self.has_think_only_qualia() {
             self.sync_qualia_think_on(seq, pos + acc);
         }
-        if acc < ntok {
+        let kivi_seal = self.any_kivi() && (pos + acc) / crate::paged::KV_BLK > pos / crate::paged::KV_BLK;
+        if acc < ntok || kivi_seal {
             let cb = self.gpu.cmd();
             let e = Enc::new(&cb);
             self.bind(&e);
-            self.paged_write_dirty(&e, seq, 0);
-            self.paged_write_dirty(&e, seq, 1);
-            let a = SpecCsRestoreArgs {
-                cs_base: self.cs_off(seq, 0),
-                acc: acc as u32,
-                n_total: (N_SLOT * NCH) as u32,
-                slice0: 0,
-            };
-            {
-                let sp = self.spec.borrow();
-                let s = sp.as_ref().unwrap();
-                e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
-                e.buf(&s.hist, 0, 9);
+            if acc < ntok {
+                self.paged_write_dirty(&e, seq, 0);
+                self.paged_write_dirty(&e, seq, 1);
+                let a = SpecCsRestoreArgs {
+                    cs_base: self.cs_off(seq, 0),
+                    acc: acc as u32,
+                    n_total: (N_SLOT * NCH) as u32,
+                    slice0: 0,
+                };
+                {
+                    let sp = self.spec.borrow();
+                    let s = sp.as_ref().unwrap();
+                    e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
+                    e.buf(&s.hist, 0, 9);
+                }
+                self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
+                e.unbind(8);
+                e.unbind(9);
+                // Overwrite kept prefix CS (`slots 0..6` for L2t, `0..18` for L02/L0) from exact snapshot `acc - 1`
+                let slots_keep = if mode == crate::specdec::SpecLoopMode::L2t { LOOP_START } else { LOOP_END };
+                let cs_l0_stride = (slots_keep * NCH * 3) as u32;
+                {
+                    let sp = self.spec.borrow();
+                    let cs_l0 = sp.as_ref().unwrap().cs_l0.as_ref().unwrap();
+                    self.copy_f32(&e, cs_l0, ((acc - 1) as u32) * cs_l0_stride, &self.cs, self.cs_off(seq, 0), cs_l0_stride);
+                }
             }
-            self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
-            e.unbind(8);
-            e.unbind(9);
-            // Overwrite kept prefix CS (`slots 0..6` for L2t, `0..18` for L02/L0) from exact snapshot `acc - 1`
-            let slots_keep = if mode == crate::specdec::SpecLoopMode::L2t { LOOP_START } else { LOOP_END };
-            let cs_l0_stride = (slots_keep * NCH * 3) as u32;
-            {
-                let sp = self.spec.borrow();
-                let cs_l0 = sp.as_ref().unwrap().cs_l0.as_ref().unwrap();
-                self.copy_f32(&e, cs_l0, ((acc - 1) as u32) * cs_l0_stride, &self.cs, self.cs_off(seq, 0), cs_l0_stride);
+            if kivi_seal {
+                self.kivi_seal_tail_on(&e, seq, pos / crate::paged::KV_BLK, (pos + acc) % crate::paged::KV_BLK, 0);
             }
             e.end();
             cb.commit();
@@ -856,6 +876,10 @@ impl Engine {
         let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass, ip) < pass;
         let kind = if l.swa { 0 } else { 1 };
         let use_kv4 = self.slot_kv4(l.swa);
+        let use_kivi = self.slot_kivi(l.swa);
+        let kivi_bits = self.kivi_bits(l.swa);
+        let n_slots_k = if l.swa { self.kv_n_swa as u32 } else { self.kv_n_full as u32 };
+        let is_kv4_enc = if use_kivi { 2u32 | (kivi_bits << 2) | (n_slots_k << 4) } else { use_kv4 as u32 };
         let slot_i = self.slot_kind[slot].1 as u32;
         let base = AttnArgs {
             cs_off: (slot * NCH * 3) as u32,
@@ -873,14 +897,14 @@ impl Engine {
             let tbl = if l.swa { &p.seqs[spans[0].seq].swa } else { &p.seqs[spans[0].seq].full };
             (n as u32, tbl.wrap, b, s)
         };
-        let local_row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+        let local_row_bytes = if use_kivi { HD as u32 } else if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
         let mut vkpm = VerifyKvPrepMultiArgs {
             n_spans: spans.len() as u32, tstride: d.stride as u32,
             n_pages, slot: slot_i, pt_wrap, pt_base, pt_stride,
             k_off: ar.k, v_off: ar.v, kconv_w: l.k_conv, vconv_w: l.v_conv,
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
             vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
-            is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32,
+            is_kv4: is_kv4_enc, save_hist: save_hist as u32, hist_slot: slot as u32,
             is_local: late_reader as u32, row_bytes: local_row_bytes,
             ..Default::default()
         };
@@ -918,7 +942,7 @@ impl Engine {
             let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
-                tstride: d.stride as u32, pt_base, pt_stride, is_kv4: use_kv4 as u32,
+                tstride: d.stride as u32, pt_base, pt_stride, is_kv4: is_kv4_enc,
                 sel_stride: stride as u32, ..Default::default()
             };
             let mut max_nsplit = 1usize;
@@ -980,7 +1004,9 @@ impl Engine {
                     e.buf(&d.buf, 0, 9);
                 }
             }
-            let gqa_k = if use_kv4 { "k_attn_verify_kv4_gqa_multi" } else { "k_attn_verify_gqa_multi" };
+            let gqa_k = if use_kivi { "k_attn_verify_kivi_gqa_multi" }
+                        else if use_kv4 { "k_attn_verify_kv4_gqa_multi" }
+                        else { "k_attn_verify_gqa_multi" };
             self.go(e, C_ATTN, gqa_k, &vam, (max_nsplit, NKV, spans.len()), max_ntok * 32);
             e.unbind(8);
             e.unbind(9);
@@ -1018,7 +1044,11 @@ impl Engine {
                             (n_set as usize * crate::paged::KV_BLK, pps * crate::paged::KV_BLK, (n_set as usize).div_ceil(pps))
                         }
                         None => {
-                            let nkeys = pos + 1 - first_pos;
+                            let nkeys = if use_kivi {
+                                (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1))
+                            } else {
+                                pos + 1 - first_pos
+                            };
                             let kps = Self::split_kps(nkeys);
                             (nkeys, kps, nkeys.div_ceil(kps))
                         }
@@ -1040,17 +1070,31 @@ impl Engine {
                     e.buf(&p.tables[1], 0, 9);
                 }
                 if set.is_some() { e.buf(self.page_sets.as_ref().unwrap(), 0, 10); }
-                let attn_k = match (late_reader, use_kv4, set.is_some()) {
-                    (false, false, false) => "k_attn_paged_b",
-                    (false, false, true)  => "k_attn_paged_listed_b",
-                    (false, true,  false) => "k_attn_paged_kv4_b",
-                    (false, true,  true)  => "k_attn_paged_kv4_listed_b",
-                    (true,  false, false) => "k_loopkv_attn_b",
-                    (true,  false, true)  => "k_loopkv_attn_listed_b",
-                    (true,  true,  false) => "k_loopkv_attn_kv4_b",
-                    (true,  true,  true)  => "k_loopkv_attn_kv4_listed_b",
-                };
-                self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
+                if use_kivi {
+                    let kb = KiviAttnBArgs {
+                        ba, n_slots: n_slots_k, kivi_bits,
+                        pad0: ((sp.pos0 & !(crate::paged::KV_BLK - 1)) + 1) as u32, pad1: 0,
+                    };
+                    let attn_k = match (late_reader, set.is_some()) {
+                        (false, false) => "k_attn_paged_kivi_b",
+                        (false, true)  => "k_attn_paged_kivi_listed_b",
+                        (true,  false) => "k_loopkv_attn_kivi_b",
+                        (true,  true)  => "k_loopkv_attn_kivi_listed_b",
+                    };
+                    self.go(e, C_ATTN, attn_k, &kb, (maxsplit, NKV, sp.ntok), 128);
+                } else {
+                    let attn_k = match (late_reader, use_kv4, set.is_some()) {
+                        (false, false, false) => "k_attn_paged_b",
+                        (false, false, true)  => "k_attn_paged_listed_b",
+                        (false, true,  false) => "k_attn_paged_kv4_b",
+                        (false, true,  true)  => "k_attn_paged_kv4_listed_b",
+                        (true,  false, false) => "k_loopkv_attn_b",
+                        (true,  false, true)  => "k_loopkv_attn_listed_b",
+                        (true,  true,  false) => "k_loopkv_attn_kv4_b",
+                        (true,  true,  true)  => "k_loopkv_attn_kv4_listed_b",
+                    };
+                    self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
+                }
                 if late_reader { e.buf(&self.toks, 0, 6); }
                 e.unbind(8);
                 e.unbind(9);

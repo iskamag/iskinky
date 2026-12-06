@@ -1,8 +1,9 @@
 # Paged KV foundation -- design
 
 Status: Phase 0 + 1 + 2 + 3a + 3a' merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode),
-with fp16, `--kv8`, or hybrid `--kv4` (WHT-KV4 full-attention + KV8 SWA) pages, Quest `--sparse-topk`
-paged sparse attention (with cold-page disk skipping), and `--kv-disk`. The dense sliding-window
+with fp16, `--kv8`, hybrid `--kv4` (WHT-KV4 full-attention + KV8 SWA), `--kv4-all`, Polarity-Flipped
+LS-KIVI-64 (`--kivi64`, `--swa-kivi64`), and LS-KIVI-72 (`--kivi72`, `--swa-kivi72`) pages, Quest
+`--sparse-topk` paged sparse attention (with cold-page disk skipping), and `--kv-disk`. The dense sliding-window
 prefill ring is gone. The readers that take a page set (the prefill tile and the single decode) are in
 [docs/shared-kv.md](shared-kv.md) §4.1.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
@@ -67,9 +68,19 @@ kv_swa : [40 slots][swa_cap_pages][2][NKV][32][HD] * elem
 kv_full: [ 8 slots][full_cap_pages][2][NKV][32][HD] * elem
 ```
 
-Per-page bytes are 128 KiB per slot in fp16 and 64 KiB with `--kv8` (a page id spans every slot of
-its kind, so its block is 2.5 MiB / 512 KiB for the 40 sliding-window and 8 full-attention slots).
-The conv seam is 3.66 MiB per sequence. All page arithmetic is 64-bit.
+Per-page bytes per slot (`KV_BLK = 32` tokens, `NKV = 8` KV heads, `HD = 128`):
+
+- `fp16`: 128 KiB/page/slot (256 B/row)
+- `--kv8`: 64 KiB/page/slot (128 B/row)
+- `--kv4` / `--kv4-all` (WHT-KV4): 34 KiB/page/slot (68 B/row: 64 B packed 4-bit + 4 B scale per row)
+- `--kivi64` / `--swa-kivi64` (PF-KIVI-64): **32 KiB/page/slot** (4096 B = 64 cache lines per head, **64 B/row avg**):
+  - **Polarity-flipped per kind:** SWA slots pack **K3/V4** (`1792 B K + 2304 B V = 4096 B`), while Full-attention slots pack **K4/V3** (`2304 B K + 1792 B V = 4096 B`), matching the opposite K/V sensitivity asymmetry of NoPE full attention vs relative-bias-anchored SWA.
+  - Each 32-token half starts with a 256 B channel-wise FP8 header (`z[128]` E3M4 + `rng[128]` UFP8), followed by 3-bit bit-planed (`2b lo + 1b hi`, 1536 B) or 4-bit nibble-packed (2048 B) integers across the 32 tokens.
+  - Because `32 KiB` is exact `4096 B` (`O_DIRECT`) and `64 B` cache-line aligned, there is no WHT-128 rotation, no per-token scale, and Quest min/max summaries read the K FP8 header directly with zero token scan.
+- `--kivi72` / `--swa-kivi72` (LS-KIVI-72): **36 KiB/page/slot** (4608 B = 72 cache lines per head, **72 B/row**): symmetric **K4/V4** (`2304 B + 2304 B`) using the same page-wise FP8 header and pure-integer decode path.
+- **Active KIVI tail buffer:** each KIVI pool appends an active tail region (`[n_seqs][n_slots][2][NKV][40][128]` int8 kv8 rows) holding the current unsealed partial page (`0..31`) plus up to 8 speculative verify tokens (`32..39`). Completed 32-token pages seal on the GPU (`k_kivi_seal_tail` / `k_kivi_seal_prefill` / `k_kivi_seal_packed`); active tails travel across forks, snapshots, CPU offload, `.ikv`, `.inkd`, and SCR.
+
+A page id spans every slot of its kind atomically. The conv seam is 3.66 MiB per sequence. All page arithmetic is 64-bit.
 
 Page table per sequence: `full_pt: u32[ceil(max_ctx/32)]`, `swa_pt: u32[33]`. Double-buffer the
 tables for the two decode steps in flight; never upload a table an in-flight kernel can read.

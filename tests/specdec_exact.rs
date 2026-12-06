@@ -134,8 +134,8 @@ fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
         eng.loop_cd.set(DEFAULT_LOOP_CD);
         let diff = r.iter().zip(&s).filter(|(a, b)| a != b).count();
         eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (cd=0 strict): argmax differs in {diff}/{} | rollback_vs_clean_diff={rb:e} | vs_step_diff={vs:e}", r.len());
-        let cd0_lim = if eng.loop_kv.has_early_reader() { 1 } else { 0 };
-        assert!(diff <= cd0_lim, "{mode} (cd=0): verify argmax differs from decode in {diff}/{}: {r:?} vs {s:?}", r.len());
+        let cd0_lim = if eng.loop_kv.has_early_reader() || eng.any_kivi() { 1 } else { 0 };
+        assert!(diff <= cd0_lim && vs < 0.35, "{mode} (cd=0): verify argmax differs from decode in {diff}/{} (vs_step_diff={vs:e}): {r:?} vs {s:?}", r.len());
         assert_eq!(rb, 0.0, "{mode} (cd=0): rejected drafts left a trace after rollback: {rb:e}");
     }
 
@@ -353,6 +353,7 @@ fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
     // 1. Exact token-for-token lossless contract (`loop_cd = 0`, no packed contrast-tail approx)
     let saved_cd = eng.loop_cd.get();
     eng.loop_cd.set(0.0);
+    let _strict_kivi = eng.any_kivi().then(StrictParity::on);
     let mut s_ref = Session::new(eng, tk);
     let f_ref = s_ref.prefill(&toks);
     let mut g_ref = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
@@ -391,6 +392,7 @@ fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
     }
 
     // 2. Smoke-check default `--loop-cd 0.35` path under `L2t` (packed contrast tail runs & commits cleanly)
+    drop(_strict_kivi);
     eng.loop_cd.set(saved_cd);
     let mut s_cd = Session::new(eng, tk);
     let f_cd = s_cd.prefill(&toks);

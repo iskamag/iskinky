@@ -492,18 +492,54 @@ impl Engine {
         };
         if self.paged_mode {
             let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
-            let wrap = {
+            let (wrap, n_slots) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("paged prefill without a pool");
-                if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
+                if l.swa { (p.seqs[seq].swa.wrap, p.swa.n_slots as u32) } else { (p.seqs[seq].full.wrap, p.full.n_slots as u32) }
             };
             let mut flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
             if loc { flags |= 2; }
             let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
-            let kname = if self.slot_kv4(l.swa) { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
-            self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
-            if !loc && flags == 0 {
-                self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
+            if self.slot_kivi(l.swa) {
+                let kivi_bits = self.kivi_bits(l.swa);
+                self.ensure_kivi_chunk_tmp(t);
+                {
+                    let tmp = self.kivi_chunk_tmp.borrow();
+                    e.buf(tmp.as_ref().unwrap(), 0, 6);
+                }
+                let kp = KiviPrepArgs { pa, n_slots, seq: seq as u32, kivi_bits, pad0: 0 };
+                self.go(e, C_KVPREP, "k_kvprep_kivi_b", &kp, (t, NKV, 1), 128);
+                if !loc && flags == 0 {
+                    let pg0 = p0 / crate::paged::KV_BLK;
+                    let pg1 = (p0 + t) / crate::paged::KV_BLK;
+                    if pg1 > pg0 {
+                        let sp = KiviSealPrefillArgs {
+                            p0: p0 as u32, t: tt, pg0: pg0 as u32, n_seal: (pg1 - pg0) as u32,
+                            n_pages, n_slots, slot: slot_i, seq: seq as u32,
+                            pt_wrap: wrap, kivi_bits,
+                            pad0: if l.swa { opts.swa_min_kpos as u32 } else { 0 },
+                            pad1: 0,
+                        };
+                        self.go(e, C_KVPREP, "k_kivi_seal_prefill", &sp, (pg1 - pg0, NKV, 2), 128);
+                    }
+                    let last_pg = (p0 + t - 1) / crate::paged::KV_BLK;
+                    if (p0 % crate::paged::KV_BLK) != 0 && last_pg > pg0 {
+                        let tail_p0 = last_pg * crate::paged::KV_BLK;
+                        let n_rows = (p0 + t) - tail_p0;
+                        let ta = KiviTmpToTailArgs {
+                            t0_tmp: (tail_p0 - p0) as u32, n_rows: n_rows as u32, total_t: tt,
+                            n_pages, n_slots, slot: slot_i, seq: seq as u32, kivi_bits,
+                        };
+                        self.go(e, C_KVPREP, "k_kivi_tmp_to_tail", &ta, (n_rows, NKV, 2), 128);
+                    }
+                }
+                e.buf(&self.toks, 0, 6);
+            } else {
+                let kname = if self.slot_kv4(l.swa) { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
+                self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
+                if !loc && flags == 0 {
+                    self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
+                }
             }
         } else {
             self.go(e, C_KVPREP, "k_kvprep_b", &ka, (t, NKV, 1), 128);
@@ -524,10 +560,11 @@ impl Engine {
         else { self.bind_kv(e, l.swa); }
         if self.paged_mode {
             let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
-            let wrap = {
+            let (wrap, n_slots, seq_npos) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("paged prefill without a pool");
-                if l.swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
+                let np = p.seqs[seq].n_pos;
+                if l.swa { (p.seqs[seq].swa.wrap, p.swa.n_slots as u32, np) } else { (p.seqs[seq].full.wrap, p.full.n_slots as u32, np) }
             };
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
             let mut pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos, ..Default::default() };
@@ -540,12 +577,25 @@ impl Engine {
             }
             // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=swin).
             let use_qt16 = t > 16 && (!l.swa || p0 + t <= swin);
-            let (kname, aqt, atg) = if use_qt16 {
-                (if self.slot_kv4(l.swa) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
+            let (aqt, atg) = if use_qt16 { (16usize, 256usize) } else { (8usize, 128usize) };
+            if self.slot_kivi(l.swa) {
+                let kname = if use_qt16 { "k_attn_b_kivi_16" } else { "k_attn_b_kivi" };
+                let skip_write = (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write);
+                let tail_pos0 = if skip_write {
+                    (seq_npos & !(crate::paged::KV_BLK - 1)) as u32
+                } else {
+                    ((p0 + t) & !(crate::paged::KV_BLK - 1)) as u32
+                };
+                let kba = KiviBAttnArgs { pa, n_slots, seq: seq as u32, tail_pos0, kivi_bits: self.kivi_bits(l.swa) };
+                self.go(e, C_ATTN, kname, &kba, (t.div_ceil(aqt), NKV, 1), atg);
             } else {
-                (if self.slot_kv4(l.swa) { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
-            };
-            self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
+                let kname = if use_qt16 {
+                    if self.slot_kv4(l.swa) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }
+                } else {
+                    if self.slot_kv4(l.swa) { "k_attn_b_kv4" } else { "k_attn_b_paged" }
+                };
+                self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
+            }
             if pa.nkeys != 0 { self.listed_prefills.set(self.listed_prefills.get() + 1); }
             e.unbind(8);
             // slot 7 is bind()'s counter; the listed launch borrows it and hands it back
@@ -917,7 +967,26 @@ impl Engine {
                 meta.extend(std::iter::repeat(0u32).take(n_tiles));
             }
         }
-        self.ensure_packed_meta(meta.len());
+        // Per-tile KIVI metadata: `tail_pos0` (`(s.p0 + s.len) & !31`) and `[st0, sp0]` pairs for
+        // INK_LOOP_KV reader passes, built for both QT16 and QT8 tile tables.
+        let mut kivi_tail_offs = [0u32; 2];
+        let mut kivi_loc_offs = [0u32; 2];
+        if self.any_kivi() {
+            for (qi, &qt) in tile_qts.iter().enumerate() {
+                kivi_tail_offs[qi] = meta.len() as u32;
+                for s in segs {
+                    let tp0 = ((s.p0 + s.len) & !(crate::paged::KV_BLK - 1)) as u32;
+                    for _ in 0..s.len.div_ceil(qt) { meta.push(tp0); }
+                }
+                kivi_loc_offs[qi] = meta.len() as u32;
+                for (si, s) in segs.iter().enumerate() {
+                    for _ in 0..s.len.div_ceil(qt) {
+                        meta.push(seg_t0[si] as u32);
+                        meta.push(s.p0 as u32);
+                    }
+                }
+            }
+        }
 
         let mut e = Enc::new(cb);
         self.bind(&e);
@@ -938,6 +1007,43 @@ impl Engine {
             for (src, dst) in cs { self.paged_page_copy(&e, 0, src, dst); }
             self.paged_write_dirty(&e, s.seq, 0);
             if alpha != 0.0 { self.paged_write_dirty(&e, s.seq, 1); }
+        }
+        // KIVI packed page-seal descriptors per kind: `[seq, pid, t0_tmp, valid_off]` per completed page,
+        // plus deferred final-page tail copies for segments starting mid-page and crossing a page boundary.
+        let mut kivi_seal_desc = [(0u32, 0usize); 2];
+        let mut kivi_defer_tails: Vec<(usize, usize, usize)> = Vec::new();
+        if self.any_kivi() {
+            for (si, s) in segs.iter().enumerate() {
+                let first_pg = s.p0 / crate::paged::KV_BLK;
+                let last_pg = (s.p0 + s.len - 1) / crate::paged::KV_BLK;
+                if (s.p0 % crate::paged::KV_BLK) != 0 && last_pg > first_pg {
+                    let tail_p0 = last_pg * crate::paged::KV_BLK;
+                    kivi_defer_tails.push((s.seq, seg_t0[si] + (tail_p0 - s.p0), (s.p0 + s.len) - tail_p0));
+                }
+            }
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("packed prefill without a pool");
+            for kind in 0..2usize {
+                if !self.kind_kivi(kind) { continue; }
+                let desc_off = meta.len() as u32;
+                let mut n_desc = 0usize;
+                for (si, s) in segs.iter().enumerate() {
+                    let pg0 = s.p0 / crate::paged::KV_BLK;
+                    let pg1 = (s.p0 + s.len) / crate::paged::KV_BLK;
+                    let tbl = if kind == 0 { &p.seqs[s.seq].swa } else { &p.seqs[s.seq].full };
+                    for lp in pg0..pg1 {
+                        let pid = tbl.entry(lp);
+                        let valid_off = if lp == pg0 { s.p0 % crate::paged::KV_BLK } else { 0 };
+                        let t0_tmp = seg_t0[si] + (lp * crate::paged::KV_BLK + valid_off - s.p0);
+                        meta.push(s.seq as u32);
+                        meta.push(pid);
+                        meta.push(t0_tmp as u32);
+                        meta.push(valid_off as u32);
+                        n_desc += 1;
+                    }
+                }
+                kivi_seal_desc[kind] = (desc_off, n_desc);
+            }
         }
         // a segment whose read range the stream does not map whole (or its full-attention layers, under
         // the INK_PF_LISTED differential) reads its page set
@@ -960,6 +1066,7 @@ impl Engine {
                 }
             }
         }
+        self.ensure_packed_meta(meta.len());
         {
             let m = self.packed_meta.borrow();
             m.as_ref().unwrap().write_range(0, &meta);
@@ -986,12 +1093,12 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs);
+        let meta_offs = (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc);
 
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
-            cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer_b_packed(&e, total_t, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -1006,7 +1113,7 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 2); }
-                cur = self.layer_b_packed(&e, total_t, meta_offs, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer_b_packed(&e, total_t, meta_offs, &kivi_defer_tails, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 1, total_t, &bak_slots, &meta_offs); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
@@ -1030,7 +1137,7 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer_b_packed(&e, total_t, meta_offs, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer_b_packed(&e, total_t, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         if tap_on {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
@@ -1095,7 +1202,7 @@ impl Engine {
     /// INK_LOOP_KV `l02` packed prefill: save (dir 0) or restore (dir 1) the owner's chunk rows that a
     /// late reader's prep overwrites. The kernel maps the flat packed token index to (seq, pos) through
     /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
-    fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8])) {
+    fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [u32; 2], [u32; 2], [(u32, usize); 2])) {
         let (tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
         let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 });
         let need = 2 * 24 * t * NKV * slot_stride;
@@ -1109,6 +1216,9 @@ impl Engine {
         let mb = meta.as_ref().expect("packed prefill without META");
         for kind in 0..2usize {
             let swa = kind == 0;
+            // KIVI packed prefill routes reader passes through local arena scratch (b.sk/b.sv),
+            // leaving the owner's sealed KIVI pages and tail_buf completely untouched!
+            if self.slot_kivi(swa) { continue; }
             let use_kv4 = self.slot_kv4(swa);
             let row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
@@ -1147,7 +1257,8 @@ impl Engine {
         &self,
         e: &Enc,
         t: usize,
-        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8]),
+        meta_offs: (u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [u32; 2], [u32; 2], [(u32, usize); 2]),
+        kivi_defer_tails: &[(usize, usize, usize)],
         slot: usize,
         ip: usize,
         cur: usize,
@@ -1156,7 +1267,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
-        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs) = meta_offs;
+        let (tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -1212,33 +1323,75 @@ impl Engine {
         // ---- Packed K/V prep + K/V state update + packed paged attention
         let kind = if l.swa { 0 } else { 1 };
         let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
-        let (pt_wrap, pt_base, pt_stride) = {
+        let (pt_wrap, pt_base, pt_stride, n_slots) = {
             let pg = self.paged.borrow();
             let p = pg.as_ref().expect("packed prefill without a pool");
             let (pb, ps) = p.pt_stripe(kind);
             let w = if l.swa { p.seqs[0].swa.wrap } else { p.seqs[0].full.wrap };
+            let ns = if l.swa { p.swa.n_slots as u32 } else { p.full.n_slots as u32 };
             e.buf(if l.swa { &p.swa.buf } else { &p.full.buf }, 0, 3);
             e.buf(&p.tables[0], 0, 8);
-            (w, pb, ps)
+            (w, pb, ps, ns)
         };
         {
             let pm = self.packed_meta.borrow();
             e.buf(pm.as_ref().unwrap(), 0, 9);
         }
+        let use_kv4 = self.slot_kv4(l.swa);
+        let use_kivi = self.slot_kivi(l.swa);
+        let reader = !self.kv_writes[slot];
+        // Pack K+V reader rows inside `b.sv` when they fit so `cd_snaps` stored in `b.sk`
+        // (for `--loop-cd` + `INK_LOOP_KV=l02` packed prefill) are never overwritten.
+        let sv_cap_tok = EXT + b.cap + 2 * KGUARD;
+        let (lk, lv) = if 2 * t <= sv_cap_tok * self.kvb {
+            let k0 = b.sv * (4 / self.kvb) as u32;
+            (k0, k0 + (NKV * t * HD / self.kvb) as u32)
+        } else {
+            (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32)
+        };
         let ka = KvPrepArgs {
-            t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0, cs_off: cs_slot, q_off: b.q,
-            k_off: b.k, v_off: b.v, r_off: b.rel,
+            t: tt, p0: 0, ring: 0, cap: 0, k_base: if use_kivi && reader { lk } else { 0 }, v_base: if use_kivi && reader { lv } else { 0 },
+            cs_off: cs_slot, q_off: b.q, k_off: b.k, v_off: b.v, r_off: b.rel,
             kdyn_off: if l.swa { -1 } else { b.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
             qp_off: b.qp, rp_off: b.rp, qhalf: 0,
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
             log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0: 0,
         };
-        let use_kv4 = self.slot_kv4(l.swa);
         let pka = PackedKvPrepArgs {
             a: ka, n_pages, slot: slot_i, pt_wrap, cs_stride: CS_SEQ as u32,
-            pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off, pad0: 0, pad1: 0,
+            pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off,
+            pad0: if use_kivi && reader { 1 } else { 0 }, pad1: 0,
         };
-        self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
+        if use_kivi {
+            let kivi_bits = self.kivi_bits(l.swa);
+            self.ensure_kivi_chunk_tmp(t);
+            {
+                let tmp = self.kivi_chunk_tmp.borrow();
+                e.buf(tmp.as_ref().unwrap(), 0, 6);
+            }
+            let pk = PackedKiviPrepArgs { pa: pka, n_slots, total_t: tt, kivi_bits, seg_len_off };
+            self.go(e, C_KVPREP, "k_packed_kvprep_kivi_b", &pk, (t, NKV, 1), 128);
+            let (desc_off, n_desc) = kivi_seal_desc[kind];
+            if !reader && n_desc > 0 {
+                let sp = KiviSealPackedArgs {
+                    n_desc: n_desc as u32, desc_off, total_t: tt, n_pages,
+                    n_slots, slot: slot_i, kivi_bits, pad0: 0,
+                };
+                self.go(e, C_KVPREP, "k_kivi_seal_packed", &sp, (n_desc, NKV, 2), 128);
+            }
+            if !reader {
+                for &(dseq, t0_tmp, n_rows) in kivi_defer_tails {
+                    let ta = KiviTmpToTailArgs {
+                        t0_tmp: t0_tmp as u32, n_rows: n_rows as u32, total_t: tt,
+                        n_pages, n_slots, slot: slot_i, seq: dseq as u32, kivi_bits,
+                    };
+                    self.go(e, C_KVPREP, "k_kivi_tmp_to_tail", &ta, (n_rows, NKV, 2), 128);
+                }
+            }
+            e.buf(&self.toks, 0, 6);
+        } else {
+            self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
+        }
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
         let topk = self.pf_topk_now();
@@ -1248,9 +1401,11 @@ impl Engine {
             window: if l.swa { swin as u32 } else { 0 },
             qp_off: b.qp, rp_off: b.rp, sink_off: b.sink, gate_off: b.gate,
             out_off: b.attn_g, relbias_w: l.rel_bias, ghalf: 0, kpos0: 0, pad: 0,
-            k2: 0, v2: 0, cap2: 0, p0_2: 0,   // packed picture: no local reader rows
+            k2: if use_kivi && reader { lk } else { 0 }, v2: if use_kivi && reader { lv } else { 0 },
+            cap2: if use_kivi && reader { tt } else { 0 }, p0_2: 0,
         };
         let use_qt16 = t > 16 && (!l.swa || !any_swa_wrap);
+        let qi = if use_qt16 { 0usize } else { 1usize };
         let (q_off, klo_off, nq_grid) = if use_qt16 {
             (qtiles_off, qtile_klo_off, n_qtiles)
         } else {
@@ -1264,12 +1419,22 @@ impl Engine {
             sel_off0: set[0], nkeys0: set[1], pad: [0; 3],
         };
         if let Some(ps) = self.page_sets.as_ref() { e.buf(ps, 0, 7); }
-        let (akname, atg) = if use_qt16 {
-            (if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }, 256usize)
+        let atg = if use_qt16 { 256usize } else { 128usize };
+        if use_kivi {
+            let pkba = PackedKiviBAttnArgs {
+                pa: pba, n_slots, kivi_bits: self.kivi_bits(l.swa),
+                tail_pos0_off: kivi_tail_offs[qi], pad0: if reader { kivi_loc_offs[qi] } else { 0 },
+            };
+            let akname = if use_qt16 { "k_attn_b_kivi_packed16" } else { "k_attn_b_kivi_packed" };
+            self.go(e, C_ATTN, akname, &pkba, (nq_grid, NKV, 1), atg);
         } else {
-            (if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }, 128usize)
-        };
-        self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
+            let akname = if use_qt16 {
+                if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }
+            } else {
+                if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }
+            };
+            self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
+        }
         e.unbind(9);
         // slot 7 is bind()'s counter; the attention borrows it for the page set
         e.buf(&self.ctr, 0, 7);

@@ -2460,7 +2460,9 @@ impl<'a> PagedBatchEngine<'a> {
                 match &sp.src {
                     ResolvedSrc::GpuPids(src_pt) => {
                         let run = RowReloc { old_pos: sp.src_off_in_slice, new_pos: sp.dst_off, len: sp.len };
-                        self.eng.gpu_reloc_paged_rows(1, src_pt, &dst_pt, 0, 0, &[run]);
+                        let end = run.new_pos + run.len;
+                        let dst_tail = Some((slot, run.new_pos, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                        self.eng.gpu_reloc_paged_rows_ex(1, src_pt, &dst_pt, 0, 0, &[run], None, dst_tail);
                     }
                     ResolvedSrc::HostPages(host_slice) => {
                         // Stream-relocate Host pages in strips using at most `2` temporary GPU pages
@@ -2487,7 +2489,9 @@ impl<'a> PagedBatchEngine<'a> {
                                 new_pos: sp.dst_off + done,
                                 len: strip_len,
                             };
-                            self.eng.gpu_reloc_paged_rows(1, &tmp_pids, &dst_pt, 0, 0, &[run]);
+                            let end = run.new_pos + run.len;
+                            let dst_tail = Some((slot, run.new_pos, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                            self.eng.gpu_reloc_paged_rows_ex(1, &tmp_pids, &dst_pt, 0, 0, &[run], None, dst_tail);
                             {
                                 let mut pg = self.eng.paged.borrow_mut();
                                 let p = pg.as_mut().unwrap();
@@ -2614,7 +2618,10 @@ impl<'a> PagedBatchEngine<'a> {
                                 new_pos: paste_dst_start,
                                 len: paste_len,
                             };
-                            self.eng.gpu_reloc_paged_rows(0, swa_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run]);
+                            let end = run.new_pos + run.len;
+                            let prev_swa = if swa_valid_from.is_some() && !covers_full_window { run.new_pos } else { 0 };
+                            let dst_tail = Some((slot, prev_swa, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                            self.eng.gpu_reloc_paged_rows_ex(0, swa_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run], None, dst_tail);
                         }
                         ResolvedTailSeam::Host { swa_pages, .. } => {
                             // Stream-relocate Host SWA pages in strips using at most `2` temporary SWA pages
@@ -2640,7 +2647,10 @@ impl<'a> PagedBatchEngine<'a> {
                                     new_pos: paste_dst_start + done,
                                     len: strip_len,
                                 };
-                                self.eng.gpu_reloc_paged_rows(0, &tmp_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run]);
+                                let end = run.new_pos + run.len;
+                                let prev_swa = if done > 0 || (swa_valid_from.is_some() && !covers_full_window) { run.new_pos } else { 0 };
+                                let dst_tail = Some((slot, prev_swa, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                                self.eng.gpu_reloc_paged_rows_ex(0, &tmp_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run], None, dst_tail);
                                 {
                                     let mut pg = self.eng.paged.borrow_mut();
                                     let p = pg.as_mut().unwrap();
