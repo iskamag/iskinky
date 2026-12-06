@@ -10,7 +10,7 @@ use super::types::ServeHttpCfg;
 /// and non-numbers). `JVal::as_u64` saturates negatives and truncates floats.
 pub(super) fn parse_u64_strict(v: &JVal, what: &str) -> Result<u64, String> {
     let n = v.as_f64().ok_or_else(|| format!("{what} must be a non-negative integer"))?;
-    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u64::MAX as f64 {
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n >= u64::MAX as f64 {
         return Err(format!("{what} must be a non-negative integer"));
     }
     Ok(n as u64)

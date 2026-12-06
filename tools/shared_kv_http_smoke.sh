@@ -16,7 +16,7 @@ for _ in $(seq 60); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && br
 curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { tail -20 /tmp/skv-server.log; exit 1; }
 
 python3 - "$PORT" <<'PY'
-import json, sys, urllib.request
+import json, sys, urllib.error, urllib.request
 port = sys.argv[1]
 base = f"http://127.0.0.1:{port}"
 def post(path, body):

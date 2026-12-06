@@ -599,23 +599,38 @@ fn demote_to_disk_and_promote_on_mount() {
     assert_eq!(kv.info(id).unwrap().tier, Tier::Vram);
     eng.reset_stream(1);
 
-    // Direct VRAM -> Disk -> release must leave zero VRAM pages and clean up its spill file.
+    // Direct VRAM -> Disk -> rejected attach must keep span on Disk (no premature promote) and
+    // increment `denied`; release from Disk cleans up spill file with zero page leaks.
     kv.demote_to(&eng, id, Tier::Disk).expect("demote vram -> disk");
     assert_eq!(kv.info(id).unwrap().tier, Tier::Disk);
     assert_eq!(live_pages(&eng), base);
+    assert!(kv.attach(&eng, 1, id, 1, 1, Aperture::Near).is_err(), "unaligned attach must fail");
+    assert_eq!(kv.info(id).unwrap().tier, Tier::Disk, "rejected attach must not promote from disk");
     kv.release(&eng, id).expect("release from disk");
     assert!(kv.info(id).is_none());
 
+    // Regression: `by_pages` dedup seam upgrade (`seam: false` then `seam: true` on the same live
+    // pages) must neither double-free nor leak SWA pages.
+    let u0 = kv.publish(&eng, 0, passage, 0, aligned, "lighthouse", "no-seam", 0, Publish::Share, false)
+        .expect("publish share without seam");
+    let u1 = kv.publish(&eng, 0, passage, 0, aligned, "lighthouse", "with-seam", 0, Publish::Share, true)
+        .expect("upgrade share with seam");
+    assert_eq!(u0, u1, "same live pages must intern");
+    assert!(kv.info(u0).unwrap().has_seam, "dedup upgrade must install seam");
+    kv.release(&eng, u0).expect("release lease 1");
+    kv.release(&eng, u1).expect("release lease 2");
+
     let st = kv.kv_stats();
-    assert_eq!(st.published, 1);
+    assert_eq!(st.published, 3);
     assert_eq!(st.copied, 1);
     assert_eq!(st.attached, 2);
     assert_eq!(st.detached, 2);
-    assert_eq!(st.released, 1);
+    assert_eq!(st.denied, 1);
+    assert_eq!(st.released, 3);
     assert_eq!(st.live, 0);
     assert_eq!(st.attached_ctx, 0);
 
     eng.reset_stream(0);
-    assert_eq!(live_pages(&eng), (0, 0), "disk demote/promote leaked pages");
-    println!("[shared_kv] disk tier round-trip + KvStats verified ({} bytes on disk)", info_disk.bytes);
+    assert_eq!(live_pages(&eng), (0, 0), "disk demote/promote or seam upgrade leaked pages");
+    println!("[shared_kv] disk tier round-trip + seam upgrade + KvStats verified ({} bytes on disk)", info_disk.bytes);
 }

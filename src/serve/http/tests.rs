@@ -65,6 +65,7 @@ fn a_kv_request_refuses_steps_that_are_not_writes_or_maps() {
 fn strict_u64_and_contexts_reject_negatives_and_fractions() {
     assert!(parse_u64_strict(&parse_json("-1").unwrap(), "id").is_err());
     assert!(parse_u64_strict(&parse_json("1.5").unwrap(), "id").is_err());
+    assert!(parse_u64_strict(&parse_json("18446744073709551616").unwrap(), "id").is_err());
     assert_eq!(parse_u64_strict(&parse_json("42").unwrap(), "id").unwrap(), 42);
     let bad = parse_json(r#"{"contexts":[{"id":1,"at":-32}]}"#).unwrap();
     assert!(parse_contexts(&bad).is_err());
@@ -107,6 +108,11 @@ fn stop_window_holds_back_split_stop_sequences_and_flushes_cleanly() {
     out2.push_str(w2.flush());
     assert!(!w2.hit);
     assert_eq!(out2, "hello STAY");
+
+    // Empty stop list: `push` returns the full piece immediately and `flush` returns empty.
+    let mut w3 = StopWindow::new(&[]);
+    assert_eq!(w3.push("tail"), "tail");
+    assert_eq!(w3.flush(), "");
 }
 
 #[test]

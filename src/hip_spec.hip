@@ -1275,11 +1275,15 @@ __device__ __forceinline__ void k_attn_paged_shared_b_impl(
 
     const uint pi0 = sp * sa.pps;
     const uint pi1 = min(sa.n_desc, pi0 + sa.pps);
-    if (pi0 >= pi1 || qb >= sa.ntok) return;
+    if (pi0 >= pi1) return;
+    // Block-uniform barrier safety: all waves participate in `threadgroup_barrier(0)` even if
+    // launched wider than `sa.ntok * 32`; only active waves (`active_q`) read/write query state.
+    const bool active_q = qb < sa.ntok;
+    const uint qb_safe = active_q ? qb : 0u;
 
-    float * At = A + (ulong) sa.slice[qb] * sa.tstride;
-    const uint qpos = sa.pos[qb];
-    const float q_tau = sa.tau[qb];
+    float * At = A + (ulong) sa.slice[qb_safe] * sa.tstride;
+    const uint qpos = sa.pos[qb_safe];
+    const float q_tau = sa.tau[qb_safe];
     const float * qclip = (const float *) (PB + a.qclip_w);
     const float * relclip = (const float *) (PB + a.relclip_w);
     const float * relb = (const float *) (PB + a.relbias_w);
@@ -1332,8 +1336,8 @@ __device__ __forceinline__ void k_attn_paged_shared_b_impl(
     for (uint pi = pi0; pi < pi1; pi++) {
         const SharedPageDesc & desc = DESCS[pi];
         const uint pid = desc.pid;
-        const bool mine = ((desc.mask >> qb) & 1u) != 0u;
-        const uint my_lp = desc.lpage[qb];
+        const bool mine = active_q && (((desc.mask >> qb) & 1u) != 0u);
+        const uint my_lp = active_q ? desc.lpage[qb] : 0u;
 
         const ulong base_kv4 = IS_KV4
             ? ((((ulong) sa.slot * (ulong) sa.n_pages + (ulong) pid) * (ulong) (2u * NKV) + (ulong) g) * (ulong) KV4_BLK_BYTES)
@@ -1395,6 +1399,7 @@ __device__ __forceinline__ void k_attn_paged_shared_b_impl(
         }
     }
 
+    if (!active_q) return;
     const uint nsplit_q = sa.total_nsplit[qb];
     #pragma unroll
     for (int h = 0; h < 3; h++) {

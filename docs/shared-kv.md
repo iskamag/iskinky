@@ -347,10 +347,9 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 | `serve_e2e` | `production_stack`: `--sparse-topk` end to end, pid-keyed summaries and mapped-page geometry. `cpu_offload_promote`: a context-mounted stream demotes, keeps decoding on the CPU copy, detaches its mount, and promotes back without leaks |
 | `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets in fp16/KV8 and WHT-KV4); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
 
-Not covered: the seam path only through `swarm_core`'s translation-invariance gate; cross-request
-concurrency of `SharedKv`; any restore path; a mount served from a host/disk tier (demand counted,
-promotion only through the `.ikv` suites).
+Not covered: cross-request concurrency of `SharedKv`; persisted snapshot restore (`pages_hash`
+verify-or-refuse).
 
-`tools/kv_native_http_smoke.sh` (GPU): publish a span from token IDs, serve a
-`write page → map page → write token` plan over HTTP, check the charged cached pages, and refuse an
-unaligned map with a 400.
+`tools/kv_native_http_smoke.sh` (GPU): publish a span from token IDs, serve `write`/`pad`/`map` plans
+(including `publish_output` returning a reusable `span_id`), demote `VRAM → Host → Disk` and serve
+with automatic in-place promotion back to VRAM, and refuse an unaligned map with HTTP 400.

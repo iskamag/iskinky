@@ -113,7 +113,10 @@ pub fn select_mapped_dual(
         active.extend_from_slice(recent);
         return SparseSelection { active, prefetch: Vec::new() };
     }
-    let mut ranked: Vec<(u32, f32)> = cands.iter().copied().zip(cand_scores.iter().copied()).collect();
+    let mut ranked: Vec<(u32, f32)> = cands.iter().copied()
+        .zip(cand_scores.iter().copied())
+        .filter(|(_, s)| s.is_finite())
+        .collect();
     ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let active_k = cfg.top_k.min(ranked.len());
     let wide_k = cfg.wide_k().min(ranked.len());
@@ -260,5 +263,17 @@ mod tests {
         assert_eq!(rounds.len(), 2);
         assert_eq!(rounds[0], SparseDiskRound { split0: 0, split1: 2, sel0: 0, sel1: 2, half: 0 });
         assert_eq!(rounds[1], SparseDiskRound { split0: 2, split1: 3, sel0: 2, sel1: 3, half: 1 });
+    }
+
+    #[test]
+    fn select_mapped_dual_filters_non_finite_scores() {
+        let cfg = SparseCfg { top_k: 2, prefetch_k: 3, sink_pages: 1, recent_pages: 1 };
+        let sinks = [0u32];
+        let cands = [1u32, 2, 3, 4, 5];
+        let recent = [6u32];
+        let scores = [f32::NAN, 1.0, f32::INFINITY, 5.0, 2.0];
+        let sel = select_mapped_dual(&sinks, &cands, &recent, cfg, &scores);
+        assert_eq!(sel.active, vec![0, 4, 5, 6]);
+        assert_eq!(sel.prefetch, vec![2]);
     }
 }

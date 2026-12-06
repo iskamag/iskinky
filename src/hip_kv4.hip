@@ -576,7 +576,7 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
             const uint pq_page = LISTED ? sel_pages[sel_off + (jq / KV_PAGE)] : ((a.first_pos + jq) / KV_PAGE);
             const uint pq_off = LISTED ? (jq % KV_PAGE) : ((a.first_pos + jq) % KV_PAGE);
             const uint pq = pq_page * KV_PAGE + pq_off;
-            if (pq > a.pos) continue;
+            if (pq > a.pos || pq < a.first_pos) continue;
             v4f v;
             if (pq == a.pos && owns) {
                 v = *(const v4f *) (&vc[lane * 4]);
@@ -924,7 +924,7 @@ extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, v
         for (uint ci = 0u; ci < nc; ci++) {
             if (picked[ci]) SEL[out++] = MAPPED[a.n_sinks + ci];
         }
-        for (uint i = a.n_sinks + nc; i < a.n_mapped; i++) SEL[out++] = MAPPED[i];
+        for (uint i = a.n_sinks + a.n_cand; i < a.n_mapped; i++) SEL[out++] = MAPPED[i];
     }
 }
 

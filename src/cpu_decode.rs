@@ -1216,7 +1216,7 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
     let kvb = if m.kv8 { 1usize } else { 2usize };
 
     for page in p0..=p1 {
-        let pbuf = pages_map.get(&page).expect("missing cpu kv page");
+        let Some(pbuf) = pages_map.get(&page) else { continue };
         let off_start = if page == p0 { first_pos % KV_BLK } else { 0 };
         let off_end = if page == p1 { (pos % KV_BLK) + 1 } else { KV_BLK };
 

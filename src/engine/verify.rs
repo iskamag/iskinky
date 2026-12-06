@@ -831,16 +831,15 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn span_read(&self, e: &Enc, d: &BatchDec, seq: usize, kind: usize, lo: usize, hi: usize, list_slot: usize,
                  slot_i: u32, q_off: u32, qclip_w: u32, select: Option<(f32, usize)>) -> Option<(u32, u32)> {
-        let mapped = self.maps_range(seq, kind, lo, hi);
-        if mapped {
-            if let Some((tau, query)) = select {
-                if self.sparse_can_select(seq, hi + 1) {
-                    e.buf(&d.buf, query * d.stride * 4, 2);
-                    let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, hi + 1, q_off, qclip_w, tau, 0);
-                    e.buf(&d.buf, 0, 2);
-                    return Some((sel_off, n_sel as u32));
-                }
+        if let Some((tau, query)) = select {
+            if self.sparse_can_select(seq, hi + 1) {
+                e.buf(&d.buf, query * d.stride * 4, 2);
+                let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, hi + 1, q_off, qclip_w, tau, 0);
+                e.buf(&d.buf, 0, 2);
+                return Some((sel_off, n_sel as u32));
             }
+        }
+        if self.maps_range(seq, kind, lo, hi) {
             return None;
         }
         self.page_set_list(seq, kind, lo, hi, list_slot)

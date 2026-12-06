@@ -86,9 +86,9 @@ A stream is its page table plus `n_pos` (`PagedKv.seqs[seq].{swa,full}`). No sec
 - **A read is over a page set**: `Contiguous` (identity list) or `Listed` (ascending mapped pages).
   The list never holds an unmapped page, so no kernel tests `INVALID`, carries a sparse flag or masks
   a key. The host chooses, never the kernel.
-- **Two builders of a list, one pool**: `--sparse-topk` (Quest scores) and `Engine::page_set` (the
-  mapped pages of a logical range), both writing `sel_off` pages into `page_sets`. `None` = read
-  contiguous. A selection runs only over a range the table maps whole.
+- **Two builders of a list, one pool**: `--sparse-topk` (Quest scores over dense mapped candidate
+  lists, composing cleanly with `forget`) and `Engine::page_set` (the mapped pages of a logical
+  range), both writing `sel_off` pages into `page_sets`. `None` = read contiguous.
 - **One implementation per dtype, two instantiations**: the prefill tile
   `k_attn_b_tile_t<QT, TH, RS, LISTED>` (`RS` = dense rings / fp16-KV8 pool / WHT-KV4 pool, same
   arithmetic, bit-identical on the same rows) and the decode `k_attn_paged_d_impl<LISTED>` /
@@ -163,9 +163,9 @@ same per span in both of its paths, and `sel_buf` is gone: a selection writes th
   it, and `active_demands` uses it (`held_written_*` and the output growth stay). The final SWA
   footprint keeps the pages a seam does not cover; a NoPE chunk carries no window, so it pays its
   replay. `cached_tokens` is a metric, not a charge input.
-- Still one plan: `try_fit_queued` builds the placement once, but the attach paths still re-derive
-  their mounts from the cache. `RequestPlan { placement, decision, demand, transient }` remains the
-  shape.
+- **One plan:** `try_fit_queued` builds the placement and returns `RequestPlan { demand, plan }`
+  (accounting for Host/Disk promotion headroom), which `try_admit_fcfs` executes verbatim without
+  re-querying `ChunkCache`.
 - A plan may end on a mount: `kv_publish` carries the publisher's `first_logits` (and
   `publish_context` fills them), so `kv_serve` and `admit_peer_bus` sample the first token from the
   mount. `capture_prefix_from_slot` still captures only `0..n_pos`.
@@ -180,8 +180,7 @@ Validated with `tools/inkdev.sh unit` (`a_range_of_a_context_inserts_only_its_pa
 `shared_kv_serve` (`a_context_range_mounts_like_a_whole_context`: page 1 of a 4-page context at 32
 gives the same 8 tokens as a from-scratch prefill of the same final tokens, 32 cached + 32 replayed,
 and a range ending the prompt fails with "no first logits"), `shared_kv`, `kv_native`, `swarm_core`,
-`serve_e2e cpu_offload_promote`. Remaining in D: the one-plan refactor (`RequestPlan { placement,
-decision, demand, transient }`) and `capture_prefix_from_slot` capturing only `0..n_pos`.
+`serve_e2e cpu_offload_promote`.
 
 An earlier intermittent fault in `k_packed_kvprep_b` after context mounts was a HIPCC/gfx1030
 scheduling hazard: an unreachable branch in that kernel changes the generated schedule and keeps
@@ -237,8 +236,8 @@ Host and Disk in place under the same id, and `GET /kv/{id}` / `GET /stats` repo
   wrappers are the one place that multiplies by `KV_BLK`.
 - A packed batch token names its stream in `AttnTok.par`, `(seq + 1) << 8`, and its arena slice in
   `AttnTok.slice`; `par == 0` means the grid index (an unpacked token).
-- A Quest selection runs only over a range the table maps whole; its sink and recent pages are
-  emitted by logical index.
+- A Quest selection runs over dense mapped candidate/page lists (`[sinks | cands | recent]`), so
+  `forget` and `--sparse-topk` compose without `INVALID` hole checks in GPU kernels.
 - `swa_min_kpos` is a transient window floor for a replay, not a row of the page table.
 - A mount leaves a continuable stream: `Mount.tail` (the range reaches the span's tail, so its seam
   and `first_logits` apply), `Mount.seam` (installed), `Mount.replay` (tokens re-run; the range's

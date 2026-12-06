@@ -86,6 +86,7 @@ try:
     post("/v1/kv/serve", {"steps": [{"write": [1, 2]}, {"map": {"id": sid}}], "max_new": 2})
     raise SystemExit("unaligned map was accepted")
 except urllib.error.HTTPError as e:
+    assert e.code == 400, f"expected 400 for unaligned map, got {e.code}"
     print("unaligned map ->", e.code, json.loads(e.read())["error"])
 
 post("/context/release", {"id": sid})

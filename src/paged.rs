@@ -600,9 +600,16 @@ impl PagedKv {
             let idx = self.table(seq, kind).index_of(page);
             let old = self.table(seq, kind).page_of[idx];
             if old == page as i64 {
-                // a page shared with another stream is copied before this chunk writes into it
+                // a page shared with another stream is copied before this chunk writes into it;
+                // an existing private full page being written/overwritten bumps its generation so
+                // per-pid Quest summarization re-scores it.
                 if let Some(pair) = self.cow(seq, kind, page) {
                     copies.push(pair);
+                } else if kind == 1 {
+                    let pid = self.table(seq, 1).entries[idx];
+                    if pid != INVALID {
+                        self.full.pages.bump_gen(pid);
+                    }
                 }
                 continue;
             }

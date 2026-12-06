@@ -384,13 +384,19 @@ fn stream_chat(
             match d {
                 StreamDelta::Reasoning(s) if include_reasoning => { let _ = emitter.emit_reasoning(&s); }
                 StreamDelta::Reasoning(_) => {}
-                StreamDelta::Content(s) => { let _ = stops.push(&s); }
+                StreamDelta::Content(s) => {
+                    let out_s = stops.push(&s);
+                    if !out_s.is_empty() { let _ = emitter.emit_content(out_s); }
+                    if stops.hit { break; }
+                }
                 StreamDelta::ToolCall(tc) => { let _ = emitter.emit_tool_call(&tc); }
             }
         }
-        let tail = stops.flush();
-        if !tail.is_empty() {
-            let _ = emitter.emit_content(tail);
+        if !stops.hit {
+            let tail = stops.flush();
+            if !tail.is_empty() {
+                let _ = emitter.emit_content(tail);
+            }
         }
     }
     let (req_id, p_toks, c_toks, cached_toks, hit_len) = match final_out {
@@ -475,12 +481,18 @@ fn stream_text(
         piece_utf8.clear();
         drain_valid_utf8(&mut raw_utf8, &mut piece_utf8, true);
         if !piece_utf8.is_empty() {
-            let _ = stops.push(&piece_utf8);
+            let emit_s = stops.push(&piece_utf8);
+            if !emit_s.is_empty() {
+                let line = format!("data: {{\"token\":0,\"text\":{}}}\n\n", json_escape(emit_s));
+                let _ = stream.write_all(line.as_bytes());
+            }
         }
-        let tail = stops.flush();
-        if !tail.is_empty() {
-            let line = format!("data: {{\"token\":0,\"text\":{}}}\n\n", json_escape(tail));
-            let _ = stream.write_all(line.as_bytes());
+        if !stops.hit {
+            let tail = stops.flush();
+            if !tail.is_empty() {
+                let line = format!("data: {{\"token\":0,\"text\":{}}}\n\n", json_escape(tail));
+                let _ = stream.write_all(line.as_bytes());
+            }
         }
     }
     let (req_id, p_toks, cached_toks, gen_toks) = match final_out {

@@ -216,6 +216,7 @@ pub(super) struct CpuOffloadWorker {
     pub(super) padded_tokens: usize,
     pub(super) prev_output: Vec<u32>,
     pub(super) cache_keys: Option<Vec<u32>>,
+    pub(super) has_control_mount: bool,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, Option<&'static str>, Option<ThinkingBudgetState>)>>,
 }
@@ -238,6 +239,7 @@ pub(super) struct ParkedCpuStream {
     pub(super) output: Vec<u32>,
     pub(super) thinking_budget: Option<ThinkingBudgetState>,
     pub(super) cache_keys: Option<Vec<u32>>,
+    pub(super) has_control_mount: bool,
     pub(super) state: CpuStreamState,
 }
 
@@ -284,6 +286,9 @@ pub struct PagedBatchEngine<'a> {
     /// from `done` so every existing completion path is unchanged; the server turns it into a 503.
     pub(super) fail_reason: BTreeMap<u64, String>,
     pub(super) stats: ServeStats,
+    /// Step events generated outside `step()` (e.g. draining `inflight_b1` during `forget`/
+    /// `publish_native`/`kv_serve_ex`, or immediate frontier-mount emissions), merged into the next `step()`.
+    pub(super) pending_ev: StepEvent,
     /// SCR (suffix cache reuse): reuse the surviving suffix of an edited context
     pub(super) scr: Option<crate::scr::ScrConfig>,
 }
@@ -346,6 +351,7 @@ impl<'a> PagedBatchEngine<'a> {
             done: BTreeMap::new(),
             fail_reason: BTreeMap::new(),
             stats: ServeStats::default(),
+            pending_ev: StepEvent::default(),
             scr: std::env::var("INK_SCR").ok().map(|_| crate::scr::ScrConfig {
                 // Placement and relocation are page-granular: the seam can land anywhere inside a
                 // 32-token page, so repair the rest of that page plus the next one (2 pages).
@@ -620,9 +626,11 @@ impl<'a> PagedBatchEngine<'a> {
     /// Unmap `[at .. at + remove)` full/SWA pages on active sequence `req_id` without shifting
     /// subsequent logical positions (hole-free sparse-attention / forget composition).
     pub fn forget(&mut self, req_id: u64, at: usize, remove: usize) -> Result<usize, String> {
-        if self.inflight_b1.as_ref().is_some_and(|inf| inf.req_id == req_id) {
+        if self.inflight_b1.is_some() {
             let mut ev = StepEvent::default();
             self.drain_inflight_b1(&mut ev);
+            self.pending_ev.emitted.extend(ev.emitted);
+            self.pending_ev.finished.extend(ev.finished);
         }
         let a = self.active.iter().find(|a| a.id == req_id)
             .ok_or_else(|| format!("unknown or inactive request {req_id}"))?;
@@ -736,7 +744,20 @@ impl<'a> PagedBatchEngine<'a> {
         };
         let pm = shared_kv::Publish::parse(mode)
             .ok_or_else(|| format!("unknown publish mode {mode}"))?;
-        let (need_swa, need_full) = crate::paged::seq_page_demand(t.len());
+        // Drain any in-flight B=1 decode step before touching the paged pool or scratch slots.
+        if self.inflight_b1.is_some() {
+            let mut ev = StepEvent::default();
+            self.drain_inflight_b1(&mut ev);
+            self.pending_ev.emitted.extend(ev.emitted);
+            self.pending_ev.finished.extend(ev.finished);
+        }
+        let (base_swa, base_full) = crate::paged::seq_page_demand(t.len());
+        // `Copy`/`Header` prefill on `slot` (1x) AND allocate private output pages (2x) before `slot`
+        // resets; `Zero` does not prefill `slot` at all (1x only).
+        let (need_swa, need_full) = match pm {
+            shared_kv::Publish::Copy | shared_kv::Publish::Header => (base_swa * 2, base_full * 2),
+            shared_kv::Publish::Share | shared_kv::Publish::Zero => (base_swa, base_full),
+        };
         let (res_swa, res_full) = self.tracker.reserved_remaining(&self.active_demands());
         loop {
             let (fs, ff) = {
@@ -752,6 +773,14 @@ impl<'a> PagedBatchEngine<'a> {
                     "insufficient KV capacity for publish_context: needs {need_full} full + {need_swa} SWA pages"
                 ));
             }
+        }
+        if pm == shared_kv::Publish::Zero {
+            // `Zero` allocates private zero-filled pages without reading any stream slot.
+            self.eng.gpu.sync();
+            let id = self.chunk_cache.publish_native(self.eng, 0, t, &keys, 0, t.len(), sender, summary, ttl, pm, true)
+                .map_err(|e| e.to_string())?;
+            let text = self.chunk_cache.get(id).map(|e| e.notice()).unwrap_or_default();
+            return Ok((id, text));
         }
         let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for publish_context".to_string())?;
         self.eng.gpu.sync();
@@ -1241,7 +1270,8 @@ impl<'a> PagedBatchEngine<'a> {
         // Immediately release all SWA pages and stream state — only the full-attention pages stay pinned!
         self.eng.reset_stream(slot);
         self.free_slots.push_back(slot);
-        self.chunk_cache.insert_gpu_chunk(tokens.to_vec(), full_pids);
+        let id = self.chunk_cache.insert_gpu_chunk(tokens.to_vec(), full_pids);
+        self.chunk_cache.set_vram_bytes(id, self.eng);
         Ok(())
     }
 
@@ -1416,6 +1446,7 @@ impl<'a> PagedBatchEngine<'a> {
             padded_tokens: a.padded_tokens,
             prev_output: a.output,
             cache_keys: a.cache_keys,
+            has_control_mount: a.has_control_mount,
             stop,
             handle: Some(handle),
         });
@@ -1476,7 +1507,7 @@ impl<'a> PagedBatchEngine<'a> {
             prefilled_tokens: p.prefilled_tokens,
             padded_tokens: p.padded_tokens,
             finish_reason: "",
-            has_control_mount: false,
+            has_control_mount: p.has_control_mount,
         });
         let promote_idx = self.active.len() - 1;
         if self.maybe_force_close_thinking(promote_idx, ev) {
@@ -1577,6 +1608,7 @@ impl<'a> PagedBatchEngine<'a> {
             output,
             thinking_budget: tb,
             cache_keys: cw.cache_keys,
+            has_control_mount: cw.has_control_mount,
             state: st,
         };
         let need_swa = parked.state.swa_pages.len();
@@ -1642,7 +1674,7 @@ impl<'a> PagedBatchEngine<'a> {
         // logical clock: TTLs are counted in scheduler steps, and only unattached contexts expire
         let now = self.chunk_cache.tick();
         self.chunk_cache.expire(self.eng, now);
-        let mut admit_ev = StepEvent::default();
+        let mut admit_ev = std::mem::take(&mut self.pending_ev);
         if self.inflight_b1.is_some()
             && (!self.queue.is_empty() || self.active.len() != 1 || self.cpu_worker.is_some() || self.pending_promote.is_some())
         {
@@ -1823,22 +1855,51 @@ impl<'a> PagedBatchEngine<'a> {
                 self.chunk_cache.get(id).is_some_and(|e| e.tokens.len() % KV_BLK != 0)
             });
 
-            // Extra transient headroom:
-            // - Host seam + stitch: `promote_host_prefix` pins `hp.swa_pages.len()` SWA pages in
-            //   `ChunkCache` BEFORE `attach_stitched_prompt` allocates a fresh SWA window.
-            // - Host tail-seam paste: streaming SWA reloc needs up to 2 temporary SWA pages.
-            // - Unaligned Host span: streaming `gpu_reloc_paged_rows` needs 2 temporary full pages.
-            let need_host_swa_reloc_tmp = spans.iter().any(|sp| !sp.src_is_gpu && sp.use_tail_seam);
-            let extra_swa = match pm_any {
-                Some((true, hid, _)) if !spans.is_empty() => {
-                    self.chunk_cache.get(hid).map_or(0, |e| e.swa_page_count())
+            // Extra transient & promotion headroom:
+            // - Host/Disk prefix or context mounts: promoting them into VRAM allocates their full
+            //   + SWA pages before `attach_*` runs.
+            // - Aligned Host/Disk stitched spans: `attach_stitched_prompt` allocates fresh full (+ SWA)
+            //   GPU pages to upload them.
+            // - Host tail-seam paste / unaligned Host span: streaming reloc needs up to 2 tmp pages.
+            let mut extra_swa = 0usize;
+            let mut extra_full = 0usize;
+            if let Some((true, hid, _)) = pm_any {
+                let (pf, ps) = self.chunk_cache.get(hid).map_or((0, 0), |e| e.promote_page_need());
+                extra_full += pf;
+                extra_swa += ps;
+            } else if has_ctx {
+                let mut seen: Vec<CacheId> = Vec::new();
+                for c in &head.req.contexts {
+                    if seen.contains(&c.id) { continue; }
+                    seen.push(c.id);
+                    if let Some(e) = self.chunk_cache.get(c.id) {
+                        if !e.is_gpu() {
+                            let (pf, ps) = e.promote_page_need();
+                            extra_full += pf;
+                            extra_swa += ps;
+                        }
+                    }
                 }
-                _ => 0,
-            } + if need_host_swa_reloc_tmp { 2 } else { 0 };
-            let need_host_reloc_tmp = spans.iter().any(|sp| {
+            }
+            for sp in &spans {
+                if !sp.src_is_gpu {
+                    let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
+                    if aligned {
+                        extra_full += sp.len / KV_BLK;
+                    }
+                    if sp.use_tail_seam {
+                        extra_swa += self.chunk_cache.get(sp.src_id).map_or(0, |e| e.swa_page_count());
+                    }
+                }
+            }
+            if spans.iter().any(|sp| !sp.src_is_gpu && sp.use_tail_seam) {
+                extra_swa += 2;
+            }
+            if spans.iter().any(|sp| {
                 !sp.src_is_gpu && !(sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0)
-            });
-            let extra_full = if need_host_reloc_tmp { 2 } else { 0 };
+            }) {
+                extra_full += 2;
+            }
 
             let demands = self.active_demands();
             let (free_swa, free_full) = {
@@ -2902,13 +2963,14 @@ impl<'a> PagedBatchEngine<'a> {
             (fp, sp)
         };
         let cs_seam = self.eng.snapshot_stream_cs(slot);
-        self.chunk_cache.insert_gpu_seam(
+        let id = self.chunk_cache.insert_gpu_seam(
             tokens.to_vec(),
             full_pids,
             swa_pids,
             cs_seam,
             first_logits,
         );
+        self.chunk_cache.set_vram_bytes(id, self.eng);
     }
 
     /// Detect if a prefilling sequence at `n_past == 0` shares an uncached page-aligned prefix
@@ -4127,16 +4189,38 @@ impl<'a> PagedBatchEngine<'a> {
             }
         }
 
-        // Page budget: the written pages plus the generation's share of the final footprint. A
-        // mounted span is a refcount, so the pool must only hold what this stream *writes*.
+        // Drain any in-flight B=1 decode step before touching the paged pool or stream slots.
+        if self.inflight_b1.is_some() {
+            let mut ev = StepEvent::default();
+            self.drain_inflight_b1(&mut ev);
+            self.pending_ev.emitted.extend(ev.emitted);
+            self.pending_ev.finished.extend(ev.finished);
+        }
+
+        // Page budget: the written pages plus the generation's share of the final footprint, plus
+        // VRAM pages required to promote any Host/Disk-tier spans referenced by `resolved.mounts`.
         let d = resolved.demand(self, self.eng.chunk);
         let prompt_pages = len.div_ceil(KV_BLK);
         let (final_swa, final_full) = crate::paged::seq_page_demand(len + max_new);
         let prompt_swa = crate::paged::seq_page_demand(len).0;
-        let need_full = d.full + final_full.saturating_sub(prompt_pages);
-        let need_swa = d.swa + final_swa.saturating_sub(prompt_swa);
+        let mut promote_full = 0usize;
+        let mut promote_swa = 0usize;
+        let mut protect_ids: Vec<CacheId> = Vec::new();
+        for m in &resolved.mounts {
+            if !protect_ids.contains(&m.id) {
+                protect_ids.push(m.id);
+                if let Some(e) = self.chunk_cache.get(m.id) {
+                    if !e.is_gpu() {
+                        let (pf, ps) = e.promote_page_need();
+                        promote_full += pf;
+                        promote_swa += ps;
+                    }
+                }
+            }
+        }
+        let need_full = d.full + final_full.saturating_sub(prompt_pages) + promote_full;
+        let need_swa = d.swa + final_swa.saturating_sub(prompt_swa) + promote_swa;
         let (res_swa, res_full) = self.tracker.reserved_remaining(&self.active_demands());
-        let protect_ids: Vec<CacheId> = resolved.mounts.iter().map(|m| m.id).collect();
         loop {
             let (fs, ff) = {
                 let pg = self.eng.paged.borrow();
@@ -4146,9 +4230,7 @@ impl<'a> PagedBatchEngine<'a> {
             if fs >= res_swa + need_swa && ff >= res_full + need_full {
                 break;
             }
-            if !self.chunk_cache.evict_one_lru(self.eng, &protect_ids)
-                && !self.chunk_cache.evict_one_lru(self.eng, &[])
-            {
+            if !self.chunk_cache.evict_one_lru(self.eng, &protect_ids) {
                 return Err(ApiError::Message(format!(
                     "insufficient KV capacity for the placement: needs {need_full} full + {need_swa} SWA pages, free {ff} + {fs}"
                 )));
@@ -4201,6 +4283,8 @@ impl<'a> PagedBatchEngine<'a> {
             self.done.remove(&id);
             return Err(ApiError::Message(err));
         }
+        self.pending_ev.emitted.extend(ev.emitted);
+        self.pending_ev.finished.extend(ev.finished);
         self.stats.admitted += 1;
         self.stats.mounted_pages += mounted_pages;
         self.stats.prefilled_tokens += prefilled_tokens;
