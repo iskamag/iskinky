@@ -35,14 +35,27 @@ fn rows(eng: &Engine, seq: usize, pos: usize) -> Vec<Vec<u8>> {
         let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
         let pid = table.entry(pos / KV_BLK);
         assert_ne!(pid, u32::MAX, "slot {slot} of stream {seq} has no page for position {pos}");
-        let mut v = Vec::with_capacity(2 * NKV * HD * class.kvb);
-        for which in 0..2 {
-            for g in 0..NKV {
-                let e = row_elems(class.n_pages, pid, i, which, g, pos % KV_BLK);
-                v.extend(class.buf.read_range::<u8>(e * class.kvb, HD * class.kvb));
+        let off = pos % KV_BLK;
+        if eng.slot_kv4(swa) {
+            let mut v = Vec::with_capacity(2 * NKV * 68);
+            for which in 0..2 {
+                for g in 0..NKV {
+                    let blk = ((i * class.n_pages + pid as usize) * 2 * NKV + which * NKV + g) * inkling::kv4::KV4_BLK_BYTES;
+                    v.extend(class.buf.read_range::<u8>(blk + off * 64, 64));
+                    v.extend(class.buf.read_range::<u8>(blk + inkling::kv4::KV4_BLK_WORDS_BYTES + off * 4, 4));
+                }
             }
+            v
+        } else {
+            let mut v = Vec::with_capacity(2 * NKV * HD * class.kvb);
+            for which in 0..2 {
+                for g in 0..NKV {
+                    let e = row_elems(class.n_pages, pid, i, which, g, off);
+                    v.extend(class.buf.read_range::<u8>(e * class.kvb, HD * class.kvb));
+                }
+            }
+            v
         }
-        v
     }).collect()
 }
 

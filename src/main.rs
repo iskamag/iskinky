@@ -65,6 +65,7 @@ options:
   --scr-max-spans K max relocated spans for SCR (default 6)
   --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
   --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
+  --kv4-all         all-48 WHT-KV4 (4-bit Gaussian Lloyd-Max on both full-attention and SWA slots; implies paged)
   --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-prefetch-k K wide read-ahead cutoff: top-K is attended; the extra ranked pages are prefetched, not read by attention
@@ -174,14 +175,22 @@ fn parse() -> (String, Opts) {
             "--kv8" => {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--kv4" => {
                 engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+                kv_explicit = true;
+            }
+            "--kv4-all" => {
+                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(true, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--fp16-kv" => {
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
@@ -673,7 +682,7 @@ fn bench(o: &Opts) {
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
-    let tag = if eng.kv4 { " [kv4-full+kv8-swa]" } else if eng.kv8 { " [kv8]" } else { "" };
+    let tag = if eng.kv4_swa { " [kv4-all]" } else if eng.kv4 { " [kv4-full+kv8-swa]" } else if eng.kv8 { " [kv8]" } else { "" };
     if eng.tier_on() {
         let sp = if eng.sparse_on() {
             let (rp, sp) = eng.sparse_disk_stats();
@@ -991,6 +1000,7 @@ fn kv_atlas(o: &Opts) {
     std::env::set_var("INK_PAGED_KV", "1");
     std::env::set_var("INK_LOOP_KV", "per_loop");
     engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
     let mut eng = Engine::load(&o.model, o.ctx);
     if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }

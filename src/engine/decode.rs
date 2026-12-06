@@ -461,7 +461,7 @@ impl Engine {
         assert!(seq < p.seqs.len(), "stream {seq} of {}", p.seqs.len());
         for (kind, swa) in [(0usize, true), (1, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
-            let use_kv4 = !swa && self.kv4;
+            let use_kv4 = self.slot_kv4(swa);
             let base_off = (kind * 12 * NKV * HD * self.kvb) as u32;
             let row = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
@@ -525,7 +525,7 @@ impl Engine {
         let kind_stride = (24 * NKV * slot_stride) as u32;
         for (kind, swa) in [(0usize, true), (1usize, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
-            let use_kv4 = !swa && self.kv4;
+            let use_kv4 = self.slot_kv4(swa);
             let row = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let base_off = (bak_group * 2 + kind) as u32 * kind_stride;
             let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
@@ -655,7 +655,7 @@ impl Engine {
                 // same split-K geometry over the page table; only the K/V row address differs from k_attn_d
                 let parity = pos & 1;
                 let tiered = !l.swa && self.pg_tier_on();
-                let use_kv4 = !l.swa && self.kv4;
+                let use_kv4 = self.slot_kv4(l.swa);
                 let slot_i = self.slot_kind[slot].1;
                 let total_pages = pos / crate::paged::KV_BLK + 1;
                 let sparse_ready = !l.swa && self.sparse_can_select(seq, total_pages);
@@ -851,7 +851,7 @@ impl Engine {
         let need_combine = self.dense_tier_on() || (!l.swa && self.pg_tier_on());
         if need_combine {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
-            if !l.swa && self.kv4 {
+            if self.slot_kv4(l.swa) {
                 let c4 = CombineKv4Args { c: ca, slot: self.slot_kind[slot].1 as u32, pad0: 0, pad1: 0, pad2: 0 };
                 self.go(e, C_COMB, "k_attn_combine_kv4", &c4, (NH, 1, 1), 128);
             } else {

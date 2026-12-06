@@ -28,8 +28,8 @@ impl Engine {
         self.gpu.sync();
 
         let (n_swa, n_full) = self.paged_slots();
-        let swa_pb = crate::paged::page_bytes(self.kvb);
-        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        let swa_pb = self.kind_page_bytes(0);
+        let full_pb = self.kind_page_bytes(1);
         let cs_off = self.cs_off(seq, 0) as usize;
         let cs = self.cs.read_range::<f32>(cs_off * 4, N_SLOT * NCH * 3);
 
@@ -87,6 +87,7 @@ impl Engine {
             loop_kv: self.loop_kv,
             kv8: self.kv8,
             kv4: self.kv4,
+            kv4_swa: self.kv4_swa,
             n_swa,
             n_full,
             swa_page_bytes: swa_pb,
@@ -106,13 +107,14 @@ impl Engine {
         assert_eq!(state.loop_kv, self.loop_kv, "loop_kv mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
+        assert_eq!(state.kv4_swa, self.kv4_swa, "kv4_swa mode mismatch on CPU->GPU promotion");
         self.reset_stream(seq);
         self.stream_think.borrow_mut()[seq] = (state.n_pos, state.in_think);
         unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = state.in_think as u32; }
 
         let (n_swa, n_full) = self.paged_slots();
-        let swa_pb = crate::paged::page_bytes(self.kvb);
-        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        let swa_pb = self.kind_page_bytes(0);
+        let full_pb = self.kind_page_bytes(1);
         assert_eq!(state.n_swa, n_swa, "n_swa slot count mismatch on CPU->GPU promotion");
         assert_eq!(state.n_full, n_full, "n_full slot count mismatch on CPU->GPU promotion");
         assert_eq!(state.swa_page_bytes, swa_pb);
@@ -311,6 +313,9 @@ impl Engine {
         if self.kv4 {
             base ^= 0x6C6C_6F79_6434_3032u64;
         }
+        if self.kv4_swa {
+            base ^= 0x6B76_345F_7377_6131u64;
+        }
         let qf = self.qualia_fp.get();
         if qf == 0 { base } else { base ^ qf.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
     }
@@ -375,9 +380,9 @@ impl Engine {
             fingerprint: self.model_fingerprint(),
         }
     }
-    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` on full).
+    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; accounts for `--kv4` and `--kv4-all`).
     pub fn kind_page_bytes(&self, kind: usize) -> usize {
-        if kind == 1 && self.kv4 {
+        if self.kind_kv4(kind) {
             crate::kv4::KV4_PAGE_BYTES
         } else {
             crate::paged::page_bytes(self.kvb)
@@ -466,7 +471,7 @@ impl Engine {
             e.buf(&c.buf, 0, 3);
         }
         let a = PageCopyArgs { n_pages: n_pages as u32, src: src_pid, dst: dst_pid, pad: 0 };
-        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        let kname = if self.kind_kv4(kind) { "k_kv4_page_copy" } else { "k_page_copy" };
         e.pso(&self.gpu.pso(kname));
         e.bytes(&a, 5);
         e.dispatch((n_slots, 2 * NKV, 1), 128);
@@ -514,7 +519,7 @@ impl Engine {
         }
         e.buf(&sbuf, 0, 8);
         e.buf(&dbuf, 0, 9);
-        let kv4_reloc = kind == 1 && self.kv4;
+        let kv4_reloc = self.kind_kv4(kind);
         e.pso(&self.gpu.pso(if kv4_reloc { "k_kv4_reloc_rows" } else { "k_page_reloc_rows" }));
         for r in copies {
             if r.len == 0 { continue; }
@@ -597,7 +602,7 @@ impl Engine {
             (class.n_pages as u32, class.n_slots)
         };
         let a = PageCopyArgs { n_pages, src, dst, pad: 0 };
-        let kname = if kind == 1 && self.kv4 { "k_kv4_page_copy" } else { "k_page_copy" };
+        let kname = if self.kind_kv4(kind) { "k_kv4_page_copy" } else { "k_page_copy" };
         self.go(e, C_KVPREP, kname, &a, (n_slots, 2 * NKV, 1), 128);
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
@@ -1216,8 +1221,8 @@ impl Engine {
     /// `--kv-disk`'s answer for the paged cache: the pool a resident run would hold
     pub(super) fn pg_exact_bytes(&self) -> usize {
         let (n_swa, n_full) = self.paged_slots();
-        let swa_pb = crate::paged::page_bytes(self.kvb);
-        let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        let swa_pb = self.kind_page_bytes(0);
+        let full_pb = self.kind_page_bytes(1);
         crate::paged::pool_bytes_hybrid(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages(self.chunk), swa_pb, full_pb)
     }
     /// write pages [from, to) of the full-attention kind to the file and release them. Their rows are
@@ -1876,7 +1881,7 @@ impl Engine {
         }
         assert!(!s.meta.is_empty(), "a paged K/V snapshot carries the page-table meta blob");
         let meta = crate::kvsnap::Meta::decode(&s.meta);
-        let pb = crate::paged::page_bytes(self.kvb);
+        let pb = self.kind_page_bytes(0);
         let pids = {
             let mut pg = self.paged.borrow_mut();
             let p = pg.as_mut().expect("paged restore without a page pool");
@@ -1914,7 +1919,7 @@ impl Engine {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged snapshot without a page pool");
         let meta = crate::kvsnap::capture(p);
-        let pb = crate::paged::page_bytes(self.kvb);
+        let pb = self.kind_page_bytes(0);
         let mut kv = Vec::with_capacity(meta.page_count() * p.swa.n_slots * pb);
         for s in &p.seqs {
             for &pid in s.swa.entries.iter().filter(|&&pid| pid != crate::paged::INVALID) {

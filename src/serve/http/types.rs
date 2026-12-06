@@ -127,5 +127,6 @@ pub struct HttpShared {
     pub(super) streams: usize,
     pub(super) kv8: bool,
     pub(super) kv4: bool,
+    pub(super) kv4_swa: bool,
     pub(super) loop_cd: f32,
 }
