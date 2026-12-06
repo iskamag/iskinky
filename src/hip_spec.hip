@@ -206,14 +206,14 @@ extern "C" __global__ void k_copy_rows_f32(void * __b0, void * __b1, void * __b2
 
 struct ThinkUpdArgs {
     uint ntok, tok_open, n_close, pad;
-    uint tok_idx[16];
-    uint seq_id[16];
+    uint tok_idx[64];
+    uint seq_id[64];
     uint close_toks[12];
 };
 
 // GPU-stream-ordered `<|content_thinking|>` state update (pipeline-safe under 2-step greedy/sampled decode).
 // Reads TOKS[tok_idx[b]] on the GPU stream after any preceding argmax/sample write, updates state[seq_id[b]],
-// and writes the resulting bitmask into bits[0] for `k_add_bias_f32` (mode=2).
+// and writes the resulting 64-bit mask into bits[0..2] for `k_add_bias_f32` (mode=2).
 // Grid = (1, 1, 1), block = 32. Slot 5 = ThinkUpdArgs, 6 = TOKS (i32*), 8 = state (uint*), 9 = bits (uint*).
 extern "C" __global__ void k_think_upd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                        void * __b6, void * __b7, void * __b8, void * __b9) {
@@ -222,7 +222,7 @@ extern "C" __global__ void k_think_upd(void * __b0, void * __b1, void * __b2, vo
     uint * state = (uint *) __b8;
     uint * bits = (uint *) __b9;
     if (threadIdx.x == 0) {
-        uint mask = 0u;
+        uint mask0 = 0u, mask1 = 0u;
         for (uint b = 0u; b < a.ntok; ++b) {
             uint tok = TOKS[a.tok_idx[b]];
             uint seq = a.seq_id[b];
@@ -235,9 +235,13 @@ extern "C" __global__ void k_think_upd(void * __b0, void * __b1, void * __b2, vo
                 }
             }
             state[seq] = st;
-            if (st) mask |= (1u << b);
+            if (st) {
+                if (b < 32u) mask0 |= (1u << b);
+                else mask1 |= (1u << (b - 32u));
+            }
         }
-        bits[0] = mask;
+        bits[0] = mask0;
+        bits[1] = mask1;
     }
 }
 
@@ -498,7 +502,7 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -508,8 +512,8 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<false>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
-                          CS + seq * B.cs_stride, pa, 0u, CTR,
+    k_attn_paged_kv4_core<false>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr,
+                          CS + (ulong) seq * B.cs_stride, pa, 0u, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -525,7 +529,7 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -535,8 +539,8 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride,
-                          (const uint *) __b10, CS + seq * B.cs_stride, pa, T.sel_off, CTR,
+    k_attn_paged_kv4_core<true>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+                          (const uint *) __b10, CS + (ulong) seq * B.cs_stride, pa, T.sel_off, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -551,7 +555,7 @@ extern "C" __global__ void k_loopkv_attn_kv4_b(void * __b0, void * __b1, void * 
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -562,8 +566,8 @@ extern "C" __global__ void k_loopkv_attn_kv4_b(void * __b0, void * __b1, void * 
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<false, true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
-                          CS + seq * B.cs_stride, pa, 0u, CTR,
+    k_attn_paged_kv4_core<false, true>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr,
+                          CS + (ulong) seq * B.cs_stride, pa, 0u, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31),
                           (const uchar *) __b6);
 }
@@ -577,7 +581,7 @@ extern "C" __global__ void k_loopkv_attn_kv4_listed_b(void * __b0, void * __b1, 
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -588,8 +592,8 @@ extern "C" __global__ void k_loopkv_attn_kv4_listed_b(void * __b0, void * __b1, 
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<true, true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride,
-                          (const uint *) __b10, CS + seq * B.cs_stride, pa, T.sel_off, CTR,
+    k_attn_paged_kv4_core<true, true>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+                          (const uint *) __b10, CS + (ulong) seq * B.cs_stride, pa, T.sel_off, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31),
                           (const uchar *) __b6);
 }
@@ -1007,7 +1011,7 @@ struct VerifyPostConvMultiArgs {
     uint n_spans, tstride, in_off, out_off, convw_off;
     int res_off;
     uint save_hist, hist_slot, hist_ch_off, pad0;
-    uint ntok[8], slice0[8], cs_off[8];
+    uint ntok[64], slice0[64], cs_off[64];
 };
 
 // Grid = (E / 32, n_spans, 1), block = 32.

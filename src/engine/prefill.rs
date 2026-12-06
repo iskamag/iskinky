@@ -1183,7 +1183,7 @@ impl Engine {
                 let bd = self.batched.borrow();
                 let d = bd.as_ref().unwrap();
                 e.buf(&d.buf, 0, 3);
-                let a = DevCopyArgs { src: ar.logits, dst: (wi * d.stride + ar.logits as usize) as u32, n: self.n_vocab as u32, pad: 0 };
+                let a = DevCopyArgs { src: ar.logits, dst: d.logits_off + (wi * d.logits_stride) as u32, n: self.n_vocab as u32, pad: 0 };
                 self.go(&e, C_OMIX, "k_devcopy", &a, (self.n_vocab.div_ceil(1024), 1, 1), 1024);
                 // the same for the LM-head input, so a batched prefill can hand each agent its h_0
                 let h = DevCopyArgs { src: ar.fout, dst: (wi * d.stride + ar.fout as usize) as u32, n: E as u32, pad: 0 };

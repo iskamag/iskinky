@@ -27,29 +27,60 @@ impl Engine {
     // Supported configuration: paged K/V, no disk tier, no prune, no persona/LoRA, no CPU experts,
     // no fused mix. Prefill stays per stream (`Session::prefill`).
 
-    /// Allocate (or enlarge) the batched decode arena. Nothing may be in flight on the GPU.
+    /// Allocate (or enlarge) the batched decode arena with default `logits_cap = ntok`.
     pub(super) fn batch_arena(&self, ntok: usize) {
+        self.batch_arena_ex(ntok, ntok);
+    }
+
+    /// Allocate (or enlarge) the compact batched decode arena (`ntok` lean per-stream slices
+    /// without per-token logits/logits2 bloat, plus `logits_cap` shared logits staging rows).
+    /// Nothing may be in flight on the GPU.
+    pub(super) fn batch_arena_ex(&self, ntok: usize, logits_cap: usize) {
+        let logits_cap = logits_cap.max(1);
         let mut b = self.batched.borrow_mut();
-        if b.as_ref().is_some_and(|d| d.ntok >= ntok) { return; }
-        let stride = (self.ar.total as usize).div_ceil(64) * 64;
+        if b.as_ref().is_some_and(|d| d.ntok >= ntok && d.logits_cap >= logits_cap) { return; }
+        let ntok = b.as_ref().map_or(ntok, |d| d.ntok.max(ntok));
+        let logits_cap = b.as_ref().map_or(logits_cap, |d| d.logits_cap.max(logits_cap));
+        let stride = self.ar.batch_stride as usize;
         let base = stride * ntok;
         let as_off = base as u32;
         let tiles_off = as_off + (ntok * TOPK) as u32;
-        let ntiles_off = tiles_off + (ntok * TOPK * 3) as u32;
-        // 3 slots of pre-quantized Q8_0 activations (aligned to 64 floats); also sized for
-        // `k_moe_quant_act_b` across up to `ntok` slices (up to 16 under Dual-Row Tail at B=8).
+        let ntiles_off = tiles_off + (NEXP * 3) as u32;
+        // 3 slots of pre-quantized Q8_0 activations (up to 32 tokens for `k_mv_q8_b32`), also sized
+        // for 1-slot `k_mv_quant_b` over all `ntok` slices (`k_moe_gu_verify_b8`) and
+        // `k_moe_quant_act_b` over `ntok * TOPK` SiTU rows (`k_moe_down_verify_b8`).
         const XQ_MAX: usize = 4096;
         const Q8_SLOTS: usize = 3;
+        let xq_tok_cap = ntok.min(32).max(MVB_MAX_NT);
         let xq_off = ((ntiles_off as usize + 4).div_ceil(64) * 64) as u32;
-        let xq_floats = ((Q8_SLOTS * MVB_MAX_NT * XQ_MAX) / 4).max((ntok * TOPK * FF) / 4);
+        let xq_floats = ((Q8_SLOTS * xq_tok_cap * XQ_MAX) / 4)
+            .max((ntok * XQ_MAX) / 4)
+            .max((ntok * TOPK * FF) / 4);
         let xd_off = xq_off + xq_floats as u32;
-        let xd_floats = (Q8_SLOTS * MVB_MAX_NT * (XQ_MAX / 32)).max(ntok * TOPK * (FF / 32));
+        let xd_floats = (Q8_SLOTS * xq_tok_cap * (XQ_MAX / 32))
+            .max(ntok * (XQ_MAX / 32))
+            .max(ntok * TOPK * (FF / 32));
         // Expert-grouped verify down-projection partials: [ntok.max(MVB_MAX_NT)][TOPK][E] floats
         let dn_part_off = ((xd_off as usize + xd_floats).div_ceil(64) * 64) as u32;
         let dn_part_floats = ntok.max(MVB_MAX_NT) * TOPK * E;
-        let total = dn_part_off as usize + dn_part_floats;
+        // Compact logits region: `[logits_cap][logits_stride]` where each row holds
+        // `[logits: vocab_pad | amax: 512 | fout_tmp: E | fout2_tmp: E]`.
+        let logits_off = ((dn_part_off as usize + dn_part_floats).div_ceil(64) * 64) as u32;
+        let vocab_pad = (self.ar.vocab_pad as usize).div_ceil(64) * 64;
+        let amax_rel = vocab_pad as u32;
+        let fout_tmp_rel = amax_rel + 512;
+        let fout2_tmp_rel = fout_tmp_rel + E as u32;
+        let logits_stride = (fout2_tmp_rel as usize + E).div_ceil(64) * 64;
+        let total = logits_off as usize + logits_cap * logits_stride;
         let buf = self.gpu.buffer(total * 4);
-        *b = Some(BatchDec { buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off, dn_part_off });
+        let seq_map_ring = self.gpu.buffer_host(256 * MAX_BATCH * 4);
+        let attn_tok_ring = self.gpu.buffer_host(16384 * std::mem::size_of::<AttnTok>());
+        *b = Some(BatchDec {
+            buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off, dn_part_off,
+            logits_off, logits_stride, logits_cap, amax_rel, fout_tmp_rel, fout2_tmp_rel,
+            seq_map_ring, seq_map_cur: Cell::new(0),
+            attn_tok_ring, attn_tok_cur: Cell::new(0),
+        });
     }
 
     /// bytes the batched decode arena holds
@@ -65,11 +96,21 @@ impl Engine {
         e.buf(&self.ctr, 0, 7);
     }
 
-    /// Pack per-token stream slot IDs into one u64 (`seq + 1` in byte `b`; 0 falls back to `b`).
-    pub(super) fn pack_seq_map(items: &[(usize, usize)]) -> u64 {
+    /// Pack up to 4 stream slot IDs into one u32 (`seq + 1` in byte `b`; 0 falls back to `b`).
+    pub(super) fn pack_seq_map4(seqs: &[usize]) -> u32 {
+        let mut map = 0u32;
+        for (b, &seq) in seqs.iter().take(4).enumerate() {
+            assert!(seq < 255, "seq_map supports seq < 255");
+            map |= ((seq as u32) + 1) << (b * 8);
+        }
+        map
+    }
+
+    /// Pack up to 8 stream slot IDs into one u64 (`seq + 1` in byte `b`; 0 falls back to `b`).
+    pub(super) fn pack_seq_map8(seqs: &[usize]) -> u64 {
         let mut map = 0u64;
-        for (b, &(seq, _)) in items.iter().enumerate() {
-            assert!(b < MVB_MAX_NT && seq < 255, "seq_map supports up to {MVB_MAX_NT} tokens and seq < 255");
+        for (b, &seq) in seqs.iter().take(8).enumerate() {
+            assert!(seq < 255, "seq_map supports seq < 255");
             map |= ((seq as u64) + 1) << (b * 8);
         }
         map
@@ -185,7 +226,7 @@ impl Engine {
         assert!(self.paged_decode(), "the batched decode path is the paged path (INK_PAGED_KV=1)");
         assert!(items.len() >= 1 && items.len() <= self.streams,
             "a batched step decodes 1..=streams sequences");
-        assert!(items.len() <= MVB_MAX_NT, "at most {MVB_MAX_NT} streams per batched dispatch");
+        assert!(items.len() <= MAX_BATCH, "at most {MAX_BATCH} streams per batched dispatch");
         assert!(!(cfg.hidden && cfg.logits), "hidden-only and logits are exclusive");
         assert!(!self.tier_on(), "the disk tier is single-stream: batched decode cannot use it");
         assert!(!fuse_mix(), "INK_FUSE_MIX is not part of the batched path");
@@ -203,11 +244,18 @@ impl Engine {
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = logits && alpha != 0.0;
         let dual_tail = cd && self.dual_tail_enabled(items.len());
-        self.batch_arena(if dual_tail { items.len() * 2 } else { items.len() });
+        let ntok = items.len();
+        let want_logits_cap = if !logits {
+            1
+        } else if sampling.is_none() || cfg.stats {
+            ntok
+        } else {
+            ntok.min(32)
+        };
+        self.batch_arena_ex(if dual_tail { ntok * 2 } else { ntok }, want_logits_cap);
         let bd = self.batched.borrow();
         let d = bd.as_ref().unwrap();
-        let ntok = items.len();
-        let seq_map = Self::pack_seq_map(items);
+        let seqs: Vec<usize> = items.iter().map(|&(s, _)| s).collect();
         let e = Enc::new(cb);
         self.bind_batch(&e, d);
         self.encode_qualia_think_gpu(&e, items);
@@ -237,7 +285,7 @@ impl Engine {
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 0); }
-            cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref());
+            cur = self.layer_batch(&e, items, &seqs, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref());
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -256,7 +304,7 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
-                cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, shared_plan.as_ref());
+                cur = self.layer_batch(&e, items, &seqs, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, shared_plan.as_ref());
             }
             if !bak_slots.is_empty() {
                 for (b, &(seq, pos)) in items.iter().enumerate() { self.loop_kv_row_bak(&e, seq, pos, 1, &bak_slots, b); }
@@ -276,7 +324,7 @@ impl Engine {
                         self.copy_f32(&e, &d.buf, s_src + Arena::vec(cur), &d.buf, s_dst + self.ar.msg[blocks.len()], E as u32);
                     }
                 } else {
-                    self.contrast_logits_batch(&e, items, seq_map, d, cur, &blocks, prelude, shared_plan.as_ref());
+                    self.contrast_logits_batch(&e, items, &seqs, d, cur, &blocks, prelude, shared_plan.as_ref());
                 }
             }
         }
@@ -300,7 +348,7 @@ impl Engine {
                 cur = self.layer_verify_multi(&e, &real_spans, Some(&early_spans), ntok, 0, d, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
             }
         } else {
-            for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref()); }
+            for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, &seqs, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref()); }
         }
         if self.any_kivi() {
             for &(seq, pos) in items {
@@ -314,34 +362,44 @@ impl Engine {
             self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
         }
         if logits {
-            if cd {
-                if dual_tail {
-                    self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok * 2);
-                    for b in 0..ntok {
-                        let src = ((ntok + b) * d.stride) as u32 + self.ar.fout;
-                        let dst = (b * d.stride) as u32 + self.ar.fout2;
-                        self.copy_f32(&e, &d.buf, src, &d.buf, dst, E as u32);
-                    }
-                } else {
-                    self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
+            if cd && dual_tail {
+                self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok * 2);
+                for b in 0..ntok {
+                    let src = ((ntok + b) * d.stride) as u32 + self.ar.fout;
+                    let dst = (b * d.stride) as u32 + self.ar.fout2;
+                    self.copy_f32(&e, &d.buf, src, &d.buf, dst, E as u32);
                 }
-                self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, self.ar.logits, alpha, d, ntok);
             } else {
-                self.output_logits_batch(&e, cur, &blocks, self.ar.logits, d, ntok);
+                self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
             }
             if tap_on {
                 self.dspark_copy_tap(cb, &d.buf, self.ar.fout, d.stride as u32, ntok, 3);
             }
-            self.apply_qualia_logits(&e, self.ar.logits, d.stride as u32, ntok);
-        }
-        if let Some(samps) = sampling {
-            if logits {
-                self.encode_batch_sample(&e, items, samps, d.stride as u32, self.ar.logits, self.ar.amax, Some(self.compact_tok_off() as u32));
+            let chunk_cap = d.logits_cap;
+            for c0 in (0..ntok).step_by(chunk_cap) {
+                let cn = (ntok - c0).min(chunk_cap);
+                if cd {
+                    self.mv_loopcd_batch_chunk(&e, self.ar.fout, self.ar.fout2, alpha, d, c0, cn);
+                } else {
+                    self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, c0, cn);
+                }
+                self.apply_qualia_logits(&e, d.logits_off, d.logits_stride as u32, cn);
+                if let Some(samps) = sampling {
+                    self.encode_batch_sample(
+                        &e,
+                        &items[c0..c0 + cn],
+                        &samps[c0..c0 + cn],
+                        d.logits_stride as u32,
+                        d.logits_off,
+                        d.logits_off + d.amax_rel,
+                        Some((self.compact_tok_off() + c0) as u32),
+                    );
+                }
             }
         }
         // after the sampler: the chosen token is the stats row's `chosen` entry
         cfg.stats &= logits && sampling.is_some();
-        if cfg.stats { self.encode_logit_stats(&e, &d.buf, ntok, d.stride as u32, self.ar.logits, true); }
+        if cfg.stats { self.encode_logit_stats(&e, &d.buf, ntok, d.logits_stride as u32, d.logits_off, true); }
         e.end();
     }
 
@@ -357,13 +415,14 @@ impl Engine {
         compact_off: Option<u32>,
     ) {
         let ntok = items.len();
+        assert!(ntok <= MAX_BATCH, "encode_batch_sample supports up to {MAX_BATCH} items");
         let all_greedy = samps.iter().all(|s| s.is_greedy());
         let co = compact_off.unwrap_or(u32::MAX);
         if all_greedy {
             let nparts = 128u32;
             let mut am = ArgmaxBatchArgs {
                 logits_off, n: self.n_vocab as u32, part_off: scratch_off, nparts,
-                tstride, ntok: ntok as u32, compact_off: co, pad: 0, out_idx: [0; 8],
+                tstride, ntok: ntok as u32, compact_off: co, pad: 0, out_idx: [0; 64],
             };
             for (b, &(seq, pos)) in items.iter().enumerate() {
                 am.out_idx[b] = (self.tok_base(seq) + pos + 1) as u32;
@@ -371,30 +430,35 @@ impl Engine {
             self.go(e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, ntok, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax_b2", &am, (ntok, 1, 1), 32);
         } else {
-            let mut tk = TopkLogitsBArgs {
-                logits_off, n: self.n_vocab as u32, topk_off: scratch_off, tstride,
-                ntok: ntok as u32, pad0: 0, pad1: 0, pad2: 0, top_k: [1; 8],
-            };
-            let mut sa = SampleBatchArgs {
-                topk_off: scratch_off, tstride, ntok: ntok as u32, compact_off: co,
-                softcap: self.softcap, pad0: 0, pad1: 0, pad2: 0, s: [SampleStream::default(); 8],
-            };
-            for (b, (&(seq, pos), &sp)) in items.iter().zip(samps).enumerate() {
-                let k = if sp.is_greedy() { 1 } else { sp.top_k.clamp(1, 128) } as u32;
-                tk.top_k[b] = k;
-                sa.s[b] = SampleStream {
-                    temp: if sp.is_greedy() { 0.0 } else { sp.temp },
-                    top_p: sp.top_p,
-                    top_k: k,
-                    out_idx: (self.tok_base(seq) + pos + 1) as u32,
-                    rng_idx: seq as u32,
-                    pad: 0,
+            for c0 in (0..ntok).step_by(32) {
+                let cn = (ntok - c0).min(32);
+                let off = (c0 as u32) * tstride;
+                let co_c = compact_off.map_or(u32::MAX, |c| c + c0 as u32);
+                let mut tk = TopkLogitsBArgs {
+                    logits_off: logits_off + off, n: self.n_vocab as u32, topk_off: scratch_off + off, tstride,
+                    ntok: cn as u32, pad0: 0, pad1: 0, pad2: 0, top_k: [1; 64],
                 };
+                let mut sa = SampleBatchArgs {
+                    topk_off: scratch_off + off, tstride, ntok: cn as u32, compact_off: co_c,
+                    softcap: self.softcap, pad0: 0, pad1: 0, pad2: 0, s: [SampleStream::default(); 32],
+                };
+                for (b, (&(seq, pos), &sp)) in items[c0..c0 + cn].iter().zip(&samps[c0..c0 + cn]).enumerate() {
+                    let k = if sp.is_greedy() { 1 } else { sp.top_k.clamp(1, 128) } as u32;
+                    tk.top_k[b] = k;
+                    sa.s[b] = SampleStream {
+                        temp: if sp.is_greedy() { 0.0 } else { sp.temp },
+                        top_p: sp.top_p,
+                        top_k: k,
+                        out_idx: (self.tok_base(seq) + pos + 1) as u32,
+                        rng_idx: seq as u32,
+                        pad: 0,
+                    };
+                }
+                self.go(e, C_ARGMAX, "k_topk_logits_b", &tk, (cn, 1, 1), 256);
+                e.buf(&self.rng, 0, 8);
+                self.go(e, C_ARGMAX, "k_sample_topk_b", &sa, (cn, 1, 1), 128);
+                e.unbind(8);
             }
-            self.go(e, C_ARGMAX, "k_topk_logits_b", &tk, (ntok, 1, 1), 256);
-            e.buf(&self.rng, 0, 8);
-            self.go(e, C_ARGMAX, "k_sample_topk_b", &sa, (ntok, 1, 1), 128);
-            e.unbind(8);
         }
     }
 
@@ -454,9 +518,15 @@ impl Engine {
     }
 
     /// One stream's logits of the last batched step (test/dev read; a decode loop reads `token_at`).
-    pub fn batch_logits(&self, seq: usize) -> Vec<f32> { self.batch_logits_at(seq, self.ar.logits) }
+    pub fn batch_logits(&self, seq: usize) -> Vec<f32> {
+        let bd = self.batched.borrow();
+        let d = bd.as_ref().expect("batch_logits before the first batched step");
+        assert!(seq < d.logits_cap, "stream {seq} of {}", d.logits_cap);
+        d.buf.read_range::<f32>((d.logits_off as usize + seq * d.logits_stride) * 4, self.n_vocab)
+    }
     /// One stream's vector at arena offset `off` of the last batched step.
     pub fn batch_logits_at(&self, seq: usize, off: u32) -> Vec<f32> {
+        if off == self.ar.logits { return self.batch_logits(seq); }
         let bd = self.batched.borrow();
         let d = bd.as_ref().expect("batch_logits before the first batched step");
         assert!(seq < d.ntok, "stream {seq} of {}", d.ntok);
@@ -501,58 +571,144 @@ impl Engine {
         self.mix_batch(e, C_OMIX, &[j], d, ntok);
     }
 
-    /// Batched fused --loop-cd lm_head: one pass over output.weight for all streams' (last, early) pairs.
-    pub(super) fn mv_loopcd_batch(&self, e: &Enc, in_last: u32, in_early: u32, dst: u32, alpha: f32, d: &BatchDec, ntok: usize) {
-        assert!(self.output.ty != T_Q8_0 || self.output.k as usize <= LM_XQ_MAX,
-            "output.weight K={} exceeds LM_XQ_MAX={LM_XQ_MAX}", self.output.k);
-        let mut seg = Self::seg(&self.output, in_last, dst);
+    /// Select the fastest Q8_0 batched GEMV kernel for `cn <= 32` tokens.
+    #[inline]
+    fn mv_q8_kernel_name(cn: usize) -> &'static str {
+        if cn > 16 { "k_mv_q8_b32" }
+        else if cn > MVB_MAX_NT { "k_mv_q8_b16" }
+        else if cn > MVB_NT { "k_mv_q8_b8" }
+        else { "k_mv_q8_b" }
+    }
+
+    /// Batched lm_head for chunk `c0 .. c0 + cn` (`cn <= d.logits_cap`), writing into
+    /// `d.logits_off + (0..cn) * d.logits_stride`.
+    pub(super) fn mv_lmhead_batch_chunk(&self, e: &Enc, in_off: u32, d: &BatchDec, c0: usize, cn: usize) {
+        if self.skip.get() & (1 << C_LMHEAD) != 0 { return; }
         let strict = strict_parity();
         if !strict && self.output.ty == T_Q8_0 && (self.output.k as usize) <= 4096 && self.output.k % 32 == 0 {
-            // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
-            // Blend in fp32 inside k_mv_quant_b (pad0=1, pad1=alpha.to_bits()) and run single-pass k_mv_q8_b!
-            let qa = MvQuantBArgs {
-                nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
-                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 1, pad1: alpha.to_bits(), pad2: 0,
-                in_off: [in_last, in_early, 0, 0],
-                k: [self.output.k, self.output.k, 0, 0],
-            };
-            self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, ntok, 1), 32);
+            let mut seg = Self::seg(&self.output, in_off, d.logits_off);
             seg.nrows = self.n_vocab as u32;
             seg.tg_start = 0;
             seg.pad[0] = 0;
             let tg = seg.nrows.div_ceil(8);
-            let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
-            a.seg[0] = seg;
-            let q = MvQ8BArgs {
-                b: MvBArgs { a, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: 0 },
-                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0,
-            };
-            let kname = if ntok > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
-            self.go(e, C_LMHEAD, kname, &q, (tg as usize, 1, 1), 128);
+            for sub0 in (0..cn).step_by(32) {
+                let subn = (cn - sub0).min(32);
+                let in_base = ((c0 + sub0) * d.stride) as u32;
+                let out_base = d.logits_off + (sub0 * d.logits_stride) as u32;
+                let qa = MvQuantBArgs {
+                    nslot: 1, ntok: subn as u32, tstride: d.stride as u32,
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: subn as u32,
+                    in_off: [in_off + in_base, 0, 0, 0],
+                    k: [self.output.k, 0, 0, 0],
+                };
+                self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, subn, 1), 32);
+                let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
+                a.seg[0] = seg;
+                a.seg[0].out_off = out_base;
+                let q = MvQ8BArgs {
+                    b: MvBArgs { a, ntok: subn as u32, tstride: d.logits_stride as u32, cs_stride: CS_SEQ as u32, pad: 0 },
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: subn as u32,
+                };
+                self.go(e, C_LMHEAD, Self::mv_q8_kernel_name(subn), &q, (tg as usize, 1, 1), 128);
+            }
             return;
         }
+        // Strict parity or non-Q8_0 (Q6_K) fallback: stage fout into each logits row's `fout_tmp`
+        // so `k_mv_b` reads and writes using the uniform `d.logits_stride`!
+        for t in 0..cn {
+            self.copy_f32(e, &d.buf, ((c0 + t) * d.stride) as u32 + in_off,
+                          &d.buf, d.logits_off + (t * d.logits_stride) as u32 + d.fout_tmp_rel, E as u32);
+        }
+        let seg = Self::seg(&self.output, d.logits_off + d.fout_tmp_rel, d.logits_off);
+        let nr: u32 = if strict { 8 } else { 4 };
+        let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
+        a.seg[0] = seg;
+        a.seg[0].tg_start = 0;
+        a.seg[0].pad[0] = if strict { 0 } else { nr };
+        let tg = seg.nrows.div_ceil(4 * nr);
+        for sub0 in (0..cn).step_by(MVB_NT) {
+            let subn = (cn - sub0).min(MVB_NT);
+            let mut ac = a;
+            let off = (sub0 * d.logits_stride) as u32;
+            ac.seg[0].in_off += off;
+            ac.seg[0].out_off += off;
+            let b = MvBArgs { a: ac, ntok: subn as u32, tstride: d.logits_stride as u32, cs_stride: CS_SEQ as u32, pad: 0 };
+            self.go(e, C_LMHEAD, "k_mv_b", &b, (tg as usize, 1, 1), 128);
+        }
+    }
+
+    /// Batched fused --loop-cd lm_head for chunk `c0 .. c0 + cn` (`cn <= d.logits_cap`), writing into
+    /// `d.logits_off + (0..cn) * d.logits_stride`.
+    pub(super) fn mv_loopcd_batch_chunk(&self, e: &Enc, in_last: u32, in_early: u32, alpha: f32, d: &BatchDec, c0: usize, cn: usize) {
+        assert!(self.output.ty != T_Q8_0 || self.output.k as usize <= LM_XQ_MAX,
+            "output.weight K={} exceeds LM_XQ_MAX={LM_XQ_MAX}", self.output.k);
+        if self.skip.get() & (1 << C_LMHEAD) != 0 { return; }
+        let strict = strict_parity();
+        if !strict && self.output.ty == T_Q8_0 && (self.output.k as usize) <= 4096 && self.output.k % 32 == 0 {
+            // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
+            // Blend in fp32 inside k_mv_quant_b (pad0=1, pad1=alpha.to_bits()) and run single-pass k_mv_q8_b*!
+            let mut seg = Self::seg(&self.output, in_last, d.logits_off);
+            seg.nrows = self.n_vocab as u32;
+            seg.tg_start = 0;
+            seg.pad[0] = 0;
+            let tg = seg.nrows.div_ceil(8);
+            for sub0 in (0..cn).step_by(32) {
+                let subn = (cn - sub0).min(32);
+                let in_base = ((c0 + sub0) * d.stride) as u32;
+                let out_base = d.logits_off + (sub0 * d.logits_stride) as u32;
+                let qa = MvQuantBArgs {
+                    nslot: 1, ntok: subn as u32, tstride: d.stride as u32,
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 1, pad1: alpha.to_bits(), pad2: subn as u32,
+                    in_off: [in_last + in_base, in_early + in_base, 0, 0],
+                    k: [self.output.k, self.output.k, 0, 0],
+                };
+                self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, subn, 1), 32);
+                let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
+                a.seg[0] = seg;
+                a.seg[0].out_off = out_base;
+                let q = MvQ8BArgs {
+                    b: MvBArgs { a, ntok: subn as u32, tstride: d.logits_stride as u32, cs_stride: CS_SEQ as u32, pad: 0 },
+                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: subn as u32,
+                };
+                self.go(e, C_LMHEAD, Self::mv_q8_kernel_name(subn), &q, (tg as usize, 1, 1), 128);
+            }
+            return;
+        }
+        for t in 0..cn {
+            let src_base = ((c0 + t) * d.stride) as u32;
+            let dst_base = d.logits_off + (t * d.logits_stride) as u32;
+            self.copy_f32(e, &d.buf, src_base + in_last, &d.buf, dst_base + d.fout_tmp_rel, E as u32);
+            self.copy_f32(e, &d.buf, src_base + in_early, &d.buf, dst_base + d.fout2_tmp_rel, E as u32);
+        }
+        let mut seg = Self::seg(&self.output, d.logits_off + d.fout_tmp_rel, d.logits_off);
         let nr: u32 = if strict { 8 } else { 4 };
         seg.pad[0] = if strict { 0 } else { nr };
         let tg = seg.nrows.div_ceil(4 * nr);
-        for c0 in (0..ntok).step_by(MVB_NT) {
-            let cn = (ntok - c0).min(MVB_NT);
-            let off = (c0 * d.stride) as u32;
+        for sub0 in (0..cn).step_by(MVB_NT) {
+            let subn = (cn - sub0).min(MVB_NT);
+            let off = (sub0 * d.logits_stride) as u32;
             let mut s = seg;
             s.in_off += off;
             s.out_off += off;
             let a = LoopCdMvArgs {
-                seg: s, early_off: in_early + off, n_vocab: self.n_vocab as u32, ntok: cn as u32,
-                tstride: d.stride as u32, alpha, pad: [0; 3],
+                seg: s, early_off: d.logits_off + d.fout2_tmp_rel + off, n_vocab: self.n_vocab as u32, ntok: subn as u32,
+                tstride: d.logits_stride as u32, alpha, pad: [0; 3],
             };
             self.go(e, C_LMHEAD, "k_mv_loopcd_b", &a, (tg as usize, 1, 1), 128);
         }
     }
 
-    /// The head of a batched step: the output mix and lm_head for every stream, into `dst`.
-    pub(super) fn output_logits_batch(&self, e: &Enc, cur: usize, blocks: &[usize], dst: u32, d: &BatchDec, ntok: usize) {
-        let ar = self.ar;
-        self.output_mix_batch(e, cur, blocks, ar.fout, d, ntok);
-        self.mv_batch(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)], MvArgs::default(), d, ntok, 0);
+    /// Batched fused --loop-cd lm_head (writes `0..ntok` into `d.logits_off`).
+    pub(super) fn mv_loopcd_batch(&self, e: &Enc, in_last: u32, in_early: u32, alpha: f32, d: &BatchDec, ntok: usize) {
+        assert!(ntok <= d.logits_cap, "mv_loopcd_batch ntok {ntok} > logits_cap {}", d.logits_cap);
+        self.mv_loopcd_batch_chunk(e, in_last, in_early, alpha, d, 0, ntok);
+    }
+
+    /// The head of a batched step: the output mix and lm_head for every stream, into `d.logits_off`.
+    pub(super) fn output_logits_batch(&self, e: &Enc, cur: usize, blocks: &[usize], d: &BatchDec, ntok: usize) {
+        assert!(ntok <= d.logits_cap, "output_logits_batch ntok {ntok} > logits_cap {}", d.logits_cap);
+        self.output_mix_batch(e, cur, blocks, self.ar.fout, d, ntok);
+        self.mv_lmhead_batch_chunk(e, self.ar.fout, d, 0, ntok);
     }
 
     /// `--loop-cd` in a batched step: the contrast pass's post-tail hidden vector of every stream into `ar.fout2`.
@@ -561,25 +717,25 @@ impl Engine {
     /// stream's snapshot (its slice holds it) before the real tail, which overwrites the K/V rows the
     /// contrast tail writes at the current position, and every stream's tail conv state is saved and put
     /// back because the 3-tap ring is not idempotent.
-    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize, shared_plan: Option<&SharedReadPlan>) {
+    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seqs: &[usize], d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize, shared_plan: Option<&SharedReadPlan>) {
         let ntok = items.len();
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 0); }
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         self.in_cd_tail.set(true);
-        for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, shared_plan); }
+        for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seqs, d, ip, ip, early, &mut st, None, &mut va, &pinned, shared_plan); }
         self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 1); }
     }
 
-    /// `k_mv_b` over every stream: same segment list, one weight fetch per row for all tokens
-    pub(super) fn mv_batch(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, d: &BatchDec, ntok: usize, seq_map: u64) {
+    /// `k_mv_b` / `k_mv_q8_b*` / `k_mv_f16_b*` over every stream: same segment list, one weight fetch per row for up to 32 tokens.
+    pub(super) fn mv_batch(&self, e: &Enc, cls: u32, segs: &[Seg], post: MvArgs, d: &BatchDec, ntok: usize, seqs: &[usize]) {
         if self.skip.get() & (1 << cls) != 0 { return; }
         let strict = strict_parity();
         // Zero-LDS Q8_0 fast path: pre-quantize each unique (in_off, K) once into BatchDec scratch
-        // and stream Q8_0 rows at NR=1 row/wave (4 rows/WG, 0 LDS) for full CU occupancy.
+        // and stream Q8_0 rows across up to 32 tokens per weight fetch (`k_mv_q8_b32`).
         if !strict && post.post == 0 && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_Q8_0 && s.epi <= 1 && (s.k as usize) <= 4096 && s.k % 32 == 0)
         {
@@ -608,12 +764,13 @@ impl Engine {
                     a_base.seg[i].pad[0] = qidx[i];
                     tg += s.nrows.div_ceil(8);
                 }
-                for c0 in (0..ntok).step_by(MVB_MAX_NT) {
-                    let cn = (ntok - c0).min(MVB_MAX_NT);
+                let needs_seq = !seqs.is_empty() && segs.iter().any(|s| s.epi == 1);
+                for c0 in (0..ntok).step_by(32) {
+                    let cn = (ntok - c0).min(32);
                     let off = (c0 * d.stride) as u32;
                     let mut qa = MvQuantBArgs {
                         nslot: nslot as u32, ntok: cn as u32, tstride: d.stride as u32,
-                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: cn as u32,
                         in_off: [0; 4], k: [0; 4],
                     };
                     let mut max_nb = 0u32;
@@ -631,47 +788,56 @@ impl Engine {
                             if ac.seg[i].res_off >= 0 { ac.seg[i].res_off += off as i32; }
                         }
                     }
-                    let (sm_lo, sm_hi) = if c0 == 0 {
-                        (seq_map as u32, (seq_map >> 32) as u32)
+                    let (sm_lo, sm_hi, pad1) = if needs_seq {
+                        let sub = &seqs[c0..c0 + cn];
+                        if cn <= MVB_MAX_NT {
+                            let sm = Self::pack_seq_map8(sub);
+                            (sm as u32, (sm >> 32) as u32, cn as u32)
+                        } else {
+                            let slot_i = d.seq_map_cur.get() & 255;
+                            d.seq_map_cur.set(slot_i + 1);
+                            let byte_off = slot_i * MAX_BATCH * 4;
+                            let mut tmp = [0u32; 32];
+                            for (i, &s) in sub.iter().enumerate() { tmp[i] = s as u32; }
+                            d.seq_map_ring.write_range(byte_off, &tmp[..cn]);
+                            let ptr = (d.seq_map_ring.dev_ptr() as u64) + (byte_off as u64);
+                            (ptr as u32, (ptr >> 32) as u32, (cn as u32) | 0x8000_0000)
+                        }
                     } else {
-                        (0u32, 0u32)
+                        (0u32, 0u32, cn as u32)
                     };
                     let q = MvQ8BArgs {
                         b: MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: sm_lo },
-                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: sm_hi, pad1: 0,
+                        xq_off: d.xq_off, xd_off: d.xd_off, pad0: sm_hi, pad1,
                     };
-                    let kname = if cn > MVB_NT { "k_mv_q8_b8" } else { "k_mv_q8_b" };
-                    self.go(e, cls, kname, &q, (tg as usize, 1, 1), 128);
+                    self.go(e, cls, Self::mv_q8_kernel_name(cn), &q, (tg as usize, 1, 1), 128);
                 }
                 return;
             }
         }
-        // Zero-LDS F16 fast path (router + loop controller down): 4 rows/WG x 4 waves split-K
-        // (4x less FP32 activation L2 traffic & f32->f16 conversion, 64..192 waves across 60 CUs,
-        // and 4-way parallel topk_sg in the last workgroup).
+        // Zero-LDS F16 fast path (router + loop controller down): 4 rows/WG for NT<=8, 2 rows/WG
+        // for NT=16 (`k_mv_f16_b16`, 0 spills!).
         if !strict && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_F16 && s.epi == 0 && s.k % 8 == 0)
         {
-            let mut a_base = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
-            let mut tg = 0u32;
-            for (i, s) in segs.iter().enumerate() {
-                a_base.seg[i] = *s;
-                a_base.seg[i].tg_start = tg;
-                tg += s.nrows.div_ceil(4);
-            }
-            for c0 in (0..ntok).step_by(MVB_MAX_NT) {
-                let cn = (ntok - c0).min(MVB_MAX_NT);
-                let mut ac = a_base;
-                if c0 > 0 {
-                    let off = (c0 * d.stride) as u32;
-                    for i in 0..segs.len() {
+            for c0 in (0..ntok).step_by(16) {
+                let cn = (ntok - c0).min(16);
+                let nr_wg = if cn > MVB_MAX_NT { 2u32 } else { 4u32 };
+                let mut ac = MvArgs { nseg: segs.len() as u32, eps: self.eps, ..post };
+                let mut tg = 0u32;
+                let off = (c0 * d.stride) as u32;
+                for (i, s) in segs.iter().enumerate() {
+                    ac.seg[i] = *s;
+                    ac.seg[i].tg_start = tg;
+                    if c0 > 0 {
                         ac.seg[i].in_off += off;
                         ac.seg[i].out_off += off;
                     }
-                    if ac.post == 1 { ac.sel_off += off; }
+                    tg += s.nrows.div_ceil(nr_wg);
                 }
+                if c0 > 0 && ac.post == 1 { ac.sel_off += off; }
                 let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: 0 };
-                let kname = if cn > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
+                let kname = if cn > MVB_MAX_NT { "k_mv_f16_b16" } else if cn > MVB_NT { "k_mv_f16_b8" } else { "k_mv_f16_b" };
                 self.go(e, cls, kname, &b, (tg as usize, 1, 1), 128);
             }
             return;
@@ -702,7 +868,7 @@ impl Engine {
                 }
                 if ac.post == 1 { ac.sel_off += off; }
             }
-            let chunk_sm = if c0 < 8 { (seq_map >> (c0 * 8)) as u32 } else { 0u32 };
+            let chunk_sm = if c0 < seqs.len() { Self::pack_seq_map4(&seqs[c0..(c0 + cn).min(seqs.len())]) } else { 0u32 };
             let b = MvBArgs { a: ac, ntok: cn as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pad: chunk_sm };
             self.go(e, cls, "k_mv_b", &b, (tg as usize, 1, 1), 128);
         }
@@ -730,7 +896,7 @@ impl Engine {
         let segs: Vec<Seg> = jobs.iter().zip(&ctrls).map(|(j, &c)| {
             Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
         }).collect();
-        self.mv_batch(e, C_CTRLD, &segs, MvArgs::default(), d, ntok, 0);
+        self.mv_batch(e, C_CTRLD, &segs, MvArgs::default(), d, ntok, &[]);
         for (j, &c) in jobs.iter().zip(&ctrls) {
             self.apply_qualia_ctrl_bias(e, ip, slot, c, j.out_off, d.stride as u32, ntok, 0);
             self.eval_qualia_ctrl_probe(e, ip, slot, c, j.out_off, d.stride as u32, ntok);
@@ -758,6 +924,7 @@ impl Engine {
                     eligible.push((b, seq, pos, &p.seqs[seq].full.entries));
                 }
             }
+            if eligible.len() > MVB_MAX_NT { return None; }
             let plan = build_shared_read_plan(&eligible)?;
             // Avoid 3-kernel launch overhead on short shared prefixes where coalescing doesn't pay
             // for the extra shared + combine dispatches (~4K shared tokens on KV4, ~1K on fp16/KV8).
@@ -812,7 +979,7 @@ impl Engine {
             tau: [0.0; 8],
         };
         let mut priv_toks: Vec<AttnTok> = Vec::with_capacity(ntok_s);
-        let max_priv_sp = (MAX_SPLIT - plan.shared_splits).min(32).max(1);
+        let max_priv_sp = (BATCH_MAX_SPLIT - plan.shared_splits).min(16).max(1);
         for (qb, (&(b, seq, pos), priv_list)) in plan.members.iter().zip(&plan.priv_pages).enumerate() {
             let tau = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
             let n_priv = priv_list.len();
@@ -871,10 +1038,25 @@ impl Engine {
         let mut a = base;
         if defer_combine { a.pad = 1; }
         let (hot_desc_lo, hot_desc_hi) = if !swa && listed { self.hot_cache_desc_ptr() } else { (0, 0) };
+        let (tok_ptr_lo, tok_ptr_hi) = if group.len() > 8 {
+            let ring_cap = d.attn_tok_ring.length() / std::mem::size_of::<AttnTok>();
+            assert!(group.len() <= ring_cap, "attn_batch_group len {} > ring cap {ring_cap}", group.len());
+            let mut cur = d.attn_tok_cur.get();
+            if cur + group.len() > ring_cap { cur = 0; }
+            d.attn_tok_cur.set(cur + group.len());
+            let byte_off = cur * std::mem::size_of::<AttnTok>();
+            d.attn_tok_ring.write_range(byte_off, group);
+            let p = (d.attn_tok_ring.dev_ptr() as u64) + (byte_off as u64);
+            (p as u32, (p >> 32) as u32)
+        } else {
+            (0, 0)
+        };
         let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-                                       pt_base, pt_stride, tok: [AttnTok::default(); 8] };
-        ba.tok[..group.len()].copy_from_slice(group);
+                                       pt_base, pt_stride, tok: [AttnTok::default(); 8], tok_ptr_lo, tok_ptr_hi };
+        if group.len() <= 8 {
+            ba.tok[..group.len()].copy_from_slice(group);
+        }
         if listed {
             // a listed read addresses `nkeys / KV_BLK` pages of the list; both builders emit whole pages
             assert!(group.iter().all(|t| t.nkeys as usize % crate::paged::KV_BLK == 0),
@@ -901,7 +1083,7 @@ impl Engine {
     /// One layer of a batched decode step: the single-token layer with a token axis. The arena offsets
     /// are the single-token `Arena` offsets, relative to each stream's slice.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seqs: &[usize], d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                    msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], shared_plan: Option<&SharedReadPlan>) -> usize {
         let ntok = items.len();
         self.done.set(self.done.get() + 1);
@@ -947,7 +1129,7 @@ impl Engine {
         let mut segs = vec![Self::seg(&l.wq, xin[0], ar.q), Self::seg(&l.wgate, xin[0], ar.gate), Self::seg(&l.wrel, xin[0], ar.rel),
                             Self::seg(&l.wsink, xin[0], ar.sink), Self::seg(&l.wk, xin[1], ar.k), Self::seg(&l.wv, xin[2], ar.v)];
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) { segs.push(Self::seg(kp, xin[1], ar.kdyn)); segs.push(Self::seg(vp, xin[2], ar.vdyn)); }
-        self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seq_map);
+        self.mv_batch(e, C_QKV, &segs, MvArgs::default(), d, ntok, seqs);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, ar.gate, d.stride as u32, ntok, 0);
 
         // ---- paged decode attention, one dispatch per page-set kind over the tokens that read it.
@@ -973,7 +1155,7 @@ impl Engine {
         let slot_i = self.slot_kind[slot].1 as u32;
         let use_kivi = self.slot_kivi(l.swa);
         let active_shared = if !l.swa { shared_plan } else { None };
-        let shared_mask = active_shared.map_or(0u8, |sp| sp.member_mask);
+        let shared_mask = active_shared.map_or(0u64, |sp| sp.member_mask);
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut listed: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut hot_reqs: Vec<HotReq> = Vec::new();
@@ -985,7 +1167,18 @@ impl Engine {
             let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
             let first_pos = if l.swa { (pos + 1).saturating_sub(self.swa_win).max(swa_floor) } else { 0 };
             let nkeys = pos + 1 - first_pos;
-            let kps = Self::split_kps(nkeys);
+            // Adaptive split-K at wide B (non-strict): when B>=8, B x NKV already fills 60 CUs,
+            // so trimming redundant splits cuts Q/R/sink reloads & split-K partial DRAM traffic 4-8x!
+            let no_adapt = strict_parity() || env_flag("INK_NO_ADAPTIVE_SPLIT");
+            let kps_for = |nk: usize| -> usize {
+                if no_adapt || ntok < 8 {
+                    Self::split_kps(nk)
+                } else {
+                    let sp = (32 / ntok).clamp(1, SPLITS);
+                    KPS_CHUNK * nk.div_ceil(KPS_CHUNK * sp).max(nk.div_ceil(KPS_CHUNK * BATCH_MAX_SPLIT))
+                }
+            };
+            let kps = kps_for(nkeys);
             let mut t = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
                                   nsplit: nkeys.div_ceil(kps) as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
                                   sel_off: 0, slice: b as u32 };
@@ -1009,7 +1202,7 @@ impl Engine {
             } else if mapped {
                 if use_kivi {
                     let nkeys_span = (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1));
-                    let kps_k = Self::split_kps(nkeys_span);
+                    let kps_k = kps_for(nkeys_span);
                     t.nkeys = nkeys_span as u32;
                     t.kps = kps_k as u32;
                     t.nsplit = nkeys_span.div_ceil(kps_k) as u32;
@@ -1030,7 +1223,7 @@ impl Engine {
                 } else {
                     if use_kivi {
                         let nkeys_span = (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1));
-                        let kps_k = Self::split_kps(nkeys_span);
+                        let kps_k = kps_for(nkeys_span);
                         t.nkeys = nkeys_span as u32;
                         t.kps = kps_k as u32;
                         t.nsplit = nkeys_span.div_ceil(kps_k) as u32;
@@ -1042,6 +1235,11 @@ impl Engine {
         if !sparse_reqs.is_empty() {
             let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &sparse_reqs);
             let list_stride = self.list_stride();
+            let sparse_max_sp = if strict_parity() || env_flag("INK_NO_ADAPTIVE_SPLIT") || sparse_reqs.len() < 8 {
+                BATCH_MAX_SPLIT
+            } else {
+                (64 / sparse_reqs.len()).clamp(1, BATCH_MAX_SPLIT)
+            };
             for ((listed_idx, seq, pos), (sel_off, n_sel)) in sparse_meta.into_iter().zip(sel_res) {
                 hot_reqs.push(HotReq {
                     seq,
@@ -1051,7 +1249,7 @@ impl Engine {
                     pf_off: (self.pf_list_slot(seq) * list_stride) as u32,
                     par: pos & 1,
                 });
-                let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
+                let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, sparse_max_sp);
                 let t = &mut listed[listed_idx];
                 t.first_pos = 0;
                 t.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
@@ -1085,7 +1283,7 @@ impl Engine {
         let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
         so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
-        self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seq_map);
+        self.mv_batch(e, C_WO, &[so], MvArgs::default(), d, ntok, seqs);
         self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostAttn, Arena::vec(mid), d.stride as u32, ntok, 0);
         self.apply_qualia_lowrank(e, ip, slot, crate::qualia::BiasTarget::PostAttn, xin[0], Arena::vec(mid), d.stride as u32, ntok);
@@ -1110,7 +1308,7 @@ impl Engine {
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let split_router = self.qualia_needs_split_router(ip, slot);
         let rpost = MvArgs { post: (!split_router) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok, seq_map);
+        self.mv_batch(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost, d, ntok, seqs);
         if split_router {
             self.eval_qualia_route_soft(e, ip, slot, ar.rlog, d.stride as u32, ntok);
             self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::RouterLogit, ar.rlog, d.stride as u32, ntok, 0);
@@ -1148,14 +1346,15 @@ impl Engine {
             && ntok >= 2
             && *ALLOW_TILED_MOE.get_or_init(|| std::env::var_os("INK_BATCH_TILED_MOE").map_or(true, |v| v != "0"));
         let bma = MoeBArgs { a: ma, ntok: ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-                             as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: seq_map as u32 };
+                             as_off: d.as_off, tiles_off: d.tiles_off, ntiles_off: d.ntiles_off, pad: 0 };
         let ta = TileArgs { ntok: ntok as u32, tstride: d.stride as u32, sel_off: sel, as_off: d.as_off, tiles_off: d.tiles_off,
                             ntiles_off: d.ntiles_off, pad: [0; 2] };
         self.go(e, C_TOPK, "k_moe_tiles_dec_b", &ta, (1, 1, 1), 128);
+        let tile_grid_y = (ntok * TOPK).min(NEXP);
         if tiled_moe && l.gu.ty == T_IQ4_XS {
             let qa = MvQuantBArgs {
                 nslot: 1, ntok: ntok as u32, tstride: d.stride as u32,
-                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: 0,
+                xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: 0, pad2: ntok as u32,
                 in_off: [x_off, 0, 0, 0],
                 k: [E as u32, 0, 0, 0],
             };
@@ -1164,10 +1363,10 @@ impl Engine {
             bma_gu.a.norm_off = d.xq_off as i32;
             bma_gu.a.ss_off = d.xd_off as i32;
             let gu_k = if ntok > MVB_NT { "k_moe_gu_verify_b8" } else { "k_moe_gu_verify_b" };
-            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, ntok * TOPK, 1), 128);
+            self.go(e, C_GU, gu_k, &bma_gu, (FF / 8, tile_grid_y, 1), 128);
         } else {
             let gu_k = if ntok > MVB_NT { "k_moe_gu_b8" } else { "k_moe_gu_b" };
-            self.go(e, C_GU, gu_k, &bma, (FF / 4, ntok * TOPK, 1), 128);
+            self.go(e, C_GU, gu_k, &bma, (FF / 4, tile_grid_y, 1), 128);
         }
         if tiled_moe && l.dn.ty == T_IQ4_NL {
             let mqa = MoeQuantActArgs {
@@ -1180,7 +1379,7 @@ impl Engine {
             bma_dn.a.norm_off = d.xq_off as i32;
             bma_dn.a.ss_off = d.xd_off as i32;
             let dn_k = if ntok > MVB_NT { "k_moe_down_verify_b8" } else { "k_moe_down_verify_b" };
-            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, ntok * TOPK, 1), 128);
+            self.go(e, C_DOWN, dn_k, &bma_dn, (E / 16, tile_grid_y, 1), 128);
             let spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
                 .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
                 .collect();
@@ -1192,7 +1391,7 @@ impl Engine {
                 if c0 > 0 { e.buf(&d.buf, c0 * d.stride * 4, 2); }
                 let bma_c = MoeBArgs {
                     ntok: cn as u32,
-                    pad: (seq_map >> (c0 * 8)) as u32,
+                    pad: Self::pack_seq_map4(&seqs[c0..c0 + cn]),
                     ..bma
                 };
                 self.go(e, C_DOWN, "k_moe_down_b", &bma_c, ((E as u32 / dn_rw / 4) as usize, cn, 1), 128);
@@ -1564,14 +1763,14 @@ impl Engine {
             self.qualia_think_mode.set(0);
             return;
         };
-        assert!(items.len() <= 16, "k_think_upd supports up to 16 streams");
+        assert!(items.len() <= MAX_BATCH, "k_think_upd supports up to {MAX_BATCH} streams");
         let mut a = ThinkUpdArgs {
             ntok: items.len() as u32,
             tok_open,
             n_close: self.tok_think_close.len().min(12) as u32,
             pad: 0,
-            tok_idx: [0; 16],
-            seq_id: [0; 16],
+            tok_idx: [0; 64],
+            seq_id: [0; 64],
             close_toks: [0; 12],
         };
         for (b, &(seq, pos)) in items.iter().enumerate() {
@@ -2020,7 +2219,7 @@ impl Engine {
 
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
     pub fn attach_dspark(&self, path: &str, max_draft: usize) {
-        let cap = self.chunk.max(crate::specdec::SPEC_MAX_VERIFY);
+        let cap = self.chunk.max(MAX_BATCH);
         let ds = crate::dspark::DsparkEngine::load(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft, self.streams);
         let taps = crate::dspark::DsparkTapBuf::new(&self.gpu, cap);
         *self.dspark.borrow_mut() = Some(ds);
@@ -2202,7 +2401,7 @@ pub(super) struct SharedReadPlan {
     /// Per-member ascending private logical pages, always ending with `pos / KV_BLK`.
     pub(super) priv_pages: Vec<Vec<u32>>,
     /// Bitmask of batch slices `0..items.len()` handled by this plan.
-    pub(super) member_mask: u8,
+    pub(super) member_mask: u64,
 }
 
 /// Partition eligible batch streams' complete full-attention pages into shared physical pages
@@ -2248,14 +2447,14 @@ pub(super) fn build_shared_read_plan(eligible: &[(usize, usize, usize, &[u32])])
     }
     let mut members: Vec<(usize, usize, usize)> = Vec::new();
     let mut ei_to_qb: Vec<Option<usize>> = vec![None; eligible.len()];
-    let mut member_mask = 0u8;
+    let mut member_mask = 0u64;
     for (ei, &(b, seq, pos, _)) in eligible.iter().enumerate() {
         if active_flag[ei] {
             let qb = members.len();
             assert!(qb < MVB_MAX_NT, "shared read group exceeds MVB_MAX_NT");
             ei_to_qb[ei] = Some(qb);
             members.push((b, seq, pos));
-            member_mask |= 1u8 << b;
+            member_mask |= 1u64 << b;
         }
     }
     if members.len() < 2 { return None; }
@@ -2292,7 +2491,7 @@ pub(super) fn build_shared_read_plan(eligible: &[(usize, usize, usize, &[u32])])
         priv_pages.push(pp);
     }
 
-    let max_shared_sp = (MAX_SPLIT / 2).min(64);
+    let max_shared_sp = (BATCH_MAX_SPLIT * 3 / 4).min(48);
     let pps = descs.len().div_ceil(max_shared_sp).max(1);
     let shared_splits = descs.len().div_ceil(pps);
     Some(SharedReadPlan { members, descs, shared_splits, pps, priv_pages, member_mask })

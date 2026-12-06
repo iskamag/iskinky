@@ -527,12 +527,13 @@ pub fn weight_budget_with(
     page_budget: Option<crate::paged::PageBudget>,
     extra_reserve_bytes: usize,
 ) -> usize {
-    weight_budget_with_kv(max_ctx, chunk, kvb, paged, streams, page_budget, extra_reserve_bytes, false, None, None, 0)
+    weight_budget_with_kv(max_ctx, chunk, kvb, paged, streams, page_budget, extra_reserve_bytes, false, None, None, None, 0)
 }
 
-/// Same as `weight_budget_with`, with exact KV format & optional pinned Host-RAM full-attention
-/// offload (`full_host = true` excludes full-attention pages from the VRAM KV reservation so 100%
-/// of model weights stay GPU-resident even at 64K-128K context).
+/// Same as `weight_budget_with`, with exact KV format, SWA window size & optional pinned Host-RAM
+/// full-attention offload (`full_host = true` excludes full-attention pages from the VRAM KV
+/// reservation so 100% of model weights stay GPU-resident when headroom permits, and automatically
+/// spills the minimal outer layers to Host RAM at high batch sizes like B=32..64).
 #[allow(clippy::too_many_arguments)]
 pub fn weight_budget_with_kv(
     max_ctx: usize,
@@ -543,36 +544,58 @@ pub fn weight_budget_with_kv(
     page_budget: Option<crate::paged::PageBudget>,
     extra_reserve_bytes: usize,
     full_host: bool,
+    swa_win_ovr: Option<usize>,
     swa_pb_ovr: Option<usize>,
     full_pb_ovr: Option<usize>,
     full_vram_extra_per_page: usize,
 ) -> usize {
-    use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
+    use crate::engine::{E, EXT, HD, MVB_MAX_NT, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
     let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
     let n_full = N_SLOT - n_swa;
+    let swa_win = swa_win_ovr.unwrap_or(EXT);
+    let swa_keep = crate::paged::swa_keep_pages(swa_win);
+    let swa_tbl = crate::paged::swa_pages_for(swa_win, chunk);
     let swa_pb = swa_pb_ovr.unwrap_or_else(|| crate::paged::page_bytes(kvb));
     let full_pb = if full_host { full_vram_extra_per_page } else { full_pb_ovr.unwrap_or_else(|| crate::paged::page_bytes(kvb)) + full_vram_extra_per_page };
     let kv = if let Some(pb) = page_budget {
-        let swa_tbl = crate::paged::swa_pages(chunk);
         let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
         let tables = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
-        let min_kv = swa_tbl * n_swa * swa_pb
-            + chunk.div_ceil(crate::paged::KV_BLK).max(8) * n_full * full_pb
+        // Reserve enough VRAM for every stream's mandatory SWA window (+ one prefill chunk),
+        // plus Quest summaries / minimal full-KV floor so page-budgeted pool init never panics
+        // at B=16..64.
+        let swa_min_pages = swa_tbl.max(swa_keep * streams + chunk.div_ceil(crate::paged::KV_BLK));
+        let swa_tail_est = if swa_pb <= 36864 { crate::kivi::tail_region_bytes(streams, n_swa) } else { 0 };
+        let full_min_pages = if full_host {
+            // When full KV lives on Host RAM, reserve Quest VRAM summaries for at least
+            // min(full_tbl * streams, 4096) pages (or full_tbl * streams for moderate ctx)
+            // so `--kv-host --sparse-topk` always has full-pool Quest headroom at B=16..64.
+            (full_tbl * streams).min(65536)
+        } else {
+            chunk.div_ceil(crate::paged::KV_BLK).max(8)
+        };
+        let min_kv = swa_min_pages * n_swa * swa_pb
+            + swa_tail_est
+            + full_min_pages * n_full * full_pb
             + tables;
         pb.total_mib.map(|m| (m << 20) + tables).unwrap_or(min_kv)
     } else if paged {
-        let swa_tbl = crate::paged::swa_pages(chunk);
         let sp = swa_tbl * streams;
         let fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
-        n_swa * sp * swa_pb + n_full * fp * full_pb + crate::paged::table_bytes(sp, fp)
+        let swa_tail_est = if swa_pb <= 36864 { crate::kivi::tail_region_bytes(streams, n_swa) } else { 0 };
+        n_swa * sp * swa_pb + swa_tail_est + n_full * fp * full_pb + crate::paged::table_bytes(sp, fp)
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
-    // pbuf (~76 MiB) + decode arena + conv state + batched-decode slices (max(streams, SPEC_MAX_VERIFY))
-    // + SpecScratch headroom + BArena/xq so auto-sized page pools never panic after weight load.
-    let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY);
-    let act = (112 + 8 * streams.max(1) + 5 * bdec_slots) << 20;
+    // pbuf (~76 MiB) + decode arena + conv state (~4.2 MiB/stream) + compact BatchDec
+    // (~1.3 MiB/slice + <=26 MiB shared logits chunk) + SpecScratch (~3.7 MiB/stream) + BArena/xq.
+    let bdec_slots = if streams <= MVB_MAX_NT {
+        streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2
+    } else {
+        streams
+    };
+    let bdec_mib = (bdec_slots * 14 + 9) / 10 + 28;
+    let act = (112 + 8 * streams.max(1) + bdec_mib) << 20;
     let batch = chunk * 424 * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
     let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);

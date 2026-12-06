@@ -421,19 +421,33 @@ struct PgDiskState {
 /// the encoder a decode step is being written to; with the disk tier a step spans several command buffers
 pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 
-/// Phase 3b batched decode arena: `ntok` slices of the single-token decode arena (identical internal
-/// layout, so `Arena::vec`/`ar.*` offsets are reused as they are), then the step's routing tile list.
+/// Phase 3b / Gigabatch decode arena: `ntok` compact per-stream slices (all layer activations +
+/// split-K partials, excluding per-token `logits`/`logits2` bloat), followed by routing tile list,
+/// pre-quantized Q8_0 scratch, expert-grouped down partials, and a compact `logits_cap`-row logits
+/// staging region (`<= 32` rows when sampling on GPU, `ntok` when caller pulls full logits).
 struct BatchDec {
     buf: Buf,
-    /// floats per stream slice
+    /// floats per compact stream slice (`ar.batch_stride`)
     stride: usize,
     ntok: usize,
     /// sorted (token, slot) assignments of this step, the expert tile list and its length
     as_off: u32, tiles_off: u32, ntiles_off: u32,
-    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`): 3 slots × MVB_MAX_NT × XQ_MAX bytes
+    /// pre-quantized Q8_0 activation scratch (float offsets inside `buf`)
     xq_off: u32, xd_off: u32,
-    /// expert-grouped verify down-projection partials `[MVB_MAX_NT][TOPK][E]` floats (summed in `k_verify_postconv`)
+    /// expert-grouped verify down-projection partials `[ntok][TOPK][E]` floats (summed in `k_verify_postconv_multi`)
     dn_part_off: u32,
+    /// compact logits region (`[logits_cap][logits_stride]` floats, each row `[logits | amax | fout_tmp | fout2_tmp]`)
+    logits_off: u32,
+    logits_stride: usize,
+    logits_cap: usize,
+    amax_rel: u32,
+    fout_tmp_rel: u32,
+    fout2_tmp_rel: u32,
+    /// pinned ring buffers for wide (>8 stream) `seq_map` & `AttnTok` descriptors (zero pipeline races)
+    seq_map_ring: Buf,
+    seq_map_cur: Cell<usize>,
+    attn_tok_ring: Buf,
+    attn_tok_cur: Cell<usize>,
 }
 
 /// Parse a boolean environment variable (`0`, `false`, `no`, `off`, or empty = false; any other value = true).
@@ -449,6 +463,9 @@ pub static KV8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// initial capacity (positions) of the K/V buffers; they grow with the context
 const KV_CAP0: usize = 64;
 pub const MAX_SPLIT: usize = 256;
+/// max split-K partitions per stream in `BatchDec` (covers dense `SPLITS=8`, sparse `top_k<=56`,
+/// shared-PID `48+16`, and verify `<=16` while shrinking `BatchDec` by ~2.3 MiB/stream)
+pub const BATCH_MAX_SPLIT: usize = 64;
 
 /// kernel classes, for skip-mask profiling
 pub const CLS_NAMES: &[&str] = &["embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router", "moe_gu", "moe_down",
@@ -475,7 +492,7 @@ pub const KERNELS: &[&str] = &[
     "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
     "k_score_pages_quest", "k_select_sparse_pages_gpu",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
-    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_f16_b", "k_mv_f16_b8",
+    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_q8_b16", "k_mv_q8_b32", "k_mv_f16_b", "k_mv_f16_b8", "k_mv_f16_b16",
     "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
     "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
     "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
@@ -655,17 +672,17 @@ struct HotCacheDesc {
     n_slots: u32,
     page_bytes: u32,
 }
+/// Per-stream request entry in pinned ring for `k_hot_cache_plan` (`HotPlanReq` in `src/hip_paged.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct HotPlanReq {
+    seq: u32, sel_off: u32, n_sel: u32, sealed_lim: u32, pf_off: u32, par: u32,
+}
 /// `k_hot_cache_plan` argument block (mirrors `HotPlanArgs` in `src/hip_paged.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct HotPlanArgs {
     slot: u32, n_reqs: u32, max_act_miss: u32, max_pf_miss: u32,
     pt_base: u32, pt_stride: u32, has_pf: u32, pad0: u32,
-    seq: [u32; 8],
-    sel_off: [u32; 8],
-    n_sel: [u32; 8],
-    sealed_lim: [u32; 8],
-    pf_off: [u32; 8],
-    par: [u32; 8],
+    reqs_ptr: u64,
 }
 /// `k_hot_cache_fill` argument block (`HotFillArgs` in `src/hip_paged.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -696,12 +713,21 @@ struct VerifyKvPrepMultiArgs {
     seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
 }
 /// Multi-span packed verify post-conv (`k_verify_postconv_multi`)
-#[repr(C)] #[derive(Clone, Copy, Default)]
+#[repr(C)] #[derive(Clone, Copy)]
 struct VerifyPostConvMultiArgs {
     n_spans: u32, tstride: u32, in_off: u32, out_off: u32, convw_off: u32,
     res_off: i32,
     save_hist: u32, hist_slot: u32, hist_ch_off: u32, pad0: u32,
-    ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
+    ntok: [u32; 64], slice0: [u32; 64], cs_off: [u32; 64],
+}
+impl Default for VerifyPostConvMultiArgs {
+    fn default() -> Self {
+        Self {
+            n_spans: 0, tstride: 0, in_off: 0, out_off: 0, convw_off: 0,
+            res_off: -1, save_hist: 0, hist_slot: 0, hist_ch_off: 0, pad0: 0,
+            ntok: [0; 64], slice0: [0; 64], cs_off: [0; 64],
+        }
+    }
 }
 /// Multi-span packed GQA shared-KV verify attention (`k_attn_verify[_kv4]_gqa_multi`, `k_attn_verify_combine_multi`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -740,8 +766,13 @@ struct CopyF32Args { src_off: u32, dst_off: u32, n: u32, pad: u32 }
 /// Strided row gather for the dev probe (`k_copy_rows_f32`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CopyRowsF32Args { src_off: u32, src_stride: u32, dst_off: u32, dim: u32, rows: u32, pad: u32 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 16], seq_id: [u32; 16], close_toks: [u32; 12] }
+#[repr(C)] #[derive(Clone, Copy)]
+struct ThinkUpdArgs { ntok: u32, tok_open: u32, n_close: u32, pad: u32, tok_idx: [u32; 64], seq_id: [u32; 64], close_toks: [u32; 12] }
+impl Default for ThinkUpdArgs {
+    fn default() -> Self {
+        Self { ntok: 0, tok_open: 0, n_close: 0, pad: 0, tok_idx: [0; 64], seq_id: [0; 64], close_toks: [0; 12] }
+    }
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -785,6 +816,8 @@ struct HostHotCache {
     desc_buf: Buf,
     miss_act: Buf,
     miss_pf: Vec<Buf>,
+    reqs_ring: Buf,
+    reqs_cur: Cell<usize>,
     ev_plan_done: Vec<crate::hip::HipEvent>,
     ev_pf_done: Vec<crate::hip::HipEvent>,
     pf_inflight: Vec<Cell<bool>>,
@@ -853,6 +886,8 @@ pub struct PrefillOpts {
 pub const MVB_NT: usize = 4;
 /// max tokens per verify dispatch: `MVB_MAX_NT` in src/hip_dec.hip
 pub const MVB_MAX_NT: usize = 8;
+/// max concurrent decode streams per gigabatch dispatch: `MAX_BATCH` in src/hip_dec.hip
+pub const MAX_BATCH: usize = 64;
 /// conv-state floats per stream: `cs_off(seq, 0)` of stream `seq + 1` minus stream `seq`
 pub const CS_SEQ: usize = N_SLOT * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
@@ -884,7 +919,7 @@ struct MoeQuantActArgs { ntok: u32, tstride: u32, act_off: u32, xq_off: u32, xd_
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AttnTok { pos: u32, nkeys: u32, first_pos: u32, kps: u32, nsplit: u32, sp0: u32, tau: f32, par: u32, sel_off: u32, slice: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedAttnBArgs { pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32, tok: [AttnTok; 8] }
+struct PagedAttnBArgs { pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32, tok: [AttnTok; 8], tok_ptr_lo: u32, tok_ptr_hi: u32 }
 
 /// multimodal vision embedding override (`k_embed_override` in `src/hip_serve.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -925,11 +960,16 @@ struct PackedBAttnArgs {
     /// META offsets of the per-tile page-set list offset (slot 7) and key count; 0: no listed tile
     sel_off0: u32, nkeys0: u32, pad: [u32; 3],
 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
+#[repr(C)] #[derive(Clone, Copy)]
 struct ArgmaxBatchArgs {
     logits_off: u32, n: u32, part_off: u32, nparts: u32,
     tstride: u32, ntok: u32, compact_off: u32, pad: u32,
-    out_idx: [u32; 8],
+    out_idx: [u32; 64],
+}
+impl Default for ArgmaxBatchArgs {
+    fn default() -> Self {
+        Self { logits_off: 0, n: 0, part_off: 0, nparts: 0, tstride: 0, ntok: 0, compact_off: u32::MAX, pad: 0, out_idx: [0; 64] }
+    }
 }
 /// `k_logit_stats` (src/hip_stats.hip): `[lse, h, chosen, k, (logp, id) * k]` per stream row
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -938,23 +978,33 @@ struct LogitStatsArgs {
     ntok: u32, k: u32, chosen_off: u32, cap_bits: u32,
     pad: [u32; 2],
 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
+#[repr(C)] #[derive(Clone, Copy)]
 struct TopkLogitsBArgs {
     logits_off: u32, n: u32, topk_off: u32, tstride: u32,
     ntok: u32, pad0: u32, pad1: u32, pad2: u32,
-    top_k: [u32; 8],
+    top_k: [u32; 64],
+}
+impl Default for TopkLogitsBArgs {
+    fn default() -> Self {
+        Self { logits_off: 0, n: 0, topk_off: 0, tstride: 0, ntok: 0, pad0: 0, pad1: 0, pad2: 0, top_k: [1; 64] }
+    }
 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SampleStream {
     temp: f32, top_p: f32,
     top_k: u32, out_idx: u32, rng_idx: u32, pad: u32,
 }
-#[repr(C)] #[derive(Clone, Copy, Default)]
+#[repr(C)] #[derive(Clone, Copy)]
 struct SampleBatchArgs {
     topk_off: u32, tstride: u32, ntok: u32, compact_off: u32,
     softcap: f32,
     pad0: u32, pad1: u32, pad2: u32,
-    s: [SampleStream; 8],
+    s: [SampleStream; 32],
+}
+impl Default for SampleBatchArgs {
+    fn default() -> Self {
+        Self { topk_off: 0, tstride: 0, ntok: 0, compact_off: u32::MAX, softcap: 0.0, pad0: 0, pad1: 0, pad2: 0, s: [SampleStream::default(); 32] }
+    }
 }
 
 /// Per-stream GPU sampling parameters for batched decode & packed prefill (Phase 3c).
@@ -1279,7 +1329,7 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub logits: u32, pub logits2: u32, pub amax: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub amax: u32, pub batch_stride: u32, pub logits: u32, pub logits2: u32, pub vocab_pad: u32, pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -1300,11 +1350,12 @@ impl Arena {
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
         let fin = take(E); let finc = take(E); let fout = take(E); let fout2 = take(E);
         let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let amax = take(2 * 256);
         let part = take(NH * max_split * (HD + 2));
+        let batch_stride = part + ((NH * BATCH_MAX_SPLIT * (HD + 2) + 63) / 64 * 64) as u32;
         let logits = take(vocab_pad);
         let logits2 = take(vocab_pad);      // --loop-cd: the contrast pass's logits
-        let amax = take(2 * 256);
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, logits, logits2, amax, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, amax, batch_stride, logits, logits2, vocab_pad: vocab_pad as u32, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -1963,7 +2014,7 @@ impl Engine {
                 Some(n) => n.min(65534),
                 None => {
                     let per_s = sparse.top_k.max(sparse.prefetch_k) + sparse.sink_pages + sparse.recent_pages + 8;
-                    (streams * per_s).max(64).min(512)
+                    (streams * per_s).max(64).min(2048)
                 }
             }
         } else { 0 };
@@ -1973,7 +2024,7 @@ impl Engine {
         } else { 0 };
         let budget = crate::hip::weight_budget_with_kv(
             max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes + hot_pre_reserve,
-            kv_host, Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
+            kv_host, Some(swa_win), Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
         );
         let mut pl = crate::tier::plan(&g, budget);
         let (w, whost) = gpu.load_weights(&g, &mut pl);
@@ -2111,9 +2162,9 @@ impl Engine {
         let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 }).max(if any_kivi { HD } else { 0 });
         let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * bak_row);
         let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * bak_row);
-        let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
+        let toks = gpu.buffer_host((streams * (max_ctx + 8) + MAX_BATCH.max(streams) + 16) * 4);
         let rng = gpu.buffer_host(streams.max(1) * 8);
-        let ctr = gpu.buffer(4096 * 4);
+        let ctr = gpu.buffer((streams.max(MAX_BATCH) * 2 * 64).max(4096) * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
         // ---- CPU expert path: the host-tiered experts' weights are in pinned host memory, so the FFN
@@ -2272,9 +2323,14 @@ impl Engine {
                 let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
                 let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
                 let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, kvb0).end as usize * 4;
-                let bdec_slots = streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2;
-                let bdec_stride = (eng.ar.total as usize).div_ceil(64) * 64;
-                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * (4 + E) + 65536) * 4;
+                let bdec_slots = if streams <= MVB_MAX_NT {
+                    streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2
+                } else {
+                    streams
+                };
+                let bdec_stride = eng.ar.batch_stride as usize;
+                let bdec_logits = streams.min(32) * ((eng.ar.vocab_pad as usize + 512 + 2 * E).div_ceil(64) * 64);
+                let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * (4 + E) + bdec_logits + 131072) * 4;
                 // Reserve lazy SpecScratch headroom (per-stream cs_pre + hist + cs_l0) so first
                 // --spec-loop / multi-stream verify round never OOMs an auto-sized page pool.
                 let spec_scratch_bytes = (streams * N_SLOT * NCH * 3
@@ -2439,8 +2495,9 @@ impl Engine {
                         std::slice::from_raw_parts(&desc as *const HotCacheDesc as *const u8, std::mem::size_of::<HotCacheDesc>())
                     };
                     let desc_buf = eng.gpu.buffer_with(desc_bytes);
-                    let miss_act = eng.gpu.buffer((1 + 256 * 2) * 4);
-                    let miss_pf: Vec<Buf> = (0..n_full).map(|_| eng.gpu.buffer((1 + 128 * 2) * 4)).collect();
+                    let miss_act = eng.gpu.buffer((1 + 1024 * 2) * 4);
+                    let miss_pf: Vec<Buf> = (0..n_full).map(|_| eng.gpu.buffer((1 + 512 * 2) * 4)).collect();
+                    let reqs_ring = eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<HotPlanReq>());
                     let ev_plan_done = (0..n_full).map(|_| eng.gpu.new_event()).collect();
                     let ev_pf_done = (0..n_full).map(|_| eng.gpu.new_event()).collect();
                     let pf_inflight = (0..n_full).map(|_| Cell::new(false)).collect();
@@ -2458,7 +2515,7 @@ impl Engine {
                     Some(HostHotCache {
                         cap_pages: cap, n_slots: n_full,
                         hot_buf, pid_to_line, line_to_pid, line_stamp, slot_clock, desc_buf,
-                        miss_act, miss_pf, ev_plan_done, ev_pf_done, pf_inflight,
+                        miss_act, miss_pf, reqs_ring, reqs_cur: Cell::new(0), ev_plan_done, ev_pf_done, pf_inflight,
                     })
                 } else { None };
                 *eng.sparse.borrow_mut() = Some(SparseState {
