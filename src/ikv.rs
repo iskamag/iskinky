@@ -39,18 +39,36 @@ pub enum IkvMode {
     Kv8 = 1,
     Kv4 = 2,
     Kv4All = 3,
+    Kivi64 = 4,
+    Kivi72 = 5,
+    Kv4SwaKivi64 = 6,
+    Kv8SwaKivi64 = 7,
+    Fp16SwaKivi64 = 8,
+    Kv4SwaKivi72 = 9,
+    Kv8SwaKivi72 = 10,
+    Fp16SwaKivi72 = 11,
+    Kivi72SwaKivi64 = 12,
+    Kivi64SwaKivi72 = 13,
 }
 
 impl IkvMode {
     pub fn from_engine(eng: &Engine) -> Self {
-        if eng.kv4_swa {
-            IkvMode::Kv4All
-        } else if eng.kv4 {
-            IkvMode::Kv4
-        } else if eng.kv8 {
-            IkvMode::Kv8
-        } else {
-            IkvMode::Fp16
+        use crate::kivi::KvFmt;
+        match (eng.full_fmt, eng.swa_fmt) {
+            (KvFmt::Kivi64, KvFmt::Kivi64) => IkvMode::Kivi64,
+            (KvFmt::Kivi72, KvFmt::Kivi72) => IkvMode::Kivi72,
+            (KvFmt::Kv4, KvFmt::Kivi64) => IkvMode::Kv4SwaKivi64,
+            (KvFmt::Kv8, KvFmt::Kivi64) => IkvMode::Kv8SwaKivi64,
+            (KvFmt::Fp16, KvFmt::Kivi64) => IkvMode::Fp16SwaKivi64,
+            (KvFmt::Kv4, KvFmt::Kivi72) => IkvMode::Kv4SwaKivi72,
+            (KvFmt::Kv8, KvFmt::Kivi72) => IkvMode::Kv8SwaKivi72,
+            (KvFmt::Fp16, KvFmt::Kivi72) => IkvMode::Fp16SwaKivi72,
+            (KvFmt::Kivi72, KvFmt::Kivi64) => IkvMode::Kivi72SwaKivi64,
+            (KvFmt::Kivi64, KvFmt::Kivi72) => IkvMode::Kivi64SwaKivi72,
+            (KvFmt::Kv4, KvFmt::Kv4) => IkvMode::Kv4All,
+            (KvFmt::Kv4, _) => IkvMode::Kv4,
+            (KvFmt::Kv8, _) => IkvMode::Kv8,
+            _ => IkvMode::Fp16,
         }
     }
 
@@ -60,7 +78,37 @@ impl IkvMode {
             1 => Ok(IkvMode::Kv8),
             2 => Ok(IkvMode::Kv4),
             3 => Ok(IkvMode::Kv4All),
+            4 => Ok(IkvMode::Kivi64),
+            5 => Ok(IkvMode::Kivi72),
+            6 => Ok(IkvMode::Kv4SwaKivi64),
+            7 => Ok(IkvMode::Kv8SwaKivi64),
+            8 => Ok(IkvMode::Fp16SwaKivi64),
+            9 => Ok(IkvMode::Kv4SwaKivi72),
+            10 => Ok(IkvMode::Kv8SwaKivi72),
+            11 => Ok(IkvMode::Fp16SwaKivi72),
+            12 => Ok(IkvMode::Kivi72SwaKivi64),
+            13 => Ok(IkvMode::Kivi64SwaKivi72),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown ikv mode {v}"))),
+        }
+    }
+
+    pub fn fmts(self) -> (crate::kivi::KvFmt, crate::kivi::KvFmt) {
+        use crate::kivi::KvFmt;
+        match self {
+            IkvMode::Fp16 => (KvFmt::Fp16, KvFmt::Fp16),
+            IkvMode::Kv8 => (KvFmt::Kv8, KvFmt::Kv8),
+            IkvMode::Kv4 => (KvFmt::Kv4, KvFmt::Kv8),
+            IkvMode::Kv4All => (KvFmt::Kv4, KvFmt::Kv4),
+            IkvMode::Kivi64 => (KvFmt::Kivi64, KvFmt::Kivi64),
+            IkvMode::Kivi72 => (KvFmt::Kivi72, KvFmt::Kivi72),
+            IkvMode::Kv4SwaKivi64 => (KvFmt::Kv4, KvFmt::Kivi64),
+            IkvMode::Kv8SwaKivi64 => (KvFmt::Kv8, KvFmt::Kivi64),
+            IkvMode::Fp16SwaKivi64 => (KvFmt::Fp16, KvFmt::Kivi64),
+            IkvMode::Kv4SwaKivi72 => (KvFmt::Kv4, KvFmt::Kivi72),
+            IkvMode::Kv8SwaKivi72 => (KvFmt::Kv8, KvFmt::Kivi72),
+            IkvMode::Fp16SwaKivi72 => (KvFmt::Fp16, KvFmt::Kivi72),
+            IkvMode::Kivi72SwaKivi64 => (KvFmt::Kivi72, KvFmt::Kivi64),
+            IkvMode::Kivi64SwaKivi72 => (KvFmt::Kivi64, KvFmt::Kivi72),
         }
     }
 
@@ -70,6 +118,16 @@ impl IkvMode {
             IkvMode::Kv8 => "kv8",
             IkvMode::Kv4 => "kv4",
             IkvMode::Kv4All => "kv4-all",
+            IkvMode::Kivi64 => "kivi64",
+            IkvMode::Kivi72 => "kivi72",
+            IkvMode::Kv4SwaKivi64 => "kv4+swa-kivi64",
+            IkvMode::Kv8SwaKivi64 => "kv8+swa-kivi64",
+            IkvMode::Fp16SwaKivi64 => "fp16+swa-kivi64",
+            IkvMode::Kv4SwaKivi72 => "kv4+swa-kivi72",
+            IkvMode::Kv8SwaKivi72 => "kv8+swa-kivi72",
+            IkvMode::Fp16SwaKivi72 => "fp16+swa-kivi72",
+            IkvMode::Kivi72SwaKivi64 => "kivi72+swa-kivi64",
+            IkvMode::Kivi64SwaKivi72 => "kivi64+swa-kivi72",
         }
     }
 }
@@ -277,14 +335,14 @@ impl IkvCartridge {
     /// including SWA & conv-state geometry when a trailing seam is present. The layout predicate is
     /// [`crate::engine::KvFormat::check`], shared with the disk cache and CPU promotion.
     pub fn validate_for_engine(&self, eng: &Engine) -> Result<(), String> {
-        let (kvb, kv4) = match self.header.mode {
-            IkvMode::Fp16 => (2, false),
-            IkvMode::Kv8 => (1, false),
-            IkvMode::Kv4 | IkvMode::Kv4All => (1, true),
-        };
+        let (full_fmt, swa_fmt) = self.header.mode.fmts();
+        let kvb = if matches!(full_fmt, crate::kivi::KvFmt::Fp16) { 2 } else { 1 };
+        let kv4 = full_fmt.is_kv4();
         let blob = crate::engine::KvFormat {
             kvb,
             kv4,
+            full_fmt,
+            swa_fmt,
             n_full_slots: self.header.n_full as usize,
             n_swa_slots: self.header.n_swa_slots as usize,
             full_page_bytes: self.header.page_bytes as usize,
@@ -530,7 +588,7 @@ pub fn pack_ikv(
             (sp, dp)
         };
         let run = RowReloc { old_pos: bos_sink, new_pos: 0, len: aligned_n };
-        eng.gpu_reloc_paged_rows(1, &src_pids, &dst_pids, 0, 0, &[run]);
+        eng.gpu_reloc_paged_rows_ex(1, &src_pids, &dst_pids, 0, 0, &[run], Some((slot, full_input.len())), None);
         let pages: Vec<Vec<u8>> = dst_pids.iter().map(|&pid| eng.read_page_all_slots_raw(1, pid)).collect();
         {
             let mut pg = eng.paged.borrow_mut();
@@ -612,7 +670,7 @@ pub fn pack_ikv(
                     new_pos: seg_start - lp * KV_BLK,
                     len: seg_end - seg_start,
                 };
-                eng.gpu_reloc_paged_rows(0, &src_swa_pt, &[tmp_pid], src_swa_wrap, 0, &[run]);
+                eng.gpu_reloc_paged_rows_ex(0, &src_swa_pt, &[tmp_pid], src_swa_wrap, 0, &[run], Some((slot, full_input.len())), None);
                 pages.push((lp, eng.read_page_all_slots_raw(0, tmp_pid)));
             }
             {

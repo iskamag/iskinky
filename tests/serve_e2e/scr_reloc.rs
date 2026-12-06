@@ -73,6 +73,24 @@ fn full_slots(eng: &Engine) -> Vec<usize> {
     (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect()
 }
 
+fn assert_row_preserved(eng: &Engine, is_zc: bool, nk: &[u8], nv: &[u8], ok: &[u8], ov: &[u8], ctx: &str) {
+    if !eng.slot_kivi(false) || is_zc {
+        assert_eq!((nk, nv), (ok, ov), "{ctx}");
+        return;
+    }
+    let cos = |a: &[u8], b: &[u8]| -> f32 {
+        let fa = inkling::kvrec::row_to_f32_vec(a, 1);
+        let fb = inkling::kvrec::row_to_f32_vec(b, 1);
+        let dot: f32 = fa.iter().zip(&fb).map(|(x, y)| x * y).sum();
+        let na: f32 = fa.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = fb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if na == 0.0 || nb == 0.0 { 1.0 } else { dot / (na * nb) }
+    };
+    let ck = cos(ok, nk);
+    let cv = cos(ov, nv);
+    assert!(ck > 0.95 && cv > 0.95, "{ctx}: KIVI re-packed row drift (cos_k={ck:.4}, cos_v={cv:.4})");
+}
+
 fn assert_no_page_leaks(eng: &Engine, seq: usize, new_len: usize) {
     let pg = eng.paged.borrow();
     let p = pg.as_ref().unwrap();
@@ -155,10 +173,11 @@ fn scr_same_length_length_change_and_nope_reorder() {
                            "zero-copy page {} -> {} did not preserve physical pid", zc.old_page, zc.new_page);
             }
 
-            // Verify every surviving full-attention K/V row is BIT-IDENTICAL to pre-edit!
+            // Verify every surviving full-attention K/V row is preserved (bit-identical on all zero-copy pages)
             for (sl, p, (ok, ov)) in &old_rows {
                 let (nk, nv) = eng.kv_row_bytes(*sl, *p, 0);
-                assert_eq!((&nk, &nv), (ok, ov), "full-attention row slot={sl} pos={p} was altered by SCR");
+                let is_zc = new_pids[*p / KV_BLK] == old_pids[*p / KV_BLK];
+                assert_row_preserved(&eng, is_zc, &nk, &nv, ok, ov, &format!("full-attention row slot={sl} pos={p} was altered by SCR"));
             }
 
             // Verify layer-0 K/V conv seam is 100% BIT-IDENTICAL after W>=3 replay, and post-attn
@@ -228,11 +247,10 @@ fn scr_same_length_length_change_and_nope_reorder() {
         assert!(st.used_gpu_row_reloc, "expected GPU k_page_reloc_rows for unaligned +19 shift");
         assert_eq!(st.reloc.zero_copy_pages.len(), 6, "expected 6 zero-copy prefix pages (0..192)");
 
-        // Every relocated suffix full-attention row at `old_pos + 19` must be BIT-IDENTICAL!
+        // Every relocated suffix full-attention row at `old_pos + 19` must match (bit-identical on non-KIVI; high-cos re-packed on KIVI)
         for (sl, op, np, (ok, ov)) in &before_rows {
             let (nk, nv) = eng.kv_row_bytes(*sl, *np, 0);
-            assert_eq!((&nk, &nv), (ok, ov),
-                       "unaligned relocated row slot={sl} {op}->{np} is NOT bit-identical!");
+            assert_row_preserved(&eng, false, &nk, &nv, ok, ov, &format!("unaligned relocated row slot={sl} {op}->{np}"));
         }
         let scr_lg = eng.logits().to_vec();
         let (kl, max_abs) = kld_bits(&ref_lg, &scr_lg);
@@ -335,6 +353,7 @@ fn scr_same_length_length_change_and_nope_reorder() {
         s.prefill(&old_toks);
 
         // Snapshot surviving prefix full-attention rows before trailing SCR edit
+        let old_pids4: Vec<u32> = eng.paged.borrow().as_ref().unwrap().seqs[0].full.entries.clone();
         let mut before = Vec::new();
         for &sl in &fslots {
             for &p in &[0usize, 32, 512, 1024, 1299] {
@@ -347,9 +366,11 @@ fn scr_same_length_length_change_and_nope_reorder() {
         assert_no_page_leaks(&eng, 0, new_toks.len());
         assert!(st.reloc.zero_copy_pages.len() >= 40, "expected >=40 zero-copy prefix pages");
 
+        let new_pids4: Vec<u32> = eng.paged.borrow().as_ref().unwrap().seqs[0].full.entries.clone();
         for (sl, p, (ok, ov)) in &before {
             let (nk, nv) = eng.kv_row_bytes(*sl, *p, 0);
-            assert_eq!((&nk, &nv), (ok, ov), "trailing-edit SCR modified full-attention row slot={sl} pos={p}");
+            let is_zc = new_pids4[*p / KV_BLK] == old_pids4[*p / KV_BLK];
+            assert_row_preserved(&eng, is_zc, &nk, &nv, ok, ov, &format!("trailing-edit SCR modified full-attention row slot={sl} pos={p}"));
         }
         // Run 4 decode steps with --loop-cd 0.35 active
         let mut tok = st.first_token;

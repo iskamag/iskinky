@@ -99,6 +99,29 @@ fn sample_full_rows(eng: &Engine, n_pos: usize) -> Vec<SampleRow> {
     out
 }
 
+fn assert_sampled_rows_match(eng: &Engine, n_pos: usize, got: &[SampleRow], want: &[SampleRow], msg: &str) {
+    assert_eq!(got.len(), want.len(), "{msg}");
+    let sealed_end = n_pos & !(inkling::paged::KV_BLK - 1);
+    let cos = |a: &[u8], b: &[u8]| -> f32 {
+        let fa = inkling::kvrec::row_to_f32_vec(a, 1);
+        let fb = inkling::kvrec::row_to_f32_vec(b, 1);
+        let dot: f32 = fa.iter().zip(&fb).map(|(x, y)| x * y).sum();
+        let na: f32 = fa.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = fb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if na == 0.0 || nb == 0.0 { 1.0 } else { dot / (na * nb) }
+    };
+    for (g, w) in got.iter().zip(want) {
+        assert_eq!((g.0, g.1), (w.0, w.1), "{msg}");
+        if !eng.slot_kivi(false) || g.1 < sealed_end {
+            assert_eq!((&g.2, &g.3), (&w.2, &w.3), "{msg} (slot={} pos={})", g.0, g.1);
+        } else {
+            // Unaligned partial final page was packed to KIVI on disk and unpacked back to kv8 tail
+            let (ck, cv) = (cos(&g.2, &w.2), cos(&g.3, &w.3));
+            assert!(ck > 0.95 && cv > 0.95, "{msg} (slot={} partial tail pos={} cos_k={ck:.4} cos_v={cv:.4})", g.0, g.1);
+        }
+    }
+}
+
 fn decode_steps(eng: &Engine, start_pos: usize, feed: &[u32]) -> Vec<Vec<f32>> {
     let mut out = Vec::with_capacity(feed.len());
     for (i, &t) in feed.iter().enumerate() {
@@ -271,9 +294,9 @@ fn run_long_swa_bounded_replay(kv8: bool) {
             assert_eq!(st.replay_start, n_prompt - swa_replay);
             assert_eq!(st.restored_cs, restore_cs);
 
-            // Full-attention rows across ALL positions [0..1400) must remain BIT-IDENTICAL!
+            // Full-attention rows across ALL sealed pages must remain BIT-IDENTICAL (partial KIVI tail matches in float cosine)!
             let rows = sample_full_rows(&eng, n_prompt);
-            assert_eq!(rows, ref_rows, "{label}: full-attention rows were modified during SWA replay!");
+            assert_sampled_rows_match(&eng, n_prompt, &rows, &ref_rows, &format!("{label}: full-attention rows were modified during SWA replay!"));
 
             let lg0 = eng.logits().to_vec();
             let (kl0, max0) = kld_bits(&ref_logits, &lg0);
@@ -338,7 +361,7 @@ fn run_kvdisk_tier_save_interop(kv8: bool) {
         assert_eq!(loaded, all_toks);
         assert_eq!(st.n_tokens, all_toks.len());
         let rows = sample_full_rows(&eng, all_toks.len());
-        assert_eq!(rows, ref_rows, "spilled full-attention pages persisted from --kv-disk did not match bit-for-bit");
+        assert_sampled_rows_match(&eng, all_toks.len(), &rows, &ref_rows, "spilled full-attention pages persisted from --kv-disk did not match");
         println!("[--kv-disk interop kv8={kv8}] all {} sampled full-attention rows bit-identical after cross-engine restore!", rows.len());
     }
 

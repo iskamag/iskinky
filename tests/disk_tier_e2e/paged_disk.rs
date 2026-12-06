@@ -94,9 +94,12 @@ fn collect(ctx: usize, prompt: &[u32], feed: Option<&[u32]>, steps: usize, kv8: 
     let ctx_pages = eng.max_ctx.div_ceil(inkling::paged::KV_BLK);
     let (pool, spilled, staging, pb) = match eng.pg_disk_layout() {
         Some(l) => (l.pool_pages, l.spilled_pages, if eng.pg_tier_on() { l.staging_bytes() } else { 0 }, l.page_bytes),
-        None => (ctx_pages, 0, 0, inkling::paged::page_bytes(if eng.kv8 { 1 } else { 2 })),
+        None => (ctx_pages, 0, 0, eng.kind_page_bytes(1)),
     };
-    let expected_pool = (n_swa * swa_pages + n_full * pool) * pb + (swa_pages + ctx_pages) * 8;
+    let swa_pb = eng.kind_page_bytes(0);
+    let tail_swa = if eng.slot_kivi(true) { inkling::kivi::tail_region_bytes(1, n_swa) } else { 0 };
+    let tail_full = if eng.slot_kivi(false) { inkling::kivi::tail_region_bytes(1, n_full) } else { 0 };
+    let expected_pool = n_swa * swa_pages * swa_pb + tail_swa + n_full * pool * pb + tail_full + (swa_pages + ctx_pages) * 8;
     println!("  layout: {spilled} of {ctx_pages} full pages in the file, pool {pool} pages, staging {staging} bytes, disk {} bytes",
              spilled * n_full * pb);
     assert_eq!(eng.paged_bytes(), expected_pool, "paged_bytes does not match the layout");

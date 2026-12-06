@@ -121,15 +121,20 @@ impl PageFreelist {
 }
 
 /// a page pool: the device buffer plus the allocator. Slot/page addressing matches hip_paged.hip
-/// (or hip_kv4.hip when `page_bytes == crate::kv4::KV4_PAGE_BYTES`).
+/// (hip_kv4.hip when `fmt == KvFmt::Kv4`, or hip_kivi.hip when `fmt.is_kivi()`, with per-stream
+/// active `kv8` tail staging appended at `tail_base()`).
 pub struct PageClass {
     pub buf: Buf,
     pub n_slots: usize,
     pub n_pages: usize,
     /// bytes per K/V element: 2 fp16, 1 with --kv8
     pub kvb: usize,
-    /// bytes of one 32-token page of one slot (128 KiB fp16, 64 KiB kv8, 34 KiB kv4)
+    /// bytes of one 32-token page of one slot (128 KiB fp16, 64 KiB kv8, 34 KiB kv4, 32 KiB kivi64, 36 KiB kivi72)
     pub page_bytes: usize,
+    /// storage format of pages in this class
+    pub fmt: crate::kivi::KvFmt,
+    /// trailing bytes appended after sealed pages for per-stream active `kv8` tail staging (0 unless KIVI)
+    pub tail_bytes: usize,
     pub pages: PageFreelist,
 }
 
@@ -138,11 +143,38 @@ impl PageClass {
         Self::new_with_page_bytes(gpu, n_slots, n_pages, kvb, page_bytes(kvb))
     }
     pub fn new_with_page_bytes(gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize, pb: usize) -> PageClass {
+        let fmt = if pb == crate::kv4::KV4_PAGE_BYTES {
+            crate::kivi::KvFmt::Kv4
+        } else if kvb == 1 {
+            crate::kivi::KvFmt::Kv8
+        } else {
+            crate::kivi::KvFmt::Fp16
+        };
         assert!(n_pages > 0, "a page pool needs at least one page");
         let buf = gpu.buffer(n_slots * n_pages * pb);
-        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, pages: PageFreelist::new(n_pages) }
+        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes: 0, pages: PageFreelist::new(n_pages) }
+    }
+    pub fn new_with_fmt(gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize, fmt: crate::kivi::KvFmt, n_streams: usize) -> PageClass {
+        assert!(n_pages > 0, "a page pool needs at least one page");
+        let pb = fmt.page_bytes();
+        let tail_bytes = if fmt.is_kivi() { crate::kivi::tail_region_bytes(n_streams, n_slots) } else { 0 };
+        let buf = gpu.buffer(n_slots * n_pages * pb + tail_bytes);
+        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes, pages: PageFreelist::new(n_pages) }
     }
     pub fn bytes(&self) -> usize { self.buf.length() }
+    /// byte offset where KIVI per-stream active `kv8` tail staging begins inside `self.buf`
+    #[inline]
+    pub fn tail_base(&self) -> usize { self.n_slots * self.n_pages * self.page_bytes }
+    /// byte offset of stream `seq`'s KIVI tail slice (`n_slots * KIVI_TAIL_SLOT_BYTES` bytes)
+    #[inline]
+    pub fn tail_stream_off(&self, seq: usize) -> usize {
+        self.tail_base() + seq * self.n_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES
+    }
+    /// byte length of one stream's KIVI tail slice (0 for non-KIVI classes)
+    #[inline]
+    pub fn tail_stream_bytes(&self) -> usize {
+        if self.fmt.is_kivi() { self.n_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES } else { 0 }
+    }
     /// kv_t element offset of (pid, slot, which, group, offset-in-page)
     pub fn row(&self, pid: u32, slot: usize, which: usize, g: usize, off: usize) -> usize {
         row_elems(self.n_pages, pid, slot, which, g, off)
@@ -251,6 +283,10 @@ pub struct PagedKv {
     pub full_kv4: bool,
     /// true when SWA pages also use WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`)
     pub swa_kv4: bool,
+    /// storage format of full-attention pages (`Fp16`, `Kv8`, `Kv4`, `Kivi64`, `Kivi72`)
+    pub full_fmt: crate::kivi::KvFmt,
+    /// storage format of SWA pages (`Fp16`, `Kv8`, `Kv4`, `Kivi64`, `Kivi72`)
+    pub swa_fmt: crate::kivi::KvFmt,
     /// active SWA decode retention in pages (`swa_win / 32 + 1`; default `SWA_PAGES = 33`)
     pub swa_keep: usize,
     /// one page table pair per stream; `seqs[0]` is the single-stream cache
@@ -440,6 +476,23 @@ pub fn pool_bytes_hybrid(max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: us
     n_swa * sp * swa_pb + n_full * fp * full_pb + table_bytes(sp, fp)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn pool_bytes_with_fmts(
+    max_ctx: usize,
+    n_swa: usize,
+    n_full: usize,
+    n_seqs: usize,
+    swa_pages: usize,
+    swa_fmt: crate::kivi::KvFmt,
+    full_fmt: crate::kivi::KvFmt,
+    full_extra_per_page: usize,
+) -> usize {
+    let tail_swa = if swa_fmt.is_kivi() { crate::kivi::tail_region_bytes(n_seqs, n_swa) } else { 0 };
+    let tail_full = if full_fmt.is_kivi() { crate::kivi::tail_region_bytes(n_seqs, n_full) } else { 0 };
+    pool_bytes_hybrid(max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_fmt.page_bytes(), full_fmt.page_bytes() + full_extra_per_page)
+        + tail_swa + tail_full
+}
+
 impl PagedKv {
     /// allocate the two pools and one empty page table pair per sequence; the prefill fills them.
     /// `n_swa`/`n_full` are slot counts; the pools hold one set of pages per sequence.
@@ -493,6 +546,22 @@ impl PagedKv {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn new_with_fmts(
+        gpu: &Gpu,
+        max_ctx: usize,
+        n_swa: usize,
+        n_full: usize,
+        n_seqs: usize,
+        swa_pages: usize,
+        kvb: usize,
+        full_fmt: crate::kivi::KvFmt,
+        swa_fmt: crate::kivi::KvFmt,
+    ) -> PagedKv {
+        let n_pages = max_ctx.div_ceil(KV_BLK);
+        Self::new_budgeted_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_fmt, swa_fmt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn new_budgeted_hybrid_all(
         gpu: &Gpu,
         max_ctx: usize,
@@ -506,16 +575,34 @@ impl PagedKv {
         full_kv4: bool,
         swa_kv4: bool,
     ) -> PagedKv {
+        let base_fmt = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
+        let full_fmt = if full_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
+        let swa_fmt = if swa_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
+        Self::new_budgeted_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_fmt, swa_fmt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_budgeted_with_fmts(
+        gpu: &Gpu,
+        max_ctx: usize,
+        n_swa: usize,
+        n_full: usize,
+        n_seqs: usize,
+        swa_table_len: usize,
+        swa_pool_pages: usize,
+        full_pool_pages: usize,
+        kvb: usize,
+        full_fmt: crate::kivi::KvFmt,
+        swa_fmt: crate::kivi::KvFmt,
+    ) -> PagedKv {
         assert!(n_seqs > 0, "a paged pool needs at least one sequence");
         let swa_keep = SWA_PAGES.min(swa_table_len);
         assert!(swa_table_len >= 5, "the sliding-window table must hold at least W=128 (5 pages)");
         assert!(swa_pool_pages >= swa_keep, "the sliding-window pool must hold at least one window");
         assert!(full_pool_pages > 0, "the full-attention pool needs at least one page");
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        let swa_pb = if swa_kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
-        let swa = PageClass::new_with_page_bytes(gpu, n_swa, swa_pool_pages, kvb, swa_pb);
-        let full_pb = if full_kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
-        let full = PageClass::new_with_page_bytes(gpu, n_full, full_pool_pages, kvb, full_pb);
+        let swa = PageClass::new_with_fmt(gpu, n_swa, swa_pool_pages, kvb, swa_fmt, n_seqs);
+        let full = PageClass::new_with_fmt(gpu, n_full, full_pool_pages, kvb, full_fmt, n_seqs);
         // both parity buffers start fully unmapped (0xFF bytes = INVALID); every mapping is a device write
         let total = (swa_table_len + n_pages) * n_seqs;
         let init = vec![0xFFu8; total * 4];
@@ -525,7 +612,12 @@ impl PagedKv {
             full: PageTable::new(vec![INVALID; n_pages], 0, swa_table_len * n_seqs + cs * n_pages),
             last_page: [-1, -1], n_pos: 0, swa_min_kpos: 0, cs,
         }).collect();
-        PagedKv { swa, full, kvb, full_kv4, swa_kv4, swa_keep, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
+        PagedKv {
+            swa, full, kvb,
+            full_kv4: full_fmt.is_kv4(), swa_kv4: swa_fmt.is_kv4(),
+            full_fmt, swa_fmt,
+            swa_keep, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0,
+        }
     }
 
     pub fn with_swa_keep(mut self, swa_keep: usize) -> Self {

@@ -302,6 +302,13 @@ impl Engine {
         } else {
             for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref()); }
         }
+        if self.any_kivi() {
+            for &(seq, pos) in items {
+                if (pos + 1) % crate::paged::KV_BLK == 0 {
+                    self.kivi_seal_tail_on(&e, seq, pos / crate::paged::KV_BLK, 0, pos & 1);
+                }
+            }
+        }
 
         if cfg.hidden {
             self.output_mix_batch(&e, cur, &blocks, self.ar.fout, d, ntok);
@@ -754,7 +761,7 @@ impl Engine {
             let plan = build_shared_read_plan(&eligible)?;
             // Avoid 3-kernel launch overhead on short shared prefixes where coalescing doesn't pay
             // for the extra shared + combine dispatches (~4K shared tokens on KV4, ~1K on fp16/KV8).
-            let min_pages = if env_flag("INK_FORCE_SHARED_BATCH") { 2 } else if self.kv4 { 128 } else { 32 };
+            let min_pages = if env_flag("INK_FORCE_SHARED_BATCH") { 2 } else if self.kv4 || self.full_fmt.is_kivi() { 128 } else { 32 };
             if plan.descs.len() < min_pages { return None; }
             plan
         };
@@ -782,8 +789,11 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn attn_batch_shared_group(
         &self, e: &Enc, d: &BatchDec, plan: &SharedReadPlan, base: AttnArgs,
-        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool,
+        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
     ) {
+        let use_kv4 = self.slot_kv4(false);
+        let use_kivi = self.slot_kivi(false);
+        let is_kv4_enc = if use_kivi { 2u32 | (self.kivi_bits(false) << 2) } else { use_kv4 as u32 };
         let ntok_s = plan.members.len();
         let stride = self.list_stride();
         let mut sa = SharedAttnBArgs {
@@ -794,7 +804,7 @@ impl Engine {
             tstride: d.stride as u32,
             n_desc: plan.descs.len() as u32,
             pps: plan.pps as u32,
-            is_kv4: use_kv4 as u32,
+            is_kv4: is_kv4_enc,
             pad: 0,
             slice: [0; 8],
             pos: [0; 8],
@@ -831,7 +841,9 @@ impl Engine {
         {
             let sbuf = self.shared_read_buf.borrow();
             e.buf(sbuf.as_ref().unwrap(), 0, 8);
-            let kname = if use_kv4 { "k_attn_paged_kv4_shared_b" } else { "k_attn_paged_shared_b" };
+            let kname = if use_kivi { "k_attn_paged_kivi_shared_b" }
+                        else if use_kv4 { "k_attn_paged_kv4_shared_b" }
+                        else { "k_attn_paged_shared_b" };
             self.go(e, C_ATTN, kname, &sa, (plan.shared_splits, NKV, 1), ntok_s * 32);
         }
         // Restore parity page tables on slots 8 & 9 for private splits.
@@ -842,7 +854,7 @@ impl Engine {
             e.buf(&p.tables[1], 0, 9);
         }
         // 2. Private pages + tail row write [plan.shared_splits .. total_nsplit), skipping inline combine.
-        self.attn_batch_group(e, d, &priv_toks, true, true, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        self.attn_batch_group(e, d, &priv_toks, true, true, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, false);
         // 3. Atomic-free batched split-K combine across shared + private splits.
         self.go(e, C_COMB, "k_attn_shared_combine_b", &sa, (NH, ntok_s, 1), 32);
     }
@@ -852,27 +864,36 @@ impl Engine {
     /// and both parity tables are bound by the caller (slots 3, 8, 9).
     #[allow(clippy::too_many_arguments)]
     fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, defer_combine: bool, base: AttnArgs,
-                        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool) {
+                        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, swa: bool) {
         let Some(maxsplit) = group.iter().map(|t| (t.nsplit - t.sp0) as usize).max() else { return };
+        let use_kv4 = self.slot_kv4(swa);
+        let use_kivi = self.slot_kivi(swa);
         let mut a = base;
         if defer_combine { a.pad = 1; }
         let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                                        pt_base, pt_stride, tok: [AttnTok::default(); 8] };
         ba.tok[..group.len()].copy_from_slice(group);
-        let kname = match (use_kv4, listed) {
-            (false, false) => "k_attn_paged_b",
-            (false, true) => "k_attn_paged_listed_b",
-            (true, false) => "k_attn_paged_kv4_b",
-            (true, true) => "k_attn_paged_kv4_listed_b",
-        };
         if listed {
             // a listed read addresses `nkeys / KV_BLK` pages of the list; both builders emit whole pages
             assert!(group.iter().all(|t| t.nkeys as usize % crate::paged::KV_BLK == 0),
                 "a listed read must be a whole number of pages");
             e.buf(self.page_sets.as_ref().expect("listed read without page sets"), 0, 10);
         }
-        self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
+        if use_kivi {
+            let n_slots = if swa { self.kv_n_swa as u32 } else { self.kv_n_full as u32 };
+            let kb = KiviAttnBArgs { ba, n_slots, kivi_bits: self.kivi_bits(swa), pad0: 0, pad1: 0 };
+            let kname = if listed { "k_attn_paged_kivi_listed_b" } else { "k_attn_paged_kivi_b" };
+            self.go(e, C_ATTN, kname, &kb, (maxsplit, NKV, group.len()), 128);
+        } else {
+            let kname = match (use_kv4, listed) {
+                (false, false) => "k_attn_paged_b",
+                (false, true) => "k_attn_paged_listed_b",
+                (true, false) => "k_attn_paged_kv4_b",
+                (true, true) => "k_attn_paged_kv4_listed_b",
+            };
+            self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
+        }
         if listed { e.unbind(10); }
     }
 
@@ -949,7 +970,7 @@ impl Engine {
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, ..Default::default()
         };
         let slot_i = self.slot_kind[slot].1 as u32;
-        let use_kv4 = self.slot_kv4(l.swa);
+        let use_kivi = self.slot_kivi(l.swa);
         let active_shared = if !l.swa { shared_plan } else { None };
         let shared_mask = active_shared.map_or(0u8, |sp| sp.member_mask);
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
@@ -997,7 +1018,16 @@ impl Engine {
             };
             match set {
                 Some(sel_off) => { t.sel_off = sel_off; listed.push(t); }
-                None => cont.push(t),
+                None => {
+                    if use_kivi {
+                        let nkeys_span = (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1));
+                        let kps_k = Self::split_kps(nkeys_span);
+                        t.nkeys = nkeys_span as u32;
+                        t.kps = kps_k as u32;
+                        t.nsplit = nkeys_span.div_ceil(kps_k) as u32;
+                    }
+                    cont.push(t);
+                }
             }
         }
         {
@@ -1008,10 +1038,10 @@ impl Engine {
             e.buf(&p.tables[1], 0, 9);
         }
         if let Some(sp) = active_shared {
-            self.attn_batch_shared_group(e, d, sp, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+            self.attn_batch_shared_group(e, d, sp, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride);
         }
-        self.attn_batch_group(e, d, &cont, false, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
-        self.attn_batch_group(e, d, &listed, true, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        self.attn_batch_group(e, d, &cont, false, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, l.swa);
+        self.attn_batch_group(e, d, &listed, true, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, l.swa);
         e.unbind(8);
         e.unbind(9);
 

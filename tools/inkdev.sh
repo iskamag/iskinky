@@ -34,7 +34,7 @@ Build & invariants:
   unit [filter]               Run the CPU-only suites: --lib + tests/kv_native_stress (no GPU lock)
 
 GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
-  harness [iq4|paged|loopcd|attn|all] [--force]
+  harness [iq4|paged|kivi|loopcd|attn|all] [--force]
                               Build (mtime-cached) & run hip/gemmtest harnesses (default: all)
   gate [--kv8] [--paged] [--strict-only] [--default-only]
                               1-load parity gate: both ref/iq4xs-gate.md prompts across default+strict
@@ -127,8 +127,8 @@ cmd_harness() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --force) force=1; shift ;;
-      all|iq4|paged|loopcd|attn) which="$1"; shift ;;
-      *) echo "unknown harness arg: $1 (expected iq4|paged|loopcd|attn|all [--force])" >&2; exit 2 ;;
+      all|iq4|paged|kivi|loopcd|attn) which="$1"; shift ;;
+      *) echo "unknown harness arg: $1 (expected iq4|paged|kivi|loopcd|attn|all [--force])" >&2; exit 2 ;;
     esac
   done
   local build_dir="$TARGET_DIR/gemmtest"
@@ -151,7 +151,7 @@ build_if_stale() {
 }"
 
   local deps_core="../../src/kernels.hip ../../src/hip_dec.hip ../../src/hip_iq4.hip ../../src/hip_attn.hip ../../hip/msl_compat.h"
-  local deps_paged="$deps_core ../../src/hip_paged.hip ../../src/hip_serve.hip ../../src/hip_kv4.hip ../../src/hip_spec.hip ../../src/hip_dspark.hip"
+  local deps_paged="$deps_core ../../src/hip_paged.hip ../../src/hip_serve.hip ../../src/hip_kv4.hip ../../src/hip_kivi.hip ../../src/hip_spec.hip ../../src/hip_dspark.hip"
   local deps_iq4="$deps_paged ../../src/hip_gemm.hip"
 
   add_iq4() {
@@ -162,6 +162,10 @@ build_if_stale() {
     script+="; echo '=== pagedtest (-DKV8) ==='; build_if_stale '$build_dir/paged_kv8' pagedtest.hip '-DKV8' $deps_paged; '$build_dir/paged_kv8'"
     script+="; echo '=== vmultitest (multi-span verify attention) ==='; build_if_stale '$build_dir/vmulti' vmultitest.hip '' $deps_paged; '$build_dir/vmulti'"
   }
+  add_kivi() {
+    script+="; echo '=== kivitest (fp16 build) ==='; build_if_stale '$build_dir/kivi' kivitest.hip '' $deps_paged; '$build_dir/kivi'"
+    script+="; echo '=== kivitest (-DKV8 build) ==='; build_if_stale '$build_dir/kivi_kv8' kivitest.hip '-DKV8' $deps_paged; '$build_dir/kivi_kv8'"
+  }
   add_loopcd() {
     script+="; echo '=== loopcd ==='; build_if_stale '$build_dir/loopcd' loopcd.hip '' $deps_core; '$build_dir/loopcd'"
   }
@@ -170,9 +174,10 @@ build_if_stale() {
   }
 
   case "$which" in
-    all) add_iq4; add_paged; add_loopcd ;;
+    all) add_iq4; add_paged; add_kivi; add_loopcd ;;
     iq4) add_iq4 ;;
     paged) add_paged ;;
+    kivi) add_kivi ;;
     loopcd) add_loopcd ;;
     attn) add_attn ;;
   esac

@@ -36,7 +36,22 @@ fn rows(eng: &Engine, seq: usize, pos: usize) -> Vec<Vec<u8>> {
         let pid = table.entry(pos / KV_BLK);
         assert_ne!(pid, u32::MAX, "slot {slot} of stream {seq} has no page for position {pos}");
         let off = pos % KV_BLK;
-        if eng.slot_kv4(swa) {
+        if eng.slot_kivi(swa) {
+            let tail_pos0 = p.seqs[seq].n_pos & !(KV_BLK - 1);
+            if pos >= tail_pos0 {
+                let mut v = Vec::with_capacity(2 * NKV * HD);
+                for which in 0..2 {
+                    for g in 0..NKV {
+                        let toff = class.tail_base() + inkling::kivi::tail_row_rel_off(class.n_slots, seq, i, which, g, pos - tail_pos0);
+                        v.extend(class.buf.read_range::<u8>(toff, HD));
+                    }
+                }
+                v
+            } else {
+                let pb = class.page_bytes;
+                class.buf.read_range::<u8>((i * class.n_pages + pid as usize) * pb, pb)
+            }
+        } else if eng.slot_kv4(swa) {
             let mut v = Vec::with_capacity(2 * NKV * 68);
             for which in 0..2 {
                 for g in 0..NKV {

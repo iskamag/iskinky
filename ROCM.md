@@ -80,12 +80,13 @@ tokens alike) without 1024-token SWA replay.
 `tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`). `tools/mi/` hosts the unified mechanistic-interpretability toolkit (`qualia_io`, `vocab`, `probe_io`, `weightspace`, `heads`, `eval_harness`; see `tools/mi/README.md` and `docs/mi-ledger.md`).
 
 `build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
-`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_kivi.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
 silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
-engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
+engine loads the second only for `--kv8` / `--kv4` / `--kivi64` / `--kivi72` (`INK_KERNELS` overrides both).
 
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-128 + 16-level Gaussian Lloyd-Max + least-squares-scale 4-bit full-attention + KV8 SWA, 68 B/row NoPE-compatible, implies paged),
+`--kv4-all` (all-48 WHT-KV4), `--kivi64` (Polarity-Flipped LS-KIVI-64 all-48: exact 32 KiB/page = 64 B/row avg, SWA K3/V4 + Full K4/V3, zero WHT/LUT, implies paged), `--kivi72` (LS-KIVI-72 all-48: 36 KiB/page = 72 B/row, symmetric K4/V4, implies paged), `--swa-kivi64` / `--swa-kivi72` (KIVI on SWA slots only, composing with any Full KV format), `--swa-window <128..=1024>` (uniform active SWA window, multiple of 32),
 `--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping),
 `--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
 are prefetched and never read by attention), `--prefill-fast`
@@ -158,7 +159,8 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_serve.hip` -- packed multi-sequence prefill (`k_packed_*`, `k_attn_b_packed`) and batched GPU argmax / radix top-k/top-p sampling (`k_argmax_b*`, `k_topk_logits_b`, `k_sample_topk_b`), included by `src/hip_paged.hip`.
 * `src/hip_kv4.hip` -- hybrid WHT-128 Gaussian Lloyd-Max KV4 full-attention prefill/packed-prefill/decode (`k_kvprep_kv4_b`, `k_packed_kvprep_kv4_b`, `k_attn_b_kv4[_packed]`, `k_attn_paged_kv4[_sparse]_d`), Quest page summarization/scoring, and page copy/reloc/loop-KV/loop-CD kernels, included by `src/hip_paged.hip`.
-* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep[_multi]`, `k_verify_postconv[_multi]`, `k_spec_cs_restore`, `k_attn_paged_kv4[_listed]_b`, `k_loopkv_attn_kv4[_listed]_b`), included by `src/hip_paged.hip`.
+* `src/hip_kivi.hip` -- Polarity-Flipped LS-KIVI-64 (32 KiB/page, SWA K3/V4 + Full K4/V3) and LS-KIVI-72 (36 KiB/page, K4/V4) page-aligned decode (`k_attn_paged_kivi[_sparse]_d`, `k_attn_paged_kivi[_listed]_b`, `k_loopkv_attn_kivi[_listed]_b`), prefill (`k_kvprep_kivi_b`, `k_packed_kvprep_kivi_b`, `k_attn_b_kivi[_16|_packed|_packed16]`), tail sealing (`k_kivi_seal_tail`, `k_kivi_seal_prefill`, `k_kivi_seal_packed`, `k_kivi_tmp_to_tail`), zero-token-scan Quest summarization (`k_summarize_full_kivi`), and page/tail copy/reloc utilities; host codec in `src/kivi.rs`, harness in `hip/gemmtest/kivitest.hip`. Included by `src/hip_paged.hip`.
+* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep[_multi]`, `k_verify_postconv[_multi]`, `k_spec_cs_restore`, `k_attn_verify[_kv4|_kivi]_gqa[_multi]`, `k_attn_paged[_kv4|_kivi]_shared_b`), included by `src/hip_paged.hip`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).
