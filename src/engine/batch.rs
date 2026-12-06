@@ -977,6 +977,8 @@ impl Engine {
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut listed: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut hot_reqs: Vec<HotReq> = Vec::new();
+        let mut sparse_reqs: Vec<QuestSelectReq> = Vec::new();
+        let mut sparse_meta: Vec<(usize, usize, usize)> = Vec::new(); // (listed_idx, seq, pos)
         for (b, &(seq, pos)) in items.iter().enumerate() {
             if (shared_mask >> b) & 1 != 0 { continue; }
             let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
@@ -989,46 +991,43 @@ impl Engine {
                                   sel_off: 0, slice: b as u32 };
             let total_pages = pos / crate::paged::KV_BLK + 1;
             let mapped = self.maps_range(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK);
-            // Quest selection composes hole-free with `forget`: only mapped pages enter `cand_keys`
-            // and `mapped_pages`, so the GPU scorer/selector never sees unmapped entries.
-            let set = if !l.swa && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
-                // the Quest selection scores with this token's query, so bind its arena slice
+            // Quest selection composes hole-free with `forget`: collect all sparse streams for this
+            // layer and dispatch ONE fused batched `k_quest_score_select_b` launch below.
+            if !l.swa && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
                 let list_slot = self.page_set_slot(seq, 1, true);
-                e.buf(&d.buf, b * d.stride * 4, 2);
-                let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, total_pages, ar.q, l.q_clip, tau, pos & 1);
-                e.buf(&d.buf, 0, 2);
-                hot_reqs.push(HotReq {
+                sparse_reqs.push(QuestSelectReq {
                     seq,
-                    sel_off,
-                    n_sel,
-                    sealed_lim: pos / crate::paged::KV_BLK,
-                    pf_off: (self.pf_list_slot(seq) * self.list_stride()) as u32,
-                    par: pos & 1,
+                    list_slot,
+                    total_pages,
+                    q_off: (b * d.stride) as u32 + ar.q,
+                    tau,
+                    parity: pos & 1,
+                    emit_pf: true,
                 });
-                let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
-                t.first_pos = 0;
-                t.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
-                t.kps = (pps * crate::paged::KV_BLK) as u32;
-                t.nsplit = nsp as u32;
-                Some(sel_off)
+                sparse_meta.push((listed.len(), seq, pos));
+                listed.push(t);
             } else if mapped {
-                None
+                if use_kivi {
+                    let nkeys_span = (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1));
+                    let kps_k = Self::split_kps(nkeys_span);
+                    t.nkeys = nkeys_span as u32;
+                    t.kps = kps_k as u32;
+                    t.nsplit = nkeys_span.div_ceil(kps_k) as u32;
+                }
+                cont.push(t);
             } else {
                 // the pages that exist: the stream's context does not cover the whole range
                 let slot_ps = self.page_set_slot(seq, kind, true);
                 let set = self.page_set_list(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK, slot_ps);
-                if let Some((_, n_set)) = set {
+                if let Some((sel_off, n_set)) = set {
                     // the same keys-per-split geometry over the list: `pps` pages per split
                     let pps = kps.div_ceil(crate::paged::KV_BLK).max(1);
                     t.nkeys = (n_set as usize * crate::paged::KV_BLK) as u32;
                     t.kps = (pps * crate::paged::KV_BLK) as u32;
                     t.nsplit = (n_set as usize).div_ceil(pps) as u32;
-                }
-                set.map(|(sel_off, _)| sel_off)
-            };
-            match set {
-                Some(sel_off) => { t.sel_off = sel_off; listed.push(t); }
-                None => {
+                    t.sel_off = sel_off;
+                    listed.push(t);
+                } else {
                     if use_kivi {
                         let nkeys_span = (pos + 1) - (first_pos & !(crate::paged::KV_BLK - 1));
                         let kps_k = Self::split_kps(nkeys_span);
@@ -1038,6 +1037,27 @@ impl Engine {
                     }
                     cont.push(t);
                 }
+            }
+        }
+        if !sparse_reqs.is_empty() {
+            let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &sparse_reqs);
+            let list_stride = self.list_stride();
+            for ((listed_idx, seq, pos), (sel_off, n_sel)) in sparse_meta.into_iter().zip(sel_res) {
+                hot_reqs.push(HotReq {
+                    seq,
+                    sel_off,
+                    n_sel,
+                    sealed_lim: pos / crate::paged::KV_BLK,
+                    pf_off: (self.pf_list_slot(seq) * list_stride) as u32,
+                    par: pos & 1,
+                });
+                let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
+                let t = &mut listed[listed_idx];
+                t.first_pos = 0;
+                t.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
+                t.kps = (pps * crate::paged::KV_BLK) as u32;
+                t.nsplit = nsp as u32;
+                t.sel_off = sel_off;
             }
         }
         {

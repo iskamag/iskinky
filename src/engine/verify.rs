@@ -845,17 +845,24 @@ impl Engine {
     /// The page set one span reads (docs/shared-kv.md §4.1): the Quest selection when every page of
     /// the span's context exists and the selector is ready, otherwise the pages that exist in
     /// `lo ..= hi` when the stream's context does not cover it (a stream that forgot pages). `None`
-    /// is the identity list (the contiguous instantiation). `select` carries the layer's query scale
-    /// and `(tau, last query's arena slice)`, which the selector binds at slot 2; `None` means this
-    /// read may not select.
+    /// is the identity list (the contiguous instantiation). `select` carries `(tau, last query's arena
+    /// slice, parity)` for fused `k_quest_score_select_b` (no slot-2 rebind); `None` means this read
+    /// may not select.
     #[allow(clippy::too_many_arguments)]
     fn span_read(&self, e: &Enc, d: &BatchDec, seq: usize, kind: usize, lo: usize, hi: usize, list_slot: usize,
-                 slot_i: u32, q_off: u32, qclip_w: u32, select: Option<(f32, usize)>) -> Option<(u32, u32)> {
-        if let Some((tau, query)) = select {
+                 slot_i: u32, q_off: u32, qclip_w: u32, select: Option<(f32, usize, usize)>) -> Option<(u32, u32)> {
+        if let Some((tau, query, parity)) = select {
             if self.sparse_can_select(seq, hi + 1) {
-                e.buf(&d.buf, query * d.stride * 4, 2);
-                let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, hi + 1, q_off, qclip_w, tau, 0);
-                e.buf(&d.buf, 0, 2);
+                let req = QuestSelectReq {
+                    seq,
+                    list_slot,
+                    total_pages: hi + 1,
+                    q_off: (query * d.stride) as u32 + q_off,
+                    tau,
+                    parity,
+                    emit_pf: false,
+                };
+                let (sel_off, n_sel) = self.sparse_select_batch_gpu(e, slot_i as usize, qclip_w, &[req])[0];
                 return Some((sel_off, n_sel as u32));
             }
         }
@@ -947,6 +954,8 @@ impl Engine {
             };
             let mut max_nsplit = 1usize;
             let mut max_ntok = 1usize;
+            let mut sparse_reqs: Vec<QuestSelectReq> = Vec::new();
+            let mut sparse_idx: Vec<usize> = Vec::new();
             for (i, &sp) in spans.iter().enumerate() {
                 let rel_s0 = sp.slice0 - slice_base;
                 vam.seq[i] = sp.seq as u32;
@@ -962,14 +971,39 @@ impl Engine {
                     vam.first_pos[sb] = fp as u32;
                     vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
                 }
+                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
+                if !l.swa && !late_reader && self.sparse_can_select(sp.seq, hi + 1) {
+                    sparse_reqs.push(QuestSelectReq {
+                        seq: sp.seq,
+                        list_slot: self.span_set_slot(i, early),
+                        total_pages: hi + 1,
+                        q_off: ((sp.slice0 + sp.ntok - 1) * d.stride) as u32 + ar.q,
+                        tau: vam.tau[rel_s0 + sp.ntok - 1],
+                        parity: (sp.pos0 + sp.ntok - 1) & 1,
+                        emit_pf: false,
+                    });
+                    sparse_idx.push(i);
+                }
+            }
+            let mut sparse_sets: [Option<(u32, u32)>; crate::specdec::SPEC_MAX_VERIFY] = [None; crate::specdec::SPEC_MAX_VERIFY];
+            if !sparse_reqs.is_empty() {
+                let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &sparse_reqs);
+                for (i, (sel_off, n_sel)) in sparse_idx.into_iter().zip(sel_res) {
+                    sparse_sets[i] = Some((sel_off, n_sel as u32));
+                }
+            }
+            for (i, &sp) in spans.iter().enumerate() {
+                let rel_s0 = sp.slice0 - slice_base;
                 let lo = vam.first_pos[rel_s0] as usize / crate::paged::KV_BLK;
                 let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
-                let select = (!l.swa).then(|| (vam.tau[rel_s0 + sp.ntok - 1], sp.slice0 + sp.ntok - 1));
                 // A late reader uses the local chunk rows on the diagonal; a listed read would
                 // bypass that scratch, so keep the contiguous instantiation for these layers.
-                let set = if late_reader { None } else {
-                    self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
-                                   ar.q, l.q_clip, select)
+                let set = if late_reader { None } else if let Some(s) = sparse_sets[i] {
+                    Some(s)
+                } else if self.maps_range(sp.seq, kind, lo, hi) {
+                    None
+                } else {
+                    self.page_set_list(sp.seq, kind, lo, hi, self.span_set_slot(i, early))
                 };
                 let (fpu, nkeys_u) = match set {
                     Some((_, n_set)) => { vam.n_sel[i] = n_set; any_listed = true; (0usize, n_set as usize * crate::paged::KV_BLK) }
@@ -1029,7 +1063,7 @@ impl Engine {
                 let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
                 let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
                 let tau_last = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + sp.ntok) as f32 / self.log_floor).max(1.0)).ln() };
-                let select = (!l.swa).then(|| (tau_last, sp.slice0 + sp.ntok - 1));
+                let select = (!l.swa).then(|| (tau_last, sp.slice0 + sp.ntok - 1, (sp.pos0 + sp.ntok - 1) & 1));
                 let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
                                          ar.q, l.q_clip, select);
                 let mut maxsplit = 1usize;
