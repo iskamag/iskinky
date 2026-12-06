@@ -197,7 +197,7 @@ fn loop_kv_prefill_is_bit_identical() {
     }
 }
 
-/// Raw byte snapshot of one paged KV row (KV8 SWA = 128 B, WHT-KV4 full = 68 B).
+/// Raw byte snapshot of one paged KV row (KV8 = 128 B, WHT-KV4 = 68 B).
 fn kv4_cached_bytes(eng: &Engine, n: usize) -> Vec<u8> {
     let lo = n.saturating_sub(EXT);
     let pg = eng.paged.borrow();
@@ -205,30 +205,23 @@ fn kv4_cached_bytes(eng: &Engine, n: usize) -> Vec<u8> {
     let mut out = Vec::new();
     for slot in 0..N_SLOT {
         let (swa, i) = eng.slot_kind[slot];
-        if swa {
-            let tbl = &p.seqs[0].swa;
-            let base_ptr = p.swa.buf.contents().as_ptr() as *const u8;
-            for pos in lo..n {
-                let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
-                assert!(pid != u32::MAX, "swa page {pos} not mapped");
-                for which in 0..2 {
-                    let off = p.swa.row(pid, i, which, 0, pos % KV_BLK);
-                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(base_ptr.add(off), HD) });
-                }
-            }
-        } else {
-            let tbl = &p.seqs[0].full;
-            let base_ptr = p.full.buf.contents().as_ptr() as *const u8;
-            for pos in 0..n {
-                let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
-                assert!(pid != u32::MAX, "full page {pos} not mapped");
-                let r = pos % KV_BLK;
-                for which in 0..2 {
-                    let blk_idx = ((i * p.full.n_pages + pid as usize) * 2 * NKV + which * NKV) * KV4_BLK_BYTES;
+        let (class, tbl, pos0) = if swa { (&p.swa, &p.seqs[0].swa, lo) } else { (&p.full, &p.seqs[0].full, 0) };
+        let base_ptr = class.buf.contents().as_ptr() as *const u8;
+        let is_kv4 = eng.slot_kv4(swa);
+        for pos in pos0..n {
+            let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
+            assert!(pid != u32::MAX, "page {pos} (swa={swa}) not mapped");
+            let r = pos % KV_BLK;
+            for which in 0..2 {
+                if is_kv4 {
+                    let blk_idx = ((i * class.n_pages + pid as usize) * 2 * NKV + which * NKV) * KV4_BLK_BYTES;
                     unsafe {
                         out.extend_from_slice(std::slice::from_raw_parts(base_ptr.add(blk_idx + r * 64), 64));
                         out.extend_from_slice(std::slice::from_raw_parts(base_ptr.add(blk_idx + KV4_BLK_WORDS_BYTES + r * 4), 4));
                     }
+                } else {
+                    let off = class.row(pid, i, which, 0, r);
+                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(base_ptr.add(off), HD) });
                 }
             }
         }

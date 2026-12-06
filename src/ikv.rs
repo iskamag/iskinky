@@ -38,11 +38,14 @@ pub enum IkvMode {
     Fp16 = 0,
     Kv8 = 1,
     Kv4 = 2,
+    Kv4All = 3,
 }
 
 impl IkvMode {
     pub fn from_engine(eng: &Engine) -> Self {
-        if eng.kv4 {
+        if eng.kv4_swa {
+            IkvMode::Kv4All
+        } else if eng.kv4 {
             IkvMode::Kv4
         } else if eng.kv8 {
             IkvMode::Kv8
@@ -56,6 +59,7 @@ impl IkvMode {
             0 => Ok(IkvMode::Fp16),
             1 => Ok(IkvMode::Kv8),
             2 => Ok(IkvMode::Kv4),
+            3 => Ok(IkvMode::Kv4All),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown ikv mode {v}"))),
         }
     }
@@ -65,6 +69,7 @@ impl IkvMode {
             IkvMode::Fp16 => "fp16",
             IkvMode::Kv8 => "kv8",
             IkvMode::Kv4 => "kv4",
+            IkvMode::Kv4All => "kv4-all",
         }
     }
 }
@@ -275,7 +280,7 @@ impl IkvCartridge {
         let (kvb, kv4) = match self.header.mode {
             IkvMode::Fp16 => (2, false),
             IkvMode::Kv8 => (1, false),
-            IkvMode::Kv4 => (1, true),
+            IkvMode::Kv4 | IkvMode::Kv4All => (1, true),
         };
         let blob = crate::engine::KvFormat {
             kvb,

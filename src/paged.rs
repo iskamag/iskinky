@@ -239,8 +239,10 @@ pub struct PagedKv {
     pub full: PageClass,
     /// bytes per K/V element (2 fp16, 1 with --kv8); set at load, never changes
     pub kvb: usize,
-    /// true when full-attention pages use WHT-KV4 (`KV4_PAGE_BYTES = 34,816 B`) while SWA stays kv8
+    /// true when full-attention pages use WHT-KV4 (`KV4_PAGE_BYTES = 34,816 B`)
     pub full_kv4: bool,
+    /// true when SWA pages also use WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`)
+    pub swa_kv4: bool,
     /// one page table pair per stream; `seqs[0]` is the single-stream cache
     pub seqs: Vec<SeqSlot>,
     pub max_ctx: usize,
@@ -417,8 +419,13 @@ impl PagedKv {
     }
 
     pub fn new_hybrid(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize, full_kv4: bool) -> PagedKv {
+        Self::new_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, kvb, full_kv4, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hybrid_all(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize, full_kv4: bool, swa_kv4: bool) -> PagedKv {
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        Self::new_budgeted_hybrid(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_kv4)
+        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_kv4, swa_kv4)
     }
 
     /// Allocate pools with explicit page counts `(swa_pool_pages, full_pool_pages)` chosen by the
@@ -437,7 +444,7 @@ impl PagedKv {
         full_pool_pages: usize,
         kvb: usize,
     ) -> PagedKv {
-        Self::new_budgeted_hybrid(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, false)
+        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -453,12 +460,30 @@ impl PagedKv {
         kvb: usize,
         full_kv4: bool,
     ) -> PagedKv {
+        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_kv4, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_budgeted_hybrid_all(
+        gpu: &Gpu,
+        max_ctx: usize,
+        n_swa: usize,
+        n_full: usize,
+        n_seqs: usize,
+        swa_table_len: usize,
+        swa_pool_pages: usize,
+        full_pool_pages: usize,
+        kvb: usize,
+        full_kv4: bool,
+        swa_kv4: bool,
+    ) -> PagedKv {
         assert!(n_seqs > 0, "a paged pool needs at least one sequence");
         assert!(swa_table_len >= SWA_PAGES, "the sliding-window table must hold the whole window");
         assert!(swa_pool_pages >= SWA_PAGES, "the sliding-window pool must hold at least one window");
         assert!(full_pool_pages > 0, "the full-attention pool needs at least one page");
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        let swa = PageClass::new(gpu, n_swa, swa_pool_pages, kvb);
+        let swa_pb = if swa_kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
+        let swa = PageClass::new_with_page_bytes(gpu, n_swa, swa_pool_pages, kvb, swa_pb);
         let full_pb = if full_kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
         let full = PageClass::new_with_page_bytes(gpu, n_full, full_pool_pages, kvb, full_pb);
         // both parity buffers start fully unmapped (0xFF bytes = INVALID); every mapping is a device write
@@ -470,7 +495,7 @@ impl PagedKv {
             full: PageTable::new(vec![INVALID; n_pages], 0, swa_table_len * n_seqs + cs * n_pages),
             last_page: [-1, -1], n_pos: 0, swa_min_kpos: 0, cs,
         }).collect();
-        PagedKv { swa, full, kvb, full_kv4, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
+        PagedKv { swa, full, kvb, full_kv4, swa_kv4, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
     }
 
     /// u32 offset of a sequence's table of `kind` in `tables[parity]`, and the stride between sequences
@@ -951,6 +976,11 @@ mod tests {
         // Explicit INK_PAGE_SPLIT override is always respected verbatim
         let (_, ov) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, Some(0.6));
         assert_eq!(ov, Some(0.6));
+
+        // --kv4-all (WHT-KV4 SWA = 34 KiB/slot) frees ~160 MiB at 4 streams -> >550 extra full pages (>17K tok)
+        let (swa_max_all, split_all) = dynamic_swa_plan(984 << 20, SWA_SLOTS, full_pb, swa_min, 4, chunk, true, None);
+        let (s4_all, f4_all) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max_all, 8192, full_pb, full_pb, split_all).unwrap();
+        assert!(s4_all >= SWA_PAGES * 4 + 8 && f4_all > f4 + 550, "expected kv4-all f4_all={f4_all} > f4+550 ({})", f4 + 550);
     }
 
     #[test]

@@ -855,7 +855,7 @@ impl Engine {
         let pass = crate::qualia::slot_to_pass(slot);
         let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass, ip) < pass;
         let kind = if l.swa { 0 } else { 1 };
-        let use_kv4 = !l.swa && self.kv4;
+        let use_kv4 = self.slot_kv4(l.swa);
         let slot_i = self.slot_kind[slot].1 as u32;
         let base = AttnArgs {
             cs_off: (slot * NCH * 3) as u32,

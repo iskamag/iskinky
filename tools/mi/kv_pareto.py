@@ -54,9 +54,9 @@ LOOP_KV_TABLE: dict[str, tuple[int, int, float, float, int, bool]] = {
 KV_MODES: dict[str, tuple[str, int, int, float, bool]] = {
     "fp16": ("--fp16-kv", 256, 256, 0.0000, True),
     "kv8":  ("--kv8",     128, 128, 0.0108, True),
-    "kv4":  ("--kv4",     128,  68, 0.0080, True),   # Lloyd-Max WHT-128 full + KV8 SWA
+    "kv4":       ("--kv4",     128,  68, 0.0080, True),   # Lloyd-Max WHT-128 full + KV8 SWA
+    "all48_kv4": ("--kv4-all",  68,  68, 0.0140, True),   # Lloyd-Max WHT-128 on all 48 slots (full + SWA)
     # Atlas research modes (--include-atlas):
-    "all48_kv4":   ("--kv4-all [atlas]",     68, 68, 0.0140, False),
     "all48_kv3":   ("--kv3-all [atlas]",     52, 52, 0.0237, False),
     "full_k4v2":   ("--kv4-v2 [atlas]",      68, 52, 0.0182, False),  # avg(68,36)=52 B/row
 }

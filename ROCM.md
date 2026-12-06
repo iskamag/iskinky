@@ -255,6 +255,20 @@ Two things learned the hard way and worth keeping:
 * **Naive small-corpus Adam fine-tuning or rank-256 linear ridge distillation on DSpark for `--loop-cd 0.35`**:
   both failed to improve target acceptance on held-out prompts (overfitting / linear under-capacity for the non-linear
   loop-CD logit delta). Rejected; keep the stock DSpark checkpoint (`dspark-Inkling-2-Mini-Q8_0.gguf`).
+* **Linear / ridge / diagonal surrogate for `--loop-cd 0.35`** (predicting `fout_last - fout_early` from `[h_p0, h_p2, fout_last]`
+  to skip the 6 contrast-tail layers `L18..L23`): at `L17` exit, Pass 0 and Pass 1 are nearly parallel (`cos = +0.933`)
+  while Pass 2 rotates orthogonal (`cos(h_p0, h_p2) = -0.020`), so the MoE contrast tail is strongly non-linear. Best
+  held-out `diag + ridge` recovered only ~15% of the `--loop-cd 0.35` KLD shift (`0.0277 -> 0.0237`); pure logit
+  rescaling made it worse (`0.0472`). Rejected.
+* **Cheated 2-pass bulk prefill (`skip_p1`) under `l02r`/`l02`**: skipping Pass 1 on the bulk prefix (running full 3-pass
+  only on a trailing conv-flush window) gave a ~1.30x prefill speedup, but even with zero Pass-1 KV slots under `l02r`,
+  Pass 2 reads Pass 1's `bank = (L07, L17)` state; feeding Pass 0's `bank` into Pass 2 corrupted the prefix's permanent
+  full-attention KV (`L11`, `L17`, `L23`), causing decode `KLD = 0.118` vs full `l02r` (`0.419` without trailing conv
+  flush). Rejected for quality-gated serving.
+* **Chord-blended Pass-1 KV (`(1-a)*KV_0 + a*KV_2`) on `L17` / `L16..17` / `L06..17`**: despite higher offline cosine to
+  `KV_1`, linear interpolation shrinks vector norms and puts keys off-manifold, degrading causal decode KLD vs clean
+  on-manifold `l02` (`only:chord_opt@17` `0.0130` vs `only:l02@17` `0.0080`; `p12@6-15 + chord@16,17` `0.0494` vs `l02r`
+  `0.0332`). Rejected; `l02f` and `l02r` already sit on the Pareto frontier.
 
 ## Metal assumptions that HIP does not share (all were real bugs)
 

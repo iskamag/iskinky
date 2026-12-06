@@ -500,7 +500,7 @@ impl Engine {
             let mut flags = if (!l.swa && opts.skip_full_kv_write) || (l.swa && opts.skip_swa_kv_write) { 1 } else { 0 };
             if loc { flags |= 2; }
             let pa = PagedPrepArgs { a: ka, n_pages, slot: slot_i, pt_wrap: wrap, flags };
-            let kname = if !l.swa && self.kv4 { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
+            let kname = if self.slot_kv4(l.swa) { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
             self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
             if !loc && flags == 0 {
                 self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
@@ -541,9 +541,9 @@ impl Engine {
             // QT=16 is bit-exact to QT=8 whenever kstart_w==0 (all full-attention layers, and SWA while p0+t<=swin).
             let use_qt16 = t > 16 && (!l.swa || p0 + t <= swin);
             let (kname, aqt, atg) = if use_qt16 {
-                (if !l.swa && self.kv4 { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
+                (if self.slot_kv4(l.swa) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }, 16usize, 256usize)
             } else {
-                (if !l.swa && self.kv4 { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
+                (if self.slot_kv4(l.swa) { "k_attn_b_kv4" } else { "k_attn_b_paged" }, 8usize, 128usize)
             };
             self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
             if pa.nkeys != 0 { self.listed_prefills.set(self.listed_prefills.get() + 1); }
@@ -1109,7 +1109,7 @@ impl Engine {
         let mb = meta.as_ref().expect("packed prefill without META");
         for kind in 0..2usize {
             let swa = kind == 0;
-            let use_kv4 = !swa && self.kv4;
+            let use_kv4 = self.slot_kv4(swa);
             let row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
             let (pt_base, pt_stride) = p.pt_stripe(kind);
@@ -1233,7 +1233,7 @@ impl Engine {
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip,
             log_alpha: self.log_alpha, log_floor: self.log_floor, is_full: (!l.swa) as u32, kpos0: 0,
         };
-        let use_kv4 = !l.swa && self.kv4;
+        let use_kv4 = self.slot_kv4(l.swa);
         let pka = PackedKvPrepArgs {
             a: ka, n_pages, slot: slot_i, pt_wrap, cs_stride: CS_SEQ as u32,
             pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off, pad0: 0, pad1: 0,

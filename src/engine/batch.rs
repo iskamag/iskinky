@@ -949,7 +949,7 @@ impl Engine {
             ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, istr: HD as u32, ..Default::default()
         };
         let slot_i = self.slot_kind[slot].1 as u32;
-        let use_kv4 = !l.swa && self.kv4;
+        let use_kv4 = self.slot_kv4(l.swa);
         let active_shared = if !l.swa { shared_plan } else { None };
         let shared_mask = active_shared.map_or(0u8, |sp| sp.member_mask);
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);

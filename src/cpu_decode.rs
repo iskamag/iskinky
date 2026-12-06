@@ -130,6 +130,7 @@ pub struct CpuModel {
     pub n_vocab: usize,
     pub kv8: bool,
     pub kv4: bool,
+    pub kv4_swa: bool,
     pub swa_page_bytes: usize,
     pub full_page_bytes: usize,
     pub eps: f32,
@@ -344,8 +345,8 @@ impl CpuModel {
         }).collect();
         let pb = eng.pb_bytes();
         let (n_swa, n_full) = eng.paged_slots();
-        let swa_page_bytes = crate::paged::page_bytes(eng.kvb);
-        let full_page_bytes = if eng.kv4 { KV4_PAGE_BYTES } else { swa_page_bytes };
+        let swa_page_bytes = eng.kind_page_bytes(0);
+        let full_page_bytes = eng.kind_page_bytes(1);
         Some(CpuModel {
             pb,
             cow_map,
@@ -376,6 +377,7 @@ impl CpuModel {
             n_vocab: eng.n_vocab,
             kv8: eng.kv8,
             kv4: eng.kv4,
+            kv4_swa: eng.kv4_swa,
             swa_page_bytes,
             full_page_bytes,
             eps: eng.eps,
@@ -522,6 +524,7 @@ pub struct CpuStreamState {
     pub loop_kv: LoopKvPlan,
     pub kv8: bool,
     pub kv4: bool,
+    pub kv4_swa: bool,
     pub n_swa: usize,
     pub n_full: usize,
     pub swa_page_bytes: usize,
@@ -544,6 +547,7 @@ impl CpuStreamState {
             loop_kv: m.loop_kv,
             kv8: m.kv8,
             kv4: m.kv4,
+            kv4_swa: m.kv4_swa,
             n_swa: m.n_swa,
             n_full: m.n_full,
             swa_page_bytes: m.swa_page_bytes,
@@ -1122,7 +1126,7 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
     let st = &mut *c.state;
     let l = &m.layers[c.layer_idx];
     let (is_swa, slot_i) = m.slot_kind[c.slot];
-    let use_kv4 = !is_swa && m.kv4;
+    let use_kv4 = if is_swa { m.kv4_swa } else { m.kv4 };
     let pos = c.pos;
     let tau = c.tau;
 
@@ -1223,7 +1227,11 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
         let (k_words, k_sc) = encode_kv4_row(slot_i as u32, g as u32, &k_now);
         let (v_words, v_sc) = encode_kv4_row(slot_i as u32, g as u32, &v_now);
         if c.write_kv {
-            let pbuf = st.full_pages.get_mut(&cur_page).expect("missing cpu full page");
+            let pbuf = if is_swa {
+                st.swa_pages.get_mut(&cur_page).expect("missing cpu swa page")
+            } else {
+                st.full_pages.get_mut(&cur_page).expect("missing cpu full page")
+            };
             let slot_off = slot_i * KV4_PAGE_BYTES;
             let k_blk = slot_off + g * KV4_BLK_BYTES;
             let v_blk = slot_off + (NKV + g) * KV4_BLK_BYTES;

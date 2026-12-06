@@ -312,6 +312,8 @@ const KGUARD: usize = 64;
 pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// hybrid WHT-KV4 (8 full-attention slots) + KV8 (40 SWA slots), implies paged mode (`--kv4` / `INK_KV4_FULL=1`)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// all-48 WHT-KV4 (both full-attention and SWA slots use 4-bit Gaussian Lloyd-Max, `--kv4-all` / `INK_KV4_SWA=1`)
+pub static KV4_SWA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// paged sparse full-attention wide read-ahead cutoff (`--sparse-prefetch-k K` / `INK_SPARSE_PREFETCH_K=K`)
@@ -1387,7 +1389,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub kv4: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
+    pub kv8: bool, pub kv4: bool, pub kv4_swa: bool, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
     /// dense sliding-window ring capacity: `EXT` (one window), or `EXT + chunk` when a loop pass reads
     /// a cache its owner already wrote in the same prefill chunk, so the owner's chunk cannot clobber
     /// the window the reader still needs (`INK_LOOP_KV=l02`, docs/loop-kv.md)
@@ -1519,6 +1521,8 @@ pub struct LoadOpts {
     pub kv8: bool,
     /// hybrid WHT-KV4 for the 8 full-attention slots while 40 SWA slots stay 8-bit (`--kv4`; implies paged + kv8)
     pub kv4: bool,
+    /// all-48 WHT-KV4: also quantize the SWA slots with WHT-128 4-bit Gaussian Lloyd-Max (`--kv4-all`; implies kv4 + kv8)
+    pub kv4_swa: bool,
     /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
     pub sparse: crate::sparse::SparseCfg,
     /// independent sequences: per-sequence page tables, conv state and token rows
@@ -1535,6 +1539,7 @@ impl Default for LoadOpts {
             max_ctx: 4096,
             kv8: false,
             kv4: false,
+            kv4_swa: false,
             sparse: crate::sparse::SparseCfg::default(),
             streams: 1,
             page_budget: None,
@@ -1554,20 +1559,29 @@ fn env_sparse_cfg() -> crate::sparse::SparseCfg {
 }
 
 impl Engine {
+    #[inline]
+    pub fn slot_kv4(&self, swa: bool) -> bool { if swa { self.kv4_swa } else { self.kv4 } }
+    #[inline]
+    pub fn kind_kv4(&self, kind: usize) -> bool { if kind == 0 { self.kv4_swa } else { self.kv4 } }
+
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
+        let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
-        let kv4 = KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
+        let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, sparse, streams, page_budget, extra_reserve_bytes } = o;
-        let kv4 = kv4_in || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        // Hybrid KV4: 8 full-attention slots use WHT-KV4 while 40 SWA slots stay 8-bit (`--kv8`).
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, sparse, streams, page_budget, extra_reserve_bytes } = o;
+        let kv4_swa = kv4_swa_in || KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
+        let kv4 = kv4_in || kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
+        // Hybrid KV4: 8 full-attention slots use WHT-KV4 while SWA slots stay 8-bit (`--kv8`), or
+        // all-48 WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`) quantizes SWA slots to WHT-KV4 as well.
         let kv8 = kv8_in || kv4;
         let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
         assert!(streams >= 1, "an engine serves at least one stream");
@@ -1599,10 +1613,10 @@ impl Engine {
             assert_eq!(EXT % crate::paged::KV_BLK, 0, "the sliding window must be a whole number of pages");
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
-            let kv_tag = if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
+            let kv_tag = if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
             let sp_tag = if sparse.enabled() { format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages) } else { String::new() };
             eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{sp_tag}",
-                if page_budget.is_some() { "page-budgeted" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
+                if page_budget.is_some() { "page-budgeted" } else if kv4_swa { "--kv4-all" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
                 streams);
         }
         assert!(paged_mode || streams == 1,
@@ -1867,7 +1881,7 @@ impl Engine {
             qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kv4, kvb, ba: Default::default(), chunk, swa_ring,
+            ar, kv8, kv4, kv4_swa, kvb, ba: Default::default(), chunk, swa_ring,
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None),
             page_sets,
             shared_read_buf: RefCell::new(None),
@@ -1894,8 +1908,8 @@ impl Engine {
         };
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();
-            let swa_pb = crate::paged::page_bytes(kvb0);
-            let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+            let swa_pb = if kv4_swa { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
+            let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
             // A prefill keeps its chunk's own pages live beside the window, so each sequence's
             // sliding-window table length is `swa_pages(chunk)`.
             let swa_tbl = crate::paged::swa_pages(chunk);
@@ -1951,10 +1965,10 @@ impl Engine {
                 eprintln!(
                     "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
                     budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
-                    if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
+                    if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
                 );
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid(
-                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4,
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid_all(
+                    &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4, kv4_swa,
                 ));
             } else {
                 let full_unit = full_pb + if sparse.enabled() {
@@ -1964,7 +1978,7 @@ impl Engine {
                 assert!(pool + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
                     pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4));
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid_all(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4, kv4_swa));
             }
             // The summary table is sized by the pool (resident) or by one context (disk tier).
             if sparse.enabled() {

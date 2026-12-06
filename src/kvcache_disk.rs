@@ -38,6 +38,7 @@ pub const FLAG_HAS_SWA: u32 = 1 << 1;
 pub const FLAG_KV8: u32 = 1 << 2;
 pub const FLAG_HAS_LOGITS: u32 = 1 << 3;
 pub const FLAG_KV4: u32 = 1 << 4;
+pub const FLAG_KV4_SWA: u32 = 1 << 5;
 
 /// FNV-1a 64-bit hash for token sequence and model-geometry fingerprinting.
 pub fn fnv64_bytes(mut h: u64, bytes: &[u8]) -> u64 {
@@ -122,7 +123,7 @@ fn disk_blob_format(hdr: &DiskCacheHeader) -> crate::engine::KvFormat {
         n_full_slots: hdr.n_full_slots as usize,
         n_swa_slots: if hdr.has_swa() { hdr.n_swa_slots as usize } else { 0 },
         full_page_bytes: hdr.page_bytes as usize,
-        swa_page_bytes: page_bytes(hdr.kvb as usize),
+        swa_page_bytes: if hdr.is_kv4_swa() { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(hdr.kvb as usize) },
         cs_bytes: if hdr.has_cs() { crate::engine::CS_SEQ * 4 } else { 0 },
         fingerprint: hdr.model_fp,
     }
@@ -133,6 +134,7 @@ impl DiskCacheHeader {
     pub fn has_swa(&self) -> bool { (self.flags & FLAG_HAS_SWA) != 0 }
     pub fn is_kv8(&self) -> bool { (self.flags & FLAG_KV8) != 0 }
     pub fn is_kv4(&self) -> bool { (self.flags & FLAG_KV4) != 0 }
+    pub fn is_kv4_swa(&self) -> bool { (self.flags & FLAG_KV4_SWA) != 0 }
     pub fn has_logits(&self) -> bool { (self.flags & FLAG_HAS_LOGITS) != 0 }
 
     /// Compute 4096-byte aligned section offsets for a given cache geometry.
@@ -151,14 +153,37 @@ impl DiskCacheHeader {
         model_fp: u64,
         toks_hash: u64,
     ) -> DiskCacheHeader {
+        Self::build_with_swa_kv4(
+            n_tokens, kvb, kv4, false, n_full_slots, n_swa_slots, n_swa_pages,
+            save_cs, n_vocab, rope_dim, next_token, model_fp, toks_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_swa_kv4(
+        n_tokens: usize,
+        kvb: usize,
+        kv4: bool,
+        kv4_swa: bool,
+        n_full_slots: usize,
+        n_swa_slots: usize,
+        n_swa_pages: usize,
+        save_cs: bool,
+        n_vocab: usize,
+        rope_dim: u32,
+        next_token: u32,
+        model_fp: u64,
+        toks_hash: u64,
+    ) -> DiskCacheHeader {
         let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
-        let swa_pb = page_bytes(kvb);
+        let swa_pb = if kv4_swa { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
         let n_full_pages = n_tokens.div_ceil(KV_BLK);
         let mut flags = 0u32;
         if save_cs { flags |= FLAG_HAS_CS; }
         if n_swa_pages > 0 { flags |= FLAG_HAS_SWA; }
         if kvb == 1 { flags |= FLAG_KV8; }
         if kv4 { flags |= FLAG_KV4; }
+        if kv4_swa { flags |= FLAG_KV4_SWA; }
 
         let a = DISK_ALIGN as u64;
         let mut cur = a; // 4096-byte header block
@@ -499,7 +524,7 @@ pub fn save_stream(
     let n_tokens = toks.len();
     let n_full_pages = n_tokens.div_ceil(KV_BLK);
     let full_pb = eng.kind_page_bytes(1);
-    let swa_pb = page_bytes(eng.kvb);
+    let swa_pb = eng.kind_page_bytes(0);
     let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
 
     // Collect live SWA pages if exact-paste persistence is requested.
@@ -523,10 +548,11 @@ pub fn save_stream(
         Vec::new()
     };
 
-    let hdr = DiskCacheHeader::build(
+    let hdr = DiskCacheHeader::build_with_swa_kv4(
         n_tokens,
         eng.kvb,
         eng.kv4,
+        eng.kv4_swa,
         n_full_slots,
         n_swa_slots,
         swa_live.len(),
@@ -683,7 +709,7 @@ pub fn load_stream(
     eng.set_tokens_on(seq, 0, &toks);
 
     let full_pb = hdr.page_bytes as usize;
-    let swa_pb = page_bytes(eng.kvb);
+    let swa_pb = eng.kind_page_bytes(0);
     let n_full_pages = hdr.n_full_pages as usize;
 
     // Paste all full-attention pages raw into `paged.full`
@@ -905,10 +931,11 @@ impl DiskChunkStore {
         let start_page = start_pos / KV_BLK;
         let pb = eng.kind_page_bytes(1);
         let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
-        let hdr = DiskCacheHeader::build(
+        let hdr = DiskCacheHeader::build_with_swa_kv4(
             n_tokens,
             eng.kvb,
             eng.kv4,
+            eng.kv4_swa,
             n_full_slots,
             n_swa_slots,
             0,
