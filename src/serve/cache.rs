@@ -1536,7 +1536,7 @@ impl ChunkCache {
         if tokens.len() != end - start { return Err(KvError::TokenCount { got: tokens.len(), want: end - start }); }
         let base = start / KV_BLK;
         let np = (end - start) / KV_BLK;
-        let swa_lo = (end.saturating_sub(EXT) / KV_BLK).max(base);
+        let swa_lo = (end.saturating_sub(eng.swa_window()) / KV_BLK).max(base);
         let swa_hi = (end - 1) / KV_BLK;
         let (mut full, mut swa, mut cs) = (Vec::with_capacity(np), Vec::new(), Vec::new());
         if kind != Publish::Zero {
@@ -1769,7 +1769,7 @@ impl ChunkCache {
             // on a `Near` mount (and costs zero SWA VRAM while stored).
             let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
             let has_window = reaches_tail && e.has_seam() && e.swa_page_count() > 0;
-            let replay = if aperture == Aperture::Near && !has_window { (len * gain).min(EXT) } else { 0 };
+            let replay = if aperture == Aperture::Near && !has_window { (len * gain).min(eng.swa_window()) } else { 0 };
             if replay > 0 && !matches!(e.kind, Publish::Share | Publish::Copy) {
                 return Err(KvError::MidRangeControl(id));
             }
@@ -1827,7 +1827,7 @@ impl ChunkCache {
             }
             if aperture == Aperture::Near && reaches_tail && !swa.is_empty() {
                 let last = base + gain * np;
-                let first = last.saturating_sub(crate::paged::SWA_PAGES - 1).max(base);
+                let first = last.saturating_sub(eng.swa_keep_pages() - 1).max(base);
                 for q in first..last {
                     let local = from + (q - base) % np;
                     if let Some(&(_, pid)) = swa.iter().find(|&&(lp, _)| lp == local) {

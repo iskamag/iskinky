@@ -15,22 +15,30 @@ use crate::engine::{EXT, HD, NKV};
 use crate::metal::{Buf, Gpu};
 
 pub const KV_BLK: usize = 32;
-/// 32 visible pages + one slack page for a window that does not start on a page boundary
+/// 32 visible pages + one slack page for a window that does not start on a page boundary (default W=1024)
 pub const SWA_PAGES: usize = EXT.div_ceil(KV_BLK) + 1;
-/// sliding-window pages a sequence needs while a prefill chunk is in flight: the 33-page decode
-/// window plus the chunk's own pages (one attention dispatch reads its whole window and itself)
-pub fn swa_pages(chunk: usize) -> usize { SWA_PAGES + chunk.div_ceil(KV_BLK) }
+/// Decode-window SWA pages for a custom sliding window `swa_win` (multiple of 32 in `128..=EXT`).
+pub const fn swa_keep_pages(swa_win: usize) -> usize { swa_win.div_ceil(KV_BLK) + 1 }
+/// sliding-window pages a sequence needs while a prefill chunk is in flight: the decode window
+/// plus the chunk's own pages (one attention dispatch reads its whole window and itself)
+pub fn swa_pages(chunk: usize) -> usize { swa_pages_for(EXT, chunk) }
+/// `swa_pages` for an arbitrary active sliding window `swa_win`.
+pub fn swa_pages_for(swa_win: usize, chunk: usize) -> usize { swa_keep_pages(swa_win) + chunk.div_ceil(KV_BLK) }
 /// first/last logical page a prefill chunk's queries read: full attention from its first position,
 /// sliding-window from the oldest key of the first query's window
 pub fn prefill_range(kind: usize, p0: usize, t: usize) -> (usize, usize) {
-    prefill_range_from(kind, p0, t, 0)
+    prefill_range_win(kind, p0, t, 0, EXT)
 }
 /// `prefill_range` with an optional key-position floor `min_kpos` (used during SWA bounded replay
 /// so unpopulated pages before `min_kpos` are never allocated or read).
 pub fn prefill_range_from(kind: usize, p0: usize, t: usize, min_kpos: usize) -> (usize, usize) {
+    prefill_range_win(kind, p0, t, min_kpos, EXT)
+}
+/// `prefill_range_from` parameterized by active sliding window `swa_win`.
+pub fn prefill_range_win(kind: usize, p0: usize, t: usize, min_kpos: usize, swa_win: usize) -> (usize, usize) {
     let end = p0 + t;
     let lo = if kind == 0 {
-        (p0 + 1).saturating_sub(EXT).max(min_kpos) / KV_BLK
+        (p0 + 1).saturating_sub(swa_win).max(min_kpos) / KV_BLK
     } else {
         p0 / KV_BLK
     };
@@ -243,6 +251,8 @@ pub struct PagedKv {
     pub full_kv4: bool,
     /// true when SWA pages also use WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`)
     pub swa_kv4: bool,
+    /// active SWA decode retention in pages (`swa_win / 32 + 1`; default `SWA_PAGES = 33`)
+    pub swa_keep: usize,
     /// one page table pair per stream; `seqs[0]` is the single-stream cache
     pub seqs: Vec<SeqSlot>,
     pub max_ctx: usize,
@@ -321,15 +331,30 @@ pub fn dynamic_swa_plan(
     kv4: bool,
     explicit_split: Option<f32>,
 ) -> (usize, Option<f32>) {
-    let active_swa = SWA_PAGES * streams + chunk.div_ceil(KV_BLK);
-    let swa_max = (active_swa + streams * 16).max(swa_min);
+    dynamic_swa_plan_for(budget_bytes, n_swa_slots, swa_pb, swa_min, streams, chunk, kv4, SWA_PAGES, explicit_split)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dynamic_swa_plan_for(
+    budget_bytes: usize,
+    n_swa_slots: usize,
+    swa_pb: usize,
+    swa_min: usize,
+    streams: usize,
+    chunk: usize,
+    kv4: bool,
+    swa_keep: usize,
+    explicit_split: Option<f32>,
+) -> (usize, Option<f32>) {
+    let active_swa = swa_keep * streams + chunk.div_ceil(KV_BLK);
+    let swa_max = (active_swa + streams * swa_keep.min(16)).max(swa_min);
     let swa_split = explicit_split.or_else(|| {
         if kv4 {
             // Add 1 page of rounding margin so floor division in `budget_pages_hybrid`
             // never lands 1 page shy of `active_swa` when unconstrained by the 0.45 cap.
             let want_swa_bytes = (active_swa + 1) * n_swa_slots * swa_pb;
             let frac = (want_swa_bytes as f64 / budget_bytes.max(1) as f64) as f32;
-            Some(frac.clamp(0.10, 0.45))
+            Some(frac.clamp(0.02, 0.45))
         } else {
             None
         }
@@ -360,7 +385,7 @@ pub fn budget_pages_hybrid(
             min_bytes as f64 / 1048576.0,
         ));
     }
-    let split = swa_split.unwrap_or(0.5).clamp(0.05, 0.95) as f64;
+    let split = swa_split.unwrap_or(0.5).clamp(0.02, 0.95) as f64;
     let swa_cap = swa_max.max(swa_min);
     let full_cap = full_max.max(full_min);
 
@@ -393,8 +418,12 @@ pub fn budget_pages_hybrid(
 /// allocates the new page before retiring `page - 33` (so an in-flight step at `pos - 2` cannot have
 /// its oldest page overwritten).
 pub fn seq_page_demand(total_tokens: usize) -> (usize, usize) {
+    seq_page_demand_for(total_tokens, SWA_PAGES)
+}
+
+pub fn seq_page_demand_for(total_tokens: usize, swa_keep: usize) -> (usize, usize) {
     let full = total_tokens.div_ceil(KV_BLK);
-    let swa = if total_tokens > SWA_PAGES * KV_BLK { SWA_PAGES + 1 } else { full };
+    let swa = if total_tokens > swa_keep * KV_BLK { swa_keep + 1 } else { full };
     (swa, full)
 }
 
@@ -478,8 +507,9 @@ impl PagedKv {
         swa_kv4: bool,
     ) -> PagedKv {
         assert!(n_seqs > 0, "a paged pool needs at least one sequence");
-        assert!(swa_table_len >= SWA_PAGES, "the sliding-window table must hold the whole window");
-        assert!(swa_pool_pages >= SWA_PAGES, "the sliding-window pool must hold at least one window");
+        let swa_keep = SWA_PAGES.min(swa_table_len);
+        assert!(swa_table_len >= 5, "the sliding-window table must hold at least W=128 (5 pages)");
+        assert!(swa_pool_pages >= swa_keep, "the sliding-window pool must hold at least one window");
         assert!(full_pool_pages > 0, "the full-attention pool needs at least one page");
         let n_pages = max_ctx.div_ceil(KV_BLK);
         let swa_pb = if swa_kv4 { crate::kv4::KV4_PAGE_BYTES } else { page_bytes(kvb) };
@@ -495,7 +525,14 @@ impl PagedKv {
             full: PageTable::new(vec![INVALID; n_pages], 0, swa_table_len * n_seqs + cs * n_pages),
             last_page: [-1, -1], n_pos: 0, swa_min_kpos: 0, cs,
         }).collect();
-        PagedKv { swa, full, kvb, full_kv4, swa_kv4, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
+        PagedKv { swa, full, kvb, full_kv4, swa_kv4, swa_keep, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0 }
+    }
+
+    pub fn with_swa_keep(mut self, swa_keep: usize) -> Self {
+        assert!(swa_keep >= 5 && swa_keep <= SWA_PAGES && swa_keep <= self.table_len[0],
+                "invalid swa_keep {swa_keep} (table_len={})", self.table_len[0]);
+        self.swa_keep = swa_keep;
+        self
     }
 
     /// u32 offset of a sequence's table of `kind` in `tables[parity]`, and the stride between sequences
@@ -680,10 +717,11 @@ impl PagedKv {
             let pid = self.class(kind).alloc();
             self.table(seq, kind).set(page, pid);
             self.seqs[seq].last_page[kind] = page as i64;
-            // the decode window keeps SWA_PAGES pages; with the prefill table wider than that, retire
-            // the page that just left it (page - 33 is older than the previous step's window)
-            if kind == 0 && page >= SWA_PAGES {
-                if let Some(pid) = self.table(seq, kind).unset(page - SWA_PAGES) {
+            // the decode window keeps `self.swa_keep` pages; with the prefill table wider than that, retire
+            // the page that just left it (`page - swa_keep` is older than the previous step's window)
+            let swa_keep = self.swa_keep;
+            if kind == 0 && page >= swa_keep {
+                if let Some(pid) = self.table(seq, kind).unset(page - swa_keep) {
                     self.class(kind).pages.release(pid);
                     self.freed += 1;
                 }
@@ -744,9 +782,10 @@ impl PagedKv {
             }
             self.seqs[seq].last_page[kind] = last_committed as i64;
         }
+        let swa_keep = self.swa_keep;
         for page in first_page..=last_committed {
-            if page >= SWA_PAGES {
-                if let Some(pid) = self.table(seq, 0).unset(page - SWA_PAGES) {
+            if page >= swa_keep {
+                if let Some(pid) = self.table(seq, 0).unset(page - swa_keep) {
                     self.class(0).pages.release(pid);
                     self.freed += 1;
                 }
@@ -981,6 +1020,15 @@ mod tests {
         let (swa_max_all, split_all) = dynamic_swa_plan(984 << 20, SWA_SLOTS, full_pb, swa_min, 4, chunk, true, None);
         let (s4_all, f4_all) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max_all, 8192, full_pb, full_pb, split_all).unwrap();
         assert!(s4_all >= SWA_PAGES * 4 + 8 && f4_all > f4 + 550, "expected kv4-all f4_all={f4_all} > f4+550 ({})", f4 + 550);
+
+        // --swa-window 128 (swa_keep=5) + --kv4-all shrinks 4-stream SWA to ~28-48 pages -> >3200 full pages (>100K tok)
+        assert_eq!(swa_keep_pages(128), 5);
+        assert_eq!(swa_keep_pages(256), 9);
+        assert_eq!(swa_keep_pages(1024), SWA_PAGES);
+        let swa_min_128 = swa_pages_for(128, chunk);
+        let (swa_max_128, split_128) = dynamic_swa_plan_for(984 << 20, SWA_SLOTS, full_pb, swa_min_128, 4, chunk, true, 5, None);
+        let (s4_128, f4_128) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min_128, 8, swa_max_128, 8192, full_pb, full_pb, split_128).unwrap();
+        assert!(s4_128 >= 5 * 4 + 8 && s4_128 < 64 && f4_128 > f4_all + 500, "s4_128={s4_128} f4_128={f4_128} f4_all={f4_all}");
     }
 
     #[test]

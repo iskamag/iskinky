@@ -933,7 +933,7 @@ impl Engine {
                 for b in 0..sp.ntok {
                     let pos = sp.pos0 + b;
                     let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
-                    let fp = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+                    let fp = if l.swa { (pos + 1).saturating_sub(self.swa_win).max(swa_floor) } else { 0 };
                     let sb = rel_s0 + b;
                     vam.first_pos[sb] = fp as u32;
                     vam.tau[sb] = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
@@ -1000,7 +1000,7 @@ impl Engine {
                     tok: [AttnTok::default(); 8],
                 };
                 let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
-                let lo = if l.swa { (sp.pos0 + 1).saturating_sub(EXT).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
+                let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
                 let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
                 let tau_last = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + sp.ntok) as f32 / self.log_floor).max(1.0)).ln() };
                 let select = (!l.swa).then(|| (tau_last, sp.slice0 + sp.ntok - 1));
@@ -1010,7 +1010,7 @@ impl Engine {
                 for b in 0..sp.ntok {
                     let pos = sp.pos0 + b;
                     let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(pos) } else { 0 };
-                    let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+                    let first_pos = if l.swa { (pos + 1).saturating_sub(self.swa_win).max(swa_floor) } else { 0 };
                     let (nkeys, kps, nsplit) = match set {
                         // the same keys-per-split geometry over the list: `pps` pages per split
                         Some((_, n_set)) => {

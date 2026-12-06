@@ -66,6 +66,7 @@ options:
   --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
   --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
   --kv4-all         all-48 WHT-KV4 (4-bit Gaussian Lloyd-Max on both full-attention and SWA slots; implies paged)
+  --swa-window N    active SWA sliding window in tokens (128..=1024, multiple of 32, default 1024)
   --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
   --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-prefetch-k K wide read-ahead cutoff: top-K is attended; the extra ranked pages are prefetched, not read by attention
@@ -187,6 +188,10 @@ fn parse() -> (String, Opts) {
                 engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV4_SWA.store(true, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
+            }
+            "--swa-window" => {
+                let w = engine::validate_swa_window(v().parse().expect("--swa-window N"));
+                engine::SWA_WINDOW.store(w, std::sync::atomic::Ordering::Relaxed);
             }
             "--fp16-kv" => {
                 engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1002,6 +1007,7 @@ fn kv_atlas(o: &Opts) {
     engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::SWA_WINDOW.store(EXT, std::sync::atomic::Ordering::Relaxed);
     let mut eng = Engine::load(&o.model, o.ctx);
     if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }
     set_loop_cd(&eng, o);

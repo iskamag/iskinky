@@ -314,6 +314,15 @@ pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// all-48 WHT-KV4 (both full-attention and SWA slots use 4-bit Gaussian Lloyd-Max, `--kv4-all` / `INK_KV4_SWA=1`)
 pub static KV4_SWA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// active sliding-window size in tokens (`--swa-window N` / `INK_SWA_WINDOW=N`, multiple of 32 in `128..=1024`)
+pub static SWA_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(EXT);
+
+/// Validate an active SWA window size (multiple of 32 in `128..=EXT`).
+pub fn validate_swa_window(w: usize) -> usize {
+    assert!(w >= 128 && w <= EXT && w % crate::paged::KV_BLK == 0,
+            "--swa-window / INK_SWA_WINDOW must be a multiple of {} in 128..={EXT}, got {w}", crate::paged::KV_BLK);
+    w
+}
 /// paged sparse full-attention top-K candidate pages (`--sparse-topk K` / `INK_SPARSE_TOPK=K`, 0 = off)
 pub static SPARSE_TOPK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// paged sparse full-attention wide read-ahead cutoff (`--sparse-prefetch-k K` / `INK_SPARSE_PREFETCH_K=K`)
@@ -1318,7 +1327,9 @@ pub struct Engine {
     base_slot_kind: Vec<(bool, usize)>,
     /// `INK_LOOP_KV`: per-layer loop K/V sharing policy (docs/loop-kv.md)
     pub loop_kv: LoopKvPlan,
-    /// Per-slot SWA window override for 1-load `kv-atlas` probes (default `[EXT; N_SLOT]`).
+    /// active sliding-window size in tokens (`128..=EXT`, multiple of 32; default `EXT = 1024`)
+    pub swa_win: usize,
+    /// Per-slot SWA window override for 1-load `kv-atlas` probes (default `[swa_win; N_SLOT]`).
     pub swa_win_probe: [u32; N_SLOT],
     /// Per-slot `(k_bits, v_bits)` fake-quant override on fp16 paged pools (`0 = fp16`, `2|3|4|8`).
     pub kv_qbits_probe: [(u8, u8); N_SLOT],
@@ -1523,6 +1534,8 @@ pub struct LoadOpts {
     pub kv4: bool,
     /// all-48 WHT-KV4: also quantize the SWA slots with WHT-128 4-bit Gaussian Lloyd-Max (`--kv4-all`; implies kv4 + kv8)
     pub kv4_swa: bool,
+    /// optional sliding-window size override (`128..=1024`, multiple of 32; `None` = env/CLI/default 1024)
+    pub swa_window: Option<usize>,
     /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
     pub sparse: crate::sparse::SparseCfg,
     /// independent sequences: per-sequence page tables, conv state and token rows
@@ -1540,6 +1553,7 @@ impl Default for LoadOpts {
             kv8: false,
             kv4: false,
             kv4_swa: false,
+            swa_window: None,
             sparse: crate::sparse::SparseCfg::default(),
             streams: 1,
             page_budget: None,
@@ -1563,21 +1577,31 @@ impl Engine {
     pub fn slot_kv4(&self, swa: bool) -> bool { if swa { self.kv4_swa } else { self.kv4 } }
     #[inline]
     pub fn kind_kv4(&self, kind: usize) -> bool { if kind == 0 { self.kv4_swa } else { self.kv4 } }
+    #[inline]
+    pub fn swa_window(&self) -> usize { self.swa_win }
+    #[inline]
+    pub fn swa_keep_pages(&self) -> usize { crate::paged::swa_keep_pages(self.swa_win) }
 
     pub fn load(path: &str, max_ctx: usize) -> Engine {
         let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, swa_window: None, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
         let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, swa_window: None, sparse: env_sparse_cfg(), streams: 1, page_budget: None, extra_reserve_bytes: 0 })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, sparse, streams, page_budget, extra_reserve_bytes } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, swa_window, sparse, streams, page_budget, extra_reserve_bytes } = o;
+        let swa_win = validate_swa_window(
+            swa_window
+                .or_else(|| std::env::var("INK_SWA_WINDOW").ok().and_then(|v| v.parse().ok()))
+                .unwrap_or_else(|| SWA_WINDOW.load(std::sync::atomic::Ordering::Relaxed))
+        );
+        let swa_keep = crate::paged::swa_keep_pages(swa_win);
         let kv4_swa = kv4_swa_in || KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_in || kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         // Hybrid KV4: 8 full-attention slots use WHT-KV4 while SWA slots stay 8-bit (`--kv8`), or
@@ -1614,8 +1638,9 @@ impl Engine {
             assert_eq!(crate::paged::SWA_PAGES * crate::paged::KV_BLK, EXT + crate::paged::KV_BLK,
                 "33 pages = 32 visible + one slack page");
             let kv_tag = if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8 pages)" } else { "" };
+            let win_tag = if swa_win != EXT { format!(" (swa={swa_win})") } else { String::new() };
             let sp_tag = if sparse.enabled() { format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages) } else { String::new() };
-            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{sp_tag}",
+            eprintln!("[inkling] paged KV: {}, paged prefill and decode, {} sequence(s){kv_tag}{win_tag}{sp_tag}",
                 if page_budget.is_some() { "page-budgeted" } else if kv4_swa { "--kv4-all" } else if kv4 { "--kv4" } else if sparse.enabled() { "--sparse-topk" } else { "INK_PAGED_KV=1" },
                 streams);
         }
@@ -1873,7 +1898,7 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, base_slot_kind,
-            loop_kv, swa_win_probe: [EXT as u32; N_SLOT], kv_qbits_probe: [(0, 0); N_SLOT], kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
+            loop_kv, swa_win, swa_win_probe: [swa_win as u32; N_SLOT], kv_qbits_probe: [(0, 0); N_SLOT], kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
             qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
@@ -1911,8 +1936,8 @@ impl Engine {
             let swa_pb = if kv4_swa { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
             let full_pb = if kv4 { crate::kv4::KV4_PAGE_BYTES } else { crate::paged::page_bytes(kvb0) };
             // A prefill keeps its chunk's own pages live beside the window, so each sequence's
-            // sliding-window table length is `swa_pages(chunk)`.
-            let swa_tbl = crate::paged::swa_pages(chunk);
+            // sliding-window table length is `swa_pages_for(swa_win, chunk)`.
+            let swa_tbl = crate::paged::swa_pages_for(swa_win, chunk);
             let (free, _) = crate::hip::mem_info();
             let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
             if let Some(pb) = page_budget {
@@ -1947,10 +1972,10 @@ impl Engine {
                 // every stream can hold its 33-page window at once; packed prefill adds at most
                 // one chunk of pages in total. Under-provisioning below this floor used to fail
                 // mid-prefill ("page pool too small"); fail at load instead.
-                let swa_min = swa_tbl.max(crate::paged::SWA_PAGES * streams + chunk.div_ceil(crate::paged::KV_BLK));
+                let swa_min = swa_tbl.max(swa_keep * streams + chunk.div_ceil(crate::paged::KV_BLK));
                 let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
-                let (swa_max, swa_split) = crate::paged::dynamic_swa_plan(
-                    budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, pb.swa_split,
+                let (swa_max, swa_split) = crate::paged::dynamic_swa_plan_for(
+                    budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, kv4, swa_keep, pb.swa_split,
                 );
                 let full_max = (full_tbl * streams).max(full_min) * 2;
                 // the Quest summary is part of a full page's cost: charge it before sizing the pool
@@ -1962,14 +1987,16 @@ impl Engine {
                 ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"));
                 let swa_mib = (n_swa * n_swa_pages * swa_pb) as f64 / 1048576.0;
                 let full_mib = (n_full * n_full_pages * full_unit) as f64 / 1048576.0;
+                let win_tag = if swa_win != EXT { format!(", swa={swa_win}") } else { String::new() };
                 eprintln!(
-                    "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}",
+                    "[inkling] paged KV budget: {:.0} MiB avail -> {} SWA pages ({:.0} MiB) + {} full pages ({:.0} MiB), {} streams{}{}",
                     budget_bytes as f64 / 1048576.0, n_swa_pages, swa_mib, n_full_pages, full_mib, streams,
                     if kv4_swa { " (all-48 kv4)" } else if kv4 { " (hybrid kv4-full + kv8-swa)" } else if kv8 { " (kv8)" } else { "" },
+                    win_tag,
                 );
                 *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_budgeted_hybrid_all(
                     &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, kv4, kv4_swa,
-                ));
+                ).with_swa_keep(swa_keep));
             } else {
                 let full_unit = full_pb + if sparse.enabled() {
                     n_full * NKV * crate::sparse::QUEST_SUM_BYTES
@@ -1978,7 +2005,7 @@ impl Engine {
                 assert!(pool + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of page pool + {:.0} MiB reserve; {:.0} MiB is free",
                     pool as f64 / 1048576.0, reserve as f64 / 1048576.0, free as f64 / 1048576.0);
-                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid_all(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4, kv4_swa));
+                *eng.paged.borrow_mut() = Some(crate::paged::PagedKv::new_hybrid_all(&eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, kv4, kv4_swa).with_swa_keep(swa_keep));
             }
             // The summary table is sized by the pool (resident) or by one context (disk tier).
             if sparse.enabled() {

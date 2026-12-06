@@ -32,7 +32,7 @@ use crate::kv4::{
     KV4_BLK_BYTES, KV4_BLK_WORDS_BYTES as KV4_BLK_WORDS_B, KV4_PAGE_BYTES,
 };
 use crate::kvrec::{f16_to_f32, f32_to_f16_bits, f32_to_row, row_to_f32};
-use crate::paged::{KV_BLK, SWA_PAGES};
+use crate::paged::KV_BLK;
 
 const QK: usize = 256;
 const QK8: usize = 32;
@@ -131,6 +131,7 @@ pub struct CpuModel {
     pub kv8: bool,
     pub kv4: bool,
     pub kv4_swa: bool,
+    pub swa_win: usize,
     pub swa_page_bytes: usize,
     pub full_page_bytes: usize,
     pub eps: f32,
@@ -378,6 +379,7 @@ impl CpuModel {
             kv8: eng.kv8,
             kv4: eng.kv4,
             kv4_swa: eng.kv4_swa,
+            swa_win: eng.swa_win,
             swa_page_bytes,
             full_page_bytes,
             eps: eng.eps,
@@ -525,6 +527,7 @@ pub struct CpuStreamState {
     pub kv8: bool,
     pub kv4: bool,
     pub kv4_swa: bool,
+    pub swa_win: usize,
     pub n_swa: usize,
     pub n_full: usize,
     pub swa_page_bytes: usize,
@@ -548,6 +551,7 @@ impl CpuStreamState {
             kv8: m.kv8,
             kv4: m.kv4,
             kv4_swa: m.kv4_swa,
+            swa_win: m.swa_win,
             n_swa: m.n_swa,
             n_full: m.n_full,
             swa_page_bytes: m.swa_page_bytes,
@@ -565,8 +569,9 @@ impl CpuStreamState {
         let full_sz = self.n_full * self.full_page_bytes;
         self.swa_pages.entry(page).or_insert_with(|| vec![0u8; swa_sz]);
         self.full_pages.entry(page).or_insert_with(|| vec![0u8; full_sz]);
-        if page >= SWA_PAGES {
-            self.swa_pages.remove(&(page - SWA_PAGES));
+        let swa_keep = crate::paged::swa_keep_pages(self.swa_win);
+        if page >= swa_keep {
+            self.swa_pages.remove(&(page - swa_keep));
         }
     }
 }
@@ -1292,7 +1297,7 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
 
     // 3. Attention over [first_pos ..= pos]
     let first_pos = if is_swa {
-        (pos + 1).saturating_sub(EXT).max(st.swa_min_kpos.min(pos))
+        (pos + 1).saturating_sub(m.swa_win).max(st.swa_min_kpos.min(pos))
     } else {
         0
     };

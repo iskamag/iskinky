@@ -70,9 +70,9 @@ SWA_PROFILES: dict[str, tuple[int, float, bool]] = {
     "taper_med":  (304,  0.0284, False),  # Pre/P0=512, P1=256, P2/Tail=128
     "taper_grad": (253,  0.0345, False),  # per-layer depth-graded 512/256/128
     "taper_agg":  (208,  0.0246, False),  # Pre=512, P0=256, P1/P2/Tail=128
-    "w512":       (512,  0.0210, False),
-    "w256":       (256,  0.0243, False),
-    "w128":       (128,  0.0267, False),
+    "w512":       (512,  0.0210, True),
+    "w256":       (256,  0.0243, True),
+    "w128":       (128,  0.0267, True),
 }
 
 # Direct joint Loop-KV x SWA-Atlas x Quant measurements (64 real decode tokens, --loop-cd 0.35,
@@ -184,7 +184,7 @@ def load_atlas_overrides(atlas_dir: Path | None) -> None:
         sm = {r["label"]: r["kld_ref_ours"] for r in json.loads(s_path.read_text()).get("results", [])}
         for w, key in [(512, "grp:all_swa(40):W512"), (256, "grp:all_swa(40):W256"), (128, "grp:all_swa(40):W128")]:
             if key in sm:
-                SWA_PROFILES[f"w{w}"] = (w, float(sm[key]), False)
+                SWA_PROFILES[f"w{w}"] = (w, float(sm[key]), True)
     j_path = atlas_dir / "kv_atlas_joint.json"
     if j_path.is_file():
         q_alias = {
@@ -282,7 +282,10 @@ def enumerate_candidates(
                                 parts.append(f"INK_LOOP_KV={lkv_name}")
                             cmd = f"inkling {command} -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf {kv_flag}"
                             if swa_name != "w1024":
-                                cmd += f" --swa-profile {swa_name}"
+                                if swa_name in ("w512", "w256", "w128"):
+                                    cmd += f" --swa-window {swa_name[1:]}"
+                                else:
+                                    cmd += f" --swa-profile {swa_name}"
                             if topk > 0:
                                 cmd += f" --sparse-topk {topk}"
                             if pf_fast:

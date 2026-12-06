@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use crate::engine::{BatchSample, EXT};
 use crate::kv_native::Demand;
-use crate::paged::{seq_page_demand, swa_pages, KV_BLK};
+use crate::paged::KV_BLK;
 use crate::specdec::SpecStats;
 
 // ============================================================================
@@ -241,6 +241,8 @@ pub struct AdmissionTracker {
     pub chunk: usize,
     pub swa_cap: usize,
     pub full_cap: usize,
+    pub swa_win: usize,
+    pub swa_keep: usize,
     pub last_was_prefill: bool,
 }
 
@@ -261,7 +263,16 @@ pub struct ActiveDemand {
 
 impl AdmissionTracker {
     pub fn new(max_batch: usize, max_ctx: usize, chunk: usize, swa_cap: usize, full_cap: usize) -> AdmissionTracker {
-        AdmissionTracker { max_batch, max_ctx, chunk, swa_cap, full_cap, last_was_prefill: false }
+        AdmissionTracker {
+            max_batch, max_ctx, chunk, swa_cap, full_cap,
+            swa_win: EXT, swa_keep: crate::paged::SWA_PAGES,
+            last_was_prefill: false,
+        }
+    }
+    pub fn with_swa_window(mut self, swa_win: usize) -> Self {
+        self.swa_win = swa_win;
+        self.swa_keep = crate::paged::swa_keep_pages(swa_win);
+        self
     }
 
     /// Static validation on `admit()`: reject requests that can never fit even on an empty pool.
@@ -286,7 +297,7 @@ impl AdmissionTracker {
         // The final footprint maps every page of the context, cache-supplied or not: a cache entry's
         // pages live in the same pool, so the pool must hold `full_d` pages no matter how they got
         // there.
-        let (swa_d, full_d) = seq_page_demand(total);
+        let (swa_d, full_d) = crate::paged::seq_page_demand_for(total, self.swa_keep);
         if swa_d > self.swa_cap {
             return Err(format!("request needs {swa_d} SWA pages, pool has {}", self.swa_cap));
         }
@@ -300,19 +311,24 @@ impl AdmissionTracker {
     /// uncomputed suffix, not the prompt: a request that mounts a 4K context and computes 16 tokens
     /// must not be charged a whole prefill chunk's window.
     pub fn prefill_swa_extra(computed: usize, chunk: usize) -> usize {
-        if computed <= EXT { return 0; }
-        let peak = computed.div_ceil(KV_BLK).min(swa_pages(chunk));
-        let (dec_swa, _) = seq_page_demand(computed);
+        Self::prefill_swa_extra_for(computed, chunk, EXT)
+    }
+
+    pub fn prefill_swa_extra_for(computed: usize, chunk: usize, swa_win: usize) -> usize {
+        if computed <= swa_win { return 0; }
+        let swa_keep = crate::paged::swa_keep_pages(swa_win);
+        let peak = computed.div_ceil(KV_BLK).min(crate::paged::swa_pages_for(swa_win, chunk));
+        let (dec_swa, _) = crate::paged::seq_page_demand_for(computed, swa_keep);
         peak.saturating_sub(dec_swa)
     }
 
     /// Remaining unallocated `(swa, full)` pages already promised to `active` sequences, plus
     /// summed transient SWA slack across the tokens those sequences still have to compute.
-    fn active_remaining(a: &ActiveDemand) -> (usize, usize) {
+    fn active_remaining_for(a: &ActiveDemand, swa_keep: usize) -> (usize, usize) {
         let cow = usize::from(a.needs_cow_tail);
         // output growth beyond the prompt's footprint
-        let (p_swa, p_full) = seq_page_demand(a.prompt_len);
-        let (t_swa, t_full) = seq_page_demand(a.prompt_len + a.max_new);
+        let (p_swa, p_full) = crate::paged::seq_page_demand_for(a.prompt_len, swa_keep);
+        let (t_swa, t_full) = crate::paged::seq_page_demand_for(a.prompt_len + a.max_new, swa_keep);
         (
             a.written_swa.saturating_sub(a.held_written_swa) + cow + t_swa.saturating_sub(p_swa),
             a.written_full.saturating_sub(a.held_written_full) + cow + t_full.saturating_sub(p_full),
@@ -323,7 +339,7 @@ impl AdmissionTracker {
         let mut rem_swa = 0usize;
         let mut rem_full = 0usize;
         for a in active {
-            let (s, f) = Self::active_remaining(a);
+            let (s, f) = Self::active_remaining_for(a, self.swa_keep);
             rem_swa += s;
             rem_full += f;
         }
@@ -359,15 +375,16 @@ impl AdmissionTracker {
 
 /// The charge for a cached prefix of `cached_tokens` when no admission plan exists (SCR or a
 /// mid-flight attach): the pages written plus the prefill peak.
-pub(super) fn demand_for_prefix(prompt_len: usize, cached_tokens: usize, chunk: usize) -> Demand {
+pub(super) fn demand_for_prefix_for(prompt_len: usize, cached_tokens: usize, chunk: usize, swa_win: usize) -> Demand {
     let cached_pages = cached_tokens / KV_BLK;
     let prompt_pages = prompt_len.div_ceil(KV_BLK);
     let written_tokens = prompt_len.saturating_sub(cached_tokens);
-    let final_swa = seq_page_demand(prompt_len).0;
-    let supplied_swa = (crate::paged::SWA_PAGES - 1).min(cached_pages).min(final_swa);
+    let swa_keep = crate::paged::swa_keep_pages(swa_win);
+    let final_swa = crate::paged::seq_page_demand_for(prompt_len, swa_keep).0;
+    let supplied_swa = (swa_keep - 1).min(cached_pages).min(final_swa);
     Demand {
         full: prompt_pages.saturating_sub(cached_pages),
-        swa: final_swa.saturating_sub(supplied_swa) + AdmissionTracker::prefill_swa_extra(written_tokens, chunk),
+        swa: final_swa.saturating_sub(supplied_swa) + AdmissionTracker::prefill_swa_extra_for(written_tokens, chunk, swa_win),
     }
 }
 
@@ -443,6 +460,7 @@ pub(super) fn splice_contexts(kv: &ChunkCache, prompt: &mut Vec<u32>, ctxs: &[Ct
 mod tests {
     use std::collections::VecDeque;
     use super::*;
+    use crate::paged::{seq_page_demand, swa_pages};
     use super::cache::*;
     use super::openai::*;
     use super::scheduler::*;

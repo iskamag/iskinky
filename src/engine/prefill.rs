@@ -8,7 +8,7 @@ impl Engine {
     pub fn set_prefill_fast(&self, on: bool) { self.pf_fast.set(on); }
     pub fn prefill_fast(&self) -> bool { self.pf_fast.get() }
     #[inline] pub fn pf_topk_now(&self) -> usize { if self.pf_cheat.get() { 6 } else { TOPK } }
-    #[inline] pub fn pf_swa_now(&self) -> usize { if self.pf_cheat.get() { 256 } else { EXT } }
+    #[inline] pub fn pf_swa_now(&self) -> usize { if self.pf_cheat.get() { self.swa_win.min(256) } else { self.swa_win } }
     #[inline] pub fn pf_tail_tokens(&self) -> usize { 512 }
 
     // ======================================================================== batched prefill
@@ -234,14 +234,14 @@ impl Engine {
                 self.gpu.sync();
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("INK_PAGED_KV prefill without a page pool");
-                let (lo, _) = crate::paged::prefill_range_from(0, p0, t, opts.swa_min_kpos);
+                let (lo, _) = crate::paged::prefill_range_win(0, p0, t, opts.swa_min_kpos, self.swa_win);
                 p.retire_before(seq, 0, lo);
                 // other streams may hold prefill-wide SWA tables; their pages below the current
                 // window floor can never be read again, so drop them before failing the pool check
                 for s in 0..p.seqs.len() {
                     let npos = p.seqs[s].n_pos;
                     if npos == 0 { continue; }
-                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    let mut lo = (npos + 1).saturating_sub(self.swa_win) / crate::paged::KV_BLK;
                     if p.seqs[s].swa_min_kpos > 0 { lo = lo.max(p.seqs[s].swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s, 0, lo);
                 }
@@ -688,7 +688,7 @@ impl Engine {
     /// range a chunk *writes*, which starts at `p0 / KV_BLK`; `lo` is overridden), an SWA layer the
     /// window from its first query, floor included.
     fn prefill_page_set(&self, seq: usize, kind: usize, p0: usize, t: usize, min_kpos: usize, slot: usize) -> Option<(u32, u32)> {
-        let (lo, hi) = crate::paged::prefill_range_from(kind, p0, t, min_kpos);
+        let (lo, hi) = crate::paged::prefill_range_win(kind, p0, t, min_kpos, self.swa_win);
         let lo = if kind == 0 { lo } else { 0 };
         let force = self.pf_listed.get() && kind == 1;
         // a tile's `sel` is a u32 page offset into the bound buffer; `nkeys` bounds its key loop
@@ -831,7 +831,7 @@ impl Engine {
                 let mut pg = self.paged.borrow_mut();
                 let p = pg.as_mut().expect("packed prefill without a page pool");
                 for s in segs {
-                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    let (mut lo, _) = crate::paged::prefill_range_win(0, s.p0, s.len, 0, self.swa_win);
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
                 }
@@ -842,7 +842,7 @@ impl Engine {
                 for seq in 0..p.seqs.len() {
                     let npos = p.seqs[seq].n_pos;
                     if npos == 0 { continue; }
-                    let mut lo = (npos + 1).saturating_sub(crate::engine::EXT) / crate::paged::KV_BLK;
+                    let mut lo = (npos + 1).saturating_sub(self.swa_win) / crate::paged::KV_BLK;
                     if p.seqs[seq].swa_min_kpos > 0 { lo = lo.max(p.seqs[seq].swa_min_kpos / crate::paged::KV_BLK); }
                     p.retire_before(seq, 0, lo);
                 }
