@@ -88,6 +88,7 @@ impl Engine {
             kv8: self.kv8,
             kv4: self.kv4,
             kv4_swa: self.kv4_swa,
+            swa_win: self.swa_win,
             n_swa,
             n_full,
             swa_page_bytes: swa_pb,
@@ -108,6 +109,7 @@ impl Engine {
         assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv4_swa, self.kv4_swa, "kv4_swa mode mismatch on CPU->GPU promotion");
+        assert_eq!(state.swa_win, self.swa_win, "swa_win mismatch on CPU->GPU promotion");
         self.reset_stream(seq);
         self.stream_think.borrow_mut()[seq] = (state.n_pos, state.in_think);
         unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = state.in_think as u32; }
@@ -250,8 +252,8 @@ impl Engine {
         {
             let mut pg = self.paged.borrow_mut();
             let Some(p) = pg.as_mut() else { return };
-            // the decode window keeps SWA_PAGES pages; the chunk's own pages go back to the pool
-            let keep = (p.seqs[seq].n_pos + 1).saturating_sub(EXT).max(p.seqs[seq].swa_min_kpos) / crate::paged::KV_BLK;
+            // the decode window keeps `swa_keep` pages; the chunk's own pages go back to the pool
+            let keep = (p.seqs[seq].n_pos + 1).saturating_sub(self.swa_win).max(p.seqs[seq].swa_min_kpos) / crate::paged::KV_BLK;
             p.retire_before(seq, 0, keep);
             p.seqs[seq].swa.mark_all();
             p.seqs[seq].full.mark_all();
@@ -315,6 +317,9 @@ impl Engine {
         }
         if self.kv4_swa {
             base ^= 0x6B76_345F_7377_6131u64;
+        }
+        if self.swa_win != EXT {
+            base ^= (self.swa_win as u64).wrapping_mul(0x7377_6177_696E_0001u64);
         }
         let qf = self.qualia_fp.get();
         if qf == 0 { base } else { base ^ qf.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
@@ -1223,7 +1228,7 @@ impl Engine {
         let (n_swa, n_full) = self.paged_slots();
         let swa_pb = self.kind_page_bytes(0);
         let full_pb = self.kind_page_bytes(1);
-        crate::paged::pool_bytes_hybrid(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages(self.chunk), swa_pb, full_pb)
+        crate::paged::pool_bytes_hybrid(self.max_ctx, n_swa, n_full, self.streams, crate::paged::swa_pages_for(self.swa_win, self.chunk), swa_pb, full_pb)
     }
     /// write pages [from, to) of the full-attention kind to the file and release them. Their rows are
     /// final: the caller only spills pages below `pgdisk::done_page`. GPU may still be reading them (a
@@ -1984,7 +1989,7 @@ impl Engine {
         let (mut swa, mut full) = (Vec::new(), Vec::new());
         for slot in 0..N_SLOT {
             let (is_swa, _) = self.slot_kind[slot];
-            let p0 = if is_swa { n.saturating_sub(EXT) } else { 0 };
+            let p0 = if is_swa { n.saturating_sub(self.swa_win) } else { 0 };
             for which in 0..2 { for g in 0..NKV {
                 let rows = self.kv_rows_bytes(slot, which, g, p0, n);
                 if is_swa { swa.extend_from_slice(&rows); } else { full.extend_from_slice(&rows); }

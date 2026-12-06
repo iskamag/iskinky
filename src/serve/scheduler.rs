@@ -330,10 +330,10 @@ impl<'a> PagedBatchEngine<'a> {
         let free_slots: VecDeque<usize> = (0..mb).collect();
         PagedBatchEngine {
             eng,
-            tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap),
+            tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap).with_swa_window(eng.swa_window()),
             prefix_sharing: true,
             chunk_reuse: false,
-            chunk_swa_replay: EXT,
+            chunk_swa_replay: eng.swa_window(),
             span_inject: std::env::var("INK_SPAN_INJECT").is_ok(),
             cpu_offload: false,
             prefill_demote_thresh: 256,
@@ -762,7 +762,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.pending_ev.emitted.extend(ev.emitted);
             self.pending_ev.finished.extend(ev.finished);
         }
-        let (base_swa, base_full) = crate::paged::seq_page_demand(t.len());
+        let (base_swa, base_full) = crate::paged::seq_page_demand_for(t.len(), self.eng.swa_keep_pages());
         // `Copy`/`Header` prefill on `slot` (1x) AND allocate private output pages (2x) before `slot`
         // resets; `Zero` does not prefill `slot` at all (1x only). `seam = false` allocates 0 SWA output pages.
         let out_swa = if seam { base_swa } else { 0 };
@@ -928,7 +928,7 @@ impl<'a> PagedBatchEngine<'a> {
             eos: req.eos,
             n_past,
             cached_tokens: st.plan.reused_tokens,
-            demand: super::demand_for_prefix(new_len, st.plan.reused_tokens, self.eng.chunk),
+            demand: super::demand_for_prefix_for(new_len, st.plan.reused_tokens, self.eng.chunk, self.eng.swa_window()),
             needs_cow_tail: false,
             output: Vec::new(),
             cache_split_at: None,
@@ -1555,7 +1555,7 @@ impl<'a> PagedBatchEngine<'a> {
         if !finished_bg {
             let est_pos = self.cpu_worker.as_ref().map_or(0, |w| w.prompt.len() + w.prev_output.len() + 1);
             let est_full = est_pos.div_ceil(crate::paged::KV_BLK);
-            let est_swa = est_full.min(crate::paged::SWA_PAGES);
+            let est_swa = est_full.min(self.eng.swa_keep_pages());
             if !self.reserve_gpu_pages_for_promote(est_swa, est_full) {
                 return;
             }
@@ -1921,8 +1921,8 @@ impl<'a> PagedBatchEngine<'a> {
             let cow = usize::from(cow_tail || capture_cow);
             let prompt_len = head.req.prompt.len();
             let (out_swa, out_full) = {
-                let (p_swa, p_full) = seq_page_demand(prompt_len);
-                let (t_swa, t_full) = seq_page_demand(prompt_len + head.req.max_new);
+                let (p_swa, p_full) = crate::paged::seq_page_demand_for(prompt_len, self.eng.swa_keep_pages());
+                let (t_swa, t_full) = crate::paged::seq_page_demand_for(prompt_len + head.req.max_new, self.eng.swa_keep_pages());
                 (t_swa.saturating_sub(p_swa), t_full.saturating_sub(p_full))
             };
             // The placement law: charge the pages this request will *write*. A cached prefix,
@@ -2516,14 +2516,15 @@ impl<'a> PagedBatchEngine<'a> {
             if let Some(tail_seam) = &sp.tail_seam {
                 let dst_end = sp.dst_off + sp.len;
                 let swa_lp0 = tail_seam.swa_lp0();
-                let seam_src_start = (sp.entry_len + 1).saturating_sub(EXT).max(swa_lp0 * KV_BLK);
+                let swa_win = self.eng.swa_window();
+                let seam_src_start = (sp.entry_len + 1).saturating_sub(swa_win).max(swa_lp0 * KV_BLK);
                 let paste_src_start = seam_src_start.max(sp.src_off);
                 let paste_len = sp.entry_len - paste_src_start;
                 let paste_dst_start = dst_end - paste_len;
                 let dst_swa_p0 = paste_dst_start / KV_BLK;
                 let dst_swa_p1 = dst_end.div_ceil(KV_BLK);
-                let keep_swa_lp = (dst_end + 1).saturating_sub(EXT) / KV_BLK;
-                let covers_full_window = paste_dst_start <= (dst_end + 1).saturating_sub(EXT);
+                let keep_swa_lp = (dst_end + 1).saturating_sub(swa_win) / KV_BLK;
+                let covers_full_window = paste_dst_start <= (dst_end + 1).saturating_sub(swa_win);
 
                 if swa_valid_from.is_none() || covers_full_window {
                     clear_swa(self.eng);
@@ -2682,7 +2683,7 @@ impl<'a> PagedBatchEngine<'a> {
         // 3. Prepare SWA/conv seam right before resuming normal chunked prefill on `[cur .. prompt.len())`.
         //    When the final span already pasted a trailing SWA + CS seam, reuse it directly (0 replay)!
         let final_swa_min_kpos = if let Some(v) = swa_valid_from {
-            let win_lo = (cur + 1).saturating_sub(EXT);
+            let win_lo = (cur + 1).saturating_sub(self.eng.swa_window());
             if v <= win_lo { 0 } else { v }
         } else {
             clear_swa(self.eng);
@@ -2953,8 +2954,8 @@ impl<'a> PagedBatchEngine<'a> {
                 if p.seqs[slot].full.page_of[idx] != logical as i64 { return; }
                 fp.push(p.seqs[slot].full.entries[idx]);
             }
-            // Match `paged_finish_prefill_on`'s retirement floor `(n_pos + 1).saturating_sub(EXT) / KV_BLK`.
-            let swa_lo = (plen + 1).saturating_sub(EXT) / KV_BLK;
+            // Match `paged_finish_prefill_on`'s retirement floor `(n_pos + 1).saturating_sub(swa_win) / KV_BLK`.
+            let swa_lo = (plen + 1).saturating_sub(self.eng.swa_window()) / KV_BLK;
             let swa_hi = (plen - 1) / KV_BLK;
             let mut sp = Vec::with_capacity(swa_hi + 1 - swa_lo);
             for logical in swa_lo..=swa_hi {
@@ -3034,7 +3035,7 @@ impl<'a> PagedBatchEngine<'a> {
                         thinking_budget: a.thinking_budget.map(|t| t.cfg),
                         embd_overrides: Vec::new(),
                         cache_keys: a.cache_keys,
-                        demand: super::demand_for_prefix(prompt_len, plen, self.eng.chunk),
+                        demand: super::demand_for_prefix_for(prompt_len, plen, self.eng.chunk, self.eng.swa_window()),
                         stop_tokens: a.stop_tokens,
                         publish_output: a.publish_output,
                         mounted_pages: a.mounted_pages,
@@ -4205,8 +4206,8 @@ impl<'a> PagedBatchEngine<'a> {
         // VRAM pages required to promote any Host/Disk-tier spans referenced by `resolved.mounts`.
         let d = resolved.demand(self, self.eng.chunk);
         let prompt_pages = len.div_ceil(KV_BLK);
-        let (final_swa, final_full) = crate::paged::seq_page_demand(len + max_new);
-        let prompt_swa = crate::paged::seq_page_demand(len).0;
+        let (final_swa, final_full) = crate::paged::seq_page_demand_for(len + max_new, self.eng.swa_keep_pages());
+        let prompt_swa = crate::paged::seq_page_demand_for(len, self.eng.swa_keep_pages()).0;
         let mut promote_full = 0usize;
         let mut promote_swa = 0usize;
         let mut protect_ids: Vec<CacheId> = Vec::new();

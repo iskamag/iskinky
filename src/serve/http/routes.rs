@@ -127,8 +127,8 @@ pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &su
         Get::Health => {
             let g = shared.0.lock().unwrap();
             let body = format!(
-                "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"kv4\":{},\"kv4_swa\":{},\"loop_cd\":{}}}\n",
-                g.streams, g.max_ctx, g.kv8, g.kv4, g.kv4_swa, g.loop_cd);
+                "{{\"status\":\"ok\",\"streams\":{},\"max_ctx\":{},\"kv8\":{},\"kv4\":{},\"kv4_swa\":{},\"swa_window\":{},\"loop_cd\":{}}}\n",
+                g.streams, g.max_ctx, g.kv8, g.kv4, g.kv4_swa, g.swa_window, g.loop_cd);
             write_http_response(stream, "200 OK", "application/json", &body);
         }
         Get::Models => {

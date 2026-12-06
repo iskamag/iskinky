@@ -15,7 +15,7 @@
 //!     `PagedBatchEngine`'s `ChunkCache` (GPU VRAM or Host RAM spill tier) for cross-user &
 //!     multi-agent reuse at ANY offset with zero full-slot recomputation!
 
-use crate::engine::{Engine, CS_SEQ, EXT};
+use crate::engine::{Engine, CS_SEQ};
 use crate::kvcache_disk::hash_tokens;
 use crate::paged::{KV_BLK, SWA_PAGES};
 use crate::scr::RowReloc;
@@ -544,7 +544,8 @@ pub fn pack_ikv(
 
     // 2. Optionally capture the trailing SWA window (`swa_lp0 .. n_pages`, up to 32 pages) +
     //    48-slot 3-tap conv state snapshot so the file can be pasted with zero SWA replay!
-    let swa_lp0 = (aligned_n + 1).saturating_sub(EXT) / KV_BLK;
+    let swa_win = eng.swa_window();
+    let swa_lp0 = (aligned_n + 1).saturating_sub(swa_win) / KV_BLK;
     let n_swa_tail = n_pages - swa_lp0;
     let seam: Option<IkvTailSeam> = if include_seam {
         let cs_seam = eng.snapshot_stream_cs(slot);
@@ -587,7 +588,7 @@ pub fn pack_ikv(
             let (src_swa_pt, src_swa_wrap, tmp_pid, keep_lp) = {
                 let mut pg = eng.paged.borrow_mut();
                 let p = pg.as_mut().unwrap();
-                let keep = (p.seqs[slot].n_pos + 1).saturating_sub(EXT) / KV_BLK;
+                let keep = (p.seqs[slot].n_pos + 1).saturating_sub(swa_win) / KV_BLK;
                 let sp = p.seqs[slot].swa.entries.clone();
                 let sw = p.seqs[slot].swa.wrap;
                 let tp = p.swa.alloc();
@@ -599,7 +600,7 @@ pub fn pack_ikv(
             let first_stripped = if (bos_sink + swa_lp0 * KV_BLK) / KV_BLK >= keep_lp {
                 swa_lp0 * KV_BLK
             } else {
-                (aligned_n + 1).saturating_sub(EXT).max(swa_lp0 * KV_BLK)
+                (aligned_n + 1).saturating_sub(eng.swa_window()).max(swa_lp0 * KV_BLK)
             };
             let mut pages: Vec<(usize, Vec<u8>)> = Vec::with_capacity(n_swa_tail);
             for i in 0..n_swa_tail {

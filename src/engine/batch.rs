@@ -958,7 +958,7 @@ impl Engine {
             if (shared_mask >> b) & 1 != 0 { continue; }
             let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
             let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
-            let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
+            let first_pos = if l.swa { (pos + 1).saturating_sub(self.swa_win).max(swa_floor) } else { 0 };
             let nkeys = pos + 1 - first_pos;
             let kps = Self::split_kps(nkeys);
             let mut t = AttnTok { pos: pos as u32, nkeys: nkeys as u32, first_pos: first_pos as u32, kps: kps as u32,
