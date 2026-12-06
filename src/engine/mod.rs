@@ -496,7 +496,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_b_kivi", "k_attn_b_kivi_16", "k_attn_b_kivi_packed", "k_attn_b_kivi_packed16",
     "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
     "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
-    "k_summarize_full_kivi", "k_score_pages_kivi", "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
+    "k_summarize_full_kivi", "k_score_pages_kivi", "k_quest_score_select_b", "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -610,8 +610,38 @@ struct QuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qclip_
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KiviQuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qclip_w: u32, n_pages: u32, kivi_bits: u32, tau: f32 }
 /// Zero-sync GPU top-K (and optional dual-topK prefetch) page selector (`k_select_sparse_pages_gpu`)
+#[allow(dead_code)]
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestSelectArgs { n_mapped: u32, n_sinks: u32, n_cand: u32, top_k: u32, sel_off: u32, prefetch_k: u32, pf_off: u32, pad2: u32 }
+/// Max streams per `k_quest_score_select_b` dispatch (`QUEST_B_MAX` in `src/hip_kivi.hip`)
+const QUEST_B_MAX: usize = 16;
+/// Zero-copy fused batched Quest score + top-K (+ optional dual-topK prefetch) selector (`k_quest_score_select_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct QuestScoreSelectBArgs {
+    slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
+    mode: u32, n_pages: u32, kivi_bits: u32, pad0: u32,
+    q_off: [u32; QUEST_B_MAX],
+    tau: [f32; QUEST_B_MAX],
+    slice_off: [u32; QUEST_B_MAX],
+    n_mapped: [u32; QUEST_B_MAX],
+    n_sinks: [u32; QUEST_B_MAX],
+    n_cand: [u32; QUEST_B_MAX],
+    top_k: [u32; QUEST_B_MAX],
+    sel_off: [u32; QUEST_B_MAX],
+    prefetch_k: [u32; QUEST_B_MAX],
+    pf_off: [u32; QUEST_B_MAX],
+}
+/// Per-stream request handed to `Engine::sparse_select_batch_gpu`
+#[derive(Clone, Copy)]
+pub(super) struct QuestSelectReq {
+    pub seq: usize,
+    pub list_slot: usize,
+    pub total_pages: usize,
+    pub q_off: u32,
+    pub tau: f32,
+    pub parity: usize,
+    pub emit_pf: bool,
+}
 /// VRAM hot-page cache descriptor for `--kv-host --sparse-topk` (`HotCacheDesc` in `src/hip_paged.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct HotCacheDesc {

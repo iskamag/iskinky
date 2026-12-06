@@ -1434,6 +1434,402 @@ extern "C" __global__ void k_score_pages_kivi(void * __b0, void * __b1, void * _
     }
 }
 
+#define QUEST_B_MAX      16u
+#define QUEST_SCORE_TILE 256u
+
+struct QuestScoreSelectBArgs {
+    uint slot, n_slots, qclip_w, n_reqs;
+    uint mode, n_pages, kivi_bits, pad0;
+    uint q_off[QUEST_B_MAX];
+    float tau[QUEST_B_MAX];
+    uint slice_off[QUEST_B_MAX];
+    uint n_mapped[QUEST_B_MAX];
+    uint n_sinks[QUEST_B_MAX];
+    uint n_cand[QUEST_B_MAX];
+    uint top_k[QUEST_B_MAX];
+    uint sel_off[QUEST_B_MAX];
+    uint prefetch_k[QUEST_B_MAX];
+    uint pf_off[QUEST_B_MAX];
+};
+
+// Branchless bitwise IEEE-754 decoders for KIVI FP8 headers (bit-identical to KIVI_E3M4_LUT /
+// KIVI_UFP8_LUT across all 256 byte values with zero constant-cache global loads).
+__device__ __forceinline__ float kivi_dec_e3m4_alu(uint b) {
+    const uint s = (b & 0x80u) << 24;
+    const uint e = (b >> 4) & 7u;
+    const uint m = b & 15u;
+    const uint norm = ((e + 123u) << 23) | (m << 19);
+    const uint sub  = __float_as_uint((float) m * 0.0078125f);
+    return as_type<float>(s | ((e == 0u) ? sub : norm));
+}
+__device__ __forceinline__ float kivi_dec_ufp8_alu(uint b) {
+    const uint e = b >> 4;
+    const uint m = b & 15u;
+    const uint norm = ((e + 117u) << 23) | (m << 19);
+    const uint sub  = __float_as_uint((float) m * 0.0001220703125f);
+    return as_type<float>((e == 0u) ? sub : norm);
+}
+
+// RDNA2 (gfx1030) wave32 DPP helpers: 4 single-cycle VALU steps + 1 __shfl instead of 5 ds_bpermutes.
+template <int CTRL>
+__device__ __forceinline__ float qss_dpp_f32(float v) {
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), CTRL, 0xF, 0xF, true));
+}
+template <int CTRL>
+__device__ __forceinline__ uint qss_dpp_u32(uint v) {
+    return (uint) __builtin_amdgcn_mov_dpp((int) v, CTRL, 0xF, 0xF, true);
+}
+// Exact wave32 sum across lanes 0..31 into lane 31 (4 DPP VALU ops + 1 __shfl).
+__device__ __forceinline__ float qss_wave32_sum31(float v) {
+    v += qss_dpp_f32<0xB1>(v);   // quad_perm:[1,0,3,2]
+    v += qss_dpp_f32<0x4E>(v);   // quad_perm:[2,3,0,1]
+    v += qss_dpp_f32<0x114>(v);  // row_shr:4
+    v += qss_dpp_f32<0x118>(v);  // row_shr:8
+    return __shfl(v, 15) + v;    // valid in lane 31
+}
+
+// Compute 3-head Quest max score into lane 31 with 3-way interleaved DPP + single __shfl burst
+__device__ __forceinline__ float qss_score_3h_max31(
+    const float q[3][4],
+    float kmin0, float kmin1, float kmin2, float kmin3,
+    float kmax0, float kmax1, float kmax2, float kmax3) {
+    float s0 = (fmaxf(q[0][0] * kmin0, q[0][0] * kmax0) + fmaxf(q[0][1] * kmin1, q[0][1] * kmax1))
+             + (fmaxf(q[0][2] * kmin2, q[0][2] * kmax2) + fmaxf(q[0][3] * kmin3, q[0][3] * kmax3));
+    float s1 = (fmaxf(q[1][0] * kmin0, q[1][0] * kmax0) + fmaxf(q[1][1] * kmin1, q[1][1] * kmax1))
+             + (fmaxf(q[1][2] * kmin2, q[1][2] * kmax2) + fmaxf(q[1][3] * kmin3, q[1][3] * kmax3));
+    float s2 = (fmaxf(q[2][0] * kmin0, q[2][0] * kmax0) + fmaxf(q[2][1] * kmin1, q[2][1] * kmax1))
+             + (fmaxf(q[2][2] * kmin2, q[2][2] * kmax2) + fmaxf(q[2][3] * kmin3, q[2][3] * kmax3));
+    s0 += qss_dpp_f32<0xB1>(s0);  s1 += qss_dpp_f32<0xB1>(s1);  s2 += qss_dpp_f32<0xB1>(s2);
+    s0 += qss_dpp_f32<0x4E>(s0);  s1 += qss_dpp_f32<0x4E>(s1);  s2 += qss_dpp_f32<0x4E>(s2);
+    s0 += qss_dpp_f32<0x114>(s0); s1 += qss_dpp_f32<0x114>(s1); s2 += qss_dpp_f32<0x114>(s2);
+    s0 += qss_dpp_f32<0x118>(s0); s1 += qss_dpp_f32<0x118>(s1); s2 += qss_dpp_f32<0x118>(s2);
+    const float lo0 = __shfl(s0, 15);
+    const float lo1 = __shfl(s1, 15);
+    const float lo2 = __shfl(s2, 15);
+    return fmaxf(fmaxf(lo0 + s0, lo1 + s1), lo2 + s2);
+}
+
+__device__ __forceinline__ float qss_kivi_reduce_score(const float q[3][4], uint zw, uint rw) {
+    const float kmin0 = kivi_dec_e3m4_alu( zw        & 0xFFu);
+    const float kmin1 = kivi_dec_e3m4_alu((zw >>  8) & 0xFFu);
+    const float kmin2 = kivi_dec_e3m4_alu((zw >> 16) & 0xFFu);
+    const float kmin3 = kivi_dec_e3m4_alu((zw >> 24) & 0xFFu);
+    const float kmax0 = kmin0 + kivi_dec_ufp8_alu( rw        & 0xFFu);
+    const float kmax1 = kmin1 + kivi_dec_ufp8_alu((rw >>  8) & 0xFFu);
+    const float kmax2 = kmin2 + kivi_dec_ufp8_alu((rw >> 16) & 0xFFu);
+    const float kmax3 = kmin3 + kivi_dec_ufp8_alu((rw >> 24) & 0xFFu);
+    return qss_score_3h_max31(q, kmin0, kmin1, kmin2, kmin3, kmax0, kmax1, kmax2, kmax3);
+}
+
+__device__ __forceinline__ float qss_sum_reduce_score(
+    const float q[3][4], uint mnw, uint mxw, float sc_min, float sc_max) {
+    const float kmin0 = float((int)(signed char)( mnw        & 0xFFu)) * sc_min;
+    const float kmin1 = float((int)(signed char)((mnw >>  8) & 0xFFu)) * sc_min;
+    const float kmin2 = float((int)(signed char)((mnw >> 16) & 0xFFu)) * sc_min;
+    const float kmin3 = float((int)(signed char)((mnw >> 24) & 0xFFu)) * sc_min;
+    const float kmax0 = float((int)(signed char)( mxw        & 0xFFu)) * sc_max;
+    const float kmax1 = float((int)(signed char)((mxw >>  8) & 0xFFu)) * sc_max;
+    const float kmax2 = float((int)(signed char)((mxw >> 16) & 0xFFu)) * sc_max;
+    const float kmax3 = float((int)(signed char)((mxw >> 24) & 0xFFu)) * sc_max;
+    return qss_score_3h_max31(q, kmin0, kmin1, kmin2, kmin3, kmax0, kmax1, kmax2, kmax3);
+}
+
+// Zero-copy fused batched Quest page scorer + deterministic top-K (and optional dual-topK prefetch)
+// selector. One 256-thread workgroup (8 wave32s = 8 KV groups) owns one stream `r = blockIdx.x`.
+// Supports all KV formats with zero global `scores_buf` and zero PCIe score round-trip:
+//   mode == 0: VRAM `PageQuestSum` (`fp16` / `--kv8` / `--kivi* --kv-host`), no WHT
+//   mode == 1: VRAM `PageQuestSum` (`--kv4`), register-only WHT-128 + Rademacher sign
+//   mode == 2: In-place sealed KIVI FP8 K header (`__b8` = KIVI pool, 0 B `sum_buf`)
+// Each lane owns 4 contiguous dims (`lane*4 + 0..3`) for single-instruction 128-byte coalesced
+// `uint` header loads, branchless ALU FP8 decode (zero LUT loads), cross-iteration 2-candidate
+// software pipelining, RDNA2 DPP wave32 reductions (1 __shfl vs 5 ds_bpermutes), 1-barrier
+// double-buffered top-K selection, and parallel coalesced `SEL`/`PF` emission (zero `MAPPED` PCIe
+// reads when bit 31 of `n_mapped[r]` signals identity mapping).
+// Slots: 1=PB, 2=A, 5=QuestScoreSelectBArgs, 8=SUM or KIVI pool, 9=SEL_BASE, 10=KEYS_BASE, 11=MAPPED_BASE.
+// Grid = (n_reqs, 1, 1), block = 256.
+extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+    void * __b6, void * __b7, void * __b8, void * __b9, void * __b10, void * __b11) {
+    const uchar * PB = (const uchar *) __b1;
+    const float * A = (const float *) __b2;
+    const QuestScoreSelectBArgs & a = *(const QuestScoreSelectBArgs *) __b5;
+    uint * SEL_BASE = (uint *) __b9;
+    const uint * KEYS_BASE = (const uint *) __b10;
+    const uint * MAPPED_BASE = (const uint *) __b11;
+
+    const uint r = blockIdx.x;
+    if (r >= a.n_reqs) return;
+
+    const uint tid = threadIdx.x;
+    const uint g = tid >> 5;
+    const uint lane = tid & 31u;
+
+    const uint nc = min(a.n_cand[r], 4096u);
+    const uint * KEYS = KEYS_BASE + a.slice_off[r];
+    const uint * MAPPED = MAPPED_BASE + a.slice_off[r];
+    uint * SEL = SEL_BASE + a.sel_off[r];
+
+    __shared__ float sc[4096];
+    __shared__ uchar picked[4096];
+    __shared__ float gsc[NKV][QUEST_SCORE_TILE];
+    __shared__ uint keys_tile[QUEST_SCORE_TILE];
+    __shared__ float wv[2][8];
+    __shared__ uint wi[2][8];
+    __shared__ uint s_out_cnt, s_pf_cnt;
+
+    // 1. Prepare all 24 query heads once per stream in registers (wave g owns group g, 4 dims/lane).
+    const float * qptr = A + (ulong) a.q_off[r];
+    const float * qclip = (const float *) (PB + a.qclip_w);
+    const float tau = a.tau[r];
+    float q[3][4];
+    if (a.mode == 1u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const float * qh = qptr + H * HD;
+            const float * ch = qclip + H * HD;
+            float v0 = qh[lane]       * ch[lane];
+            float v1 = qh[32u + lane] * ch[32u + lane];
+            float v2 = qh[64u + lane] * ch[64u + lane];
+            float v3 = qh[96u + lane] * ch[96u + lane];
+            const float tot = __shfl(qss_wave32_sum31((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)), 31);
+            const float f = clamp(QK_CLIP / (sqrt(tot) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
+            v0 *= f * kv4_rademacher_sign(a.slot, g, lane);
+            v1 *= f * kv4_rademacher_sign(a.slot, g, 32u + lane);
+            v2 *= f * kv4_rademacher_sign(a.slot, g, 64u + lane);
+            v3 *= f * kv4_rademacher_sign(a.slot, g, 96u + lane);
+            #pragma unroll
+            for (int off = 1; off <= 16; off <<= 1) {
+                const float o0 = simd_shuffle_xor(v0, off); v0 = (lane & off) ? (o0 - v0) : (v0 + o0);
+                const float o1 = simd_shuffle_xor(v1, off); v1 = (lane & off) ? (o1 - v1) : (v1 + o1);
+                const float o2 = simd_shuffle_xor(v2, off); v2 = (lane & off) ? (o2 - v2) : (v2 + o2);
+                const float o3 = simd_shuffle_xor(v3, off); v3 = (lane & off) ? (o3 - v3) : (v3 + o3);
+            }
+            const float b0 = v0 + v1, b1 = v0 - v1, b2 = v2 + v3, b3 = v2 - v3;
+            gsc[g][lane]       = (b0 + b2) * 0.08838834764831845f;
+            gsc[g][32u + lane] = (b1 + b3) * 0.08838834764831845f;
+            gsc[g][64u + lane] = (b0 - b2) * 0.08838834764831845f;
+            gsc[g][96u + lane] = (b1 - b3) * 0.08838834764831845f;
+            threadgroup_barrier(0);
+            const uint d0 = lane * 4u;
+            q[h][0] = gsc[g][d0];
+            q[h][1] = gsc[g][d0 + 1u];
+            q[h][2] = gsc[g][d0 + 2u];
+            q[h][3] = gsc[g][d0 + 3u];
+            threadgroup_barrier(0);
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const uint H = g * 3u + (uint) h;
+            const v4f qv = ((const v4f *) (qptr + H * HD))[lane];
+            const v4f cv = ((const v4f *) (qclip + H * HD))[lane];
+            const float v0 = qv.x * cv.x;
+            const float v1 = qv.y * cv.y;
+            const float v2 = qv.z * cv.z;
+            const float v3 = qv.w * cv.w;
+            const float tot = __shfl(qss_wave32_sum31((v0 * v0 + v1 * v1) + (v2 * v2 + v3 * v3)), 31);
+            const float f = clamp(QK_CLIP / (sqrt(tot) + 1e-6f), 0.0f, 1.0f) * tau * 0.08838834764831845f;
+            q[h][0] = v0 * f;
+            q[h][1] = v1 * f;
+            q[h][2] = v2 * f;
+            q[h][3] = v3 * f;
+        }
+    }
+
+    // 2. Score all candidate pages in tiles of 256 with cross-iteration software pipelining.
+    const PageQuestSum * SUM = (const PageQuestSum *) __b8;
+    const uchar * KV = (const uchar *) __b8;
+    const uint hb = kivi_head_bytes(a.kivi_bits);
+    const uint ksub = kivi_half_sub_off(0u, a.kivi_bits);
+    const ulong slot_base = (ulong) a.slot * (ulong) a.n_pages;
+
+    for (uint ci0 = 0u; ci0 < nc; ci0 += QUEST_SCORE_TILE) {
+        const uint tlen = min((uint) QUEST_SCORE_TILE, nc - ci0);
+        if (tid < tlen) keys_tile[tid] = KEYS[ci0 + tid];
+        threadgroup_barrier(0);
+
+        if (a.mode == 2u) {
+            if (tlen >= 2u) {
+                const uchar * kh0 = KV + ((slot_base + (ulong) keys_tile[0]) * NKV + g) * (ulong) hb + ksub;
+                const uchar * kh1 = KV + ((slot_base + (ulong) keys_tile[1]) * NKV + g) * (ulong) hb + ksub;
+                uint zw0 = ((const uint *) kh0)[lane], rw0 = ((const uint *) (kh0 + 128u))[lane];
+                uint zw1 = ((const uint *) kh1)[lane], rw1 = ((const uint *) (kh1 + 128u))[lane];
+                uint t = 0u;
+                for (; t + 3u < tlen; t += 2u) {
+                    const uchar * nkh0 = KV + ((slot_base + (ulong) keys_tile[t + 2u]) * NKV + g) * (ulong) hb + ksub;
+                    const uchar * nkh1 = KV + ((slot_base + (ulong) keys_tile[t + 3u]) * NKV + g) * (ulong) hb + ksub;
+                    const uint nzw0 = ((const uint *) nkh0)[lane], nrw0 = ((const uint *) (nkh0 + 128u))[lane];
+                    const uint nzw1 = ((const uint *) nkh1)[lane], nrw1 = ((const uint *) (nkh1 + 128u))[lane];
+                    const float sc0 = qss_kivi_reduce_score(q, zw0, rw0);
+                    const float sc1 = qss_kivi_reduce_score(q, zw1, rw1);
+                    if (lane == 31u) { gsc[g][t] = sc0; gsc[g][t + 1u] = sc1; }
+                    zw0 = nzw0; rw0 = nrw0; zw1 = nzw1; rw1 = nrw1;
+                }
+                const float sc0 = qss_kivi_reduce_score(q, zw0, rw0);
+                const float sc1 = qss_kivi_reduce_score(q, zw1, rw1);
+                if (lane == 31u) { gsc[g][t] = sc0; gsc[g][t + 1u] = sc1; }
+                t += 2u;
+                if (t < tlen) {
+                    const uchar * kh = KV + ((slot_base + (ulong) keys_tile[t]) * NKV + g) * (ulong) hb + ksub;
+                    const uint zw = ((const uint *) kh)[lane], rw = ((const uint *) (kh + 128u))[lane];
+                    const float s = qss_kivi_reduce_score(q, zw, rw);
+                    if (lane == 31u) gsc[g][t] = s;
+                }
+            } else if (tlen == 1u) {
+                const uchar * kh = KV + ((slot_base + (ulong) keys_tile[0]) * NKV + g) * (ulong) hb + ksub;
+                const uint zw = ((const uint *) kh)[lane], rw = ((const uint *) (kh + 128u))[lane];
+                const float s = qss_kivi_reduce_score(q, zw, rw);
+                if (lane == 31u) gsc[g][0] = s;
+            }
+        } else {
+            if (tlen >= 2u) {
+                const PageQuestSum * s0 = SUM + ((ulong) keys_tile[0] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                const PageQuestSum * s1 = SUM + ((ulong) keys_tile[1] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                float smin0 = s0->sc_min, smax0 = s0->sc_max;
+                uint mnw0 = ((const uint *) s0->kmin)[lane], mxw0 = ((const uint *) s0->kmax)[lane];
+                float smin1 = s1->sc_min, smax1 = s1->sc_max;
+                uint mnw1 = ((const uint *) s1->kmin)[lane], mxw1 = ((const uint *) s1->kmax)[lane];
+                uint t = 0u;
+                for (; t + 3u < tlen; t += 2u) {
+                    const PageQuestSum * ns0 = SUM + ((ulong) keys_tile[t + 2u] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                    const PageQuestSum * ns1 = SUM + ((ulong) keys_tile[t + 3u] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                    const float nsmin0 = ns0->sc_min, nsmax0 = ns0->sc_max;
+                    const uint nmnw0 = ((const uint *) ns0->kmin)[lane], nmxw0 = ((const uint *) ns0->kmax)[lane];
+                    const float nsmin1 = ns1->sc_min, nsmax1 = ns1->sc_max;
+                    const uint nmnw1 = ((const uint *) ns1->kmin)[lane], nmxw1 = ((const uint *) ns1->kmax)[lane];
+                    const float sc0 = qss_sum_reduce_score(q, mnw0, mxw0, smin0, smax0);
+                    const float sc1 = qss_sum_reduce_score(q, mnw1, mxw1, smin1, smax1);
+                    if (lane == 31u) { gsc[g][t] = sc0; gsc[g][t + 1u] = sc1; }
+                    smin0 = nsmin0; smax0 = nsmax0; mnw0 = nmnw0; mxw0 = nmxw0;
+                    smin1 = nsmin1; smax1 = nsmax1; mnw1 = nmnw1; mxw1 = nmxw1;
+                }
+                const float sc0 = qss_sum_reduce_score(q, mnw0, mxw0, smin0, smax0);
+                const float sc1 = qss_sum_reduce_score(q, mnw1, mxw1, smin1, smax1);
+                if (lane == 31u) { gsc[g][t] = sc0; gsc[g][t + 1u] = sc1; }
+                t += 2u;
+                if (t < tlen) {
+                    const PageQuestSum * sp = SUM + ((ulong) keys_tile[t] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                    const float s = qss_sum_reduce_score(q, ((const uint *) sp->kmin)[lane], ((const uint *) sp->kmax)[lane], sp->sc_min, sp->sc_max);
+                    if (lane == 31u) gsc[g][t] = s;
+                }
+            } else if (tlen == 1u) {
+                const PageQuestSum * sp = SUM + ((ulong) keys_tile[0] * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                const float s = qss_sum_reduce_score(q, ((const uint *) sp->kmin)[lane], ((const uint *) sp->kmax)[lane], sp->sc_min, sp->sc_max);
+                if (lane == 31u) gsc[g][0] = s;
+            }
+        }
+        threadgroup_barrier(0);
+
+        if (tid < tlen) {
+            float mx = -INFINITY;
+            #pragma unroll
+            for (uint gg = 0u; gg < NKV; gg++) mx = fmaxf(mx, gsc[gg][tid]);
+            sc[ci0 + tid] = mx;
+            picked[ci0 + tid] = 0u;
+        }
+        threadgroup_barrier(0);
+    }
+
+    // 3. Deterministic top-K (+ optional dual-topK prefetch) selection in LDS (lowest index wins ties).
+    //    Uses RDNA2 DPP argmax (1 __shfl vs 5 ds_bpermutes) and double-buffered `wv[2][8]`/`wi[2][8]`
+    //    so each `k` iteration takes ONLY 1 `threadgroup_barrier(0)`; `nc <= 256` (<=8K ctx) stays in registers!
+    const uint top_k = a.top_k[r];
+    const uint prefetch_k = a.prefetch_k[r];
+    const uint k_pick = min(top_k, nc);
+    const uint k_wide = (prefetch_k > top_k) ? min(prefetch_k, nc) : k_pick;
+    float my_sc = (nc <= 256u && tid < nc) ? sc[tid] : -INFINITY;
+    for (uint k = 0u; k < k_wide; k++) {
+        float bv = -INFINITY;
+        uint bi = 0xFFFFFFFFu;
+        if (nc <= 256u) {
+            if (tid < nc) { bv = my_sc; bi = tid; }
+        } else {
+            for (uint ci = tid; ci < nc; ci += 256u) {
+                const float v = sc[ci];
+                if (v > bv || (v == bv && ci < bi)) {
+                    bv = v;
+                    bi = ci;
+                }
+            }
+        }
+        { const float ov = qss_dpp_f32<0xB1>(bv);  const uint oi = qss_dpp_u32<0xB1>(bi);  if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+        { const float ov = qss_dpp_f32<0x4E>(bv);  const uint oi = qss_dpp_u32<0x4E>(bi);  if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+        { const float ov = qss_dpp_f32<0x114>(bv); const uint oi = qss_dpp_u32<0x114>(bi); if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+        { const float ov = qss_dpp_f32<0x118>(bv); const uint oi = qss_dpp_u32<0x118>(bi); if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+        { const float ov = __shfl(bv, 15);         const uint oi = (uint) __shfl((int) bi, 15); if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+        const uint slot_b = k & 1u;
+        if (lane == 31u) {
+            wv[slot_b][g] = bv;
+            wi[slot_b][g] = bi;
+        }
+        threadgroup_barrier(0);
+        float gv = wv[slot_b][0];
+        uint gi = wi[slot_b][0];
+        #pragma unroll
+        for (uint w = 1u; w < 8u; w++) {
+            const float cw = wv[slot_b][w];
+            const uint ciw = wi[slot_b][w];
+            if (cw > gv || (cw == gv && ciw < gi)) {
+                gv = cw;
+                gi = ciw;
+            }
+        }
+        if (gi < nc && tid == (gi & 255u)) {
+            picked[gi] = (k < k_pick) ? 1u : 2u;
+            if (nc <= 256u) my_sc = -INFINITY;
+            else sc[gi] = -INFINITY;
+        }
+    }
+    threadgroup_barrier(0);
+
+    // 4. Compact ascending indices in LDS (reusing dead `sc[]` and `gsc[][]`) and emit `SEL` / `PF`
+    //    in parallel across 256 threads. Bit 31 of `n_mapped[r]` skips all `MAPPED` PCIe reads.
+    const uint n_mapped_raw = a.n_mapped[r];
+    const bool mapped_id = (n_mapped_raw & 0x80000000u) != 0u;
+    const uint n_mapped = n_mapped_raw & 0x7FFFFFFFu;
+    const bool emit_pf = (prefetch_k > top_k);
+    if (tid == 0u) {
+        const uint n_sinks = a.n_sinks[r];
+        const uint n_cand = a.n_cand[r];
+        uint * out_idx = (uint *) sc;
+        uint * pf_idx = (uint *) gsc;
+        uint out = 0u, pcnt = 0u;
+        for (uint i = 0u; i < n_sinks; i++) out_idx[out++] = i;
+        for (uint ci = 0u; ci < nc; ci++) {
+            const uchar p = picked[ci];
+            if (p == 1u) {
+                if (out < 4096u) out_idx[out++] = n_sinks + ci;
+            } else if (p == 2u && emit_pf) {
+                if (pcnt < (NKV * QUEST_SCORE_TILE)) pf_idx[pcnt++] = n_sinks + ci;
+            }
+        }
+        for (uint i = n_sinks + n_cand; i < n_mapped; i++) {
+            if (out < 4096u) out_idx[out++] = i;
+        }
+        s_out_cnt = out;
+        s_pf_cnt = pcnt;
+    }
+    threadgroup_barrier(0);
+
+    const uint out_cnt = s_out_cnt;
+    const uint * out_idx = (const uint *) sc;
+    for (uint i = tid; i < out_cnt; i += 256u) {
+        const uint idx = out_idx[i];
+        SEL[i] = mapped_id ? idx : MAPPED[idx];
+    }
+    if (emit_pf) {
+        const uint pcnt = s_pf_cnt;
+        const uint * pf_idx = (const uint *) gsc;
+        uint * PF = SEL_BASE + a.pf_off[r];
+        if (tid == 0u) PF[0] = pcnt;
+        for (uint i = tid; i < pcnt; i += 256u) {
+            const uint idx = pf_idx[i];
+            PF[1u + i] = mapped_id ? idx : MAPPED[idx];
+        }
+    }
+}
+
 // Whole sealed KIVI page copy (`a.pad` carries `head_bytes`: 4096 or 4608).
 // Grid = (n_slots, NKV, 1), block = 256. Slot 3 = KIVI pool, 5 = PageCopyArgs.
 extern "C" __global__ void k_kivi_page_copy(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
