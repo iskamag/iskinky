@@ -590,12 +590,26 @@ impl Engine {
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
-    /// The checkpoint's padding token (`0` if it declares none): what a page-aligned latent step or
-    /// a published context pads its tail page with. Read from the model so no caller has to know it.
+    /// The checkpoint's padding token (`tokenizer.ggml.padding_token_id`, validated at load with no
+    /// fallback): what a page-aligned latent step, `Step::Pad`, or published context pads with.
     pub fn pad_token(&self) -> u32 {
-        self.g.kv.get("tokenizer.ggml.padding_token_id")
-            .map(|v| match v { crate::gguf::Value::U(u) => *u as u32, _ => 0 })
-            .unwrap_or(0)
+        self.pad_tok
+    }
+
+    /// Unmap whole pages covering `[at, at + remove)` from stream `seq` (both SWA and full-attention
+    /// page tables), freeing unshared physical pages and syncing both device parity tables.
+    /// The stream's logical frontier `n_pos` does not move; subsequent prefill/decode/Quest reads
+    /// attend only the remaining mapped pages (hole-free). Returns the number of unmapped entries.
+    pub fn forget(&self, seq: usize, at: usize, remove: usize) -> usize {
+        assert!(self.paged_decode(), "Engine::forget requires paged K/V");
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.gpu.sync();
+        let freed = {
+            let mut pg = self.paged.borrow_mut();
+            pg.as_mut().expect("paged pool").forget(seq, at, remove)
+        };
+        self.sync_stream_tables(seq);
+        freed
     }
 
     /// Assert the loaded model has no RoPE (`rope.dimension_count == 0`) before any page sharing or

@@ -48,9 +48,8 @@ fn run(eng: &Engine, tk: &Tokenizer, prompts: &[Vec<u32>], steps: usize, forget:
     let mut sess: Vec<Session> = (0..n).map(|s| Session::with_stream(eng, tk, s)).collect();
     let mut feed: Vec<u32> = sess.iter_mut().zip(prompts).map(|(s, p)| s.prefill(p)).collect();
     if forget {
-        let freed = eng.paged.borrow_mut().as_mut().unwrap().forget(0, 6 * KV_BLK, 2 * KV_BLK);
+        let freed = eng.forget(0, 6 * KV_BLK, 2 * KV_BLK);
         assert_eq!(freed, 4, "two pages in each kind");
-        eng.sync_stream_tables(0);
     }
     let mut poss: Vec<usize> = sess.iter().map(|s| s.n_past).collect();
     let mut out: Vec<Vec<Vec<u32>>> = vec![Vec::new(); n];

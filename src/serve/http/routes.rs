@@ -9,7 +9,11 @@ use crate::json::{json_escape, JVal};
 use crate::tokenizer::Tokenizer;
 
 use super::generation::{self, GenMode};
-use super::parse::{opt_u64_strict, opt_usize_strict, parse_embd, parse_kv_steps, parse_tokens, parse_u64_strict};
+use super::parse::{
+    opt_u32_strict, opt_u64_strict, opt_usize_strict, parse_embd, parse_kv_steps, parse_tokens,
+    parse_u64_strict,
+};
+use super::super::KvServeOpts;
 use super::types::{BusCmd, CmdErr, HttpShared, IkvCmd, KvCmd};
 use super::write_http_response;
 
@@ -149,13 +153,14 @@ pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &su
         Get::Stats => {
             let s = shared.0.lock().unwrap().stats;
             let body = format!(
-                "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+                "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"mounted_ikv\":{},\"mounted_pages\":{},\"prefilled_tokens\":{},\"padded_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
                 s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
                 s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
                 s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
                 s.chunk_hits, s.chunk_entries, s.chunk_reused_tokens, s.span_injected_tokens, s.scr_edits,
                 s.scr_replayed_tokens, s.mount_replayed_tokens, s.host_spills, s.host_promotions,
                 s.host_prefix_entries, s.host_chunk_entries, s.host_cache_bytes, s.mounted_ikv,
+                s.mounted_pages, s.prefilled_tokens, s.padded_tokens,
                 s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
                 s.reserved_swa_pages, s.reserved_full_pages, s.cpu_demotions, s.cpu_promotions,
                 s.cpu_decode_tokens, s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted);
@@ -222,6 +227,35 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         top_k,
         top_p: json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p),
     };
+    let eos = match opt_u32_strict(json, "eos", "eos") {
+        Ok(v) => v,
+        Err(e) => return bad(stream, &e),
+    };
+    let stop_tokens = match json.get("stop_tokens") {
+        None | Some(JVal::Null) => Vec::new(),
+        Some(v) => match parse_tokens(v, "stop_tokens") {
+            Ok(t) => t,
+            Err(e) => return bad(stream, &e),
+        },
+    };
+    let publish_output = json.get("publish_output").and_then(|v| v.as_bool()).unwrap_or(false);
+    let publish_sender = json.get("publish_sender").and_then(|v| v.as_str()).unwrap_or("kv").to_string();
+    let publish_summary = json.get("publish_summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let publish_ttl = match opt_u64_strict(json, "publish_ttl", "publish_ttl") {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => return bad(stream, &e),
+    };
+    let opts = KvServeOpts {
+        max_new,
+        seed,
+        sample,
+        eos,
+        stop_tokens,
+        publish_output,
+        publish_sender,
+        publish_summary,
+        publish_ttl,
+    };
     let (tx, rx) = mpsc::channel();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     {
@@ -229,9 +263,7 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         let mut g = lock.lock().unwrap();
         g.kv_cmds.push_back(KvCmd::Serve {
             steps,
-            max_new,
-            seed,
-            sample,
+            opts,
             tx,
             cancel_flag: cancel_flag.clone(),
         });
@@ -241,9 +273,14 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         match rx.recv() {
             Ok(super::ClientMsg::Done(o)) => {
                 let ids = o.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+                let span_field = match o.span_id {
+                    Some(sid) => format!(",\"span_id\":{sid}"),
+                    None => String::new(),
+                };
                 let body = format!(
-                    "{{\"id\":{},\"tokens\":[{ids}],\"prompt_tokens\":{},\"cached_tokens\":{}}}\n",
-                    o.id, o.prompt_tokens, o.cached_tokens);
+                    "{{\"id\":{},\"tokens\":[{ids}],\"prompt_tokens\":{},\"cached_tokens\":{},\"finish_reason\":{},\"mounted_pages\":{},\"prefilled_tokens\":{},\"padded_tokens\":{}{span_field}}}\n",
+                    o.id, o.prompt_tokens, o.cached_tokens, json_escape(o.finish_reason),
+                    o.mounted_pages, o.prefilled_tokens, o.padded_tokens);
                 write_http_response(stream, "200 OK", "application/json", &body);
                 break;
             }

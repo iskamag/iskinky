@@ -134,8 +134,11 @@ pub(super) fn parse_kv_steps(json: &JVal) -> Result<Vec<Step>, String> {
     if arr.is_empty() { return Err("a kv request needs at least one step".into()); }
     let mut out = Vec::with_capacity(arr.len());
     for s in arr {
-        if s.get("write").is_some() && s.get("map").is_some() {
-            return Err("a step cannot be both write and map".into());
+        let kinds = usize::from(s.get("write").is_some())
+            + usize::from(s.get("map").is_some())
+            + usize::from(s.get("pad").is_some());
+        if kinds > 1 {
+            return Err("a step must have exactly one of write, map, or pad".into());
         }
         if let Some(t) = s.get("write") {
             let toks = parse_tokens(t, "write")?;
@@ -148,8 +151,12 @@ pub(super) fn parse_kv_steps(json: &JVal) -> Result<Vec<Step>, String> {
             let from_page = opt_u32_strict(m, "from_page", "map from_page")?.unwrap_or(0);
             let pages = opt_u32_strict(m, "pages", "map pages")?.unwrap_or(0);
             out.push(Step::Map { id, from_page, pages });
+        } else if let Some(p) = s.get("pad") {
+            let n = parse_usize_strict(p, "pad")?;
+            if n == 0 { return Err("a pad step needs a positive token count".into()); }
+            out.push(Step::Pad(n));
         } else {
-            return Err("each step needs write or map".into());
+            return Err("each step needs write, map, or pad".into());
         }
     }
     Ok(out)

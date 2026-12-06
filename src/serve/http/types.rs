@@ -3,11 +3,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
-use crate::engine::BatchSample;
 use crate::kv_native::Step;
 use crate::specdec::SpecCfg;
 use super::super::scheduler::ThinkingBudget;
-use super::super::{ServeReq, ServeStats, SeqOutcome};
+use super::super::{KvServeOpts, ServeReq, ServeStats, SeqOutcome};
 
 #[derive(Clone)]
 pub struct ServeHttpCfg {
@@ -86,9 +85,7 @@ pub enum BusCmd {
 pub enum KvCmd {
     Serve {
         steps: Vec<Step>,
-        max_new: usize,
-        seed: u64,
-        sample: BatchSample,
+        opts: KvServeOpts,
         tx: mpsc::Sender<ClientMsg>,
         cancel_flag: Arc<AtomicBool>,
     },

@@ -191,23 +191,24 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         }
         for cmd in pending_kv {
             match cmd {
-                KvCmd::Serve { steps, max_new, seed, sample, tx, cancel_flag } => {
+                KvCmd::Serve { steps, opts, tx, cancel_flag } => {
                     let mut plan = Placement::new();
                     let mut build = Ok(());
                     for step in steps {
                         build = match step {
                             Step::Write(toks) => plan.append(&toks).map_err(|e| e.to_string()),
+                            Step::Pad(n) => plan.pad(n).map_err(|e| e.to_string()),
                             Step::Map { id, from_page, pages } =>
                                 plan.map(&engine, id, from_page, pages, 1).map_err(|e| e.to_string()),
                         };
                         if build.is_err() { break; }
                     }
-                    let result = build.and_then(|_| engine.kv_serve(&plan, max_new, seed, sample)
+                    let result = build.and_then(|_| engine.kv_serve_ex(&plan, opts)
                         .map_err(|e| e.to_string()));
                     match result {
                         Ok(id) => {
-                            // `kv_serve` finishes 1-token (or max_ctx-hitting) plans synchronously
-                            // into `self.done`; reply immediately instead of parking in `clients`.
+                            // Plans that finish synchronously on admission (e.g. frontier mount with
+                            // `max_new == 1` or immediate stop) land in `self.done`; reply right away.
                             if let Some(outcome) = engine.take_done(id) {
                                 let _ = tx.send(ClientMsg::Done(outcome));
                             } else {

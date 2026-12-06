@@ -29,12 +29,16 @@ fn drain_valid_utf8_preserves_split_multibyte_codepoints() {
 }
 
 #[test]
-fn a_kv_request_parses_writes_and_span_maps_without_text() {
-    let json = parse_json(r#"{"steps":[{"write":[1,2,3]},{"map":{"id":7,"from_page":2,"pages":0}}]}"#).unwrap();
+fn a_kv_request_parses_writes_pads_and_span_maps_without_text() {
+    let json = parse_json(r#"{"steps":[{"write":[1,2,3]},{"pad":29},{"map":{"id":7,"from_page":2,"pages":0}}]}"#).unwrap();
     assert_eq!(parse_kv_steps(&json).unwrap(), vec![
         Step::Write(vec![1, 2, 3]),
+        Step::Pad(29),
         Step::Map { id: 7, from_page: 2, pages: 0 },
     ]);
+    assert!(parse_kv_steps(&parse_json(r#"{"steps":[{"pad":0}]}"#).unwrap()).is_err());
+    assert!(parse_kv_steps(&parse_json(r#"{"steps":[{"pad":-4}]}"#).unwrap()).is_err());
+    assert!(parse_kv_steps(&parse_json(r#"{"steps":[{"write":[1],"pad":31}]}"#).unwrap()).is_err());
 }
 
 #[test]

@@ -1260,6 +1260,8 @@ pub struct Engine {
     /// independent sequences this engine is sized for; `run`/`bench` always use stream 0
     pub streams: usize,
     pub n_vocab: usize,
+    /// GGUF `tokenizer.ggml.padding_token_id` (checked once at load; no fallback).
+    pub pad_tok: u32,
     /// GGUF `rope.dimension_count`: must be 0 (NoPE) for page sharing / relocation
     pub rope_dim: u64,
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub situ_beta: f32, pub situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
@@ -1667,6 +1669,11 @@ impl Engine {
             let slots = kv::page_set_slots(streams) + verify::page_set_slots();
             Some(gpu.buffer_host(slots * max_ctx.div_ceil(crate::paged::KV_BLK) * 4))
         } else { None };
+        let pad_tok = match g.kv.get("tokenizer.ggml.padding_token_id") {
+            Some(crate::gguf::Value::U(u)) if (*u as usize) < n_vocab => *u as u32,
+            Some(other) => panic!("invalid tokenizer.ggml.padding_token_id in GGUF: {other:?} (n_vocab={n_vocab})"),
+            None => panic!("GGUF checkpoint is missing required tokenizer.ggml.padding_token_id"),
+        };
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -1708,7 +1715,7 @@ impl Engine {
             cs_bak, verify_loopkv_scratch,
             packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, streams, n_vocab, rope_dim,
+            max_ctx, streams, n_vocab, pad_tok, rope_dim,
         };
         if paged_mode {
             let (n_swa, n_full) = eng.paged_slots();

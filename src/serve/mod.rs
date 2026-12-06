@@ -113,6 +113,47 @@ pub struct SeqOutcome {
     /// Tokens the store supplied (cached prefix, stitched chunks/spans, or a mounted context):
     /// everything that was not computed by this request.
     pub cached_tokens: usize,
+    /// Why generation stopped: `"eos"`, `"stop"`, `"length"`, `"max_ctx"`, `"cancelled"`, or `"failed"`.
+    pub finish_reason: &'static str,
+    /// Published span id when `publish_output` was requested and committed output covered >= 1 page.
+    pub span_id: Option<crate::kv_native::SpanId>,
+    /// Pages mounted from spans in this request's placement.
+    pub mounted_pages: usize,
+    /// Non-pad tokens prefilled for this request's placement.
+    pub prefilled_tokens: usize,
+    /// Pad tokens prefilled to align mounts (`Step::Pad`).
+    pub padded_tokens: usize,
+}
+
+/// Options for `PagedBatchEngine::kv_serve_ex`: stop policy, sampling, and optional automatic
+/// publication of the committed output range as a reusable span.
+#[derive(Clone, Debug)]
+pub struct KvServeOpts {
+    pub max_new: usize,
+    pub seed: u64,
+    pub sample: BatchSample,
+    pub eos: Option<u32>,
+    pub stop_tokens: Vec<u32>,
+    pub publish_output: bool,
+    pub publish_sender: String,
+    pub publish_summary: String,
+    pub publish_ttl: u64,
+}
+
+impl Default for KvServeOpts {
+    fn default() -> Self {
+        Self {
+            max_new: 16,
+            seed: 0,
+            sample: BatchSample::greedy(),
+            eos: None,
+            stop_tokens: Vec::new(),
+            publish_output: false,
+            publish_sender: "kv".into(),
+            publish_summary: String::new(),
+            publish_ttl: 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +205,10 @@ pub struct ServeStats {
     pub host_chunk_entries: usize,
     pub host_cache_bytes: usize,
     pub mounted_ikv: usize,
+    /// Action metrics across `kv_serve` placements: mounted pages, non-pad prefilled tokens, and pad tokens.
+    pub mounted_pages: usize,
+    pub prefilled_tokens: usize,
+    pub padded_tokens: usize,
     pub free_swa_pages: usize,
     pub free_full_pages: usize,
     pub total_swa_pages: usize,

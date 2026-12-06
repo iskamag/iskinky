@@ -179,6 +179,14 @@ impl CacheEntry {
         }
     }
 
+    pub(super) fn has_first_logits(&self) -> bool {
+        match &self.tier {
+            CacheTier::Gpu { seam: Some(s), .. } => s.first_logits.is_some(),
+            CacheTier::Host { seam: Some(s), .. } => s.first_logits.is_some(),
+            _ => false,
+        }
+    }
+
     pub(super) fn first_logits_meta(&self) -> Option<(u32, usize)> {
         match &self.tier {
             CacheTier::Gpu { seam: Some(s), .. } => s.first_logits.as_ref().map(|&(_, cb, cp)| (cb, cp)),
