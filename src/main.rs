@@ -1285,15 +1285,142 @@ fn kv_atlas(o: &Opts) {
                 ));
             }
         }
+    } else if mode == "kivi" {
+        let build_q = |f: &dyn Fn(usize, usize, bool) -> (u8, u8)| -> [(u8, u8); N_SLOT] {
+            let mut q = base_q;
+            for ip in 0..LOOP_START { q[ip] = f(0, ip, swa_phys[ip]); }
+            for pass in 0..3 {
+                for ip in LOOP_START..LOOP_END { q[slot_of(pass, ip)] = f(pass + 1, ip, swa_phys[ip]); }
+            }
+            for ip in LOOP_END..N_PHYS { q[ip] = f(4, ip, swa_phys[ip]); }
+            q
+        };
+        let win_of = |w: u32| -> [u32; N_SLOT] { [w; N_SLOT] };
+        const K2: u8 = 12; const K25: u8 = 15; const K3: u8 = 13; const K35: u8 = 21;
+        const K4: u8 = 14; const K45: u8 = 22; const K5: u8 = 25; const KWF: u8 = 34; const KRAW4: u8 = 36;
+        const FP16T: u8 = 0x40;
+        const FP8M: u8 = 0x80;
+
+        let swa_only: Vec<(&str, [(u8, u8); N_SLOT])> = vec![
+            ("swa:kv8(132B)",              build_q(&|_, _, s| if s { (8, 8) } else { (0, 0) })),
+            ("swa:wht4(68B)",              build_q(&|_, _, s| if s { (4, 4) } else { (0, 0) })),
+            ("swa:wht3(52B)",              build_q(&|_, _, s| if s { (3, 3) } else { (0, 0) })),
+            ("swa:wht_k3v4(60B)",          build_q(&|_, _, s| if s { (3, 4) } else { (0, 0) })),
+            ("swa:wht_k2v4(52B)",          build_q(&|_, _, s| if s { (2, 4) } else { (0, 0) })),
+            ("swa:kivi5_raw(80B)",         build_q(&|_, _, s| if s { (KRAW4, KRAW4) } else { (0, 0) })),
+            ("swa:kivi_k4v4(72B)",         build_q(&|_, _, s| if s { (K4, K4) } else { (0, 0) })),
+            ("swa:kivi_k3v4(64B)",         build_q(&|_, _, s| if s { (K3, K4) } else { (0, 0) })),
+            ("swa:kivi_k3v4_fp16t(64B)",   build_q(&|_, _, s| if s { (K3|FP16T, K4|FP16T) } else { (0, 0) })),
+            ("swa:kivi_k3v4_fp8m(64B)",    build_q(&|_, _, s| if s { (K3|FP8M, K4|FP8M) } else { (0, 0) })),
+            ("swa:kivi_k25v45(64B)",       build_q(&|_, _, s| if s { (K25, K45) } else { (0, 0) })),
+            ("swa:kivi_k2v5(64B)",         build_q(&|_, _, s| if s { (K2, K5) } else { (0, 0) })),
+            ("swa:kivi_sym11(64B)",        build_q(&|_, _, s| if s { (K35, K35) } else { (0, 0) })),
+            ("swa:kivi_wf64(64B)",         build_q(&|_, _, s| if s { (KWF, KWF) } else { (0, 0) })),
+            ("swa:kivi_k2v4(56B)",         build_q(&|_, _, s| if s { (K2, K4) } else { (0, 0) })),
+            ("swa:kivi_k3v3(56B)",         build_q(&|_, _, s| if s { (K3, K3) } else { (0, 0) })),
+            ("swa:kivi_k2v3(48B)",         build_q(&|_, _, s| if s { (K2, K3) } else { (0, 0) })),
+            ("swa:kivi_k2v2(40B)",         build_q(&|_, _, s| if s { (K2, K2) } else { (0, 0) })),
+            ("swa:kivi_depth62(62B)",      build_q(&|st, _, s| if !s { (0, 0) } else if st <= 1 { (K4, K4) } else { (K2, K4) })),
+        ];
+        for (qname, q) in swa_only {
+            cfgs.push((qname.into(), "per_loop".into(), "w1024".into(), qname.into(), base_win, q));
+        }
+
+        // Full+SWA production combinations (W=1024)
+        let full_swa: Vec<(&str, [(u8, u8); N_SLOT])> = vec![
+            ("all:full4_swa8(68/132B)",    build_q(&|_, _, s| if s { (8, 8) } else { (4, 4) })),
+            ("all:wht4_all(68B)",          build_q(&|_, _, _| (4, 4))),
+            ("all:PF-KIVI64(64B)",         build_q(&|_, _, s| if s { (K3, K4) } else { (K4, K3) })),
+            ("all:PF-KIVI64_fp8m(64B)",    build_q(&|_, _, s| if s { (K3|FP8M, K4|FP8M) } else { (K4|FP8M, K3|FP8M) })),
+            ("all:PF-KIVI64_k25v45(64B)",  build_q(&|_, _, s| if s { (K25, K45) } else { (K4, K3) })),
+            ("all:PF-KIVI64_k2v5(64B)",    build_q(&|_, _, s| if s { (K2, K5) } else { (K4, K3) })),
+            ("all:KIVI72_all(72B)",        build_q(&|_, _, _| (K4, K4))),
+            ("all:KIVI64_sym11(64B)",      build_q(&|_, _, _| (K35, K35))),
+            ("all:KIVI64_wf(64B)",         build_q(&|_, _, _| (KWF, KWF))),
+            ("all:fullW4_swaKIVI5(68/80)", build_q(&|_, _, s| if s { (KRAW4, KRAW4) } else { (4, 4) })),
+            ("all:fullW4_swaK4V4(68/72)",  build_q(&|_, _, s| if s { (K4, K4) } else { (4, 4) })),
+            ("all:fullW4_swaK3V4(68/64)",  build_q(&|_, _, s| if s { (K3, K4) } else { (4, 4) })),
+            ("all:fullW4_swaK25V45(64B)",  build_q(&|_, _, s| if s { (K25, K45) } else { (4, 4) })),
+            ("all:fullW4_swaK2V5(64B)",    build_q(&|_, _, s| if s { (K2, K5) } else { (4, 4) })),
+            ("all:fullW4_swaSym11(64B)",   build_q(&|_, _, s| if s { (K35, K35) } else { (4, 4) })),
+            ("all:fullW4_swaWF64(64B)",    build_q(&|_, _, s| if s { (KWF, KWF) } else { (4, 4) })),
+            ("all:fullW4_swaK2V4(56B)",    build_q(&|_, _, s| if s { (K2, K4) } else { (4, 4) })),
+            ("all:fullW4_swaK2V3(48B)",    build_q(&|_, _, s| if s { (K2, K3) } else { (4, 4) })),
+            ("all:fullK4V3_only(64B)",     build_q(&|_, _, s| if s { (0, 0) } else { (K4, K3) })),
+            ("all:fullW4_only(68B)",       build_q(&|_, _, s| if s { (0, 0) } else { (4, 4) })),
+        ];
+        for (qname, q) in full_swa {
+            cfgs.push((qname.into(), "per_loop".into(), "w1024".into(), qname.into(), base_win, q));
+        }
+
+        // Giant-batch extreme stacks: W=256 / W=128 x per_loop / l02f / no_swa
+        let q_wht4 = build_q(&|_, _, _| (4, 4));
+        let q_pf64 = build_q(&|_, _, s| if s { (K3, K4) } else { (K4, K3) });
+        let q_w4k34 = build_q(&|_, _, s| if s { (K3, K4) } else { (4, 4) });
+        let q_w4k23 = build_q(&|_, _, s| if s { (K2, K3) } else { (4, 4) });
+        for (plan, w, sname) in [("per_loop", 256u32, "w256"), ("l02f", 128, "w128"), ("no_swa", 128, "w128")] {
+            for (qn, q) in [("wht4_all", q_wht4), ("PF-KIVI64", q_pf64), ("fullW4_swaK3V4", q_w4k34), ("fullW4_swaK2V3", q_w4k23)] {
+                cfgs.push((format!("{plan}|{sname}|{qn}"), plan.into(), sname.into(), qn.into(), win_of(w), q));
+            }
+        }
+    } else if mode == "kivi_final" {
+        let build_q = |f: &dyn Fn(usize, usize, bool) -> (u8, u8)| -> [(u8, u8); N_SLOT] {
+            let mut q = base_q;
+            for ip in 0..LOOP_START { q[ip] = f(0, ip, swa_phys[ip]); }
+            for pass in 0..3 {
+                for ip in LOOP_START..LOOP_END { q[slot_of(pass, ip)] = f(pass + 1, ip, swa_phys[ip]); }
+            }
+            for ip in LOOP_END..N_PHYS { q[ip] = f(4, ip, swa_phys[ip]); }
+            q
+        };
+        let win_of = |w: u32| -> [u32; N_SLOT] { [w; N_SLOT] };
+        const K2: u8 = 12; const K25: u8 = 15; const K3: u8 = 13; const K35: u8 = 21;
+        const K4: u8 = 14; const K45: u8 = 22; const KWF: u8 = 34; const KRAW4: u8 = 36;
+        const FP8M: u8 = 0x80;
+
+        let finalists: Vec<(&str, [(u8, u8); N_SLOT])> = vec![
+            ("all:full4_swa8(68/132B)",    build_q(&|_, _, s| if s { (8, 8) } else { (4, 4) })),
+            ("all:wht4_all(68B)",          build_q(&|_, _, _| (4, 4))),
+            ("all:KIVI5_raw(80B)",         build_q(&|_, _, _| (KRAW4, KRAW4))),
+            ("all:KIVI72_all(72B)",        build_q(&|_, _, _| (K4, K4))),
+            ("all:KIVI64_sym11(64B)",      build_q(&|_, _, _| (K35, K35))),
+            ("all:KIVI64_sym11_fp8m(64B)", build_q(&|_, _, _| (K35|FP8M, K35|FP8M))),
+            ("all:PF-KIVI64(64B)",         build_q(&|_, _, s| if s { (K3, K4) } else { (K4, K3) })),
+            ("all:PF-KIVI64_fp8m(64B)",    build_q(&|_, _, s| if s { (K3|FP8M, K4|FP8M) } else { (K4|FP8M, K3|FP8M) })),
+            ("all:KIVI64_wf(64B)",         build_q(&|_, _, _| (KWF, KWF))),
+            ("all:PF-KIVI64_k25v45(64B)",  build_q(&|_, _, s| if s { (K25, K45) } else { (K4, K3) })),
+            ("all:fullW4_swaKIVI5(68/80)", build_q(&|_, _, s| if s { (KRAW4, KRAW4) } else { (4, 4) })),
+            ("all:fullW4_swaK4V4(68/72)",  build_q(&|_, _, s| if s { (K4, K4) } else { (4, 4) })),
+            ("all:fullW4_swaSym11(68/64)", build_q(&|_, _, s| if s { (K35, K35) } else { (4, 4) })),
+            ("all:fullW4_swaK3V4(68/64)",  build_q(&|_, _, s| if s { (K3, K4) } else { (4, 4) })),
+            ("all:fullW4_swaK2V4(68/56)",  build_q(&|_, _, s| if s { (K2, K4) } else { (4, 4) })),
+            ("all:fullW4_swaK2V3(68/48)",  build_q(&|_, _, s| if s { (K2, K3) } else { (4, 4) })),
+        ];
+        for (qn, q) in finalists {
+            cfgs.push((qn.into(), "per_loop".into(), "w1024".into(), qn.into(), base_win, q));
+        }
+        let q_wht4 = build_q(&|_, _, _| (4, 4));
+        let q_sym11 = build_q(&|_, _, _| (K35, K35));
+        let q_pf64 = build_q(&|_, _, s| if s { (K3, K4) } else { (K4, K3) });
+        for (plan, w, sname) in [("per_loop", 256u32, "w256"), ("l02f", 128, "w128")] {
+            for (qn, q) in [("wht4_all", q_wht4), ("KIVI64_sym11", q_sym11), ("PF-KIVI64", q_pf64)] {
+                cfgs.push((format!("{plan}|{sname}|{qn}"), plan.into(), sname.into(), qn.into(), win_of(w), q));
+            }
+        }
     } else {
-        panic!("unknown INK_ATLAS_MODE={mode:?} (expected swa, quant, or joint)");
+        panic!("unknown INK_ATLAS_MODE={mode:?} (expected swa, quant, joint, kivi, or kivi_final)");
     }
 
     println!("{:<34} {:>7} {:>6} {:>10} {:>10} {:>10} {:>8}", "label", "rows", "avgW", "KLD(r||o)", "KLD(o||r)", "worst", "argmax");
     let mut json_rows: Vec<String> = Vec::new();
     let mut lg = vec![0f32; nv];
     let row_b = |bits: u8| -> f64 {
-        match bits { 0 => 256.0, 8 => 128.0, 4 => 68.0, 3 => 52.0, 2 => 36.0, _ => 256.0 }
+        match bits & 0x3F {
+            0 => 256.0, 8 => 132.0, 4 => 68.0, 3 => 52.0, 2 => 36.0,
+            12 => 40.0, 15 => 48.0, 13 => 56.0, 21 => 64.0, 34 => 64.0,
+            14 => 72.0, 22 => 80.0, 36 => 80.0, 25 => 88.0,
+            _ => 256.0,
+        }
     };
     for (label, plan_s, swa_s, q_s, win, q) in &cfgs {
         let plan = engine::LoopKvPlan::parse(plan_s).unwrap();
