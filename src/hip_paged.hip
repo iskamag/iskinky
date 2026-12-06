@@ -207,21 +207,34 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
         }
-        if (a.lastbias != 0.0f && j == a.nkeys - 1) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
+        if (a.lastbias != 0.0f && (LISTED ? p == a.pos : j == a.nkeys - 1)) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
         float pr[3], sc_[3];
         for (int h = 0; h < 3; h++) {
             float t = acc[h];
             t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
             t = valid ? t - sink[h] : -INFINITY;
             const float mx = max(m[h], simd_max(t));
-            sc_[h] = exp(m[h] - mx);
-            pr[h] = exp(t - mx);
-            l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
-            m[h] = mx;
-            o[h] *= sc_[h];
+            if (LISTED) {
+                if (mx == -INFINITY) {
+                    sc_[h] = 0.0f;
+                    pr[h] = 0.0f;
+                } else {
+                    sc_[h] = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
+                    pr[h] = valid ? exp(t - mx) : 0.0f;
+                    l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                    m[h] = mx;
+                    o[h] *= sc_[h];
+                }
+            } else {
+                sc_[h] = exp(m[h] - mx);
+                pr[h] = exp(t - mx);
+                l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                m[h] = mx;
+                o[h] *= sc_[h];
+            }
         }
 #ifdef KV8
-        { const float vsc = (p == a.pos && owns) ? 1.0f : kv_vscale(KV + (LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p))); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
+        { const float vsc = ((LISTED && !valid) || (p == a.pos && owns)) ? 1.0f : kv_vscale(KV + (LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p))); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
 #endif
 
         // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
@@ -241,6 +254,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             const uint jq = jb + q;
             if (jq >= j1) break;
             const uint pq = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
+            if (LISTED && (pq > a.pos || pq < a.first_pos)) continue;
             const v4f v = (pq == a.pos && owns) ? *(const v4f *) (&vc[lane * 4]) : vv[q];
             for (int h = 0; h < 3; h++) o[h] += simd_shuffle(pr[h], q * 4) * v;
         }
@@ -256,9 +270,11 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
         float L = 0, O = 0;
         for (int s2 = 0; s2 < 4; s2++) {
-            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M);
-            L += w * ls_[s2][h];
-            O += w * ((const float *) os_[s2][h])[tid];
+            if (ms_[s2][h] != -INFINITY) {
+                const float w = exp(ms_[s2][h] - M);
+                L += w * ls_[s2][h];
+                O += w * ((const float *) os_[s2][h])[tid];
+            }
         }
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
@@ -274,9 +290,12 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             for (uint s2 = 0; s2 < a.nsplit; s2++) M = max(M, P[s2 * (HD + 2)]);
             float L = exp(-M), O = 0;
             for (uint s2 = 0; s2 < a.nsplit; s2++) {
-                const float w = exp(P[s2 * (HD + 2)] - M);
-                L += w * P[s2 * (HD + 2) + 1];
-                O += w * P[s2 * (HD + 2) + 2 + tid];
+                const float ms = P[s2 * (HD + 2)];
+                if (!LISTED || ms != -INFINITY) {
+                    const float w = exp(ms - M);
+                    L += w * P[s2 * (HD + 2) + 1];
+                    O += w * P[s2 * (HD + 2) + 2 + tid];
+                }
             }
             const uint i = H * HD + tid;
             A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);
@@ -492,9 +511,11 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
         for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
         float L = 0, O = 0;
         for (int s2 = 0; s2 < 4; s2++) {
-            const float w = ms_[s2][h] == -INFINITY ? 0.0f : exp(ms_[s2][h] - M);
-            L += w * ls_[s2][h];
-            O += w * ((const float *) os_[s2][h])[tid];
+            if (ms_[s2][h] != -INFINITY) {
+                const float w = exp(ms_[s2][h] - M);
+                L += w * ls_[s2][h];
+                O += w * ((const float *) os_[s2][h])[tid];
+            }
         }
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
@@ -510,9 +531,12 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
             for (uint s2 = 0; s2 < a.nsplit; s2++) M = max(M, P[s2 * (HD + 2)]);
             float L = exp(-M), O = 0;
             for (uint s2 = 0; s2 < a.nsplit; s2++) {
-                const float w = exp(P[s2 * (HD + 2)] - M);
-                L += w * P[s2 * (HD + 2) + 1];
-                O += w * P[s2 * (HD + 2) + 2 + tid];
+                const float ms = P[s2 * (HD + 2)];
+                if (ms != -INFINITY) {
+                    const float w = exp(ms - M);
+                    L += w * P[s2 * (HD + 2) + 1];
+                    O += w * P[s2 * (HD + 2) + 2 + tid];
+                }
             }
             const uint i = H * HD + tid;
             A[a.out_off + i] = O / L * sigm(A[a.gate_off + i]);

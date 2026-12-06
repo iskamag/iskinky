@@ -721,11 +721,15 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
     const uint idx = blockIdx.x, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
     if (idx >= a.n_todo) return;
+    // Direct pid-list mode (`pt_wrap == 0xFFFFFFFFu`): slot 8 holds `n_todo` physical pids of
+    // complete KV_PAGE-token pages to summarize by pid without re-sweeping a stream's table.
+    const bool direct_pids = (a.pt_wrap == 0xFFFFFFFFu);
     const uint page = a.page0 + idx;
     const uint p0 = page * KV_PAGE;
-    const uint cnt = (a.n_pos > p0) ? min((uint) KV_PAGE, a.n_pos - p0) : 0u;
-    const uint pid = ptab[pg_index(page, a.pt_wrap)];
-    const uint key = a.key_by_pid ? pid : page;
+    const uint cnt = direct_pids ? (uint) KV_PAGE : ((a.n_pos > p0) ? min((uint) KV_PAGE, a.n_pos - p0) : 0u);
+    const uint pid = direct_pids ? ptab[idx] : ptab[pg_index(page, a.pt_wrap)];
+    if (pid == 0xFFFFFFFFu) return;
+    const uint key = (direct_pids || a.key_by_pid) ? pid : page;
 
     float kmin = 1e30f, kmax = -1e30f;
     if (a.is_kv4) {

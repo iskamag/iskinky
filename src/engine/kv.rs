@@ -400,6 +400,12 @@ impl Engine {
         for s in 0..n_slots {
             class.buf.write_range((s * stride + pid as usize) * pb, &data[s * pb..(s + 1) * pb]);
         }
+        drop(pg);
+        if kind == 1 {
+            if let Some(p) = self.paged.borrow_mut().as_mut() {
+                p.full.pages.bump_gen(pid);
+            }
+        }
     }
     /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
     pub fn sync_paged_tables(&self, seq: usize) {
@@ -456,6 +462,11 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if kind == 1 {
+            if let Some(p) = self.paged.borrow_mut().as_mut() {
+                p.full.pages.bump_gen(dst_pid);
+            }
+        }
     }
     /// Relocate raw K/V rows on GPU via `k_page_reloc_rows` (fp16 or kv8, never re-quantised).
     pub fn gpu_reloc_paged_rows(
@@ -514,6 +525,24 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if kind == 1 {
+            if let Some(p) = self.paged.borrow_mut().as_mut() {
+                for r in copies {
+                    if r.len == 0 { continue; }
+                    let p0 = r.new_pos / crate::paged::KV_BLK;
+                    let p1 = (r.new_pos + r.len - 1) / crate::paged::KV_BLK;
+                    for page in p0..=p1 {
+                        let idx = crate::paged::table_index(page, dst_wrap);
+                        if idx < dst_pt.len() {
+                            let pid = dst_pt[idx];
+                            if pid != crate::paged::INVALID {
+                                p.full.pages.bump_gen(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     /// Persist stream `seq`'s paged KV cache to `path` (see `crate::kvcache_disk::save_stream`).
     pub fn save_disk_cache(
@@ -610,13 +639,6 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
         if self.sparse_on() {
-            // A pid-keyed summary can be invalidated by a table edit below the high-water mark; the
-            // page-keyed disk summary is invariant across edits and residency, so it is kept.
-            if let Some(st) = self.sparse.borrow().as_ref() {
-                if st.key_by_pid && seq < st.summarized_to.len() {
-                    st.summarized_to[seq].set(0);
-                }
-            }
             let n_pos = self.paged.borrow().as_ref().map_or(0, |p| p.seqs[seq].n_pos);
             let done_pages = n_pos / crate::paged::KV_BLK;
             self.summarize_full_pages(seq, done_pages, n_pos);
@@ -1395,20 +1417,56 @@ impl Engine {
     }
 
     /// Build always-resident Quest min/max summaries for the mapped complete full-attention pages
-    /// `[summarized_to[seq] .. upto_pages)` of `seq`. A summary belongs to the page: keyed by pid
-    /// (resident pool) or by logical page (disk tier, where pids are transient). Called after
-    /// prefill, at decode page boundaries, on mount, and before a spill.
+    /// `[0 .. upto_pages)` of `seq`.
+    /// - In pid-keyed mode (resident pool): only physical pids whose `PageFreelist::gen` changed
+    ///   since their last summary are summarized (via direct pid list), so shared/mounted pages pay
+    ///   zero GPU work and `sync_stream_tables` never re-sweeps the context.
+    /// - In logical-page mode (disk tier): summarizes `[summarized_to[seq] .. upto_pages)`.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (page0, n_todo, n_slots, key_by_pid, pt_wrap) = {
+        let (key_by_pid, n_slots, max_pages) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             if seq >= st.summarized_to.len() { return; }
+            (st.key_by_pid, st.n_slots, st.max_pages)
+        };
+        if key_by_pid {
+            let end = upto_pages.min(max_pages);
+            let mut todo: Vec<(u32, u64)> = Vec::new();
+            {
+                let pg = self.paged.borrow();
+                let Some(p) = pg.as_ref() else { return };
+                let sref = self.sparse.borrow();
+                let st = sref.as_ref().unwrap();
+                let pid_gen = st.pid_gen.borrow();
+                let entries = &p.seqs[seq].full.entries;
+                for page in 0..end.min(entries.len()) {
+                    let pid = entries[page];
+                    if pid == crate::paged::INVALID { continue; }
+                    let g = p.full.pages.gen(pid);
+                    if (pid as usize) < pid_gen.len() && pid_gen[pid as usize] != g {
+                        if !todo.iter().any(|&(q, _)| q == pid) {
+                            todo.push((pid, g));
+                        }
+                    }
+                }
+            }
+            if !todo.is_empty() {
+                self.summarize_full_pids(&todo);
+            }
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.summarized_to[seq].set(end);
+            }
+            return;
+        }
+        let (page0, n_todo, pt_wrap) = {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
             let prev = st.summarized_to[seq].get();
             let end = upto_pages.min(st.max_pages);
             if end <= prev { return; }
             let pg = self.paged.borrow();
             let Some(p) = pg.as_ref() else { return };
-            (prev, end - prev, st.n_slots, st.key_by_pid, p.seqs[seq].full.wrap)
+            (prev, end - prev, p.seqs[seq].full.wrap)
         };
         self.gpu.sync();
         let cb = self.gpu.cmd();
@@ -1432,7 +1490,7 @@ impl Engine {
                     page0: page0 as u32,
                     n_todo: n_todo as u32,
                     n_pos: n_pos as u32,
-                    key_by_pid: key_by_pid as u32,
+                    key_by_pid: 0,
                     is_kv4: self.kv4 as u32,
                 };
                 e.bytes(&a, 5);
@@ -1447,6 +1505,67 @@ impl Engine {
         cb.waitUntilCompleted();
         if let Some(st) = self.sparse.borrow().as_ref() {
             st.summarized_to[seq].set(page0 + n_todo);
+        }
+    }
+
+    /// Summarize a direct list of complete physical full-attention pids `(pid, gen)` into `SUM[pid]`.
+    fn summarize_full_pids(&self, todo: &[(u32, u64)]) {
+        if todo.is_empty() { return; }
+        let n_todo = todo.len();
+        self.gpu.sync();
+        let pids: Vec<u32> = todo.iter().map(|&(pid, _)| pid).collect();
+        let need_bytes = (n_todo * 4).max(64);
+        {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().expect("summarize_full_pids without SparseState");
+            let mut lbuf = st.pid_list_buf.borrow_mut();
+            if lbuf.as_ref().map_or(true, |b| b.length() < need_bytes) {
+                *lbuf = Some(self.gpu.buffer_host(need_bytes.next_power_of_two()));
+            }
+            lbuf.as_ref().unwrap().write_range(0, &pids);
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("sparse summary without paged pool");
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let lbuf = st.pid_list_buf.borrow();
+            e.buf(&p.full.buf, 0, 3);
+            e.buf(lbuf.as_ref().unwrap(), 0, 8);
+            e.buf(&st.sum_buf, 0, 9);
+            e.pso(&self.gpu.pso("k_summarize_full_pages"));
+            for slot_i in 0..st.n_slots {
+                let a = QuestSumArgs {
+                    n_pages: p.full.n_pages as u32,
+                    n_slots: st.n_slots as u32,
+                    slot: slot_i as u32,
+                    pt_wrap: u32::MAX, // direct pid-list mode
+                    page0: 0,
+                    n_todo: n_todo as u32,
+                    n_pos: 0,
+                    key_by_pid: 1,
+                    is_kv4: self.kv4 as u32,
+                };
+                e.bytes(&a, 5);
+                e.dispatch((n_todo, NKV, 1), 128);
+            }
+        }
+        e.unbind(3);
+        e.unbind(8);
+        e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            let mut pid_gen = st.pid_gen.borrow_mut();
+            for &(pid, g) in todo {
+                if (pid as usize) < pid_gen.len() {
+                    pid_gen[pid as usize] = g;
+                }
+            }
         }
     }
 
@@ -1494,10 +1613,15 @@ impl Engine {
         };
         e.buf(&st.sum_buf, 0, 8);
         e.buf(&st.scores_buf, 0, 9);
-        if st.key_by_pid { e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10); }
+        if st.key_by_pid {
+            e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10);
+        } else {
+            let unused = 0u32;
+            e.bytes(&unused, 10);
+        }
         let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
         self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
-        if st.key_by_pid { e.unbind(10); }
+        e.unbind(10);
         let sel_off = (list_slot * self.list_stride()) as u32;
         let sa = QuestSelectArgs {
             total_pages: total_pages as u32,
@@ -1717,6 +1841,10 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.pid_gen.borrow_mut().fill(0);
+            for s in &st.summarized_to { s.set(0); }
+        }
     }
     /// the sliding-window pages of every stream as raw blocks, plus the page-table meta blob
     pub(super) fn paged_snapshot(&self) -> (Vec<u8>, Vec<u8>) {
@@ -1807,6 +1935,7 @@ impl Engine {
         }
         if let Some(st) = self.sparse.borrow().as_ref() {
             for s in &st.summarized_to { s.set(0); }
+            st.pid_gen.borrow_mut().fill(0);
             st.disk_pages_read.set(0);
             st.disk_pages_skipped.set(0);
             st.disk_pages_prefetched.set(0);
@@ -2029,6 +2158,11 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if kind == 1 {
+            if let Some(p) = self.paged.borrow_mut().as_mut() {
+                p.full.pages.bump_gen(dst);
+            }
+        }
     }
 
 

@@ -460,7 +460,12 @@ struct SparseState {
     /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
     scores_buf: Buf,
     /// per-stream count of complete logical pages `[0 .. summarized_to[seq])` already summarized
+    /// (authoritative in disk-tier logical-page mode; updated in pid-keyed mode for `sparse_can_select`)
     summarized_to: Vec<Cell<usize>>,
+    /// last summarized `PageFreelist::gen(pid)` for each physical full-attention pid (pid-keyed mode)
+    pid_gen: RefCell<Vec<u64>>,
+    /// scratch host-visible buffer holding a direct list of physical pids to summarize
+    pid_list_buf: RefCell<Option<Buf>>,
     /// telemetry for paged disk-tier (`--kv-disk`) interaction: cold pages read vs skipped
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
@@ -1770,6 +1775,8 @@ impl Engine {
                     sum_buf: eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::QUEST_SUM_BYTES),
                     scores_buf: eng.gpu.buffer_host(max_pages * NKV * 4),
                     summarized_to: (0..streams.max(1)).map(|_| Cell::new(0)).collect(),
+                    pid_gen: RefCell::new(vec![0u64; if key_by_pid { n_pages } else { 0 }]),
+                    pid_list_buf: RefCell::new(None),
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),

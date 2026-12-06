@@ -55,16 +55,23 @@ pub const INVALID: u32 = u32::MAX;
 /// The free list is first-in-first-out: a pid is handed out again only after every other free pid. The
 /// paged disk tier depends on that (a page released while a decode step is in flight must not be the
 /// next one written), so `alloc` must not return the pid `release` just put back.
-pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, free: std::collections::VecDeque<u32> }
+pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, gen: Vec<u64>, free: std::collections::VecDeque<u32> }
 
 impl PageFreelist {
     pub fn new(n_pages: usize) -> PageFreelist {
         assert!(n_pages <= INVALID as usize, "too many pages");
-        PageFreelist { n_pages, refs: vec![0; n_pages], free: (0..n_pages as u32).collect() }
+        PageFreelist { n_pages, refs: vec![0; n_pages], gen: vec![0; n_pages], free: (0..n_pages as u32).collect() }
     }
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
+    /// Monotonic per-pid generation counter bumped on every allocation and in-place row overwrite.
+    pub fn gen(&self, pid: u32) -> u64 { self.gen[pid as usize] }
+    pub fn bump_gen(&mut self, pid: u32) {
+        if (pid as usize) < self.gen.len() {
+            self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
+        }
+    }
 
     /// the free page ids in the order allocations will take them (a snapshot's meta blob stores it)
     pub fn free_ids(&self) -> impl Iterator<Item = u32> + '_ { self.free.iter().copied() }
@@ -80,13 +87,15 @@ impl PageFreelist {
                     "snapshot free list repeats or frees a live page");
             seen[pid as usize] = true;
         }
-        PageFreelist { n_pages, refs, free: free.into_iter().collect() }
+        let gen: Vec<u64> = refs.iter().map(|&r| if r > 0 { 1 } else { 0 }).collect();
+        PageFreelist { n_pages, refs, gen, free: free.into_iter().collect() }
     }
     /// a fresh page has one owner
     pub fn alloc(&mut self) -> u32 {
         let pid = self.free.pop_front().expect("paged KV pool exhausted: no free page id");
         debug_assert_eq!(self.refs[pid as usize], 0);
         self.refs[pid as usize] = 1;
+        self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
         pid
     }
     pub fn incref(&mut self, pid: u32) {
