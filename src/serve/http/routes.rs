@@ -1,15 +1,16 @@
 //! Typed HTTP routes. Parsing, command submission and generation live in sibling modules.
 
 use std::net::TcpStream;
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use crate::engine::BatchSample;
 use crate::json::{json_escape, JVal};
 use crate::tokenizer::Tokenizer;
 
-use super::generation;
-use super::parse::{parse_embd, parse_kv_steps, parse_tokens};
-use super::types::{BusCmd, HttpShared, IkvCmd, KvCmd};
+use super::generation::{self, GenMode};
+use super::parse::{opt_u64_strict, opt_usize_strict, parse_embd, parse_kv_steps, parse_tokens, parse_u64_strict};
+use super::types::{BusCmd, CmdErr, HttpShared, IkvCmd, KvCmd};
 use super::write_http_response;
 
 pub(super) enum Route {
@@ -36,7 +37,8 @@ pub(super) enum Post {
     ContextPublish,
     ContextRelease,
     ContextDemote,
-    Generate,
+    ChatCompletions,
+    TextGenerate,
 }
 
 impl Route {
@@ -65,7 +67,8 @@ impl Route {
             "/context/publish" => Post::ContextPublish,
             "/context/release" => Post::ContextRelease,
             "/context/demote" => Post::ContextDemote,
-            "/generate" | "/v1/completions" | "/v1/chat/completions" => Post::Generate,
+            "/v1/chat/completions" => Post::ChatCompletions,
+            "/generate" | "/v1/completions" => Post::TextGenerate,
             _ => return Self::NotFound,
         };
         Self::Post(post)
@@ -74,9 +77,12 @@ impl Route {
 
 type Shared = Arc<(Mutex<HttpShared>, Condvar)>;
 
-/// Submit a scheduler command and map its reply to an HTTP response.
-fn command_to(stream: &mut TcpStream, shared: &Shared,
-              mut enqueue: impl FnMut(&mut HttpShared, mpsc::Sender<Result<String, String>>)) {
+/// Submit a scheduler command and map its typed reply to an HTTP response.
+fn command_to(
+    stream: &mut TcpStream,
+    shared: &Shared,
+    enqueue: impl FnOnce(&mut HttpShared, mpsc::Sender<Result<String, CmdErr>>),
+) {
     let (tx, rx) = mpsc::channel();
     {
         let (lock, cvar) = &**shared;
@@ -84,22 +90,30 @@ fn command_to(stream: &mut TcpStream, shared: &Shared,
         enqueue(&mut g, tx);
         cvar.notify_one();
     }
-    reply(stream, rx.recv(), "404 Not Found");
-}
-
-fn reply(stream: &mut TcpStream, result: Result<Result<String, String>, mpsc::RecvError>, error_status: &str) {
-    match result {
+    match rx.recv() {
         Ok(Ok(body)) => write_http_response(stream, "200 OK", "application/json", &body),
-        Ok(Err(e)) => write_http_response(stream, error_status, "application/json",
-                                          &format!("{{\"error\":{}}}\n", json_escape(&e))),
-        Err(_) => write_http_response(stream, "500 Internal Server Error", "application/json",
-                                      "{\"error\":\"scheduler closed\"}\n"),
+        Ok(Err(e)) => write_http_response(
+            stream,
+            e.status,
+            "application/json",
+            &format!("{{\"error\":{}}}\n", json_escape(&e.message)),
+        ),
+        Err(_) => write_http_response(
+            stream,
+            "500 Internal Server Error",
+            "application/json",
+            "{\"error\":\"scheduler closed\"}\n",
+        ),
     }
 }
 
+fn err_resp(stream: &mut TcpStream, status: &str, e: &str) {
+    write_http_response(stream, status, "application/json",
+                        &format!("{{\"error\":{}}}\n", json_escape(e)));
+}
+
 fn bad(stream: &mut TcpStream, e: &str) {
-    write_http_response(stream, "400 Bad Request", "application/json",
-                        &format!("{{\"error\":{}}}\n", json_escape(&e)));
+    err_resp(stream, "400 Bad Request", e);
 }
 
 pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &super::ServeHttpCfg) {
@@ -152,21 +166,35 @@ pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &su
     }
 }
 
-pub(super) fn post(route: &Post, stream: &mut TcpStream, shared: &Shared,
-                   tk: &Arc<Tokenizer>, cfg: super::ServeHttpCfg, seed_bump: u64, json: &JVal, path: &str) {
+pub(super) fn post(
+    route: &Post,
+    stream: &mut TcpStream,
+    shared: &Shared,
+    tk: &Arc<Tokenizer>,
+    cfg: super::ServeHttpCfg,
+    seed_bump: u64,
+    json: &JVal,
+) {
     match route {
-        Post::Generate => generation::handle(stream, shared, tk, cfg, seed_bump, path, json),
+        Post::ChatCompletions => generation::handle(stream, shared, tk, cfg, seed_bump, GenMode::Chat, json),
+        Post::TextGenerate => generation::handle(stream, shared, tk, cfg, seed_bump, GenMode::Text, json),
         Post::KvServe => kv_serve(stream, shared, cfg, seed_bump, json),
         Post::KvPublish | Post::ContextPublish => publish(stream, shared, tk, cfg, matches!(route, Post::KvPublish), json),
         Post::IkvMount => ikv_mount(stream, shared, json),
         Post::IkvPack => ikv_pack(stream, shared, json),
         Post::ContextRelease => {
-            let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Release { id, tx }));
+            let id = match json.get("id").ok_or_else(|| "missing context id".to_string()).and_then(|v| parse_u64_strict(v, "id")) {
+                Ok(id) => id,
+                Err(e) => return bad(stream, &e),
+            };
+            command_to(stream, shared, move |g, tx| g.bus_cmds.push_back(BusCmd::Release { id, tx }));
         }
         Post::ContextDemote => {
-            let id = json.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-            command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Demote { id, tx }));
+            let id = match json.get("id").ok_or_else(|| "missing context id".to_string()).and_then(|v| parse_u64_strict(v, "id")) {
+                Ok(id) => id,
+                Err(e) => return bad(stream, &e),
+            };
+            command_to(stream, shared, move |g, tx| g.bus_cmds.push_back(BusCmd::Demote { id, tx }));
         }
     }
 }
@@ -177,20 +205,36 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
         Err(e) => return bad(stream, &e),
     };
     let cap = shared.0.lock().unwrap().max_ctx;
-    let max_new = json.get("max_new").and_then(|v| v.as_f64())
-        .map(|x| (x.max(1.0) as usize).min(cap)).unwrap_or(16);
-    let seed = json.get("seed").and_then(|v| v.as_f64())
-        .map(|x| x as u64).unwrap_or(cfg.base_seed.wrapping_add(seed_bump));
+    let max_new = match opt_usize_strict(json, "max_new", "max_new") {
+        Ok(v) => v.map(|x| x.max(1).min(cap)).unwrap_or(16),
+        Err(e) => return bad(stream, &e),
+    };
+    let seed = match opt_u64_strict(json, "seed", "seed") {
+        Ok(v) => v.unwrap_or(cfg.base_seed.wrapping_add(seed_bump)),
+        Err(e) => return bad(stream, &e),
+    };
+    let top_k = match opt_usize_strict(json, "top_k", "top_k") {
+        Ok(v) => v.map(|x| x.max(1)).unwrap_or(cfg.default_top_k),
+        Err(e) => return bad(stream, &e),
+    };
     let sample = BatchSample {
         temp: json.get("temperature").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_temp),
-        top_k: json.get("top_k").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(cfg.default_top_k),
+        top_k,
         top_p: json.get("top_p").and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(cfg.default_top_p),
     };
     let (tx, rx) = mpsc::channel();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     {
         let (lock, cvar) = &**shared;
         let mut g = lock.lock().unwrap();
-        g.kv_cmds.push_back(KvCmd::Serve { steps, max_new, seed, sample, tx });
+        g.kv_cmds.push_back(KvCmd::Serve {
+            steps,
+            max_new,
+            seed,
+            sample,
+            tx,
+            cancel_flag: cancel_flag.clone(),
+        });
         cvar.notify_one();
     }
     loop {
@@ -203,11 +247,18 @@ fn kv_serve(stream: &mut TcpStream, shared: &Shared, cfg: super::ServeHttpCfg, s
                 write_http_response(stream, "200 OK", "application/json", &body);
                 break;
             }
-            Ok(super::ClientMsg::Error(e)) | Ok(super::ClientMsg::Unavailable(e)) => { bad(stream, &e); break; }
+            Ok(super::ClientMsg::Unavailable(e)) => {
+                err_resp(stream, "503 Service Unavailable", &e);
+                break;
+            }
+            Ok(super::ClientMsg::Error(e)) => {
+                bad(stream, &e);
+                break;
+            }
             Ok(super::ClientMsg::Token(_)) => {}
             Err(_) => {
-                write_http_response(stream, "500 Internal Server Error", "application/json",
-                                    "{\"error\":\"scheduler closed\"}\n");
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                err_resp(stream, "500 Internal Server Error", "scheduler closed");
                 break;
             }
         }
@@ -227,15 +278,17 @@ fn publish(stream: &mut TcpStream, shared: &Shared, tk: &Arc<Tokenizer>, cfg: su
     };
     if tokens.is_empty() { return bad(stream, "tokens are empty"); }
     let (embd, encoder_fp) = if native {
-        match parse_embd(json, tk, &cfg) { Ok(v) => v, Err(e) => return bad(stream, &e) }
+        match parse_embd(json, &cfg) { Ok(v) => v, Err(e) => return bad(stream, &e) }
     } else { (Vec::new(), String::new()) };
     let sender = json.get("sender").and_then(|v| v.as_str()).unwrap_or("peer").to_string();
     let summary = json.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let ttl = json.get("ttl").and_then(|v| v.as_f64()).map(|x| x.max(0.0) as u64).unwrap_or(0);
+    let ttl = match opt_u64_strict(json, "ttl", "ttl") {
+        Ok(v) => v.unwrap_or(0),
+        Err(e) => return bad(stream, &e),
+    };
     let mode = json.get("mode").and_then(|v| v.as_str()).unwrap_or("real").to_string();
-    command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::Publish {
-        tokens: tokens.clone(), embd: embd.clone(), encoder_fp: encoder_fp.clone(),
-        sender: sender.clone(), summary: summary.clone(), ttl, mode: mode.clone(), tx,
+    command_to(stream, shared, move |g, tx| g.bus_cmds.push_back(BusCmd::Publish {
+        tokens, embd, encoder_fp, sender, summary, ttl, mode, tx,
     }));
 }
 
@@ -243,13 +296,20 @@ fn ikv_mount(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
     let Some(path) = json.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
         return bad(stream, "missing path");
     };
-    let number = |key: &str| json.get(key).and_then(|v| v.as_f64()).map(|x| x.max(0.0) as usize);
-    let (start_tok, end_tok) = (number("start_tok"), number("end_tok"));
+    let start_tok = match opt_usize_strict(json, "start_tok", "start_tok") {
+        Ok(v) => v,
+        Err(e) => return bad(stream, &e),
+    };
+    let end_tok = match opt_usize_strict(json, "end_tok", "end_tok") {
+        Ok(v) => v,
+        Err(e) => return bad(stream, &e),
+    };
     if start_tok.is_some() != end_tok.is_some() {
         return bad(stream, "both start_tok and end_tok are required for slice mount");
     }
-    command_to(stream, shared, |g, tx| g.ikv_cmds.push_back(IkvCmd::Mount {
-        path: path.to_string(), start_tok, end_tok, tx,
+    let path = path.to_string();
+    command_to(stream, shared, move |g, tx| g.ikv_cmds.push_back(IkvCmd::Mount {
+        path, start_tok, end_tok, tx,
     }));
 }
 
@@ -269,10 +329,13 @@ fn ikv_pack(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
     let label = json.get("label").and_then(|v| v.as_str())
         .or_else(|| json.get("file").and_then(|v| v.as_str()))
         .unwrap_or(out_path).to_string();
-    let bos_sink = json.get("bos_sink").and_then(|v| v.as_f64())
-        .map(|x| x.max(0.0) as usize).unwrap_or(crate::ikv::DEFAULT_BOS_SINK);
+    let bos_sink = match opt_usize_strict(json, "bos_sink", "bos_sink") {
+        Ok(v) => v.unwrap_or(crate::ikv::DEFAULT_BOS_SINK),
+        Err(e) => return bad(stream, &e),
+    };
     let mount = json.get("mount").and_then(|v| v.as_bool()).unwrap_or(true);
-    command_to(stream, shared, |g, tx| g.ikv_cmds.push_back(IkvCmd::Pack {
-        text: text.clone(), label: label.clone(), bos_sink, out_path: out_path.to_string(), mount, tx,
+    let out_path = out_path.to_string();
+    command_to(stream, shared, move |g, tx| g.ikv_cmds.push_back(IkvCmd::Pack {
+        text, label, bos_sink, out_path, mount, tx,
     }));
 }

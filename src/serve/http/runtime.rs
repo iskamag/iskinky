@@ -4,18 +4,28 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use crate::engine::Engine;
 use crate::json::json_escape;
-use crate::kv_native::{KvNative, Placement};
+use crate::kv_native::{KvNative, Placement, Step};
 use crate::paged::KV_BLK;
 use crate::tokenizer::Tokenizer;
 use super::super::scheduler::PagedBatchEngine;
 use super::super::ServeStats;
 use super::types::*;
-use super::parse::KvStep;
 use super::handle_http_conn;
+
+fn classify_bus_err(e: String) -> CmdErr {
+    if e.starts_with("unknown context") || e.starts_with("unknown span") {
+        CmdErr::not_found(e)
+    } else if e.contains("no free stream slot") || e.contains("insufficient") {
+        CmdErr::unavailable(e)
+    } else {
+        CmdErr::bad(e)
+    }
+}
 
 pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     let addr = format!("0.0.0.0:{}", cfg.port);
@@ -79,7 +89,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             Err(e) => eprintln!("[inkling serve-paged] warning: failed to mount .ikv {p}: {e}"),
         }
     }
-    let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<std::sync::atomic::AtomicBool>)> = BTreeMap::new();
+    let mut clients: BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<AtomicBool>)> = BTreeMap::new();
 
     loop {
         // Drain `.ikv` mount/pack commands FIRST (prevents Pack starvation under continuous load),
@@ -123,7 +133,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         }),
                         _ => Err("both start_tok and end_tok are required for slice mount".into()),
                     };
-                    let _ = tx.send(res);
+                    let _ = tx.send(res.map_err(CmdErr::bad));
                 }
                 IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx } => {
                     // Check slot + page budget (preserving active reservations!) before running pack_ikv.
@@ -152,10 +162,10 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         let slot = engine.free_slots.pop_front().unwrap();
                         let outp = Path::new(&out_path);
                         let res = crate::ikv::pack_ikv(eng, &tk_arc, &text, &label, crate::ikv::PackOpts { slot, ..opts }, outp)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| CmdErr::bad(e.to_string()))
                             .and_then(|h| {
                                 if mount {
-                                    engine.mount_ikv(outp)?;
+                                    engine.mount_ikv(outp).map_err(CmdErr::bad)?;
                                 }
                                 Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"pages\":{},\"swa_pages\":{},\"bos_stripped\":{},\"mode\":{},\"mounted\":{}}}\n",
                                     json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_pages, h.n_swa_pages, h.bos_stripped, json_escape(h.mode.name()), mount))
@@ -163,7 +173,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         engine.free_slots.push_back(slot);
                         let _ = tx.send(res);
                     } else if engine.active.is_empty() {
-                        let _ = tx.send(Err("insufficient paged KV capacity for pack-ikv".into()));
+                        let _ = tx.send(Err(CmdErr::unavailable("insufficient paged KV capacity for pack-ikv")));
                     } else {
                         // Defer until an active sequence finishes and frees slots/pages.
                         let (lock, _) = &*shared;
@@ -172,15 +182,22 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                 }
             }
         }
+        if !pending_kv.is_empty() || !pending_bus.is_empty() {
+            if engine.inflight_b1.is_some() {
+                let mut ev = super::super::StepEvent::default();
+                engine.drain_inflight_b1(&mut ev);
+                dispatch_step_event(&mut engine, &mut clients, ev);
+            }
+        }
         for cmd in pending_kv {
             match cmd {
-                KvCmd::Serve { steps, max_new, seed, sample, tx } => {
+                KvCmd::Serve { steps, max_new, seed, sample, tx, cancel_flag } => {
                     let mut plan = Placement::new();
                     let mut build = Ok(());
                     for step in steps {
                         build = match step {
-                            KvStep::Write(toks) => plan.append(&toks).map_err(|e| e.to_string()),
-                            KvStep::Map { id, from_page, pages } =>
+                            Step::Write(toks) => plan.append(&toks).map_err(|e| e.to_string()),
+                            Step::Map { id, from_page, pages } =>
                                 plan.map(&engine, id, from_page, pages, 1).map_err(|e| e.to_string()),
                         };
                         if build.is_err() { break; }
@@ -189,9 +206,22 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                         .map_err(|e| e.to_string()));
                     match result {
                         Ok(id) => {
-                            clients.insert(id, (tx, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+                            // `kv_serve` finishes 1-token (or max_ctx-hitting) plans synchronously
+                            // into `self.done`; reply immediately instead of parking in `clients`.
+                            if let Some(outcome) = engine.take_done(id) {
+                                let _ = tx.send(ClientMsg::Done(outcome));
+                            } else {
+                                clients.insert(id, (tx, cancel_flag));
+                            }
                         }
-                        Err(e) => { let _ = tx.send(ClientMsg::Error(e)); }
+                        Err(e) => {
+                            let msg = if e.contains("no free stream slot") || e.contains("insufficient KV capacity") {
+                                ClientMsg::Unavailable(e)
+                            } else {
+                                ClientMsg::Error(e)
+                            };
+                            let _ = tx.send(msg);
+                        }
                     }
                 }
             }
@@ -201,35 +231,36 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                 BusCmd::Publish { tokens, embd, encoder_fp, sender, summary, ttl, mode, tx } => {
                     let body = match engine.publish_native(&tokens, &embd, &encoder_fp, &sender, &summary, ttl, &mode) {
                         Ok((id, notice)) => {
-                            let info = engine.shared_list().into_iter().find(|c| c.id == id);
+                            let info = engine.shared_info(id);
                             Ok(match info {
                                 Some(c) => format!("{{\"status\":\"published\",\"id\":{id},\"tokens\":{},\"pages\":{},\"notice\":{}}}\n",
                                                    c.tokens, c.pages, json_escape(&notice)),
                                 None => format!("{{\"status\":\"published\",\"id\":{id},\"notice\":{}}}\n", json_escape(&notice)),
                             })
                         }
-                        Err(e) => Err(e),
+                        Err(e) => Err(classify_bus_err(e)),
                     };
                     let _ = tx.send(body);
                 }
                 BusCmd::Release { id, tx } => {
                     let res = engine.release_peer(id)
-                        .map(|_| format!("{{\"status\":\"released\",\"id\":{id}}}\n"));
+                        .map(|_| format!("{{\"status\":\"released\",\"id\":{id}}}\n"))
+                        .map_err(classify_bus_err);
                     let _ = tx.send(res);
                 }
                 BusCmd::Demote { id, tx } => {
-                    use crate::kv_native::KvNative;
                     let res = engine.kv_demote(id)
                         .map(|_| format!("{{\"status\":\"demoted\",\"id\":{id},\"tier\":\"{}\"}}\n",
-                                         engine.kv_tier(id).map_or("unknown", |t| t.label())));
-                    let _ = tx.send(res.map_err(|e| e.to_string()));
+                                         engine.kv_tier(id).map_or("unknown", |t| t.label())))
+                        .map_err(|e| classify_bus_err(e.to_string()));
+                    let _ = tx.send(res);
                 }
                 BusCmd::Info { id, tx } => {
-                    let body = engine.shared_list().into_iter().find(|c| c.id == id)
+                    let body = engine.shared_info(id)
                         .map(|c| format!(
                             "{{\"id\":{},\"tier\":\"{}\",\"tokens\":{},\"pages\":{},\"refcount\":{},\"leases\":{},\"ttl\":{},\"kind\":\"{}\"}}\n",
                             c.id, c.tier.label(), c.tokens, c.pages, c.refcount, c.leases, c.ttl, c.kind.label()))
-                        .ok_or_else(|| format!("unknown context {id}"));
+                        .ok_or_else(|| CmdErr::not_found(format!("unknown context {id}")));
                     let _ = tx.send(body);
                 }
                 BusCmd::List { tx } => {
@@ -254,12 +285,14 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         }
         {
             let (lock, _) = &*shared;
-            lock.lock().unwrap().stats = engine.stats();
+            let mut g = lock.lock().unwrap();
+            g.stats = engine.stats();
+            g.bus_stats = engine.peer_stats();
         }
 
         // Cancel any requests whose HTTP client disconnected.
         let cancelled_ids: Vec<u64> = clients.iter()
-            .filter(|(_, (_, cf))| cf.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|(_, (_, cf))| cf.load(Ordering::Relaxed))
             .map(|(&id, _)| id)
             .collect();
         for id in cancelled_ids {
@@ -271,28 +304,38 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
         if engine.has_work() {
             let ev = engine.step();
             let had_finish = !ev.finished.is_empty();
-            for (id, tok) in ev.emitted {
-                if let Some((tx, cf)) = clients.get(&id) {
-                    if tx.send(ClientMsg::Token(tok)).is_err() {
-                        cf.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            for id in ev.finished {
-                if let Some(outcome) = engine.take_done(id) {
-                    let fail = engine.take_fail(id);
-                    if let Some((tx, _)) = clients.remove(&id) {
-                        let msg = match fail {
-                            Some(reason) => ClientMsg::Unavailable(reason),
-                            None => ClientMsg::Done(outcome),
-                        };
-                        let _ = tx.send(msg);
-                    }
-                }
-            }
+            dispatch_step_event(&mut engine, &mut clients, ev);
             if had_finish || engine.stats.decode_steps & 15 == 0 {
                 let (lock, _) = &*shared;
-                lock.lock().unwrap().stats = engine.stats();
+                let mut g = lock.lock().unwrap();
+                g.stats = engine.stats();
+                g.bus_stats = engine.peer_stats();
+            }
+        }
+    }
+}
+
+fn dispatch_step_event(
+    engine: &mut PagedBatchEngine<'_>,
+    clients: &mut BTreeMap<u64, (mpsc::Sender<ClientMsg>, Arc<AtomicBool>)>,
+    ev: super::super::StepEvent,
+) {
+    for (id, tok) in ev.emitted {
+        if let Some((tx, cf)) = clients.get(&id) {
+            if tx.send(ClientMsg::Token(tok)).is_err() {
+                cf.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    for id in ev.finished {
+        if let Some(outcome) = engine.take_done(id) {
+            let fail = engine.take_fail(id);
+            if let Some((tx, _)) = clients.remove(&id) {
+                let msg = match fail {
+                    Some(reason) => ClientMsg::Unavailable(reason),
+                    None => ClientMsg::Done(outcome),
+                };
+                let _ = tx.send(msg);
             }
         }
     }

@@ -642,6 +642,25 @@ impl<'a> PagedBatchEngine<'a> {
             }
             out
         };
+        let pm = shared_kv::Publish::parse(mode)
+            .ok_or_else(|| format!("unknown publish mode {mode}"))?;
+        let (need_swa, need_full) = crate::paged::seq_page_demand(t.len());
+        let (res_swa, res_full) = self.tracker.reserved_remaining(&self.active_demands());
+        loop {
+            let (fs, ff) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().ok_or_else(|| "publish_native needs paged K/V".to_string())?;
+                (p.free_pages(0), p.free_pages(1))
+            };
+            if fs >= res_swa + need_swa && ff >= res_full + need_full {
+                break;
+            }
+            if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
+                return Err(format!(
+                    "insufficient KV capacity for publish_context: needs {need_full} full + {need_swa} SWA pages"
+                ));
+            }
+        }
         let slot = self.free_slots.pop_front().ok_or_else(|| "no free stream slot for publish_context".to_string())?;
         self.eng.gpu.sync();
         self.eng.reset_stream(slot);
@@ -657,10 +676,6 @@ impl<'a> PagedBatchEngine<'a> {
             p0 += n;
         }
         self.eng.paged_finish_prefill_on(slot);
-        let pm = match shared_kv::Publish::parse(mode) {
-            Some(p) => p,
-            None => { self.eng.reset_stream(slot); self.free_slots.push_back(slot); return Err(format!("unknown publish mode {mode}")); }
-        };
         let res = self.chunk_cache.publish_native(self.eng, slot, t, &keys, 0, t.len(), sender, summary, ttl, pm, true);
         let id = match res {
             Ok(id) => id,
@@ -966,6 +981,7 @@ impl<'a> PagedBatchEngine<'a> {
     }
 
     pub fn peer_stats(&mut self) -> KvStats { self.chunk_cache.kv_stats() }
+    pub fn shared_info(&self, id: shared_kv::CtxId) -> Option<shared_kv::CtxInfo> { self.chunk_cache.info(id) }
     pub fn shared_list(&self) -> Vec<shared_kv::CtxInfo> { self.chunk_cache.list() }
     pub fn release_peer(&mut self, id: shared_kv::CtxId) -> Result<(), String> {
         self.chunk_cache.release(self.eng, id).map_err(|e| e.to_string())
@@ -4029,13 +4045,14 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         let prompt_swa = crate::paged::seq_page_demand(len).0;
         let need_full = d.full + final_full.saturating_sub(prompt_pages);
         let need_swa = d.swa + final_swa.saturating_sub(prompt_swa);
+        let (res_swa, res_full) = self.tracker.reserved_remaining(&self.active_demands());
         loop {
             let (fs, ff) = {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().ok_or_else(|| ApiError::Message("placement needs paged K/V".into()))?;
                 (p.free_pages(0), p.free_pages(1))
             };
-            if fs >= need_swa && ff >= need_full {
+            if fs >= res_swa + need_swa && ff >= res_full + need_full {
                 break;
             }
             if !self.chunk_cache.evict_one_lru(self.eng, &[]) {
@@ -4060,7 +4077,6 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         let mut mounted_tokens = 0usize;
         let mut mi = 0usize;
         let mut gi = 0usize;
-        let last_gap = resolved.gaps.len().saturating_sub(1);
         // the stream's oldest populated window row: a mount that replays less than its range
         // leaves one, and nothing after it may read below it
         let mut floor = 0usize;
@@ -4090,7 +4106,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
                 self.eng.set_tokens_on(slot, g.at, &g.tokens);
                 self.eng.ensure_batch(g.tokens.len().min(self.eng.chunk));
                 let end = g.at + g.tokens.len();
-                let want_logits = gi + 1 > last_gap && mi >= resolved.mounts.len();
+                let want_logits = gi == resolved.gaps.len() && mi >= resolved.mounts.len();
                 let mut p0 = g.at;
                 while p0 < end {
                     let n = (end - p0).min(self.eng.chunk);

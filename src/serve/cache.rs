@@ -1823,6 +1823,14 @@ impl ChunkCache {
         self.by_pages.get(&(full.to_vec(), kind)).and_then(|id| self.entries.get(id))
     }
 
+    pub fn info(&self, id: CtxId) -> Option<CtxInfo> {
+        self.entries.get(&id).map(|e| CtxInfo {
+            id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
+            pages: e.page_count(), refcount: e.refs, leases: e.leases, ttl: e.ttl, kind: e.kind,
+            tier: e.tier(),
+        })
+    }
+
     pub fn list(&self) -> Vec<CtxInfo> {
         self.entries.values().map(|e| CtxInfo {
             id: e.id, sender: e.sender.clone(), summary: e.summary.clone(), tokens: e.tokens.len(),
@@ -1835,7 +1843,7 @@ impl ChunkCache {
         // Kept as a snapshot; the cache counters remain the authoritative serving stats.
         KvStats {
             live: self.entries.len(),
-            live_pages: self.entries.values().map(|e| e.page_count() + e.swa().len()).sum(),
+            live_pages: self.entries.values().filter(|e| e.is_gpu()).map(|e| e.page_count() + e.swa().len()).sum(),
             attached_ctx: self.entries.values().filter(|e| e.refs > e.leases).count(),
             ..Default::default()
         }

@@ -23,6 +23,11 @@ use crate::tokenizer::Tokenizer;
 
 const MAX_BODY: usize = 32 << 20;
 
+enum BodyErr {
+    TooLarge,
+    Bad(&'static str),
+}
+
 pub(super) fn handle_http_conn(
     mut stream: TcpStream,
     shared: Arc<(Mutex<HttpShared>, Condvar)>,
@@ -60,9 +65,14 @@ pub(super) fn handle_http_conn(
         routes::Route::Post(route) => {
             let body = match read_body(&mut reader, content_len, is_chunked) {
                 Ok(b) => b,
-                Err(e) => {
+                Err(BodyErr::TooLarge) => {
+                    write_http_response(&mut stream, "413 Payload Too Large", "application/json",
+                                        "{\"error\":\"request body exceeds 32 MiB limit\"}\n");
+                    return;
+                }
+                Err(BodyErr::Bad(e)) => {
                     write_http_response(&mut stream, "400 Bad Request", "application/json",
-                                        &format!("{{\"error\":{}}}\n", json_escape(&e)));
+                                        &format!("{{\"error\":{}}}\n", json_escape(e)));
                     return;
                 }
             };
@@ -75,18 +85,20 @@ pub(super) fn handle_http_conn(
                     return;
                 }
             };
-            routes::post(&route, &mut stream, &shared, &tk, cfg, seed_bump, &json, path);
+            routes::post(&route, &mut stream, &shared, &tk, cfg, seed_bump, &json);
         }
         routes::Route::NotFound => write_http_response(&mut stream, "404 Not Found", "application/json", "{\"error\":\"not found\"}\n"),
     }
 }
 
-fn read_body<R: std::io::BufRead>(reader: &mut R, content_len: usize, is_chunked: bool) -> Result<Vec<u8>, String> {
+fn read_body<R: std::io::BufRead>(reader: &mut R, content_len: usize, is_chunked: bool) -> Result<Vec<u8>, BodyErr> {
     if is_chunked {
-        read_chunked_body(reader, MAX_BODY).map_err(|_| "bad chunked body".to_string())
+        read_chunked_body(reader, MAX_BODY).map_err(|_| BodyErr::Bad("bad chunked body"))
+    } else if content_len > MAX_BODY {
+        Err(BodyErr::TooLarge)
     } else {
-        let mut buf = vec![0u8; content_len.min(MAX_BODY)];
-        reader.read_exact(&mut buf).map_err(|_| "short body".to_string())?;
+        let mut buf = vec![0u8; content_len];
+        reader.read_exact(&mut buf).map_err(|_| BodyErr::Bad("short body"))?;
         Ok(buf)
     }
 }

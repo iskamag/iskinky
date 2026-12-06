@@ -1,12 +1,13 @@
 //! Shared HTTP state and scheduler command envelopes.
 
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc};
 use crate::engine::BatchSample;
+use crate::kv_native::Step;
 use crate::specdec::SpecCfg;
 use super::super::scheduler::ThinkingBudget;
 use super::super::{ServeReq, ServeStats, SeqOutcome};
-use super::parse::KvStep;
 
 #[derive(Clone)]
 pub struct ServeHttpCfg {
@@ -29,6 +30,25 @@ pub struct ServeHttpCfg {
     pub vision: Option<Arc<crate::vision::VisionEncoder>>,
 }
 
+/// Typed command error carrying the HTTP status line so each route reports the exact failure class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmdErr {
+    pub status: &'static str,
+    pub message: String,
+}
+
+impl CmdErr {
+    pub fn bad(message: impl Into<String>) -> Self {
+        Self { status: "400 Bad Request", message: message.into() }
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self { status: "404 Not Found", message: message.into() }
+    }
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self { status: "503 Service Unavailable", message: message.into() }
+    }
+}
+
 pub enum ClientMsg {
     Token(u32),
     Done(SeqOutcome),
@@ -43,7 +63,7 @@ pub struct IncomingReq {
     pub(super) thinking_budget: Option<ThinkingBudget>,
     pub(super) embd_overrides: Vec<(usize, Vec<f32>)>,
     pub(super) tx: mpsc::Sender<ClientMsg>,
-    pub(super) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) cancel_flag: Arc<AtomicBool>,
 }
 
 pub enum BusCmd {
@@ -55,21 +75,22 @@ pub enum BusCmd {
         summary: String,
         ttl: u64,
         mode: String,
-        tx: mpsc::Sender<Result<String, String>>,
+        tx: mpsc::Sender<Result<String, CmdErr>>,
     },
-    Release { id: u64, tx: mpsc::Sender<Result<String, String>> },
-    Demote { id: u64, tx: mpsc::Sender<Result<String, String>> },
-    Info { id: u64, tx: mpsc::Sender<Result<String, String>> },
-    List { tx: mpsc::Sender<Result<String, String>> },
+    Release { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
+    Demote { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
+    Info { id: u64, tx: mpsc::Sender<Result<String, CmdErr>> },
+    List { tx: mpsc::Sender<Result<String, CmdErr>> },
 }
 
 pub enum KvCmd {
     Serve {
-        steps: Vec<KvStep>,
+        steps: Vec<Step>,
         max_new: usize,
         seed: u64,
         sample: BatchSample,
         tx: mpsc::Sender<ClientMsg>,
+        cancel_flag: Arc<AtomicBool>,
     },
 }
 
@@ -78,7 +99,7 @@ pub enum IkvCmd {
         path: String,
         start_tok: Option<usize>,
         end_tok: Option<usize>,
-        tx: mpsc::Sender<Result<String, String>>,
+        tx: mpsc::Sender<Result<String, CmdErr>>,
     },
     Pack {
         text: String,
@@ -86,7 +107,7 @@ pub enum IkvCmd {
         bos_sink: usize,
         out_path: String,
         mount: bool,
-        tx: mpsc::Sender<Result<String, String>>,
+        tx: mpsc::Sender<Result<String, CmdErr>>,
     },
 }
 
