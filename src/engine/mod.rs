@@ -469,7 +469,7 @@ pub const KERNELS: &[&str] = &[
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
     "k_loopkv_bak_packed", "k_loopkv_bak_kv4_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
-    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b", "k_kv_fakequant_paged",
+    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b", "k_kv_fakequant_paged", "k_kv_fakequant_kivi_page",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
     "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
@@ -2075,12 +2075,45 @@ impl Engine {
             let p = pg.as_ref().unwrap();
             if swa { p.seqs[seq].swa.wrap } else { p.seqs[seq].full.wrap }
         };
-        let fa = FakeQuantArgs {
-            n_pages, slot: slot_i, pt_wrap: wrap, pos0: pos0 as u32,
-            k_bits: kb as u32, v_bits: vb as u32, pad0: 0, pad1: 0,
-        };
+        let kb_lo = kb & 0x3F;
+        let vb_lo = vb & 0x3F;
+        let k_tok = if kb_lo > 0 && kb_lo < 10 { kb_lo as u32 } else { 0 };
+        let v_tok = if vb_lo > 0 && vb_lo < 10 { vb_lo as u32 } else { 0 };
+        let k_kivi = if kb_lo >= 10 { kb as u32 } else { 0 };
+        let v_kivi = if vb_lo >= 10 { vb as u32 } else { 0 };
         self.bind_paged(e, seq, swa, parity);
-        self.go(e, C_KVPREP, "k_kv_fakequant_paged", &fa, (ntok, NKV, 2), 128);
+        if k_tok != 0 || v_tok != 0 {
+            let fa = FakeQuantArgs {
+                n_pages, slot: slot_i, pt_wrap: wrap, pos0: pos0 as u32,
+                k_bits: k_tok, v_bits: v_tok, pad0: 0, pad1: 0,
+            };
+            self.go(e, C_KVPREP, "k_kv_fakequant_paged", &fa, (ntok, NKV, 2), 128);
+        }
+        if k_kivi != 0 || v_kivi != 0 {
+            let pg0 = pos0 / crate::paged::KV_BLK;
+            let pg1 = (pos0 + ntok) / crate::paged::KV_BLK;
+            if pg1 > pg0 {
+                let fa = FakeQuantArgs {
+                    n_pages, slot: slot_i, pt_wrap: wrap, pos0: pg0 as u32,
+                    k_bits: k_kivi, v_bits: v_kivi, pad0: 0, pad1: 0,
+                };
+                self.go(e, C_KVPREP, "k_kv_fakequant_kivi_page", &fa, (pg1 - pg0, NKV, 2), 128);
+            }
+            // Active partial tail page: quantize newly written unsealed rows to kv8 unless bit 6 (0x40) requests fp16 tail
+            let tail0 = pos0.max(pg1 * crate::paged::KV_BLK);
+            let tail_n = (pos0 + ntok).saturating_sub(tail0);
+            if tail_n > 0 {
+                let kt8 = if k_kivi != 0 && (kb & 0x40) == 0 { 8u32 } else { 0 };
+                let vt8 = if v_kivi != 0 && (vb & 0x40) == 0 { 8u32 } else { 0 };
+                if kt8 != 0 || vt8 != 0 {
+                    let fa = FakeQuantArgs {
+                        n_pages, slot: slot_i, pt_wrap: wrap, pos0: tail0 as u32,
+                        k_bits: kt8, v_bits: vt8, pad0: 0, pad1: 0,
+                    };
+                    self.go(e, C_KVPREP, "k_kv_fakequant_paged", &fa, (tail_n, NKV, 2), 128);
+                }
+            }
+        }
         e.unbind(8);
     }
 

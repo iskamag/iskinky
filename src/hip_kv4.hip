@@ -1177,4 +1177,156 @@ extern "C" __global__ void k_kv_fakequant_paged(
 #endif
 }
 
+__device__ __forceinline__ float kivi_q_fp8(float x, int e_bits, int m_bits, int bias) {
+    const float sgn = (x < 0.0f) ? -1.0f : 1.0f;
+    const float ax = fabsf(x);
+    const int emax = (1 << e_bits) - 1;
+    const int min_exp = 1 - bias;
+    const int max_exp = emax - bias;
+    const float min_norm = ldexpf(1.0f, min_exp);
+    if (ax < min_norm) {
+        const float sub_step = ldexpf(1.0f, min_exp - m_bits);
+        return sgn * rintf(ax / sub_step) * sub_step;
+    }
+    int e = (int) floorf(log2f(ax + 1e-30f));
+    if (e < min_exp) e = min_exp;
+    if (e > max_exp) e = max_exp;
+    const float step = ldexpf(1.0f, e - m_bits);
+    float q = rintf(ax / step) * step;
+    const float max_val = (2.0f - ldexpf(1.0f, -m_bits)) * ldexpf(1.0f, max_exp);
+    if (q > max_val) q = max_val;
+    return sgn * q;
+}
+
+// Page-channel LS-KIVI fake-quantization for `inkling kv-atlas` (`INK_ATLAS_MODE=kivi`).
+// Grid = (n_sealed_pages, NKV, 2), block = 128 (1 thread = 1 channel d across all 32 tokens of the page).
+// `a.pos0` holds the first sealed logical page index `pg0`.
+// Mode codes (low 6 bits = code & 0x3F; bit 6 = fp16 tail; bit 7 = self-contained fp8 metadata):
+//   12: 4-lvl (2.0b, 40B/row)   15: 5-lvl (2.5b, 48B/row)  13: 8-lvl (3.0b, 56B/row)
+//   21: 11-lvl (3.5b, 64B/row)  14: 16-lvl (4.0b, 72B/row) 22: 22-lvl (4.5b, 80B/row)
+//   25: 32-lvl (5.0b, 88B/row)  34: WF 64x4b+64x3b (64B)   36: raw KIVI-4b fp16-meta (80B)
+extern "C" __global__ void k_kv_fakequant_kivi_page(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+#ifndef KV8
+    const FakeQuantArgs & a = *(const FakeQuantArgs *) __b5;
+    const uint is_v = blockIdx.z;
+    const uint raw_code = is_v ? a.v_bits : a.k_bits;
+    const uint code = raw_code & 0x3Fu;
+    if (code < 10u) return;
+    const bool use_fp8_self = (raw_code & 0x80u) != 0u;
+    const uint pg = a.pos0 + blockIdx.x;
+    const uint g = blockIdx.y;
+    const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    const uint * pt = (const uint *) __b8;
+    const uint pid = pt[pg_index(pg, a.pt_wrap)];
+    kv_t * KV = (kv_t *) __b3;
+    const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) tid;
+
+    float x[KV_PAGE];
+    float mn = 1e30f, mx = -1e30f, xsum = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < KV_PAGE; t++) {
+        const float v = (float) KV[base + (ulong) t * HD];
+        x[t] = v;
+        mn = fminf(mn, v);
+        mx = fmaxf(mx, v);
+        xsum += v;
+    }
+
+    __shared__ float sh_rng[HD];
+    __shared__ float r4[4], r4b[4];
+    const float raw_rng = mx - mn;
+
+    int lv = 15;
+    float alpha = 0.95f;
+    int ls_iters = 1;
+    bool fp16_meta = false;
+
+    if (code == 34u) {
+        // Per-page channel water-fill: top 64 channels by range get 4b (16-lvl), bottom 64 get 3b (8-lvl)
+        sh_rng[tid] = raw_rng;
+        threadgroup_barrier(0);
+        uint rank = 0;
+        for (uint j = 0; j < HD; j++) {
+            const float rj = sh_rng[j];
+            if (rj > raw_rng || (rj == raw_rng && j < tid)) rank++;
+        }
+        threadgroup_barrier(0);
+        if (rank < 64u) { lv = 15; alpha = 0.95f; ls_iters = 1; }
+        else            { lv = 7;  alpha = 0.85f; ls_iters = 2; }
+    } else if (code == 12u) { lv = 3;  alpha = 0.75f; ls_iters = 2; }
+    else if (code == 15u)   { lv = 4;  alpha = 0.80f; ls_iters = 2; }
+    else if (code == 13u)   { lv = 7;  alpha = 0.85f; ls_iters = 2; }
+    else if (code == 21u)   { lv = 10; alpha = 0.90f; ls_iters = 2; }
+    else if (code == 14u)   { lv = 15; alpha = 0.95f; ls_iters = 1; }
+    else if (code == 22u)   { lv = 21; alpha = 0.97f; ls_iters = 1; }
+    else if (code == 25u)   { lv = 31; alpha = 0.98f; ls_iters = 1; }
+    else if (code == 36u)   { lv = 15; alpha = 1.00f; ls_iters = 0; fp16_meta = true; }
+    else return;
+
+    const float flv = (float) lv;
+    const float xm = xsum * (1.0f / (float) KV_PAGE);
+    const float mid = 0.5f * (mn + mx);
+    const float half = 0.5f * raw_rng * alpha + 1e-12f;
+    float z = mid - half;
+    float s = (2.0f * half) / flv;
+
+    for (int it = 0; it < ls_iters; it++) {
+        float qsum = 0.0f;
+        float qs[KV_PAGE];
+        const float inv_s = 1.0f / fmaxf(s, 1e-8f);
+        #pragma unroll
+        for (int t = 0; t < KV_PAGE; t++) {
+            const float q = clamp(rintf((x[t] - z) * inv_s), 0.0f, flv);
+            qs[t] = q;
+            qsum += q;
+        }
+        const float qm = qsum * (1.0f / (float) KV_PAGE);
+        float q2 = 0.0f, qx = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < KV_PAGE; t++) {
+            const float qd = qs[t] - qm;
+            q2 += qd * qd;
+            qx += qd * (x[t] - xm);
+        }
+        if (q2 > 1e-8f) {
+            const float s_new = fmaxf(qx / q2, 1e-8f);
+            z = xm - s_new * qm;
+            s = s_new;
+        }
+    }
+
+    const float rng = s * flv;
+    float z_q = z, rng_q = rng;
+    if (fp16_meta) {
+        z_q = (float) (h16) z;
+        rng_q = (float) (h16) rng;
+    } else if (use_fp8_self) {
+        z_q = kivi_q_fp8(z, 3, 4, 4);
+        rng_q = kivi_q_fp8(fmaxf(rng, 0.0f), 4, 4, 10);
+    } else {
+        // comp8: int8 z + uint8 rng with 1 fp16 master scale each across the 128 channels
+        const float zm_w = simd_max(fabsf(z));
+        const float rm_w = simd_max(rng);
+        if (lane == 0) { r4[sg] = zm_w; r4b[sg] = rm_w; }
+        threadgroup_barrier(0);
+        const float zm = (float) (h16) (fmaxf(fmaxf(r4[0], r4[1]), fmaxf(r4[2], r4[3])) + 1e-12f);
+        const float rm = (float) (h16) (fmaxf(fmaxf(r4b[0], r4b[1]), fmaxf(r4b[2], r4b[3])) + 1e-12f);
+        threadgroup_barrier(0);
+        z_q = (zm > 0.0f) ? (clamp(rintf(z / zm * 127.0f), -127.0f, 127.0f) * (zm / 127.0f)) : 0.0f;
+        rng_q = (rm > 0.0f) ? (clamp(rintf(rng / rm * 255.0f), 1.0f, 255.0f) * (rm / 255.0f)) : 0.0f;
+    }
+
+    const float s_q = fmaxf(rng_q / flv, 1e-8f);
+    const float inv_sq = 1.0f / s_q;
+    #pragma unroll
+    for (int t = 0; t < KV_PAGE; t++) {
+        const float qf = clamp(rintf((x[t] - z_q) * inv_sq), 0.0f, flv);
+        KV[base + (ulong) t * HD] = (h16) (z_q + qf * s_q);
+    }
+#endif
+}
+
 #endif
