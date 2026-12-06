@@ -42,7 +42,7 @@ options:
   --port N          HTTP port for serve-paged (default 8090)
   -p, --prompt TEXT prompt text (run/bench/batch-paged)  -f FILE  read the prompt from a file
   --prompts FILE    file with one prompt per line (batch-paged independent mode)
-  -b, --batch N     max concurrent streams for batch-paged/serve-paged (1..=4, default 4)
+  -b, --batch N     max concurrent streams for batch-paged/serve-paged (1..=64, default 4)
   --independent     disable prefix sharing across streams (batch-paged/serve-paged)
   -n N              max new tokens (default 2048, bench 128)
   -c, --ctx N       context length (default 16384)
@@ -2847,8 +2847,8 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
 
 fn paged_batch_size(o: &Opts) -> usize {
     let raw = o.batch.split(',').next().unwrap_or("4").parse::<usize>().unwrap_or(4);
-    let clamped = raw.clamp(1, engine::MVB_MAX_NT);
-    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MVB_MAX_NT {
+    let clamped = raw.clamp(1, engine::MAX_BATCH);
+    if std::env::args().any(|a| a == "-b" || a == "--batch") && raw > engine::MAX_BATCH {
         eprintln!("[inkling] batch-paged/serve-paged: clamping -b {raw} to max_batch={clamped}");
     }
     clamped

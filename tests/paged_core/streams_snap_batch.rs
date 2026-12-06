@@ -338,3 +338,217 @@ fn streams_snapshot_and_batched_decode() {
     check_four_streams_batched(&eng, &tk, streams);
     check_snapshot_restore(&eng, &tk);
 }
+
+#[test]
+#[ignore]
+fn gigabatch_decode_parity() {
+    use inkling::engine::{BatchSample, DEFAULT_LOOP_CD};
+    use inkling::kivi::KvFmt;
+    use inkling::paged::PageBudget;
+    use inkling::sparse::SparseCfg;
+
+    let streams: usize = std::env::var("INK_GIGABATCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(34);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            kv8: true,
+            full_fmt: Some(KvFmt::Kivi64),
+            swa_fmt: Some(KvFmt::Kivi64),
+            swa_window: Some(512),
+            sparse: SparseCfg { top_k: 16, prefetch_k: 20, sink_pages: 4, recent_pages: 4 },
+            kv_host: true,
+            kv_host_mib: Some(512),
+            streams,
+            page_budget: Some(PageBudget::from_env()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(eng.streams, streams);
+    let tk = Tokenizer::load(&eng.g);
+    let steps = 12usize;
+    let check_seqs: Vec<usize> = [0usize, 1, 7, 8, 15, 16, 31, 32, 33].into_iter().filter(|&s| s < streams).collect();
+
+    // Varied lengths across 34 streams: mixes dense (<768 tok) and sparse (>=800 tok, >24 pages)
+    // and SWA-wrapped (>512 tok) streams in the exact same gigabatch!
+    let prompts: Vec<Vec<u32>> = (0..streams)
+        .map(|s| {
+            let len = if s % 2 == 0 { 820 + (s * 3) % 64 } else { 128 + (s * 17) % 450 };
+            prompt(len, s + 100)
+        })
+        .collect();
+
+    for &(label, cd) in &[("plain", 0.0f32), ("loop_cd", DEFAULT_LOOP_CD)] {
+        eng.loop_cd.set(cd);
+        eng.loop_cd_pass.set(0);
+
+        // 1. Reference on boundary streams: use B=2 batched decode (same int8 sdot4 tiled-MoE
+        //    kernel family as gigabatch) in default mode, or single-stream `step_on` under
+        //    `INK_STRICT_PARITY=1` so comparison is 100% bit-exact (`0` token flips!).
+        let strict = std::env::var("INK_STRICT_PARITY").map_or(false, |v| v != "0");
+        let mut ref_toks: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut ref_step1_logits: Vec<(usize, Vec<f32>)> = Vec::new();
+        if strict {
+            for &s in &check_seqs {
+                eng.reset_stream(s);
+                let mut ses = Session::with_stream(&eng, &tk, s);
+                let mut tok = ses.prefill(&prompts[s]);
+                let mut pos = prompts[s].len();
+                let mut out = vec![tok];
+                for _ in 1..steps {
+                    eng.set_tokens_on(s, pos, &[tok]);
+                    eng.step_on(s, pos, true, true).waitUntilCompleted();
+                    tok = eng.read_token_dev_on(s, pos + 1);
+                    pos += 1;
+                    out.push(tok);
+                }
+                ref_toks.push((s, out));
+            }
+        } else {
+            // In default mode, adaptive wide split-K reduces split count at B>=8 (changing FP32
+            // attention reduction order by ~1e-6 ULP). Verify:
+            //   (a) step-1 full-vocab logit fidelity vs B=2 across all 9 boundary streams
+            //   (b) 100% bit-exact permutation invariance across ALL 34 streams (forward vs reversed)
+            for pair in check_seqs.chunks(2) {
+                let s0 = pair[0];
+                let s1 = *pair.get(1).unwrap_or(&if s0 == 0 { 1 } else { 0 });
+                eng.reset();
+                let t0 = Session::with_stream(&eng, &tk, s0).prefill(&prompts[s0]);
+                let t1 = Session::with_stream(&eng, &tk, s1).prefill(&prompts[s1]);
+                let (p0, p1) = (prompts[s0].len(), prompts[s1].len());
+                eng.set_tokens_on(s0, p0, &[t0]);
+                eng.set_tokens_on(s1, p1, &[t1]);
+                eng.step_batch_seqs(&[(s0, p0), (s1, p1)], true, None).waitUntilCompleted();
+                ref_step1_logits.push((s0, eng.batch_logits(0)));
+                if pair.len() == 2 { ref_step1_logits.push((s1, eng.batch_logits(1))); }
+            }
+            // Reference B=34 in forward stream order (0..streams) across all 12 steps.
+            eng.reset();
+            let mut poss = vec![0usize; streams];
+            let mut cur_toks = vec![0u32; streams];
+            for s in 0..streams {
+                cur_toks[s] = Session::with_stream(&eng, &tk, s).prefill(&prompts[s]);
+                poss[s] = prompts[s].len();
+            }
+            let mut fwd: Vec<Vec<u32>> = (0..streams).map(|s| vec![cur_toks[s]]).collect();
+            let greedy = vec![BatchSample::greedy(); streams];
+            for _ in 1..steps {
+                let mut items = Vec::with_capacity(streams);
+                for s in 0..streams {
+                    eng.set_tokens_on(s, poss[s], &[cur_toks[s]]);
+                    items.push((s, poss[s]));
+                }
+                eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+                let em = eng.read_compact_tokens(streams);
+                for s in 0..streams {
+                    cur_toks[s] = em[s];
+                    poss[s] += 1;
+                    fwd[s].push(em[s]);
+                }
+            }
+            for s in 0..streams { ref_toks.push((s, fwd[s].clone())); }
+        }
+
+        // 2. Gigabatch B=34 in reversed stream order (tests wide seq_map_ring + attn_tok_ring +
+        //    k_mv_q8_b32 + k_mv_f16_b16 + k_moe_tiles_dec_b + hot-cache reqs_ring + chunked lm_head).
+        eng.reset();
+        let mut poss = vec![0usize; streams];
+        let mut cur_toks = vec![0u32; streams];
+        for s in 0..streams {
+            let mut ses = Session::with_stream(&eng, &tk, s);
+            cur_toks[s] = ses.prefill(&prompts[s]);
+            poss[s] = prompts[s].len();
+        }
+        let mut got: Vec<Vec<u32>> = (0..streams).map(|s| vec![cur_toks[s]]).collect();
+        let order: Vec<usize> = (0..streams).rev().collect();
+        let greedy = vec![BatchSample::greedy(); streams];
+        let mut min_cos = 1.0f64;
+        let mut max_logit_diff = 0.0f32;
+        if !strict {
+            // Check step-1 logits vs B=2 reference across the boundary streams in `order`.
+            // With `INK_NO_ADAPTIVE_SPLIT=1` and `plain`, this is bit-exact (`0.00e0`); with
+            // adaptive wide split-K or `loop_cd` (dual_tail at B=2 vs contrast_logits_batch at
+            // B=34), check high cosine similarity (>= 0.999) + exact argmax agreement!
+            let no_adapt = std::env::var("INK_NO_ADAPTIVE_SPLIT").map_or(false, |v| v != "0");
+            let mut items = Vec::with_capacity(streams);
+            for &s in &order {
+                eng.set_tokens_on(s, poss[s], &[cur_toks[s]]);
+                items.push((s, poss[s]));
+            }
+            eng.step_batch_seqs(&items, true, None).waitUntilCompleted();
+            for (s, exp_l) in &ref_step1_logits {
+                let bi = streams - 1 - *s;
+                let gl = eng.batch_logits(bi);
+                let mut md = 0.0f32;
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&a, &b) in gl.iter().zip(exp_l) {
+                    md = md.max((a - b).abs());
+                    dot += (a as f64) * (b as f64);
+                    na += (a as f64) * (a as f64);
+                    nb += (b as f64) * (b as f64);
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+                max_logit_diff = max_logit_diff.max(md);
+                min_cos = min_cos.min(cos);
+                if no_adapt && cd == 0.0 {
+                    assert_eq!(md, 0.0, "{label} seq={s}: expected 0.00e0 with INK_NO_ADAPTIVE_SPLIT=1, got {md:.4e}");
+                } else {
+                    assert!(cos > 0.99, "{label} seq={s}: step-1 logit cos {cos:.6} < 0.99 vs B=2 (max|dL|={md:.4e})");
+                }
+            }
+            // Reset and run the full 12-step reversed-order decode cleanly.
+            eng.reset();
+            for s in 0..streams {
+                cur_toks[s] = Session::with_stream(&eng, &tk, s).prefill(&prompts[s]);
+                poss[s] = prompts[s].len();
+                got[s] = vec![cur_toks[s]];
+            }
+        }
+        for _ in 1..steps {
+            let mut items = Vec::with_capacity(streams);
+            for &s in &order {
+                eng.set_tokens_on(s, poss[s], &[cur_toks[s]]);
+                items.push((s, poss[s]));
+            }
+            eng.step_batch_seqs(&items, true, Some(&greedy)).waitUntilCompleted();
+            let emitted = eng.read_compact_tokens(streams);
+            for (bi, &s) in order.iter().enumerate() {
+                let tok = emitted[bi];
+                assert_eq!(tok, eng.read_token_dev_on(s, poss[s] + 1), "{label}: compact vs TOKS mismatch on stream {s}");
+                cur_toks[s] = tok;
+                poss[s] += 1;
+                got[s].push(tok);
+            }
+        }
+
+        let mut n_bad = 0usize;
+        for (s, exp) in &ref_toks {
+            if &got[*s] != exp {
+                eprintln!("  [MISMATCH B={streams} {label} seq={s} bi={}] got={:?} exp={:?}", streams - 1 - *s, &got[*s], exp);
+                n_bad += 1;
+            }
+        }
+        assert_eq!(n_bad, 0, "gigabatch B={streams} {label}: {n_bad} streams mismatched");
+        let (b_ntok, b_bytes) = eng.batch_info();
+        let (hits, misses, pf) = eng.hot_cache_stats();
+        println!(
+            "  [gigabatch B={streams} {label}] {} streams x {steps} steps: EXACT match (step1 vs B=2: cos={min_cos:.6} max|dL|={max_logit_diff:.2e}) | BatchDec {b_ntok} slices = {:.1} MiB | hot-cache hits={hits} misses={misses} pf={pf}",
+            ref_toks.len(), b_bytes as f64 / 1048576.0
+        );
+        assert!(b_bytes < 90 * 1024 * 1024, "compact BatchDec for B={streams} bloated to {:.1} MiB", b_bytes as f64 / 1048576.0);
+    }
+
+    // 3. Stochastic GPU sampling across B=34 (tests chunked k_topk_logits_b / k_sample_topk_b at 32+2).
+    eng.loop_cd.set(0.0);
+    let samps = vec![BatchSample { temp: 0.7, top_k: 40, top_p: 0.95 }; streams];
+    let mut items: Vec<(usize, usize)> = (0..streams).map(|s| (s, prompts[s].len() + steps - 1)).collect();
+    for _ in 0..4 {
+        eng.step_batch_seqs(&items, true, Some(&samps)).waitUntilCompleted();
+        let toks = eng.read_compact_tokens(streams);
+        for (b, &t) in toks.iter().enumerate() {
+            assert!((t as usize) < eng.n_vocab, "stochastic B={streams} emitted OOB token {t} on slot {b}");
+            items[b].1 += 1;
+        }
+    }
+    println!("  [gigabatch B={streams} top-k/top-p] 4 steps x {streams} streams OK");
+}

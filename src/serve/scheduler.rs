@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::shared_kv::{self, Aperture, KvStats, Mount};
 use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
-use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MVB_MAX_NT};
+use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MAX_BATCH};
 use crate::ikv::{IkvCartridge, IkvHeader};
 use crate::metal::CmdBuf;
 use crate::paged::{INVALID, KV_BLK};
@@ -316,12 +316,12 @@ impl<'a> Drop for PagedBatchEngine<'a> {
 
 impl<'a> PagedBatchEngine<'a> {
     /// Create a new multi-stream scheduler on a paged `Engine`.
-    /// `max_batch` is clamped to `1..=eng.streams.min(MVB_MAX_NT)`.
+    /// `max_batch` is clamped to `1..=eng.streams.min(MAX_BATCH)`.
     pub fn new(eng: &'a Engine, max_batch: usize) -> PagedBatchEngine<'a> {
         assert!(eng.paged_decode(), "PagedBatchEngine requires a paged Engine (LoadOpts.page_budget or INK_PAGED_KV=1)");
         assert!(!eng.tier_on(), "PagedBatchEngine cannot combine with the single-stream disk tier");
         eng.assert_nope("PagedBatchEngine");
-        let mb = max_batch.clamp(1, eng.streams.min(MVB_MAX_NT));
+        let mb = max_batch.clamp(1, eng.streams.min(MAX_BATCH));
         let (swa_cap, full_cap) = {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().unwrap();

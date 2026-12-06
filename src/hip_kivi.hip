@@ -1293,7 +1293,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_b_launch(void * __b1, void * _
     const KiviAttnBArgs & kb = *(const KiviAttnBArgs *) __b5;
     const PagedAttnBArgs & B = kb.ba;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (LISTED) { if (blockIdx.x >= T.nsplit - T.sp0) return; }
     else        { if (blockIdx.x >= T.nsplit) return; }
     const uint par = T.par & 1u;
@@ -1307,9 +1307,9 @@ __device__ __forceinline__ void k_attn_paged_kivi_b_launch(void * __b1, void * _
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
     const uint tail_pos0 = kb.pad0 ? (kb.pad0 - 1u) : (T.pos & ~31u);
     k_attn_paged_kivi_core<LISTED, HAS_LOCAL>(
-        (const uchar *) __b1, (float *) __b2 + T.slice * B.tstride, (uchar *) __b3,
-        ptab + B.pt_base + seq * B.pt_stride, LISTED ? (const uint *) __b10 : nullptr,
-        HAS_LOCAL ? (const uchar *) __b6 : nullptr, (float *) __b4 + seq * B.cs_stride,
+        (const uchar *) __b1, (float *) __b2 + (ulong) T.slice * B.tstride, (uchar *) __b3,
+        ptab + B.pt_base + (ulong) seq * B.pt_stride, LISTED ? (const uint *) __b10 : nullptr,
+        HAS_LOCAL ? (const uchar *) __b6 : nullptr, (float *) __b4 + (ulong) seq * B.cs_stride,
         pa, LISTED ? T.sel_off : 0u, kb.n_slots, seq, tail_pos0, kb.kivi_bits, (atomic_uint *) __b7,
         mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }

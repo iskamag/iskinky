@@ -304,7 +304,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
 struct ArgmaxBatchArgs {
     uint logits_off, n, part_off, nparts;
     uint tstride, ntok, compact_off, pad;
-    uint out_idx[8];
+    uint out_idx[64];
 };
 
 // Stage 1: grid (nparts, ntok, 1), block 1024 (32 waves). Exact same reduction & tie-break as k_argmax1.
@@ -378,7 +378,7 @@ __device__ __forceinline__ uint f32_to_ord(float x) {
 struct TopkLogitsBArgs {
     uint logits_off, n, topk_off, tstride;
     uint ntok, pad0, pad1, pad2;
-    uint top_k[8];
+    uint top_k[64];
 };
 
 // Exact top-K selection over n_vocab fp32 logits per stream using 4-pass radix histogram (exact
@@ -496,7 +496,7 @@ struct SampleBatchArgs {
     uint topk_off, tstride, ntok, compact_off;
     float softcap;
     uint pad0, pad1, pad2;
-    SampleStream s[8];
+    SampleStream s[32];
 };
 
 // Per-stream top-k/top-p sampling (or greedy when temp <= 0) matching src/sampler.rs SplitMix64.

@@ -986,7 +986,7 @@ impl Engine {
 
     /// Read `n` emitted tokens from the compact trailing slice of `toks` in one small D2H transfer.
     pub fn read_compact_tokens(&self, n: usize) -> Vec<u32> {
-        assert!(n <= 16);
+        assert!(n <= MAX_BATCH.max(self.streams));
         let off = self.compact_tok_off();
         let raw = self.toks.read_range::<i32>(off * 4, n);
         raw.into_iter().map(|v| v as u32).collect()
@@ -2199,7 +2199,7 @@ impl Engine {
     }
 
     /// Zero-sync GPU hot-page cache plan + active-miss Host->VRAM fill + async dual-topK prefetch
-    /// on the non-blocking `pf_stream` for full-attention slot `slot_i` across `reqs` (`1..=8` streams).
+    /// on the non-blocking `pf_stream` for full-attention slot `slot_i` across `reqs` (`1..=MAX_BATCH` streams).
     pub(super) fn hot_cache_sync_and_prefetch(&self, slot_i: usize, reqs: &[HotReq]) {
         if reqs.is_empty() { return; }
         {
@@ -2213,30 +2213,40 @@ impl Engine {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("hot_cache without paged pool");
         let (pt_base, pt_stride) = p.pt_stripe(1);
-        let max_act_miss = reqs.iter().map(|r| r.n_sel).sum::<usize>().min(hc.cap_pages).min(256);
+        let max_act_miss = reqs.iter().map(|r| r.n_sel).sum::<usize>().min(hc.cap_pages).min(1024);
         let pf_extra = st.cfg.prefetch_k.saturating_sub(st.cfg.top_k);
         let has_pf = pf_extra > 0;
-        let max_pf_miss = if has_pf { (reqs.len() * pf_extra).min(hc.cap_pages).min(128) } else { 0 };
+        let max_pf_miss = if has_pf { (reqs.len() * pf_extra).min(hc.cap_pages).min(512) } else { 0 };
 
-        let mut pa = HotPlanArgs {
+        let n_reqs = reqs.len();
+        let ring_cap = hc.reqs_ring.length() / std::mem::size_of::<HotPlanReq>();
+        assert!(n_reqs <= ring_cap, "hot_cache reqs {n_reqs} > ring cap {ring_cap}");
+        let mut cur = hc.reqs_cur.get();
+        if cur + n_reqs > ring_cap { cur = 0; }
+        hc.reqs_cur.set(cur + n_reqs);
+        let packed: Vec<HotPlanReq> = reqs.iter().map(|r| HotPlanReq {
+            seq: r.seq as u32,
+            sel_off: r.sel_off,
+            n_sel: r.n_sel as u32,
+            sealed_lim: r.sealed_lim as u32,
+            pf_off: r.pf_off,
+            par: r.par as u32,
+        }).collect();
+        let byte_off = cur * std::mem::size_of::<HotPlanReq>();
+        hc.reqs_ring.write_range(byte_off, &packed);
+        let reqs_ptr = (hc.reqs_ring.dev_ptr() as u64) + (byte_off as u64);
+
+        let pa = HotPlanArgs {
             slot: slot_i as u32,
-            n_reqs: reqs.len() as u32,
+            n_reqs: n_reqs as u32,
             max_act_miss: max_act_miss as u32,
             max_pf_miss: max_pf_miss as u32,
             pt_base,
             pt_stride,
             has_pf: has_pf as u32,
             pad0: 0,
-            ..Default::default()
+            reqs_ptr,
         };
-        for (i, r) in reqs.iter().enumerate() {
-            pa.seq[i] = r.seq as u32;
-            pa.sel_off[i] = r.sel_off;
-            pa.n_sel[i] = r.n_sel as u32;
-            pa.sealed_lim[i] = r.sealed_lim as u32;
-            pa.pf_off[i] = r.pf_off;
-            pa.par[i] = r.par as u32;
-        }
 
         let sub = self.gpu.sub_enc();
         // Wait for any previous step's async prefetch on this slot before reading/mutating its metadata.

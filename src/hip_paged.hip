@@ -614,7 +614,12 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
 // `slice` is the token's arena slice: a dispatch packs the readers of one page-set kind, so the grid's
 // z index is not the slice. `sel_off` is the token's page offset in the bound list (slot 10, listed).
 struct AttnTok { uint pos, nkeys, first_pos, kps, nsplit, sp0; float tau; uint par; uint sel_off, slice; };
-struct PagedAttnBArgs { PagedAttnArgs pa; uint ntok, tstride, cs_stride, pt_base, pt_stride; AttnTok tok[8]; };
+struct PagedAttnBArgs { PagedAttnArgs pa; uint ntok, tstride, cs_stride, pt_base, pt_stride; AttnTok tok[8]; uint tok_ptr_lo, tok_ptr_hi; };
+
+__device__ __forceinline__ const AttnTok & paged_attn_tok(const PagedAttnBArgs & B, uint tok) {
+    const ulong p = ((ulong) B.tok_ptr_hi << 32) | (ulong) B.tok_ptr_lo;
+    return p ? ((const AttnTok *) p)[tok] : B.tok[tok];
+}
 
 extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     const uchar * PB = (const uchar *) __b1;
@@ -624,7 +629,7 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -634,7 +639,7 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride, nullptr, 0, CS + seq * B.cs_stride,
+    k_attn_paged_d_impl<false>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr, 0, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -649,7 +654,7 @@ extern "C" __global__ void k_loopkv_attn_b(void * __b0, void * __b1, void * __b2
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit) return;        // a token with fewer splits than the widest one
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -660,8 +665,8 @@ extern "C" __global__ void k_loopkv_attn_b(void * __b0, void * __b1, void * __b2
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_loopkv_attn_d_impl<false>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride,
-                        nullptr, 0, (const uchar *) __b6, CS + seq * B.cs_stride,
+    k_loopkv_attn_d_impl<false>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+                        nullptr, 0, (const uchar *) __b6, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -674,7 +679,7 @@ extern "C" __global__ void k_loopkv_attn_listed_b(void * __b0, void * __b1, void
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -685,8 +690,8 @@ extern "C" __global__ void k_loopkv_attn_listed_b(void * __b0, void * __b1, void
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_loopkv_attn_d_impl<true>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride,
-                        (const uint *) __b10, T.sel_off, (const uchar *) __b6, CS + seq * B.cs_stride,
+    k_loopkv_attn_d_impl<true>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+                        (const uint *) __b10, T.sel_off, (const uchar *) __b6, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -701,7 +706,7 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
     PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
-    const AttnTok & T = B.tok[tok];
+    const AttnTok & T = paged_attn_tok(B, tok);
     if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
@@ -711,8 +716,8 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl<true>(PB, A + T.slice * B.tstride, KV, ptab + B.pt_base + seq * B.pt_stride,
-                        (const uint *) __b10, T.sel_off, CS + seq * B.cs_stride,
+    k_attn_paged_d_impl<true>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+                        (const uint *) __b10, T.sel_off, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -962,18 +967,16 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
 // ------------------------------------------------------------------------------------------------
 // Zero-sync GPU VRAM hot-page cache management for `--kv-host --sparse-topk [--sparse-prefetch-k]`.
 // Works format-agnostically across all paged full-attention KV formats (pf-kivi64, ls-kivi72, kv4, kv8, fp16).
+struct HotPlanReq {
+    uint seq, sel_off, n_sel, sealed_lim, pf_off, par;
+};
 struct HotPlanArgs {
     uint slot, n_reqs, max_act_miss, max_pf_miss;
     uint pt_base, pt_stride, has_pf, pad0;
-    uint seq[8];
-    uint sel_off[8];
-    uint n_sel[8];
-    uint sealed_lim[8]; // strictly skip logical pages >= sealed_lim[r] (= pos / 32) so partial tails are never cached
-    uint pf_off[8];
-    uint par[8];
+    ulong reqs_ptr;
 };
 
-// Plan active + dual-topK prefetch promotions for one full-attention slot across `n_reqs` streams.
+// Plan active + dual-topK prefetch promotions for one full-attention slot across arbitrary `n_reqs` streams.
 // Grid = (1, 1, 1), block = 256.
 // __b0 = HotCacheDesc, __b1 = MISS_ACT, __b2 = MISS_PF, __b3 = PTAB0, __b4 = PTAB1, __b5 = SEL, __b6 = HotPlanArgs.
 extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b2, void * __b3,
@@ -985,6 +988,7 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     const uint * PTAB1 = (const uint *) __b4;
     const uint * SEL = (const uint *) __b5;
     const HotPlanArgs & a = *(const HotPlanArgs *) __b6;
+    const HotPlanReq * REQS = (const HotPlanReq *) a.reqs_ptr;
 
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
     const uint cap = hd->cap_pages;
@@ -994,8 +998,8 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     uint * lstamp = (uint *) hd->line_stamp + (ulong) a.slot * cap;
     uint * clk = (uint *) hd->slot_clock + (ulong) a.slot * 4u;
 
-    __shared__ uint act_miss_pids[256];
-    __shared__ uint pf_miss_pids[128];
+    __shared__ uint act_miss_pids[1024];
+    __shared__ uint pf_miss_pids[512];
     __shared__ uint w_stamp[8], w_line[8];
     __shared__ uint step_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s, stop_s;
 
@@ -1009,12 +1013,13 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
 
         // Pass 1a: scan active sealed pages across all `n_reqs` streams; stamp hits, deduplicate misses via 0xFFFE.
         uint n_am = 0u, hits = 0u;
-        const uint am_lim = min(a.max_act_miss, 256u);
+        const uint am_lim = min(a.max_act_miss, 1024u);
         for (uint r = 0u; r < a.n_reqs; r++) {
-            const uint * pt = ((a.par[r] & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) a.seq[r] * a.pt_stride;
-            const uint * sp = SEL + a.sel_off[r];
-            const uint ns = a.n_sel[r];
-            const uint slim = a.sealed_lim[r];
+            const HotPlanReq & rq = REQS[r];
+            const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
+            const uint * sp = SEL + rq.sel_off;
+            const uint ns = rq.n_sel;
+            const uint slim = rq.sealed_lim;
             for (uint i = 0u; i < ns; i++) {
                 const uint page = sp[i];
                 if (page >= slim) continue;
@@ -1089,12 +1094,13 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
         uint n_pm = 0u;
         stop_s = 0u;
         if (a.has_pf) {
-            const uint pm_lim = min(a.max_pf_miss, 128u);
+            const uint pm_lim = min(a.max_pf_miss, 512u);
             for (uint r = 0u; r < a.n_reqs; r++) {
-                const uint * pt = ((a.par[r] & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) a.seq[r] * a.pt_stride;
-                const uint * pf = SEL + a.pf_off[r];
+                const HotPlanReq & rq = REQS[r];
+                const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
+                const uint * pf = SEL + rq.pf_off;
                 const uint npf = pf[0];
-                const uint slim = a.sealed_lim[r];
+                const uint slim = rq.sealed_lim;
                 for (uint i = 0u; i < npf; i++) {
                     const uint page = pf[1u + i];
                     if (page >= slim) continue;
