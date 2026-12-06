@@ -1368,6 +1368,69 @@ extern "C" __global__ void k_summarize_full_kivi(void * __b0, void * __b1, void 
     if (tid == 0) { dst->sc_min = sc_min; dst->sc_max = sc_max; }
 }
 
+struct KiviQuestScoreArgs {
+    uint slot, n_slots, n_cand, q_off, qclip_w, n_pages, kivi_bits;
+    float tau;
+};
+
+// Zero-VRAM, zero-copy in-place Quest page scorer for sealed KIVI full-attention pages:
+// reads K's 256-byte FP8 `(z[128], rng[128])` header directly from the KIVI page pool (`__b8`)
+// with zero separate `PageQuestSum` buffer, zero summarization kernel, and exact FP8 bounds.
+// Grid = (ceil(n_cand / QS_CHUNK), NKV, 1), block = 128.
+// Slot 1 = PB, Slot 2 = A, Slot 5 = KiviQuestScoreArgs, Slot 8 = KIVI pool, Slot 9 = SCORES, Slot 10 = PIDS.
+extern "C" __global__ void k_score_pages_kivi(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+                                              void * __b5, void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
+    const uchar * PB = (const uchar *) __b1;
+    const float * A = (const float *) __b2;
+    const KiviQuestScoreArgs & a = *(const KiviQuestScoreArgs *) __b5;
+    const uchar * KV = (const uchar *) __b8;
+    float * SCORES = (float *) __b9;
+    const uint * PIDS = (const uint *) __b10;
+    const uint ci0 = blockIdx.x * QS_CHUNK, g = blockIdx.y;
+    const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    if (ci0 >= a.n_cand) return;
+    const uint ci1 = min(a.n_cand, ci0 + QS_CHUNK);
+
+    __shared__ float red[4][3];
+    const float * qclip = (const float *) (PB + a.qclip_w);
+    float q[3];
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid];
+    }
+    for (int h = 0; h < 3; h++) {
+        const float s = simd_sum(q[h] * q[h]);
+        if (lane == 0) red[sg][h] = s;
+    }
+    threadgroup_barrier(0);
+    for (int h = 0; h < 3; h++) {
+        const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
+        const float f = clamp(QK_CLIP / (sqrt(tot) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+        q[h] *= f;
+    }
+    threadgroup_barrier(0);
+
+    for (uint ci = ci0; ci < ci1; ci++) {
+        const uint pid = PIDS[ci];
+        const uchar * kh = kivi_half_cptr(KV, a.n_pages, pid, a.slot, 0u, g, a.kivi_bits);
+        const float kmin = KIVI_E3M4_LUT[kh[tid]];
+        const float kmax = kmin + KIVI_UFP8_LUT[kh[HD + tid]];
+        for (int h = 0; h < 3; h++) {
+            const float term = fmaxf(q[h] * kmin, q[h] * kmax);
+            const float sum_w = simd_sum(term);
+            if (lane == 0) red[sg][h] = sum_w;
+        }
+        threadgroup_barrier(0);
+        if (tid == 0) {
+            const float s0 = red[0][0] + red[1][0] + red[2][0] + red[3][0];
+            const float s1 = red[0][1] + red[1][1] + red[2][1] + red[3][1];
+            const float s2 = red[0][2] + red[1][2] + red[2][2] + red[3][2];
+            SCORES[ci * NKV + g] = fmaxf(fmaxf(s0, s1), s2);
+        }
+        threadgroup_barrier(0);
+    }
+}
+
 // Whole sealed KIVI page copy (`a.pad` carries `head_bytes`: 4096 or 4608).
 // Grid = (n_slots, NKV, 1), block = 256. Slot 3 = KIVI pool, 5 = PageCopyArgs.
 extern "C" __global__ void k_kivi_page_copy(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {

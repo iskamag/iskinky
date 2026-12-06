@@ -394,3 +394,165 @@ fn dual_topk_wide_cutoff_does_not_change_disk_attention() {
     }
     KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// 3. Zero-VRAM in-place KIVI Quest (`k_score_pages_kivi`, 0 B summary VRAM) + pinned Host-RAM
+///    full-attention KV offload (`--kv-host`):
+///    - Resident `--kivi64 --sparse-topk 6` uses in-place FP8 header scoring (`sparse_summary_bytes == 0`).
+///    - `--kivi64 --kv-host` puts 100% of full-attention pages in pinned Host RAM (0 B full VRAM) and
+///      is BIT-IDENTICAL (`0e0`) to VRAM-resident `--kivi64` across prefill + decode under `--loop-cd 0.35`.
+///    - `--kivi64 --kv-host --sparse-topk 6` keeps compact Quest summaries in VRAM so only top-K pages
+///      cross PCIe, matching resident sparse quality closely.
+#[test]
+#[ignore]
+fn kivi_inplace_quest_and_kv_host_e2e() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = 1280;
+    let prompt_len = 1024;
+    let steps = 8;
+    let sparse_cfg = SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 };
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+
+    // (a) VRAM-resident dense --kivi64
+    let (toks, gen_toks, dense_pf, dense_lgs, softcap, vram_dense_kv) = {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            streams: 1,
+            ..Default::default()
+        });
+        assert!(!eng.kv_host && eng.kv_host_bytes() == 0);
+        let softcap = eng.softcap;
+        let toks = prompt_tokens(&eng, prompt_len);
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(&eng, &tk);
+        let first = sess.prefill(&toks);
+        let pf = eng.logits().to_vec();
+        let mut gen = vec![first];
+        let mut lgs = Vec::with_capacity(steps);
+        let mut pos = toks.len();
+        for _ in 0..steps {
+            eng.set_tokens(pos, &[*gen.last().unwrap()]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            lgs.push(eng.logits().to_vec());
+            gen.push(eng.token_at(pos + 1));
+            pos += 1;
+        }
+        (toks, gen, pf, lgs, softcap, eng.kv_bytes())
+    };
+
+    // (b) VRAM-resident --kivi64 + in-place Quest (`sum_buf = None`, 0 bytes summary VRAM!)
+    let res_sparse_lgs = {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            sparse: sparse_cfg,
+            streams: 1,
+            ..Default::default()
+        });
+        assert!(eng.sparse_in_place_kivi(), "VRAM-resident KIVI64 sparse must use in-place FP8 header scoring");
+        assert_eq!(eng.sparse_summary_bytes(), 0, "in-place KIVI Quest must allocate 0 bytes of summary VRAM");
+        assert_eq!(eng.kv_bytes(), vram_dense_kv, "in-place KIVI Quest must add 0 bytes to kv_bytes()");
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(&eng, &tk);
+        let _ = sess.prefill(&toks);
+        let mut lgs = Vec::with_capacity(steps);
+        let mut pos = toks.len();
+        for s in 0..steps {
+            eng.set_tokens(pos, &[gen_toks[s]]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            lgs.push(eng.logits().to_vec());
+            pos += 1;
+        }
+        lgs
+    };
+
+    // (c) Pinned Host-RAM full KV (`--kivi64 --kv-host`, dense) -> BIT-IDENTICAL to (a)!
+    {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            kv_host: true,
+            streams: 1,
+            ..Default::default()
+        });
+        assert!(eng.kv_host && eng.kv_host_bytes() > 0);
+        assert_eq!(eng.kv_bytes() + eng.kv_host_bytes(), vram_dense_kv, "kv-host must move full pool out of VRAM cleanly");
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(&eng, &tk);
+        let _ = sess.prefill(&toks);
+        let pf_diff = dense_pf.iter().zip(eng.logits()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(pf_diff, 0.0, "--kivi64 --kv-host prefill diverged from VRAM resident: {pf_diff:e}");
+        let mut pos = toks.len();
+        for s in 0..steps {
+            eng.set_tokens(pos, &[gen_toks[s]]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            let d = dense_lgs[s].iter().zip(eng.logits()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "--kivi64 --kv-host step {s} diverged from VRAM resident: {d:e}");
+            pos += 1;
+        }
+        eprintln!(
+            "[kivi64+kv-host] BIT-IDENTICAL (0e0) prefill + {steps} steps | VRAM {:.1} MiB + Host {:.1} MiB (was {:.1} MiB VRAM)",
+            eng.kv_bytes() as f64 / 1048576.0, eng.kv_host_bytes() as f64 / 1048576.0, vram_dense_kv as f64 / 1048576.0
+        );
+    }
+
+    // (d) Pinned Host-RAM full KV + VRAM Quest (`--kivi64 --kv-host --sparse-topk 6`)
+    let host_sparse_lgs = {
+        let eng = Engine::load_with_opts(&model(), LoadOpts {
+            max_ctx: ctx,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi64),
+            sparse: sparse_cfg,
+            kv_host: true,
+            streams: 1,
+            ..Default::default()
+        });
+        assert!(eng.kv_host && !eng.sparse_in_place_kivi());
+        assert!(eng.sparse_summary_bytes() > 0, "--kv-host + sparse keeps compact Quest summaries in VRAM");
+        let tk = Tokenizer::load(&eng.g);
+        let mut sess = Session::new(&eng, &tk);
+        let _ = sess.prefill(&toks);
+        let mut lgs = Vec::with_capacity(steps);
+        let mut pos = toks.len();
+        for s in 0..steps {
+            eng.set_tokens(pos, &[gen_toks[s]]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            lgs.push(eng.logits().to_vec());
+            pos += 1;
+        }
+        eprintln!(
+            "[kivi64+kv-host+quest] VRAM {:.1} MiB (incl {:.2} MiB Quest) + Host {:.1} MiB",
+            eng.kv_bytes() as f64 / 1048576.0, eng.sparse_summary_bytes() as f64 / 1048576.0, eng.kv_host_bytes() as f64 / 1048576.0
+        );
+        lgs
+    };
+
+    let mut sum_kl_res = 0.0f64;
+    let mut sum_kl_host = 0.0f64;
+    let mut sum_kl_pair = 0.0f64;
+    let mut agree_res = 0usize;
+    let mut agree_host = 0usize;
+    for s in 0..steps {
+        let (kr, ar0, ar1, _) = kld(&dense_lgs[s], &res_sparse_lgs[s], softcap);
+        let (kh, ah0, ah1, _) = kld(&dense_lgs[s], &host_sparse_lgs[s], softcap);
+        let (kp, _, _, _) = kld(&res_sparse_lgs[s], &host_sparse_lgs[s], softcap);
+        sum_kl_res += kr;
+        sum_kl_host += kh;
+        sum_kl_pair += kp;
+        if ar0 == ar1 { agree_res += 1; }
+        if ah0 == ah1 { agree_host += 1; }
+    }
+    let m_res = sum_kl_res / steps as f64;
+    let m_host = sum_kl_host / steps as f64;
+    let m_pair = sum_kl_pair / steps as f64;
+    eprintln!(
+        "[kivi64+quest] in-place vs dense: mean_KLD={m_res:.6} argmax={agree_res}/{steps} | kv-host+quest vs dense: mean_KLD={m_host:.6} argmax={agree_host}/{steps} | in-place vs host-quest KLD={m_pair:.6}"
+    );
+    assert!(m_res < 0.08, "in-place KIVI Quest mean KLD too high: {m_res}");
+    assert!(m_host < 0.08, "kv-host KIVI Quest mean KLD too high: {m_host}");
+    assert!(m_pair < 0.02, "in-place vs host-quest diverged too much: {m_pair}");
+}

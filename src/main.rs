@@ -57,6 +57,8 @@ options:
                     (default 0.35; 0 = off, 0.25-0.5 recommended)
   --loop-cd-pass N  which loop pass to contrast against (0..2, default 0)
   --kv-disk         keep only half of the K/V cache in memory while generating (single-stream run/chat)
+  --kv-host         offload paged full-attention K/V pool to zero-copy pinned Host RAM (0 B VRAM for full KV; SWA stays in VRAM)
+  --kv-host-mib N   pinned Host-RAM budget in MiB for --kv-host in batch-paged/serve-paged (default 2048)
   --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
   --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
   --swa-replay N    SWA bounded replay window in tokens on --kv-cache-load (default 1024; 0 = exact paste if SWA saved)
@@ -245,7 +247,7 @@ fn parse() -> (String, Opts) {
             }
             "--sparse-topk" => engine::SPARSE_TOPK.store(v().parse().expect("sparse-topk"), std::sync::atomic::Ordering::Relaxed),
             "--sparse-prefetch-k" => engine::SPARSE_PREFETCH_K.store(v().parse().expect("sparse-prefetch-k"), std::sync::atomic::Ordering::Relaxed),
-            "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse().expect("sparse-recent"), std::sync::atomic::Ordering::Relaxed),
+            "--sparse-recent" => engine::SPARSE_RECENT.store(v().parse::<usize>().expect("sparse-recent").max(1), std::sync::atomic::Ordering::Relaxed),
             "--spec-lookup" => { if o.spec_draft == 0 { o.spec_draft = 3; } std::env::set_var("INK_PAGED_KV", "1"); }
             "--spec-draft" => { o.spec_draft = v().parse::<usize>().expect("spec-draft").min(inkling::specdec::SPEC_MAX_VERIFY - 1); if o.spec_draft > 0 { std::env::set_var("INK_PAGED_KV", "1"); } }
             "--spec-loop" => { if o.spec_loop == inkling::specdec::SpecLoopMode::Off { o.spec_loop = inkling::specdec::SpecLoopMode::L2t; } std::env::set_var("INK_PAGED_KV", "1"); }
@@ -283,6 +285,11 @@ fn parse() -> (String, Opts) {
             "--prefill-fast" => o.prefill_fast = true,
             "--host-cache-mib" => o.host_cache_mib = Some(v().parse().expect("host-cache-mib")),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv-host" => engine::KV_HOST.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv-host-mib" => {
+                engine::KV_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
+                engine::KV_HOST_MIB.store(v().parse::<usize>().expect("kv-host-mib"), std::sync::atomic::Ordering::Relaxed);
+            }
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
             "--swa-replay" => o.swa_replay = v().parse().expect("swa-replay"),
@@ -752,8 +759,14 @@ fn kv_note(eng: &Engine, n: usize) -> String {
             format!(", sparse disk {rp} read / {sp} skipped ({pct:.0}%)")
         } else { String::new() };
         format!("K/V cache{tag} {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB{sp})", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n)))
+    } else if eng.kv_host {
+        let q = if eng.sparse_summary_bytes() > 0 {
+            format!(" incl. {:.0} MiB Quest", mib(eng.sparse_summary_bytes()))
+        } else { String::new() };
+        format!("K/V cache{tag} {:.0} MiB VRAM{q} + {:.0} MiB Host RAM", mib(eng.mem().0), mib(eng.kv_host_bytes()))
     } else {
-        format!("K/V cache{tag} {:.0} MiB", mib(eng.mem().0))
+        let q = if eng.sparse_in_place_kivi() { " (in-place Quest: 0 B)" } else { "" };
+        format!("K/V cache{tag} {:.0} MiB{q}", mib(eng.mem().0))
     }
 }
 

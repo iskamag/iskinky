@@ -135,6 +135,8 @@ pub struct PageClass {
     pub fmt: crate::kivi::KvFmt,
     /// trailing bytes appended after sealed pages for per-stream active `kv8` tail staging (0 unless KIVI)
     pub tail_bytes: usize,
+    /// true when this page pool lives in zero-copy pinned Host RAM (`--kv-host`) instead of VRAM
+    pub host: bool,
     pub pages: PageFreelist,
 }
 
@@ -152,14 +154,20 @@ impl PageClass {
         };
         assert!(n_pages > 0, "a page pool needs at least one page");
         let buf = gpu.buffer(n_slots * n_pages * pb);
-        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes: 0, pages: PageFreelist::new(n_pages) }
+        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes: 0, host: false, pages: PageFreelist::new(n_pages) }
     }
     pub fn new_with_fmt(gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize, fmt: crate::kivi::KvFmt, n_streams: usize) -> PageClass {
+        Self::new_with_fmt_loc(gpu, n_slots, n_pages, kvb, fmt, n_streams, false)
+    }
+    pub fn new_with_fmt_loc(
+        gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize, fmt: crate::kivi::KvFmt, n_streams: usize, host: bool,
+    ) -> PageClass {
         assert!(n_pages > 0, "a page pool needs at least one page");
         let pb = fmt.page_bytes();
         let tail_bytes = if fmt.is_kivi() { crate::kivi::tail_region_bytes(n_streams, n_slots) } else { 0 };
-        let buf = gpu.buffer(n_slots * n_pages * pb + tail_bytes);
-        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes, pages: PageFreelist::new(n_pages) }
+        let total = n_slots * n_pages * pb + tail_bytes;
+        let buf = if host { gpu.buffer_host(total) } else { gpu.buffer(total) };
+        PageClass { buf, n_slots, n_pages, kvb, page_bytes: pb, fmt, tail_bytes, host, pages: PageFreelist::new(n_pages) }
     }
     pub fn bytes(&self) -> usize { self.buf.length() }
     /// byte offset where KIVI per-stream active `kv8` tail staging begins inside `self.buf`
@@ -557,8 +565,24 @@ impl PagedKv {
         full_fmt: crate::kivi::KvFmt,
         swa_fmt: crate::kivi::KvFmt,
     ) -> PagedKv {
+        Self::new_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, kvb, full_fmt, swa_fmt, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_fmts_loc(
+        gpu: &Gpu,
+        max_ctx: usize,
+        n_swa: usize,
+        n_full: usize,
+        n_seqs: usize,
+        swa_pages: usize,
+        kvb: usize,
+        full_fmt: crate::kivi::KvFmt,
+        swa_fmt: crate::kivi::KvFmt,
+        full_host: bool,
+    ) -> PagedKv {
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        Self::new_budgeted_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_fmt, swa_fmt)
+        Self::new_budgeted_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_fmt, swa_fmt, full_host)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -578,7 +602,7 @@ impl PagedKv {
         let base_fmt = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
         let full_fmt = if full_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
         let swa_fmt = if swa_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
-        Self::new_budgeted_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_fmt, swa_fmt)
+        Self::new_budgeted_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_fmt, swa_fmt, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -595,14 +619,32 @@ impl PagedKv {
         full_fmt: crate::kivi::KvFmt,
         swa_fmt: crate::kivi::KvFmt,
     ) -> PagedKv {
+        Self::new_budgeted_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_fmt, swa_fmt, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_budgeted_with_fmts_loc(
+        gpu: &Gpu,
+        max_ctx: usize,
+        n_swa: usize,
+        n_full: usize,
+        n_seqs: usize,
+        swa_table_len: usize,
+        swa_pool_pages: usize,
+        full_pool_pages: usize,
+        kvb: usize,
+        full_fmt: crate::kivi::KvFmt,
+        swa_fmt: crate::kivi::KvFmt,
+        full_host: bool,
+    ) -> PagedKv {
         assert!(n_seqs > 0, "a paged pool needs at least one sequence");
         let swa_keep = SWA_PAGES.min(swa_table_len);
         assert!(swa_table_len >= 5, "the sliding-window table must hold at least W=128 (5 pages)");
         assert!(swa_pool_pages >= swa_keep, "the sliding-window pool must hold at least one window");
         assert!(full_pool_pages > 0, "the full-attention pool needs at least one page");
         let n_pages = max_ctx.div_ceil(KV_BLK);
-        let swa = PageClass::new_with_fmt(gpu, n_swa, swa_pool_pages, kvb, swa_fmt, n_seqs);
-        let full = PageClass::new_with_fmt(gpu, n_full, full_pool_pages, kvb, full_fmt, n_seqs);
+        let swa = PageClass::new_with_fmt_loc(gpu, n_swa, swa_pool_pages, kvb, swa_fmt, n_seqs, false);
+        let full = PageClass::new_with_fmt_loc(gpu, n_full, full_pool_pages, kvb, full_fmt, n_seqs, full_host);
         // both parity buffers start fully unmapped (0xFF bytes = INVALID); every mapping is a device write
         let total = (swa_table_len + n_pages) * n_seqs;
         let init = vec![0xFFu8; total * 4];
@@ -766,8 +808,17 @@ impl PagedKv {
         copies
     }
 
+    /// Device VRAM bytes held by paged pools + page tables (excludes host-offloaded `--kv-host` pools).
     pub fn bytes(&self) -> usize {
-        self.swa.bytes() + self.full.bytes() + self.tables[0].length() + self.tables[1].length()
+        (if self.swa.host { 0 } else { self.swa.bytes() })
+            + (if self.full.host { 0 } else { self.full.bytes() })
+            + self.tables[0].length() + self.tables[1].length()
+    }
+
+    /// Pinned Host-RAM bytes held by host-offloaded paged pools (`--kv-host`).
+    pub fn host_bytes(&self) -> usize {
+        (if self.swa.host { self.swa.bytes() } else { 0 })
+            + (if self.full.host { self.full.bytes() } else { 0 })
     }
 
     fn class(&mut self, kind: usize) -> &mut PageClass { if kind == 0 { &mut self.swa } else { &mut self.full } }

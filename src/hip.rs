@@ -113,9 +113,10 @@ impl Buf {
     }
     fn new_pinned(len: usize) -> Buf {
         let mut p: *mut c_void = null_mut();
+        let n = len.max(16);
         unsafe {
-            chk(hipHostMalloc(&mut p, len.max(16), HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc");
-            chk(hipMemset(p, 0, len.max(16)), "hipMemset(host)");
+            chk(hipHostMalloc(&mut p, n, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc");
+            std::ptr::write_bytes(p as *mut u8, 0, n);
         }
         Buf { len, st: Storage::Pinned(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
     }
@@ -468,20 +469,45 @@ pub fn weight_budget_with(
     page_budget: Option<crate::paged::PageBudget>,
     extra_reserve_bytes: usize,
 ) -> usize {
+    weight_budget_with_kv(max_ctx, chunk, kvb, paged, streams, page_budget, extra_reserve_bytes, false, None, None, 0)
+}
+
+/// Same as `weight_budget_with`, with exact KV format & optional pinned Host-RAM full-attention
+/// offload (`full_host = true` excludes full-attention pages from the VRAM KV reservation so 100%
+/// of model weights stay GPU-resident even at 64K-128K context).
+#[allow(clippy::too_many_arguments)]
+pub fn weight_budget_with_kv(
+    max_ctx: usize,
+    chunk: usize,
+    kvb: usize,
+    paged: bool,
+    streams: usize,
+    page_budget: Option<crate::paged::PageBudget>,
+    extra_reserve_bytes: usize,
+    full_host: bool,
+    swa_pb_ovr: Option<usize>,
+    full_pb_ovr: Option<usize>,
+    full_vram_extra_per_page: usize,
+) -> usize {
     use crate::engine::{E, EXT, HD, NKV, N_PHYS, N_SLOT, LOOP_END, LOOP_START};
     let (free, _total) = mem_info();
     let n_swa = N_SLOT - 8;              // 5:1 sliding-window : full attention layers
     let n_full = N_SLOT - n_swa;
+    let swa_pb = swa_pb_ovr.unwrap_or_else(|| crate::paged::page_bytes(kvb));
+    let full_pb = if full_host { full_vram_extra_per_page } else { full_pb_ovr.unwrap_or_else(|| crate::paged::page_bytes(kvb)) + full_vram_extra_per_page };
     let kv = if let Some(pb) = page_budget {
         let swa_tbl = crate::paged::swa_pages(chunk);
         let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
         let tables = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
-        let min_kv = swa_tbl * n_swa * crate::paged::page_bytes(kvb)
-            + chunk.div_ceil(crate::paged::KV_BLK).max(8) * n_full * crate::paged::page_bytes(kvb)
+        let min_kv = swa_tbl * n_swa * swa_pb
+            + chunk.div_ceil(crate::paged::KV_BLK).max(8) * n_full * full_pb
             + tables;
         pb.total_mib.map(|m| (m << 20) + tables).unwrap_or(min_kv)
     } else if paged {
-        crate::paged::pool_bytes(max_ctx, n_swa, n_full, streams, crate::paged::swa_pages(chunk), kvb)
+        let swa_tbl = crate::paged::swa_pages(chunk);
+        let sp = swa_tbl * streams;
+        let fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
+        n_swa * sp * swa_pb + n_full * fp * full_pb + crate::paged::table_bytes(sp, fp)
     } else {
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
@@ -493,7 +519,8 @@ pub fn weight_budget_with(
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
     let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);
     let _ = (N_PHYS, LOOP_START, LOOP_END, E);
-    eprintln!("[inkling] VRAM: {:.2} GiB free, {:.2} GiB K/V ({max_ctx} ctx), {:.2} GiB weights budget",
+    let host_note = if full_host { ", full KV on host" } else { "" };
+    eprintln!("[inkling] VRAM: {:.2} GiB free, {:.2} GiB K/V ({max_ctx} ctx{host_note}), {:.2} GiB weights budget",
               free as f64 / (1u64 << 30) as f64, kv as f64 / (1u64 << 30) as f64, budget as f64 / (1u64 << 30) as f64);
     budget
 }

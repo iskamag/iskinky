@@ -76,7 +76,9 @@ Per-page bytes per slot (`KV_BLK = 32` tokens, `NKV = 8` KV heads, `HD = 128`):
 - `--kivi64` / `--swa-kivi64` (PF-KIVI-64): **32 KiB/page/slot** (4096 B = 64 cache lines per head, **64 B/row avg**):
   - **Polarity-flipped per kind:** SWA slots pack **K3/V4** (`1792 B K + 2304 B V = 4096 B`), while Full-attention slots pack **K4/V3** (`2304 B K + 1792 B V = 4096 B`), matching the opposite K/V sensitivity asymmetry of NoPE full attention vs relative-bias-anchored SWA.
   - Each 32-token half starts with a 256 B channel-wise FP8 header (`z[128]` E3M4 + `rng[128]` UFP8), followed by 3-bit bit-planed (`2b lo + 1b hi`, 1536 B) or 4-bit nibble-packed (2048 B) integers across the 32 tokens.
-  - Because `32 KiB` is exact `4096 B` (`O_DIRECT`) and `64 B` cache-line aligned, there is no WHT-128 rotation, no per-token scale, and Quest min/max summaries read the K FP8 header directly with zero token scan.
+  - Because `32 KiB` is exact `4096 B` (`O_DIRECT`) and `64 B` cache-line aligned, there is no WHT-128 rotation, no per-token scale, and sealed KIVI full-attention pages carry their exact channel-wise FP8 `(z, rng)` bounds in-page:
+    - When KIVI full pages live in VRAM (`--kivi64`/`--kivi72` + `--sparse-topk`, without `--kv-host`/`--kv-disk`), `k_score_pages_kivi` scores candidate pages directly from K's 256-byte FP8 header (**0 B** separate `PageQuestSum` VRAM, **0** `summarize_full_pages` GPU launches/syncs, exact FP8 bounds with zero int8 re-quantization).
+    - When KIVI full pages live in pinned Host RAM (`--kv-host`) or on disk (`--kv-disk`), `--sparse-topk` keeps compact `PageQuestSum` summaries in VRAM (`k_summarize_full_kivi` / `k_score_pages_quest`) so page scoring runs in VRAM with zero PCIe/NVMe reads and only the selected `sink + top-K + recent` pages are fetched.
 - `--kivi72` / `--swa-kivi72` (LS-KIVI-72): **36 KiB/page/slot** (4608 B = 72 cache lines per head, **72 B/row**): symmetric **K4/V4** (`2304 B + 2304 B`) using the same page-wise FP8 header and pure-integer decode path.
 - **Active KIVI tail buffer:** each KIVI pool appends an active tail region (`[n_seqs][n_slots][2][NKV][40][128]` int8 kv8 rows) holding the current unsealed partial page (`0..31`) plus up to 8 speculative verify tokens (`32..39`). Completed 32-token pages seal on the GPU (`k_kivi_seal_tail` / `k_kivi_seal_prefill` / `k_kivi_seal_packed`); active tails travel across forks, snapshots, CPU offload, `.ikv`, `.inkd`, and SCR.
 
@@ -111,6 +113,14 @@ prefill no longer uses it.
 Reuse: `k_attn_d`, `k_attn_b`, `k_kvprep_b`, `k_state_upd`, `k_postconv_b`, `k_loopcd_cs`,
 `k_mv`/`k_moe_*`/`k_gemm*`. Do **not** port the Metal WMMA/`_sg`/`_h` kernels; shared prefix pages
 are just pids in the same table, so the prefix/suffix cascade is unnecessary.
+
+## Zero-copy pinned Host-RAM full KV (`--kv-host`, `--kv-host-mib`)
+
+`--kv-host` (`INK_KV_HOST=1`) places the paged **full-attention** page pool (`p.full.buf`, including KIVI active tails) in zero-copy pinned Host RAM (`hipHostMalloc`, `Storage::Pinned`) while keeping the bounded sliding-window pool (`p.swa.buf`) in VRAM. Every paged prefill, decode, batched-decode, shared-prefix, verify, `.ikv`, snapshot, and CPU-offload kernel reads and writes the pinned buffer transparently over PCIe, producing bit-identical results to VRAM-resident runs.
+
+- **Weight & pool budgeting:** `weight_budget_with_kv` excludes the host-resident full pool from VRAM so model weights stay GPU-resident even at long single-stream contexts (`-c 32768+`). In page-budgeted multi-stream modes (`batch-paged` / `serve-paged`), `--kv-host-mib N` (`INK_KV_HOST_MIB=N`, default `2048` MiB) sizes the Host-RAM full pool while the entire VRAM page budget is devoted to SWA pages (minus VRAM Quest summaries when `--sparse-topk` is active).
+- **Composition with `--sparse-topk`:** Pairing `--kv-host` with `--sparse-topk K` keeps compact `PageQuestSum` summaries (`16.5 KiB` per full page across 8 full slots) in VRAM so Quest scoring runs in VRAM with zero PCIe traffic, and only the `sink + top-K + recent` pages cross PCIe per step.
+- **Accounting & exclusions:** `kv_bytes()` / `paged_bytes()` report VRAM bytes only (including VRAM Quest summaries if enabled); `kv_host_bytes()` reports pinned Host-RAM full-pool bytes. `--kv-host` composes with all KV formats (`fp16`, `--kv8`, `--kv4`, `--kivi64`, `--kivi72`), `serve-paged`/`batch-paged`, `DSpark`, `.qualia`, `.ikv`, `ChunkCache`, and `--cpu-offload`; it is mutually exclusive with `--kv-disk`.
 
 ## Disk tier (`--kv-disk` with `INK_PAGED_KV=1`)
 

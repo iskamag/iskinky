@@ -1798,12 +1798,20 @@ impl Engine {
     ///   zero GPU work and `sync_stream_tables` never re-sweeps the context.
     /// - In logical-page mode (disk tier): summarizes `[summarized_to[seq] .. upto_pages)`.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (key_by_pid, n_slots, max_pages) = {
+        let (key_by_pid, in_place_kivi, n_slots, max_pages) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             if seq >= st.summarized_to.len() { return; }
-            (st.key_by_pid, st.n_slots, st.max_pages)
+            (st.key_by_pid, st.in_place_kivi, st.n_slots, st.max_pages)
         };
+        if in_place_kivi {
+            // Sealed KIVI full pages already embed their exact channel-wise FP8 (z, rng) bounds in
+            // the 256-byte K header; `k_score_pages_kivi` reads them in place (0 sync, 0 launch, 0 VRAM).
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.summarized_to[seq].set(upto_pages.min(max_pages));
+            }
+            return;
+        }
         if key_by_pid {
             let end = upto_pages.min(max_pages);
             let mut todo: Vec<(u32, u64)> = Vec::new();
@@ -1854,7 +1862,7 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             e.buf(&p.full.buf, 0, 3);
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
-            e.buf(&st.sum_buf, 0, 9);
+            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 9);
             let sum_kname = if self.full_fmt.is_kivi() { "k_summarize_full_kivi" } else { "k_summarize_full_pages" };
             let sum_mode = if self.full_fmt.is_kivi() { self.kivi_bits(false) } else { self.kv4 as u32 };
             e.pso(&self.gpu.pso(sum_kname));
@@ -1912,7 +1920,7 @@ impl Engine {
             let lbuf = st.pid_list_buf.borrow();
             e.buf(&p.full.buf, 0, 3);
             e.buf(lbuf.as_ref().unwrap(), 0, 8);
-            e.buf(&st.sum_buf, 0, 9);
+            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 9);
             let sum_kname = if self.full_fmt.is_kivi() { "k_summarize_full_kivi" } else { "k_summarize_full_pages" };
             let sum_mode = if self.full_fmt.is_kivi() { self.kivi_bits(false) } else { self.kv4 as u32 };
             e.pso(&self.gpu.pso(sum_kname));
@@ -1955,6 +1963,11 @@ impl Engine {
             if seq >= st.summarized_to.len() { return false; }
             let Some((c0, c1)) = st.cfg.candidate_range(total_pages) else { return false };
             if st.summarized_to[seq].get() < c1 { return false; }
+            if st.in_place_kivi {
+                let sealed_pages = self.kivi_tail_pos0_override.get()
+                    .map_or(total_pages.saturating_sub(1), |tp0| tp0 / crate::paged::KV_BLK);
+                if c1 > sealed_pages { return false; }
+            }
             if st.key_by_pid {
                 let pg = self.paged.borrow();
                 let Some(p) = pg.as_ref() else { return false };
@@ -2033,21 +2046,40 @@ impl Engine {
         mapped.extend_from_slice(&recent);
         st.mapped_pages_buf.write_range(slice_off * 4, &mapped);
 
-        let qa = QuestScoreArgs {
-            slot: slot_i as u32,
-            n_slots: st.n_slots as u32,
-            n_cand: n_cand as u32,
-            q_off,
-            qclip_w,
-            is_kv4: self.kv4 as u32,
-            tau,
-            pad0: 0,
-        };
-        e.buf(&st.sum_buf, 0, 8);
-        e.buf(&st.scores_buf, 0, 9);
-        e.buf(&st.cand_keys_buf, slice_off * 4, 10);
         let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
-        self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+        if st.in_place_kivi {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("in-place KIVI Quest without paged pool");
+            let ka = KiviQuestScoreArgs {
+                slot: slot_i as u32,
+                n_slots: st.n_slots as u32,
+                n_cand: n_cand as u32,
+                q_off,
+                qclip_w,
+                n_pages: p.full.n_pages as u32,
+                kivi_bits: self.kivi_bits(false),
+                tau,
+            };
+            e.buf(&p.full.buf, 0, 8);
+            e.buf(&st.scores_buf, 0, 9);
+            e.buf(&st.cand_keys_buf, slice_off * 4, 10);
+            self.go(e, C_ATTN, "k_score_pages_kivi", &ka, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+        } else {
+            let qa = QuestScoreArgs {
+                slot: slot_i as u32,
+                n_slots: st.n_slots as u32,
+                n_cand: n_cand as u32,
+                q_off,
+                qclip_w,
+                is_kv4: self.kv4 as u32,
+                tau,
+                pad0: 0,
+            };
+            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 8);
+            e.buf(&st.scores_buf, 0, 9);
+            e.buf(&st.cand_keys_buf, slice_off * 4, 10);
+            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+        }
         let sel_off = (list_slot * self.list_stride()) as u32;
         let sa = QuestSelectArgs {
             n_mapped: n_mapped as u32,
@@ -2102,21 +2134,40 @@ impl Engine {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
             st.cand_keys_buf.write_range(slice_off * 4, &cand_keys);
-            let qa = QuestScoreArgs {
-                slot: slot_i as u32,
-                n_slots: n_slots as u32,
-                n_cand: n_cand as u32,
-                q_off,
-                qclip_w,
-                is_kv4: self.kv4 as u32,
-                tau,
-                pad0: 0,
-            };
-            e.buf(&st.sum_buf, 0, 8);
-            e.buf(&st.scores_buf, 0, 9);
-            e.buf(&st.cand_keys_buf, slice_off * 4, 10);
             let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
-            self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+            if st.in_place_kivi {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("in-place KIVI Quest without paged pool");
+                let ka = KiviQuestScoreArgs {
+                    slot: slot_i as u32,
+                    n_slots: n_slots as u32,
+                    n_cand: n_cand as u32,
+                    q_off,
+                    qclip_w,
+                    n_pages: p.full.n_pages as u32,
+                    kivi_bits: self.kivi_bits(false),
+                    tau,
+                };
+                e.buf(&p.full.buf, 0, 8);
+                e.buf(&st.scores_buf, 0, 9);
+                e.buf(&st.cand_keys_buf, slice_off * 4, 10);
+                self.go(e, C_ATTN, "k_score_pages_kivi", &ka, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+            } else {
+                let qa = QuestScoreArgs {
+                    slot: slot_i as u32,
+                    n_slots: n_slots as u32,
+                    n_cand: n_cand as u32,
+                    q_off,
+                    qclip_w,
+                    is_kv4: self.kv4 as u32,
+                    tau,
+                    pad0: 0,
+                };
+                e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 8);
+                e.buf(&st.scores_buf, 0, 9);
+                e.buf(&st.cand_keys_buf, slice_off * 4, 10);
+                self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
+            }
             e.unbind(10);
             e.unbind(8);
             e.unbind(9);
