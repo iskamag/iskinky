@@ -94,6 +94,7 @@ impl Engine {
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
         self.bind_batch(&e, d);
+        self.wstream_begin(total_ntok);
 
         // 1. Snapshot all 48 slots' CS for every participating stream into its `spec.cs_pre` slot.
         {
@@ -237,6 +238,7 @@ impl Engine {
             self.encode_logit_stats(&e, &d.buf, total_ntok, d.logits_stride as u32, d.logits_off, false);
         }
 
+        self.wstream_end();
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -1275,18 +1277,25 @@ impl Engine {
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
+        let ws_acq = self.wstream_acquire(e, ip);
+        let gu_addr = ws_acq.and_then(|(_, g, _)| g).unwrap_or(l.gu.off);
+        let dn_addr = ws_acq.and_then(|(_, _, d)| d).unwrap_or(l.dn.off);
         let ma = MoeArgs {
             logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, x_off,
             norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eps,
-            gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
+            gu_lo: gu_addr as u32, gu_hi: (gu_addr >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
             gu_type: l.gu.ty, act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
-            dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
+            dn_lo: dn_addr as u32, dn_hi: (dn_addr >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: 0,
             convw_off: l.ffn_post_conv,
             pad: [dn_rw, strict_parity() as u32, 1], // pad[2]=1: skip fused post-conv, output raw y into Arena::vec(out)
         };
-        let cpu_side = self.cpu_moe.borrow().as_ref()
-            .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off));
+        let cpu_side = if ws_acq.is_some() {
+            crate::cpu_moe::MoeSide::None
+        } else {
+            self.cpu_moe.borrow().as_ref()
+                .map_or(crate::cpu_moe::MoeSide::None, |c| c.sides(l.gu.off, l.dn.off))
+        };
         let dn_part_off = if cpu_side == crate::cpu_moe::MoeSide::Both {
             self.moe_cpu_batch(d, ntok_exec, x_off, sel, Arena::vec(out), l);
             0
@@ -1337,6 +1346,9 @@ impl Engine {
                 0
             }
         };
+        if let Some((slot_idx, _, _)) = ws_acq {
+            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
+        }
         let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
         if let Some(early_spans) = dual_early {
             self.run_verify_postconv(e, C_DOWN, early_spans, d, slot, Arena::vec(out), Arena::vec(out), l.ffn_post_conv, Arena::vec(mid) as i32, (2 * NKV * HD + E) as u32, ffn_cs_off, dn_part_off, false);

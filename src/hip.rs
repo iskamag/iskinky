@@ -33,6 +33,7 @@ extern "C" {
     fn hipHostFree(p: *mut c_void) -> c_int;
     fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
+    fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
     fn hipStreamCreateWithFlags(s: *mut Stream, flags: u32) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
@@ -306,15 +307,22 @@ struct Stage {
     ptr: *mut c_void,
     slots: usize,
     used: Cell<usize>,
+    main_stream: Stream,
     pf_stream: Stream,
     pf_active: Cell<bool>,
+    w_stream: Stream,
+    w_active: Cell<bool>,
 }
 
 impl Stage {
-    fn new(slots: usize, slot_bytes: usize, pf_stream: Stream) -> Stage {
+    fn new(slots: usize, slot_bytes: usize, main_stream: Stream, pf_stream: Stream, w_stream: Stream) -> Stage {
         let mut p: *mut c_void = null_mut();
         unsafe { chk(hipHostMalloc(&mut p, slots * slot_bytes, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(stage)") };
-        Stage { ptr: p, slots, used: Cell::new(0), pf_stream, pf_active: Cell::new(false) }
+        Stage {
+            ptr: p, slots, used: Cell::new(0),
+            main_stream, pf_stream, pf_active: Cell::new(false),
+            w_stream, w_active: Cell::new(false),
+        }
     }
 }
 
@@ -336,6 +344,10 @@ impl CmdBuf {
             unsafe { chk(hipStreamSynchronize(self.stage.pf_stream), "hipStreamSynchronize(pf)") };
             self.stage.pf_active.set(false);
         }
+        if self.stage.w_active.get() {
+            unsafe { chk(hipStreamSynchronize(self.stage.w_stream), "hipStreamSynchronize(w)") };
+            self.stage.w_active.set(false);
+        }
         if self.t1.get().is_none() { self.t1.set(Some(self.t0.elapsed().as_secs_f64())); }
     }
     #[allow(non_snake_case)]
@@ -354,6 +366,7 @@ pub struct Gpu {
     pub dev: Dev,
     stream: Stream,
     pf_stream: Stream,
+    w_stream: Stream,
     lib: *mut c_void,
     fns: RefCell<HashMap<String, Pso>>,
     stage: std::rc::Rc<Stage>,
@@ -385,6 +398,8 @@ impl Gpu {
             chk(hipStreamCreate(&mut stream), "hipStreamCreate");
             let mut pf_stream: Stream = null_mut();
             chk(hipStreamCreateWithFlags(&mut pf_stream, HIP_STREAM_NON_BLOCKING), "hipStreamCreateWithFlags(pf)");
+            let mut w_stream: Stream = null_mut();
+            chk(hipStreamCreateWithFlags(&mut w_stream, HIP_STREAM_NON_BLOCKING), "hipStreamCreateWithFlags(w)");
             CHECK.with(|c| c.set(std::env::var("INK_CHECK").is_ok()));
             let built = if kv8 { option_env!("INK_KERNELS_KV8_SO") } else { option_env!("INK_KERNELS_SO") };
             let fallback = if kv8 { "libinkling_kernels_kv8.so" } else { "libinkling_kernels.so" };
@@ -407,7 +422,7 @@ impl Gpu {
                 let why = if kv8 { " (the -DKV8 kernel shared object)" } else { "" };
                 panic!("cannot load ROCm kernels{why} from {path}: {msg}");
             }
-            let g = Gpu { dev: Dev, stream, pf_stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(16384, 1024, pf_stream)) };
+            let g = Gpu { dev: Dev, stream, pf_stream, w_stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(65536, 1024, stream, pf_stream, w_stream)) };
             for k in kernels { g.pso(k); }
             g
         }
@@ -455,7 +470,32 @@ impl Gpu {
     pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
     pub fn stream(&self) -> Stream { self.stream }
     pub fn pf_stream(&self) -> Stream { self.pf_stream }
+    pub fn w_stream(&self) -> Stream { self.w_stream }
     pub fn new_event(&self) -> HipEvent { HipEvent::new() }
+    /// Enqueue an asynchronous pinned-Host -> VRAM DMA copy on the dedicated weight-streaming SDMA stream.
+    pub fn memcpy_h2d_async_w(&self, dst_dev: *mut c_void, src_host: *const c_void, bytes: usize) {
+        if bytes == 0 { return; }
+        self.stage.w_active.set(true);
+        unsafe { chk(hipMemcpyAsync(dst_dev, src_host, bytes, HIP_MEMCPY_H2D, self.w_stream), "hipMemcpyAsync(w H2D)") };
+    }
+    /// Record an event on the dedicated weight-streaming SDMA stream (zero host sync).
+    pub fn w_record_event(&self, ev: &HipEvent) {
+        self.stage.w_active.set(true);
+        unsafe { chk(hipEventRecord(ev.raw, self.w_stream), "hipEventRecord(w)") };
+    }
+    /// Make the weight-streaming SDMA stream wait on an event from another stream (zero host sync).
+    pub fn w_wait_event(&self, ev: &HipEvent) {
+        self.stage.w_active.set(true);
+        unsafe { chk(hipStreamWaitEvent(self.w_stream, ev.raw, 0), "hipStreamWaitEvent(w)") };
+    }
+    /// Record an event on the main compute stream (zero host sync).
+    pub fn main_record_event(&self, ev: &HipEvent) {
+        unsafe { chk(hipEventRecord(ev.raw, self.stream), "hipEventRecord(main)") };
+    }
+    /// Make the main compute stream wait on an event from another stream (zero host sync).
+    pub fn main_wait_event(&self, ev: &HipEvent) {
+        unsafe { chk(hipStreamWaitEvent(self.stream, ev.raw, 0), "hipStreamWaitEvent(main)") };
+    }
     /// Create a lightweight encoder on the main compute stream without disturbing an active encoder's bindings.
     pub fn sub_enc(&self) -> Enc {
         Enc { stream: self.stream, binds: RefCell::new([None; 12]), pso: Cell::new(None), stage: self.stage.clone(), slot: 1024 }
@@ -470,6 +510,10 @@ impl Gpu {
         if self.stage.pf_active.get() {
             unsafe { chk(hipStreamSynchronize(self.pf_stream), "hipStreamSynchronize(pf)") };
             self.stage.pf_active.set(false);
+        }
+        if self.stage.w_active.get() {
+            unsafe { chk(hipStreamSynchronize(self.w_stream), "hipStreamSynchronize(w)") };
+            self.stage.w_active.set(false);
         }
     }
 }
@@ -635,10 +679,17 @@ impl Enc {
         assert!(len <= self.slot, "inline kernel argument of {len} bytes exceeds the {}-byte staging slot", self.slot);
         let mut used = self.stage.used.get();
         if used >= self.stage.slots {
-            // reuse only after everything already queued has run
-            unsafe { chk(hipStreamSynchronize(self.stream), "stage sync") };
-            if self.stage.pf_active.get() && self.stream != self.stage.pf_stream {
+            // Stage slots are shared between `main_stream` and `pf_stream`; ALWAYS synchronize
+            // every active stream before wrapping back to slot 0 so no in-flight kernel can have
+            // its inline argument struct overwritten!
+            unsafe { chk(hipStreamSynchronize(self.stage.main_stream), "stage sync(main)") };
+            if self.stage.pf_active.get() {
                 unsafe { chk(hipStreamSynchronize(self.stage.pf_stream), "stage sync(pf)") };
+                self.stage.pf_active.set(false);
+            }
+            if self.stage.w_active.get() {
+                unsafe { chk(hipStreamSynchronize(self.stage.w_stream), "stage sync(w)") };
+                self.stage.w_active.set(false);
             }
             used = 0;
         }

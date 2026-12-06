@@ -1000,8 +1000,8 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
 
     __shared__ uint act_miss_pids[1024];
     __shared__ uint pf_miss_pids[512];
-    __shared__ uint w_stamp[8], w_line[8];
-    __shared__ uint step_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s, stop_s;
+    __shared__ uint w_cnt[8];
+    __shared__ uint step_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s;
 
     if (tid == 0u) {
         const uint step = clk[0] + 1u;
@@ -1009,7 +1009,6 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
         step_s = step;
         act_cnt_s = 0u;
         pf_cnt_s = 0u;
-        stop_s = 0u;
 
         // Pass 1a: scan active sealed pages across all `n_reqs` streams; stamp hits, deduplicate misses via 0xFFFE.
         uint n_am = 0u, hits = 0u;
@@ -1040,45 +1039,51 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     }
     threadgroup_barrier(0);
 
-    // Pass 1b: 256-thread parallel LRU victim selection for active misses (never evicts `stamp >= step`).
+    // Pass 1b: O(cap) 2-tier parallel CLOCK victim selection (256 lines/chunk via wave32 ballot).
+    // Tier 0 prefers empty or cold lines (`stamp + 1 < step`); Tier 1 takes remaining `stamp < step`
+    // lines (strictly never evicting any line touched on the current `step`).
     const uint step = step_s;
     const uint n_am = n_am_s;
-    for (uint m = 0u; m < n_am; m++) {
-        uint bs = 0xFFFFFFFFu, bc = 0xFFFFFFFFu;
-        for (uint c = tid; c < cap; c += 256u) {
-            const uint st = (l2p[c] == 0xFFFFFFFFu) ? 0u : lstamp[c];
-            if (st < bs || (st == bs && c < bc)) { bs = st; bc = c; }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint os = (uint) simd_shuffle_xor((int) bs, off);
-            const uint oc = (uint) simd_shuffle_xor((int) bc, off);
-            if (os < bs || (os == bs && oc < bc)) { bs = os; bc = oc; }
-        }
-        if (lane == 0u) { w_stamp[sg] = bs; w_line[sg] = bc; }
-        threadgroup_barrier(0);
-        if (tid == 0u) {
-            uint gs = w_stamp[0], gc = w_line[0];
+    const uint start0 = cap ? ((step * 257u) % cap) : 0u;
+    for (uint tier = 0u; tier < 2u && act_cnt_s < n_am; tier++) {
+        for (uint base = 0u; base < cap && act_cnt_s < n_am; base += 256u) {
+            const uint off = base + tid;
+            bool ok = false;
+            uint line = 0u;
+            if (off < cap) {
+                line = off + start0;
+                if (line >= cap) line -= cap;
+                const uint old = l2p[line];
+                const uint st = (old == 0xFFFFFFFFu) ? 0u : lstamp[line];
+                ok = (tier == 0u) ? (old == 0xFFFFFFFFu || st + 1u < step) : (st < step);
+            }
+            const uint wmask = (uint) __ballot(ok);
+            const uint wpop = __popc(wmask);
+            const uint wrank = __popc(wmask & ((1u << lane) - 1u));
+            if (lane == 0u) w_cnt[sg] = wpop;
+            threadgroup_barrier(0);
+            uint wbase = 0u, tot = 0u;
             #pragma unroll
-            for (uint w = 1u; w < 8u; w++) {
-                if (w_stamp[w] < gs || (w_stamp[w] == gs && w_line[w] < gc)) { gs = w_stamp[w]; gc = w_line[w]; }
+            for (uint w = 0u; w < 8u; w++) {
+                if (w < sg) wbase += w_cnt[w];
+                tot += w_cnt[w];
             }
-            if (gs >= step || gc >= cap) {
-                stop_s = 1u;
-            } else {
-                const uint pid = act_miss_pids[m];
-                const uint old = l2p[gc];
+            const uint base_idx = act_cnt_s;
+            const uint idx = base_idx + wbase + wrank;
+            if (ok && idx < n_am) {
+                const uint pid = act_miss_pids[idx];
+                const uint old = l2p[line];
                 if (old < full_n) p2l[old] = 0xFFFFu;
-                l2p[gc] = pid;
-                lstamp[gc] = step;
-                p2l[pid] = (ushort) gc;
-                const uint idx = act_cnt_s++;
+                l2p[line] = pid;
+                lstamp[line] = step;
+                p2l[pid] = (ushort) line;
                 MISS_ACT[1u + idx * 2u + 0u] = pid;
-                MISS_ACT[1u + idx * 2u + 1u] = gc;
+                MISS_ACT[1u + idx * 2u + 1u] = line;
             }
+            threadgroup_barrier(0);
+            if (tid == 0u) act_cnt_s = min(n_am, base_idx + tot);
+            threadgroup_barrier(0);
         }
-        threadgroup_barrier(0);
-        if (stop_s) break;
     }
 
     if (tid == 0u) {
@@ -1092,7 +1097,6 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
 
         // Pass 2a: scan dual-topK prefetch pages (`top_k .. prefetch_k`) if enabled.
         uint n_pm = 0u;
-        stop_s = 0u;
         if (a.has_pf) {
             const uint pm_lim = min(a.max_pf_miss, 512u);
             for (uint r = 0u; r < a.n_reqs; r++) {
@@ -1123,45 +1127,49 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     }
     threadgroup_barrier(0);
 
-    // Pass 2b: reserve LRU victim lines for dual-topK async prefetch (strictly `stamp < step` so
-    // neither active pages nor earlier prefetch victims of this step can ever be evicted).
+    // Pass 2b: O(cap) 2-tier parallel CLOCK victim reservation for dual-topK async prefetch
+    // (strictly `stamp < step`, never evicting active pages or earlier victims of this step).
     const uint n_pm = n_pm_s;
-    for (uint m = 0u; m < n_pm; m++) {
-        uint bs = 0xFFFFFFFFu, bc = 0xFFFFFFFFu;
-        for (uint c = tid; c < cap; c += 256u) {
-            const uint st = (l2p[c] == 0xFFFFFFFFu) ? 0u : lstamp[c];
-            if (st < bs || (st == bs && c < bc)) { bs = st; bc = c; }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint os = (uint) simd_shuffle_xor((int) bs, off);
-            const uint oc = (uint) simd_shuffle_xor((int) bc, off);
-            if (os < bs || (os == bs && oc < bc)) { bs = os; bc = oc; }
-        }
-        if (lane == 0u) { w_stamp[sg] = bs; w_line[sg] = bc; }
-        threadgroup_barrier(0);
-        if (tid == 0u) {
-            uint gs = w_stamp[0], gc = w_line[0];
+    const uint start1 = cap ? ((start0 + 131u) % cap) : 0u;
+    for (uint tier = 0u; tier < 2u && pf_cnt_s < n_pm; tier++) {
+        for (uint base = 0u; base < cap && pf_cnt_s < n_pm; base += 256u) {
+            const uint off = base + tid;
+            bool ok = false;
+            uint line = 0u;
+            if (off < cap) {
+                line = off + start1;
+                if (line >= cap) line -= cap;
+                const uint old = l2p[line];
+                const uint st = (old == 0xFFFFFFFFu) ? 0u : lstamp[line];
+                ok = (tier == 0u) ? (old == 0xFFFFFFFFu || st + 1u < step) : (st < step);
+            }
+            const uint wmask = (uint) __ballot(ok);
+            const uint wpop = __popc(wmask);
+            const uint wrank = __popc(wmask & ((1u << lane) - 1u));
+            if (lane == 0u) w_cnt[sg] = wpop;
+            threadgroup_barrier(0);
+            uint wbase = 0u, tot = 0u;
             #pragma unroll
-            for (uint w = 1u; w < 8u; w++) {
-                if (w_stamp[w] < gs || (w_stamp[w] == gs && w_line[w] < gc)) { gs = w_stamp[w]; gc = w_line[w]; }
+            for (uint w = 0u; w < 8u; w++) {
+                if (w < sg) wbase += w_cnt[w];
+                tot += w_cnt[w];
             }
-            if (gs >= step || gc >= cap) {
-                stop_s = 1u;
-            } else {
-                const uint pid = pf_miss_pids[m];
-                const uint old = l2p[gc];
+            const uint base_idx = pf_cnt_s;
+            const uint idx = base_idx + wbase + wrank;
+            if (ok && idx < n_pm) {
+                const uint pid = pf_miss_pids[idx];
+                const uint old = l2p[line];
                 if (old < full_n) p2l[old] = 0xFFFFu;
-                l2p[gc] = pid;
-                lstamp[gc] = step;
+                l2p[line] = pid;
+                lstamp[line] = step;
                 // Do NOT set `p2l[pid]` yet; `k_hot_cache_fill(publish_map=1)` publishes after copy.
-                const uint idx = pf_cnt_s++;
                 MISS_PF[1u + idx * 2u + 0u] = pid;
-                MISS_PF[1u + idx * 2u + 1u] = gc;
+                MISS_PF[1u + idx * 2u + 1u] = line;
             }
+            threadgroup_barrier(0);
+            if (tid == 0u) pf_cnt_s = min(n_pm, base_idx + tot);
+            threadgroup_barrier(0);
         }
-        threadgroup_barrier(0);
-        if (stop_s) break;
     }
 
     if (tid == 0u && a.has_pf) {

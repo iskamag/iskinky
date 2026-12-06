@@ -317,6 +317,9 @@ pub static KV_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub static KV_HOST_MIB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// VRAM hot-page cache lines per full slot for `--kv-host --sparse-topk` (`--kv-host-cache-pages N` / `INK_KV_HOST_CACHE=N`; -1 = auto, 0 = off)
 pub static KV_HOST_CACHE_PAGES: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(-1);
+/// Minimum outer MoE layers (`0..6`, `18..24`) forced to Host RAM for async SDMA weight streaming
+/// (`--weight-stream-layers N` / `INK_WEIGHT_STREAM_LAYERS=N`; 0 = auto-spill only when VRAM needs headroom)
+pub static WEIGHT_STREAM_LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// hybrid WHT-KV4 (8 full-attention slots) + KV8 (40 SWA slots), implies paged mode (`--kv4` / `INK_KV4_FULL=1`)
 pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// all-48 WHT-KV4 (both full-attention and SWA slots use 4-bit Gaussian Lloyd-Max, `--kv4-all` / `INK_KV4_SWA=1`)
@@ -1520,6 +1523,11 @@ pub struct Engine {
     pub whost: Buf,
     /// CPU expert FFN for the host-tiered experts (`None` when INK_CPU_MOE=0 or the CPU lacks AVX2)
     pub cpu_moe: std::cell::RefCell<Option<crate::cpu_moe::CpuMoe>>,
+    /// Async double-buffered outer-layer MoE weight streaming over `Gpu::w_stream` (`None` when all
+    /// outer MoE layers are VRAM-resident or `INK_NO_WEIGHT_STREAM=1`)
+    pub weight_stream: Option<crate::wstream::WeightStream>,
+    /// True while the current forward pass is actively streaming host-tiered outer MoE layers
+    wstream_active: Cell<bool>,
     /// fp16 activation staging for the prefill GEMMs' fdot2 consumers (k_gemm_p / k_moe_gemm_p):
     /// one slab per dispatch, written by k_f32_to_f16 into buffer slot 3
     xg: std::cell::RefCell<Option<Buf>>,
@@ -1768,6 +1776,8 @@ pub struct LoadOpts {
     pub page_budget: Option<crate::paged::PageBudget>,
     /// extra VRAM bytes withheld from `page_budget` (e.g. for `--dspark` weights + draft KV)
     pub extra_reserve_bytes: usize,
+    /// optional minimum outer MoE layers to spill to pinned Host RAM for async SDMA weight streaming
+    pub weight_stream_layers: usize,
 }
 
 impl Default for LoadOpts {
@@ -1787,6 +1797,7 @@ impl Default for LoadOpts {
             streams: 1,
             page_budget: None,
             extra_reserve_bytes: 0,
+            weight_stream_layers: 0,
         }
     }
 }
@@ -1865,6 +1876,47 @@ impl Engine {
     #[inline]
     pub fn swa_keep_pages(&self) -> usize { crate::paged::swa_keep_pages(self.swa_win) }
 
+    /// Begin an optional async outer-layer weight-streaming pass (`ntok >= 4` or forced via
+    /// `INK_WEIGHT_STREAM=1` / `--weight-stream-layers`). Returns true if active for this step.
+    pub(super) fn wstream_begin(&self, ntok: usize) -> bool {
+        let Some(ws) = self.weight_stream.as_ref() else {
+            self.wstream_active.set(false);
+            return false;
+        };
+        let force = env_flag("INK_WEIGHT_STREAM");
+        let active = !env_flag("INK_NO_WEIGHT_STREAM") && (force || ntok >= 4);
+        self.wstream_active.set(active);
+        if active {
+            ws.begin_step(&self.gpu);
+        }
+        active
+    }
+
+    #[inline]
+    pub(super) fn wstream_end(&self) {
+        self.wstream_active.set(false);
+    }
+
+    #[inline]
+    pub(super) fn wstream_acquire(&self, e: &Enc, ip: usize) -> Option<(usize, Option<u64>, Option<u64>)> {
+        if !self.wstream_active.get() { return None; }
+        self.weight_stream.as_ref()?.acquire_layer(&self.gpu, e, ip)
+    }
+
+    #[inline]
+    pub(super) fn wstream_release(&self, e: &Enc, ip: usize, slot_idx: usize, wrap_next_step: bool) {
+        if let Some(ws) = self.weight_stream.as_ref() {
+            ws.release_layer(&self.gpu, e, ip, slot_idx, wrap_next_step);
+        }
+    }
+
+    /// Telemetry for async outer-layer weight streaming: `(n_layers, n_slots, dma_bytes, dma_copies, hits)`.
+    pub fn weight_stream_stats(&self) -> Option<(usize, usize, u64, u64, u64)> {
+        let ws = self.weight_stream.as_ref()?;
+        let (bytes, copies, hits) = ws.stats();
+        Some((ws.order.len(), ws.slots.len(), bytes, copies, hits))
+    }
+
     pub fn load(path: &str, max_ctx: usize) -> Engine {
         let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
         let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
@@ -1878,7 +1930,7 @@ impl Engine {
         Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, sparse: env_sparse_cfg(), ..Default::default() })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, full_fmt: full_fmt_in, swa_fmt: swa_fmt_in, swa_window, sparse, kv_host: kv_host_in, kv_host_mib: kv_host_mib_in, kv_host_cache_pages: kv_host_cache_in, streams, page_budget, extra_reserve_bytes } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, full_fmt: full_fmt_in, swa_fmt: swa_fmt_in, swa_window, sparse, kv_host: kv_host_in, kv_host_mib: kv_host_mib_in, kv_host_cache_pages: kv_host_cache_in, streams, page_budget, extra_reserve_bytes, weight_stream_layers: ws_layers_in } = o;
         let swa_win = validate_swa_window(
             swa_window
                 .or_else(|| std::env::var("INK_SWA_WINDOW").ok().and_then(|v| v.parse().ok()))
@@ -2022,13 +2074,64 @@ impl Engine {
             let max_fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
             want_hot_lines.min(max_fp) * crate::paged::FULL_SLOTS * full_fmt.page_bytes()
         } else { 0 };
+        let min_outer_spill = ws_layers_in
+            .max(std::env::var("INK_WEIGHT_STREAM_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+            .max(WEIGHT_STREAM_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
         let budget = crate::hip::weight_budget_with_kv(
             max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes + hot_pre_reserve,
             kv_host, Some(swa_win), Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
         );
-        let mut pl = crate::tier::plan(&g, budget);
+        let allow_ws = !env_flag("INK_NO_WEIGHT_STREAM");
+        let force_ws = min_outer_spill > 0 || env_flag("INK_WEIGHT_STREAM");
+        let mut pl = crate::tier::plan_with_spill(&g, budget, min_outer_spill);
+        let (n_outer0, max_gu0, max_dn0) = pl.outer_host_moe_stats();
+        let want_ws = allow_ws && n_outer0 >= 1 && (force_ws || streams >= 4 || n_outer0 >= 2);
+        let mut ws_slots = 0usize;
+        if want_ws {
+            // Reserve exact VRAM for the staging ring + a healthy hot-page cache floor on
+            // `--kv-host --sparse-topk` so high-B long-ctx configs (e.g. B=40, c=32K) fit their
+            // entire active sparse working set (`streams * (top_k + sink + recent + prefetch)`)
+            // without LRU thrashing!
+            let hot_floor = if page_budget.is_some() && want_hot_lines > 0 {
+                let max_fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
+                want_hot_lines.min(1536).min(max_fp) * crate::paged::FULL_SLOTS * full_fmt.page_bytes()
+            } else { 0 };
+            ws_slots = crate::wstream::WeightStream::choose_slots(n_outer0.max(min_outer_spill));
+            let mut stage_bytes = ws_slots * (max_gu0 + max_dn0);
+            pl = crate::tier::plan_with_spill(&g, budget.saturating_sub(stage_bytes + hot_floor), min_outer_spill);
+            let (n_outer1, max_gu1, max_dn1) = pl.outer_host_moe_stats();
+            let slots1 = crate::wstream::WeightStream::choose_slots(n_outer1.max(min_outer_spill));
+            if slots1 != ws_slots {
+                ws_slots = slots1;
+                stage_bytes = ws_slots * (max_gu1 + max_dn1);
+                pl = crate::tier::plan_with_spill(&g, budget.saturating_sub(stage_bytes + hot_floor), min_outer_spill);
+            }
+        }
         let (w, whost) = gpu.load_weights(&g, &mut pl);
+        let ws_infos: Vec<crate::wstream::StreamLayerInfo> = if want_ws {
+            let mut infos = Vec::new();
+            for l in 0..N_PHYS {
+                if l >= LOOP_START && l < LOOP_END { continue; }
+                let gu_n = format!("blk.{l}.ffn_gate_up_exps.weight");
+                let dn_n = format!("blk.{l}.ffn_down_exps.weight");
+                let gu_t = pl.by_name.get(&gu_n).map(|&i| &pl.tensors[i]);
+                let dn_t = pl.by_name.get(&dn_n).map(|&i| &pl.tensors[i]);
+                let gu_host = gu_t.filter(|t| t.tier == crate::tier::Tier::Host);
+                let dn_host = dn_t.filter(|t| t.tier == crate::tier::Tier::Host);
+                if gu_host.is_some() || dn_host.is_some() {
+                    infos.push(crate::wstream::StreamLayerInfo {
+                        layer: l,
+                        gu_host_ptr: gu_host.map(|t| unsafe { (whost.dev_ptr() as *const u8).add(t.off as usize) as *const std::ffi::c_void }),
+                        gu_bytes: gu_host.map_or(0, |t| t.bytes as usize),
+                        dn_host_ptr: dn_host.map(|t| unsafe { (whost.dev_ptr() as *const u8).add(t.off as usize) as *const std::ffi::c_void }),
+                        dn_bytes: dn_host.map_or(0, |t| t.bytes as usize),
+                    });
+                }
+            }
+            infos
+        } else { Vec::new() };
         crate::tier::set_plan(pl);
+        let weight_stream = if want_ws { crate::wstream::WeightStream::new(&gpu, ws_infos, ws_slots) } else { None };
 
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::new();
@@ -2266,7 +2369,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
-            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
+            g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), weight_stream, wstream_active: Cell::new(false), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, base_slot_kind,
             loop_kv, swa_win, swa_win_probe: [swa_win as u32; N_SLOT], kv_qbits_probe: [(0, 0); N_SLOT], kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
             qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
@@ -2368,7 +2471,15 @@ impl Engine {
                     let host_mib = kv_host_mib.unwrap_or(2048).max(16);
                     let host_avail = (host_mib << 20).saturating_sub(full_tail_bytes);
                     let host_cap_pages = (host_avail / (n_full * full_pb)).max(full_min);
-                    let mut n_full_p = host_cap_pages.min(full_max).max(full_min);
+                    // On `--kv-host --sparse-topk`, each full page consumes 16.5 KiB of VRAM Quest
+                    // summary; cap at `streams * full_tbl` (+256 slack) when `sparse.enabled()` so
+                    // surplus Host-RAM pages beyond `streams * max_ctx` don't steal VRAM from hot-cache!
+                    let full_cap_hi = if sparse.enabled() {
+                        (full_tbl * streams + 256).max(full_min)
+                    } else {
+                        full_max
+                    };
+                    let mut n_full_p = host_cap_pages.min(full_cap_hi).max(full_min);
                     let sum_per_page = if sparse.enabled() { n_full * NKV * crate::sparse::QUEST_SUM_BYTES } else { 0 };
                     let swa_min_bytes = swa_min * n_swa * swa_pb;
                     assert!(page_budget_bytes >= swa_min_bytes,
@@ -2380,7 +2491,12 @@ impl Engine {
                     }
                     let spare_after_sum = page_budget_bytes.saturating_sub(swa_min_bytes + n_full_p * sum_per_page);
                     if want_hot_lines > 0 && spare_after_sum > 0 {
-                        let max_hot_vram = spare_after_sum / 2;
+                        // Once mandatory `swa_min` and Quest summaries are covered, prioritize the
+                        // VRAM hot-page cache up to `want_hot_lines` (avoiding LRU thrash when
+                        // `B * (top_k + sink + recent)` exceeds `cap_pages`), leaving remaining
+                        // VRAM for surplus SWA pages.
+                        let p2l_bytes = n_full * n_full_p * 2;
+                        let max_hot_vram = spare_after_sum.saturating_sub(p2l_bytes);
                         let line_bytes = n_full * full_pb + n_full * 8;
                         hot_cap_pages = want_hot_lines.min(n_full_p).min(max_hot_vram / line_bytes);
                     }
