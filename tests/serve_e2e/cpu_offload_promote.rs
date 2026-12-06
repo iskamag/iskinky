@@ -278,3 +278,155 @@ fn a_demoted_stream_detaches_its_mount_and_keeps_decoding() {
     println!("[hetero serve] mounted stream: {ctx_tokens} cached, {} CPU tokens, mount detached",
              st.cpu_decode_tokens);
 }
+
+fn run_loop_kv_cpu_role(mode: &str) {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::env::set_var("INK_PAGED_KV", "1");
+    std::env::set_var("INK_LOOP_KV", mode);
+
+    let prompt = "The architecture of heterogeneous CPU and GPU inference engines relies on clean page-level KV handoff so streams can demote during long prefills and promote back to the GPU immediately.";
+    let (n_gpu1, n_cpu, n_gpu2) = (4usize, 6usize, 6usize);
+    let total_steps = n_gpu1 + n_cpu + n_gpu2;
+
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1536,
+            kv8: true,
+            kv4: true,
+            streams: 4,
+            page_budget: Some(PageBudget::with_mib_and_split(512, 0.55)),
+            ..Default::default()
+        },
+    );
+    std::env::remove_var("INK_LOOP_KV");
+    assert_eq!(eng.loop_kv.name(), mode);
+    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
+    let tk = Tokenizer::load(&eng.g);
+    let toks = tk.encode(prompt, true);
+
+    // 1. Pure-GPU reference across all 16 decode steps under INK_LOOP_KV + --kv4 + --loop-cd
+    let (feed, ref_lgs) = {
+        let mut s = Session::new(&eng, &tk);
+        let first = s.prefill(&toks);
+        let mut feed = vec![first];
+        let mut lgs = Vec::with_capacity(total_steps);
+        let mut pos = toks.len();
+        for _ in 0..total_steps {
+            eng.set_tokens(pos, &[*feed.last().unwrap()]);
+            eng.step(pos, true, true).waitUntilCompleted();
+            lgs.push(eng.logits().to_vec());
+            feed.push(eng.token_at(pos + 1));
+            pos += 1;
+        }
+        (feed, lgs)
+    };
+
+    // 2. GPU (4) -> Demote -> Pure CPU (6) -> Promote -> GPU (6)
+    let cpu_model = Arc::new(CpuModel::from_engine(&eng).expect("AVX2 CpuModel"));
+    let mut cpu_dec = CpuDecoder::new(Arc::clone(&cpu_model), 6);
+
+    let mut s = Session::new(&eng, &tk);
+    let _ = s.prefill(&toks);
+    let mut pos = toks.len();
+    for i in 0..n_gpu1 {
+        eng.set_tokens(pos, &[feed[i]]);
+        eng.step(pos, true, true).waitUntilCompleted();
+        pos += 1;
+    }
+
+    let mut cpu_st = eng.demote_stream_to_cpu(0, feed[n_gpu1]);
+
+    // 2a. Verify demote -> immediate promote is bit-identical on GPU (proves zero page/slot corruption).
+    {
+        eng.promote_stream_to_gpu(0, &cpu_st);
+        eng.set_tokens(pos, &[feed[n_gpu1]]);
+        eng.step(pos, true, true).waitUntilCompleted();
+        let max_d = ref_lgs[n_gpu1].iter().zip(eng.logits()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(max_d, 0.0, "{mode}: demote->promote roundtrip drifted by {max_d:e}");
+        eng.reset_stream(0);
+    }
+
+    let mut sum_kl_cpu = 0.0f64;
+    let mut agree_cpu = 0usize;
+    let tc0 = std::time::Instant::now();
+    for i in n_gpu1..n_gpu1 + n_cpu {
+        let (_am, lg) = cpu_dec.step(&mut cpu_st, feed[i], eng.loop_cd.get(), eng.loop_cd_pass.get());
+        let (kl, ap, aq) = kld(&ref_lgs[i], lg, eng.softcap);
+        sum_kl_cpu += kl;
+        if ap == aq { agree_cpu += 1; }
+        pos += 1;
+    }
+    let cpu_tps = n_cpu as f64 / tc0.elapsed().as_secs_f64();
+
+    eng.promote_stream_to_gpu(0, &cpu_st);
+    let mut sum_kl_gpu2 = 0.0f64;
+    let mut agree_gpu2 = 0usize;
+    for i in n_gpu1 + n_cpu..total_steps {
+        eng.set_tokens(pos, &[feed[i]]);
+        eng.step(pos, true, true).waitUntilCompleted();
+        let (kl, ap, aq) = kld(&ref_lgs[i], eng.logits(), eng.softcap);
+        sum_kl_gpu2 += kl;
+        if ap == aq { agree_gpu2 += 1; }
+        pos += 1;
+    }
+
+    let mean_kl_cpu = sum_kl_cpu / n_cpu as f64;
+    let mean_kl_gpu2 = sum_kl_gpu2 / n_gpu2 as f64;
+    eprintln!(
+        "[hetero+kv4+loop_kv={mode}] CPU {n_cpu} tok @ {cpu_tps:.2} tok/s (KLD={mean_kl_cpu:.6}, argmax={agree_cpu}/{n_cpu}) | GPU post-promote (KLD={mean_kl_gpu2:.6}, argmax={agree_gpu2}/{n_gpu2})"
+    );
+    // `l02` stays ~0.0003 KLD; `last` feeds Pass 2's KV to Pass 0/1 so MoE routers are more sensitive
+    // to Q8_0 CPU activation quantization (~0.024 KLD, 6/6 argmax, bit-exact demote->promote).
+    let kld_lim = if mode == "last" { 0.05 } else { 0.015 };
+    assert!(mean_kl_cpu < kld_lim, "{mode}: CPU decoder KLD too high: {mean_kl_cpu}");
+    assert!(agree_cpu + 1 >= n_cpu, "{mode}: CPU decoder argmax too low: {agree_cpu}/{n_cpu}");
+    assert!(mean_kl_gpu2 < kld_lim, "{mode}: post-promote GPU KLD too high: {mean_kl_gpu2}");
+    assert!(agree_gpu2 + 1 >= n_gpu2, "{mode}: post-promote GPU argmax too low: {agree_gpu2}/{n_gpu2}");
+
+    // 3. Scheduler demote/promote end-to-end under INK_LOOP_KV + --kv4 + --cpu-offload (l02)
+    if mode == "l02" {
+        let short_prompt = tk.encode("Count from one to twenty carefully: 1, 2, 3, 4,", true);
+        let mut long_text = String::from("Summarize the key principles of distributed systems:\n");
+        for i in 0..70 {
+            long_text.push_str(&format!("Section {i}: Consensus protocols balance consistency, availability, and partition tolerance across replicated state machines.\n"));
+        }
+        let long_prompt: Vec<u32> = tk.encode(&long_text, true).into_iter().take(1024).collect();
+        let mut srv = PagedBatchEngine::new(&eng, 4)
+            .with_prefix_sharing(false)
+            .with_cpu_offload(true, 256);
+        let id1 = srv.admit(ServeReq::greedy(short_prompt, 24, Some(tk.eos))).unwrap();
+        for _ in 0..3 { srv.step(); }
+        let id2 = srv.admit(ServeReq::greedy(long_prompt, 12, Some(tk.eos))).unwrap();
+        let outcomes = srv.run();
+        let st = srv.stats();
+        eprintln!(
+            "[hetero serve kv4+l02] demotions={} promotions={} cpu_tokens={} | free SWA {}/{} full {}/{}",
+            st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens,
+            st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().any(|o| o.id == id1) && outcomes.iter().any(|o| o.id == id2));
+        assert!(st.cpu_demotions >= 1 && st.cpu_decode_tokens >= 1 && st.cpu_promotions >= 1);
+        assert_eq!(st.free_swa_pages, st.total_swa_pages, "SWA page leak");
+        assert_eq!(st.free_full_pages, st.total_full_pages, "full page leak");
+    }
+}
+
+#[test]
+#[ignore]
+fn cpu_decoder_loop_kv_kv4_roundtrip_and_scheduler() {
+    if let Ok(mode) = std::env::var("CPU_LOOP_KV_MODE") {
+        run_loop_kv_cpu_role(&mode);
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for mode in ["l02", "last"] {
+        let st = std::process::Command::new(&exe)
+            .args(["--exact", "cpu_offload_promote::cpu_decoder_loop_kv_kv4_roundtrip_and_scheduler", "--ignored", "--nocapture"])
+            .env("CPU_LOOP_KV_MODE", mode)
+            .status().unwrap();
+        assert!(st.success(), "cpu_decoder_loop_kv_kv4 {mode} failed");
+    }
+}

@@ -1767,10 +1767,11 @@ struct TileFx {
 #endif
     }
     double val4(uint pos, uint w, uint g, uint d) const {
+        static constexpr float lut[16] = KV4_LUT_VALUES;
         const uchar * blk = kv4.data() + ((size_t) (pos / KV_PAGE) * 2 * NKV + w * NKV + g) * KV4_BLK_BYTES;
         const uint word = ((const uint *) (blk + (pos % KV_PAGE) * 64u))[d / 8];
         const float sc = ((const float *) (blk + KV4_BLK_WORDS_B))[pos % KV_PAGE];
-        return (double) (h16) ((float(int((word >> ((d & 7u) * 4)) & 0xFu)) - 7.5f) * sc);
+        return (double) (h16) (lut[(word >> ((d & 7u) * 4)) & 0xFu] * sc);
     }
 };
 

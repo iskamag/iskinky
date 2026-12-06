@@ -24,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::engine::{Engine, PrefillOpts, EXT, NCH, N_SLOT};
-use crate::paged::{page_bytes, KV_BLK, SWA_SLOTS};
+use crate::paged::{page_bytes, KV_BLK};
 use crate::pgdisk::{
     advise_dontneed, align_up, align_up_u64, open_persistent_read, open_persistent_write,
     AlignedBuf, DISK_ALIGN,
@@ -501,7 +501,6 @@ pub fn save_stream(
     let full_pb = eng.kind_page_bytes(1);
     let swa_pb = page_bytes(eng.kvb);
     let (n_swa_slots, n_full_slots) = eng.paged_slot_counts();
-    assert_eq!(n_swa_slots, SWA_SLOTS);
 
     // Collect live SWA pages if exact-paste persistence is requested.
     let swa_live: Vec<(i64, u32)> = if opts.save_swa {

@@ -23,8 +23,8 @@ use crate::cpu_moe::{
     sigm, situ_8_avx2, tanh_f32_avx2, DnTy, GuTy,
 };
 use crate::engine::{
-    slot_of, Engine, LoopW, BLOCK, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH, NKV, NREL,
-    N_PASS, N_PHYS, N_SLOT, TOPK,
+    slot_of, Engine, LoopKv, LoopW, BLOCK, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH,
+    NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::gguf::{T_Q4_K, T_Q8_0};
 use crate::kv4::{
@@ -123,6 +123,8 @@ pub struct CpuModel {
     layers: Vec<CpuLayer>,
     loops: Vec<LoopW>,
     slot_kind: Vec<(bool, usize)>,
+    kv_writes: Vec<bool>,
+    pub loop_kv: LoopKv,
     pub n_swa: usize,
     pub n_full: usize,
     pub n_vocab: usize,
@@ -241,7 +243,7 @@ impl CpuModel {
             let t = eng.g.tensor(name);
             unsafe { map_base.add(t.file_off as usize) as usize }
         };
-        let hm = |name: &str, qw: &crate::engine::QW| -> Option<HostMat> {
+        let hm_embd = |name: &str, qw: &crate::engine::QW| -> Option<HostMat> {
             if qw.ty != T_Q8_0 && qw.ty != T_Q4_K {
                 return None;
             }
@@ -253,11 +255,21 @@ impl CpuModel {
                 ty: qw.ty,
             })
         };
-        let tok_embd = hm("token_embd.weight", &eng.tok_embd)?;
+        // Dense attention / output matvecs use `run_q8_rows` (Q8_0 only).
+        let hm = |name: &str, qw: &crate::engine::QW| -> Option<HostMat> {
+            if qw.ty != T_Q8_0 {
+                return None;
+            }
+            Some(HostMat {
+                ptr: tensor_ptr(name),
+                rows: qw.rows as usize,
+                k: qw.k as usize,
+                row_bytes: qw.row_bytes as usize,
+                ty: qw.ty,
+            })
+        };
+        let tok_embd = hm_embd("token_embd.weight", &eng.tok_embd)?;
         let output = hm("output.weight", &eng.output)?;
-        if output.ty != T_Q8_0 {
-            return None;
-        }
         let mut layers = Vec::with_capacity(N_PHYS);
         for (i, l) in eng.layers.iter().enumerate() {
             let n = |s: &str| format!("blk.{i}.{s}");
@@ -357,6 +369,8 @@ impl CpuModel {
                 forget: w.forget,
             }).collect(),
             slot_kind: eng.slot_kind.clone(),
+            kv_writes: eng.kv_writes.clone(),
+            loop_kv: eng.loop_kv,
             n_swa,
             n_full,
             n_vocab: eng.n_vocab,
@@ -505,6 +519,7 @@ pub struct CpuStreamState {
     pub swa_min_kpos: usize,
     pub next_tok: u32,
     pub in_think: bool,
+    pub loop_kv: LoopKv,
     pub kv8: bool,
     pub kv4: bool,
     pub n_swa: usize,
@@ -526,6 +541,7 @@ impl CpuStreamState {
             swa_min_kpos: 0,
             next_tok,
             in_think: false,
+            loop_kv: m.loop_kv,
             kv8: m.kv8,
             kv4: m.kv4,
             n_swa: m.n_swa,
@@ -647,6 +663,7 @@ struct AttnCtx {
     slot: usize,
     pos: usize,
     tau: f32,
+    write_kv: bool,
     q: *const f32,
     k: *const f32,
     v: *const f32,
@@ -1057,6 +1074,46 @@ unsafe fn axpy_f32_avx2(dst: *mut f32, scale: f32, src: *const f32, n: usize) {
     }
 }
 
+/// `dst[i] = dst[i] * scale + src[i]` (online softmax rescale + accumulate).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn scale_add_f32_avx2(dst: *mut f32, scale: f32, src: *const f32, n: usize) {
+    let vs = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d = _mm256_loadu_ps(dst.add(i));
+        let s = _mm256_loadu_ps(src.add(i));
+        _mm256_storeu_ps(dst.add(i), _mm256_fmadd_ps(d, vs, s));
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) = *dst.add(i) * scale + *src.add(i);
+        i += 1;
+    }
+}
+
+/// Unpack one 128-dim WHT-KV4 row (16 u32 nibble words + fp32 scale) into `dst[0..128]`
+/// using pure-register AVX2 16-entry Gaussian Lloyd-Max LUT lookup (`vpermps` + `vblendvps`).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn kv4_unpack_128_avx2(words: *const u32, sc: f32, dst: *mut f32) {
+    let lut = crate::kv4::KV4_LUT.as_ptr();
+    let lut_lo = _mm256_loadu_ps(lut);
+    let lut_hi = _mm256_loadu_ps(lut.add(8));
+    let vsc = _mm256_set1_ps(sc);
+    let vshift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+    let vmask = _mm256_set1_epi32(0xF);
+    for wi in 0..16usize {
+        let w = _mm256_set1_epi32(*words.add(wi) as i32);
+        let nib = _mm256_and_si256(_mm256_srlv_epi32(w, vshift), vmask);
+        let lo = _mm256_permutevar8x32_ps(lut_lo, nib);
+        let hi = _mm256_permutevar8x32_ps(lut_hi, nib);
+        let sel = _mm256_castsi256_ps(_mm256_slli_epi32(nib, 28));
+        let f = _mm256_mul_ps(_mm256_blendv_ps(lo, hi, sel), vsc);
+        _mm256_storeu_ps(dst.add(wi * 8), f);
+    }
+}
+
 /// Exact per-KV-group decode attention (matches `k_attn_paged_d_impl` and `k_attn_paged_kv4_core`).
 /// Each KV group `g` writes disjoint bytes inside `state.cs`, `state.*_pages`, and `out`.
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -1155,41 +1212,73 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
         v_now[d] = vx[d] * vf;
     }
 
-    // Write current (k_now, v_now) into the exact GPU page-block layout for this (slot_i, page, off)
+    // Encode current (k_now, v_now) into exact storage precision for the diagonal (`k_cur`, `v_cur`),
+    // and persist into the GPU-layout page only when `c.write_kv` is true (`INK_LOOP_KV` readers
+    // and `--loop-cd` contrast tails use their own local diagonal without clobbering the owner's row).
     let cur_page = pos / KV_BLK;
     let cur_off = pos % KV_BLK;
+    let mut k_cur = [0.0f32; HD];
+    let mut v_cur = [0.0f32; HD];
     if use_kv4 {
-        let pbuf = st.full_pages.get_mut(&cur_page).expect("missing cpu full page");
-        let slot_off = slot_i * KV4_PAGE_BYTES;
-        let k_blk = slot_off + g * KV4_BLK_BYTES;
-        let v_blk = slot_off + (NKV + g) * KV4_BLK_BYTES;
         let (k_words, k_sc) = encode_kv4_row(slot_i as u32, g as u32, &k_now);
         let (v_words, v_sc) = encode_kv4_row(slot_i as u32, g as u32, &v_now);
-        let kp = pbuf.as_mut_ptr().add(k_blk);
-        let vp = pbuf.as_mut_ptr().add(v_blk);
-        std::ptr::copy_nonoverlapping(k_words.as_ptr() as *const u8, kp.add(cur_off * 64), 64);
-        std::ptr::copy_nonoverlapping(v_words.as_ptr() as *const u8, vp.add(cur_off * 64), 64);
-        *(kp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = k_sc;
-        *(vp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = v_sc;
+        if c.write_kv {
+            let pbuf = st.full_pages.get_mut(&cur_page).expect("missing cpu full page");
+            let slot_off = slot_i * KV4_PAGE_BYTES;
+            let k_blk = slot_off + g * KV4_BLK_BYTES;
+            let v_blk = slot_off + (NKV + g) * KV4_BLK_BYTES;
+            let kp = pbuf.as_mut_ptr().add(k_blk);
+            let vp = pbuf.as_mut_ptr().add(v_blk);
+            std::ptr::copy_nonoverlapping(k_words.as_ptr() as *const u8, kp.add(cur_off * 64), 64);
+            std::ptr::copy_nonoverlapping(v_words.as_ptr() as *const u8, vp.add(cur_off * 64), 64);
+            *(kp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = k_sc;
+            *(vp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = v_sc;
+        }
+        kv4_unpack_128_avx2(k_words.as_ptr(), k_sc, k_cur.as_mut_ptr());
+        kv4_unpack_128_avx2(v_words.as_ptr(), v_sc, v_cur.as_mut_ptr());
+    } else if m.kv8 {
+        let mut kq = [0u8; HD];
+        let mut vq = [0u8; HD];
+        f32_to_row(&k_now, 1, &mut kq);
+        f32_to_row(&v_now, 1, &mut vq);
+        if c.write_kv {
+            let (pbuf, pb) = if is_swa {
+                (st.swa_pages.get_mut(&cur_page).expect("missing cpu swa page"), st.swa_page_bytes)
+            } else {
+                (st.full_pages.get_mut(&cur_page).expect("missing cpu full page"), st.full_page_bytes)
+            };
+            let k_off = slot_i * pb + (g * KV_BLK + cur_off) * HD;
+            let v_off = slot_i * pb + ((NKV + g) * KV_BLK + cur_off) * HD;
+            pbuf[k_off..k_off + HD].copy_from_slice(&kq);
+            pbuf[v_off..v_off + HD].copy_from_slice(&vq);
+        }
+        row_to_f32(&kq, 1, &mut k_cur);
+        row_to_f32(&vq, 1, &mut v_cur);
     } else {
-        let (pbuf, pb) = if is_swa {
-            (st.swa_pages.get_mut(&cur_page).expect("missing cpu swa page"), st.swa_page_bytes)
-        } else {
-            (st.full_pages.get_mut(&cur_page).expect("missing cpu full page"), st.full_page_bytes)
-        };
-        let kvb = if m.kv8 { 1usize } else { 2usize };
-        let k_off = slot_i * pb + (g * KV_BLK + cur_off) * HD * kvb;
-        let v_off = slot_i * pb + ((NKV + g) * KV_BLK + cur_off) * HD * kvb;
-        if m.kv8 {
-            f32_to_row(&k_now, 1, &mut pbuf[k_off..k_off + HD]);
-            f32_to_row(&v_now, 1, &mut pbuf[v_off..v_off + HD]);
-        } else {
-            for d in 0..HD {
-                let kh = f32_to_f16_bits(k_now[d]).to_le_bytes();
-                let vh = f32_to_f16_bits(v_now[d]).to_le_bytes();
-                pbuf[k_off + 2 * d..k_off + 2 * d + 2].copy_from_slice(&kh);
-                pbuf[v_off + 2 * d..v_off + 2 * d + 2].copy_from_slice(&vh);
-            }
+        let mut kh = [0u16; HD];
+        let mut vh = [0u16; HD];
+        for d in 0..HD {
+            kh[d] = f32_to_f16_bits(k_now[d]);
+            vh[d] = f32_to_f16_bits(v_now[d]);
+        }
+        if c.write_kv {
+            let (pbuf, pb) = if is_swa {
+                (st.swa_pages.get_mut(&cur_page).expect("missing cpu swa page"), st.swa_page_bytes)
+            } else {
+                (st.full_pages.get_mut(&cur_page).expect("missing cpu full page"), st.full_page_bytes)
+            };
+            let k_off = slot_i * pb + (g * KV_BLK + cur_off) * HD * 2;
+            let v_off = slot_i * pb + ((NKV + g) * KV_BLK + cur_off) * HD * 2;
+            std::ptr::copy_nonoverlapping(kh.as_ptr() as *const u8, pbuf.as_mut_ptr().add(k_off), HD * 2);
+            std::ptr::copy_nonoverlapping(vh.as_ptr() as *const u8, pbuf.as_mut_ptr().add(v_off), HD * 2);
+        }
+        let mut i = 0usize;
+        while i + 8 <= HD {
+            let hk = _mm_loadu_si128(kh.as_ptr().add(i) as *const __m128i);
+            let hv = _mm_loadu_si128(vh.as_ptr().add(i) as *const __m128i);
+            _mm256_storeu_ps(k_cur.as_mut_ptr().add(i), _mm256_cvtph_ps(hk));
+            _mm256_storeu_ps(v_cur.as_mut_ptr().add(i), _mm256_cvtph_ps(hv));
+            i += 8;
         }
     }
 
@@ -1222,47 +1311,44 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
 
         for off in off_start..off_end {
             let p = page * KV_BLK + off;
-            // Decode K and V row
-            if use_kv4 {
-                let slot_off = slot_i * KV4_PAGE_BYTES;
-                let kp = pbuf.as_ptr().add(slot_off + g * KV4_BLK_BYTES);
-                let vp = pbuf.as_ptr().add(slot_off + (NKV + g) * KV4_BLK_BYTES);
-                let ksc = *(kp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
-                let vsc = *(vp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
-                let kw = kp.add(off * 64) as *const u32;
-                let vw = vp.add(off * 64) as *const u32;
-                for wi in 0..16usize {
-                    let uk = *kw.add(wi);
-                    let uv = *vw.add(wi);
-                    for j in 0..8usize {
-                        k_tmp[wi * 8 + j] = (((uk >> (j * 4)) & 0xF) as f32 - 7.5) * ksc;
-                        v_tmp[wi * 8 + j] = (((uv >> (j * 4)) & 0xF) as f32 - 7.5) * vsc;
+            let (k_ptr, v_ptr): (*const f32, *const f32) = if p == pos {
+                (k_cur.as_ptr(), v_cur.as_ptr())
+            } else {
+                // Decode historical K and V row from owner's page
+                if use_kv4 {
+                    let slot_off = slot_i * KV4_PAGE_BYTES;
+                    let kp = pbuf.as_ptr().add(slot_off + g * KV4_BLK_BYTES);
+                    let vp = pbuf.as_ptr().add(slot_off + (NKV + g) * KV4_BLK_BYTES);
+                    let ksc = *(kp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
+                    let vsc = *(vp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
+                    kv4_unpack_128_avx2(kp.add(off * 64) as *const u32, ksc, k_tmp.as_mut_ptr());
+                    kv4_unpack_128_avx2(vp.add(off * 64) as *const u32, vsc, v_tmp.as_mut_ptr());
+                } else if m.kv8 {
+                    let k_off = slot_i * pb + (g * KV_BLK + off) * HD;
+                    let v_off = slot_i * pb + ((NKV + g) * KV_BLK + off) * HD;
+                    row_to_f32(&pbuf[k_off..k_off + HD], 1, &mut k_tmp);
+                    row_to_f32(&pbuf[v_off..v_off + HD], 1, &mut v_tmp);
+                } else {
+                    let k_off = slot_i * pb + (g * KV_BLK + off) * HD * kvb;
+                    let v_off = slot_i * pb + ((NKV + g) * KV_BLK + off) * HD * kvb;
+                    let kp = pbuf.as_ptr().add(k_off) as *const u16;
+                    let vp = pbuf.as_ptr().add(v_off) as *const u16;
+                    let mut i = 0usize;
+                    while i + 8 <= HD {
+                        let hk = _mm_loadu_si128(kp.add(i) as *const __m128i);
+                        let hv = _mm_loadu_si128(vp.add(i) as *const __m128i);
+                        _mm256_storeu_ps(k_tmp.as_mut_ptr().add(i), _mm256_cvtph_ps(hk));
+                        _mm256_storeu_ps(v_tmp.as_mut_ptr().add(i), _mm256_cvtph_ps(hv));
+                        i += 8;
                     }
                 }
-            } else if m.kv8 {
-                let k_off = slot_i * pb + (g * KV_BLK + off) * HD;
-                let v_off = slot_i * pb + ((NKV + g) * KV_BLK + off) * HD;
-                row_to_f32(&pbuf[k_off..k_off + HD], 1, &mut k_tmp);
-                row_to_f32(&pbuf[v_off..v_off + HD], 1, &mut v_tmp);
-            } else {
-                let k_off = slot_i * pb + (g * KV_BLK + off) * HD * kvb;
-                let v_off = slot_i * pb + ((NKV + g) * KV_BLK + off) * HD * kvb;
-                let kp = pbuf.as_ptr().add(k_off) as *const u16;
-                let vp = pbuf.as_ptr().add(v_off) as *const u16;
-                let mut i = 0usize;
-                while i + 8 <= HD {
-                    let hk = _mm_loadu_si128(kp.add(i) as *const __m128i);
-                    let hv = _mm_loadu_si128(vp.add(i) as *const __m128i);
-                    _mm256_storeu_ps(k_tmp.as_mut_ptr().add(i), _mm256_cvtph_ps(hk));
-                    _mm256_storeu_ps(v_tmp.as_mut_ptr().add(i), _mm256_cvtph_ps(hv));
-                    i += 8;
-                }
-            }
+                (k_tmp.as_ptr(), v_tmp.as_ptr())
+            };
 
             let dist = pos - p;
             let rb = if dist < EXT { Some(&relb[dist * NREL..dist * NREL + NREL]) } else { None };
             for h in 0..3 {
-                let mut score = dot_f32_avx2(qs[h].as_ptr(), k_tmp.as_ptr(), HD);
+                let mut score = dot_f32_avx2(qs[h].as_ptr(), k_ptr, HD);
                 if let Some(rrow) = rb {
                     for d in 0..NREL {
                         score += rs[h][d] * rrow[d];
@@ -1272,14 +1358,12 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
                 if score > mx[h] {
                     let scale = (mx[h] - score).exp();
                     denom[h] = denom[h] * scale + 1.0;
-                    for d in 0..HD {
-                        acc[h][d] = acc[h][d] * scale + v_tmp[d];
-                    }
+                    scale_add_f32_avx2(acc[h].as_mut_ptr(), scale, v_ptr, HD);
                     mx[h] = score;
                 } else {
                     let w = (score - mx[h]).exp();
                     denom[h] += w;
-                    axpy_f32_avx2(acc[h].as_mut_ptr(), w, v_tmp.as_ptr(), HD);
+                    axpy_f32_avx2(acc[h].as_mut_ptr(), w, v_ptr, HD);
                 }
             }
         }
@@ -1339,6 +1423,18 @@ pub struct CpuDecoder {
     logits: Vec<f32>,
     gate_vals: Vec<f32>,
     in_cd_tail: bool,
+    // Zero-allocation per-layer / per-step working buffers
+    mix_out: Vec<f32>,
+    mix_ncopy: Vec<f32>,
+    ms_out: Vec<f32>,
+    ms_ncopy: Vec<f32>,
+    xin_bufs: [Vec<f32>; 3],
+    ctrl_msg_scaled: Vec<f32>,
+    mid_buf: Vec<f32>,
+    x_ffn_buf: Vec<f32>,
+    fout_buf: Vec<f32>,
+    fout_early_buf: Vec<f32>,
+    cd_cs_bak: Vec<f32>,
 }
 
 impl CpuDecoder {
@@ -1378,6 +1474,17 @@ impl CpuDecoder {
             logits: vec![0.0; n_vocab],
             gate_vals: vec![0.0; n_gates],
             in_cd_tail: false,
+            mix_out: vec![0.0; 4 * E],
+            mix_ncopy: vec![0.0; 4 * E],
+            ms_out: vec![0.0; 4 * E],
+            ms_ncopy: vec![0.0; 4 * E],
+            xin_bufs: [vec![0.0; E], vec![0.0; E], vec![0.0; E]],
+            ctrl_msg_scaled: vec![0.0; E],
+            mid_buf: vec![0.0; E],
+            x_ffn_buf: vec![0.0; E],
+            fout_buf: vec![0.0; E],
+            fout_early_buf: vec![0.0; E],
+            cd_cs_bak: vec![0.0; (N_PHYS - LOOP_END) * NCH * 3],
         }
     }
 
@@ -1421,7 +1528,7 @@ impl CpuDecoder {
         });
     }
 
-    fn embed(&self, tok: u32) -> Vec<f32> {
+    fn embed_into(&self, tok: u32, v: &mut [f32]) {
         let m = &self.model;
         let row = unsafe {
             std::slice::from_raw_parts(
@@ -1429,15 +1536,51 @@ impl CpuDecoder {
                 m.tok_embd.row_bytes,
             )
         };
-        let mut v = vec![0.0f32; E];
         let mut ss = 0.0f32;
-        for b in 0..E / QK8 {
-            let blk = &row[b * 34..b * 34 + 34];
-            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-            for j in 0..QK8 {
-                let x = d * (blk[2 + j] as i8 as f32);
-                v[b * QK8 + j] = x;
-                ss += x * x;
+        if m.tok_embd.ty == T_Q4_K {
+            // Exact transcription of `k_embed_impl` Q4_K path (144 B per 256 values).
+            for b in 0..E / QK {
+                let blk = &row[b * 144..b * 144 + 144];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let sc = &blk[4..16];
+                let qs = &blk[16..144];
+                let scale_min = |sub: usize| -> (f32, f32) {
+                    if sub < 4 {
+                        ((sc[sub] & 63) as f32, (sc[sub + 4] & 63) as f32)
+                    } else {
+                        let s = ((sc[sub + 4] & 0xF) | ((sc[sub - 4] >> 6) << 4)) as f32;
+                        let mn = ((sc[sub + 4] >> 4) | ((sc[sub] >> 6) << 4)) as f32;
+                        (s, mn)
+                    }
+                };
+                for pair in 0..4usize {
+                    let (s0, m0) = scale_min(pair * 2);
+                    let (s1, m1) = scale_min(pair * 2 + 1);
+                    let d0 = d * s0;
+                    let dm0 = dmin * m0;
+                    let d1 = d * s1;
+                    let dm1 = dmin * m1;
+                    let base = b * QK + pair * 64;
+                    for l in 0..32usize {
+                        let q = qs[pair * 32 + l];
+                        let x0 = d0 * (q & 0xF) as f32 - dm0;
+                        let x1 = d1 * (q >> 4) as f32 - dm1;
+                        v[base + l] = x0;
+                        v[base + 32 + l] = x1;
+                        ss += x0 * x0 + x1 * x1;
+                    }
+                }
+            }
+        } else {
+            for b in 0..E / QK8 {
+                let blk = &row[b * 34..b * 34 + 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for j in 0..QK8 {
+                    let x = d * (blk[2 + j] as i8 as f32);
+                    v[b * QK8 + j] = x;
+                    ss += x * x;
+                }
             }
         }
         let r = 1.0 / (ss / E as f32 + m.eps).sqrt();
@@ -1445,26 +1588,24 @@ impl CpuDecoder {
         for i in 0..E {
             v[i] *= r * w[i];
         }
-        v
     }
 
-    /// Exact transcription of `k_mix_impl`.
-    fn mix(
-        &self,
+    /// Exact transcription of `k_mix_impl` into caller-provided flat `[n_out * E]` scratch buffers.
+    fn mix_into(
+        m: &CpuModel,
         states: &[&[f32]],
         q_off: i32,
         n_q: usize,
         norm_offs: &[i32],
-        need_ncopy: bool,
-    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
-        let m = &self.model;
+        outs: &mut [f32],
+        mut ncopies: Option<&mut [f32]>,
+    ) {
         let n_s = states.len();
         let n_out = if q_off < 0 { 1 } else { n_q };
-        let mut outs = vec![vec![0.0f32; E]; n_out];
-        let mut ncopies = if need_ncopy { vec![vec![0.0f32; E]; n_out] } else { Vec::new() };
+        outs[..n_out * E].fill(0.0);
 
         if q_off < 0 {
-            outs[0].copy_from_slice(states[0]);
+            outs[..E].copy_from_slice(states[0]);
         } else {
             let qmat = m.pb_f32(q_off as u32, n_q * E);
             let mut rr = [0.0f32; 6];
@@ -1488,19 +1629,22 @@ impl CpuDecoder {
                     sc[i] = (sc[i] - mx).exp();
                     den += sc[i];
                 }
+                let oq = &mut outs[q * E..(q + 1) * E];
                 for i in 0..n_s {
                     let w = sc[i] / den * rr[i];
-                    unsafe { axpy_f32_avx2(outs[q].as_mut_ptr(), w, states[i].as_ptr(), E) };
+                    unsafe { axpy_f32_avx2(oq.as_mut_ptr(), w, states[i].as_ptr(), E) };
                 }
             }
         }
 
         for q in 0..n_out {
-            let t = unsafe { dot_f32_avx2(outs[q].as_ptr(), outs[q].as_ptr(), E) };
-            if need_ncopy {
+            let oq = &mut outs[q * E..(q + 1) * E];
+            let t = unsafe { dot_f32_avx2(oq.as_ptr(), oq.as_ptr(), E) };
+            if let Some(ref mut nc) = ncopies {
                 let rn = 1.0 / (t / E as f32 + 1e-6).sqrt();
+                let nq = &mut nc[q * E..(q + 1) * E];
                 for i in 0..E {
-                    ncopies[q][i] = outs[q][i] * rn;
+                    nq[i] = oq[i] * rn;
                 }
             }
             if let Some(&no) = norm_offs.get(q) {
@@ -1508,23 +1652,38 @@ impl CpuDecoder {
                     let r = 1.0 / (t / E as f32 + m.eps).sqrt();
                     let w = m.pb_f32(no as u32, E);
                     for i in 0..E {
-                        outs[q][i] *= r * w[i];
+                        oq[i] *= r * w[i];
                     }
                 }
             }
         }
-        (outs, ncopies)
     }
 
-    fn ctrl_apply(&mut self, ip: usize, slot: usize, in_think: bool, lw: &LoopW, c: usize, u: &[f32], msg: &[f32], u_norm: &[f32], m_norm: &[f32], norm_w: i32) -> Vec<f32> {
+    #[allow(clippy::too_many_arguments)]
+    fn ctrl_apply_into(
+        &mut self,
+        ip: usize,
+        slot: usize,
+        in_think: bool,
+        lw: &LoopW,
+        c: usize,
+        u: &[f32],
+        msg: &[f32],
+        u_norm: &[f32],
+        m_norm: &[f32],
+        norm_w: i32,
+        out: &mut [f32],
+    ) {
         let m = Arc::clone(&self.model);
         let kappa = m.ctrl_scale_kappa(ip, slot, c);
-        let msg_scaled: Option<Vec<f32>> = if kappa != 1.0 {
-            Some(msg.iter().map(|&v| v * kappa).collect())
+        let msg_ptr = if kappa != 1.0 {
+            for i in 0..E {
+                self.ctrl_msg_scaled[i] = msg[i] * kappa;
+            }
+            self.ctrl_msg_scaled.as_ptr()
         } else {
-            None
+            msg.as_ptr()
         };
-        let msg_ref = msg_scaled.as_deref().unwrap_or(msg);
         let mut cat = [0.0f32; 2 * E];
         cat[..E].copy_from_slice(u_norm);
         if kappa != 1.0 {
@@ -1545,13 +1704,12 @@ impl CpuDecoder {
         m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::CtrlProbe, c as u16, 3, &g, &mut self.gate_vals);
         let gain = m.pb_u16(lw.gain[c], E * 64);
         let forget = m.pb_u16(lw.forget[c], E * 64);
-        let mut out = vec![0.0f32; E];
         self.pool.run(TaskKind::CtrlUp {
             gain: gain.as_ptr() as usize,
             forget: forget.as_ptr() as usize,
             g: g.as_ptr() as usize,
             u: u.as_ptr() as usize,
-            msg: msg_ref.as_ptr() as usize,
+            msg: msg_ptr as usize,
             out: out.as_mut_ptr() as usize,
         });
         if norm_w >= 0 {
@@ -1562,9 +1720,9 @@ impl CpuDecoder {
                 out[i] *= r * w[i];
             }
         }
-        out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &mut self,
         state: &mut CpuStreamState,
@@ -1574,48 +1732,56 @@ impl CpuDecoder {
         cur: &[f32],
         blocks: &mut Vec<Vec<f32>>,
         msg: Option<(&[f32], &[f32])>,
-    ) -> Vec<f32> {
+        out: &mut [f32],
+    ) {
         let m = Arc::clone(&self.model);
         let l = m.layers[ip];
         let ctl = msg.map(|_| m.loops[ip - LOOP_START]);
         let norms = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
 
-        let mut st_refs: Vec<&[f32]> = blocks.iter().map(|v| v.as_slice()).collect();
-        st_refs.push(cur);
+        let mut st_arr: [&[f32]; 8] = [&[]; 8];
+        let n_blk = blocks.len();
+        for (i, b) in blocks.iter().enumerate() {
+            st_arr[i] = b.as_slice();
+        }
+        st_arr[n_blk] = cur;
+        let st_refs = &st_arr[..=n_blk];
 
         // ---- attention inputs (+ optional loop control)
-        let (mut xin0, mut xin1, mut xin2, msg_vec, msg_norm) = if let Some(lw) = ctl {
+        let mut mix_out = std::mem::take(&mut self.mix_out);
+        let mut mix_ncopy = std::mem::take(&mut self.mix_ncopy);
+        let mut ms_out = std::mem::take(&mut self.ms_out);
+        let mut ms_ncopy = std::mem::take(&mut self.ms_ncopy);
+        let [mut xin0, mut xin1, mut xin2] = [
+            std::mem::take(&mut self.xin_bufs[0]),
+            std::mem::take(&mut self.xin_bufs[1]),
+            std::mem::take(&mut self.xin_bufs[2]),
+        ];
+
+        if let Some(lw) = ctl {
             let (b0, b1) = msg.unwrap();
-            let (inp, inp_n) = self.mix(&st_refs, l.attn_res_query, l.n_attn_q, &[], true);
-            let (ms, ms_n) = self.mix(&[b0, b1], lw.msg_query as i32, 4, &[], true);
-            let u0 = &inp[0];
-            let u1 = if l.swa { &inp[0] } else { &inp[1] };
-            let u2 = if l.swa { &inp[0] } else { &inp[2] };
-            let un0 = &inp_n[0];
-            let un1 = if l.swa { &inp_n[0] } else { &inp_n[1] };
-            let un2 = if l.swa { &inp_n[0] } else { &inp_n[2] };
-            let c0 = self.ctrl_apply(ip, slot, state.in_think, &lw, 0, u0, &ms[0], un0, &ms_n[0], norms[0]);
-            let c1 = self.ctrl_apply(ip, slot, state.in_think, &lw, 1, u1, &ms[1], un1, &ms_n[1], norms[1]);
-            let c2 = self.ctrl_apply(ip, slot, state.in_think, &lw, 2, u2, &ms[2], un2, &ms_n[2], norms[2]);
-            (c0, c1, c2, Some(ms[3].clone()), Some(ms_n[3].clone()))
+            Self::mix_into(&m, st_refs, l.attn_res_query, l.n_attn_q, &[], &mut mix_out, Some(&mut mix_ncopy));
+            Self::mix_into(&m, &[b0, b1], lw.msg_query as i32, 4, &[], &mut ms_out, Some(&mut ms_ncopy));
+            let u0 = &mix_out[0..E];
+            let u1 = if l.swa { u0 } else { &mix_out[E..2 * E] };
+            let u2 = if l.swa { u0 } else { &mix_out[2 * E..3 * E] };
+            let un0 = &mix_ncopy[0..E];
+            let un1 = if l.swa { un0 } else { &mix_ncopy[E..2 * E] };
+            let un2 = if l.swa { un0 } else { &mix_ncopy[2 * E..3 * E] };
+            self.ctrl_apply_into(ip, slot, state.in_think, &lw, 0, u0, &ms_out[0..E], un0, &ms_ncopy[0..E], norms[0], &mut xin0);
+            self.ctrl_apply_into(ip, slot, state.in_think, &lw, 1, u1, &ms_out[E..2 * E], un1, &ms_ncopy[E..2 * E], norms[1], &mut xin1);
+            self.ctrl_apply_into(ip, slot, state.in_think, &lw, 2, u2, &ms_out[2 * E..3 * E], un2, &ms_ncopy[2 * E..3 * E], norms[2], &mut xin2);
+        } else if l.swa {
+            Self::mix_into(&m, st_refs, l.attn_res_query, l.n_attn_q, &[l.attn_norm], &mut mix_out, None);
+            xin0.copy_from_slice(&mix_out[0..E]);
         } else {
-            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
-            let (mut inp, _) = self.mix(&st_refs, l.attn_res_query, l.n_attn_q, &nn, false);
-            if l.swa {
-                let x = inp.remove(0);
-                (x.clone(), x.clone(), x, None, None)
-            } else {
-                let c2 = inp.pop().unwrap();
-                let c1 = inp.pop().unwrap();
-                let c0 = inp.pop().unwrap();
-                (c0, c1, c2, None, None)
-            }
-        };
+            Self::mix_into(&m, st_refs, l.attn_res_query, l.n_attn_q, &norms, &mut mix_out, None);
+            xin0.copy_from_slice(&mix_out[0..E]);
+            xin1.copy_from_slice(&mix_out[E..2 * E]);
+            xin2.copy_from_slice(&mix_out[2 * E..3 * E]);
+        }
         m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin0);
-        if !l.swa {
-            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin1);
-            m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin2);
-        } else if ctl.is_some() {
+        if !l.swa || ctl.is_some() {
             m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin1);
             m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::MixIn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut xin2);
         }
@@ -1681,6 +1847,7 @@ impl CpuDecoder {
             slot,
             pos,
             tau,
+            write_kv: m.kv_writes[slot] && !self.in_cd_tail,
             q: q_buf.as_ptr(),
             k: k_buf.as_ptr(),
             v: v_buf.as_ptr(),
@@ -1708,7 +1875,7 @@ impl CpuDecoder {
         self.attn_g = attn_g;
 
         let block_start = ip % BLOCK == 0;
-        let mut mid = vec![0.0f32; E];
+        let mut mid = std::mem::take(&mut self.mid_buf);
         let apw = m.pb_f32(l.attn_post_conv, E * 4);
         let cs_off = slot * NCH * 3 + 2 * NKV * HD * 3;
         for r in 0..E {
@@ -1726,20 +1893,37 @@ impl CpuDecoder {
         m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::ResProbe, 0, 1, &mid, &mut self.gate_vals);
         m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostAttn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut mid);
         m.apply_qualia_lowrank(ip, slot, crate::qualia::BiasTarget::PostAttn, &self.gate_vals, &xin0, &mut mid);
+        self.xin_bufs = [xin0, xin1, xin2];
         if block_start {
             blocks.push(cur.to_vec());
         }
 
         // ---- FFN input mix (+ optional loop control)
-        let mut st_f: Vec<&[f32]> = blocks.iter().map(|v| v.as_slice()).collect();
-        st_f.push(&mid);
-        let x_ffn = if let Some(lw) = ctl {
-            let (fin, fin_n) = self.mix(&st_f, l.ffn_res_query as i32, 1, &[], true);
-            self.ctrl_apply(ip, slot, state.in_think, &lw, 3, &fin[0], msg_vec.as_ref().unwrap(), &fin_n[0], msg_norm.as_ref().unwrap(), l.ffn_norm as i32)
+        let mut st_f_arr: [&[f32]; 8] = [&[]; 8];
+        let n_blk_f = blocks.len();
+        for (i, b) in blocks.iter().enumerate() {
+            st_f_arr[i] = b.as_slice();
+        }
+        st_f_arr[n_blk_f] = mid.as_slice();
+        let st_f = &st_f_arr[..=n_blk_f];
+
+        let mut x_ffn = std::mem::take(&mut self.x_ffn_buf);
+        if let Some(lw) = ctl {
+            Self::mix_into(&m, st_f, l.ffn_res_query as i32, 1, &[], &mut mix_out, Some(&mut mix_ncopy));
+            self.ctrl_apply_into(
+                ip, slot, state.in_think, &lw, 3,
+                &mix_out[0..E], &ms_out[3 * E..4 * E],
+                &mix_ncopy[0..E], &ms_ncopy[3 * E..4 * E],
+                l.ffn_norm as i32,
+                &mut x_ffn,
+            );
         } else {
-            let (mut fin, _) = self.mix(&st_f, l.ffn_res_query as i32, 1, &[l.ffn_norm as i32], false);
-            fin.remove(0)
-        };
+            Self::mix_into(&m, st_f, l.ffn_res_query as i32, 1, &[l.ffn_norm as i32], &mut x_ffn, None);
+        }
+        self.mix_out = mix_out;
+        self.mix_ncopy = mix_ncopy;
+        self.ms_out = ms_out;
+        self.ms_ncopy = ms_ncopy;
 
         // ---- Router (FP16, parallelized across CpuPool) + Top-K (exact match to k_topk_impl)
         let router_w = m.pb_u16(l.router, NEXP * E);
@@ -1822,7 +2006,6 @@ impl CpuDecoder {
         });
 
         // ---- ffn_post_conv + residual `mid`
-        let mut out = vec![0.0f32; E];
         let fpw = m.pb_f32(l.ffn_post_conv, E * 4);
         let fcs = slot * NCH * 3 + (2 * NKV * HD + E) * 3;
         for r in 0..E {
@@ -1835,17 +2018,21 @@ impl CpuDecoder {
             state.cs[ci + 2] = y;
             out[r] = mid[r] + (y + conv) * CONV_SCL_SWA;
         }
-        m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::ResProbe, 1, 1, &out, &mut self.gate_vals);
-        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostFfn, None, state.in_think, self.in_cd_tail, &self.gate_vals, &mut out);
-        m.apply_qualia_lowrank(ip, slot, crate::qualia::BiasTarget::PostFfn, &self.gate_vals, &x_ffn, &mut out);
-        out
+        m.eval_qualia_probe(ip, slot, crate::qualia::GateKind::ResProbe, 1, 1, out, &mut self.gate_vals);
+        m.apply_qualia_bias(ip, slot, crate::qualia::BiasTarget::PostFfn, None, state.in_think, self.in_cd_tail, &self.gate_vals, out);
+        m.apply_qualia_lowrank(ip, slot, crate::qualia::BiasTarget::PostFfn, &self.gate_vals, &x_ffn, out);
+        self.mid_buf = mid;
+        self.x_ffn_buf = x_ffn;
     }
 
-    fn output_mix(&self, cur: &[f32], blocks: &[Vec<f32>]) -> Vec<f32> {
-        let mut st: Vec<&[f32]> = blocks.iter().map(|v| v.as_slice()).collect();
-        st.push(cur);
-        let (mut out, _) = self.mix(&st, self.model.output_res_query as i32, 1, &[self.model.output_norm as i32], false);
-        out.remove(0)
+    fn output_mix_into(m: &CpuModel, cur: &[f32], blocks: &[Vec<f32>], out: &mut [f32]) {
+        let mut st_arr: [&[f32]; 8] = [&[]; 8];
+        let n_blk = blocks.len();
+        for (i, b) in blocks.iter().enumerate() {
+            st_arr[i] = b.as_slice();
+        }
+        st_arr[n_blk] = cur;
+        Self::mix_into(m, &st_arr[..=n_blk], m.output_res_query as i32, 1, &[m.output_norm as i32], out, None);
     }
 
     /// Execute ONE complete decode step of `state` on the CPU (zero GPU usage!), advancing
@@ -1855,11 +2042,15 @@ impl CpuDecoder {
         let pos = state.n_pos;
         state.ensure_pos_pages(pos);
         state.in_think = self.model.advance_think_tok(state.in_think, tok);
+        self.gate_vals.fill(0.0);
 
-        let mut cur = self.embed(tok);
+        let mut cur = vec![0.0f32; E];
+        let mut next = vec![0.0f32; E];
+        self.embed_into(tok, &mut cur);
         let mut blocks: Vec<Vec<f32>> = Vec::with_capacity(8);
         for ip in 0..LOOP_START {
-            cur = self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None);
+            self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None, &mut next);
+            std::mem::swap(&mut cur, &mut next);
         }
         let prelude = cur.clone();
         let prelude_blocks = blocks.clone();
@@ -1867,48 +2058,53 @@ impl CpuDecoder {
 
         let cd = loop_cd != 0.0;
         let cd_pass = loop_cd_pass.min(N_PASS - 1);
-        let mut fout_early: Option<Vec<f32>> = None;
+        let mut has_fout_early = false;
 
         for pass in 0..N_PASS {
             if pass > 0 {
-                cur = prelude.clone();
-                blocks = prelude_blocks.clone();
+                cur.copy_from_slice(&prelude);
+                blocks.clone_from(&prelude_blocks);
             }
             for ip in LOOP_START..LOOP_END {
                 let msg = bank.as_ref().map(|(b0, b1)| (b0.as_slice(), b1.as_slice()));
-                cur = self.run_layer(state, pos, slot_of(pass, ip), ip, &cur, &mut blocks, msg);
+                self.run_layer(state, pos, slot_of(pass, ip), ip, &cur, &mut blocks, msg, &mut next);
+                std::mem::swap(&mut cur, &mut next);
             }
             let b0 = blocks.get(prelude_blocks.len() + 1).cloned().unwrap_or_else(|| vec![0.0; E]);
             bank = Some((b0, cur.clone()));
 
             if cd && pass == cd_pass {
-                // Save tail slots' conv state before contrast tail (exact mirror of Engine::contrast_logits)
+                // Save tail slots' conv state before contrast tail (KV writes are disabled during `in_cd_tail`).
                 let tail_cs_start = LOOP_END * NCH * 3;
                 let tail_cs_end = N_PHYS * NCH * 3;
-                let cs_bak = state.cs[tail_cs_start..tail_cs_end].to_vec();
+                self.cd_cs_bak.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
                 let mut early = cur.clone();
+                let mut early_next = vec![0.0f32; E];
                 let mut st_e = blocks.clone();
                 self.in_cd_tail = true;
                 for ip in LOOP_END..N_PHYS {
-                    early = self.run_layer(state, pos, ip, ip, &early, &mut st_e, None);
+                    self.run_layer(state, pos, ip, ip, &early, &mut st_e, None, &mut early_next);
+                    std::mem::swap(&mut early, &mut early_next);
                 }
                 self.in_cd_tail = false;
-                fout_early = Some(self.output_mix(&early, &st_e));
-                state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&cs_bak);
+                Self::output_mix_into(&self.model, &early, &st_e, &mut self.fout_early_buf);
+                has_fout_early = true;
+                state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&self.cd_cs_bak);
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None);
+            self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None, &mut next);
+            std::mem::swap(&mut cur, &mut next);
         }
 
-        let fout = self.output_mix(&cur, &blocks);
+        Self::output_mix_into(&self.model, &cur, &blocks, &mut self.fout_buf);
         unsafe {
-            quantize_q8_0(fout.as_ptr(), E / QK8, self.q8_d.as_mut_ptr(), self.q8_q.as_mut_ptr());
+            quantize_q8_0(self.fout_buf.as_ptr(), E / QK8, self.q8_d.as_mut_ptr(), self.q8_q.as_mut_ptr());
             precompute_abs_i8(self.q8_q.as_ptr(), self.q8_u.as_mut_ptr(), E);
         }
-        if let Some(ref fe) = fout_early {
+        if has_fout_early {
             unsafe {
-                quantize_q8_0(fe.as_ptr(), E / QK8, self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr());
+                quantize_q8_0(self.fout_early_buf.as_ptr(), E / QK8, self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr());
                 precompute_abs_i8(self.q8_q2.as_ptr(), self.q8_u2.as_mut_ptr(), E);
             }
         }

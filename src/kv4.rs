@@ -7,8 +7,9 @@
 //!   Rademacher sign in `{-1, +1}` and `H_128` is the normalized 128-point Walsh-Hadamard transform
 //!   (`H_128^T = H_128`, `H_128^2 = I`). Because `Q` depends only on `(slot, g)` — never on token
 //!   position — KV4 pages preserve NoPE position independence across SCR relocation and disk paste.
-//! - Each 128-dim rotated vector is quantised to 16-level symmetric uniform 4-bit nibbles
-//!   (`q in 0..15`, decoded as `(q - 7.5) * sc` with `sc = max(|y|) / 7.5`) plus an fp32 scale.
+//! - Each 128-dim rotated vector is quantised to a 16-level symmetric Gaussian Lloyd-Max 4-bit
+//!   codebook (`q in 0..15`, decoded as `KV4_LUT[q] * sc`) with least-squares optimal fp32 scale
+//!   `sc = dot(y, c) / dot(c, c)`.
 //!
 //! Layout within a pool of `n_pages` pages for `N_FULL = 8` slots:
 //! ```text
@@ -93,25 +94,54 @@ pub fn rotate_inverse(slot: u32, g: u32, y: &[f32; HD]) -> [f32; HD] {
     x
 }
 
+/// Exact 16-level symmetric Lloyd-Max codebook for N(0, 1) (MSE = 0.009501, SQNR = 20.22 dB).
+/// Matches `KV4_LUT` in `src/hip_kv4.hip` bit-for-bit.
+pub const KV4_LUT: [f32; 16] = [
+    -2.73258948, -2.06901712, -1.61804628, -1.25623110,
+    -0.94234037, -0.65675905, -0.38804826, -0.12839502,
+     0.12839502,  0.38804826,  0.65675905,  0.94234037,
+     1.25623110,  1.61804628,  2.06901712,  2.73258948,
+];
+
+/// Positive decision boundaries (exact midpoints of `KV4_LUT[8..16]`).
+pub const KV4_THR: [f32; 7] = [
+    0.25822164, 0.52240365, 0.79954971, 1.09928573,
+    1.43713869, 1.84353170, 2.40080330,
+];
+
 /// Pack one rotated 128-dim vector into 16 u32 words (8 nibbles/word) + fp32 scale.
-/// 16-level uniform symmetric quantization: levels `(-7.5, -6.5, ..., +7.5) * sc`.
+/// 16-level Gaussian Lloyd-Max quantization with least-squares optimal scale `dot(y, c) / dot(c, c)`.
 pub fn pack_rotated_row(y: &[f32; HD]) -> ([u32; KV4_ROW_WORDS], f32) {
-    let mx = y.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-    if !(mx > 0.0) {
+    let s2: f32 = y.iter().map(|&v| v * v).sum();
+    if !(s2 > 0.0) {
         return ([0x8888_8888; KV4_ROW_WORDS], 0.0);
     }
-    let sc = (mx / 7.5f32).max(1e-7f32);
-    let inv_sc = 1.0f32 / sc;
+    let rms = (s2 * (1.0f32 / HD as f32)).sqrt().max(1e-7f32);
     let mut words = [0u32; KV4_ROW_WORDS];
+    let mut yc = 0.0f32;
+    let mut cc = 0.0f32;
     for w in 0..KV4_ROW_WORDS {
         let mut acc = 0u32;
         for n in 0..8 {
             let v = y[w * 8 + n];
-            let q = ((v * inv_sc + 8.0f32).floor() as i32).clamp(0, 15) as u32;
+            let z = v / rms;
+            let az = z.abs();
+            let mag = (az >= KV4_THR[0]) as u32
+                + (az >= KV4_THR[1]) as u32
+                + (az >= KV4_THR[2]) as u32
+                + (az >= KV4_THR[3]) as u32
+                + (az >= KV4_THR[4]) as u32
+                + (az >= KV4_THR[5]) as u32
+                + (az >= KV4_THR[6]) as u32;
+            let q = if z >= 0.0 { 8 + mag } else { 7 - mag };
+            let c = KV4_LUT[q as usize];
+            yc += v * c;
+            cc += c * c;
             acc |= q << (n * 4);
         }
         words[w] = acc;
     }
+    let sc = if cc > 0.0 { (yc / cc).max(0.0) } else { rms };
     (words, sc)
 }
 
@@ -124,8 +154,8 @@ pub fn unpack_rotated_row(words: &[u32; KV4_ROW_WORDS], sc: f32) -> [f32; HD] {
     for w in 0..KV4_ROW_WORDS {
         let u = words[w];
         for n in 0..8 {
-            let q = ((u >> (n * 4)) & 0xFu32) as f32;
-            y[w * 8 + n] = (q - 7.5f32) * sc;
+            let q = ((u >> (n * 4)) & 0xFu32) as usize;
+            y[w * 8 + n] = KV4_LUT[q] * sc;
         }
     }
     y
@@ -192,7 +222,19 @@ mod tests {
         let nx: f32 = x.iter().map(|a| a * a).sum::<f32>().sqrt();
         let nr: f32 = rec.iter().map(|a| a * a).sum::<f32>().sqrt();
         let cos = dot / (nx * nr);
-        assert!(cos > 0.995, "WHT-KV4 cosine too low on outlier vector: {cos:.6}");
+        assert!(cos > 0.996, "WHT-KV4 Lloyd-Max cosine too low on outlier vector: {cos:.6}");
+        // Least-squares optimal scale must preserve L2 projection (`dot(x, rec) == ||rec||^2`).
+        let rr: f32 = rec.iter().map(|a| a * a).sum();
+        assert!((dot - rr).abs() / rr < 1e-5, "LS scale projection mismatch: dot={dot} vs ||rec||^2={rr}");
+    }
+
+    #[test]
+    fn lloyd_max_reconstructs_constant_rotated_row_exactly() {
+        let y = [1.5f32; HD];
+        let (words, sc) = pack_rotated_row(&y);
+        let rec = unpack_rotated_row(&words, sc);
+        let max_err = y.iter().zip(&rec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "LS scale should reconstruct constant rotated row exactly, err={max_err}");
     }
 
     #[test]

@@ -291,6 +291,8 @@ pub const KERNELS: &[&str] = &[
     "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
     "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
     "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
+    "k_loopkv_bak_packed", "k_loopkv_bak_kv4_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
+    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
     "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
@@ -1546,9 +1548,6 @@ impl Engine {
         // K/V cache layout: per row [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full rows in separate
         // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
         let loop_kv = LoopKv::from_env();
-        assert!(loop_kv == LoopKv::PerLoop || !kv4,
-                "INK_LOOP_KV={} is not implemented with --kv4: WHT-KV4 rows are packed per page/slot",
-                loop_kv.name());
         let swa_phys: Vec<bool> = layers.iter().map(|l| l.swa).collect();
         let (slot_kind, kv_writes, n_swa, n_full) = kv_slot_layout(&swa_phys, loop_kv);
         // a reader that runs after its owner: the owner's chunk is already in the ring when the reader
@@ -1575,9 +1574,10 @@ impl Engine {
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
         // INK_LOOP_KV: a reader pass runs after its owner and must put the owner's row at `pos` back
-        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies.
-        let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * HD * kvb);
-        let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * HD * kvb);
+        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies (KV4 row = 68 B <= HD * kvb).
+        let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 });
+        let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * bak_row);
+        let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * bak_row);
         let toks = gpu.buffer_host((streams * (max_ctx + 8) + 16) * 4);
         let rng = gpu.buffer_host(streams.max(1) * 8);
         let ctr = gpu.buffer(4096 * 4);

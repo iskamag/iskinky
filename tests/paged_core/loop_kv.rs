@@ -12,7 +12,8 @@
 //!   INK_MODEL=/models/Inkling-2-Mini-AD-IQ4_XS.gguf \
 //!     cargo test --release --test paged_core -- --ignored --nocapture loop_kv
 
-use inkling::engine::{BatchSample, Engine, PackedSeg, EXT, HD, N_SLOT};
+use inkling::engine::{BatchSample, Engine, LoadOpts, PackedSeg, EXT, HD, NKV, N_SLOT};
+use inkling::kv4::{KV4_BLK_BYTES, KV4_BLK_WORDS_BYTES};
 use inkling::paged::KV_BLK;
 
 fn model() -> String {
@@ -193,5 +194,203 @@ fn loop_kv_prefill_is_bit_identical() {
         run("paged", mode, "cmp");
         run("packed", mode, "ref");
         run("packed", mode, "cmp");
+    }
+}
+
+/// Raw byte snapshot of one paged KV row (KV8 SWA = 128 B, WHT-KV4 full = 68 B).
+fn kv4_cached_bytes(eng: &Engine, n: usize) -> Vec<u8> {
+    let lo = n.saturating_sub(EXT);
+    let pg = eng.paged.borrow();
+    let p = pg.as_ref().expect("paged pool");
+    let mut out = Vec::new();
+    for slot in 0..N_SLOT {
+        let (swa, i) = eng.slot_kind[slot];
+        if swa {
+            let tbl = &p.seqs[0].swa;
+            let base_ptr = p.swa.buf.contents().as_ptr() as *const u8;
+            for pos in lo..n {
+                let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
+                assert!(pid != u32::MAX, "swa page {pos} not mapped");
+                for which in 0..2 {
+                    let off = p.swa.row(pid, i, which, 0, pos % KV_BLK);
+                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(base_ptr.add(off), HD) });
+                }
+            }
+        } else {
+            let tbl = &p.seqs[0].full;
+            let base_ptr = p.full.buf.contents().as_ptr() as *const u8;
+            for pos in 0..n {
+                let pid = tbl.entries[tbl.index_of(pos / KV_BLK)];
+                assert!(pid != u32::MAX, "full page {pos} not mapped");
+                let r = pos % KV_BLK;
+                for which in 0..2 {
+                    let blk_idx = ((i * p.full.n_pages + pid as usize) * 2 * NKV + which * NKV) * KV4_BLK_BYTES;
+                    unsafe {
+                        out.extend_from_slice(std::slice::from_raw_parts(base_ptr.add(blk_idx + r * 64), 64));
+                        out.extend_from_slice(std::slice::from_raw_parts(base_ptr.add(blk_idx + KV4_BLK_WORDS_BYTES + r * 4), 4));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn run_kv4_role(case: &str, role: &str, mode: &str) {
+    std::env::set_var("INK_CHUNK", "512");
+    std::env::set_var("INK_STRICT_PARITY", "1");
+    std::env::set_var("INK_PAGED_KV", "1");
+    if mode == "per_loop" { std::env::remove_var("INK_LOOP_KV"); } else { std::env::set_var("INK_LOOP_KV", mode); }
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts { max_ctx: 2048, kv8: true, kv4: true, streams: 2, ..Default::default() },
+    );
+    std::env::remove_var("INK_LOOP_KV");
+
+    if case == "kv4_exact" {
+        let toks = prompt(512);
+        let logits = prefill(&eng, 512, &toks);
+        let path = std::env::temp_dir().join("loopkv-kv4-exact-512.bin");
+        if role == "ref" {
+            std::fs::write(&path, logits.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            return;
+        }
+        let rb = std::fs::read(&path).unwrap();
+        assert_eq!(rb.len(), logits.len() * 4);
+        let ref_lg: Vec<f32> = (0..logits.len())
+            .map(|i| f32::from_le_bytes(rb[i * 4..i * 4 + 4].try_into().unwrap()))
+            .collect();
+        // Compacted `slot_i` changes the Rademacher sign seed `D_{slot_i, g}` for KV4 layers, so
+        // 1-chunk prefill has slightly different 4-bit rounding noise while remaining distributionally
+        // identical (tiny KLD, exact argmax match).
+        let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let mp = ref_lg.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let mq = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let sp: f64 = ref_lg.iter().map(|&x| (x as f64 - mp).exp()).sum();
+        let sq: f64 = logits.iter().map(|&x| (x as f64 - mq).exp()).sum();
+        let (lp, lq) = (mp + sp.ln(), mq + sq.ln());
+        let kl: f64 = ref_lg.iter().zip(&logits).map(|(&a, &b)| {
+            let la = a as f64 - lp;
+            let lb = b as f64 - lq;
+            let pa = la.exp();
+            if pa > 0.0 { pa * (la - lb) } else { 0.0 }
+        }).sum();
+        eprintln!("[loop_kv kv4_exact {mode}] 1-chunk vs per_loop: KLD={kl:.6} argmax={} vs {}", argmax(&ref_lg), argmax(&logits));
+        assert!(kl < 0.05, "kv4_exact {mode}: 1-chunk KLD too high ({kl})");
+        assert_eq!(argmax(&ref_lg), argmax(&logits), "kv4_exact {mode}: 1-chunk argmax mismatch");
+        return;
+    }
+
+    // `kv4_packed`: multi-chunk (1572 > EXT=1024) single-stream paged vs packed prefill + decode,
+    // PLUS 2-stream shared-prefix batched decode (exercises `k_attn_paged_kv4_shared_b` +
+    // `loop_kv_row_bak_paged` across `bak_group = 0, 1` with `use_kv4 = true`!).
+    let n = 1572usize;
+    let toks = prompt(n);
+
+    // 1. Single-stream paged prefill + 2 decode steps (reference)
+    let ref_pf = prefill(&eng, 512, &toks);
+    eng.paged_finish_prefill();
+    let ref_rows = kv4_cached_bytes(&eng, n);
+    eng.set_tokens_on(0, n, &[42]);
+    eng.step_on(0, n, true, false).waitUntilCompleted();
+    let ref_dec0 = eng.logits().to_vec();
+    eng.set_tokens_on(0, n + 1, &[77]);
+    eng.step_on(0, n + 1, true, false).waitUntilCompleted();
+    let ref_dec1 = eng.logits().to_vec();
+
+    // 2. Packed prefill + batched decode (B=1) -> must be bit-identical on prefill, KV rows, and decode!
+    eng.reset();
+    eng.set_tokens(0, &toks);
+    eng.reserve(n + 4, true);
+    eng.ensure_batch(512);
+    let mut packed_pf = Vec::new();
+    let mut p0 = 0;
+    while p0 < n {
+        let len = (n - p0).min(512);
+        let is_last = p0 + len == n;
+        let segs = [PackedSeg { seq: 0, p0, len, want_logits: is_last, sample: BatchSample::greedy(), swa_min_kpos: 0 }];
+        if let Some(v) = eng.prefill_packed_with_logits(&segs)[0].take() { packed_pf = v; }
+        p0 += len;
+    }
+    eng.paged_finish_prefill();
+    let packed_rows = kv4_cached_bytes(&eng, n);
+    assert_eq!(ref_pf.len(), packed_pf.len());
+    for (i, (&a, &b)) in ref_pf.iter().zip(&packed_pf).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "kv4_packed {mode}: prefill logit {i} differs ({a} vs {b})");
+    }
+    assert_eq!(ref_rows, packed_rows, "kv4_packed {mode}: cached KV8/KV4 rows differ after packed prefill");
+
+    eng.set_tokens_on(0, n, &[42]);
+    eng.step_batch(&[n], true, false).waitUntilCompleted();
+    let bat_dec0 = eng.batch_logits(0).to_vec();
+    for (i, (&a, &b)) in ref_dec0.iter().zip(&bat_dec0).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "kv4_packed {mode}: B=1 decode logit {i} differs ({a} vs {b})");
+    }
+    eng.set_tokens_on(0, n + 1, &[77]);
+    eng.step_batch(&[n + 1], true, false).waitUntilCompleted();
+    let bat_dec1 = eng.batch_logits(0).to_vec();
+    for (i, (&a, &b)) in ref_dec1.iter().zip(&bat_dec1).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "kv4_packed {mode}: B=1 step2 decode logit {i} differs ({a} vs {b})");
+    }
+
+    // 3. 2-stream shared-prefix batched decode (B=2) with shared full pages + `bak_group = 0, 1`:
+    //    Fork stream 0 -> stream 1 at `n` (sharing all 49 full pages!), then step both with
+    //    different tokens (`42` vs `99`) and verify stream 0 matches `ref_dec0`/`ref_dec1`!
+    std::env::remove_var("INK_STRICT_PARITY");
+    let _ = prefill(&eng, 512, &toks);
+    eng.paged_finish_prefill_on(0);
+    {
+        let mut pg = eng.paged.borrow_mut();
+        let p = pg.as_mut().unwrap();
+        let n_full_pg = n.div_ceil(KV_BLK);
+        let swa_p0 = (n + 1).saturating_sub(EXT) / KV_BLK;
+        let swa_cnt = n_full_pg - swa_p0;
+        p.share_range(0, 1, 1, 0, 0, n_full_pg);
+        p.share_range(0, 1, 0, swa_p0, swa_p0, swa_cnt);
+        p.seqs[1].n_pos = n;
+        p.seqs[1].swa_min_kpos = p.seqs[0].swa_min_kpos;
+    }
+    let cs0 = eng.snapshot_stream_cs(0);
+    eng.restore_stream_cs(1, &cs0);
+    eng.sync_stream_tables(1);
+    eng.set_tokens_on(0, n, &[42]);
+    eng.set_tokens_on(1, n, &[99]);
+    eng.step_batch_seqs(&[(0, n), (1, n)], true, None).waitUntilCompleted();
+    let s0_step0 = eng.batch_logits(0).to_vec();
+    eng.set_tokens_on(0, n + 1, &[77]);
+    eng.set_tokens_on(1, n + 1, &[123]);
+    eng.step_batch_seqs(&[(0, n + 1), (1, n + 1)], true, None).waitUntilCompleted();
+    let s0_step1 = eng.batch_logits(0).to_vec();
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+    };
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+    let d0 = max_diff(&ref_dec0, &s0_step0);
+    let d1 = max_diff(&ref_dec1, &s0_step1);
+    eprintln!("[loop_kv kv4 {mode}] B=2 shared-prefix decode: step0 max_diff={d0:.6} argmax_eq={}, step1 max_diff={d1:.6} argmax_eq={}",
+              argmax(&ref_dec0) == argmax(&s0_step0), argmax(&ref_dec1) == argmax(&s0_step1));
+    assert!(d0 < 2e-2 && argmax(&ref_dec0) == argmax(&s0_step0), "kv4 {mode}: B=2 shared step0 drifted ({d0})");
+    assert!(d1 < 2e-2 && argmax(&ref_dec1) == argmax(&s0_step1), "kv4 {mode}: B=2 shared step1 drifted ({d1})");
+}
+
+#[test]
+#[ignore]
+fn loop_kv_kv4_prefill_packed_and_batched_decode() {
+    if let Ok(case) = std::env::var("LOOP_KV4_CASE") {
+        run_kv4_role(&case, &std::env::var("LOOP_KV4_ROLE").unwrap(), &std::env::var("LOOP_KV4_MODE").unwrap());
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let run = |case: &str, mode: &str, role: &str| {
+        let st = std::process::Command::new(&exe)
+            .args(["--exact", "loop_kv::loop_kv_kv4_prefill_packed_and_batched_decode", "--ignored", "--nocapture"])
+            .env("LOOP_KV4_CASE", case).env("LOOP_KV4_MODE", mode).env("LOOP_KV4_ROLE", role)
+            .status().unwrap();
+        assert!(st.success(), "{case} {mode} {role} failed");
+    };
+    run("kv4_exact", "per_loop", "ref");
+    for mode in ["l02", "l12", "last"] {
+        run("kv4_exact", mode, "cmp");
+        run("kv4_packed", mode, "cmp");
     }
 }

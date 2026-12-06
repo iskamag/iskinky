@@ -85,7 +85,7 @@ silently keeps a stale `.so` and your edit does nothing. It compiles the same tr
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
 engine loads the second only for `--kv8` / `--kv4` (`INK_KERNELS` overrides both).
 
-Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-KV4 full-attention + KV8 SWA, implies paged),
+Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-128 + 16-level Gaussian Lloyd-Max + least-squares-scale 4-bit full-attention + KV8 SWA, 68 B/row NoPE-compatible, implies paged),
 `--sparse-topk <K>` (Quest paged sparse full-attention with `--kv-disk` cold-page skipping),
 `--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
 are prefetched and never read by attention), `--prefill-fast`
@@ -104,7 +104,8 @@ CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, with `--kv-disk` for the paged disk
-tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_LOOP_KV` (`per_loop`/`l02`/`l12`/`last` loop-pass K/V sharing,
+composes with fp16, `--kv8`, `--kv4`, and `--cpu-offload`, see [docs/loop-kv.md](docs/loop-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_VSPLITS` (single-span verify attention split count, default `16`), `INK_SPECPROBE_T` (CSV verify widths for `specprobe`),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
@@ -155,8 +156,8 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_serve.hip` -- packed multi-sequence prefill (`k_packed_*`, `k_attn_b_packed`) and batched GPU argmax / radix top-k/top-p sampling (`k_argmax_b*`, `k_topk_logits_b`, `k_sample_topk_b`), included by `src/hip_paged.hip`.
-* `src/hip_kv4.hip` -- hybrid WHT-KV4 full-attention prefill/packed-prefill/decode (`k_kvprep_kv4_b`, `k_packed_kvprep_kv4_b`, `k_attn_b_kv4[_packed]`, `k_attn_paged_kv4[_sparse]_d`), Quest page summarization/scoring, and page copy/reloc/loop-CD kernels, included by `src/hip_paged.hip`.
-* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep`, `k_verify_postconv`, `k_spec_cs_restore`, `k_attn_paged_kv4_b`), included by `src/hip_paged.hip`.
+* `src/hip_kv4.hip` -- hybrid WHT-128 Gaussian Lloyd-Max KV4 full-attention prefill/packed-prefill/decode (`k_kvprep_kv4_b`, `k_packed_kvprep_kv4_b`, `k_attn_b_kv4[_packed]`, `k_attn_paged_kv4[_sparse]_d`), Quest page summarization/scoring, and page copy/reloc/loop-KV/loop-CD kernels, included by `src/hip_paged.hip`.
+* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep[_multi]`, `k_verify_postconv[_multi]`, `k_spec_cs_restore`, `k_attn_paged_kv4[_listed]_b`, `k_loopkv_attn_kv4[_listed]_b`), included by `src/hip_paged.hip`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).

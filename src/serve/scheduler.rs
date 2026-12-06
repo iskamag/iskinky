@@ -217,7 +217,7 @@ pub(super) struct CpuOffloadWorker {
     pub(super) cache_keys: Option<Vec<u32>>,
     pub(super) has_control_mount: bool,
     pub(super) stop: Arc<AtomicBool>,
-    pub(super) handle: Option<std::thread::JoinHandle<(CpuStreamState, Vec<u32>, Option<&'static str>, Option<ThinkingBudgetState>)>>,
+    pub(super) handle: Option<std::thread::JoinHandle<(CpuDecoder, CpuStreamState, Vec<u32>, Option<&'static str>, Option<ThinkingBudgetState>)>>,
 }
 
 /// CPU-decoded stream whose worker has finished/stopped cleanly and is waiting for GPU KV pages
@@ -269,6 +269,7 @@ pub struct PagedBatchEngine<'a> {
     pub(super) cpu_offload: bool,
     pub(super) prefill_demote_thresh: usize,
     pub(super) cpu_model: Option<Arc<CpuModel>>,
+    pub(super) cpu_decoder: Option<CpuDecoder>,
     pub(super) cpu_worker: Option<CpuOffloadWorker>,
     pub(super) pending_promote: Option<ParkedCpuStream>,
     pub(super) inflight_b1: Option<InflightB1>,
@@ -337,6 +338,7 @@ impl<'a> PagedBatchEngine<'a> {
             cpu_offload: false,
             prefill_demote_thresh: 256,
             cpu_model: None,
+            cpu_decoder: None,
             cpu_worker: None,
             pending_promote: None,
             inflight_b1: None,
@@ -677,7 +679,8 @@ impl<'a> PagedBatchEngine<'a> {
             cw.stop.store(true, Ordering::Release);
             let mut tokens = cw.prev_output;
             if let Some(h) = cw.handle.take() {
-                if let Ok((_, extra, _, _)) = h.join() {
+                if let Ok((dec, _, extra, _, _)) = h.join() {
+                    self.cpu_decoder = Some(dec);
                     tokens.extend_from_slice(&extra);
                 }
             }
@@ -1351,12 +1354,12 @@ impl<'a> PagedBatchEngine<'a> {
         let stop_tokens = a.stop_tokens.clone();
         let sample = a.sample;
         let seed = a.seed.wrapping_add(already as u64 * 0x9E37_79B9_7F4A_7C15);
-        let nthreads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(6).min(6);
+        let nthreads = crate::cpu_moe::physical_cores().clamp(1, 16);
+        let mut dec = self.cpu_decoder.take().unwrap_or_else(|| CpuDecoder::new(Arc::clone(&model), nthreads));
 
         let mut tb_bg = a.thinking_budget;
 
         let handle = std::thread::spawn(move || {
-            let mut dec = CpuDecoder::new(Arc::clone(&model), nthreads);
             let mut st = cpu_state;
             let mut smp = if sample.is_greedy() {
                 None
@@ -1434,7 +1437,7 @@ impl<'a> PagedBatchEngine<'a> {
                     }
                 }
             }
-            (st, emitted, finish_reason, tb_bg)
+            (dec, st, emitted, finish_reason, tb_bg)
         });
 
         self.cpu_worker = Some(CpuOffloadWorker {
@@ -1560,7 +1563,8 @@ impl<'a> PagedBatchEngine<'a> {
 
         let mut cw = self.cpu_worker.take().unwrap();
         cw.stop.store(true, Ordering::Release);
-        let (st, extra, finish_reason, tb) = cw.handle.take().unwrap().join().expect("cpu decode worker panicked");
+        let (dec, st, extra, finish_reason, tb) = cw.handle.take().unwrap().join().expect("cpu decode worker panicked");
+        self.cpu_decoder = Some(dec);
 
         let mut output = cw.prev_output;
         for &tok in &extra {

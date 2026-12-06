@@ -94,20 +94,9 @@ extern "C" __global__ void k_verify_kvprep(void * __b0, void * __b1, void * __b2
 
         if (a.is_kv4) {
             const float vr = kv4_wht128_tg(val * rsign, tid, sg, lane, wsh);
-            const float am_s = simd_max(fabsf(vr));
-            if (lane == 0) red[sg][0] = am_s;
-            threadgroup_barrier(0);
-            const float amax = fmaxf(fmaxf(red[0][0], red[1][0]), fmaxf(red[2][0], red[3][0]));
-            const float sc = amax * (1.0f / 7.5f);
-            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-            const uint q = (uint) clamp((int) rintf(vr * inv + 7.5f), 0, 15);
-            uint w4 = q << ((tid & 7u) * 4u);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 1);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 2);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 4);
+            __shared__ float r4[4];
             uchar * blk = kv4_blk_ptr((uchar *) __b3, a.n_pages, pid, a.slot, is_v, g);
-            if ((tid & 7u) == 0u) ((uint *) (blk + off * 64u))[tid >> 3] = w4;
-            if (tid == 0) ((float *) (blk + KV4_BLK_WORDS_B))[off] = sc;
+            kv4_pack_row(vr, (uint *) (blk + off * 64u), ((float *) (blk + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
         } else {
             kv_t * KV = (kv_t *) __b3;
             const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
@@ -546,6 +535,60 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
+// INK_LOOP_KV late-reader variants of `k_attn_paged_kv4[_listed]_b`: slot 6 holds per-token
+// 68-byte WHT-KV4 diagonal rows written by `k_verify_kvprep_multi` (`is_local != 0`).
+extern "C" __global__ void k_loopkv_attn_kv4_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                               void * __b6, void * __b7, void * __b8, void * __b9) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    uchar * KV4 = (uchar *) __b3;
+    float * CS = (float *) __b4;
+    PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint tok = blockIdx.z;
+    const AttnTok & T = B.tok[tok];
+    if (blockIdx.x >= T.nsplit - T.sp0) return;
+    const uint par = T.par & 1u;
+    const uint sm = (T.par >> 8) & 0xFFu;
+    const uint seq = sm ? (sm - 1u) : tok;
+    const uint * ptab = (const uint *) (par ? __b9 : __b8);
+    PagedAttnArgs pa = B.pa;
+    pa.local_idx = T.slice;
+    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
+    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    k_attn_paged_kv4_core<false, true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride, nullptr,
+                          CS + seq * B.cs_stride, pa, 0u, CTR,
+                          mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31),
+                          (const uchar *) __b6);
+}
+
+extern "C" __global__ void k_loopkv_attn_kv4_listed_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                      void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    uchar * KV4 = (uchar *) __b3;
+    float * CS = (float *) __b4;
+    PagedAttnBArgs & B = *(PagedAttnBArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint tok = blockIdx.z;
+    const AttnTok & T = B.tok[tok];
+    if (blockIdx.x >= T.nsplit - T.sp0) return;
+    const uint par = T.par & 1u;
+    const uint sm = (T.par >> 8) & 0xFFu;
+    const uint seq = sm ? (sm - 1u) : tok;
+    const uint * ptab = (const uint *) (par ? __b9 : __b8);
+    PagedAttnArgs pa = B.pa;
+    pa.local_idx = T.slice;
+    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
+    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    k_attn_paged_kv4_core<true, true>(PB, A + T.slice * B.tstride, KV4, ptab + B.pt_base + seq * B.pt_stride,
+                          (const uint *) __b10, CS + seq * B.cs_stride, pa, T.sel_off, CTR,
+                          mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31),
+                          (const uchar *) __b6);
+}
+
 // ============================================================================
 // GQA-Packed Shared-KV Speculative Verify Attention (1x KV DRAM read + 1x KV4
 // dequant shared across all `ntok` verify waves in 8 KiB LDS; 100% lossless).
@@ -888,20 +931,15 @@ extern "C" __global__ void k_verify_kvprep_multi(void * __b0, void * __b1, void 
 
         if (a.is_kv4) {
             const float vr = kv4_wht128_tg(val * rsign, tid, sg, lane, wsh);
-            const float am_s = simd_max(fabsf(vr));
-            if (lane == 0) red[sg][0] = am_s;
-            threadgroup_barrier(0);
-            const float amax = fmaxf(fmaxf(red[0][0], red[1][0]), fmaxf(red[2][0], red[3][0]));
-            const float sc = amax * (1.0f / 7.5f);
-            const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
-            const uint q = (uint) clamp((int) rintf(vr * inv + 7.5f), 0, 15);
-            uint w4 = q << ((tid & 7u) * 4u);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 1);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 2);
-            w4 |= (uint) simd_shuffle_xor((int) w4, 4);
-            uchar * blk = kv4_blk_ptr((uchar *) __b3, a.n_pages, pid, a.slot, is_v, g);
-            if ((tid & 7u) == 0u) ((uint *) (blk + off * 64u))[tid >> 3] = w4;
-            if (tid == 0) ((float *) (blk + KV4_BLK_WORDS_B))[off] = sc;
+            __shared__ float r4[4];
+            if (a.is_local) {
+                const ulong lrow = ((ulong) (slice0_i + b) * 2u * NKV + (is_v ? NKV : 0u) + g) * a.row_bytes;
+                uchar * dst = ((uchar *) __b6) + lrow;
+                kv4_pack_row(vr, (uint *) dst, (float *) (dst + 64u), tid, sg, lane, r4);
+            } else {
+                uchar * blk = kv4_blk_ptr((uchar *) __b3, a.n_pages, pid, a.slot, is_v, g);
+                kv4_pack_row(vr, (uint *) (blk + off * 64u), ((float *) (blk + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
+            }
         } else {
             kv_t * KV = (kv_t *) __b3;
             const ulong base = (((ulong) a.slot * a.n_pages + pid) * 2 * NKV + (is_v ? (NKV + g) : g)) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
