@@ -220,6 +220,7 @@ impl Engine {
             }
         }
         for &(seq, pos) in items { self.paged_step_prepare(&e, seq, pos); }
+        let shared_plan = self.prepare_shared_read_plan(items);
         for (b, &(seq, pos)) in items.iter().enumerate() {
             let base = (b * d.stride) as u32;
             let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
@@ -236,7 +237,7 @@ impl Engine {
         let tap_on = self.dspark_enabled();
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 0); }
-            cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref());
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -258,7 +259,7 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &d.buf, Arena::vec(cur), d.stride as u32, ntok, 2); }
-                cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer_batch(&e, items, seq_map, d, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, shared_plan.as_ref());
             }
             if !bak_slots.is_empty() {
                 for (b, &(seq, pos)) in items.iter().enumerate() { self.loop_kv_row_bak(&e, seq, pos, 1, &bak_slots, b); }
@@ -278,7 +279,7 @@ impl Engine {
                         self.copy_f32(&e, &d.buf, s_src + Arena::vec(cur), &d.buf, s_dst + self.ar.msg[blocks.len()], E as u32);
                     }
                 } else {
-                    self.contrast_logits_batch(&e, items, seq_map, d, cur, &blocks, prelude);
+                    self.contrast_logits_batch(&e, items, seq_map, d, cur, &blocks, prelude, shared_plan.as_ref());
                 }
             }
         }
@@ -302,7 +303,7 @@ impl Engine {
                 cur = self.layer_verify_multi(&e, &real_spans, Some(&early_spans), ntok, 0, d, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
             }
         } else {
-            for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+            for ip in LOOP_END..N_PHYS { cur = self.layer_batch(&e, items, seq_map, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref()); }
         }
 
         if cfg.hidden {
@@ -556,14 +557,14 @@ impl Engine {
     /// stream's snapshot (its slice holds it) before the real tail, which overwrites the K/V rows the
     /// contrast tail writes at the current position, and every stream's tail conv state is saved and put
     /// back because the 3-tap ring is not idempotent.
-    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize) {
+    pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize, shared_plan: Option<&SharedReadPlan>) {
         let ntok = items.len();
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 0); }
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
         self.in_cd_tail.set(true);
-        for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, shared_plan); }
         self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 1); }
@@ -735,14 +736,130 @@ impl Engine {
         self.go(e, C_CTRLA, "k_ctrl_apply_f16_b", &a, (E / 32, jobs.len(), ntok), 256);
     }
 
+    /// Build & upload the step's shared-PID read plan once before the layer loop: all 8 full-attention
+    /// layers share the exact same physical page table, so the descriptor list and per-stream private
+    /// page lists are uploaded once per decode step and reused across every full-attention layer.
+    fn prepare_shared_read_plan(&self, items: &[(usize, usize)]) -> Option<SharedReadPlan> {
+        if strict_parity() || items.len() < 2 || env_flag("INK_NO_SHARED_BATCH") {
+            return None;
+        }
+        let plan = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref()?;
+            let mut eligible: Vec<(usize, usize, usize, &[u32])> = Vec::with_capacity(items.len());
+            for (b, &(seq, pos)) in items.iter().enumerate() {
+                let total_pages = pos / crate::paged::KV_BLK + 1;
+                let is_sparse = self.sparse_on() && self.sparse_can_select(seq, total_pages);
+                if !is_sparse {
+                    eligible.push((b, seq, pos, &p.seqs[seq].full.entries));
+                }
+            }
+            let plan = build_shared_read_plan(&eligible)?;
+            // Avoid 3-kernel launch overhead on short shared prefixes where coalescing doesn't pay
+            // for the extra shared + combine dispatches (~4K shared tokens on KV4, ~1K on fp16/KV8).
+            let min_pages = if env_flag("INK_FORCE_SHARED_BATCH") { 2 } else if self.kv4 { 128 } else { 32 };
+            if plan.descs.len() < min_pages { return None; }
+            plan
+        };
+        // Upload `SharedPageDesc` array to `shared_read_buf`.
+        let need_bytes = (plan.descs.len() * std::mem::size_of::<SharedPageDesc>()).max(64);
+        {
+            let mut sbuf = self.shared_read_buf.borrow_mut();
+            if sbuf.as_ref().map_or(true, |b| b.length() < need_bytes) {
+                *sbuf = Some(self.gpu.buffer_host(need_bytes.next_power_of_two()));
+            }
+            sbuf.as_ref().unwrap().write_range(0, &plan.descs);
+        }
+        // Write each participating stream's private logical pages into its decode full-attention list slot.
+        let stride = self.list_stride();
+        let ps_buf = self.page_sets.as_ref().expect("shared read grouping without page_sets");
+        for (&(_, seq, _), priv_list) in plan.members.iter().zip(&plan.priv_pages) {
+            let list_slot = self.page_set_slot(seq, 1, true);
+            ps_buf.write_range(list_slot * stride * 4, priv_list);
+        }
+        Some(plan)
+    }
+
+    /// Dispatch multi-query shared-PID attention over `plan.descs`, followed by each stream's private
+    /// pages (+ own tail row write / conv update) and one batched combine.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_batch_shared_group(
+        &self, e: &Enc, d: &BatchDec, plan: &SharedReadPlan, base: AttnArgs,
+        n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool,
+    ) {
+        let ntok_s = plan.members.len();
+        let stride = self.list_stride();
+        let mut sa = SharedAttnBArgs {
+            a: base,
+            n_pages,
+            slot: slot_i,
+            ntok: ntok_s as u32,
+            tstride: d.stride as u32,
+            n_desc: plan.descs.len() as u32,
+            pps: plan.pps as u32,
+            is_kv4: use_kv4 as u32,
+            pad: 0,
+            slice: [0; 8],
+            pos: [0; 8],
+            total_nsplit: [0; 8],
+            tau: [0.0; 8],
+        };
+        let mut priv_toks: Vec<AttnTok> = Vec::with_capacity(ntok_s);
+        let max_priv_sp = (MAX_SPLIT - plan.shared_splits).min(32).max(1);
+        for (qb, (&(b, seq, pos), priv_list)) in plan.members.iter().zip(&plan.priv_pages).enumerate() {
+            let tau = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+            let n_priv = priv_list.len();
+            let pps_p = n_priv.div_ceil(max_priv_sp).max(1);
+            let priv_splits = n_priv.div_ceil(pps_p);
+            let total_nsplit = plan.shared_splits + priv_splits;
+            sa.slice[qb] = b as u32;
+            sa.pos[qb] = pos as u32;
+            sa.total_nsplit[qb] = total_nsplit as u32;
+            sa.tau[qb] = tau;
+            let sel_off = (self.page_set_slot(seq, 1, true) * stride) as u32;
+            priv_toks.push(AttnTok {
+                pos: pos as u32,
+                nkeys: (n_priv * crate::paged::KV_BLK) as u32,
+                first_pos: 0,
+                kps: (pps_p * crate::paged::KV_BLK) as u32,
+                nsplit: total_nsplit as u32,
+                sp0: plan.shared_splits as u32,
+                tau,
+                par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
+                sel_off,
+                slice: b as u32,
+            });
+        }
+        // 1. Multi-query shared-PID splits [0 .. plan.shared_splits): 1x KV read + dequant per pid.
+        {
+            let sbuf = self.shared_read_buf.borrow();
+            e.buf(sbuf.as_ref().unwrap(), 0, 8);
+            let kname = if use_kv4 { "k_attn_paged_kv4_shared_b" } else { "k_attn_paged_shared_b" };
+            self.go(e, C_ATTN, kname, &sa, (plan.shared_splits, NKV, 1), ntok_s * 32);
+        }
+        // Restore parity page tables on slots 8 & 9 for private splits.
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged decode without a pool");
+            e.buf(&p.tables[0], 0, 8);
+            e.buf(&p.tables[1], 0, 9);
+        }
+        // 2. Private pages + tail row write [plan.shared_splits .. total_nsplit), skipping inline combine.
+        self.attn_batch_group(e, d, &priv_toks, true, true, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        // 3. Atomic-free batched split-K combine across shared + private splits.
+        self.go(e, C_COMB, "k_attn_shared_combine_b", &sa, (NH, ntok_s, 1), 32);
+    }
+
     /// One attention dispatch over a packed reader group: the contiguous instantiation, or the listed
     /// one reading the group's page sets from slot 10 (`sel_off` pages in per token). The layer's pool
     /// and both parity tables are bound by the caller (slots 3, 8, 9).
     #[allow(clippy::too_many_arguments)]
-    fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, base: AttnArgs,
+    fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, defer_combine: bool, base: AttnArgs,
                         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, use_kv4: bool) {
-        let Some(maxsplit) = group.iter().map(|t| t.nsplit as usize).max() else { return };
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
+        let Some(maxsplit) = group.iter().map(|t| (t.nsplit - t.sp0) as usize).max() else { return };
+        let mut a = base;
+        if defer_combine { a.pad = 1; }
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                                        pt_base, pt_stride, tok: [AttnTok::default(); 8] };
         ba.tok[..group.len()].copy_from_slice(group);
@@ -766,7 +883,7 @@ impl Engine {
     /// are the single-token `Arena` offsets, relative to each stream's slice.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seq_map: u64, d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
-                   msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
+                   msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], shared_plan: Option<&SharedReadPlan>) -> usize {
         let ntok = items.len();
         self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
@@ -836,9 +953,12 @@ impl Engine {
         };
         let slot_i = self.slot_kind[slot].1 as u32;
         let use_kv4 = !l.swa && self.kv4;
+        let active_shared = if !l.swa { shared_plan } else { None };
+        let shared_mask = active_shared.map_or(0u8, |sp| sp.member_mask);
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut listed: Vec<AttnTok> = Vec::with_capacity(ntok);
         for (b, &(seq, pos)) in items.iter().enumerate() {
+            if (shared_mask >> b) & 1 != 0 { continue; }
             let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
             let swa_floor = if l.swa { self.swa_min_kpos(seq).min(pos) } else { 0 };
             let first_pos = if l.swa { (pos + 1).saturating_sub(EXT).max(swa_floor) } else { 0 };
@@ -848,10 +968,10 @@ impl Engine {
                                   nsplit: nkeys.div_ceil(kps) as u32, sp0: 0, tau, par: (((seq as u32) + 1) << 8) | ((pos & 1) as u32),
                                   sel_off: 0, slice: b as u32 };
             let total_pages = pos / crate::paged::KV_BLK + 1;
-            // a Quest selection is only taken over a range the table maps whole: its sinks and recent
-            // pages are emitted by logical index, not filtered through the table
             let mapped = self.maps_range(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK);
-            let set = if !l.swa && mapped && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
+            // Quest selection composes hole-free with `forget`: only mapped pages enter `cand_keys`
+            // and `mapped_pages`, so the GPU scorer/selector never sees unmapped entries.
+            let set = if !l.swa && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
                 // the Quest selection scores with this token's query, so bind its arena slice
                 let list_slot = self.page_set_slot(seq, 1, true);
                 e.buf(&d.buf, b * d.stride * 4, 2);
@@ -890,8 +1010,11 @@ impl Engine {
             e.buf(&p.tables[0], 0, 8);
             e.buf(&p.tables[1], 0, 9);
         }
-        self.attn_batch_group(e, d, &cont, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
-        self.attn_batch_group(e, d, &listed, true, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        if let Some(sp) = active_shared {
+            self.attn_batch_shared_group(e, d, sp, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        }
+        self.attn_batch_group(e, d, &cont, false, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
+        self.attn_batch_group(e, d, &listed, true, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, use_kv4);
         e.unbind(8);
         e.unbind(9);
 
@@ -2002,4 +2125,175 @@ impl Engine {
         cb.waitUntilCompleted();
     }
 
+}
+
+/// Minimum shared complete full-attention pages required before switching a batch group onto the
+/// multi-query shared-PID coalesced attention path.
+const MIN_SHARED_BATCH_PAGES: usize = 2;
+
+/// Host-side plan for multi-query shared-PID batched decode attention.
+pub(super) struct SharedReadPlan {
+    /// Participating batch members `(slice_idx, seq, pos)` (only streams sharing >= 1 page).
+    pub(super) members: Vec<(usize, usize, usize)>,
+    /// Physical pages shared by >= 2 participating streams, sorted by `(min_lp, pid, occ)`.
+    pub(super) descs: Vec<SharedPageDesc>,
+    pub(super) shared_splits: usize,
+    pub(super) pps: usize,
+    /// Per-member ascending private logical pages, always ending with `pos / KV_BLK`.
+    pub(super) priv_pages: Vec<Vec<u32>>,
+    /// Bitmask of batch slices `0..items.len()` handled by this plan.
+    pub(super) member_mask: u8,
+}
+
+/// Partition eligible batch streams' complete full-attention pages into shared physical pages
+/// (`>= 2` streams read the same `(pid, occurrence_rank)`) and per-stream private pages (+ tail).
+/// Every mapped logical page `0..=pos/KV_BLK` of every participating stream appears in either
+/// `descs` or `priv_pages[qb]` exactly once.
+pub(super) fn build_shared_read_plan(eligible: &[(usize, usize, usize, &[u32])]) -> Option<SharedReadPlan> {
+    use std::collections::HashMap;
+    if eligible.len() < 2 { return None; }
+
+    // Map `(pid, occ_rank)` -> list of `(elig_idx, logical_page)`.
+    let mut occ_map: HashMap<(u32, u32), Vec<(usize, u32)>> = HashMap::new();
+    for (ei, &(_, _, pos, entries)) in eligible.iter().enumerate() {
+        let complete = (pos / crate::paged::KV_BLK).min(entries.len());
+        let mut seen_in_stream: HashMap<u32, u32> = HashMap::new();
+        for lp in 0..complete {
+            let pid = entries[lp];
+            if pid == crate::paged::INVALID { continue; }
+            let rank = seen_in_stream.entry(pid).or_insert(0);
+            let r = *rank;
+            *rank += 1;
+            occ_map.entry((pid, r)).or_default().push((ei, lp as u32));
+        }
+    }
+
+    let mut shared_entries: Vec<(u32, u32, u32, Vec<(usize, u32)>)> = occ_map
+        .into_iter()
+        .filter(|(_, readers)| readers.len() >= 2)
+        .map(|((pid, rank), readers)| {
+            let min_lp = readers.iter().map(|&(_, lp)| lp).min().unwrap_or(0);
+            (min_lp, pid, rank, readers)
+        })
+        .collect();
+    if shared_entries.len() < MIN_SHARED_BATCH_PAGES {
+        return None;
+    }
+    shared_entries.sort_unstable_by_key(|&(min_lp, pid, rank, _)| (min_lp, pid, rank));
+
+    // Only include streams that actually attend at least one shared page.
+    let mut active_flag = vec![false; eligible.len()];
+    for (_, _, _, readers) in &shared_entries {
+        for &(ei, _) in readers { active_flag[ei] = true; }
+    }
+    let mut members: Vec<(usize, usize, usize)> = Vec::new();
+    let mut ei_to_qb: Vec<Option<usize>> = vec![None; eligible.len()];
+    let mut member_mask = 0u8;
+    for (ei, &(b, seq, pos, _)) in eligible.iter().enumerate() {
+        if active_flag[ei] {
+            let qb = members.len();
+            assert!(qb < MVB_MAX_NT, "shared read group exceeds MVB_MAX_NT");
+            ei_to_qb[ei] = Some(qb);
+            members.push((b, seq, pos));
+            member_mask |= 1u8 << b;
+        }
+    }
+    if members.len() < 2 { return None; }
+
+    let mut descs = Vec::with_capacity(shared_entries.len());
+    let mut covered: Vec<std::collections::HashSet<u32>> = vec![Default::default(); members.len()];
+    for (_, pid, _, readers) in &shared_entries {
+        let mut mask = 0u32;
+        let mut lpage = [u32::MAX; 8];
+        for &(ei, lp) in readers {
+            let qb = ei_to_qb[ei].unwrap();
+            mask |= 1u32 << qb;
+            lpage[qb] = lp;
+            covered[qb].insert(lp);
+        }
+        descs.push(SharedPageDesc { pid: *pid, mask, lpage });
+    }
+
+    let mut priv_pages: Vec<Vec<u32>> = Vec::with_capacity(members.len());
+    for (ei, &(_, _, pos, entries)) in eligible.iter().enumerate() {
+        let Some(qb) = ei_to_qb[ei] else { continue };
+        let tail_lp = (pos / crate::paged::KV_BLK) as u32;
+        let complete = (pos / crate::paged::KV_BLK).min(entries.len());
+        let mut pp = Vec::new();
+        for lp in 0..complete {
+            let pid = entries[lp];
+            if pid == crate::paged::INVALID { continue; }
+            let lp32 = lp as u32;
+            if !covered[qb].contains(&lp32) {
+                pp.push(lp32);
+            }
+        }
+        pp.push(tail_lp);
+        priv_pages.push(pp);
+    }
+
+    let max_shared_sp = (MAX_SPLIT / 2).min(64);
+    let pps = descs.len().div_ceil(max_shared_sp).max(1);
+    let shared_splits = descs.len().div_ceil(pps);
+    Some(SharedReadPlan { members, descs, shared_splits, pps, priv_pages, member_mask })
+}
+
+#[cfg(test)]
+mod shared_read_tests {
+    use super::*;
+    use crate::paged::{INVALID, KV_BLK};
+
+    #[test]
+    fn no_shared_pages_returns_none() {
+        let t0 = [10, 11, 12, 13];
+        let t1 = [20, 21, 22, 23];
+        assert!(build_shared_read_plan(&[(0, 0, 3 * KV_BLK + 5, &t0), (1, 1, 3 * KV_BLK + 2, &t1)]).is_none());
+    }
+
+    #[test]
+    fn shared_prefix_and_unrelated_stream_partition_cleanly() {
+        // Streams 0 and 1 share pids 1, 2, 3 at same or shifted NoPE offsets; stream 2 is unrelated.
+        let t0 = [1, 2, 3, 10];
+        let t1 = [99, 1, 2, 3, 20];
+        let t2 = [50, 51, 52];
+        let plan = build_shared_read_plan(&[
+            (0, 0, 3 * KV_BLK + 4, &t0),
+            (1, 1, 4 * KV_BLK + 7, &t1),
+            (2, 2, 2 * KV_BLK + 1, &t2),
+        ]).expect("streams 0 & 1 share 3 pages");
+        assert_eq!(plan.member_mask, 0b011, "unrelated stream 2 stays out of shared group");
+        assert_eq!(plan.members.len(), 2);
+        assert_eq!(plan.descs.len(), 3);
+        // Every shared pid maps to lp=0,1,2 in stream 0 and lp=1,2,3 in stream 1!
+        for (i, d) in plan.descs.iter().enumerate() {
+            assert_eq!(d.pid, (i + 1) as u32);
+            assert_eq!(d.mask, 0b11);
+            assert_eq!(d.lpage[0], i as u32);
+            assert_eq!(d.lpage[1], (i + 1) as u32);
+        }
+        // Stream 0 private = [tail 3]; stream 1 private = [lp 0 (pid 99), tail 4].
+        assert_eq!(plan.priv_pages[0], vec![3]);
+        assert_eq!(plan.priv_pages[1], vec![0, 4]);
+    }
+
+    #[test]
+    fn forget_gaps_and_duplicate_gain_mounts_are_exact_partitions() {
+        // Both streams mount pid 7 twice (gain=2) and stream 0 forgot logical page 1.
+        let t0 = [7, INVALID, 7, 30];
+        let t1 = [7, 8, 7, 40];
+        let plan = build_shared_read_plan(&[
+            (0, 0, 3 * KV_BLK + 1, &t0),
+            (1, 1, 3 * KV_BLK + 9, &t1),
+        ]).expect("two shared occurrences of pid 7");
+        assert_eq!(plan.descs.len(), 2);
+        assert_eq!(plan.descs[0].pid, 7);
+        assert_eq!(plan.descs[0].lpage[0], 0);
+        assert_eq!(plan.descs[0].lpage[1], 0);
+        assert_eq!(plan.descs[1].pid, 7);
+        assert_eq!(plan.descs[1].lpage[0], 2);
+        assert_eq!(plan.descs[1].lpage[1], 2);
+        // Forgotten lp 1 never appears in priv_pages[0]; lp 1 (pid 8) stays in priv_pages[1].
+        assert_eq!(plan.priv_pages[0], vec![3]);
+        assert_eq!(plan.priv_pages[1], vec![1, 3]);
+    }
 }

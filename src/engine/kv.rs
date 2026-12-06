@@ -1569,20 +1569,69 @@ impl Engine {
         }
     }
 
-    /// True if stream `seq` has summarized Quest pages ready for sparse selection at `total_pages`.
+    /// True if stream `seq` has summarized Quest pages ready for sparse selection at `total_pages`
+    /// and pruning actually drops at least one mapped candidate page (composes cleanly with `forget`).
     pub(super) fn sparse_can_select(&self, seq: usize, total_pages: usize) -> bool {
         self.sparse.borrow().as_ref().is_some_and(|st| {
-            seq < st.summarized_to.len()
-                && st.cfg.candidate_range(total_pages).is_some_and(|(_, c1)| {
-                    st.summarized_to[seq].get() >= c1
-                })
+            if seq >= st.summarized_to.len() { return false; }
+            let Some((c0, c1)) = st.cfg.candidate_range(total_pages) else { return false };
+            if st.summarized_to[seq].get() < c1 { return false; }
+            if st.key_by_pid {
+                let pg = self.paged.borrow();
+                let Some(p) = pg.as_ref() else { return false };
+                let entries = &p.seqs[seq].full.entries;
+                let mapped_cands = (c0..c1.min(entries.len()))
+                    .filter(|&page| entries[page] != crate::paged::INVALID)
+                    .count();
+                mapped_cands > st.cfg.top_k
+            } else {
+                true
+            }
         })
+    }
+
+    /// Collect dense, hole-free `(sinks, cands, recent)` mapped logical pages and parallel
+    /// `cand_keys` (physical pids when `key_by_pid`, logical pages in disk-tier mode) for `seq`.
+    fn sparse_collect_mapped(
+        &self, seq: usize, total_pages: usize, c0: usize, c1: usize, key_by_pid: bool,
+    ) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) {
+        let mut sinks = Vec::with_capacity(c0);
+        let mut cands = Vec::with_capacity(c1 - c0);
+        let mut cand_keys = Vec::with_capacity(c1 - c0);
+        let mut recent = Vec::with_capacity(total_pages - c1);
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("paged pool");
+        let entries = &p.seqs[seq].full.entries;
+        let lim = total_pages.min(entries.len());
+        let is_mapped = |page: usize| -> Option<u32> {
+            if !key_by_pid {
+                // Disk-tier mode: cold pages (< res_page) were spilled from VRAM (`INVALID` in
+                // resident ptab) but remain logically live on disk; summaries are keyed by page.
+                return Some(page as u32);
+            }
+            let pid = entries[page];
+            (pid != crate::paged::INVALID).then_some(pid)
+        };
+        for page in 0..c0.min(lim) {
+            if is_mapped(page).is_some() { sinks.push(page as u32); }
+        }
+        for page in c0..c1.min(lim) {
+            if let Some(key) = is_mapped(page) {
+                cands.push(page as u32);
+                cand_keys.push(key);
+            }
+        }
+        for page in c1..lim {
+            if is_mapped(page).is_some() { recent.push(page as u32); }
+        }
+        (sinks, cands, recent, cand_keys)
     }
 
     /// Zero-sync GPU Quest scoring + deterministic top-K page selection into the page-set list of
     /// `list_slot`. Assumes slot 2 (`A`) is already bound to the query token's arena slice. `parity`
-    /// selects the device page table. Returns `(sel_off, n_sel)`: the page offset into `page_sets` a
-    /// listed reader takes, and the number of selected pages.
+    /// selects the double-buffered host-pinned key/page staging slice. Hole-free: only mapped pages
+    /// enter `cand_keys` and `mapped_pages`, so `forget` + `--sparse-topk` compose with zero sentinel
+    /// checks inside the kernels.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
         &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
@@ -1591,54 +1640,54 @@ impl Engine {
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_select_gpu without SparseState");
         let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
-        let n_cand = c1 - c0;
+        let (sinks, cands, recent, cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, st.key_by_pid);
+        let n_sinks = sinks.len();
+        let n_cand = cands.len();
+        let n_mapped = n_sinks + n_cand + recent.len();
         assert!(n_cand <= 4096, "k_select_sparse_pages_gpu supports <= 4096 candidate pages (128K ctx)");
-        let (pt_wrap, pt_off) = {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged pool");
-            (p.seqs[seq].full.wrap, p.seqs[seq].full.off)
-        };
+        let k_pick = st.cfg.top_k.min(n_cand);
+        let slice_off = ((parity & 1) * st.streams + seq) * st.max_pages;
+        st.cand_keys_buf.write_range(slice_off * 4, &cand_keys);
+        let mut mapped = Vec::with_capacity(n_mapped);
+        mapped.extend_from_slice(&sinks);
+        mapped.extend_from_slice(&cands);
+        mapped.extend_from_slice(&recent);
+        st.mapped_pages_buf.write_range(slice_off * 4, &mapped);
+
         let qa = QuestScoreArgs {
             slot: slot_i as u32,
             n_slots: st.n_slots as u32,
-            cand_start: c0 as u32,
             n_cand: n_cand as u32,
             q_off,
             qclip_w,
             is_kv4: self.kv4 as u32,
-            key_by_pid: st.key_by_pid as u32,
-            pt_wrap,
             tau,
-            pad1: [0; 2],
+            pad0: 0,
         };
         e.buf(&st.sum_buf, 0, 8);
         e.buf(&st.scores_buf, 0, 9);
-        if st.key_by_pid {
-            e.buf(&self.paged.borrow().as_ref().unwrap().tables[parity], pt_off * 4, 10);
-        } else {
-            let unused = 0u32;
-            e.bytes(&unused, 10);
-        }
+        e.buf(&st.cand_keys_buf, slice_off * 4, 10);
         let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
         self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
-        e.unbind(10);
         let sel_off = (list_slot * self.list_stride()) as u32;
         let sa = QuestSelectArgs {
-            total_pages: total_pages as u32,
-            sink_pages: c0 as u32,
-            cand_start: c0 as u32,
+            n_mapped: n_mapped as u32,
+            n_sinks: n_sinks as u32,
             n_cand: n_cand as u32,
-            top_k: st.cfg.top_k.min(n_cand) as u32,
+            top_k: k_pick as u32,
             sel_off,
             pad0: 0,
             pad1: 0,
+            pad2: 0,
         };
         e.buf(&st.scores_buf, 0, 8);
         e.buf(self.page_sets.as_ref().expect("sparse selection without page sets"), 0, 9);
+        e.buf(&st.mapped_pages_buf, slice_off * 4, 10);
         self.go(e, C_ATTN, "k_select_sparse_pages_gpu", &sa, (1, 1, 1), 256);
         e.unbind(8);
         e.unbind(9);
-        (sel_off, c0 + st.cfg.top_k.min(n_cand) + (total_pages - c1))
+        e.unbind(10);
+        (sel_off, n_sinks + k_pick + recent.len())
     }
 
     /// Resident paged decode step with sparse Quest page selection (owns `Cx.cb` for `--kv-disk` fallback).
@@ -1656,49 +1705,37 @@ impl Engine {
         cb
     }
 
-    /// Score candidate full-attention pages `[c0..c1)` on GPU with Quest bounds, sync, select the narrow
+    /// Score candidate full-attention pages on GPU with Quest bounds, sync, select the narrow
     /// attended set and the wide read-ahead set on CPU (one ranking, two cutoffs). Writes only the
-    /// attended pages into `list_slot`; returns both sets.
+    /// attended pages into `list_slot`; returns the active set.
     pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
         let res_page = self.pgd().as_ref().filter(|d| d.on.get()).map_or(usize::MAX, |d| d.res_page.get());
-        let (cfg, n_slots, key_by_pid, c0, c1, pt_wrap) = {
+        let (cfg, n_slots, key_by_pid, c0, c1, slice_off) = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().expect("sparse_score_and_select without SparseState");
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
-            let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("paged pool");
-            (st.cfg, st.n_slots, st.key_by_pid, c0, c1, p.seqs[seq].full.wrap)
+            (st.cfg, st.n_slots, st.key_by_pid, c0, c1, ((parity & 1) * st.streams + seq) * st.max_pages)
         };
-        let n_cand = c1 - c0;
+        let (sinks, cands, recent, cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, key_by_pid);
+        let n_cand = cands.len();
         {
             let e = &cx.e;
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
+            st.cand_keys_buf.write_range(slice_off * 4, &cand_keys);
             let qa = QuestScoreArgs {
                 slot: slot_i as u32,
                 n_slots: n_slots as u32,
-                cand_start: c0 as u32,
                 n_cand: n_cand as u32,
                 q_off,
                 qclip_w,
                 is_kv4: self.kv4 as u32,
-                key_by_pid: key_by_pid as u32,
-                pt_wrap,
                 tau,
-                pad1: [0; 2],
+                pad0: 0,
             };
             e.buf(&st.sum_buf, 0, 8);
             e.buf(&st.scores_buf, 0, 9);
-            if key_by_pid {
-                let pg = self.paged.borrow();
-                let p = pg.as_ref().expect("paged pool");
-                e.buf(&p.tables[parity], p.seqs[seq].full.off * 4, 10);
-            } else {
-                // k_score_pages_quest declares slot 10 even when it scores logical pages. HIP needs
-                // all declared arguments, so bind an unused value rather than truncating the list.
-                let unused = 0u32;
-                e.bytes(&unused, 10);
-            }
+            e.buf(&st.cand_keys_buf, slice_off * 4, 10);
             let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
             self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
             e.unbind(10);
@@ -1724,7 +1761,7 @@ impl Engine {
                 for g in 0..NKV { mx = mx.max(raw[ci * NKV + g]); }
                 cand_scores.push(mx);
             }
-            let selection = crate::sparse::select_pages_dual(total_pages, cfg, &cand_scores);
+            let selection = crate::sparse::select_mapped_dual(&sinks, &cands, &recent, cfg, &cand_scores);
             let dst = unsafe {
                 std::slice::from_raw_parts_mut((self.page_sets.as_ref().expect("page sets").dev_ptr() as *mut u32)
                     .add(list_slot * self.list_stride()), selection.active.len())

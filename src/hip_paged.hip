@@ -623,7 +623,7 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
     atomic_uint * CTR = (atomic_uint *) __b7;
     const uint tok = blockIdx.z;
     const AttnTok & T = B.tok[tok];
-    if (blockIdx.x >= T.nsplit) return;
+    if (blockIdx.x >= T.nsplit - T.sp0) return;
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;

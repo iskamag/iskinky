@@ -96,34 +96,47 @@ pub struct SparseSelection {
     pub prefetch: Vec<u32>,
 }
 
-fn rank_candidates(total_pages: usize, cfg: SparseCfg, cand_scores: &[f32]) -> Option<(usize, Vec<(usize, f32)>)> {
-    let (cand_start, cand_end) = cfg.candidate_range(total_pages)?;
-    let n_cand = cand_end - cand_start;
-    assert_eq!(cand_scores.len(), n_cand, "candidate score length mismatch");
-    let mut ranked: Vec<(usize, f32)> = cand_scores.iter().enumerate()
-        .filter(|(_, s)| s.is_finite())
-        .map(|(i, &s)| (cand_start + i, s))
-        .collect();
+/// Select from one ranking over explicit mapped logical page slices `(sinks, cands, recent)`.
+/// Hole-free: `cand_scores.len() == cands.len()`, and only mapped pages are ever scored or emitted.
+pub fn select_mapped_dual(
+    sinks: &[u32],
+    cands: &[u32],
+    recent: &[u32],
+    cfg: SparseCfg,
+    cand_scores: &[f32],
+) -> SparseSelection {
+    assert_eq!(cand_scores.len(), cands.len(), "candidate score length mismatch");
+    if !cfg.enabled() || cands.len() <= cfg.top_k {
+        let mut active = Vec::with_capacity(sinks.len() + cands.len() + recent.len());
+        active.extend_from_slice(sinks);
+        active.extend_from_slice(cands);
+        active.extend_from_slice(recent);
+        return SparseSelection { active, prefetch: Vec::new() };
+    }
+    let mut ranked: Vec<(u32, f32)> = cands.iter().copied().zip(cand_scores.iter().copied()).collect();
     ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Some((cand_end, ranked))
-}
-
-/// Select from one ranking with two cutoffs. The narrow set is the only set attention reads; the
-/// wide set is a page-level read-ahead hint for the next step.
-pub fn select_pages_dual(total_pages: usize, cfg: SparseCfg, cand_scores: &[f32]) -> SparseSelection {
-    let Some((cand_end, ranked)) = rank_candidates(total_pages, cfg, cand_scores) else {
-        return SparseSelection { active: (0..total_pages as u32).collect(), prefetch: Vec::new() };
-    };
     let active_k = cfg.top_k.min(ranked.len());
     let wide_k = cfg.wide_k().min(ranked.len());
-    let mut active: Vec<u32> = (0..cfg.sink_pages as u32).collect();
-    active.extend(ranked[..active_k].iter().map(|&(p, _)| p as u32));
-    for p in cand_end..total_pages { active.push(p as u32); }
+    let mut active = Vec::with_capacity(sinks.len() + active_k + recent.len());
+    active.extend_from_slice(sinks);
+    active.extend(ranked[..active_k].iter().map(|&(p, _)| p));
+    active.extend_from_slice(recent);
     active.sort_unstable();
-    active.dedup();
-    let mut prefetch: Vec<u32> = ranked[active_k..wide_k].iter().map(|&(p, _)| p as u32).collect();
+    let mut prefetch: Vec<u32> = ranked[active_k..wide_k].iter().map(|&(p, _)| p).collect();
     prefetch.sort_unstable();
     SparseSelection { active, prefetch }
+}
+
+/// Select from one ranking with two cutoffs over contiguous logical pages `0..total_pages`.
+/// The narrow set is the only set attention reads; the wide set is a page-level read-ahead hint.
+pub fn select_pages_dual(total_pages: usize, cfg: SparseCfg, cand_scores: &[f32]) -> SparseSelection {
+    let Some((cand_start, cand_end)) = cfg.candidate_range(total_pages) else {
+        return SparseSelection { active: (0..total_pages as u32).collect(), prefetch: Vec::new() };
+    };
+    let sinks: Vec<u32> = (0..cand_start as u32).collect();
+    let cands: Vec<u32> = (cand_start as u32..cand_end as u32).collect();
+    let recent: Vec<u32> = (cand_end as u32..total_pages as u32).collect();
+    select_mapped_dual(&sinks, &cands, &recent, cfg, cand_scores)
 }
 
 /// Select sorted logical page indices given candidate Quest scores for `[cand_start .. cand_end)`.

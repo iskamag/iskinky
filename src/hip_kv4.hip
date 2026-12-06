@@ -707,7 +707,7 @@ struct PageQuestSum {
 };
 
 struct QuestSumArgs { uint n_pages, n_slots, slot, pt_wrap, page0, n_todo, n_pos, key_by_pid, is_kv4; };
-struct QuestScoreArgs { uint slot, n_slots, cand_start, n_cand, q_off, qclip_w, is_kv4, key_by_pid, pt_wrap; float tau; uint pad1[2]; };
+struct QuestScoreArgs { uint slot, n_slots, n_cand, q_off, qclip_w, is_kv4; float tau; uint pad0; };
 
 // Build Quest summaries for logical pages [page0, page0 + n_todo) of one full-attention slot.
 // A summary belongs to the page: keyed by pid (key_by_pid) or by logical page (disk tier). An
@@ -775,8 +775,9 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
     }
 }
 
-// Score candidate pages [cand_start, cand_start + n_cand) using Quest upper bounds.
-// Slot 1 = PB, 2 = A, 5 = QuestScoreArgs, 8 = SUM, 9 = SCORES[n_cand * NKV] (float), 10 = ptab.
+// Score dense mapped candidate pages using Quest upper bounds (hole-free: host passes only mapped
+// summary keys on slot 10 — physical pids when pool-resident, logical pages in disk-tier mode).
+// Slot 1 = PB, 2 = A, 5 = QuestScoreArgs, 8 = SUM, 9 = SCORES[n_cand * NKV] (float), 10 = KEYS[n_cand].
 // Grid = (ceil(n_cand / QS_CHUNK), NKV, 1), block = 128. The query scale/norm/WHT is independent of
 // the candidate, so a block prepares it once and scores QS_CHUNK pages with it (at 64K the old
 // per-candidate grid repeated that prep ~2000x per group).
@@ -787,7 +788,7 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     const QuestScoreArgs & a = *(const QuestScoreArgs *) __b5;
     const PageQuestSum * SUM = (const PageQuestSum *) __b8;
     float * SCORES = (float *) __b9;
-    const uint * ptab = (const uint *) __b10;
+    const uint * KEYS = (const uint *) __b10;
     const uint ci0 = blockIdx.x * QS_CHUNK, g = blockIdx.y;
     const ushort tid = (ushort) threadIdx.x, sg = tid >> 5, lane = tid & 31;
     if (ci0 >= a.n_cand) return;
@@ -818,9 +819,7 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
     threadgroup_barrier(0);
 
     for (uint ci = ci0; ci < ci1; ci++) {
-        const uint page = a.cand_start + ci;
-        const uint pid = a.key_by_pid ? ptab[pg_index(page, a.pt_wrap)] : 0u;
-        const uint key = a.key_by_pid ? pid : page;
+        const uint key = KEYS[ci];
         const PageQuestSum * s = SUM + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
         const float kmin = float((int) s->kmin[tid]) * s->sc_min;
         const float kmax = float((int) s->kmax[tid]) * s->sc_max;
@@ -841,18 +840,21 @@ extern "C" __global__ void k_score_pages_quest(void * __b0, void * __b1, void * 
 }
 
 struct QuestSelectArgs {
-    uint total_pages, sink_pages, cand_start, n_cand, top_k, sel_off, pad0, pad1;
+    uint n_mapped, n_sinks, n_cand, top_k, sel_off, pad0, pad1, pad2;
 };
 
 // Zero-sync GPU top-K page selector after `k_score_pages_quest` (bit-identical tie-breaking to CPU
-// `sparse::select_pages`, sorted ascending output). Supports `n_cand <= 4096` (up to 128K ctx).
-// Slot 5 = QuestSelectArgs, Slot 8 = SCORES[n_cand * NKV], Slot 9 = SEL (u32 array).
+// `sparse::select_mapped_dual`, sorted ascending output). Supports `n_cand <= 4096` (up to 128K ctx).
+// Hole-free: slot 10 (`MAPPED[0..n_mapped)`) holds the ascending mapped logical pages partitioned as
+// `[sinks (0..n_sinks) | cands (n_sinks..n_sinks+n_cand) | recent (n_sinks+n_cand..n_mapped)]`.
+// Slot 5 = QuestSelectArgs, Slot 8 = SCORES[n_cand * NKV], Slot 9 = SEL (u32 array), Slot 10 = MAPPED.
 // Grid = (1, 1, 1), block = 256.
 extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
-                                                     void * __b6, void * __b7, void * __b8, void * __b9) {
+                                                     void * __b6, void * __b7, void * __b8, void * __b9, void * __b10) {
     const QuestSelectArgs & a = *(const QuestSelectArgs *) __b5;
     const float * SCORES = (const float *) __b8;
     uint * SEL = (uint *) __b9 + a.sel_off;
+    const uint * MAPPED = (const uint *) __b10;
     const uint tid = threadIdx.x;
     const uint sg = tid >> 5, lane = tid & 31u;
 
@@ -918,11 +920,11 @@ extern "C" __global__ void k_select_sparse_pages_gpu(void * __b0, void * __b1, v
 
     if (tid == 0u) {
         uint out = 0u;
-        for (uint p = 0u; p < a.sink_pages; p++) SEL[out++] = p;
+        for (uint i = 0u; i < a.n_sinks; i++) SEL[out++] = MAPPED[i];
         for (uint ci = 0u; ci < nc; ci++) {
-            if (picked[ci]) SEL[out++] = a.cand_start + ci;
+            if (picked[ci]) SEL[out++] = MAPPED[a.n_sinks + ci];
         }
-        for (uint p = a.cand_start + nc; p < a.total_pages; p++) SEL[out++] = p;
+        for (uint i = a.n_sinks + nc; i < a.n_mapped; i++) SEL[out++] = MAPPED[i];
     }
 }
 

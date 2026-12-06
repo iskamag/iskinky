@@ -402,6 +402,243 @@ static bool test_attn_b_listed(const AttnCase & c, bool kv4) {
     return ok;
 }
 
+// Multi-query shared-PID batched decode attention (`k_attn_paged[_kv4]_shared_b` + private listed
+// splits + `k_attn_shared_combine_b`) vs single-token `k_attn_paged[_kv4]_d` reference.
+// Exercises 3 streams with different lengths, shared pids at different NoPE logical offsets,
+// stream-private pages, and tail row writes + conv-state updates, in both fp16/KV8 and WHT-KV4.
+static bool test_attn_b_shared(bool kv4) {
+    printf("batched shared-PID decode attention (%s, 3 streams, shifted NoPE offsets)\n",
+           kv4 ? "WHT-KV4" : "fp16/KV8");
+    const uint saved_rng = rng;
+    const uint pos[3] = {512, 608 + 5, 384 + 17}; // 17, 20, 13 pages (token 0 is pos%32==0!)
+    Fixture F(AttnCase{pos[1], pos[1] + 1, 48 * 32, 0, true, "shared-pid"});
+    const uint n_pages = F.n_pages; // >= 40
+    rng = saved_rng;
+
+    uint lrng = 0x517cc1b7u;
+    auto lrand = [&lrng]() { lrng = lrng * 1664525u + 1013904223u; return lrng >> 7; };
+    auto fill_rand_f32 = [&](std::vector<float> & v, float scale) {
+        for (float & x : v) x = scale * ((float) (lrand() % 2000) / 1000.0f - 1.0f);
+    };
+
+    // Build 3 streams' page tables sharing pids 1..10 at DIFFERENT logical offsets (all pids < n_pages=40):
+    //   stream 0 (pos=512, 17 pages): [1..10] at lp 0..9, private [11..16] at lp 10..15, tail 37 at lp 16
+    //   stream 1 (pos=613, 20 pages): private [17,18] at lp 0..1, [1..10] at lp 2..11, private [19..25] at lp 12..18, tail 38 at lp 19
+    //   stream 2 (pos=401, 13 pages): [1..6] at lp 0..5, private [26..30] at lp 6..10, [9] at lp 11, tail 39 at lp 12
+    const uint ptn = 32;
+    std::vector<uint> pts(3 * ptn, 0xFFFFFFFFu);
+    for (uint lp = 0; lp < 10; lp++) pts[0 * ptn + lp] = 1 + lp;
+    for (uint lp = 10; lp < 16; lp++) pts[0 * ptn + lp] = 11 + (lp - 10);
+    pts[0 * ptn + 16] = 37;
+
+    pts[1 * ptn + 0] = 17; pts[1 * ptn + 1] = 18;
+    for (uint lp = 0; lp < 10; lp++) pts[1 * ptn + 2 + lp] = 1 + lp;
+    for (uint lp = 12; lp < 19; lp++) pts[1 * ptn + lp] = 19 + (lp - 12);
+    pts[1 * ptn + 19] = 38;
+
+    for (uint lp = 0; lp < 6; lp++) pts[2 * ptn + lp] = 1 + lp;
+    for (uint lp = 6; lp < 11; lp++) pts[2 * ptn + lp] = 26 + (lp - 6);
+    pts[2 * ptn + 11] = 9;
+    pts[2 * ptn + 12] = 39;
+
+    // Place split partials AFTER `F.a_floats` (`out_off + NH2`) so up to 32 splits never overwrite gate_off/out_off!
+    const uint part_off_big = (uint) F.a_floats;
+    const size_t a_floats = F.a_floats + (size_t) NH * 32 * (HD + 2);
+    std::vector<float> A0s[3], CS0s[3];
+    for (int t = 0; t < 3; t++) {
+        A0s[t] = F.A0;
+        A0s[t].resize(a_floats, 0.0f);
+        CS0s[t] = F.cs0;
+        if (t > 0) {
+            fill_rand_f32(A0s[t], 0.5f);
+            fill_rand_f32(CS0s[t], 0.25f);
+        }
+    }
+
+    // Pool bytes (random KV4 blocks or fixture fp16/KV8 pool).
+    std::vector<uchar> pool0;
+    if (kv4) {
+        const size_t blocks = (size_t) n_pages * 2 * NKV;
+        pool0.assign(blocks * KV4_BLK_BYTES, 0);
+        for (size_t blk = 0; blk < blocks; blk++) {
+            uchar * p = pool0.data() + blk * KV4_BLK_BYTES;
+            for (uint i = 0; i < KV4_BLK_WORDS_B; i++) p[i] = (uchar) (lrand() & 0xFFu);
+            float * sc = (float *) (p + KV4_BLK_WORDS_B);
+            for (uint r = 0; r < 32; r++) sc[r] = 0.02f + 0.03f * fabsf((float) (lrand() % 2000) / 1000.0f - 1.0f);
+        }
+    } else {
+        const uchar * p = reinterpret_cast<const uchar *>(F.paged.data());
+        pool0.assign(p, p + F.paged.size() * sizeof(kv_t));
+    }
+
+    const size_t pbb = F.PB.size() * 4, pb = pool0.size(), ab = a_floats * 4, csb = F.cs0.size() * 4;
+    void * PBd = dev_alloc(pbb), * KVd = dev_alloc(pb), * CSd = dev_alloc(csb * 3), * Ad = dev_alloc(ab * 3);
+    void * PTd = dev_alloc(pts.size() * 4), * CTRd = dev_alloc(4096 * 4);
+    hipMemcpy(PBd, F.PB.data(), pbb, hipMemcpyHostToDevice);
+    hipMemcpy(PTd, pts.data(), pts.size() * 4, hipMemcpyHostToDevice);
+
+    // ---- Reference: single-token k_attn_paged[_kv4]_d (contiguous) per stream, plus partial-page
+    // listed parity check on stream 0 (`pos = 512`, `pps = 1`, where waves 1..3 have 0 valid keys!).
+    hipFunction_t f_ref = fn(kv4 ? (const void *) k_attn_paged_kv4_d : (const void *) k_attn_paged_d);
+    hipFunction_t f_sp = fn(kv4 ? (const void *) k_attn_paged_kv4_sparse_d : (const void *) k_attn_paged_sparse_d);
+    void * pa_dev = dev_alloc(sizeof(PagedAttnArgs)), * sp_dev = dev_alloc(sizeof(SparseAttnArgs));
+    void * SELd = dev_alloc(3 * ptn * 4);
+    void * zero = nullptr;
+
+    std::vector<float> Aref[3], CSref[3];
+    std::vector<uchar> KVref(pool0);
+    bool ok = true;
+    for (int t = 0; t < 3; t++) {
+        const uint nk = pos[t] + 1;
+        const uint kps = 32 * ((nk + 255) / 256);
+        const uint nsp = (nk + kps - 1) / kps;
+        PagedAttnArgs pa = F.pa;
+        pa.n_pages = n_pages; pa.pt_wrap = 0; pa.a.part_off = part_off_big;
+        pa.a.pos = pos[t]; pa.a.nkeys = nk; pa.a.first_pos = 0; pa.a.kps = kps; pa.a.nsplit = nsp; pa.a.sp0 = 0;
+        pa.a.tau = 1.0f + 0.05f * (float) t; pa.a.pad = 0; pa.a.noown = 0;
+        hipMemcpy(Ad, A0s[t].data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy(KVd, KVref.data(), pb, hipMemcpyHostToDevice);
+        hipMemcpy(CSd, CS0s[t].data(), csb, hipMemcpyHostToDevice);
+        hipMemcpy(pa_dev, &pa, sizeof(pa), hipMemcpyHostToDevice);
+        hipMemset(CTRd, 0, 4096 * 4);
+        void * pt_t = (char *) PTd + (size_t) t * ptn * 4;
+        void * a8[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &pa_dev, &zero, &CTRd, &pt_t};
+        hipModuleLaunchKernel(f_ref, nsp, NKV, 1, 128, 1, 1, 0, nullptr, a8, nullptr);
+        if (hipDeviceSynchronize()) { printf("  ref kernel error\n"); return false; }
+        Aref[t].resize(a_floats); CSref[t].resize(F.cs0.size());
+        hipMemcpy(Aref[t].data(), Ad, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CSref[t].data(), CSd, csb, hipMemcpyDeviceToHost);
+        hipMemcpy(KVref.data(), KVd, pb, hipMemcpyDeviceToHost);
+
+        // Regression test on stream 0 (pos=512 -> pos%32==0, pps=1 -> empty waves 1..3 in tail split!)
+        if (t == 0) {
+            std::vector<uint> id_list(17);
+            for (uint i = 0; i < 17; i++) id_list[i] = i;
+            hipMemcpy(SELd, id_list.data(), id_list.size() * 4, hipMemcpyHostToDevice);
+            SparseAttnArgs sa{};
+            sa.pa = pa;
+            sa.pa.a.nkeys = 17 * 32; sa.pa.a.kps = 32; sa.pa.a.nsplit = 17;
+            sa.n_sel = 17; sa.pps = 1; sa.sel_off = 0;
+            hipMemcpy(Ad, A0s[0].data(), ab, hipMemcpyHostToDevice);
+            hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
+            hipMemcpy(CSd, CS0s[0].data(), csb, hipMemcpyHostToDevice);
+            hipMemcpy(sp_dev, &sa, sizeof(sa), hipMemcpyHostToDevice);
+            hipMemset(CTRd, 0, 4096 * 4);
+            void * a9[10] = {&zero, &PBd, &Ad, &KVd, &CSd, &sp_dev, &zero, &CTRd, &pt_t, &SELd};
+            hipModuleLaunchKernel(f_sp, 17, NKV, 1, 128, 1, 1, 0, nullptr, a9, nullptr);
+            if (hipDeviceSynchronize()) { printf("  sparse partial-page kernel error\n"); return false; }
+            std::vector<float> Asp(a_floats);
+            hipMemcpy(Asp.data(), Ad, ab, hipMemcpyDeviceToHost);
+            float max_d = 0.0f; bool any_nan = false;
+            for (uint i = 0; i < NH * HD; i++) {
+                float v = Asp[F.out_off + i];
+                if (!std::isfinite(v)) any_nan = true;
+                max_d = fmaxf(max_d, fabsf(v - Aref[0][F.out_off + i]));
+            }
+            ok &= report("partial-page pps=1 listed decode matches contiguous (no empty-wave NaN)", !any_nan && max_d < 5e-5f);
+            if (any_nan || max_d >= 5e-5f) printf("    max_d=%e any_nan=%d\n", max_d, (int) any_nan);
+        }
+    }
+
+    // ---- Shared-PID grouped path: shared pids 1..10 (10 descs, pps=4 -> 3 shared splits),
+    // private lists per stream + tail page, then k_attn_shared_combine_b.
+    std::vector<SharedPageDesc> descs;
+    for (uint k = 0; k < 10; k++) {
+        SharedPageDesc d{};
+        d.pid = 1 + k;
+        d.mask = 0b011; // streams 0 and 1
+        for (int b = 0; b < 8; b++) d.lpage[b] = 0xFFFFFFFFu;
+        d.lpage[0] = k;
+        d.lpage[1] = 2 + k;
+        if (k < 6) { d.mask |= 0b100; d.lpage[2] = k; }
+        if (k == 8) { d.mask |= 0b100; d.lpage[2] = 11; } // pid 9 at lp 11 of stream 2
+        descs.push_back(d);
+    }
+    const uint pps_s = 4, shared_splits = (uint) ((descs.size() + pps_s - 1) / pps_s); // 3
+    std::vector<uint> priv[3] = {
+        {10, 11, 12, 13, 14, 15, 16},
+        {0, 1, 12, 13, 14, 15, 16, 17, 18, 19},
+        {6, 7, 8, 9, 10, 12},
+    };
+    std::vector<uint> sel_all(3 * ptn, 0);
+    for (int t = 0; t < 3; t++) {
+        for (size_t i = 0; i < priv[t].size(); i++) sel_all[t * ptn + i] = priv[t][i];
+    }
+
+    void * DESCd = dev_alloc(descs.size() * sizeof(SharedPageDesc));
+    void * sa_dev = dev_alloc(sizeof(SharedAttnBArgs));
+    void * ba_dev = dev_alloc(sizeof(PagedAttnBArgs));
+    hipMemcpy(DESCd, descs.data(), descs.size() * sizeof(SharedPageDesc), hipMemcpyHostToDevice);
+    hipMemcpy(SELd, sel_all.data(), sel_all.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(KVd, pool0.data(), pb, hipMemcpyHostToDevice);
+    for (int t = 0; t < 3; t++) {
+        hipMemcpy((char *) Ad + t * ab, A0s[t].data(), ab, hipMemcpyHostToDevice);
+        hipMemcpy((char *) CSd + t * csb, CS0s[t].data(), csb, hipMemcpyHostToDevice);
+    }
+
+    SharedAttnBArgs sa{};
+    sa.a = F.pa.a; sa.a.part_off = part_off_big;
+    sa.n_pages = n_pages; sa.slot = 0; sa.ntok = 3; sa.tstride = (uint) (ab / 4);
+    sa.n_desc = (uint) descs.size(); sa.pps = pps_s; sa.is_kv4 = kv4 ? 1u : 0u;
+    PagedAttnBArgs B{};
+    B.pa = F.pa; B.pa.n_pages = n_pages; B.pa.pt_wrap = 0; B.pa.a.part_off = part_off_big; B.pa.a.pad = 1;
+    B.ntok = 3; B.tstride = (uint) (ab / 4); B.cs_stride = (uint) (csb / 4); B.pt_base = 0; B.pt_stride = ptn;
+    uint max_priv_sp = 0;
+    for (int t = 0; t < 3; t++) {
+        const uint np = (uint) priv[t].size();
+        const uint pps_p = 3;
+        const uint priv_sp = (np + pps_p - 1) / pps_p;
+        max_priv_sp = std::max(max_priv_sp, priv_sp);
+        const uint tot_sp = shared_splits + priv_sp;
+        const float tau = 1.0f + 0.05f * (float) t;
+        sa.slice[t] = (uint) t; sa.pos[t] = pos[t]; sa.total_nsplit[t] = tot_sp; sa.tau[t] = tau;
+        B.tok[t] = AttnTok{pos[t], np * 32, 0, pps_p * 32, tot_sp, shared_splits, tau, (uint) ((t + 1) << 8), (uint) (t * ptn), (uint) t};
+    }
+    hipMemcpy(sa_dev, &sa, sizeof(sa), hipMemcpyHostToDevice);
+    hipMemcpy(ba_dev, &B, sizeof(B), hipMemcpyHostToDevice);
+    hipMemset(CTRd, 0, 4096 * 4);
+
+    hipFunction_t f_sh = fn(kv4 ? (const void *) k_attn_paged_kv4_shared_b : (const void *) k_attn_paged_shared_b);
+    hipFunction_t f_priv = fn(kv4 ? (const void *) k_attn_paged_kv4_listed_b : (const void *) k_attn_paged_listed_b);
+    hipFunction_t f_comb = fn((const void *) k_attn_shared_combine_b);
+    void * a_sh[9] = {&zero, &PBd, &Ad, &KVd, &CSd, &sa_dev, &zero, &CTRd, &DESCd};
+    hipModuleLaunchKernel(f_sh, shared_splits, NKV, 1, 3 * 32, 1, 1, 0, nullptr, a_sh, nullptr);
+    void * a_pr[11] = {&zero, &PBd, &Ad, &KVd, &CSd, &ba_dev, &zero, &CTRd, &PTd, &PTd, &SELd};
+    hipModuleLaunchKernel(f_priv, max_priv_sp, NKV, 3, 128, 1, 1, 0, nullptr, a_pr, nullptr);
+    void * a_cb[6] = {&zero, &PBd, &Ad, &KVd, &CSd, &sa_dev};
+    hipModuleLaunchKernel(f_comb, NH, 3, 1, 32, 1, 1, 0, nullptr, a_cb, nullptr);
+    if (hipDeviceSynchronize() || hipGetLastError()) {
+        printf("  shared kernel error: %s\n", hipGetErrorString(hipGetLastError()));
+        return false;
+    }
+
+    for (int t = 0; t < 3; t++) {
+        std::vector<float> A(a_floats), CS(F.cs0.size());
+        hipMemcpy(A.data(), (char *) Ad + t * ab, ab, hipMemcpyDeviceToHost);
+        hipMemcpy(CS.data(), (char *) CSd + t * csb, csb, hipMemcpyDeviceToHost);
+        float max_d = 0.0f; bool any_nan = false;
+        for (uint i = 0; i < NH * HD; i++) {
+            float v = A[F.out_off + i];
+            if (!std::isfinite(v)) any_nan = true;
+            max_d = fmaxf(max_d, fabsf(v - Aref[t][F.out_off + i]));
+        }
+        char label[96];
+        snprintf(label, sizeof(label), "stream %d: shared-PID output matches single-token ref (max_d=%.2e)", t, max_d);
+        ok &= report(label, !any_nan && max_d < 5e-5f);
+        snprintf(label, sizeof(label), "stream %d: conv state bit-identical", t);
+        ok &= report(label, memcmp(CS.data(), CSref[t].data(), csb) == 0);
+    }
+    {
+        std::vector<uchar> P(pb);
+        hipMemcpy(P.data(), KVd, pb, hipMemcpyDeviceToHost);
+        ok &= report("written tail rows byte-identical to single-token ref", P == KVref);
+    }
+
+    hipFree(PBd); hipFree(KVd); hipFree(CSd); hipFree(Ad); hipFree(PTd); hipFree(CTRd);
+    hipFree(pa_dev); hipFree(sp_dev); hipFree(SELd); hipFree(DESCd); hipFree(sa_dev); hipFree(ba_dev);
+    return ok;
+}
+
 // ------------------------------------------------------------------------------------------------
 // paged prefill kernels: k_kvprep_paged_b against k_kvprep_b and k_attn_b_paged against k_attn_b.
 // Full-attention slots only (the sliding window keeps the dense ring + scratch path).
@@ -1865,6 +2102,8 @@ int main() {
     ok &= test_attn_b_listed(AttnCase{2000, 1024, 1024, 0, false, "two tokens, two lists"}, false);
     ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 33, false, "two tokens, two lists, sliding window"}, false);
     ok &= test_attn_b_listed(AttnCase{1023, 512, 1024, 0, false, "two tokens, two lists, WHT-KV4"}, true);
+    ok &= test_attn_b_shared(false);
+    ok &= test_attn_b_shared(true);
     printf("\n");
     ok &= test_prefill();
     printf("\n");
