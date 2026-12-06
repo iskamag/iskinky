@@ -59,6 +59,7 @@ options:
   --kv-disk         keep only half of the K/V cache in memory while generating (single-stream run/chat)
   --kv-host         offload paged full-attention K/V pool to zero-copy pinned Host RAM (0 B VRAM for full KV; SWA stays in VRAM)
   --kv-host-mib N   pinned Host-RAM budget in MiB for --kv-host in batch-paged/serve-paged (default 2048)
+  --kv-host-cache-pages N  VRAM hot-page cache lines per full slot for --kv-host --sparse-topk (0 = off, default auto)
   --kv-cache-save P persist the paged K/V cache (full-attention pages + tokens + conv seam) to P after prefill
   --kv-cache-load P restore a persisted paged K/V cache from P (exact full-slot paste + SWA bounded replay or SCR)
   --swa-replay N    SWA bounded replay window in tokens on --kv-cache-load (default 1024; 0 = exact paste if SWA saved)
@@ -289,6 +290,9 @@ fn parse() -> (String, Opts) {
             "--kv-host-mib" => {
                 engine::KV_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::KV_HOST_MIB.store(v().parse::<usize>().expect("kv-host-mib"), std::sync::atomic::Ordering::Relaxed);
+            }
+            "--kv-host-cache-pages" => {
+                engine::KV_HOST_CACHE_PAGES.store(v().parse::<isize>().expect("kv-host-cache-pages").max(0), std::sync::atomic::Ordering::Relaxed);
             }
             "--kv-cache-save" => o.kv_cache_save = v(),
             "--kv-cache-load" => o.kv_cache_load = v(),
@@ -760,9 +764,22 @@ fn kv_note(eng: &Engine, n: usize) -> String {
         } else { String::new() };
         format!("K/V cache{tag} {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB{sp})", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n)))
     } else if eng.kv_host {
-        let q = if eng.sparse_summary_bytes() > 0 {
-            format!(" incl. {:.0} MiB Quest", mib(eng.sparse_summary_bytes()))
-        } else { String::new() };
+        let mut parts: Vec<String> = Vec::new();
+        if eng.sparse_summary_bytes() > 0 {
+            parts.push(format!("{:.0} MiB Quest", mib(eng.sparse_summary_bytes())));
+        }
+        if eng.hot_cache_bytes() > 0 {
+            let (hits, misses, pf) = eng.hot_cache_stats();
+            let tot = hits + misses;
+            if tot > 0 {
+                let pct = 100.0 * hits as f64 / tot as f64;
+                let pf_s = if pf > 0 { format!(", {pf} pf") } else { String::new() };
+                parts.push(format!("{:.0} MiB hot-cache {pct:.0}% hit{pf_s}", mib(eng.hot_cache_bytes())));
+            } else {
+                parts.push(format!("{:.0} MiB hot-cache", mib(eng.hot_cache_bytes())));
+            }
+        }
+        let q = if parts.is_empty() { String::new() } else { format!(" incl. {}", parts.join(" + ")) };
         format!("K/V cache{tag} {:.0} MiB VRAM{q} + {:.0} MiB Host RAM", mib(eng.mem().0), mib(eng.kv_host_bytes()))
     } else {
         let q = if eng.sparse_in_place_kivi() { " (in-place Quest: 0 B)" } else { "" };
@@ -2928,8 +2945,16 @@ fn run_batch_paged(o: &Opts) {
     } else {
         String::new()
     };
+    let hot_note = if eng.hot_cache_bytes() > 0 {
+        let (hits, misses, pf) = eng.hot_cache_stats();
+        let tot = hits + misses;
+        if tot > 0 {
+            let pct = 100.0 * hits as f64 / tot as f64;
+            format!(" | hot-cache {:.0} MiB: {hits}/{tot} ({pct:.1}% hit, {misses} miss, {pf} pf)", eng.hot_cache_bytes() as f64 / 1048576.0)
+        } else { String::new() }
+    } else { String::new() };
     eprintln!(
-        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}",
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}",
         outcomes.len(), st.peak_batch,
         st.prompt_tokens, st.cached_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
@@ -2938,7 +2963,7 @@ fn run_batch_paged(o: &Opts) {
         st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
         elapsed,
         st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
-        cpu_note,
+        cpu_note, hot_note,
     );
 }
 

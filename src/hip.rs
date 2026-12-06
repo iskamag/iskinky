@@ -20,6 +20,7 @@ use std::ptr::{null_mut, NonNull};
 pub const F_NOCACHE: c_int = 0;
 
 pub type Stream = *mut c_void;
+pub type Event = *mut c_void;
 pub type HipFunction = *mut c_void;
 
 #[link(name = "amdhip64")]
@@ -33,7 +34,12 @@ extern "C" {
     fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
+    fn hipStreamCreateWithFlags(s: *mut Stream, flags: u32) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
+    fn hipEventCreateWithFlags(e: *mut Event, flags: u32) -> c_int;
+    fn hipEventDestroy(e: Event) -> c_int;
+    fn hipEventRecord(e: Event, s: Stream) -> c_int;
+    fn hipStreamWaitEvent(s: Stream, e: Event, flags: u32) -> c_int;
     fn hipGetFuncBySymbol(f: *mut HipFunction, sym: *const c_void) -> c_int;
     fn hipModuleLaunchKernel(
         f: HipFunction, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32,
@@ -58,6 +64,32 @@ fn name_of(f: HipFunction) -> String {
 const HIP_MEMCPY_H2D: c_int = 1;
 const HIP_MEMCPY_D2H: c_int = 2;
 const HIP_HOST_MALLOC_DEFAULT: u32 = 0;
+const HIP_STREAM_NON_BLOCKING: u32 = 1;
+const HIP_EVENT_DISABLE_TIMING: u32 = 2;
+
+/// Lightweight GPU-side synchronization event (disable-timing; zero host sync on record/wait).
+pub struct HipEvent {
+    raw: Event,
+}
+
+unsafe impl Send for HipEvent {}
+unsafe impl Sync for HipEvent {}
+
+impl HipEvent {
+    pub fn new() -> HipEvent {
+        let mut raw: Event = null_mut();
+        unsafe { chk(hipEventCreateWithFlags(&mut raw, HIP_EVENT_DISABLE_TIMING), "hipEventCreateWithFlags") };
+        HipEvent { raw }
+    }
+}
+
+impl Drop for HipEvent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { let _ = hipEventDestroy(self.raw); }
+        }
+    }
+}
 
 fn chk(e: c_int, what: &str) {
     if e != 0 {
@@ -274,13 +306,15 @@ struct Stage {
     ptr: *mut c_void,
     slots: usize,
     used: Cell<usize>,
+    pf_stream: Stream,
+    pf_active: Cell<bool>,
 }
 
 impl Stage {
-    fn new(slots: usize, slot_bytes: usize) -> Stage {
+    fn new(slots: usize, slot_bytes: usize, pf_stream: Stream) -> Stage {
         let mut p: *mut c_void = null_mut();
         unsafe { chk(hipHostMalloc(&mut p, slots * slot_bytes, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(stage)") };
-        Stage { ptr: p, slots, used: Cell::new(0) }
+        Stage { ptr: p, slots, used: Cell::new(0), pf_stream, pf_active: Cell::new(false) }
     }
 }
 
@@ -298,6 +332,10 @@ impl CmdBuf {
     pub fn commit(&self) {}
     pub fn wait_until_completed(&self) {
         unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") };
+        if self.stage.pf_active.get() {
+            unsafe { chk(hipStreamSynchronize(self.stage.pf_stream), "hipStreamSynchronize(pf)") };
+            self.stage.pf_active.set(false);
+        }
         if self.t1.get().is_none() { self.t1.set(Some(self.t0.elapsed().as_secs_f64())); }
     }
     #[allow(non_snake_case)]
@@ -315,6 +353,7 @@ impl CmdBuf {
 pub struct Gpu {
     pub dev: Dev,
     stream: Stream,
+    pf_stream: Stream,
     lib: *mut c_void,
     fns: RefCell<HashMap<String, Pso>>,
     stage: std::rc::Rc<Stage>,
@@ -344,6 +383,8 @@ impl Gpu {
             chk(hipSetDevice(0), "hipSetDevice");
             let mut stream: Stream = null_mut();
             chk(hipStreamCreate(&mut stream), "hipStreamCreate");
+            let mut pf_stream: Stream = null_mut();
+            chk(hipStreamCreateWithFlags(&mut pf_stream, HIP_STREAM_NON_BLOCKING), "hipStreamCreateWithFlags(pf)");
             CHECK.with(|c| c.set(std::env::var("INK_CHECK").is_ok()));
             let built = if kv8 { option_env!("INK_KERNELS_KV8_SO") } else { option_env!("INK_KERNELS_SO") };
             let fallback = if kv8 { "libinkling_kernels_kv8.so" } else { "libinkling_kernels.so" };
@@ -366,7 +407,7 @@ impl Gpu {
                 let why = if kv8 { " (the -DKV8 kernel shared object)" } else { "" };
                 panic!("cannot load ROCm kernels{why} from {path}: {msg}");
             }
-            let g = Gpu { dev: Dev, stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(16384, 1024)) };
+            let g = Gpu { dev: Dev, stream, pf_stream, lib, fns: RefCell::new(HashMap::new()), stage: std::rc::Rc::new(Stage::new(16384, 1024, pf_stream)) };
             for k in kernels { g.pso(k); }
             g
         }
@@ -413,7 +454,24 @@ impl Gpu {
     #[allow(non_snake_case)]
     pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
     pub fn stream(&self) -> Stream { self.stream }
-    pub fn sync(&self) { unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") } }
+    pub fn pf_stream(&self) -> Stream { self.pf_stream }
+    pub fn new_event(&self) -> HipEvent { HipEvent::new() }
+    /// Create a lightweight encoder on the main compute stream without disturbing an active encoder's bindings.
+    pub fn sub_enc(&self) -> Enc {
+        Enc { stream: self.stream, binds: RefCell::new([None; 12]), pso: Cell::new(None), stage: self.stage.clone(), slot: 1024 }
+    }
+    /// Create a lightweight encoder on the non-blocking async prefetch stream.
+    pub fn pf_enc(&self) -> Enc {
+        self.stage.pf_active.set(true);
+        Enc { stream: self.pf_stream, binds: RefCell::new([None; 12]), pso: Cell::new(None), stage: self.stage.clone(), slot: 1024 }
+    }
+    pub fn sync(&self) {
+        unsafe { chk(hipStreamSynchronize(self.stream), "hipStreamSynchronize") };
+        if self.stage.pf_active.get() {
+            unsafe { chk(hipStreamSynchronize(self.pf_stream), "hipStreamSynchronize(pf)") };
+            self.stage.pf_active.set(false);
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------- weights
@@ -556,12 +614,23 @@ impl Enc {
         if used >= self.stage.slots {
             // reuse only after everything already queued has run
             unsafe { chk(hipStreamSynchronize(self.stream), "stage sync") };
+            if self.stage.pf_active.get() && self.stream != self.stage.pf_stream {
+                unsafe { chk(hipStreamSynchronize(self.stage.pf_stream), "stage sync(pf)") };
+            }
             used = 0;
         }
         self.stage.used.set(used + 1);
         let dst = unsafe { (self.stage.ptr as *mut u8).add(used * self.slot) };
         unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
         dst as *mut c_void
+    }
+    /// Record a GPU-side event on this encoder's stream (zero host sync).
+    pub fn record_event(&self, ev: &HipEvent) {
+        unsafe { chk(hipEventRecord(ev.raw, self.stream), "hipEventRecord") };
+    }
+    /// Make this encoder's stream wait on a GPU-side event recorded on another stream (zero host sync).
+    pub fn wait_event(&self, ev: &HipEvent) {
+        unsafe { chk(hipStreamWaitEvent(self.stream, ev.raw, 0), "hipStreamWaitEvent") };
     }
     pub fn bytes<T>(&self, v: &T, idx: usize) {
         let p = self.stage_blob(v as *const T as *const u8, std::mem::size_of::<T>());

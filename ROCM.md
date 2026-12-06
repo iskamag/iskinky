@@ -88,9 +88,9 @@ engine loads the second only for `--kv8` / `--kv4` / `--kivi64` / `--kivi72` (`I
 Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-128 + 16-level Gaussian Lloyd-Max + least-squares-scale 4-bit full-attention + KV8 SWA, 68 B/row NoPE-compatible, implies paged),
 `--kv4-all` (all-48 WHT-KV4), `--kivi64` (Polarity-Flipped LS-KIVI-64 all-48: exact 32 KiB/page = 64 B/row avg, SWA K3/V4 + Full K4/V3, zero WHT/LUT, implies paged), `--kivi72` (LS-KIVI-72 all-48: 36 KiB/page = 72 B/row, symmetric K4/V4, implies paged), `--swa-kivi64` / `--swa-kivi72` (KIVI on SWA slots only, composing with any Full KV format), `--swa-window <128..=1024>` (uniform active SWA window, multiple of 32),
 `--sparse-topk <K>` (Quest paged sparse full-attention: zero-VRAM in-place FP8-header scoring `k_score_pages_kivi` for VRAM-resident KIVI, or VRAM `PageQuestSum` scoring with `--kv-host` / `--kv-disk` cold-page skipping),
-`--kv-host` / `--kv-host-mib <N>` (zero-copy pinned Host-RAM full-attention KV pool with 0 B full-KV VRAM; SWA stays in VRAM; composes with all KV formats, `batch-paged`/`serve-paged`, `DSpark`, `.qualia`, `.ikv`, `--cpu-offload`, and `--sparse-topk`),
+`--kv-host` / `--kv-host-mib <N>` / `--kv-host-cache-pages <N>` (zero-copy pinned Host-RAM full-attention KV pool with 0 B full-KV VRAM; SWA stays in VRAM; when paired with `--sparse-topk`, activates a zero-sync GPU VRAM hot-page cache with optional `--sparse-prefetch-k` async `pf_stream` dual-topK prefetch; composes with all KV formats, `batch-paged`/`serve-paged`, `DSpark`, `.qualia`, `.ikv`, `--cpu-offload`),
 `--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
-are prefetched and never read by attention), `--prefill-fast`
+are prefetched — via async `pf_stream` Host→VRAM promotion under `--kv-host`, or `fadvise(WILLNEED)` under `--kv-disk` — and never read by current-step attention), `--prefill-fast`
 (opt-in MoE top-6 + 256-token SWA outside the trailing 512-token exact window across single-stream and packed
 multi-stream prefill; trailing 512 tokens, logit chunks, and decode stay exact), `--swa-replay <W>` (bounded SWA
 replay window after seam-less NoPE chunk stitches in `batch-paged`/`serve-paged`, default `EXT=1024`),
@@ -155,7 +155,7 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   (bit-identical to `k_attn_d`, split page bases staged in LDS), `k_kvprep_paged_b` /
   `k_attn_b_paged` for full-attention prefill (bit-identical to the dense kernels), the batched
   decode attention `k_attn_paged_b` (the single-token impl with per-stream pos/CS/table stripes), the
-  window-ring commit, page copy and the page-table entry write. Compiles for fp16 and, with `-DKV8`, for int8
+  window-ring commit, page copy, page-table entry write, and the format-agnostic `--kv-host` VRAM hot-page cache (`k_hot_cache_plan`, `k_hot_cache_fill`, `k_hot_cache_inval`, `hot_resolve`). Compiles for fp16 and, with `-DKV8`, for int8
   rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_serve.hip` -- packed multi-sequence prefill (`k_packed_*`, `k_attn_b_packed`) and batched GPU argmax / radix top-k/top-p sampling (`k_argmax_b*`, `k_topk_logits_b`, `k_sample_topk_b`), included by `src/hip_paged.hip`.

@@ -870,7 +870,8 @@ impl Engine {
         let use_kivi = self.slot_kivi(swa);
         let mut a = base;
         if defer_combine { a.pad = 1; }
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0 },
+        let (hot_desc_lo, hot_desc_hi) = if !swa && listed { self.hot_cache_desc_ptr() } else { (0, 0) };
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
                                        pt_base, pt_stride, tok: [AttnTok::default(); 8] };
         ba.tok[..group.len()].copy_from_slice(group);
@@ -975,6 +976,7 @@ impl Engine {
         let shared_mask = active_shared.map_or(0u8, |sp| sp.member_mask);
         let mut cont: Vec<AttnTok> = Vec::with_capacity(ntok);
         let mut listed: Vec<AttnTok> = Vec::with_capacity(ntok);
+        let mut hot_reqs: Vec<HotReq> = Vec::new();
         for (b, &(seq, pos)) in items.iter().enumerate() {
             if (shared_mask >> b) & 1 != 0 { continue; }
             let tau = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln() };
@@ -995,6 +997,14 @@ impl Engine {
                 e.buf(&d.buf, b * d.stride * 4, 2);
                 let (sel_off, n_sel) = self.sparse_select_gpu(e, seq, list_slot, slot_i as usize, total_pages, ar.q, l.q_clip, tau, pos & 1);
                 e.buf(&d.buf, 0, 2);
+                hot_reqs.push(HotReq {
+                    seq,
+                    sel_off,
+                    n_sel,
+                    sealed_lim: pos / crate::paged::KV_BLK,
+                    pf_off: (self.pf_list_slot(seq) * self.list_stride()) as u32,
+                    par: pos & 1,
+                });
                 let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
                 t.first_pos = 0;
                 t.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
@@ -1039,6 +1049,9 @@ impl Engine {
         }
         if let Some(sp) = active_shared {
             self.attn_batch_shared_group(e, d, sp, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride);
+        }
+        if !l.swa && !hot_reqs.is_empty() {
+            self.hot_cache_sync_and_prefetch(slot_i as usize, &hot_reqs);
         }
         self.attn_batch_group(e, d, &cont, false, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, l.swa);
         self.attn_batch_group(e, d, &listed, true, false, base, n_pages, slot_i, pt_wrap, pt_base, pt_stride, l.swa);

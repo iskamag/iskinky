@@ -1020,7 +1020,7 @@ impl Engine {
                     pa: PagedAttnArgs {
                         a: base, n_pages, slot: slot_i, pt_wrap, pad: 0,
                         local_n: late_reader as u32, local_idx: 0,
-                        local_row_bytes,
+                        local_row_bytes, hot_desc_lo: 0, hot_desc_hi: 0,
                     },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8],

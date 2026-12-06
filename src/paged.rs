@@ -63,21 +63,55 @@ pub const INVALID: u32 = u32::MAX;
 /// The free list is first-in-first-out: a pid is handed out again only after every other free pid. The
 /// paged disk tier depends on that (a page released while a decode step is in flight must not be the
 /// next one written), so `alloc` must not return the pid `release` just put back.
-pub struct PageFreelist { pub n_pages: usize, refs: Vec<u32>, gen: Vec<u64>, free: std::collections::VecDeque<u32> }
+pub struct PageFreelist {
+    pub n_pages: usize,
+    refs: Vec<u32>,
+    gen: Vec<u64>,
+    free: std::collections::VecDeque<u32>,
+    /// Physical page IDs mutated/recycled since the last VRAM hot-cache invalidation flush.
+    inval_pids: Vec<u32>,
+    /// True when the entire VRAM hot-cache should be wiped (snapshot restore, full reset, or bulk churn).
+    inval_all: bool,
+}
 
 impl PageFreelist {
     pub fn new(n_pages: usize) -> PageFreelist {
         assert!(n_pages <= INVALID as usize, "too many pages");
-        PageFreelist { n_pages, refs: vec![0; n_pages], gen: vec![0; n_pages], free: (0..n_pages as u32).collect() }
+        PageFreelist {
+            n_pages, refs: vec![0; n_pages], gen: vec![0; n_pages],
+            free: (0..n_pages as u32).collect(),
+            inval_pids: Vec::new(), inval_all: false,
+        }
     }
     pub fn live(&self) -> usize { self.refs.iter().filter(|&&r| r > 0).count() }
     pub fn free_count(&self) -> usize { self.free.len() }
     pub fn refs(&self, pid: u32) -> u32 { self.refs[pid as usize] }
     /// Monotonic per-pid generation counter bumped on every allocation and in-place row overwrite.
     pub fn gen(&self, pid: u32) -> u64 { self.gen[pid as usize] }
+    pub fn mark_inval(&mut self, pid: u32) {
+        if !self.inval_all {
+            if self.inval_pids.len() >= 256 {
+                self.inval_all = true;
+                self.inval_pids.clear();
+            } else {
+                self.inval_pids.push(pid);
+            }
+        }
+    }
+    pub fn mark_inval_all(&mut self) {
+        self.inval_all = true;
+        self.inval_pids.clear();
+    }
+    pub fn has_pending_inval(&self) -> bool { self.inval_all || !self.inval_pids.is_empty() }
+    pub fn take_inval(&mut self) -> (bool, Vec<u32>) {
+        let all = std::mem::take(&mut self.inval_all);
+        let pids = std::mem::take(&mut self.inval_pids);
+        (all, pids)
+    }
     pub fn bump_gen(&mut self, pid: u32) {
         if (pid as usize) < self.gen.len() {
             self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
+            self.mark_inval(pid);
         }
     }
 
@@ -96,7 +130,10 @@ impl PageFreelist {
             seen[pid as usize] = true;
         }
         let gen: Vec<u64> = refs.iter().map(|&r| if r > 0 { 1 } else { 0 }).collect();
-        PageFreelist { n_pages, refs, gen, free: free.into_iter().collect() }
+        PageFreelist {
+            n_pages, refs, gen, free: free.into_iter().collect(),
+            inval_pids: Vec::new(), inval_all: true,
+        }
     }
     /// a fresh page has one owner
     pub fn alloc(&mut self) -> u32 {
@@ -104,6 +141,7 @@ impl PageFreelist {
         debug_assert_eq!(self.refs[pid as usize], 0);
         self.refs[pid as usize] = 1;
         self.gen[pid as usize] = self.gen[pid as usize].wrapping_add(1).max(1);
+        self.mark_inval(pid);
         pid
     }
     pub fn incref(&mut self, pid: u32) {
@@ -116,7 +154,13 @@ impl PageFreelist {
         let r = &mut self.refs[pid as usize];
         assert!(*r > 0, "double release of page {pid}");
         *r -= 1;
-        if *r == 0 { self.free.push_back(pid); true } else { false }
+        if *r == 0 {
+            self.free.push_back(pid);
+            self.mark_inval(pid);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -680,6 +724,7 @@ impl PagedKv {
     pub fn clear(&mut self) {
         self.swa.pages = PageFreelist::new(self.swa.n_pages);
         self.full.pages = PageFreelist::new(self.full.n_pages);
+        self.full.pages.mark_inval_all();
         for s in &mut self.seqs { s.swa.clear(); s.full.clear(); s.last_page = [-1, -1]; s.n_pos = 0; s.swa_min_kpos = 0; }
         self.freed = 0;
     }

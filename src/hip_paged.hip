@@ -29,7 +29,48 @@ struct PagedAttnArgs {
     uint local_n;      // INK_LOOP_KV verify: number of reader rows kept in slot 6 (0 disables)
     uint local_idx;    // token index of this query inside the block
     uint local_row_bytes;
+    uint hot_desc_lo;  // low 32 bits of VRAM `HotCacheDesc *` (0 = disabled)
+    uint hot_desc_hi;  // high 32 bits of VRAM `HotCacheDesc *`
 };
+
+// GPU-resident VRAM hot-page cache descriptor for pinned Host-RAM full-attention KV (`--kv-host`).
+// Holds a small per-slot VRAM shadow of hot sealed full-attention pages (exact same per-page byte
+// layout as `p.full.buf`) plus an O(1) direct `pid -> line` lookup table (`0xFFFF` = miss -> Host RAM).
+struct HotCacheDesc {
+    ulong hot_buf;      // VRAM [n_slots][cap_pages] * page_bytes
+    ulong pid_to_line;  // VRAM ushort[n_slots * full_n_pages]: 0xFFFF = miss, else line in [0..cap_pages)
+    ulong line_to_pid;  // VRAM uint[n_slots * cap_pages]: 0xFFFFFFFF = empty, else pid
+    ulong line_stamp;   // VRAM uint[n_slots * cap_pages]: last-touch monotonic step (LRU eviction)
+    ulong slot_clock;   // VRAM uint[n_slots * 4]: [s*4+0]=step, [s*4+1]=hits, [s*4+2]=act_misses, [s*4+3]=pf_queued
+    uint  cap_pages;    // hot cache lines per slot (<= 65534)
+    uint  full_n_pages; // host full pool page count
+    uint  n_slots;      // number of full-attention slots (8)
+    uint  page_bytes;   // exact bytes of one page of one slot (multiple of 16)
+};
+
+__device__ __forceinline__ ulong pa_hot_desc(const PagedAttnArgs & pa) {
+    return ((ulong) pa.hot_desc_lo) | (((ulong) pa.hot_desc_hi) << 32);
+}
+
+__device__ __forceinline__ void hot_resolve(
+    ulong hot_desc_ptr, uint slot, uint pid,
+    const uchar * kv, uint n_pages,
+    const uchar * & out_buf, uint & out_n_pages, uint & out_pid
+) {
+    if (hot_desc_ptr != 0ull) {
+        const HotCacheDesc * hd = (const HotCacheDesc *) hot_desc_ptr;
+        const ushort line = ((const ushort *) hd->pid_to_line)[(ulong) slot * hd->full_n_pages + pid];
+        if (line != 0xFFFFu) {
+            out_buf = (const uchar *) hd->hot_buf;
+            out_n_pages = hd->cap_pages;
+            out_pid = (uint) line;
+            return;
+        }
+    }
+    out_buf = kv;
+    out_n_pages = n_pages;
+    out_pid = pid;
+}
 
 struct PageIoArgs { uint n, pos0, cap, ring, n_pages, pt_wrap, dir, slot0, n_slots; };
 struct PagedRowArgs { uint pos, cap, ring, n_pages, pt_wrap, slot, dir, pad; };
@@ -41,6 +82,18 @@ struct PtSetArgs { uint idx, pid, pad0, pad1; };
 __device__ __host__ __forceinline__ uint pg_index(uint page, uint wrap) {
     if (wrap == 0) return page;
     return wrap == 33u ? page % 33u : page % wrap;
+}
+
+__device__ __forceinline__ const kv_t * pg_row_hot_ptr(
+    const kv_t * KV, const PagedAttnArgs & pa, const uint * pt, uint which, uint g, uint pos
+) {
+    const uint pid = pt[pg_index(pos / KV_PAGE, pa.pt_wrap)];
+    const uchar * rbuf;
+    uint rnp, rpid;
+    hot_resolve(pa_hot_desc(pa), pa.slot, pid, (const uchar *) KV, pa.n_pages, rbuf, rnp, rpid);
+    return ((const kv_t *) rbuf)
+        + ((((ulong) pa.slot * rnp + rpid) * (2u * NKV) + which * NKV + g) * (ulong) (KV_PAGE * HD)
+        + (ulong) (pos % KV_PAGE) * HD);
 }
 
 // element offset of one K/V row of position `pos` (and its page) inside a paged pool
@@ -186,7 +239,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             }
         } else {
 #ifdef KV8
-            const kv_t * krow = KV + (LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p));
+            const kv_t * krow = LISTED ? pg_row_hot_ptr(KV, pa, ptab, 0, g, p) : (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p));
             const p_c4 * kr = (const p_c4 *) (krow + pp * 32);
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(mk_v4c(kr[c]));
@@ -195,7 +248,8 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             const float ks = kv_vscale(krow);
             for (int h = 0; h < 3; h++) acc[h] *= ks;
 #else
-            const v4h * kr = (const v4h *) (KV + (LISTED ? pg_row(pa, ptab, 0, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p)) + pp * 32);
+            const kv_t * krow = LISTED ? pg_row_hot_ptr(KV, pa, ptab, 0, g, p) : (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 0, g, p));
+            const v4h * kr = (const v4h *) (krow + pp * 32);
             for (int c = 0; c < 8; c++) {
                 const v4f kf = mk_v4f(kr[c]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -234,7 +288,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             }
         }
 #ifdef KV8
-        { const float vsc = ((LISTED && !valid) || (p == a.pos && owns)) ? 1.0f : kv_vscale(KV + (LISTED ? pg_row(pa, ptab, 1, g, p) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p))); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
+        { const float vsc = ((LISTED && !valid) || (p == a.pos && owns)) ? 1.0f : kv_vscale(LISTED ? pg_row_hot_ptr(KV, pa, ptab, 1, g, p) : (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, p))); for (int h = 0; h < 3; h++) pr[h] *= vsc; }
 #endif
 
         // the eight value rows are loaded before the loop uses any of them (same as k_attn_d)
@@ -243,11 +297,11 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         for (int q = 0; q < 8; q++) {
             const uint jq = min(jb + (uint) q, j1 - 1);
             const uint vp = LISTED ? sel[sel_off + (jq / KV_PAGE)] * KV_PAGE + (jq % KV_PAGE) : a.first_pos + jq;
-            const ulong vr = (LISTED ? pg_row(pa, ptab, 1, g, vp) : pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, vp)) + lane * 4;
+            const kv_t * vrow = (LISTED ? pg_row_hot_ptr(KV, pa, ptab, 1, g, vp) : (KV + pg_row_staged(pa, ptab, pgs, pg0, npg, woff, 1, g, vp))) + lane * 4;
 #ifdef KV8
-            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) (KV + vr)));
+            vv[q] = mk_v4f(mk_v4c(*(const p_c4 *) vrow));
 #else
-            vv[q] = mk_v4f(*(const v4h *) (KV + vr));
+            vv[q] = mk_v4f(*(const v4h *) vrow);
 #endif
         }
         for (ushort q = 0; q < 8; q++) {
@@ -902,6 +956,277 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
         const ulong s = (((ulong) slot * a.n_pages + spid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) soff * HD + tid;
         const ulong d = (((ulong) slot * a.n_pages + dpid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) doff * HD + tid;
         P[d] = P[s];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Zero-sync GPU VRAM hot-page cache management for `--kv-host --sparse-topk [--sparse-prefetch-k]`.
+// Works format-agnostically across all paged full-attention KV formats (pf-kivi64, ls-kivi72, kv4, kv8, fp16).
+struct HotPlanArgs {
+    uint slot, n_reqs, max_act_miss, max_pf_miss;
+    uint pt_base, pt_stride, has_pf, pad0;
+    uint seq[8];
+    uint sel_off[8];
+    uint n_sel[8];
+    uint sealed_lim[8]; // strictly skip logical pages >= sealed_lim[r] (= pos / 32) so partial tails are never cached
+    uint pf_off[8];
+    uint par[8];
+};
+
+// Plan active + dual-topK prefetch promotions for one full-attention slot across `n_reqs` streams.
+// Grid = (1, 1, 1), block = 256.
+// __b0 = HotCacheDesc, __b1 = MISS_ACT, __b2 = MISS_PF, __b3 = PTAB0, __b4 = PTAB1, __b5 = SEL, __b6 = HotPlanArgs.
+extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b2, void * __b3,
+                                            void * __b4, void * __b5, void * __b6) {
+    const HotCacheDesc * hd = (const HotCacheDesc *) __b0;
+    uint * MISS_ACT = (uint *) __b1;
+    uint * MISS_PF = (uint *) __b2;
+    const uint * PTAB0 = (const uint *) __b3;
+    const uint * PTAB1 = (const uint *) __b4;
+    const uint * SEL = (const uint *) __b5;
+    const HotPlanArgs & a = *(const HotPlanArgs *) __b6;
+
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    const uint cap = hd->cap_pages;
+    const uint full_n = hd->full_n_pages;
+    ushort * p2l = (ushort *) hd->pid_to_line + (ulong) a.slot * full_n;
+    uint * l2p = (uint *) hd->line_to_pid + (ulong) a.slot * cap;
+    uint * lstamp = (uint *) hd->line_stamp + (ulong) a.slot * cap;
+    uint * clk = (uint *) hd->slot_clock + (ulong) a.slot * 4u;
+
+    __shared__ uint act_miss_pids[256];
+    __shared__ uint pf_miss_pids[128];
+    __shared__ uint w_stamp[8], w_line[8];
+    __shared__ uint step_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s, stop_s;
+
+    if (tid == 0u) {
+        const uint step = clk[0] + 1u;
+        clk[0] = step;
+        step_s = step;
+        act_cnt_s = 0u;
+        pf_cnt_s = 0u;
+        stop_s = 0u;
+
+        // Pass 1a: scan active sealed pages across all `n_reqs` streams; stamp hits, deduplicate misses via 0xFFFE.
+        uint n_am = 0u, hits = 0u;
+        const uint am_lim = min(a.max_act_miss, 256u);
+        for (uint r = 0u; r < a.n_reqs; r++) {
+            const uint * pt = ((a.par[r] & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) a.seq[r] * a.pt_stride;
+            const uint * sp = SEL + a.sel_off[r];
+            const uint ns = a.n_sel[r];
+            const uint slim = a.sealed_lim[r];
+            for (uint i = 0u; i < ns; i++) {
+                const uint page = sp[i];
+                if (page >= slim) continue;
+                const uint pid = pt[page];
+                if (pid >= full_n) continue;
+                const ushort line = p2l[pid];
+                if (line < 0xFFFEu) {
+                    lstamp[line] = step;
+                    hits++;
+                } else if (line == 0xFFFFu && n_am < am_lim) {
+                    p2l[pid] = 0xFFFEu;
+                    act_miss_pids[n_am++] = pid;
+                }
+            }
+        }
+        clk[1] += hits;
+        n_am_s = n_am;
+    }
+    threadgroup_barrier(0);
+
+    // Pass 1b: 256-thread parallel LRU victim selection for active misses (never evicts `stamp >= step`).
+    const uint step = step_s;
+    const uint n_am = n_am_s;
+    for (uint m = 0u; m < n_am; m++) {
+        uint bs = 0xFFFFFFFFu, bc = 0xFFFFFFFFu;
+        for (uint c = tid; c < cap; c += 256u) {
+            const uint st = (l2p[c] == 0xFFFFFFFFu) ? 0u : lstamp[c];
+            if (st < bs || (st == bs && c < bc)) { bs = st; bc = c; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint os = (uint) simd_shuffle_xor((int) bs, off);
+            const uint oc = (uint) simd_shuffle_xor((int) bc, off);
+            if (os < bs || (os == bs && oc < bc)) { bs = os; bc = oc; }
+        }
+        if (lane == 0u) { w_stamp[sg] = bs; w_line[sg] = bc; }
+        threadgroup_barrier(0);
+        if (tid == 0u) {
+            uint gs = w_stamp[0], gc = w_line[0];
+            #pragma unroll
+            for (uint w = 1u; w < 8u; w++) {
+                if (w_stamp[w] < gs || (w_stamp[w] == gs && w_line[w] < gc)) { gs = w_stamp[w]; gc = w_line[w]; }
+            }
+            if (gs >= step || gc >= cap) {
+                stop_s = 1u;
+            } else {
+                const uint pid = act_miss_pids[m];
+                const uint old = l2p[gc];
+                if (old < full_n) p2l[old] = 0xFFFFu;
+                l2p[gc] = pid;
+                lstamp[gc] = step;
+                p2l[pid] = (ushort) gc;
+                const uint idx = act_cnt_s++;
+                MISS_ACT[1u + idx * 2u + 0u] = pid;
+                MISS_ACT[1u + idx * 2u + 1u] = gc;
+            }
+        }
+        threadgroup_barrier(0);
+        if (stop_s) break;
+    }
+
+    if (tid == 0u) {
+        // Restore any unscheduled active misses back to 0xFFFF (Host-RAM fallback).
+        for (uint j = 0u; j < n_am; j++) {
+            const uint pid = act_miss_pids[j];
+            if (p2l[pid] == 0xFFFEu) p2l[pid] = 0xFFFFu;
+        }
+        MISS_ACT[0] = act_cnt_s;
+        clk[2] += act_cnt_s;
+
+        // Pass 2a: scan dual-topK prefetch pages (`top_k .. prefetch_k`) if enabled.
+        uint n_pm = 0u;
+        stop_s = 0u;
+        if (a.has_pf) {
+            const uint pm_lim = min(a.max_pf_miss, 128u);
+            for (uint r = 0u; r < a.n_reqs; r++) {
+                const uint * pt = ((a.par[r] & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) a.seq[r] * a.pt_stride;
+                const uint * pf = SEL + a.pf_off[r];
+                const uint npf = pf[0];
+                const uint slim = a.sealed_lim[r];
+                for (uint i = 0u; i < npf; i++) {
+                    const uint page = pf[1u + i];
+                    if (page >= slim) continue;
+                    const uint pid = pt[page];
+                    if (pid >= full_n) continue;
+                    const ushort line = p2l[pid];
+                    if (line < 0xFFFEu) {
+                        lstamp[line] = step; // already hot -> keep warm
+                    } else if (line == 0xFFFFu && n_pm < pm_lim) {
+                        p2l[pid] = 0xFFFEu;
+                        pf_miss_pids[n_pm++] = pid;
+                    }
+                }
+            }
+            // Immediately clear temporary 0xFFFE dedup marks back to 0xFFFF; async `k_hot_cache_fill`
+            // on `pf_stream` publishes `p2l[pid] = line` ONLY AFTER the Host->VRAM copy completes!
+            for (uint j = 0u; j < n_pm; j++) p2l[pf_miss_pids[j]] = 0xFFFFu;
+        }
+        n_pm_s = n_pm;
+    }
+    threadgroup_barrier(0);
+
+    // Pass 2b: reserve LRU victim lines for dual-topK async prefetch (strictly `stamp < step` so
+    // neither active pages nor earlier prefetch victims of this step can ever be evicted).
+    const uint n_pm = n_pm_s;
+    for (uint m = 0u; m < n_pm; m++) {
+        uint bs = 0xFFFFFFFFu, bc = 0xFFFFFFFFu;
+        for (uint c = tid; c < cap; c += 256u) {
+            const uint st = (l2p[c] == 0xFFFFFFFFu) ? 0u : lstamp[c];
+            if (st < bs || (st == bs && c < bc)) { bs = st; bc = c; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint os = (uint) simd_shuffle_xor((int) bs, off);
+            const uint oc = (uint) simd_shuffle_xor((int) bc, off);
+            if (os < bs || (os == bs && oc < bc)) { bs = os; bc = oc; }
+        }
+        if (lane == 0u) { w_stamp[sg] = bs; w_line[sg] = bc; }
+        threadgroup_barrier(0);
+        if (tid == 0u) {
+            uint gs = w_stamp[0], gc = w_line[0];
+            #pragma unroll
+            for (uint w = 1u; w < 8u; w++) {
+                if (w_stamp[w] < gs || (w_stamp[w] == gs && w_line[w] < gc)) { gs = w_stamp[w]; gc = w_line[w]; }
+            }
+            if (gs >= step || gc >= cap) {
+                stop_s = 1u;
+            } else {
+                const uint pid = pf_miss_pids[m];
+                const uint old = l2p[gc];
+                if (old < full_n) p2l[old] = 0xFFFFu;
+                l2p[gc] = pid;
+                lstamp[gc] = step;
+                // Do NOT set `p2l[pid]` yet; `k_hot_cache_fill(publish_map=1)` publishes after copy.
+                const uint idx = pf_cnt_s++;
+                MISS_PF[1u + idx * 2u + 0u] = pid;
+                MISS_PF[1u + idx * 2u + 1u] = gc;
+            }
+        }
+        threadgroup_barrier(0);
+        if (stop_s) break;
+    }
+
+    if (tid == 0u && a.has_pf) {
+        MISS_PF[0] = pf_cnt_s;
+        clk[3] += pf_cnt_s;
+    }
+}
+
+struct HotFillArgs {
+    uint slot, publish_map, max_items, pad0;
+};
+
+// Coalesced 16-byte `uint4` Host-RAM -> VRAM hot-cache copy for active misses (`publish_map=0`,
+// main stream) and async dual-topK prefetch misses (`publish_map=1`, non-blocking `pf_stream`).
+// Grid = (max_items, 1, 1), block = 256.
+// __b0 = KV (pinned host full pool), __b1 = HotCacheDesc, __b2 = MISS ([count, pid0, line0, ...]), __b3 = HotFillArgs.
+extern "C" __global__ void k_hot_cache_fill(void * __b0, void * __b1, void * __b2, void * __b3) {
+    const uchar * KV = (const uchar *) __b0;
+    const HotCacheDesc * hd = (const HotCacheDesc *) __b1;
+    const uint * MISS = (const uint *) __b2;
+    const HotFillArgs & a = *(const HotFillArgs *) __b3;
+    const uint idx = blockIdx.x;
+    if (idx >= a.max_items || idx >= MISS[0]) return;
+    const uint pid = MISS[1u + idx * 2u + 0u];
+    const uint line = MISS[1u + idx * 2u + 1u];
+    const ulong pb = (ulong) hd->page_bytes;
+    const uint n_vec = (uint) (pb >> 4);
+    const uint4 * src = (const uint4 *) (KV + ((ulong) a.slot * hd->full_n_pages + pid) * pb);
+    uint4 * dst = (uint4 *) ((uchar *) hd->hot_buf + ((ulong) a.slot * hd->cap_pages + line) * pb);
+    for (uint i = threadIdx.x; i < n_vec; i += 256u) dst[i] = src[i];
+    if (a.publish_map) {
+        threadgroup_barrier(0);
+        __threadfence();
+        if (threadIdx.x == 0u) {
+            ((ushort *) hd->pid_to_line)[(ulong) a.slot * hd->full_n_pages + pid] = (ushort) line;
+        }
+    }
+}
+
+struct HotInvalArgs {
+    uint clear_all, n_pids, pad0, pad1;
+};
+
+// Invalidate recycled/copied physical page IDs (or wipe the entire hot cache on reset/restore).
+// Grid = (clear_all ? n_slots : n_slots, 1, 1), block = 256.
+// __b0 = HotCacheDesc, __b1 = PIDS (u32[n_pids]), __b2 = HotInvalArgs.
+extern "C" __global__ void k_hot_cache_inval(void * __b0, void * __b1, void * __b2) {
+    const HotCacheDesc * hd = (const HotCacheDesc *) __b0;
+    const uint * PIDS = (const uint *) __b1;
+    const HotInvalArgs & a = *(const HotInvalArgs *) __b2;
+    const uint slot = blockIdx.x, tid = threadIdx.x;
+    if (slot >= hd->n_slots) return;
+    ushort * p2l = (ushort *) hd->pid_to_line + (ulong) slot * hd->full_n_pages;
+    uint * l2p = (uint *) hd->line_to_pid + (ulong) slot * hd->cap_pages;
+    uint * lstamp = (uint *) hd->line_stamp + (ulong) slot * hd->cap_pages;
+    if (a.clear_all) {
+        for (uint p = tid; p < hd->full_n_pages; p += 256u) p2l[p] = 0xFFFFu;
+        for (uint c = tid; c < hd->cap_pages; c += 256u) { l2p[c] = 0xFFFFFFFFu; lstamp[c] = 0u; }
+        if (tid < 4u) ((uint *) hd->slot_clock)[slot * 4u + tid] = 0u;
+    } else {
+        for (uint i = tid; i < a.n_pids; i += 256u) {
+            const uint pid = PIDS[i];
+            if (pid < hd->full_n_pages) {
+                const ushort line = p2l[pid];
+                if (line < hd->cap_pages) {
+                    p2l[pid] = 0xFFFFu;
+                    l2p[line] = 0xFFFFFFFFu;
+                    lstamp[line] = 0u;
+                }
+            }
+        }
     }
 }
 
