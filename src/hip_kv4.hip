@@ -2,7 +2,8 @@
 //
 // In hybrid mode (`--kv4`), the 40 SWA slots stay 8-bit (`--kv8`), while the 8 full-attention slots
 // store 128-dim K and V rows orthogonally rotated by `Q_{slot,g} = H_128 * D_{slot,g}` and quantised
-// to 16-level symmetric uniform 4-bit nibbles (`(q - 7.5) * sc`) with an fp32 scale:
+// to a 16-level symmetric Gaussian Lloyd-Max 4-bit codebook (`KV4_LUT[q] * sc`) with least-squares
+// optimal fp32 scale `sc = dot(y, c) / dot(c, c)`:
 //   [slot][pid][which (0=K,1=V)][g (0..7)] -> 2176 B = words[32][16] (2048 B) + scales[32] (128 B).
 // One page per slot is 34,816 B (34 KiB). Because `Q_{slot,g}` does not depend on token position,
 // KV4 pages keep NoPE position independence across SCR relocation, prefix/chunk sharing and disk IO.
@@ -18,6 +19,16 @@
 #define KV4_ROW_WORDS      16u
 #define KV4_BLK_WORDS_B    2048u
 #define KV4_BLK_BYTES      2176u
+
+// Exact 16-level symmetric Lloyd-Max codebook for N(0, 1) (MSE = 0.009501, SQNR = 20.22 dB).
+// Matches `src/kv4.rs::KV4_LUT` bit-for-bit. Fits in one 64-byte constant cache line on gfx1030.
+#define KV4_LUT_VALUES { \
+    -2.73258948f, -2.06901712f, -1.61804628f, -1.25623110f, \
+    -0.94234037f, -0.65675905f, -0.38804826f, -0.12839502f, \
+     0.12839502f,  0.38804826f,  0.65675905f,  0.94234037f, \
+     1.25623110f,  1.61804628f,  2.06901712f,  2.73258948f  \
+}
+__device__ __constant__ float KV4_LUT[16] = KV4_LUT_VALUES;
 
 // Deterministic per-(slot, g, d) Rademacher sign in {-1, +1}; matches src/kv4.rs::rademacher_sign.
 __device__ __host__ __forceinline__ float kv4_rademacher_sign(uint slot, uint g, uint d) {
@@ -63,30 +74,56 @@ __device__ __forceinline__ const uchar * kv4_blk_cptr(const uchar * KV4, uint n_
     return KV4 + idx * (ulong) KV4_BLK_BYTES;
 }
 
-// Quantize & pack one rotated 128-dim vector (1 dim/thread) into 16 uint32 + fp32 scale,
-// returning the dequantized rotated value so decode's `owns` path matches stored bytes exactly.
+// Quantize & pack one rotated 128-dim vector (1 dim/thread) into 16 uint32 + fp32 scale using
+// the 16-level Gaussian Lloyd-Max codebook and least-squares optimal scale `sc = dot(y, c) / dot(c, c)`.
+// Returns the dequantized rotated value so decode's `owns` path matches stored bytes exactly.
 __device__ __forceinline__ float kv4_pack_row(float val, uint * dst_words, float * dst_scale,
                                               ushort tid, ushort sg, ushort lane, float * red4) {
-    const float am = simd_max(fabsf(val));
-    if (lane == 0) red4[sg] = am;
+    const float s2_w = simd_sum(val * val);
+    if (lane == 0) red4[sg] = s2_w;
     threadgroup_barrier(0);
-    const float mx = fmaxf(fmaxf(red4[0], red4[1]), fmaxf(red4[2], red4[3]));
+    const float s2 = red4[0] + red4[1] + red4[2] + red4[3];
     threadgroup_barrier(0);
-    if (!(mx > 0.0f)) {
+    if (!(s2 > 0.0f)) {
         if ((tid & 7u) == 0u) dst_words[tid >> 3] = 0x88888888u;
         if (tid == 0) *dst_scale = 0.0f;
         return 0.0f;
     }
-    const float sc = fmaxf(mx / 7.5f, 1e-7f);
-    const int qi = clamp((int) floorf(val / sc + 8.0f), 0, 15);
-    const uint q = (uint) qi;
+    const float rms = fmaxf(sqrtf(s2 * (1.0f / 128.0f)), 1e-7f);
+    const float z = val / rms;
+    const float az = fabsf(z);
+    // Branchless 7-threshold optimal Gaussian decision boundaries (midpoints of positive KV4_LUT).
+    const uint mag = (uint) (az >= 0.25822164f)
+                   + (uint) (az >= 0.52240365f)
+                   + (uint) (az >= 0.79954971f)
+                   + (uint) (az >= 1.09928573f)
+                   + (uint) (az >= 1.43713869f)
+                   + (uint) (az >= 1.84353170f)
+                   + (uint) (az >= 2.40080330f);
+    const uint q = (z >= 0.0f) ? (8u + mag) : (7u - mag);
+    const float c = KV4_LUT[q];
+
+    // Exact least-squares optimal scale: minimizes ||val - sc * c||_2^2 and removes norm shrinkage.
+    const float yc_w = simd_sum(val * c);
+    if (lane == 0) red4[sg] = yc_w;
+    threadgroup_barrier(0);
+    const float yc = red4[0] + red4[1] + red4[2] + red4[3];
+    threadgroup_barrier(0);
+
+    const float cc_w = simd_sum(c * c);
+    if (lane == 0) red4[sg] = cc_w;
+    threadgroup_barrier(0);
+    const float cc = red4[0] + red4[1] + red4[2] + red4[3];
+    threadgroup_barrier(0);
+
+    const float sc = (cc > 0.0f) ? fmaxf(yc / cc, 0.0f) : rms;
     uint w = q << ((tid & 7u) * 4u);
     w |= (uint) simd_shuffle_xor((int) w, 1);
     w |= (uint) simd_shuffle_xor((int) w, 2);
     w |= (uint) simd_shuffle_xor((int) w, 4);
     if ((tid & 7u) == 0u) dst_words[tid >> 3] = w;
     if (tid == 0) *dst_scale = sc;
-    return (float(qi) - 7.5f) * sc;
+    return c * sc;
 }
 
 // Dot 32 dims (pp*32 .. pp*32+31) of rotated 4-bit K against qs4[0..2][pp*8..pp*8+7].
@@ -99,10 +136,10 @@ __device__ __forceinline__ void kv4_dot_k32(const uint * words, float sc, ushort
     #pragma unroll
     for (int i = 0; i < 4; i++) {
         const uint u = ws[i];
-        const v4f k0 = mk_v4f(float(int(u & 0xFu)) - 7.5f, float(int((u >> 4) & 0xFu)) - 7.5f,
-                              float(int((u >> 8) & 0xFu)) - 7.5f, float(int((u >> 12) & 0xFu)) - 7.5f);
-        const v4f k1 = mk_v4f(float(int((u >> 16) & 0xFu)) - 7.5f, float(int((u >> 20) & 0xFu)) - 7.5f,
-                              float(int((u >> 24) & 0xFu)) - 7.5f, float(int((u >> 28) & 0xFu)) - 7.5f);
+        const v4f k0 = mk_v4f(KV4_LUT[u & 0xFu], KV4_LUT[(u >> 4) & 0xFu],
+                              KV4_LUT[(u >> 8) & 0xFu], KV4_LUT[(u >> 12) & 0xFu]);
+        const v4f k1 = mk_v4f(KV4_LUT[(u >> 16) & 0xFu], KV4_LUT[(u >> 20) & 0xFu],
+                              KV4_LUT[(u >> 24) & 0xFu], KV4_LUT[(u >> 28) & 0xFu]);
         #pragma unroll
         for (int h = 0; h < 3; h++) {
             lacc[h] += dot(qs4[h][pp * 8 + i * 2 + 0], k0) + dot(qs4[h][pp * 8 + i * 2 + 1], k1);
@@ -114,8 +151,8 @@ __device__ __forceinline__ void kv4_dot_k32(const uint * words, float sc, ushort
 
 __device__ __forceinline__ v4f kv4_load_v4(const uint * words, float sc, ushort lane) {
     const ushort u = ((const ushort *) words)[lane];
-    return mk_v4f(float(int(u & 0xFu)) - 7.5f, float(int((u >> 4) & 0xFu)) - 7.5f,
-                  float(int((u >> 8) & 0xFu)) - 7.5f, float(int((u >> 12) & 0xFu)) - 7.5f) * sc;
+    return mk_v4f(KV4_LUT[u & 0xFu], KV4_LUT[(u >> 4) & 0xFu],
+                  KV4_LUT[(u >> 8) & 0xFu], KV4_LUT[(u >> 12) & 0xFu]) * sc;
 }
 
 // ================================================================================================
@@ -185,13 +222,23 @@ extern "C" __global__ void k_kvprep_kv4_b(void * __b0, void * __b1, void * __b2,
         const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
         const float kr = kv4_wht128_tg(kv[0] * kf * sign, tid, sg, lane, wsh);
         const float vr = kv4_wht128_tg(kv[1] * vf * sign, tid, sg, lane, wsh);
-        const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
-        const uint pid = pt[pg_index(page, pa.pt_wrap)];
-        uchar * kb = kv4_blk_ptr(KV4, pa.n_pages, pid, pa.slot, 0u, g);
-        uchar * vb = kv4_blk_ptr(KV4, pa.n_pages, pid, pa.slot, 1u, g);
         __shared__ float r4[4];
-        kv4_pack_row(kr, (uint *) (kb + off * 64u), ((float *) (kb + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
-        kv4_pack_row(vr, (uint *) (vb + off * 64u), ((float *) (vb + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
+        if ((pa.flags & 2u) != 0u) {
+            // INK_LOOP_KV reader pass: write 68-byte WHT-KV4 rows (16 uint words + fp32 scale) into
+            // the activation arena scratch (bound at slot 3) instead of the owner's pages.
+            const uint idx = (uint) ((int) pos - a.kpos0);
+            uchar * kb = KV4 + (ulong) a.k_base * sizeof(kv_t) + (ulong) (g * a.cap + idx) * 68u;
+            uchar * vb = KV4 + (ulong) a.v_base * sizeof(kv_t) + (ulong) (g * a.cap + idx) * 68u;
+            kv4_pack_row(kr, (uint *) kb, (float *) (kb + 64u), tid, sg, lane, r4);
+            kv4_pack_row(vr, (uint *) vb, (float *) (vb + 64u), tid, sg, lane, r4);
+        } else {
+            const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+            const uint pid = pt[pg_index(page, pa.pt_wrap)];
+            uchar * kb = kv4_blk_ptr(KV4, pa.n_pages, pid, pa.slot, 0u, g);
+            uchar * vb = kv4_blk_ptr(KV4, pa.n_pages, pid, pa.slot, 1u, g);
+            kv4_pack_row(kr, (uint *) (kb + off * 64u), ((float *) (kb + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
+            kv4_pack_row(vr, (uint *) (vb + off * 64u), ((float *) (vb + KV4_BLK_WORDS_B)) + off, tid, sg, lane, r4);
+        }
     }
 }
 
@@ -205,6 +252,19 @@ template <> struct Rows<ROWS_KV4> {
     static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow * pb, uint g, uint key, uint du) {
         const uchar * KV4 = (const uchar *) KV;
         const uint page = LISTED ? pb->sel[pb->sel_off + (key >> 5)] : (key >> 5), off = key & 31u;
+        const uint pos = (page << 5) | off;
+        // INK_LOOP_KV reader pass: chunk's own WHT-KV4 rows live in the activation arena scratch
+        // (68 bytes per row: 16 uint nibble words + 1 fp32 scale); older rows come from the pool.
+        if (a.cap2 != 0u && pos >= a.p0_2) {
+            const uint lp = pos - a.p0_2;
+            const uchar * kr = ((const uchar *) A) + (ulong) a.k2 * sizeof(kv_t) + (ulong) (g * a.cap2 + lp) * 68u;
+            const uchar * vr = ((const uchar *) A) + (ulong) a.v2 * sizeof(kv_t) + (ulong) (g * a.cap2 + lp) * 68u;
+            u.k.x = ((const uint *) kr)[du];
+            u.v.x = ((const uint *) vr)[du];
+            u.a = *(const float *) (kr + 64u);
+            u.b = *(const float *) (vr + 64u);
+            return;
+        }
         const uint pid = pb->pt[pg_index(page, pb->wrap)];
         const uchar * kb = kv4_blk_cptr(KV4, pb->n_pages, pid, pb->slot, 0u, g);
         const uchar * vb = kv4_blk_cptr(KV4, pb->n_pages, pid, pb->slot, 1u, g);
@@ -213,17 +273,17 @@ template <> struct Rows<ROWS_KV4> {
         u.a = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
         u.b = ((const float *) (vb + KV4_BLK_WORDS_B))[off];
     }
-    // (q - 7.5) * scale for 8 nibbles, as fp16 pairs: the same values the former stage produced
+    // KV4_LUT[q] * scale for 8 nibbles, as fp16 pairs
     template <int QT> static __device__ __forceinline__ void store(AttnStageT<QT> & S, const KvUnit & u, uint j, uint du) {
         int4 k, v;
-        ((v4h *) &k)[0] = mk_v4h(mk_v4f(float(int(u.k.x & 0xFu)) - 7.5f, float(int((u.k.x >> 4) & 0xFu)) - 7.5f,
-                                         float(int((u.k.x >> 8) & 0xFu)) - 7.5f, float(int((u.k.x >> 12) & 0xFu)) - 7.5f) * u.a);
-        ((v4h *) &k)[1] = mk_v4h(mk_v4f(float(int((u.k.x >> 16) & 0xFu)) - 7.5f, float(int((u.k.x >> 20) & 0xFu)) - 7.5f,
-                                         float(int((u.k.x >> 24) & 0xFu)) - 7.5f, float(int((u.k.x >> 28) & 0xFu)) - 7.5f) * u.a);
-        ((v4h *) &v)[0] = mk_v4h(mk_v4f(float(int(u.v.x & 0xFu)) - 7.5f, float(int((u.v.x >> 4) & 0xFu)) - 7.5f,
-                                         float(int((u.v.x >> 8) & 0xFu)) - 7.5f, float(int((u.v.x >> 12) & 0xFu)) - 7.5f) * u.b);
-        ((v4h *) &v)[1] = mk_v4h(mk_v4f(float(int((u.v.x >> 16) & 0xFu)) - 7.5f, float(int((u.v.x >> 20) & 0xFu)) - 7.5f,
-                                         float(int((u.v.x >> 24) & 0xFu)) - 7.5f, float(int((u.v.x >> 28) & 0xFu)) - 7.5f) * u.b);
+        ((v4h *) &k)[0] = mk_v4h(mk_v4f(KV4_LUT[u.k.x & 0xFu], KV4_LUT[(u.k.x >> 4) & 0xFu],
+                                        KV4_LUT[(u.k.x >> 8) & 0xFu], KV4_LUT[(u.k.x >> 12) & 0xFu]) * u.a);
+        ((v4h *) &k)[1] = mk_v4h(mk_v4f(KV4_LUT[(u.k.x >> 16) & 0xFu], KV4_LUT[(u.k.x >> 20) & 0xFu],
+                                        KV4_LUT[(u.k.x >> 24) & 0xFu], KV4_LUT[(u.k.x >> 28) & 0xFu]) * u.a);
+        ((v4h *) &v)[0] = mk_v4h(mk_v4f(KV4_LUT[u.v.x & 0xFu], KV4_LUT[(u.v.x >> 4) & 0xFu],
+                                        KV4_LUT[(u.v.x >> 8) & 0xFu], KV4_LUT[(u.v.x >> 12) & 0xFu]) * u.b);
+        ((v4h *) &v)[1] = mk_v4h(mk_v4f(KV4_LUT[(u.v.x >> 16) & 0xFu], KV4_LUT[(u.v.x >> 20) & 0xFu],
+                                        KV4_LUT[(u.v.x >> 24) & 0xFu], KV4_LUT[(u.v.x >> 28) & 0xFu]) * u.b);
         S.ks[du * AT_NK + (j ^ (du & 7))] = k;
         S.vs[j * AT_NU + du] = v;
     }
@@ -441,11 +501,12 @@ struct SparseAttnArgs { PagedAttnArgs pa; uint n_sel, pps, sel_off, pad0; };
 // the page of key index `i`; otherwise the key position is `first_pos + i`. `a.nkeys`/`a.kps` are
 // key counts for both instantiations, like `k_attn_paged_d_impl`: the sparse wrapper is the one
 // place that turns pages into keys.
-template <bool LISTED>
+template <bool LISTED, bool HAS_LOCAL = false>
 __device__ __forceinline__ void k_attn_paged_kv4_core(
     const uchar * PB, float * A, uchar * KV4, const uint * ptab, const uint * sel_pages,
     float * CS, PagedAttnArgs & pa, uint sel_off,
-    atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane)
+    atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane,
+    const uchar * LOCAL = nullptr)
 {
     AttnArgs & a = pa.a;
     __shared__ v4f qs4[3][HD / 4];
@@ -535,11 +596,16 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
 
         float acc[3] = {0, 0, 0};
         if (valid) {
-            if (p == a.pos && owns) {
+            const bool klocal = HAS_LOCAL && pa.local_n != 0u && p == a.pos;
+            if (p == a.pos && owns && !klocal) {
                 for (int c = 0; c < 8; c++) {
                     const v4f kf = *(const v4f *) (&kc[pp * 32 + c * 4]);
                     for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
                 }
+            } else if (klocal) {
+                const uchar * kr = LOCAL + ((ulong) pa.local_idx * 2u * NKV + g) * pa.local_row_bytes;
+                const float ksc = *(const float *) (kr + 64u);
+                kv4_dot_k32((const uint *) kr, ksc, pp, qs4, acc);
             } else {
                 const uint pid = ptab[pg_index(page, pa.pt_wrap)];
                 const uchar * kb = kv4_blk_cptr(KV4, pa.n_pages, pid, pa.slot, 0u, g);
@@ -578,8 +644,13 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
             const uint pq = pq_page * KV_PAGE + pq_off;
             if (pq > a.pos || pq < a.first_pos) continue;
             v4f v;
-            if (pq == a.pos && owns) {
+            const bool vlocal = HAS_LOCAL && pa.local_n != 0u && pq == a.pos;
+            if (pq == a.pos && owns && !vlocal) {
                 v = *(const v4f *) (&vc[lane * 4]);
+            } else if (vlocal) {
+                const uchar * vr = LOCAL + ((ulong) pa.local_idx * 2u * NKV + NKV + g) * pa.local_row_bytes;
+                const float vsc = *(const float *) (vr + 64u);
+                v = kv4_load_v4((const uint *) vr, vsc, lane);
             } else {
                 const uint pid = ptab[pg_index(pq_page, pa.pt_wrap)];
                 const uchar * vb = kv4_blk_cptr(KV4, pa.n_pages, pid, pa.slot, 1u, g);
@@ -738,8 +809,8 @@ extern "C" __global__ void k_summarize_full_pages(void * __b0, void * __b1, void
         for (uint off = 0; off < cnt; off++) {
             const float sc = scs[off];
             const uint w = ((const uint *) (kb + off * 64u))[tid >> 3];
-            const int q = int((w >> ((tid & 7u) * 4u)) & 0xFu);
-            const float val = (sc == 0.0f) ? 0.0f : (float(q) - 7.5f) * sc;
+            const uint q = (w >> ((tid & 7u) * 4u)) & 0xFu;
+            const float val = (sc == 0.0f) ? 0.0f : KV4_LUT[q] * sc;
             kmin = fminf(kmin, val);
             kmax = fmaxf(kmax, val);
         }
@@ -976,6 +1047,38 @@ extern "C" __global__ void k_loopcd_kv4_paged(void * __b0, void * __b1, void * _
     const uint pid = pt[pg_index(page, a.pt_wrap)];
     uchar * blk = kv4_blk_ptr(KV4, a.n_pages, pid, s, which, g);
     uint * b = (uint *) (BAK + (ulong) a.dst[e] + (ulong) g * 68u);
+    if (tid < 16u) {
+        uint * p = ((uint *) (blk + off * 64u)) + tid;
+        if (a.dir) *p = b[tid]; else b[tid] = *p;
+    } else {
+        float * p = ((float *) (blk + KV4_BLK_WORDS_B)) + off;
+        float * bf = (float *) (b + 16u);
+        if (a.dir) *p = *bf; else *bf = *p;
+    }
+}
+
+// INK_LOOP_KV `l02` packed prefill backup/restore for KV4 full-attention slots: 68 bytes per (t, g).
+// Grid = (T, NKV, n_entries), block = 32 (17 active lanes: 16 uint words + 1 fp32 scale).
+extern "C" __global__ void k_loopkv_bak_kv4_packed(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    uchar * KV4 = (uchar *) __b3;
+    const PackedKvBakArgs & a = *(const PackedKvBakArgs *) __b5;
+    uchar * BAK = (uchar *) __b6;
+    const uint * ptab = (const uint *) __b8;
+    const uint * META = (const uint *) __b9;
+    const uint t = blockIdx.x, g = blockIdx.y, e = blockIdx.z, tid = threadIdx.x;
+    if (e >= a.n_entries || tid >= 17u) return;
+    const uint s = META[a.tok_seg_off + t];
+    const uint seq = META[a.seg_seq_off + s];
+    const uint pos = META[a.seg_p0_off + s] + (t - META[a.seg_t0_off + s]);
+    const uint which = e & 1u, slot = a.slot[e];
+    const uint * pt = ptab + a.pt_base + seq * a.pt_stride;
+    const uint page = pos / KV_PAGE, off = pos % KV_PAGE;
+    const uint pid = pt[pg_index(page, a.pt_wrap)];
+    uchar * blk = kv4_blk_ptr(KV4, a.n_pages, pid, slot, which, g);
+    uint * b = (uint *) (BAK + (ulong) a.dst[e] + (ulong) (t * NKV + g) * a.row_bytes);
     if (tid < 16u) {
         uint * p = ((uint *) (blk + off * 64u)) + tid;
         if (a.dir) *p = b[tid]; else b[tid] = *p;

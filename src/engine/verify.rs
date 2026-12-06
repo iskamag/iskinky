@@ -873,6 +873,7 @@ impl Engine {
             let tbl = if l.swa { &p.seqs[spans[0].seq].swa } else { &p.seqs[spans[0].seq].full };
             (n as u32, tbl.wrap, b, s)
         };
+        let local_row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
         let mut vkpm = VerifyKvPrepMultiArgs {
             n_spans: spans.len() as u32, tstride: d.stride as u32,
             n_pages, slot: slot_i, pt_wrap, pt_base, pt_stride,
@@ -880,7 +881,7 @@ impl Engine {
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
             vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
             is_kv4: use_kv4 as u32, save_hist: save_hist as u32, hist_slot: slot as u32,
-            is_local: late_reader as u32, row_bytes: (HD * self.kvb) as u32,
+            is_local: late_reader as u32, row_bytes: local_row_bytes,
             ..Default::default()
         };
         for (i, &sp) in spans.iter().enumerate() {
@@ -993,7 +994,7 @@ impl Engine {
                     pa: PagedAttnArgs {
                         a: base, n_pages, slot: slot_i, pt_wrap, pad: 0,
                         local_n: late_reader as u32, local_idx: 0,
-                        local_row_bytes: (HD * self.kvb) as u32,
+                        local_row_bytes,
                     },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8],
@@ -1039,15 +1040,15 @@ impl Engine {
                     e.buf(&p.tables[1], 0, 9);
                 }
                 if set.is_some() { e.buf(self.page_sets.as_ref().unwrap(), 0, 10); }
-                let attn_k = if late_reader {
-                    "k_loopkv_attn_b"
-                } else {
-                    match (use_kv4, set.is_some()) {
-                        (false, false) => "k_attn_paged_b",
-                        (false, true) => "k_attn_paged_listed_b",
-                        (true, false) => "k_attn_paged_kv4_b",
-                        (true, true) => "k_attn_paged_kv4_listed_b",
-                    }
+                let attn_k = match (late_reader, use_kv4, set.is_some()) {
+                    (false, false, false) => "k_attn_paged_b",
+                    (false, false, true)  => "k_attn_paged_listed_b",
+                    (false, true,  false) => "k_attn_paged_kv4_b",
+                    (false, true,  true)  => "k_attn_paged_kv4_listed_b",
+                    (true,  false, false) => "k_loopkv_attn_b",
+                    (true,  false, true)  => "k_loopkv_attn_listed_b",
+                    (true,  true,  false) => "k_loopkv_attn_kv4_b",
+                    (true,  true,  true)  => "k_loopkv_attn_kv4_listed_b",
                 };
                 self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
                 if late_reader { e.buf(&self.toks, 0, 6); }

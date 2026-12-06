@@ -1097,8 +1097,8 @@ impl Engine {
     /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
     fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8])) {
         let (tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
-        let row_bytes = (HD * self.kvb) as u32;
-        let need = 2 * 24 * t * NKV * row_bytes as usize;
+        let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 });
+        let need = 2 * 24 * t * NKV * slot_stride;
         if need > self.packed_kv_bak_bytes.get() {
             *self.packed_kv_bak.borrow_mut() = Some(self.gpu.buffer(need));
             self.packed_kv_bak_bytes.set(need);
@@ -1109,6 +1109,8 @@ impl Engine {
         let mb = meta.as_ref().expect("packed prefill without META");
         for kind in 0..2usize {
             let swa = kind == 0;
+            let use_kv4 = !swa && self.kv4;
+            let row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
             let (pt_base, pt_stride) = p.pt_stripe(kind);
             let mut a = PackedKvBakArgs {
@@ -1122,7 +1124,7 @@ impl Engine {
                 for _ in 0..2 {
                     let n = a.n_entries as usize;
                     a.slot[n] = self.slot_kind[slot].1 as u32;
-                    a.dst[n] = ((kind * 24 + n) * t * NKV * row_bytes as usize) as u32;
+                    a.dst[n] = ((kind * 24 + n) * t * NKV * slot_stride) as u32;
                     a.n_entries += 1;
                 }
             }
@@ -1132,7 +1134,8 @@ impl Engine {
             e.buf(&self.packed_kv_bak.borrow().as_ref().unwrap(), 0, 6);
             e.buf(&p.tables[0], 0, 8);
             e.buf(mb, 0, 9);
-            self.go(e, C_LOOPCD, "k_loopkv_bak_packed", &a, (t, NKV, a.n_entries as usize), 128);
+            let (kname, tg) = if use_kv4 { ("k_loopkv_bak_kv4_packed", 32) } else { ("k_loopkv_bak_packed", 128) };
+            self.go(e, C_LOOPCD, kname, &a, (t, NKV, a.n_entries as usize), tg);
             e.buf(&self.toks, 0, 6);   // slot 6 is the token table for the prefill's other kernels
             e.unbind(8); e.unbind(9);
         }

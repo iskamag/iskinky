@@ -22,8 +22,6 @@ impl Engine {
     /// Demote a live GPU paged sequence `seq` to host RAM (`CpuStreamState`) and release all of its
     /// GPU KV pages immediately so VRAM and the GPU stream slot become free for prefill or other streams.
     pub fn demote_stream_to_cpu(&self, seq: usize, next_tok: u32) -> crate::cpu_decode::CpuStreamState {
-        assert!(self.loop_kv == LoopKv::PerLoop,
-                "INK_LOOP_KV={} is not implemented on the CPU demotion path yet", self.loop_kv.name());
         assert!(self.paged_decode(), "demote_stream_to_cpu requires paged KV");
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
         assert!(!self.tier_on(), "demote_stream_to_cpu does not support active --kv-disk tier");
@@ -86,6 +84,7 @@ impl Engine {
             swa_min_kpos,
             next_tok,
             in_think,
+            loop_kv: self.loop_kv,
             kv8: self.kv8,
             kv4: self.kv4,
             n_swa,
@@ -104,6 +103,7 @@ impl Engine {
     pub fn promote_stream_to_gpu(&self, seq: usize, state: &crate::cpu_decode::CpuStreamState) {
         assert!(self.paged_decode(), "promote_stream_to_gpu requires paged KV");
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        assert_eq!(state.loop_kv, self.loop_kv, "loop_kv mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
         self.reset_stream(seq);
@@ -113,6 +113,8 @@ impl Engine {
         let (n_swa, n_full) = self.paged_slots();
         let swa_pb = crate::paged::page_bytes(self.kvb);
         let full_pb = if self.kv4 { crate::kv4::KV4_PAGE_BYTES } else { swa_pb };
+        assert_eq!(state.n_swa, n_swa, "n_swa slot count mismatch on CPU->GPU promotion");
+        assert_eq!(state.n_full, n_full, "n_full slot count mismatch on CPU->GPU promotion");
         assert_eq!(state.swa_page_bytes, swa_pb);
         assert_eq!(state.full_page_bytes, full_pb);
 
@@ -295,10 +297,19 @@ impl Engine {
     /// Geometry + `.qualia` fingerprint used to reject disk/.ikv caches from a different model or cartridge.
     pub fn model_fingerprint(&self) -> u64 {
         let (n_swa, n_full) = self.paged_slots();
-        let base = crate::kvcache_disk::model_fingerprint(
+        let mut base = crate::kvcache_disk::model_fingerprint(
             self.n_vocab, n_full, n_swa, self.rope_dim(),
             self.log_alpha, self.log_floor, self.tok_embd.rows, self.tok_embd.k,
         );
+        // Distinguish loop-KV modes with equal slot counts (e.g. `l02` vs `l12`, both 30+6) and
+        // tag the Gaussian Lloyd-Max KV4 codebook so stale uniform-KV4 disk caches are rejected;
+        // keep non-kv4 `PerLoop` bit-identical to pre-existing fingerprints.
+        if self.loop_kv != LoopKv::PerLoop {
+            base ^= (self.loop_kv as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        if self.kv4 {
+            base ^= 0x6C6C_6F79_6434_3032u64;
+        }
         let qf = self.qualia_fp.get();
         if qf == 0 { base } else { base ^ qf.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
     }

@@ -93,7 +93,7 @@ extern "C" {
 
 /// Physical cores (Linux `/proc/cpuinfo`: `cpu cores` per socket, one socket assumed), falling back to
 /// the logical count when the file is not readable.
-fn physical_cores() -> usize {
+pub(crate) fn physical_cores() -> usize {
     let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     std::fs::read_to_string("/proc/cpuinfo")
         .ok()

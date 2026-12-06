@@ -190,12 +190,14 @@ template <> struct Rows<ROWS_DENSE> {
 template <> struct Rows<ROWS_PAGED> {
     template <int QT, int TH, bool LISTED>
     static __device__ __forceinline__ void fetch(KvUnit & u, kv_t * KV, const AttnBArgs & a, const float * A, const PagedBRow * pb, uint g, uint key, uint du) {
-        // INK_LOOP_KV reader pass: listed reads have no local chunk rows (they use a page set).
-        const bool loc = !LISTED && a.cap2 != 0u && key >= a.p0_2;
-        const uint lp = loc ? key - a.p0_2 : 0u;
+        const uint page = LISTED ? pb->sel[pb->sel_off + (key >> 5)] : (key >> 5), off = key & 31u;
+        const uint pos = (page << 5) | off;
+        // INK_LOOP_KV reader pass: chunk's own rows live in the activation arena scratch; older
+        // rows come from the owner's pages (works identically for contiguous and listed page sets).
+        const bool loc = a.cap2 != 0u && pos >= a.p0_2;
+        const uint lp = loc ? pos - a.p0_2 : 0u;
         const kv_t * lk = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD : nullptr;
         const kv_t * lv = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD : nullptr;
-        const uint page = LISTED ? pb->sel[pb->sel_off + (key >> 5)] : (key >> 5), off = key & 31u;
         const kv_t * kr = loc ? lk : at_page_row(KV, *pb, g, page, off, 0);
         const kv_t * vr = loc ? lv : kr + NKV * (KV_PAGE * HD);   // at_page_row's `which` = 1
 #ifdef KV8

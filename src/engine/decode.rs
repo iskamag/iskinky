@@ -524,17 +524,20 @@ impl Engine {
     pub(super) fn loop_kv_row_bak_paged(&self, e: &Enc, seq: usize, pos: usize, dir: u32, slots: &[usize], bak_group: usize) {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged pool");
+        let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 });
+        let kind_stride = (24 * NKV * slot_stride) as u32;
         for (kind, swa) in [(0usize, true), (1usize, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
             let use_kv4 = !swa && self.kv4;
             let row = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let base_off = (bak_group * 2 + kind) as u32 * kind_stride;
             let mut a = KvBakPagedArgs { dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32, ..Default::default() };
             for &slot in slots {
                 if self.slot_kind[slot].0 != swa { continue; }
                 for _ in 0..2 {                                    // K and V
                     let n = a.n as usize;
                     a.slot[n] = self.slot_kind[slot].1 as u32;
-                    a.dst[n] = (((bak_group * 2 + kind) as u32 * 24 + n as u32)) * NKV as u32 * row;
+                    a.dst[n] = base_off + n as u32 * NKV as u32 * row;
                     a.n += 1;
                 }
             }
