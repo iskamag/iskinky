@@ -304,8 +304,9 @@ impl Engine {
         // Distinguish loop-KV modes with equal slot counts (e.g. `l02` vs `l12`, both 30+6) and
         // tag the Gaussian Lloyd-Max KV4 codebook so stale uniform-KV4 disk caches are rejected;
         // keep non-kv4 `PerLoop` bit-identical to pre-existing fingerprints.
-        if self.loop_kv != LoopKv::PerLoop {
-            base ^= (self.loop_kv as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let lkv_fp = self.loop_kv.fingerprint();
+        if lkv_fp != 0 {
+            base ^= lkv_fp;
         }
         if self.kv4 {
             base ^= 0x6C6C_6F79_6434_3032u64;

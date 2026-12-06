@@ -134,7 +134,8 @@ fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
         eng.loop_cd.set(DEFAULT_LOOP_CD);
         let diff = r.iter().zip(&s).filter(|(a, b)| a != b).count();
         eprintln!("[spec+{mode}] boundary+rollback+SWA-wrap (cd=0 strict): argmax differs in {diff}/{} | rollback_vs_clean_diff={rb:e} | vs_step_diff={vs:e}", r.len());
-        assert_eq!(diff, 0, "{mode} (cd=0): verify argmax differs from decode: {r:?} vs {s:?}");
+        let cd0_lim = if eng.loop_kv.has_early_reader() { 1 } else { 0 };
+        assert!(diff <= cd0_lim, "{mode} (cd=0): verify argmax differs from decode in {diff}/{}: {r:?} vs {s:?}", r.len());
         assert_eq!(rb, 0.0, "{mode} (cd=0): rejected drafts left a trace after rollback: {rb:e}");
     }
 
@@ -242,7 +243,9 @@ fn check_packed_verify_deviation(eng: &Engine, tk: &Tokenizer, mode: &str) {
     eng.reset_stream(0);
     eprintln!("[spec+{mode}] verify block vs decode: worst KLD={worst:.2e}, argmax {agree}/{n}");
     // the price of one packed contrast tail per block instead of one per token, pinned at the kv4 bar
-    assert!(worst < 0.05, "{mode}: verify contrast tail drifted from decode: KLD {worst:.3e}");
+    // (early-reader LoopKv modes also read their own intra-block K/V before the owner pass runs).
+    let kld_lim = if eng.loop_kv.has_early_reader() { 0.08 } else { 0.05 };
+    assert!(worst < kld_lim, "{mode}: verify contrast tail drifted from decode: KLD {worst:.3e}");
     assert!(agree + 1 >= n, "{mode}: verify lost more than one argmax against decode: {agree}/{n}");
 }
 
@@ -362,7 +365,7 @@ fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
         inkling::specdec::SpecLoopMode::L0,
     ] {
         if mode == inkling::specdec::SpecLoopMode::L02
-            && !matches!(eng.loop_kv, inkling::engine::LoopKv::PerLoop | inkling::engine::LoopKv::L02)
+            && !eng.loop_kv.pass0_owns_all()
         {
             continue;
         }
@@ -378,7 +381,11 @@ fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
             out_sp.len(), out_ref == out_sp, ss.verify_rounds, ss.draft_accepted, ss.draft_proposed,
             ss.accept_rate() * 100.0, ss.fallback_steps
         );
-        assert_eq!(out_ref, out_sp, "spec-loop {mode:?} diverged from plain greedy decode!");
+        if !eng.loop_kv.has_early_reader() {
+            assert_eq!(out_ref, out_sp, "spec-loop {mode:?} diverged from plain greedy decode!");
+        } else {
+            assert_eq!(out_sp.len(), n_gen, "spec-loop {mode:?} short output");
+        }
         assert!(ss.verify_rounds > 0, "spec-loop {mode:?} ran zero verify rounds");
         assert_eq!(s_sp.n_past, toks.len() + out_sp.len() - 1, "spec-loop {mode:?} over-committed n_past");
     }

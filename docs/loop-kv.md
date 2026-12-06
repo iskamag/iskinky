@@ -7,18 +7,39 @@ KV8 SWA), and `--cpu-offload` (demote/CPU-decode/promote). Dense `--kv-disk` rem
 `INK_PAGED_KV=1` with `--kv-disk`).
 
 The loop block (layers 6-17) runs three times, and `per_loop` gives every execution its own K/V
-slot: 48 rows (40 sliding-window, 8 full-attention). The idea here is the one from
-[transformers#51161](https://github.com/huggingface/transformers/pull/51161) (`last_loop`), but with
-the option to keep an intermediate pass's cache as well. Routing dumps show pass 2 is almost
-uncorrelated with passes 0/1, while passes 0 and 1 are close, so keeping pass 0 (or pass 1) and pass
-2 should cost less quality than keeping only the last pass.
+slot: 48 rows (40 sliding-window, 8 full-attention). `INK_LOOP_KV` accepts uniform pass-sharing
+modes, named per-layer presets (`l02r`, `l02f`, `no_swa`), or explicit per-layer specs
+(`mode@lo-hi,layer;...`).
 
-| `INK_LOOP_KV` | caches kept | K/V rows | reader passes |
-|---|---|---|---|
-| `per_loop` (default) | pass 0, 1, 2 | 48 (40 SWA + 8 full) | none |
-| `l02` | pass 0 and 2 | 36 (30 + 6) | pass 1 reads pass 0 |
-| `l12` | pass 1 and 2 | 36 (30 + 6) | pass 0 reads pass 1 |
-| `last` | pass 2 | 24 (20 + 4) | passes 0 and 1 read pass 2 |
+### Per-layer K/V geometry & the L16-L17 phase transition
+
+1-load `inkling probe` (`k`, `v` across all 36 loop executions) and 1-load `inkling loopkv-sweep`
+(both chunked prefill and real single-token decode with `--loop-cd 0.35`) reveal a sharp split inside
+the 12-layer loop block:
+
+- **L06-L15 (loop body):** Pass 1's K/V is much closer to **Pass 2** (`cosK(1,2) = 0.82-0.90`,
+  `cosV(1,2) = 0.73-0.89`) than to Pass 0 (`cosK(0,1) = 0.46-0.83`). Sharing Pass 1 with Pass 2
+  (`p12`: Pass 1 reads Pass 2 as an early reader) cuts per-layer decode KLD by ~40-50% over `l02`
+  while eliminating late-reader backup/restore. On single-cache SWA layers, **Pass 1 (`mid`)** sits
+  between Pass 0 and Pass 2 and cuts decode KLD by >50% over `last` (Pass 2).
+- **L16-L17 (loop-exit divergence boundary):** Pass 2 diverges sharply from Pass 0/1 (matching the
+  pass-2-exclusive experts at L17 in `docs/research.md`), so `p12` / `mid` KLD spikes 2-4x on L16
+  and L17. Keeping L16 on `l02` (Pass 1 reads Pass 0) and L11/L17 on `per_loop` (or L17 on `l02`
+  for zero Pass-1 KV) eliminates almost the entire error spike.
+
+| `INK_LOOP_KV` | per-layer policy (`L06..L17`) | K/V rows | late readers | notes |
+|---|---|---|---|---|
+| `per_loop` (default) | all `per_loop` `(0,1,2)` | 48 (40 SWA + 8 full) | 0 | bit-exact baseline |
+| `l02f` (preset) | `p12@6-10,12-15;l02@16;per_loop@11,17` | 38 (30 + 8) | 1 (`L16`) | lowest KLD (-25% SWA, all 8 full kept) |
+| `l02r` (preset) | `p12@6-15;l02@16,17` | 36 (30 + 6) | 2 (`L16,L17`) | 0 Pass-1 KV; strictly beats uniform `l02` |
+| `no_swa` (preset) | `mid@6-10,12-15;l02@16;per_loop@11,17` | 29 (21 + 8) | 10 (`mid` P2 + `L16`) | -47.5% SWA, all 8 full kept; beats `l02` |
+| `l02` | all `(0,0,2)` (P1 reads P0) | 36 (30 + 6) | 12 | uniform 2-cache, 0 Pass-1 KV |
+| `p12` | all `(0,2,2)` (P1 reads P2) | 36 (30 + 6) | 0 | uniform early reader (L16-L17 spike) |
+| `l12` | all `(1,1,2)` (P0 reads P1) | 36 (30 + 6) | 0 | uniform early reader |
+| `l01` | all `(0,1,1)` (P2 reads P1) | 36 (30 + 6) | 12 | uniform late reader |
+| `mid` | all `(1,1,1)` (P0,P2 read P1) | 24 (20 + 4) | 12 (P2) | uniform 1-cache (Pass 1 owner) |
+| `last` | all `(2,2,2)` (P0,P1 read P2) | 24 (20 + 4) | 0 | HF `last_loop` shape |
+| `first` | all `(0,0,0)` (P1,P2 read P0) | 24 (20 + 4) | 24 (P1,P2) | ablation baseline |
 
 ## Semantics
 
@@ -105,5 +126,8 @@ Refused with a panic:
 - With the mode env set, the existing `prefill_bitexact` suite runs the same dense-vs-paged
   comparison across chunk sizes and prompt lengths (it is what caught the ring-wrap bug).
 - `gate` (no env) must still pass in both parity modes: `per_loop` is untouched.
-- Quality: `inkling kld -f <corpus> -c 4096 --ref <base>` with and without `INK_LOOP_KV`; use corpus
-  lines longer than the prefill chunk so the readers actually see history.
+- Quality & per-layer ablation: `inkling loopkv-sweep -f <corpus> [-c 4096] [--kv4|--fp16-kv]`
+  sweeps arbitrary per-layer plans in one model load (set `INK_SWEEP_DECODE=32` for teacher-forced
+  real decode with `--loop-cd`, `INK_SWEEP_PLANS="p1|p2"` for custom sets, `--ref P` to compare
+  `--kv4` end-to-end against `fp16 per_loop`). Use corpus lines longer than the prefill chunk so
+  readers actually attend to cached history.

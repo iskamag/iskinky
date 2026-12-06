@@ -149,7 +149,7 @@ impl Engine {
     /// Single-token draft step skipping Loop 1 (`Prelude -> Loop 0 -> Loop 2 -> Tail`, no loopcd).
     /// Feeds Loop 0's `bank0` directly into Pass 2's KV/CS slots (`slot_of(2, ip)`).
     pub fn step_loop0_to_loop2_on(&self, seq: usize, pos: usize) -> u32 {
-        assert!(matches!(self.loop_kv, LoopKv::PerLoop | LoopKv::L02),
+        assert!(self.loop_kv.pass0_owns_all(),
                 "step_loop0_to_loop2_on needs pass 0 to own its rows (INK_LOOP_KV=l02 or per_loop)");
         assert!(self.paged_decode(), "step_loop0_to_loop2_on requires paged KV");
         let cb = self.gpu.cmd();
@@ -274,10 +274,7 @@ impl Engine {
             // INK_LOOP_KV: a reader that runs after its owner overwrites the owner's row at this
             // position. Keep that write (the reader needs its own diagonal), then put the owner's row
             // back so the history the next tokens read is the owner's (docs/loop-kv.md).
-            let owner_pass = self.loop_kv.owner(pass);
-            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
-                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
-            } else { Vec::new() };
+            let bak_slots = self.loop_kv_late_bak_slots(pass);
             if !bak_slots.is_empty() { self.loop_kv_row_bak(&cx.e, seq, pos, 0, &bak_slots, 0); }
             for ip in LOOP_START..LOOP_END {
                 cur = self.layer(cx, seq, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);

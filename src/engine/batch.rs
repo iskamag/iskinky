@@ -249,10 +249,7 @@ impl Engine {
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
             // INK_LOOP_KV `l02`: a reader that runs after its owner overwrites the owner's row; keep
             // one per-stream backup group and put the owner's rows back after the pass
-            let owner_pass = self.loop_kv.owner(pass);
-            let bak_slots: Vec<usize> = if !self.kv_writes[slot_of(pass, LOOP_START)] && owner_pass < pass {
-                (LOOP_START..LOOP_END).map(|ip| slot_of(owner_pass, ip)).collect()
-            } else { Vec::new() };
+            let bak_slots = self.loop_kv_late_bak_slots(pass);
             if !bak_slots.is_empty() {
                 for (b, &(seq, pos)) in items.iter().enumerate() { self.loop_kv_row_bak(&e, seq, pos, 0, &bak_slots, b); }
             }

@@ -389,7 +389,7 @@ fn loop_kv_kv4_prefill_packed_and_batched_decode() {
         assert!(st.success(), "{case} {mode} {role} failed");
     };
     run("kv4_exact", "per_loop", "ref");
-    for mode in ["l02", "l12", "last"] {
+    for mode in ["l02", "l02r", "l02f", "no_swa", "l12", "last"] {
         run("kv4_exact", mode, "cmp");
         run("kv4_packed", mode, "cmp");
     }

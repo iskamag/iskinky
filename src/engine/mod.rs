@@ -40,42 +40,208 @@ pub const DEFAULT_LOOP_CD: f32 = 0.35;
 /// does not grow with the pass count.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LoopKv {
-    /// one cache per pass (default; the baseline is bit-exact to the reference)
+    /// one cache per pass: (0, 1, 2)
     PerLoop,
-    /// keep pass 0's and pass 2's caches; pass 1 reads pass 0's
+    /// keep pass 0 and pass 2; pass 1 reads pass 0: (0, 0, 2) (late reader)
     L02,
-    /// keep pass 1's and pass 2's caches; pass 0 reads pass 1's
+    /// keep pass 0 and pass 2; pass 1 reads pass 2: (0, 2, 2) (early reader, zero backup/restore)
+    P12,
+    /// keep pass 1 and pass 2; pass 0 reads pass 1: (1, 1, 2) (early reader)
     L12,
-    /// keep only pass 2's cache; passes 0 and 1 read it (the HF `last_loop` shape)
+    /// keep pass 0 and pass 1; pass 2 reads pass 1: (0, 1, 1) (late reader)
+    L01,
+    /// keep only pass 0; passes 1 and 2 read pass 0: (0, 0, 0) (late readers)
+    First,
+    /// keep only pass 1; pass 0 (early) and pass 2 (late) read pass 1: (1, 1, 1)
+    Mid,
+    /// keep only pass 2; passes 0 and 1 read pass 2: (2, 2, 2) (HF `last_loop` shape)
     Last,
 }
 
+pub const N_LOOP_LAYERS: usize = LOOP_END - LOOP_START;
+
 impl LoopKv {
-    pub fn from_env() -> LoopKv {
-        match std::env::var("INK_LOOP_KV").unwrap_or_default().to_ascii_lowercase().as_str() {
-            "" | "per_loop" | "per-loop" | "off" => LoopKv::PerLoop,
-            "l02" | "loop0+loop2" => LoopKv::L02,
-            "l12" | "loop1+loop2" => LoopKv::L12,
-            "last" | "l2" | "loop2" => LoopKv::Last,
-            other => panic!("INK_LOOP_KV={other:?}: expected per_loop, l02, l12 or last"),
+    pub fn parse(s: &str) -> Option<LoopKv> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "per_loop" | "per-loop" | "off" | "p" | "012" => Some(LoopKv::PerLoop),
+            "l02" | "loop0+loop2" | "002" => Some(LoopKv::L02),
+            "p12" | "l02_p2" | "022" => Some(LoopKv::P12),
+            "l12" | "loop1+loop2" | "112" => Some(LoopKv::L12),
+            "l01" | "loop0+loop1" | "011" => Some(LoopKv::L01),
+            "first" | "l0" | "loop0" | "000" => Some(LoopKv::First),
+            "mid" | "l1" | "loop1" | "111" => Some(LoopKv::Mid),
+            "last" | "l2" | "loop2" | "222" => Some(LoopKv::Last),
+            _ => None,
         }
+    }
+    pub fn from_env() -> LoopKv {
+        let raw = std::env::var("INK_LOOP_KV").unwrap_or_default();
+        Self::parse(&raw).unwrap_or_else(|| panic!("INK_LOOP_KV={raw:?}: expected per_loop, l02, p12, l12, l01, first, mid or last"))
     }
     /// The pass whose K/V rows a group keeps. Passes outside the loop block own their rows.
     pub fn owner(self, pass: usize) -> usize {
         match self {
             LoopKv::PerLoop => pass,
             LoopKv::L02 if pass == 1 => 0,
+            LoopKv::P12 if pass == 1 => 2,
             LoopKv::L12 if pass == 0 => 1,
+            LoopKv::L01 if pass == 2 => 1,
+            LoopKv::First => 0,
+            LoopKv::Mid => 1,
             LoopKv::Last => 2,
             _ => pass,
         }
     }
     pub fn name(self) -> &'static str {
-        match self { LoopKv::PerLoop => "per_loop", LoopKv::L02 => "l02", LoopKv::L12 => "l12", LoopKv::Last => "last" }
+        match self {
+            LoopKv::PerLoop => "per_loop",
+            LoopKv::L02 => "l02",
+            LoopKv::P12 => "p12",
+            LoopKv::L12 => "l12",
+            LoopKv::L01 => "l01",
+            LoopKv::First => "first",
+            LoopKv::Mid => "mid",
+            LoopKv::Last => "last",
+        }
     }
-    /// A reader runs after its owner within a prefill chunk (`l02` only): the owner's chunk is already
+    /// An early reader runs before its owner within a prefill chunk or multi-token verify block
+    /// (`p12`, `l12`, `mid`, `last`), so intra-block positions attend to the reader's own K/V.
+    pub fn has_early_reader(self) -> bool { (0..N_PASS).any(|p| self.owner(p) > p) }
+    /// A reader runs after its owner within a prefill chunk: the owner's chunk is already
     /// in the dense sliding-window ring, which therefore needs one chunk of slack.
     pub fn has_late_reader(self) -> bool { (1..N_PASS).any(|p| self.owner(p) < p) }
+}
+
+/// Per-layer loop K/V sharing policy across the 12 loop physical layers (`LOOP_START..LOOP_END`).
+/// Supports uniform modes (`per_loop`, `l02`, `p12`, `l12`, `l01`, `first`, `mid`, `last`),
+/// named mixed presets (`l02r`, `l02f`, `no_swa`), and explicit semicolon-separated clauses
+/// such as `last;per_loop@11,17` or `p12@6-16;l02@17`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LoopKvPlan(pub [LoopKv; N_LOOP_LAYERS]);
+
+impl LoopKvPlan {
+    pub const fn uniform(mode: LoopKv) -> Self { Self([mode; N_LOOP_LAYERS]) }
+    /// `l02r` preset: 36 rows (30 SWA + 6 full, zero Pass-1 KV). Pass 1 reads Pass 2 on L06..L15
+    /// (`cosK(1,2) = 0.82-0.90`) and Pass 0 on the L16-L17 loop-exit divergence boundary.
+    pub const fn preset_l02r() -> Self {
+        let mut p = [LoopKv::P12; N_LOOP_LAYERS];
+        p[16 - LOOP_START] = LoopKv::L02;
+        p[17 - LOOP_START] = LoopKv::L02;
+        Self(p)
+    }
+    /// `l02f` preset: 38 rows (30 SWA + 8 full, 1 late reader at L16). Keeps full-attention loop
+    /// layers (L11, L17) `per_loop`, shares L06..L10 & L12..L15 via `p12`, and L16 via `l02`.
+    pub const fn preset_l02f() -> Self {
+        let mut p = [LoopKv::P12; N_LOOP_LAYERS];
+        p[11 - LOOP_START] = LoopKv::PerLoop;
+        p[16 - LOOP_START] = LoopKv::L02;
+        p[17 - LOOP_START] = LoopKv::PerLoop;
+        Self(p)
+    }
+    /// `no_swa` preset: 29 rows (21 SWA + 8 full, -47.5% SWA). Collapses loop SWA L06..L10 &
+    /// L12..L15 to `mid` (Pass 1 owns the single SWA cache), keeps L16 on `l02`, and keeps
+    /// full-attention loop layers (L11, L17) `per_loop`.
+    pub const fn preset_no_swa() -> Self {
+        let mut p = [LoopKv::Mid; N_LOOP_LAYERS];
+        p[11 - LOOP_START] = LoopKv::PerLoop;
+        p[16 - LOOP_START] = LoopKv::L02;
+        p[17 - LOOP_START] = LoopKv::PerLoop;
+        Self(p)
+    }
+    fn parse_preset(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "l02r" => Some(Self::preset_l02r()),
+            "l02f" => Some(Self::preset_l02f()),
+            "no_swa" | "no-swa" | "noswa" => Some(Self::preset_no_swa()),
+            _ => None,
+        }
+    }
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let s = spec.trim();
+        if s.is_empty() { return Ok(Self::uniform(LoopKv::PerLoop)); }
+        if let Some(p) = Self::parse_preset(s) { return Ok(p); }
+        if let Some(m) = LoopKv::parse(s) { return Ok(Self::uniform(m)); }
+        let mut plan = [LoopKv::PerLoop; N_LOOP_LAYERS];
+        for clause in s.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+            if let Some((mode_s, layers_s)) = clause.split_once('@') {
+                let m = LoopKv::parse(mode_s).ok_or_else(|| format!("unknown LoopKv mode {mode_s:?} in {spec:?}"))?;
+                for tok in layers_s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if let Some((a, b)) = tok.split_once('-') {
+                        let lo: usize = a.parse().map_err(|_| format!("bad layer {a:?} in {spec:?}"))?;
+                        let hi: usize = b.parse().map_err(|_| format!("bad layer {b:?} in {spec:?}"))?;
+                        if lo < LOOP_START || hi >= LOOP_END || lo > hi {
+                            return Err(format!("layer range {lo}-{hi} outside loop block {LOOP_START}..{LOOP_END}"));
+                        }
+                        for ip in lo..=hi { plan[ip - LOOP_START] = m; }
+                    } else {
+                        let ip: usize = tok.parse().map_err(|_| format!("bad layer {tok:?} in {spec:?}"))?;
+                        if !(LOOP_START..LOOP_END).contains(&ip) {
+                            return Err(format!("layer {ip} outside loop block {LOOP_START}..{LOOP_END}"));
+                        }
+                        plan[ip - LOOP_START] = m;
+                    }
+                }
+            } else if let Some(p) = Self::parse_preset(clause) {
+                plan = p.0;
+            } else {
+                let m = LoopKv::parse(clause).ok_or_else(|| format!("unknown LoopKv clause {clause:?} in {spec:?}"))?;
+                plan = [m; N_LOOP_LAYERS];
+            }
+        }
+        Ok(Self(plan))
+    }
+    pub fn from_env() -> Self {
+        let raw = std::env::var("INK_LOOP_KV").unwrap_or_default();
+        Self::parse(&raw).unwrap_or_else(|e| panic!("INK_LOOP_KV={raw:?}: {e}"))
+    }
+    #[inline]
+    pub fn layer_mode(self, ip: usize) -> LoopKv {
+        if (LOOP_START..LOOP_END).contains(&ip) { self.0[ip - LOOP_START] } else { LoopKv::PerLoop }
+    }
+    #[inline]
+    pub fn owner(self, pass: usize, ip: usize) -> usize { self.layer_mode(ip).owner(pass) }
+    #[inline]
+    pub fn is_per_loop(self) -> bool { self.0.iter().all(|&m| m == LoopKv::PerLoop) }
+    #[inline]
+    pub fn uniform_mode(self) -> Option<LoopKv> {
+        let m0 = self.0[0];
+        self.0.iter().all(|&m| m == m0).then_some(m0)
+    }
+    #[inline]
+    pub fn has_early_reader(self) -> bool { self.0.iter().any(|m| m.has_early_reader()) }
+    #[inline]
+    pub fn has_late_reader(self) -> bool { self.0.iter().any(|m| m.has_late_reader()) }
+    #[inline]
+    pub fn pass0_owns_all(self) -> bool {
+        self.0.iter().all(|&m| matches!(m, LoopKv::PerLoop | LoopKv::L02 | LoopKv::P12 | LoopKv::L01 | LoopKv::First))
+    }
+    pub fn describe(self) -> String {
+        if let Some(m) = self.uniform_mode() { return m.name().to_string(); }
+        if self == Self::preset_l02r() { return "l02r".into(); }
+        if self == Self::preset_l02f() { return "l02f".into(); }
+        if self == Self::preset_no_swa() { return "no_swa".into(); }
+        let mut parts = Vec::new();
+        for m in [LoopKv::L02, LoopKv::P12, LoopKv::L12, LoopKv::L01, LoopKv::First, LoopKv::Mid, LoopKv::Last] {
+            let ls: Vec<String> = (LOOP_START..LOOP_END)
+                .filter(|&ip| self.0[ip - LOOP_START] == m)
+                .map(|ip| ip.to_string())
+                .collect();
+            if !ls.is_empty() { parts.push(format!("{}@{}", m.name(), ls.join(","))); }
+        }
+        if parts.is_empty() { "per_loop".into() } else { parts.join(";") }
+    }
+    pub fn fingerprint(self) -> u64 {
+        if self.is_per_loop() { return 0; }
+        if let Some(m) = self.uniform_mode() {
+            return (m as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        }
+        let mut h = 0x94D0_49BB_1331_11EBu64;
+        for (i, &m) in self.0.iter().enumerate() {
+            h ^= ((m as u64 + 1) << ((i & 7) * 8)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = h.rotate_left(13);
+        }
+        h
+    }
 }
 
 /// Tile list a gate+up consumer reads: k_moe_gemm_q10 takes 64 assignments of one expert per tile, the
@@ -1144,8 +1310,10 @@ pub struct Engine {
     pub kv_swa: std::cell::RefCell<Buf>, pub kv_full: std::cell::RefCell<Buf>, pub swa_cap: std::cell::Cell<usize>, pub full_cap: std::cell::Cell<usize>,
     /// per slot: (is sliding-window, index among the slots of its kind)
     pub slot_kind: Vec<(bool, usize)>,
-    /// `INK_LOOP_KV`: which loop passes keep their own K/V rows (docs/loop-kv.md)
-    pub loop_kv: LoopKv,
+    /// initial `per_loop` slot mapping (when loaded as `per_loop`, lets `set_loop_kv_probe` sweep plans in 1 load)
+    base_slot_kind: Vec<(bool, usize)>,
+    /// `INK_LOOP_KV`: per-layer loop K/V sharing policy (docs/loop-kv.md)
+    pub loop_kv: LoopKvPlan,
     /// per execution slot: true when this pass owns the K/V rows it addresses (false = reader)
     pub kv_writes: Vec<bool>,
     /// distinct K/V rows of each kind (the buffers and page pools are sized by these)
@@ -1293,14 +1461,14 @@ pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
 /// whether the slot owns its rows, and the number of distinct rows of each kind. Reader slots alias
 /// their group owner's `(kind, index)`, so `kv_slot`, `paged_geometry` and the page pools see one
 /// row, while `cs_off` and the `.qualia`/probe slot ids keep one per execution.
-pub(crate) fn kv_slot_layout(swa_phys: &[bool], mode: LoopKv) -> (Vec<(bool, usize)>, Vec<bool>, usize, usize) {
+pub fn kv_slot_layout(swa_phys: &[bool], plan: LoopKvPlan) -> (Vec<(bool, usize)>, Vec<bool>, usize, usize) {
     let pass_ip = |s: usize| if s < N_PHYS { (0usize, s) } else {
         let k = s - N_PHYS;
         (1 + k / (LOOP_END - LOOP_START), LOOP_START + k % (LOOP_END - LOOP_START))
     };
     let owner_slot = |s: usize| {
         let (pass, ip) = pass_ip(s);
-        let owner = if (LOOP_START..LOOP_END).contains(&ip) { mode.owner(pass) } else { pass };
+        let owner = if (LOOP_START..LOOP_END).contains(&ip) { plan.owner(pass, ip) } else { pass };
         slot_of(owner, ip)
     };
     let mut kind = vec![(false, 0usize); N_SLOT];
@@ -1547,16 +1715,17 @@ impl Engine {
         let act = gpu.buffer(ar.total as usize * 4);
         // K/V cache layout: per row [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full rows in separate
         // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
-        let loop_kv = LoopKv::from_env();
+        let loop_kv = LoopKvPlan::from_env();
         let swa_phys: Vec<bool> = layers.iter().map(|l| l.swa).collect();
         let (slot_kind, kv_writes, n_swa, n_full) = kv_slot_layout(&swa_phys, loop_kv);
+        let base_slot_kind = slot_kind.clone();
         // a reader that runs after its owner: the owner's chunk is already in the ring when the reader
         // copies the window, so keep one chunk of slack in the dense sliding-window ring
         let late_reader = loop_kv.has_late_reader();
         let swa_ring = EXT + if late_reader && !paged_mode { chunk } else { 0 };
-        if loop_kv != LoopKv::PerLoop {
+        if !loop_kv.is_per_loop() {
             eprintln!("[inkling] INK_LOOP_KV={}: {} K/V rows ({n_swa} SWA + {n_full} full) instead of {N_SLOT}; SWA ring {}",
-                      loop_kv.name(), n_swa + n_full, swa_ring);
+                      loop_kv.describe(), n_swa + n_full, swa_ring);
         }
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
         // paged mode has no dense rings: the page pool is the K/V cache and these are placeholders
@@ -1612,8 +1781,8 @@ impl Engine {
             crate::pgdisk::open_temp_uncached(&path).expect("create the K/V file")
         };
         let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(loop_kv == LoopKv::PerLoop || paged_mode || !disk,
-                "--kv-disk (dense) assumes a one-window SWA ring; run INK_PAGED_KV=1 with INK_LOOP_KV={}", loop_kv.name());
+        assert!(loop_kv.is_per_loop() || paged_mode || !disk,
+                "--kv-disk (dense) assumes a one-window SWA ring; run INK_PAGED_KV=1 with INK_LOOP_KV={}", loop_kv.describe());
         let tier = if disk && !paged_mode {
             let file = kv_file();
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
@@ -1683,7 +1852,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, whost, cpu_moe: std::cell::RefCell::new(cpu_moe), xg: Default::default(), xq: Default::default(), pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, base_slot_kind,
             loop_kv, kv_writes, kv_n_swa: n_swa, kv_n_full: n_full, tier,
             qualia_biases: RefCell::new(None), qualia_gates: RefCell::new(None), qualia_lowranks: RefCell::new(None), qualia_logits: RefCell::new(None),
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
@@ -1823,6 +1992,42 @@ impl Engine {
         }
         eng.warm();
         eng
+    }
+
+    /// Rebind loop K/V aliasing in-place on a `per_loop`-loaded engine (zero reload, zero buffer resize).
+    /// Allows 1-load causal sweeps across arbitrary per-layer `LoopKvPlan` configs; callers must `reset()`
+    /// before evaluating the new plan.
+    pub fn set_loop_kv_probe(&mut self, plan: LoopKvPlan) {
+        assert_eq!(self.kv_n_swa + self.kv_n_full, N_SLOT,
+                   "set_loop_kv_probe requires an engine loaded with per_loop (all {N_SLOT} KV slots)");
+        assert!(self.paged_mode || !plan.has_late_reader() || self.swa_ring >= EXT + self.chunk,
+                "set_loop_kv_probe with a late reader requires paged mode or dense swa_ring >= EXT + chunk");
+        let pass_ip = |s: usize| if s < N_PHYS { (0usize, s) } else {
+            let k = s - N_PHYS;
+            (1 + k / (LOOP_END - LOOP_START), LOOP_START + k % (LOOP_END - LOOP_START))
+        };
+        for s in 0..N_SLOT {
+            let (pass, ip) = pass_ip(s);
+            let owner = if (LOOP_START..LOOP_END).contains(&ip) { plan.owner(pass, ip) } else { pass };
+            let os = slot_of(owner, ip);
+            self.slot_kind[s] = self.base_slot_kind[os];
+            self.kv_writes[s] = os == s;
+        }
+        self.loop_kv = plan;
+    }
+
+    /// Owner slots in `LOOP_START..LOOP_END` whose row at `pos` would be overwritten by a late reader
+    /// running during `pass` (i.e. `!kv_writes[slot]` and `owner(pass, ip) < pass`).
+    pub(super) fn loop_kv_late_bak_slots(&self, pass: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        for ip in LOOP_START..LOOP_END {
+            let s = slot_of(pass, ip);
+            let owner_pass = self.loop_kv.owner(pass, ip);
+            if !self.kv_writes[s] && owner_pass < pass {
+                out.push(slot_of(owner_pass, ip));
+            }
+        }
+        out
     }
 
     /// (k_base, v_base, cap) of a slot's K/V inside its buffer (offsets in cache elements: fp16, or bytes with --kv8)
@@ -2109,7 +2314,7 @@ mod tests {
     fn kv_slot_layouts_share_rows_without_sharing_state() {
         // the real model's full-attention physical layers
         let swa: Vec<bool> = (0..N_PHYS).map(|p| !matches!(p, 5 | 11 | 17 | 23)).collect();
-        let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, LoopKv::PerLoop);
+        let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, LoopKvPlan::uniform(LoopKv::PerLoop));
         assert_eq!((n_swa, n_full), (40, 8));
         assert!(writes.iter().all(|&w| w));
         // per_loop keeps one row per execution slot
@@ -2118,19 +2323,24 @@ mod tests {
 
         let cases = [
             (LoopKv::L02, 30usize, 6usize, &[1usize][..]),
+            (LoopKv::P12, 30, 6, &[1][..]),
             (LoopKv::L12, 30, 6, &[0][..]),
+            (LoopKv::L01, 30, 6, &[2][..]),
+            (LoopKv::First, 20, 4, &[1, 2][..]),
+            (LoopKv::Mid, 20, 4, &[0, 2][..]),
             (LoopKv::Last, 20, 4, &[0, 1][..]),
         ];
         for (mode, want_swa, want_full, readers) in cases {
-            let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, mode);
+            let plan = LoopKvPlan::uniform(mode);
+            let (kind, writes, n_swa, n_full) = kv_slot_layout(&swa, plan);
             assert_eq!((n_swa, n_full), (want_swa, want_full), "{}", mode.name());
-            assert_eq!(mode.has_late_reader(), mode == LoopKv::L02);
+            assert_eq!(plan.has_late_reader(), matches!(mode, LoopKv::L02 | LoopKv::L01 | LoopKv::First | LoopKv::Mid));
             for pass in 0..N_PASS {
                 for ip in LOOP_START..LOOP_END {
                     let slot = slot_of(pass, ip);
-                    let owner = slot_of(mode.owner(pass), ip);
+                    let owner = slot_of(plan.owner(pass, ip), ip);
                     assert_eq!(kind[slot], kind[owner], "{} pass {pass} layer {ip}", mode.name());
-                    assert_eq!(writes[slot], pass == mode.owner(pass), "{} pass {pass} layer {ip}", mode.name());
+                    assert_eq!(writes[slot], pass == plan.owner(pass, ip), "{} pass {pass} layer {ip}", mode.name());
                     if readers.contains(&pass) { assert!(!writes[slot]); }
                 }
             }
@@ -2140,6 +2350,31 @@ mod tests {
             let owner_rows: usize = (0..N_SLOT).filter(|&s| writes[s]).count();
             assert_eq!(owner_rows, want_swa + want_full);
         }
+
+        // Named presets: l02r (30+6), l02f (30+8), no_swa (21+8)
+        for (name, want_swa, want_full, p0_owns) in [
+            ("l02r", 30usize, 6usize, true),
+            ("l02f", 30, 8, true),
+            ("no_swa", 21, 8, false),
+        ] {
+            let p = LoopKvPlan::parse(name).unwrap();
+            assert_eq!(p.describe(), name);
+            assert_eq!(p.pass0_owns_all(), p0_owns, "{name}");
+            let (_k, w, ns, nf) = kv_slot_layout(&swa, p);
+            assert_eq!((ns, nf), (want_swa, want_full), "{name}");
+            assert_eq!(w.iter().filter(|&&x| x).count(), want_swa + want_full, "{name}");
+        }
+
+        // Mixed per-layer plan: `last` on SWA 6-10, `l02` on 12-16, `per_loop` on full 11 & 17
+        let mixed = LoopKvPlan::parse("last@6-10;l02@12-16;per_loop@11,17").unwrap();
+        assert!(mixed.has_late_reader());
+        assert!(!mixed.pass0_owns_all());
+        assert!(!mixed.is_per_loop());
+        let (_k, w, n_swa, n_full) = kv_slot_layout(&swa, mixed);
+        // SWA: 5 prelude + 5 tail + 5*1 (6..10 last) + 5*2 (12..16 l02) = 25; full: 1+1+2*3 = 8
+        assert_eq!((n_swa, n_full), (25, 8));
+        assert_eq!(w.iter().filter(|&&x| x).count(), 33);
+        assert_eq!(LoopKvPlan::parse("l02;per_loop@11,17").unwrap().pass0_owns_all(), true);
     }
 
     #[test]

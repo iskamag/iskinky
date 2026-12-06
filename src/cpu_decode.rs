@@ -23,7 +23,7 @@ use crate::cpu_moe::{
     sigm, situ_8_avx2, tanh_f32_avx2, DnTy, GuTy,
 };
 use crate::engine::{
-    slot_of, Engine, LoopKv, LoopW, BLOCK, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH,
+    slot_of, Engine, LoopKvPlan, LoopW, BLOCK, E, EXT, FF, HD, LOOP_END, LOOP_START, NCH, NEXP, NH,
     NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::gguf::{T_Q4_K, T_Q8_0};
@@ -124,7 +124,7 @@ pub struct CpuModel {
     loops: Vec<LoopW>,
     slot_kind: Vec<(bool, usize)>,
     kv_writes: Vec<bool>,
-    pub loop_kv: LoopKv,
+    pub loop_kv: LoopKvPlan,
     pub n_swa: usize,
     pub n_full: usize,
     pub n_vocab: usize,
@@ -519,7 +519,7 @@ pub struct CpuStreamState {
     pub swa_min_kpos: usize,
     pub next_tok: u32,
     pub in_think: bool,
-    pub loop_kv: LoopKv,
+    pub loop_kv: LoopKvPlan,
     pub kv8: bool,
     pub kv4: bool,
     pub n_swa: usize,

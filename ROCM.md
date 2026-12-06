@@ -104,8 +104,9 @@ CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic
 in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, with `--kv-disk` for the paged disk
-tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_LOOP_KV` (`per_loop`/`l02`/`l12`/`last` loop-pass K/V sharing,
-composes with fp16, `--kv8`, `--kv4`, and `--cpu-offload`, see [docs/loop-kv.md](docs/loop-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_LOOP_KV` (per-layer loop-pass K/V sharing:
+`per_loop`, `l02f`, `l02r`, `no_swa`, `l02`/`p12`/`l12`/`mid`/`last`, or per-layer specs; composes
+with fp16, `--kv8`, `--kv4`, and `--cpu-offload`, see [docs/loop-kv.md](docs/loop-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_VSPLITS` (single-span verify attention split count, default `16`), `INK_SPECPROBE_T` (CSV verify widths for `specprobe`),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`

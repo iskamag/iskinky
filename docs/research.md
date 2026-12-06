@@ -21,12 +21,14 @@ dead ends): [mi-ledger.md](mi-ledger.md) and `tools/mi/README.md`.
 - Per sequence state: 48 K/V slots (40 sliding-window slots capped at 1024 tokens, 8 full-attention
   slots) plus a 3-row short-conv seam (`NCH` channels). The loop controllers are token-local and
   carry no persistent state.
-- **Loop K/V sharing (`INK_LOOP_KV`, docs/loop-kv.md):** the loop block can keep two K/V caches
-  (`l02`: pass 0+2; `l12`: pass 1+2) or one (`last`: pass 2) instead of one per pass. A reader pass
-  uses its own K/V for the current prefill chunk and the owner's rows for older positions (the
-  `last_loop` shape from transformers#51161), so it is chunk-dependent by design. `l02` is the only
-  mode whose reader runs after its owner and needs one chunk of dense SWA ring slack; paged mode
-  needs none. Not implemented for `--kv4`, dense `--kv-disk`, or CPU demotion.
+- **Loop K/V sharing (`INK_LOOP_KV`, docs/loop-kv.md):** per-layer loop K/V sharing across the 12
+  loop layers (`L06..L17`) supporting uniform modes (`l02`, `p12`, `l12`, `l01`, `mid`, `last`,
+  `first`), named presets (`l02f`: 38 rows, `l02r`: 36 rows, `no_swa`: 29 rows), and explicit
+  per-layer specs. K/V probes (`inkling probe`) and 1-load causal sweeps (`inkling loopkv-sweep`)
+  show Pass 1 is much closer to Pass 2 across `L06..L15` (`cosK(1,2) = 0.82-0.90`), while `L16..L17`
+  is the sharp Pass-2 divergence boundary (matching the pass-2-exclusive experts below). Composes
+  with fp16, `--kv8`, `--kv4`, `--sparse-topk`, speculative verify, and `--cpu-offload`; only dense
+  `--kv-disk` remains refused (use paged `--kv-disk`).
 - K/V is 4 KiB per token per slot in fp16, i.e. 192 KiB per token across the 48 slots. The conv
   seam is 3.66 MiB per stream.
 - IQ4_XS expert bytes: 4.11 MiB per expert per loop layer (gate+up 2.69 MiB IQ4_XS, down 1.42 MiB
