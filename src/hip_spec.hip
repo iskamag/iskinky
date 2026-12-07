@@ -771,10 +771,15 @@ __device__ __forceinline__ void k_attn_verify_gqa_impl(
             if (IS_KIVI) {
                 if (p >= kivi_tail_pos0) {
                     const uint trow = p - kivi_tail_pos0;
-                    const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 0u, g, trow);
-                    const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 1u, g, trow);
-                    ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
-                    vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                    if (trow < KIVI_TAIL_ROWS) {
+                        const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 0u, g, trow);
+                        const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, kivi_seq, va.slot, 1u, g, trow);
+                        ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
+                        vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                    } else {
+                        ks[kr][kl] = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+                        vs[kr][kl] = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
                 } else {
                     const uint pid = (pi < npg) ? (uint) pgs[pi] : ptab[pg_index(page, va.pt_wrap)];
                     const uchar * kh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 0u, g, kivi_bits);
@@ -1227,10 +1232,15 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
                 const uint kivi_tail_pos0 = va.pos0[sp_i] & ~31u;
                 if (p_abs >= kivi_tail_pos0) {
                     const uint trow = p_abs - kivi_tail_pos0;
-                    const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 0u, g, trow);
-                    const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 1u, g, trow);
-                    ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
-                    vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                    if (trow < KIVI_TAIL_ROWS) {
+                        const signed char * krow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 0u, g, trow);
+                        const signed char * vrow = kivi_tail_row_cptr(KV4, kivi_nslots, va.n_pages, kivi_bits, va.seq[sp_i], va.slot, 1u, g, trow);
+                        ks[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) krow)[kl])) * kivi_kv8_vscale(krow);
+                        vs[kr][kl] = mk_v4f(mk_v4c(((const p_c4 *) vrow)[kl])) * kivi_kv8_vscale(vrow);
+                    } else {
+                        ks[kr][kl] = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+                        vs[kr][kl] = mk_v4f(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
                 } else {
                     const uint pid = (pi < npg) ? (uint) pgs[pi] : ptab[pg_index(lp, va.pt_wrap)];
                     const uchar * kh = kivi_half_cptr(KV4, va.n_pages, pid, va.slot, 0u, g, kivi_bits);

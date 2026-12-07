@@ -1,14 +1,17 @@
 # Multi-stream serving -- Phase 3 design
 
-Status: Phases 3a–3d merged (`src/serve/`, `src/ikv.rs`, `src/hip_serve.hip`, `B=1..=8` plain batched decode via
-`MVB_MAX_NT=8`, `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail + ROI-gated multi-stream Priority DualSAM/DSpark
-speculation, `ChunkCache` with two-tier GPU↔Host-RAM LRU spilling/promotion, multi-turn decode-end caching,
-cross-user arbitrary-offset NoPE chunk & `.ikv` v2 cartridge stitching with optional trailing SWA + 3-tap conv seam
-for zero-replay paste of sub-1024 and >1024-token files, packed prefill including packed WHT-KV4 via `src/hip_kv4.hip`
-and opt-in `--prefill-fast` / `--swa-replay`, GPU argmax/top-k/top-p sampling, OpenAI `/v1/models` +
-`/v1/chat/completions` with Inkling-2-Mini GGUF `tools`/`tool_calls`/`reasoning_content` SSE + `/v1/ikv/{mount,pack}`,
-auto single-stream `--spec-lookup`, and `--cpu-offload` dynamic CPU↔GPU demotion/promotion). Builds on
-[paged-kv.md](paged-kv.md).
+Status: Phases 3a–3d + Gigainference wide serving merged (`src/serve/`, `src/wstream.rs`, `src/ikv.rs`, `src/hip_serve.hip`,
+`MAX_BATCH=64` supporting `B=1..=15` compact `BatchDec` GEMV decode, `B=16..=64` unified tiled-GEMM gigadecode via
+`encode_prefill_packed_ex` with `k_gemm_qx`/`k_gemm_f16_sm16`/`k_moe_gemm_q9/q10`/`k_moe_down_q`/`cd_batched`,
+Sarathi unified mixed prefill+decode `step_unified`, async SDMA outer-layer MoE weight streaming `WeightStream`,
+`T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail for `B <= 4` and wide tiled-GEMM multi-stream DualSAM/DSpark speculation
+`SPEC_MAX_VERIFY_WIDE=160` for `B=5..=64`, `ChunkCache` with three-tier GPU↔Host-RAM↔Disk spilling/promotion,
+multi-turn decode-end caching, cross-user arbitrary-offset NoPE chunk & `.ikv` v2 cartridge stitching with optional
+trailing SWA + 3-tap conv seam, packed WHT-KV4/KIVI64/KIVI72 prefill and `--kv-host` VRAM hot-page cache,
+opt-in `--prefill-fast` / `--swa-replay`, GPU argmax/top-k/top-p sampling, OpenAI `/v1/models` +
+`/v1/chat/completions` with Inkling-2-Mini GGUF `tools`/`tool_calls`/`reasoning_content` SSE + `/v1/ikv/{mount,pack}`
++ `/v1/kv/{publish,serve,forget}` + `/v1/tokenize`/`/v1/detokenize`, `tools/swarmevolve_bench.py`, and `--cpu-offload`
+dynamic CPU↔GPU demotion/promotion). Builds on [paged-kv.md](paged-kv.md).
 
 ## Goal
 

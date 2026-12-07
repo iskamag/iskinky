@@ -42,7 +42,7 @@ pub fn dspark_vram_reserve(max_ctx: usize, streams: usize) -> usize {
 pub fn dspark_vram_reserve_ex(max_ctx: usize, streams: usize, kv_host: bool) -> usize {
     let s = streams.clamp(1, crate::engine::MAX_BATCH);
     let full_vram = if kv_host { 0 } else { max_ctx.min(32768) * DS_KV_TOK_STRIDE };
-    let wide_extra = if s > 8 { 192 << 20 } else { 0 };
+    let wide_extra = if s > 8 { 96 << 20 } else { 0 };
     (478 << 20)
         + full_vram
         + s.saturating_sub(1) * 2 * DS_SWA_RING * DS_KV_TOK_STRIDE

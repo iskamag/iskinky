@@ -2466,7 +2466,20 @@ impl Engine {
                 // + page tables + reserve from `free` after weights are resident.
                 let full_tbl = max_ctx.div_ceil(crate::paged::KV_BLK);
                 let tbl_bytes = crate::paged::table_bytes(swa_tbl * streams, full_tbl * streams);
-                let ba_bytes = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, kvb0).end as usize * 4;
+                let ba_ref = BArena::new(eng.ar.total, chunk.div_ceil(64) * 64, kvb0);
+                let wide_hist_cap = if streams > crate::specdec::SPEC_MAX_VERIFY / 2 {
+                    (streams * 5).min(crate::specdec::SPEC_MAX_VERIFY_WIDE).min(chunk)
+                } else {
+                    crate::specdec::SPEC_MAX_VERIFY
+                };
+                let wide_logits_bytes = if wide_hist_cap > crate::specdec::SPEC_MAX_VERIFY {
+                    let row_stride = (eng.ar.vocab_pad as usize).div_ceil(64) * 64 + 512;
+                    let fout_floats = (wide_hist_cap * E).div_ceil(64) * 64;
+                    (ba_ref.phase_base as usize + fout_floats + wide_hist_cap * row_stride) * 4
+                } else {
+                    0
+                };
+                let ba_bytes = (ba_ref.end as usize * 4).max(wide_logits_bytes);
                 let bdec_slots = if streams <= MVB_MAX_NT {
                     streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2
                 } else {
@@ -2475,10 +2488,10 @@ impl Engine {
                 let bdec_stride = eng.ar.batch_stride as usize;
                 let bdec_logits = streams.min(32) * ((eng.ar.vocab_pad as usize + 512 + 2 * E).div_ceil(64) * 64);
                 let bdec_bytes = (bdec_stride * bdec_slots + bdec_slots * TOPK * (4 + E) + bdec_logits + 131072) * 4;
-                // Reserve lazy SpecScratch headroom (per-stream cs_pre + hist + cs_l0) so first
-                // --spec-loop / multi-stream verify round never OOMs an auto-sized page pool.
+                // Reserve lazy SpecScratch headroom (per-stream cs_pre + wide hist + cs_l0) so first
+                // --spec-loop / wide multi-stream verify round never OOMs an auto-sized page pool.
                 let spec_scratch_bytes = (streams * N_SLOT * NCH * 3
-                    + N_SLOT * NCH * crate::specdec::SPEC_MAX_VERIFY
+                    + N_SLOT * NCH * wide_hist_cap
                     + LOOP_END * NCH * 3 * crate::specdec::SPEC_MAX_VERIFY) * 4;
                 let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
                 let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
@@ -2538,8 +2551,10 @@ impl Engine {
                         // inflating unused SWA pages; this drastically lifts long-context hot-cache
                         // hit rates at B=32..64!
                         let p2l_bytes = n_full * n_full_p * 2;
-                        let swa_slack_bytes = chunk.div_ceil(crate::paged::KV_BLK) * n_swa * swa_pb;
-                        let max_hot_vram = spare_after_sum.saturating_sub(p2l_bytes);
+                        // Keep at least `max(chunk/32, streams*2)` SWA slack pages beyond `swa_min` so
+                        // all `B` concurrent prefilling requests admit simultaneously without SWA 503s.
+                        let swa_slack_bytes = chunk.div_ceil(crate::paged::KV_BLK).max(streams * 2) * n_swa * swa_pb;
+                        let max_hot_vram = spare_after_sum.saturating_sub(p2l_bytes + swa_slack_bytes);
                         let line_bytes = n_full * full_pb + n_full * 8;
                         let hot_cap_hi = match hot_cache_ovr {
                             Some(n) => n.min(65534),

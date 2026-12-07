@@ -124,6 +124,10 @@ fn routes_are_typed_and_prefix_paths_are_parsed_once() {
     assert!(matches!(Route::parse("GET", "/kv/no"), Route::NotFound));
     assert!(matches!(Route::parse("POST", "/v1/kv/publish"), Route::Post(Post::KvPublish)));
     assert!(matches!(Route::parse("POST", "/v1/kv/forget"), Route::Post(Post::KvForget)));
+    assert!(matches!(Route::parse("POST", "/v1/tokenize"), Route::Post(Post::Tokenize)));
+    assert!(matches!(Route::parse("POST", "/tokenize"), Route::Post(Post::Tokenize)));
+    assert!(matches!(Route::parse("POST", "/v1/detokenize"), Route::Post(Post::Detokenize)));
+    assert!(matches!(Route::parse("POST", "/detokenize"), Route::Post(Post::Detokenize)));
     assert!(matches!(Route::parse("POST", "/v1/chat/completions"), Route::Post(Post::ChatCompletions)));
     assert!(matches!(Route::parse("POST", "/generate"), Route::Post(Post::TextGenerate)));
     assert!(matches!(Route::parse("POST", "/v1/completions"), Route::Post(Post::TextGenerate)));

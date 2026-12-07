@@ -1,6 +1,13 @@
 # Speculative decoding plan
 
-Status: phase 1 (`inkling specprobe`), phase 2 (lossless prompt/n-gram lookup `--spec-lookup`), phase 4 (lossless deterministic rejection sampling), phase 5 (paged batched-decode verification via `Engine::verify_batch_on` + exact 48-slot CS rollback via `k_spec_cs_restore` with deferred SWA page retirement), and `PagedBatchEngine` single-stream integration (`batch-paged`/`serve-paged`, auto-falling back to batched decode at `B >= 2`) merged. Hidden-state-reusing early-pass LoopSpec remains future work.
+Status: phase 1 (`inkling specprobe`), phase 2 (lossless prompt/n-gram lookup `--spec-lookup` + DualSAM), phase 3
+(shared-prefix loop-skipping self-speculation `--spec-loop` `L2t`/`L02`/`L0` + native GPU DSpark block-8 drafter
+`--dspark`), phase 4 (lossless deterministic rejection sampling), phase 5 (paged verification + exact 48-slot CS
+rollback via `k_spec_cs_restore` with deferred SWA page retirement), and multi-stream `PagedBatchEngine` integration
+across both narrow (`B=1..=4`, `SPEC_MAX_VERIFY=8` on exact `BatchDec` GEMV with Zero-Shadow Dual-Row Loop-CD Tail)
+and wide (`B=5..=64`, `SPEC_MAX_VERIFY_WIDE=160` on unified tiled-GEMM `BArena` with `k_verify_hist_save_slab`,
+dynamic `hist_stride`, `cd_batched`, `wide_logits_view`, tiled `k_gemm_qx` DSpark projections, batched 16-stream
+`k_dspark_markov_logits_b`, and Host-RAM DSpark Layer-1 Full KV under `--kv-host`) merged.
 
 ## Constraints
 

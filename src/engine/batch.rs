@@ -2405,6 +2405,8 @@ impl Engine {
             let new_cap = cap.max(crate::specdec::SPEC_MAX_VERIFY).next_power_of_two().min(crate::specdec::SPEC_MAX_VERIFY_WIDE);
             let new_cap = new_cap.max(cap);
             self.gpu.sync();
+            // Free the old slab BEFORE allocating the larger one to avoid transient 2x peak VRAM.
+            s.hist = self.gpu.buffer(16);
             s.hist = self.gpu.buffer(N_SLOT * new_cap * NCH * 4);
             s.hist_cap = new_cap;
         }

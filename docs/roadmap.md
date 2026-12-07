@@ -7,13 +7,13 @@ with the concrete code paths; this file is the dependency/status map.
 |---:|---|---|---|---|
 | 1 | fp16 router/controller PB + `wo`/geometry | merged (neutral) | - | `ROCM.md` |
 | 2 | paged KV foundation | phase 0+1+2+3a+3a'+3b merged (opt-in) | - | [paged-kv.md](paged-kv.md) |
-| 3 | multi-stream serving | phase 3a–3d + `B=8` decode + `.ikv` v2 trailing SWA+CS seam + `--prefill-fast`/`--swa-replay` + OpenAI agent/tool-calling SSE + packed `--kv4` + auto `--spec-lookup` merged (`src/serve/`, `src/ikv.rs`, `src/hip_serve.hip`, `ChunkCache`) | 2 | [multi-stream.md](multi-stream.md) |
-| 4 | shared-KV agent swarms | planned | 2, 3 | [parallelism.md](parallelism.md) |
+| 3 | multi-stream serving | phase 3a–3d + `MAX_BATCH=64` unified tiled-GEMM gigadecode + Sarathi mixed prefill/decode (`step_unified`) + async SDMA outer-layer `WeightStream` + `.ikv` v2 trailing SWA+CS seam + `--prefill-fast`/`--swa-replay` + OpenAI agent/tool-calling SSE + `/v1/tokenize`/`/v1/detokenize` + packed `--kv4`/`--kivi64` + auto `--spec-lookup` merged (`src/serve/`, `src/wstream.rs`, `src/ikv.rs`, `src/hip_serve.hip`, `ChunkCache`) | 2 | [multi-stream.md](multi-stream.md) |
+| 4 | shared-KV agent swarms | merged (token-space KV-native: `POST /v1/kv/{publish,serve,forget}`, arbitrary-offset NoPE `Step::Map` elite KV crossover, `publish_output`, `/context/release`, `tools/swarmevolve_bench.py`) | 2, 3 | [shared-kv.md](shared-kv.md), [parallelism.md](parallelism.md) |
 | 5 | SCR + bounded replay + on-disk cache | merged (`src/scr.rs`, `src/kvcache_disk.rs`, `O_DIRECT`/`fadvise`, SWA bounded replay) | 2 | [parallelism.md](parallelism.md) |
-| 6 | loop-based speculative decoding + prompt lookup + DSpark | phase 1–2+4+5 + `T=1..=8` Dual-Row Loop-CD Tail (`verify_splits=16`) + ROI-gated multi-stream DualSAM/DSpark serving merged (`src/specdec.rs`, `src/dspark.rs`, `src/hip_spec.hip`, `--spec-lookup`, `--dspark`, `specprobe`) | 2 (verify path) | [specdec.md](specdec.md) |
-| 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + paged sparse (`ikv` disk-tier aware) | merged (`src/kv4.rs`, `src/sparse.rs`, `src/hip_kv4.hip`, packed KV4 prefill, `--kv4`, `--sparse-topk`) | 2, 5 | [research.md](research.md) |
+| 6 | loop-based speculative decoding + prompt lookup + DSpark | phase 1–2+4+5 + `T=1..=8` Dual-Row Loop-CD Tail (`verify_splits=16`) + wide multi-stream DualSAM/DSpark (`SPEC_MAX_VERIFY_WIDE=160`, `k_verify_hist_save_slab`, `k_dspark_markov_logits_b`, Host-RAM DSpark Layer-1 Full KV) merged (`src/specdec.rs`, `src/dspark.rs`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `--spec-lookup`, `--dspark`, `specprobe`) | 2 (verify path) | [specdec.md](specdec.md) |
+| 7 | hybrid WHT-KV4 (full) / KV8 (SWA) + KIVI64/72 + paged sparse (`--kv-host` hot-cache & disk-tier aware) | merged (`src/kv4.rs`, `src/kivi.rs`, `src/sparse.rs`, `src/hip_kv4.hip`, `src/hip_kivi.hip`, packed KV4/KIVI prefill, `--kv4`, `--kivi64`, `--kv-host`, `--sparse-topk`) | 2, 5 | [research.md](research.md) |
 | 8 | CPU↔GPU decode offload & scheduling | merged (`src/cpu_decode.rs`, `src/cpu_moe.rs`, zero-copy mmap, batched expert-grouped `HostMoeWorker`, `--cpu-offload` demote/promote) | 2, 3 | [research.md](research.md) |
-| 9 | loop-core/pass-exclusive offload tiering | merged (`src/tier.rs` execution-count priority pinning `6..18` ahead of stem/tail) | - | [research.md](research.md) |
+| 9 | loop-core/pass-exclusive offload tiering & async SDMA weight streaming | merged (`src/tier.rs` loop-core pinning `6..18` + stem-first spaced `OUTER_SPILL_ORDER`, `src/wstream.rs` async SDMA `w_stream` staging ring) | - | [research.md](research.md) |
 | 10 | Betelgeuse-style routing oracle | optional | host tier / larger model | [research.md](research.md) |
 
 ## 1. fp16 router/controller + geometry
@@ -146,9 +146,10 @@ Local:
 - [hip_iq4.hip](../src/hip_iq4.hip) -- IQ4 codebook.
 - [batch.rs](../src/batch.rs), [batch.metal](../src/batch.metal) -- Metal paged KV/batch reference.
 - [kv_share.rs](../src/kv_share.rs), [kv256k.rs](../src/kv256k.rs) -- Metal shared/compressed KV.
-- [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs), [cpu_decode.rs](../src/cpu_decode.rs), [offload.rs](../src/offload.rs) --
-  loop-core weight tiering, AVX2 IQ4/Q8 CPU MoE (single + batched), standalone zero-copy AVX2 CPU decoder & GPU↔CPU decode offload.
+- [tier.rs](../src/tier.rs), [wstream.rs](../src/wstream.rs), [cpu_moe.rs](../src/cpu_moe.rs), [cpu_decode.rs](../src/cpu_decode.rs), [offload.rs](../src/offload.rs) --
+  loop-core weight tiering, async SDMA outer-layer weight streaming (`Gpu::w_stream`), AVX2 IQ4/Q8 CPU MoE (single + batched), standalone zero-copy AVX2 CPU decoder & GPU↔CPU decode offload.
 - [tools/inkdev.sh](../tools/inkdev.sh) -- unified container build/gate/test/benchmark helper.
+- [tools/swarmevolve_bench.py](../tools/swarmevolve_bench.py) -- end-to-end strictly token-space KV-native SwarmEvolve coding benchmark (`B=32..40`, zero-prefill elite KV crossover via `Step::Map`).
 - [iq4test.hip](../hip/gemmtest/iq4test.hip) -- kernel harness.
 - [ROCM.md](../ROCM.md) -- port doc and measurement method.
 - `ref/routes/{a,b,c}.txt` -- execution-order route dumps; `ref/iq4xs-gate.md` -- port gate.
