@@ -337,6 +337,7 @@ __device__ __forceinline__ void k_attn_b_kv4_launch(void * __b1, void * __b2, vo
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_body<QT, TH, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
@@ -372,7 +373,9 @@ extern "C" __global__ void k_packed_kvprep_kv4_b(
     const uint s = META[pa.tok_seg_off + t];
     const uint seq = META[pa.seg_seq_off + s];
     const uint st0 = META[pa.seg_t0_off + s];
-    const uint sp0 = META[pa.seg_p0_off + s];
+    const uint sp0_raw = META[pa.seg_p0_off + s];
+    const bool skip_full = (sp0_raw & 0x80000000u) != 0u;
+    const uint sp0 = sp0_raw & 0x7fffffffu;
     const int lt = (int) (t - st0);
     const uint pos = sp0 + (t - st0);
     const uint cs_base = seq * pa.cs_stride + a.cs_off;
@@ -429,6 +432,7 @@ extern "C" __global__ void k_packed_kvprep_kv4_b(
         else A[a.qp_off + t * (NH * HD) + (g * 3 + h) * HD + tid] = qr;
     }
     if (tid < 48) A[a.rp_off + t * (NH * NREL) + (g * 3 + tid / 16) * NREL + tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
+    if (a.is_full && skip_full) return;
 
     const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
     const float kr = kv4_wht128_tg(kv[0] * kf * sign, tid, sg, lane, wsh);
@@ -1095,7 +1099,7 @@ extern "C" __global__ void k_loopkv_bak_kv4_packed(
     if (e >= a.n_entries || tid >= 17u) return;
     const uint s = META[a.tok_seg_off + t];
     const uint seq = META[a.seg_seq_off + s];
-    const uint pos = META[a.seg_p0_off + s] + (t - META[a.seg_t0_off + s]);
+    const uint pos = (META[a.seg_p0_off + s] & 0x7fffffffu) + (t - META[a.seg_t0_off + s]);
     const uint which = e & 1u, slot = a.slot[e];
     const uint * pt = ptab + a.pt_base + seq * a.pt_stride;
     const uint page = pos / KV_PAGE, off = pos % KV_PAGE;

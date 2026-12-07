@@ -150,6 +150,9 @@ pub(super) struct ActiveSeq {
     pub(super) mounts: Vec<Mount>,
     /// contexts whose position the prefill has not reached yet, in ascending order
     pub(super) pending: VecDeque<PendingMount>,
+    /// Deferred SWA + conv-state replay for the most recently mounted `Near` span (executed packed
+    /// inside `step_unified` / `step_prefill` with `skip_full = true`).
+    pub(super) pending_replay: Option<DeferredReplay>,
     /// Additional stop token ids beyond `eos`.
     pub(super) stop_tokens: Vec<u32>,
     /// If set, publish the committed page-aligned range as a reusable span on completion:
@@ -999,6 +1002,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts: Vec::new(),
             pending: VecDeque::new(),
+            pending_replay: None,
             stop_tokens,
             publish_output,
             mounted_pages,
@@ -1142,6 +1146,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts,
             pending,
+            pending_replay: None,
             stop_tokens: q.stop_tokens,
             publish_output: q.publish_output,
             mounted_pages: q.mounted_pages,
@@ -1182,13 +1187,14 @@ impl<'a> PagedBatchEngine<'a> {
         let mut mounts = Vec::with_capacity(ctxs.len());
         let mut n_past = 0usize;
         let mut has_control_mount = false;
+        let mut pending_replay: Option<DeferredReplay> = None;
         while pending.front().is_some_and(|p| p.at == n_past) {
             let p = pending.pop_front().unwrap();
             let is_ctrl = self.chunk_cache.get(p.id)
                 .is_some_and(|e| matches!(e.kind, shared_kv::Publish::Zero | shared_kv::Publish::Header));
             let aperture = self.contiguous_mount_aperture(&pending, p.at + self.pending_mount_len(&p));
-            let m = match self.chunk_cache.attach_range(self.eng, slot, p.id, p.from_page, p.pages, p.at, p.gain, aperture) {
-                Ok(m) => m,
+            let (m, dr) = match self.chunk_cache.attach_range_deferred(self.eng, slot, p.id, p.from_page, p.pages, p.at, p.gain, aperture) {
+                Ok(v) => v,
                 Err(e) => return self.retire_unmountable(q, slot, mounts, e.to_string(), ev),
             };
             if let Err(e) = shared_kv::assert_mounted_dense(self.eng, &m) {
@@ -1199,6 +1205,10 @@ impl<'a> PagedBatchEngine<'a> {
             n_past = p.at + m.len;
             self.stats.mount_replayed_tokens += m.replay;
             mounts.push(m);
+            if dr.is_some() {
+                pending_replay = dr;
+                break;
+            }
         }
         self.eng.set_tokens_on(slot, 0, &q.req.prompt);
         // the context supplied these tokens: they are read from shared pages, never prefilled
@@ -1207,7 +1217,7 @@ impl<'a> PagedBatchEngine<'a> {
         if n_past > 0 {
             self.stats.prefix_hits += 1;
         }
-        if pending.is_empty() && n_past == q.req.prompt.len() {
+        if pending.is_empty() && pending_replay.is_none() && n_past == q.req.prompt.len() {
             return self.start_after_mount(q, slot, mounts, pending, n_past, has_control_mount, ev);
         }
         let (sam, ikv_state, ikv_ml) = self.init_seq_sam(&q.req.prompt, &[]);
@@ -1233,6 +1243,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts,
             pending,
+            pending_replay,
             stop_tokens: q.stop_tokens,
             publish_output: q.publish_output,
             mounted_pages: q.mounted_pages,
@@ -1376,11 +1387,11 @@ impl<'a> PagedBatchEngine<'a> {
         ev.finished.push(id);
     }
 
-    /// Pending prefill tokens across active prefilling sequences (capped at one chunk).
+    /// Pending prefill + deferred SWA replay tokens across active prefilling sequences (capped at one chunk).
     pub(super) fn pending_prefill_tokens(&self) -> usize {
         self.active.iter()
             .filter(|a| a.state == SeqState::Prefilling)
-            .map(|a| a.prompt.len().saturating_sub(a.n_past))
+            .map(|a| a.prompt.len().saturating_sub(a.n_past) + a.pending_replay.map_or(0, |dr| dr.end - dr.r0))
             .sum::<usize>()
             .min(self.eng.chunk)
     }
@@ -1572,6 +1583,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts: Vec::new(),
             pending: VecDeque::new(),
+            pending_replay: None,
             stop_tokens: p.stop_tokens,
             publish_output: None,
             mounted_pages: p.mounted_pages,
@@ -2238,6 +2250,7 @@ impl<'a> PagedBatchEngine<'a> {
                         ikv_ml,
                         mounts: Vec::new(),
                         pending: VecDeque::new(),
+                        pending_replay: None,
                         stop_tokens: q.stop_tokens,
                         publish_output: q.publish_output,
                         mounted_pages: q.mounted_pages,
@@ -2825,6 +2838,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts: Vec::new(),
             pending: VecDeque::new(),
+            pending_replay: None,
             stop_tokens: q.stop_tokens,
             publish_output: q.publish_output,
             mounted_pages: q.mounted_pages,
@@ -2880,6 +2894,7 @@ impl<'a> PagedBatchEngine<'a> {
             ikv_ml,
             mounts: Vec::new(),
             pending: VecDeque::new(),
+            pending_replay: None,
             stop_tokens: q.stop_tokens,
             publish_output: q.publish_output,
             mounted_pages: q.mounted_pages,
@@ -2969,6 +2984,7 @@ impl<'a> PagedBatchEngine<'a> {
                 ikv_ml,
                 mounts: Vec::new(),
                 pending: VecDeque::new(),
+                pending_replay: None,
                 stop_tokens: q.stop_tokens,
                 publish_output: q.publish_output,
                 mounted_pages: q.mounted_pages,
@@ -3016,6 +3032,7 @@ impl<'a> PagedBatchEngine<'a> {
                 ikv_ml,
                 mounts: Vec::new(),
                 pending: VecDeque::new(),
+                pending_replay: None,
                 stop_tokens: q.stop_tokens,
                 publish_output: q.publish_output,
                 mounted_pages: q.mounted_pages,
@@ -3077,7 +3094,7 @@ impl<'a> PagedBatchEngine<'a> {
     pub(super) fn find_uncached_shared_prefix(&self) -> Option<(usize, usize)> {
         if !self.prefix_sharing { return None; }
         let fresh: Vec<usize> = self.active.iter().enumerate()
-            .filter(|(_, a)| a.state == SeqState::Prefilling && a.n_past == 0 && a.pending.is_empty())
+            .filter(|(_, a)| a.state == SeqState::Prefilling && a.n_past == 0 && a.pending.is_empty() && a.pending_replay.is_none())
             .map(|(i, _)| i)
             .collect();
         if fresh.is_empty() { return None; }
@@ -3111,7 +3128,7 @@ impl<'a> PagedBatchEngine<'a> {
         let mut i = 0;
         while i < self.active.len() {
             if self.active[i].state == SeqState::Prefilling && self.active[i].n_past == 0
-                    && self.active[i].pending.is_empty() {
+                    && self.active[i].pending.is_empty() && self.active[i].pending_replay.is_none() {
                 if let Some((cidx, exact)) = self.chunk_cache.find_prefix(self.active[i].cache_keys(), cd_bits, cd_pass) {
                     let a = self.active.remove(i);
                     let plen = self.chunk_cache.get(cidx).map_or(0, |e| e.tokens.len());
@@ -3152,7 +3169,7 @@ impl<'a> PagedBatchEngine<'a> {
             loop {
                 let (slot, at, id, gain, from_page, pages, aperture) = {
                     let a = &self.active[i];
-                    if a.state != SeqState::Prefilling { break; }
+                    if a.state != SeqState::Prefilling || a.pending_replay.is_some() { break; }
                     let Some(p) = a.pending.front() else { break; };
                     if p.at < a.n_past {
                         failed = Some(format!("context at {} is behind the frontier {}", p.at, a.n_past));
@@ -3165,8 +3182,8 @@ impl<'a> PagedBatchEngine<'a> {
                 };
                 let is_ctrl = self.chunk_cache.get(id)
                     .is_some_and(|e| matches!(e.kind, shared_kv::Publish::Zero | shared_kv::Publish::Header));
-                match self.chunk_cache.attach_range(self.eng, slot, id, from_page, pages, at, gain, aperture) {
-                    Ok(m) => {
+                match self.chunk_cache.attach_range_deferred(self.eng, slot, id, from_page, pages, at, gain, aperture) {
+                    Ok((m, dr)) => {
                         if let Err(e) = shared_kv::assert_mounted_dense(self.eng, &m) {
                             self.chunk_cache.detach(self.eng, &m);
                             failed = Some(e.to_string());
@@ -3182,6 +3199,10 @@ impl<'a> PagedBatchEngine<'a> {
                         a.pending.pop_front();
                         self.stats.cached_tokens += n;
                         self.stats.prompt_tokens += n;
+                        if dr.is_some() {
+                            a.pending_replay = dr;
+                            break;
+                        }
                     }
                     Err(e) => { failed = Some(e.to_string()); break; }
                 }
@@ -3199,7 +3220,10 @@ impl<'a> PagedBatchEngine<'a> {
             // sample the publisher's next-token logits and start decoding here.
             let done = {
                 let a = &self.active[i];
-                a.state == SeqState::Prefilling && a.pending.is_empty() && a.n_past == a.prompt.len()
+                a.state == SeqState::Prefilling
+                    && a.pending.is_empty()
+                    && a.pending_replay.is_none()
+                    && a.n_past == a.prompt.len()
             };
             if done {
                 let a = self.active.remove(i);
@@ -3248,8 +3272,9 @@ impl<'a> PagedBatchEngine<'a> {
         let est_pf = self.pending_prefill_tokens();
         self.maybe_demote_for_prefill(est_pf);
 
-        // Build packed prefill segments up to `self.eng.chunk` total tokens.
+        // Build packed prefill + deferred SWA-replay segments up to `self.eng.chunk` total tokens.
         let mut segs: Vec<PackedSeg> = Vec::new();
+        let mut seg_skip_full: Vec<bool> = Vec::new();
         let mut active_indices: Vec<usize> = Vec::new();
         let mut split_target: Option<(usize, usize)> = None;
 
@@ -3263,14 +3288,33 @@ impl<'a> PagedBatchEngine<'a> {
                 seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
                 swa_min_kpos: floor,
             });
+            seg_skip_full.push(false);
             active_indices.push(ai);
             if a.n_past + take == aligned {
                 split_target = Some((ai, aligned));
             }
         } else {
             let mut budget = self.eng.chunk;
-            for (i, a) in self.active.iter().enumerate() {
+            for (i, a) in self.active.iter_mut().enumerate() {
                 if a.state != SeqState::Prefilling || budget == 0 { continue; }
+                if let Some(dr) = a.pending_replay.as_mut() {
+                    let rem = dr.end.saturating_sub(dr.r0);
+                    let take = rem.min(budget);
+                    if take > 0 {
+                        if dr.zero_cs {
+                            self.eng.zero_cs_stream(a.slot);
+                            dr.zero_cs = false;
+                        }
+                        segs.push(PackedSeg {
+                            seq: a.slot, p0: dr.r0, len: take, want_logits: false,
+                            sample: a.sample, swa_min_kpos: dr.floor,
+                        });
+                        seg_skip_full.push(true);
+                        active_indices.push(i);
+                        budget -= take;
+                    }
+                    continue;
+                }
                 let rem = a.prompt.len() - a.n_past;
                 if rem == 0 { continue; }
                 // Respect an in-progress shared-prefix split target if set; never compute past a
@@ -3286,6 +3330,7 @@ impl<'a> PagedBatchEngine<'a> {
                     want_logits: finishes_prompt, sample: a.sample,
                     swa_min_kpos: floor,
                 });
+                seg_skip_full.push(false);
                 active_indices.push(i);
                 if a.cache_split_at == Some(a.n_past + take) {
                     split_target = Some((i, a.n_past + take));
@@ -3297,6 +3342,7 @@ impl<'a> PagedBatchEngine<'a> {
 
         let total_t: usize = segs.iter().map(|s| s.len).sum();
         if total_t == 0 { return StepEvent::default(); }
+        let any_replay = seg_skip_full.iter().any(|&sf| sf);
 
         // Ensure free GPU SWA & full pages cover this packed prefill chunk (evicting LRU cache
         // entries before `prefill_packed` so cached prefix SWA pages never starve active prefill).
@@ -3305,7 +3351,8 @@ impl<'a> PagedBatchEngine<'a> {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().expect("paged pool");
                 let sn: usize = segs.iter().map(|s| p.prefill_need(s.seq, 0, s.p0, s.len)).sum();
-                let fn_: usize = segs.iter().map(|s| p.prefill_need(s.seq, 1, s.p0, s.len)).sum();
+                let fn_: usize = segs.iter().zip(&seg_skip_full)
+                    .map(|(s, &sf)| if sf { 0 } else { p.prefill_need(s.seq, 1, s.p0, s.len) }).sum();
                 (sn, p.free_pages(0), fn_, p.free_pages(1))
             };
             if swa_need <= swa_free && full_need <= full_free {
@@ -3335,24 +3382,27 @@ impl<'a> PagedBatchEngine<'a> {
         let want_count = segs.iter().filter(|s| s.want_logits).count();
         let tail = self.eng.pf_tail_tokens();
         let cheap = self.eng.pf_fast.get()
+            && !any_replay
             && want_count == 0
             && active_indices.iter().zip(&segs).all(|(&ai, s)| {
                 self.active[ai].prompt.len().saturating_sub(s.p0 + s.len) >= tail
             });
         self.eng.pf_cheat.set(cheap);
         let captured_logits = if self.prefix_sharing && want_count > 0 {
-            Some(self.eng.prefill_packed_with_logits(&segs))
+            Some(self.eng.prefill_packed_with_logits_ex(&segs, &seg_skip_full))
         } else {
-            self.eng.prefill_packed(&segs).waitUntilCompleted();
+            self.eng.prefill_packed_ex(&segs, &seg_skip_full).waitUntilCompleted();
             None
         };
         self.eng.pf_cheat.set(false);
         if self.eng.dspark_enabled() {
             let mut tap_row0 = 0usize;
-            for (&ai, &s) in active_indices.iter().zip(&segs) {
-                let a = &self.active[ai];
-                let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
-                self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
+            for (si, (&ai, &s)) in active_indices.iter().zip(&segs).enumerate() {
+                if !seg_skip_full[si] {
+                    let a = &self.active[ai];
+                    let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
+                    self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
+                }
                 tap_row0 += s.len;
             }
         }
@@ -3367,8 +3417,24 @@ impl<'a> PagedBatchEngine<'a> {
 
         // Advance each segment's state and capture prefix cache entries where appropriate.
         let mut cache_captures: Vec<(usize, Vec<u32>, Option<(Vec<f32>, u32, usize)>)> = Vec::new();
+        let mut non_replay_toks = 0usize;
         for (si, (&ai, &seg)) in active_indices.iter().zip(&segs).enumerate() {
             let a = &mut self.active[ai];
+            if seg_skip_full[si] {
+                if let Some(mut dr) = a.pending_replay {
+                    dr.r0 += seg.len;
+                    if dr.r0 >= dr.end {
+                        a.pending_replay = None;
+                        if let Some(mk) = dr.set_min_kpos {
+                            self.eng.set_swa_min_kpos(a.slot, mk);
+                        }
+                    } else {
+                        a.pending_replay = Some(dr);
+                    }
+                }
+                continue;
+            }
+            non_replay_toks += seg.len;
             a.n_past += seg.len;
             a.needs_cow_tail = false;
 
@@ -3415,7 +3481,7 @@ impl<'a> PagedBatchEngine<'a> {
             self.finish_active_seq(a, false, &mut ev);
         }
 
-        self.stats.prompt_tokens += total_t;
+        self.stats.prompt_tokens += non_replay_toks;
         self.stats.prefill_chunks += 1;
         self.stats.prompt_time += t0.elapsed();
         ev
@@ -3458,7 +3524,8 @@ impl<'a> PagedBatchEngine<'a> {
 
         // 1. Place decode tokens FIRST (0..n_dec) so their `fout` rows are contiguous at `b.phase_base`.
         let mut segs: Vec<PackedSeg> = Vec::with_capacity(dec_idx.len() + 4);
-        let mut seg_meta: Vec<(usize, bool)> = Vec::with_capacity(dec_idx.len() + 4); // (active_idx, is_decode)
+        let mut seg_skip_full: Vec<bool> = Vec::with_capacity(dec_idx.len() + 4);
+        let mut seg_meta: Vec<(usize, bool, bool)> = Vec::with_capacity(dec_idx.len() + 4); // (active_idx, is_decode, is_replay)
         for &ai in &dec_idx {
             let a = &self.active[ai];
             segs.push(PackedSeg {
@@ -3469,10 +3536,11 @@ impl<'a> PagedBatchEngine<'a> {
                 sample: a.sample,
                 swa_min_kpos: self.eng.swa_min_kpos(a.slot),
             });
-            seg_meta.push((ai, true));
+            seg_skip_full.push(false);
+            seg_meta.push((ai, true, false));
         }
 
-        // 2. Pack prefilling segments into the remaining chunk budget (`chunk - n_dec`).
+        // 2. Pack prefilling + deferred SWA-replay segments into the remaining chunk budget (`chunk - n_dec`).
         let mut pf_budget = self.eng.chunk - dec_idx.len();
         let mut split_target: Option<(usize, usize)> = None;
         if let Some((ai, aligned)) = self.find_uncached_shared_prefix() {
@@ -3485,14 +3553,33 @@ impl<'a> PagedBatchEngine<'a> {
                     seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
                     swa_min_kpos: floor,
                 });
-                seg_meta.push((ai, false));
+                seg_skip_full.push(false);
+                seg_meta.push((ai, false, false));
                 if a.n_past + take == aligned {
                     split_target = Some((ai, aligned));
                 }
             }
         } else {
-            for (i, a) in self.active.iter().enumerate() {
+            for (i, a) in self.active.iter_mut().enumerate() {
                 if a.state != SeqState::Prefilling || pf_budget == 0 { continue; }
+                if let Some(dr) = a.pending_replay.as_mut() {
+                    let rem = dr.end.saturating_sub(dr.r0);
+                    let take = rem.min(pf_budget);
+                    if take > 0 {
+                        if dr.zero_cs {
+                            self.eng.zero_cs_stream(a.slot);
+                            dr.zero_cs = false;
+                        }
+                        segs.push(PackedSeg {
+                            seq: a.slot, p0: dr.r0, len: take, want_logits: false,
+                            sample: a.sample, swa_min_kpos: dr.floor,
+                        });
+                        seg_skip_full.push(true);
+                        seg_meta.push((i, false, true));
+                        pf_budget -= take;
+                    }
+                    continue;
+                }
                 let rem = a.prompt.len() - a.n_past;
                 if rem == 0 { continue; }
                 let limit = a.pending.front().map_or(rem, |p| (p.at - a.n_past).min(rem));
@@ -3506,7 +3593,8 @@ impl<'a> PagedBatchEngine<'a> {
                     want_logits: finishes_prompt, sample: a.sample,
                     swa_min_kpos: floor,
                 });
-                seg_meta.push((i, false));
+                seg_skip_full.push(false);
+                seg_meta.push((i, false, false));
                 if a.cache_split_at == Some(a.n_past + take) {
                     split_target = Some((i, a.n_past + take));
                 }
@@ -3515,21 +3603,23 @@ impl<'a> PagedBatchEngine<'a> {
             }
         }
 
-        let pf_toks: usize = segs.iter().zip(&seg_meta).filter(|(_, &(_, is_d))| !is_d).map(|(s, _)| s.len).sum();
+        let pf_toks: usize = segs.iter().zip(&seg_meta).filter(|(_, &(_, is_d, _))| !is_d).map(|(s, _)| s.len).sum();
         if pf_toks == 0 {
             return self.step_decode();
         }
+        let non_replay_pf_toks: usize = segs.iter().zip(&seg_meta)
+            .filter(|(_, &(_, is_d, is_r))| !is_d && !is_r).map(|(s, _)| s.len).sum();
         let total_t: usize = segs.iter().map(|s| s.len).sum();
         let n_dec = dec_idx.len();
 
-        // 3. Ensure free GPU SWA & Full pages cover both decode tokens and prefill segments.
+        // 3. Ensure free GPU SWA & Full pages cover both decode tokens and prefill/replay segments.
         loop {
             let (swa_need, swa_free, full_need, full_free) = {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().expect("paged pool");
-                let sn: usize = segs.iter().map(|s| {
+                let sn: usize = segs.iter().zip(&seg_skip_full).map(|(s, &sf)| {
                     let pn = p.prefill_need(s.seq, 0, s.p0, s.len);
-                    if s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
+                    if !sf && s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
                         let page = s.p0 / KV_BLK;
                         if page >= p.swa_keep && p.seqs[s.seq].swa.entry(page - p.swa_keep) != INVALID {
                             return 0;
@@ -3537,7 +3627,8 @@ impl<'a> PagedBatchEngine<'a> {
                     }
                     pn
                 }).sum();
-                let fn_: usize = segs.iter().map(|s| p.prefill_need(s.seq, 1, s.p0, s.len)).sum();
+                let fn_: usize = segs.iter().zip(&seg_skip_full)
+                    .map(|(s, &sf)| if sf { 0 } else { p.prefill_need(s.seq, 1, s.p0, s.len) }).sum();
                 (sn, p.free_pages(0), fn_, p.free_pages(1))
             };
             if swa_need <= swa_free && full_need <= full_free {
@@ -3552,9 +3643,9 @@ impl<'a> PagedBatchEngine<'a> {
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
                 }
-                let sn2: usize = segs.iter().map(|s| {
+                let sn2: usize = segs.iter().zip(&seg_skip_full).map(|(s, &sf)| {
                     let pn = p.prefill_need(s.seq, 0, s.p0, s.len);
-                    if s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
+                    if !sf && s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
                         let page = s.p0 / KV_BLK;
                         if page >= p.swa_keep && p.seqs[s.seq].swa.entry(page - p.swa_keep) != INVALID {
                             return 0;
@@ -3571,22 +3662,22 @@ impl<'a> PagedBatchEngine<'a> {
             }
         }
 
-        // 4. Execute ONE unified forward pass for all decode + prefill tokens!
+        // 4. Execute ONE unified forward pass for all decode + prefill + SWA replay tokens!
         self.eng.ensure_batch(total_t);
         let capture: Vec<bool> = segs.iter().zip(&seg_meta)
-            .map(|(s, &(_, is_d))| !is_d && s.want_logits && self.prefix_sharing)
+            .map(|(s, &(_, is_d, is_r))| !is_d && !is_r && s.want_logits && self.prefix_sharing)
             .collect();
-        let captured_logits = self.eng.prefill_packed_with_select_logits(&segs, &capture);
+        let captured_logits = self.eng.prefill_packed_with_select_logits_ex(&segs, &capture, &seg_skip_full);
 
         if self.eng.dspark_enabled() {
             let mut tap_row0 = 0usize;
-            for (&(ai, is_d), &s) in seg_meta.iter().zip(&segs) {
+            for (&(ai, is_d, is_r), &s) in seg_meta.iter().zip(&segs) {
                 if is_d {
                     if self.eng.dspark_is_synced(s.seq, s.p0) {
                         self.eng.dspark_inject_taps_slice(s.seq, s.p0, tap_row0, 1);
                         self.eng.dspark_note_plain_step(s.seq);
                     }
-                } else {
+                } else if !is_r {
                     let a = &self.active[ai];
                     let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
                     self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
@@ -3617,7 +3708,7 @@ impl<'a> PagedBatchEngine<'a> {
         let cd_pass = self.eng.loop_cd_pass.get();
         let mut wi = 0usize;
 
-        for (si, (&(ai, is_d), &seg)) in seg_meta.iter().zip(&segs).enumerate() {
+        for (si, (&(ai, is_d, is_r), &seg)) in seg_meta.iter().zip(&segs).enumerate() {
             if is_d {
                 let tok = compact_toks.as_ref().map_or_else(
                     || self.eng.token_at_on(seg.seq, seg.p0 + 1),
@@ -3637,6 +3728,19 @@ impl<'a> PagedBatchEngine<'a> {
                     to_finish.push(ai);
                 } else if budget_hit {
                     to_close_think.push(ai);
+                }
+            } else if is_r {
+                let a = &mut self.active[ai];
+                if let Some(mut dr) = a.pending_replay {
+                    dr.r0 += seg.len;
+                    if dr.r0 >= dr.end {
+                        a.pending_replay = None;
+                        if let Some(mk) = dr.set_min_kpos {
+                            self.eng.set_swa_min_kpos(a.slot, mk);
+                        }
+                    } else {
+                        a.pending_replay = Some(dr);
+                    }
                 }
             } else {
                 let tok_opt = if seg.want_logits {
@@ -3701,7 +3805,7 @@ impl<'a> PagedBatchEngine<'a> {
         }
 
         let dt = t0.elapsed();
-        self.stats.prompt_tokens += pf_toks;
+        self.stats.prompt_tokens += non_replay_pf_toks;
         self.stats.prefill_chunks += 1;
         self.stats.gen_tokens += n_dec;
         self.stats.decode_steps += 1;
