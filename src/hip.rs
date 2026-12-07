@@ -472,6 +472,11 @@ impl Gpu {
     pub fn pf_stream(&self) -> Stream { self.pf_stream }
     pub fn w_stream(&self) -> Stream { self.w_stream }
     pub fn new_event(&self) -> HipEvent { HipEvent::new() }
+    /// Enqueue an asynchronous pinned-Host -> VRAM DMA copy on the main compute stream (zero host sync).
+    pub fn memcpy_h2d_async_main(&self, dst_dev: *mut c_void, src_host: *const c_void, bytes: usize) {
+        if bytes == 0 { return; }
+        unsafe { chk(hipMemcpyAsync(dst_dev, src_host, bytes, HIP_MEMCPY_H2D, self.stream), "hipMemcpyAsync(main H2D)") };
+    }
     /// Enqueue an asynchronous pinned-Host -> VRAM DMA copy on the dedicated weight-streaming SDMA stream.
     pub fn memcpy_h2d_async_w(&self, dst_dev: *mut c_void, src_host: *const c_void, bytes: usize) {
         if bytes == 0 { return; }

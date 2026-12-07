@@ -1695,19 +1695,30 @@ impl<'a> PagedBatchEngine<'a> {
 
         let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
         let has_decoding = self.active.iter().any(|a| a.state == SeqState::Decoding);
-        let Some(do_prefill) = self.tracker.pick_prefill(has_prefilling, has_decoding) else {
-            return admit_ev;
-        };
-
-        let mut step_ev = if do_prefill {
-            self.tracker.last_was_prefill = true;
-            let ev = self.step_prefill(&mut admit_ev);
-            // Right after a prefill chunk finishes, promote the CPU stream back to GPU if no more long prefill waits!
-            self.try_promote_from_cpu(&mut admit_ev);
-            ev
-        } else {
+        let use_unified = has_prefilling
+            && has_decoding
+            && !self.cpu_offload
+            && !crate::engine::env_flag("INK_NO_UNIFIED_STEP")
+            && !crate::logit_dump::enabled()
+            && self.eng.loop_cd.get() == 0.0
+            && self.eng.loop_kv.is_per_loop();
+        let mut step_ev = if use_unified {
             self.tracker.last_was_prefill = false;
-            self.step_decode()
+            self.step_unified(&mut admit_ev)
+        } else {
+            let Some(do_prefill) = self.tracker.pick_prefill(has_prefilling, has_decoding) else {
+                return admit_ev;
+            };
+            if do_prefill {
+                self.tracker.last_was_prefill = true;
+                let ev = self.step_prefill(&mut admit_ev);
+                // Right after a prefill chunk finishes, promote the CPU stream back to GPU if no more long prefill waits!
+                self.try_promote_from_cpu(&mut admit_ev);
+                ev
+            } else {
+                self.tracker.last_was_prefill = false;
+                self.step_decode()
+            }
         };
         if !admit_ev.emitted.is_empty() {
             admit_ev.emitted.append(&mut step_ev.emitted);
@@ -1785,11 +1796,19 @@ impl<'a> PagedBatchEngine<'a> {
                 }
                 (s, f)
             };
+            // Once a stream finishes prefill (`SeqState::Decoding`), its prompt is completely written
+            // and its transient prefill SWA slack has been retired by `paged_finish_prefill_on`:
+            // only `cow + output growth` remains, never phantom prefill SWA pages!
+            let (written_full, written_swa) = if a.state == SeqState::Decoding {
+                (held_written_full, held_written_swa)
+            } else {
+                (a.demand.full, a.demand.swa)
+            };
             ActiveDemand {
                 prompt_len: a.prompt.len(),
                 max_new: a.max_new,
-                written_full: a.demand.full,
-                written_swa: a.demand.swa,
+                written_full,
+                written_swa,
                 held_written_swa,
                 held_written_full,
                 needs_cow_tail: a.needs_cow_tail,
@@ -1998,7 +2017,7 @@ impl<'a> PagedBatchEngine<'a> {
             // The ids came from this store in this function; nothing can have removed them. A
             // failure here is a construction bug, not a case to estimate around.
             let base = match placement.resolve(&self.chunk_cache) {
-                Ok(r) => r.demand(&self.chunk_cache, self.eng.chunk),
+                Ok(r) => r.demand_for(&self.chunk_cache, self.eng.chunk, self.eng.swa_window()),
                 Err(e) => panic!(
                     "candidate placement does not resolve: {e:?} ({}, prompt {prompt_len})",
                     placement.shape(&self.chunk_cache)),
@@ -3232,7 +3251,7 @@ impl<'a> PagedBatchEngine<'a> {
                 let mut pg = self.eng.paged.borrow_mut();
                 let p = pg.as_mut().expect("paged pool");
                 for s in &segs {
-                    let (mut lo, _) = crate::paged::prefill_range(0, s.p0, s.len);
+                    let (mut lo, _) = crate::paged::prefill_range_win(0, s.p0, s.len, 0, self.eng.swa_window());
                     if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
                     p.retire_before(s.seq, 0, lo);
                 }
@@ -3333,6 +3352,298 @@ impl<'a> PagedBatchEngine<'a> {
         self.stats.prompt_tokens += total_t;
         self.stats.prefill_chunks += 1;
         self.stats.prompt_time += t0.elapsed();
+        ev
+    }
+
+    /// Sarathi Unified Mixed Prefill + Decode step: packs ALL active decoding streams (`len == 1`,
+    /// placed first for zero-copy contiguous LM-head input) together with chunked prefill segments
+    /// filling the remaining `chunk - n_dec` budget into ONE single `prefill_packed` forward pass.
+    /// Shares 1x dense GEMM + 1x MoE weight reads + streamed outer weights across prefill & decode
+    /// while eliminating decode ITL stalls during overlapping multi-turn / swarm agent prefills!
+    pub(super) fn step_unified(&mut self, admit_ev: &mut StepEvent) -> StepEvent {
+        let t0 = Instant::now();
+        self.try_attach_fresh_active_prefixes(admit_ev);
+        self.advance_pending_mounts(admit_ev);
+
+        let has_prefilling = self.active.iter().any(|a| a.state == SeqState::Prefilling);
+        let has_decoding = self.active.iter().any(|a| a.state == SeqState::Decoding);
+        match (has_prefilling, has_decoding) {
+            (false, false) => return StepEvent::default(),
+            (false, true) => {
+                self.tracker.last_was_prefill = false;
+                return self.step_decode();
+            }
+            (true, false) => {
+                self.tracker.last_was_prefill = true;
+                return self.step_prefill(admit_ev);
+            }
+            (true, true) => {}
+        }
+
+        let mut dec_idx: Vec<usize> = self.active.iter().enumerate()
+            .filter(|(_, a)| a.state == SeqState::Decoding)
+            .map(|(i, _)| i)
+            .collect();
+        dec_idx.sort_by_key(|&i| self.active[i].id);
+        if dec_idx.len() >= self.eng.chunk || dec_idx.len() > MAX_BATCH {
+            return self.step_decode();
+        }
+        self.ensure_decode_headroom(&dec_idx);
+
+        // 1. Place decode tokens FIRST (0..n_dec) so their `fout` rows are contiguous at `b.phase_base`.
+        let mut segs: Vec<PackedSeg> = Vec::with_capacity(dec_idx.len() + 4);
+        let mut seg_meta: Vec<(usize, bool)> = Vec::with_capacity(dec_idx.len() + 4); // (active_idx, is_decode)
+        for &ai in &dec_idx {
+            let a = &self.active[ai];
+            segs.push(PackedSeg {
+                seq: a.slot,
+                p0: a.n_past,
+                len: 1,
+                want_logits: true,
+                sample: a.sample,
+                swa_min_kpos: self.eng.swa_min_kpos(a.slot),
+            });
+            seg_meta.push((ai, true));
+        }
+
+        // 2. Pack prefilling segments into the remaining chunk budget (`chunk - n_dec`).
+        let mut pf_budget = self.eng.chunk - dec_idx.len();
+        let mut split_target: Option<(usize, usize)> = None;
+        if let Some((ai, aligned)) = self.find_uncached_shared_prefix() {
+            let a = &mut self.active[ai];
+            a.cache_split_at = Some(aligned);
+            let take = aligned.min(pf_budget);
+            if take > 0 {
+                let floor = self.eng.swa_min_kpos(a.slot);
+                segs.push(PackedSeg {
+                    seq: a.slot, p0: a.n_past, len: take, want_logits: false, sample: a.sample,
+                    swa_min_kpos: floor,
+                });
+                seg_meta.push((ai, false));
+                if a.n_past + take == aligned {
+                    split_target = Some((ai, aligned));
+                }
+            }
+        } else {
+            for (i, a) in self.active.iter().enumerate() {
+                if a.state != SeqState::Prefilling || pf_budget == 0 { continue; }
+                let rem = a.prompt.len() - a.n_past;
+                if rem == 0 { continue; }
+                let limit = a.pending.front().map_or(rem, |p| (p.at - a.n_past).min(rem));
+                let limit = a.cache_split_at.map_or(limit, |sp| sp.saturating_sub(a.n_past).max(1).min(limit));
+                let take = limit.min(pf_budget);
+                if take == 0 { continue; }
+                let finishes_prompt = a.n_past + take == a.prompt.len();
+                let floor = self.eng.swa_min_kpos(a.slot);
+                segs.push(PackedSeg {
+                    seq: a.slot, p0: a.n_past, len: take,
+                    want_logits: finishes_prompt, sample: a.sample,
+                    swa_min_kpos: floor,
+                });
+                seg_meta.push((i, false));
+                if a.cache_split_at == Some(a.n_past + take) {
+                    split_target = Some((i, a.n_past + take));
+                }
+                pf_budget -= take;
+                if a.cache_split_at.is_some() { break; }
+            }
+        }
+
+        let pf_toks: usize = segs.iter().zip(&seg_meta).filter(|(_, &(_, is_d))| !is_d).map(|(s, _)| s.len).sum();
+        if pf_toks == 0 {
+            return self.step_decode();
+        }
+        let total_t: usize = segs.iter().map(|s| s.len).sum();
+        let n_dec = dec_idx.len();
+
+        // 3. Ensure free GPU SWA & Full pages cover both decode tokens and prefill segments.
+        loop {
+            let (swa_need, swa_free, full_need, full_free) = {
+                let pg = self.eng.paged.borrow();
+                let p = pg.as_ref().expect("paged pool");
+                let sn: usize = segs.iter().map(|s| {
+                    let pn = p.prefill_need(s.seq, 0, s.p0, s.len);
+                    if s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
+                        let page = s.p0 / KV_BLK;
+                        if page >= p.swa_keep && p.seqs[s.seq].swa.entry(page - p.swa_keep) != INVALID {
+                            return 0;
+                        }
+                    }
+                    pn
+                }).sum();
+                let fn_: usize = segs.iter().map(|s| p.prefill_need(s.seq, 1, s.p0, s.len)).sum();
+                (sn, p.free_pages(0), fn_, p.free_pages(1))
+            };
+            if swa_need <= swa_free && full_need <= full_free {
+                break;
+            }
+            if swa_need > swa_free {
+                self.eng.gpu.sync();
+                let mut pg = self.eng.paged.borrow_mut();
+                let p = pg.as_mut().expect("paged pool");
+                for s in &segs {
+                    let (mut lo, _) = crate::paged::prefill_range_win(0, s.p0, s.len, 0, self.eng.swa_window());
+                    if s.swa_min_kpos > 0 { lo = lo.max(s.swa_min_kpos / KV_BLK); }
+                    p.retire_before(s.seq, 0, lo);
+                }
+                let sn2: usize = segs.iter().map(|s| {
+                    let pn = p.prefill_need(s.seq, 0, s.p0, s.len);
+                    if s.len == 1 && pn == 1 && s.p0 == p.seqs[s.seq].n_pos {
+                        let page = s.p0 / KV_BLK;
+                        if page >= p.swa_keep && p.seqs[s.seq].swa.entry(page - p.swa_keep) != INVALID {
+                            return 0;
+                        }
+                    }
+                    pn
+                }).sum();
+                if sn2 <= p.free_pages(0) && full_need <= p.free_pages(1) {
+                    break;
+                }
+            }
+            if !self.chunk_cache.evict_one_lru(&self.eng, &[]) {
+                break;
+            }
+        }
+
+        // 4. Execute ONE unified forward pass for all decode + prefill tokens!
+        self.eng.ensure_batch(total_t);
+        let capture: Vec<bool> = segs.iter().zip(&seg_meta)
+            .map(|(s, &(_, is_d))| !is_d && s.want_logits && self.prefix_sharing)
+            .collect();
+        let captured_logits = self.eng.prefill_packed_with_select_logits(&segs, &capture);
+
+        if self.eng.dspark_enabled() {
+            let mut tap_row0 = 0usize;
+            for (&(ai, is_d), &s) in seg_meta.iter().zip(&segs) {
+                if is_d {
+                    if self.eng.dspark_is_synced(s.seq, s.p0) {
+                        self.eng.dspark_inject_taps_slice(s.seq, s.p0, tap_row0, 1);
+                        self.eng.dspark_note_plain_step(s.seq);
+                    }
+                } else {
+                    let a = &self.active[ai];
+                    let keys = &a.cache_keys()[s.p0..s.p0 + s.len];
+                    self.eng.dspark_inject_taps_slice_keys(s.seq, s.p0, tap_row0, s.len, keys);
+                }
+                tap_row0 += s.len;
+            }
+        }
+
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        let compact_toks = if want_count <= MAX_BATCH {
+            Some(self.eng.read_compact_tokens(want_count))
+        } else {
+            None
+        };
+
+        let mut ev = StepEvent {
+            did_prefill: true,
+            did_decode: true,
+            prefill_tokens: pf_toks,
+            decode_batch: n_dec,
+            emitted: Vec::with_capacity(want_count),
+            finished: Vec::new(),
+        };
+        let mut to_finish: Vec<usize> = Vec::new();
+        let mut to_close_think: Vec<usize> = Vec::new();
+        let mut cache_captures: Vec<(usize, Vec<u32>, Option<(Vec<f32>, u32, usize)>)> = Vec::new();
+        let cd_bits = self.eng.loop_cd.get().to_bits();
+        let cd_pass = self.eng.loop_cd_pass.get();
+        let mut wi = 0usize;
+
+        for (si, (&(ai, is_d), &seg)) in seg_meta.iter().zip(&segs).enumerate() {
+            if is_d {
+                let tok = compact_toks.as_ref().map_or_else(
+                    || self.eng.token_at_on(seg.seq, seg.p0 + 1),
+                    |ct| ct[wi],
+                );
+                wi += 1;
+                let a = &mut self.active[ai];
+                a.n_past += 1;
+                a.needs_cow_tail = false;
+                a.output.push(tok);
+                a.observe_sam(tok, &self.ikv_sam);
+                let budget_hit = a.thinking_budget.as_mut().is_some_and(|tb| tb.observe(tok));
+                ev.emitted.push((a.id, tok));
+                if let Some(reason) = a.check_stop(tok, a.n_past, self.eng.max_ctx) {
+                    a.state = SeqState::Done;
+                    a.finish_reason = reason;
+                    to_finish.push(ai);
+                } else if budget_hit {
+                    to_close_think.push(ai);
+                }
+            } else {
+                let tok_opt = if seg.want_logits {
+                    let t = compact_toks.as_ref().map_or_else(
+                        || self.eng.token_at_on(seg.seq, seg.p0 + seg.len),
+                        |ct| ct[wi],
+                    );
+                    wi += 1;
+                    Some(t)
+                } else {
+                    None
+                };
+                let a = &mut self.active[ai];
+                a.n_past += seg.len;
+                a.needs_cow_tail = false;
+
+                if split_target == Some((ai, a.n_past)) {
+                    a.cache_split_at = None;
+                    cache_captures.push((a.slot, a.cache_keys()[..a.n_past].to_vec(), None));
+                }
+                if let Some(first_tok) = tok_opt {
+                    self.eng.paged_finish_prefill_on(a.slot);
+                    if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
+                        let fl = captured_logits[si].clone().map(|lg| (lg, cd_bits, cd_pass));
+                        cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
+                    }
+                    a.output.push(first_tok);
+                    a.observe_sam(first_tok, &self.ikv_sam);
+                    if let Some(tb) = a.thinking_budget.as_mut() {
+                        let _ = tb.observe(first_tok);
+                    }
+                    ev.emitted.push((a.id, first_tok));
+                    self.stats.gen_tokens += 1;
+                    if let Some(reason) = a.check_stop(first_tok, a.n_past, self.eng.max_ctx) {
+                        a.state = SeqState::Done;
+                        a.finish_reason = reason;
+                        to_finish.push(ai);
+                    } else {
+                        a.state = SeqState::Decoding;
+                    }
+                }
+            }
+        }
+        for (slot, toks, fl) in cache_captures {
+            self.capture_prefix_from_slot(slot, &toks, fl);
+            if toks.len() % KV_BLK != 0 {
+                if let Some(a) = self.active.iter_mut().find(|a| a.slot == slot && a.state == SeqState::Decoding) {
+                    a.needs_cow_tail = true;
+                }
+            }
+        }
+        for ai in to_close_think {
+            if self.maybe_force_close_thinking(ai, &mut ev) {
+                to_finish.push(ai);
+            }
+        }
+        to_finish.sort_unstable_by(|a, b| b.cmp(a));
+        to_finish.dedup();
+        for ai in to_finish {
+            let a = self.active.remove(ai);
+            self.finish_active_seq(a, false, &mut ev);
+        }
+
+        let dt = t0.elapsed();
+        self.stats.prompt_tokens += pf_toks;
+        self.stats.prefill_chunks += 1;
+        self.stats.gen_tokens += n_dec;
+        self.stats.decode_steps += 1;
+        self.stats.peak_batch = self.stats.peak_batch.max(n_dec);
+        let pf_share = pf_toks as f64 / (total_t as f64);
+        let pf_dt = dt.mul_f64(pf_share);
+        self.stats.prompt_time += pf_dt;
+        self.stats.gen_time += dt.saturating_sub(pf_dt);
         ev
     }
 
@@ -4214,7 +4525,7 @@ impl<'a> PagedBatchEngine<'a> {
 
         // Page budget: the written pages plus the generation's share of the final footprint, plus
         // VRAM pages required to promote any Host/Disk-tier spans referenced by `resolved.mounts`.
-        let d = resolved.demand(self, self.eng.chunk);
+        let d = resolved.demand_for(self, self.eng.chunk, self.eng.swa_window());
         let prompt_pages = len.div_ceil(KV_BLK);
         let (final_swa, final_full) = crate::paged::seq_page_demand_for(len + max_new, self.eng.swa_keep_pages());
         let prompt_swa = crate::paged::seq_page_demand_for(len, self.eng.swa_keep_pages()).0;
@@ -4402,7 +4713,7 @@ impl crate::kv_native::KvNative for PagedBatchEngine<'_> {
         placement: &crate::kv_native::Placement,
     ) -> Result<crate::kv_native::Demand, crate::kv_native::ApiError> {
         let resolved = placement.resolve_with_pad(self, self.eng.pad_token())?;
-        Ok(resolved.demand(self, self.eng.chunk))
+        Ok(resolved.demand_for(self, self.eng.chunk, self.eng.swa_window()))
     }
 
     fn kv_serve(

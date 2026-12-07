@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 
 use crate::engine::BatchSample;
-use crate::paged::{prefill_range_from, seq_page_demand, KV_BLK, SWA_PAGES};
+use crate::paged::KV_BLK;
 
 /// Opaque, content-addressed handle to a span.
 pub type SpanId = u64;
@@ -354,7 +354,13 @@ impl Resolved {
     /// Charge the plan for the pages it writes. `chunk` is the prefill chunk size the engine will
     /// use. A mounted page is a refcount and a table write.
     pub fn demand(&self, spans: &dyn SpanLookup, chunk: usize) -> Demand {
+        self.demand_for(spans, chunk, crate::engine::EXT)
+    }
+
+    /// Like [`Self::demand`], respecting an active `--swa-window` (`swa_win <= EXT`).
+    pub fn demand_for(&self, spans: &dyn SpanLookup, chunk: usize, swa_win: usize) -> Demand {
         let chunk = chunk.max(1);
+        let swa_keep = crate::paged::swa_keep_pages(swa_win);
         let mut supplied_full: HashSet<usize> = HashSet::new();
         let mut supplied_swa: HashSet<usize> = HashSet::new();
         for m in &self.mounts {
@@ -364,7 +370,7 @@ impl Resolved {
             // a near aperture exists only where the mount reaches the span's own tail
             if m.from_page + m.pages == whole && whole > 0 {
                 let near = spans.span_near(m.id).unwrap_or(0);
-                let w = (SWA_PAGES - 1).min(m.pages).min(near);
+                let w = (swa_keep - 1).min(m.pages).min(near);
                 for p in base + m.pages - w..base + m.pages { supplied_swa.insert(p); }
             }
         }
@@ -379,7 +385,7 @@ impl Resolved {
             let mut p0 = g.at;
             while p0 < end {
                 let t = (end - p0).min(chunk);
-                let (lo, hi) = prefill_range_from(0, p0, t, 0);
+                let (lo, hi) = crate::paged::prefill_range_win(0, p0, t, 0, swa_win);
                 let mut new_pages = 0usize;
                 for p in lo..=hi {
                     if supplied_swa.contains(&p) { continue; }
@@ -389,7 +395,7 @@ impl Resolved {
                 p0 += t;
             }
         }
-        let (final_swa, _) = seq_page_demand(self.len);
+        let (final_swa, _) = crate::paged::seq_page_demand_for(self.len, swa_keep);
         let end_page = self.len.div_ceil(KV_BLK);
         let final_lo = end_page.saturating_sub(final_swa);
         let supplied_final = (final_lo..end_page).filter(|p| supplied_swa.contains(p)).count();
@@ -421,6 +427,7 @@ pub trait KvNative {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paged::{seq_page_demand, SWA_PAGES};
 
     struct Store(Vec<(SpanId, Vec<u32>, Lane)>);
 

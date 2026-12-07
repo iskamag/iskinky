@@ -621,6 +621,30 @@ __device__ __forceinline__ const AttnTok & paged_attn_tok(const PagedAttnBArgs &
     return p ? ((const AttnTok *) p)[tok] : B.tok[tok];
 }
 
+// Configure per-token `PagedAttnArgs` and arena base pointer for both `BatchDec` (packed == 0,
+// per-stream slice at `T.slice * B.tstride`) and unified packed `BArena` (packed == 1, `T.par & (1<<16)`,
+// where `k_packed_kvprep_*` already wrote K/V + conv so `noown = 1`, `T.slice` indexes packed tokens
+// in `BArena`, and `tok = blockIdx.z` indexes scratch partials `part_off + tok * B.tstride` and `ctr`).
+__device__ __forceinline__ float * paged_attn_b_setup(
+    float * A_root, const PagedAttnBArgs & B, const AttnTok & T, uint tok, PagedAttnArgs & pa) {
+    pa = B.pa;
+    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
+    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    if (((T.par >> 16) & 1u) != 0u) {
+        pa.a.noown = 1u;
+        pa.a.q_off    += T.slice * (NH * HD);
+        pa.a.r_off    += T.slice * (NH * NREL);
+        pa.a.sink_off += T.slice * NH;
+        pa.a.gate_off += T.slice * (NH * HD);
+        pa.a.out_off  += T.slice * (NH * HD);
+        pa.a.part_off += (uint) ((ulong) tok * B.tstride);
+        pa.a.ctr = B.pa.a.ctr + tok * MVB_CTR_STRIDE;
+        return A_root;
+    }
+    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    return A_root + (ulong) T.slice * B.tstride;
+}
+
 extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
     const uchar * PB = (const uchar *) __b1;
     float * A = (float *) __b2;
@@ -635,11 +659,9 @@ extern "C" __global__ void k_attn_paged_b(void * __b0, void * __b1, void * __b2,
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
-    PagedAttnArgs pa = B.pa;
-    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
-    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl<false>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr, 0, CS + (ulong) seq * B.cs_stride,
+    PagedAttnArgs pa;
+    float * Abase = paged_attn_b_setup(A, B, T, tok, pa);
+    k_attn_paged_d_impl<false>(PB, Abase, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr, 0, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
 
@@ -712,11 +734,9 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
-    PagedAttnArgs pa = B.pa;
-    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
-    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_d_impl<true>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+    PagedAttnArgs pa;
+    float * Abase = paged_attn_b_setup(A, B, T, tok, pa);
+    k_attn_paged_d_impl<true>(PB, Abase, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
                         (const uint *) __b10, T.sel_off, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
@@ -998,43 +1018,72 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     uint * lstamp = (uint *) hd->line_stamp + (ulong) a.slot * cap;
     uint * clk = (uint *) hd->slot_clock + (ulong) a.slot * 4u;
 
+    __shared__ HotPlanReq s_reqs[64];
+    __shared__ uint raw_miss_pids[1024];
     __shared__ uint act_miss_pids[1024];
     __shared__ uint pf_miss_pids[512];
     __shared__ uint w_cnt[8];
-    __shared__ uint step_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s;
+    __shared__ uint step_s, n_raw_s, n_am_s, n_pm_s, act_cnt_s, pf_cnt_s, hits_s;
 
+    const uint n_reqs = min(a.n_reqs, 64u);
+    if (tid < n_reqs) s_reqs[tid] = REQS[tid];
     if (tid == 0u) {
         const uint step = clk[0] + 1u;
         clk[0] = step;
         step_s = step;
+        n_raw_s = 0u;
+        hits_s = 0u;
         act_cnt_s = 0u;
         pf_cnt_s = 0u;
+    }
+    threadgroup_barrier(0);
+    const uint step = step_s;
 
-        // Pass 1a: scan active sealed pages across all `n_reqs` streams; stamp hits, deduplicate misses via 0xFFFE.
-        uint n_am = 0u, hits = 0u;
-        const uint am_lim = min(a.max_act_miss, 1024u);
-        for (uint r = 0u; r < a.n_reqs; r++) {
-            const HotPlanReq & rq = REQS[r];
-            const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
-            const uint * sp = SEL + rq.sel_off;
-            const uint ns = rq.n_sel;
-            const uint slim = rq.sealed_lim;
-            for (uint i = 0u; i < ns; i++) {
-                const uint page = sp[i];
-                if (page >= slim) continue;
-                const uint pid = pt[page];
-                if (pid >= full_n) continue;
-                const ushort line = p2l[pid];
-                if (line < 0xFFFEu) {
-                    lstamp[line] = step;
-                    hits++;
-                } else if (line == 0xFFFFu && n_am < am_lim) {
-                    p2l[pid] = 0xFFFEu;
-                    act_miss_pids[n_am++] = pid;
-                }
+    // Pass 1a (parallel across 8 warps = 8 streams concurrently): lookup `SEL -> PTAB -> p2l`,
+    // stamp hits immediately, and collect raw miss pids into LDS (hiding 100% of DRAM latency!).
+    uint my_hits = 0u;
+    for (uint r = sg; r < n_reqs; r += 8u) {
+        const HotPlanReq & rq = s_reqs[r];
+        const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
+        const uint * sp = SEL + rq.sel_off;
+        const uint ns = rq.n_sel;
+        const uint slim = rq.sealed_lim;
+        for (uint i = lane; i < ns; i += 32u) {
+            const uint page = sp[i];
+            if (page >= slim) continue;
+            const uint pid = pt[page];
+            if (pid >= full_n) continue;
+            const ushort line = p2l[pid];
+            if (line < 0xFFFEu) {
+                lstamp[line] = step;
+                my_hits++;
+            } else if (line == 0xFFFFu) {
+                const uint idx = atomicAdd(&n_raw_s, 1u);
+                if (idx < 1024u) raw_miss_pids[idx] = pid;
             }
         }
-        clk[1] += hits;
+    }
+    // Wave32 hit sum
+    my_hits += (uint) simd_shuffle_xor((int) my_hits, 1);
+    my_hits += (uint) simd_shuffle_xor((int) my_hits, 2);
+    my_hits += (uint) simd_shuffle_xor((int) my_hits, 4);
+    my_hits += (uint) simd_shuffle_xor((int) my_hits, 8);
+    my_hits += (uint) simd_shuffle_xor((int) my_hits, 16);
+    if (lane == 0u) atomicAdd(&hits_s, my_hits);
+    threadgroup_barrier(0);
+
+    if (tid == 0u) {
+        clk[1] += hits_s;
+        const uint n_raw = min(n_raw_s, 1024u);
+        const uint am_lim = min(a.max_act_miss, 1024u);
+        uint n_am = 0u;
+        for (uint j = 0u; j < n_raw && n_am < am_lim; j++) {
+            const uint pid = raw_miss_pids[j];
+            if (p2l[pid] == 0xFFFFu) {
+                p2l[pid] = 0xFFFEu;
+                act_miss_pids[n_am++] = pid;
+            }
+        }
         n_am_s = n_am;
     }
     threadgroup_barrier(0);
@@ -1042,7 +1091,6 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     // Pass 1b: O(cap) 2-tier parallel CLOCK victim selection (256 lines/chunk via wave32 ballot).
     // Tier 0 prefers empty or cold lines (`stamp + 1 < step`); Tier 1 takes remaining `stamp < step`
     // lines (strictly never evicting any line touched on the current `step`).
-    const uint step = step_s;
     const uint n_am = n_am_s;
     const uint start0 = cap ? ((step * 257u) % cap) : 0u;
     for (uint tier = 0u; tier < 2u && act_cnt_s < n_am; tier++) {
@@ -1086,46 +1134,60 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
         }
     }
 
+    // Restore any unscheduled active misses back to 0xFFFF (Host-RAM fallback) in parallel.
+    for (uint j = tid; j < n_am; j += 256u) {
+        const uint pid = act_miss_pids[j];
+        if (p2l[pid] == 0xFFFEu) p2l[pid] = 0xFFFFu;
+    }
     if (tid == 0u) {
-        // Restore any unscheduled active misses back to 0xFFFF (Host-RAM fallback).
-        for (uint j = 0u; j < n_am; j++) {
-            const uint pid = act_miss_pids[j];
-            if (p2l[pid] == 0xFFFEu) p2l[pid] = 0xFFFFu;
-        }
         MISS_ACT[0] = act_cnt_s;
         clk[2] += act_cnt_s;
+        n_raw_s = 0u;
+        n_pm_s = 0u;
+    }
+    threadgroup_barrier(0);
 
-        // Pass 2a: scan dual-topK prefetch pages (`top_k .. prefetch_k`) if enabled.
-        uint n_pm = 0u;
-        if (a.has_pf) {
+    // Pass 2a (parallel across 8 warps): scan dual-topK prefetch pages (`top_k .. prefetch_k`).
+    if (a.has_pf) {
+        for (uint r = sg; r < n_reqs; r += 8u) {
+            const HotPlanReq & rq = s_reqs[r];
+            const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
+            const uint * pf = SEL + rq.pf_off;
+            const uint npf = pf[0];
+            const uint slim = rq.sealed_lim;
+            for (uint i = lane; i < npf; i += 32u) {
+                const uint page = pf[1u + i];
+                if (page >= slim) continue;
+                const uint pid = pt[page];
+                if (pid >= full_n) continue;
+                const ushort line = p2l[pid];
+                if (line < 0xFFFEu) {
+                    lstamp[line] = step; // already hot -> keep warm
+                } else if (line == 0xFFFFu) {
+                    const uint idx = atomicAdd(&n_raw_s, 1u);
+                    if (idx < 1024u) raw_miss_pids[idx] = pid;
+                }
+            }
+        }
+        threadgroup_barrier(0);
+        if (tid == 0u) {
+            const uint n_raw = min(n_raw_s, 1024u);
             const uint pm_lim = min(a.max_pf_miss, 512u);
-            for (uint r = 0u; r < a.n_reqs; r++) {
-                const HotPlanReq & rq = REQS[r];
-                const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
-                const uint * pf = SEL + rq.pf_off;
-                const uint npf = pf[0];
-                const uint slim = rq.sealed_lim;
-                for (uint i = 0u; i < npf; i++) {
-                    const uint page = pf[1u + i];
-                    if (page >= slim) continue;
-                    const uint pid = pt[page];
-                    if (pid >= full_n) continue;
-                    const ushort line = p2l[pid];
-                    if (line < 0xFFFEu) {
-                        lstamp[line] = step; // already hot -> keep warm
-                    } else if (line == 0xFFFFu && n_pm < pm_lim) {
-                        p2l[pid] = 0xFFFEu;
-                        pf_miss_pids[n_pm++] = pid;
-                    }
+            uint n_pm = 0u;
+            for (uint j = 0u; j < n_raw && n_pm < pm_lim; j++) {
+                const uint pid = raw_miss_pids[j];
+                if (p2l[pid] == 0xFFFFu) {
+                    p2l[pid] = 0xFFFEu;
+                    pf_miss_pids[n_pm++] = pid;
                 }
             }
             // Immediately clear temporary 0xFFFE dedup marks back to 0xFFFF; async `k_hot_cache_fill`
             // on `pf_stream` publishes `p2l[pid] = line` ONLY AFTER the Host->VRAM copy completes!
             for (uint j = 0u; j < n_pm; j++) p2l[pf_miss_pids[j]] = 0xFFFFu;
+            n_pm_s = n_pm;
         }
-        n_pm_s = n_pm;
+        threadgroup_barrier(0);
     }
-    threadgroup_barrier(0);
 
     // Pass 2b: O(cap) 2-tier parallel CLOCK victim reservation for dual-topK async prefetch
     // (strictly `stamp < step`, never evicting active pages or earlier victims of this step).

@@ -1512,6 +1512,96 @@ extern "C" __global__ void __launch_bounds__(128) k_mv_f16_b16(void * __b0, void
     k_mv_f16_b_impl<16, 2>(__b1, __b2, __b5, __b7);
 }
 
+// High-occupancy small-M F16 GEMM for packed prefill/gigadecode router (`128x2304`) and loop
+// controller down (`64x4608`, split input `in2`): NR=2 rows/WG x 4 waves split-K across `K`,
+// `NT` tokens/WG (`grid = (row_tiles, ceil(T/NT), 1)`). Replaces CU-starved `k_gemm_p` (1..6 WGs)
+// with 64..512 WGs across 60 CUs, 0 spills, 512 B LDS, exact same `GemmArgs` ABI.
+template <int NT, int NR = 2>
+__device__ __forceinline__ void k_gemm_f16_sm_impl(void * __b0, void * __b1, void * __b2, void * __b5) {
+    const uchar * W = (const uchar *) __b0;
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    const GemmArgs & args = *(const GemmArgs *) __b5;
+    __shared__ float wsum[4][NR][NT];
+
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tile_start) si++;
+    const GSeg & G = args.seg[si];
+    const uint row0 = (blockIdx.x - G.tile_start) * (uint) NR;
+    const uint tok0 = blockIdx.y * (uint) NT;
+    if (row0 >= G.nrows || tok0 >= args.T) return;
+    const uint nt = min((uint) NT, args.T - tok0);
+    const uint tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+
+    const uchar * base = (G.wsrc ? PB : W) + (ulong(G.w_hi) << 32 | G.w_lo);
+    const uchar * wp[NR];
+    #pragma unroll
+    for (uint r = 0; r < NR; r++) {
+        const uint rr = (row0 + r < G.nrows) ? (row0 + r) : (G.nrows - 1);
+        wp[r] = base + (ulong) rr * G.row_bytes;
+    }
+    const uint K = G.K;
+    const uint Kx = G.in2 ? (K >> 1) : K;
+    const float * xin0 = A + G.in_off;
+    const float * xin1 = G.in2 ? (A + G.in2) : nullptr;
+
+    float acc[NR][NT];
+    #pragma unroll
+    for (uint r = 0; r < NR; r++)
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) acc[r][t] = 0.0f;
+
+    #pragma unroll 2
+    for (uint i = tid * 8u; i < K; i += 1024u) {
+        v4u wv[NR];
+        #pragma unroll
+        for (uint r = 0; r < NR; r++) wv[r] = *(const v4u *) (wp[r] + (ulong) i * 2u);
+        const bool second = (xin1 != nullptr) && (i >= Kx);
+        const float * xbase = second ? xin1 : xin0;
+        const uint xi = second ? (i - Kx) : i;
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const float * x = xbase + (ulong) (tok0 + t) * Kx + xi;
+            const v4f xa = *(const v4f *) (x + 0);
+            const v4f xb = *(const v4f *) (x + 4);
+            const v2h x0 = mk_v2h(mk_v2f(xa.x, xa.y));
+            const v2h x1 = mk_v2h(mk_v2f(xa.z, xa.w));
+            const v2h x2 = mk_v2h(mk_v2f(xb.x, xb.y));
+            const v2h x3 = mk_v2h(mk_v2f(xb.z, xb.w));
+            #pragma unroll
+            for (uint r = 0; r < NR; r++) {
+                acc[r][t] = d_fdot2(as_type<v2h>(wv[r].x), x0, acc[r][t]);
+                acc[r][t] = d_fdot2(as_type<v2h>(wv[r].y), x1, acc[r][t]);
+                acc[r][t] = d_fdot2(as_type<v2h>(wv[r].z), x2, acc[r][t]);
+                acc[r][t] = d_fdot2(as_type<v2h>(wv[r].w), x3, acc[r][t]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < NR; r++) {
+        #pragma unroll
+        for (uint t = 0; t < NT; t++) {
+            if (t >= nt) break;
+            const float s = simd_sum(acc[r][t]);
+            if (lane == 0) wsum[wave][r][t] = s;
+        }
+    }
+    __syncthreads();
+    if (wave < (uint) NR && lane < nt && row0 + wave < G.nrows) {
+        A[G.out_off + (ulong) (tok0 + lane) * G.ldo + row0 + wave] =
+            wsum[0][wave][lane] + wsum[1][wave][lane] + wsum[2][wave][lane] + wsum[3][wave][lane];
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_gemm_f16_sm8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_gemm_f16_sm_impl<8, 2>(__b0, __b1, __b2, __b5);
+}
+
+extern "C" __global__ void __launch_bounds__(128) k_gemm_f16_sm16(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    k_gemm_f16_sm_impl<16, 2>(__b0, __b1, __b2, __b5);
+}
+
 // ------------------------------------------------------------------------------------------------
 // k_ctrl_apply with fp16 gain/forget matrices, over T tokens. Same body and numerics as
 // k_ctrl_apply_f16; the ss/ctrlg slots live inside the token's slice here, so `toff` replaces the

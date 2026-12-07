@@ -496,6 +496,7 @@ pub const KERNELS: &[&str] = &[
     "k_score_pages_quest", "k_select_sparse_pages_gpu",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_q8_b16", "k_mv_q8_b32", "k_mv_f16_b", "k_mv_f16_b8", "k_mv_f16_b16",
+    "k_gemm_f16_sm8", "k_gemm_f16_sm16",
     "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
     "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
     "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
@@ -507,7 +508,7 @@ pub const KERNELS: &[&str] = &[
     "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b", "k_kv_fakequant_paged", "k_kv_fakequant_kivi_page",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
-    "k_scale_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
+    "k_scale_f32", "k_blend_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
     "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
     "k_verify_kvprep_multi", "k_verify_postconv_multi",
     "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_kivi_gqa_multi", "k_attn_verify_combine_multi",
@@ -633,23 +634,26 @@ struct KiviQuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qc
 #[allow(dead_code)]
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestSelectArgs { n_mapped: u32, n_sinks: u32, n_cand: u32, top_k: u32, sel_off: u32, prefetch_k: u32, pf_off: u32, pad2: u32 }
-/// Max streams per `k_quest_score_select_b` dispatch (`QUEST_B_MAX` in `src/hip_kivi.hip`)
-const QUEST_B_MAX: usize = 16;
+/// Per-stream request entry in pinned ring for `k_quest_score_select_b` (`QuestBatchReq` in `src/hip_kivi.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(super) struct QuestBatchReq {
+    pub q_off: u32,
+    pub tau: f32,
+    pub slice_off: u32,
+    pub n_mapped: u32,
+    pub n_sinks: u32,
+    pub n_cand: u32,
+    pub top_k: u32,
+    pub sel_off: u32,
+    pub prefetch_k: u32,
+    pub pf_off: u32,
+}
 /// Zero-copy fused batched Quest score + top-K (+ optional dual-topK prefetch) selector (`k_quest_score_select_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QuestScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
     mode: u32, n_pages: u32, kivi_bits: u32, pad0: u32,
-    q_off: [u32; QUEST_B_MAX],
-    tau: [f32; QUEST_B_MAX],
-    slice_off: [u32; QUEST_B_MAX],
-    n_mapped: [u32; QUEST_B_MAX],
-    n_sinks: [u32; QUEST_B_MAX],
-    n_cand: [u32; QUEST_B_MAX],
-    top_k: [u32; QUEST_B_MAX],
-    sel_off: [u32; QUEST_B_MAX],
-    prefetch_k: [u32; QUEST_B_MAX],
-    pf_off: [u32; QUEST_B_MAX],
+    reqs_ptr: u64,
 }
 /// Per-stream request handed to `Engine::sparse_select_batch_gpu`
 #[derive(Clone, Copy)]
@@ -789,6 +793,8 @@ struct GatedBiasArgs { out_off: u32, bias_off: u32, gate_off: u32, tstride: u32,
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ScaleF32Args { out_off: u32, tstride: u32, ntok: u32, dim: u32, scale: f32, pad: [u32; 3] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
+struct BlendF32Args { dst_off: u32, src_off: u32, n: u32, pad: u32, a: f32, b: f32, pad2: [f32; 2] }
+#[repr(C)] #[derive(Clone, Copy, Default)]
 struct LowRankArgs { x_off: u32, a_off: u32, b_off: u32, out_off: u32, tstride: u32, ntok: u32, dim: u32, r: u32, gate_off: u32, has_gate: u32, pad: [u32; 2] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LogitBiasArgs { logits_off: u32, tstride: u32, ntok: u32, n_pairs: u32 }
@@ -862,6 +868,9 @@ struct SparseState {
     /// per-stream count of complete logical pages `[0 .. summarized_to[seq])` already summarized
     /// (authoritative in disk-tier logical-page mode; updated in pid-keyed mode for `sparse_can_select`)
     summarized_to: Vec<Cell<usize>>,
+    /// pinned host ring of `QuestBatchReq` descriptors for single-dispatch wide-B `k_quest_score_select_b`
+    quest_req_ring: Buf,
+    quest_req_cur: Cell<usize>,
     /// last summarized `PageFreelist::gen(pid)` for each physical full-attention pid (pid-keyed mode)
     pid_gen: RefCell<Vec<u64>>,
     /// scratch host-visible buffer holding a direct list of physical pids to summarize
@@ -1136,6 +1145,11 @@ pub struct BArena {
     sk: u32, sv: u32,
     wo_y: u32, ffn_y: u32, rlog: u32, sel: u32, perm: u32, inv: u32, tiles: u32, ntiles: u32,
     tiles_gu: u32, ntiles_gu: u32, act: u32, yd: u32, end: u32,
+    /// start of Phase 1/2 scratch (dead after all layers complete -> reused for batched LM-head logits)
+    phase_base: u32,
+    /// contiguous free scratch inside Phase 1 during attention (`cat_u[0]..wo_y_end`) for decode split-K partials
+    attn_part_off: u32,
+    attn_part_floats: u32,
     /// tokens this layout was sized for (0: no batch arena allocated)
     cap: usize,
 }
@@ -1157,6 +1171,7 @@ impl BArena {
         b.sv = take_p(&mut o, NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
 
         let phase_base = o;
+        b.phase_base = phase_base;
 
         // Phase 1 (Attention): dead as soon as `k_postconv_b` writes `mid` into `b.vec0`.
         let mut o1 = phase_base;
@@ -1181,6 +1196,8 @@ impl BArena {
             b.ctrlg[i] = take_p(&mut o1, t * 64);
         }
         b.wo_y = take_p(&mut o1, t * E);
+        b.attn_part_off = b.cat_u[0];
+        b.attn_part_floats = o1 - b.cat_u[0];
 
         // Phase 2 (FFN / MoE): aliased cleanly over Phase 1 scratch (`mid` lives in `b.vec0`, `msg[3]` & `cat_m[3]` in persistent).
         let mut o2 = phase_base;
@@ -1659,8 +1676,13 @@ pub struct Engine {
     batched: std::cell::RefCell<Option<BatchDec>>,
     /// phase 3c: per-stream SplitMix64 RNG states on the GPU (`u64[streams]`) for GPU top-k/top-p sampling
     rng: Buf,
-    /// phase 3c: reusable metadata buffer (`u32[]`) for packed multi-sequence prefill dispatches
-    packed_meta: std::cell::RefCell<Option<Buf>>,
+    /// phase 3c / unified gigadecode: 4-slot VRAM metadata ring (`u32[]`) async-copied from pinned host staging
+    packed_meta: std::cell::RefCell<[Option<Buf>; 4]>,
+    packed_meta_host: std::cell::RefCell<[Option<Buf>; 4]>,
+    packed_meta_slot: std::cell::Cell<usize>,
+    /// pinned host ring buffer for wide (>8 stream) `AttnTok` descriptors in packed decode attention
+    packed_attn_tok_ring: std::cell::RefCell<Option<Buf>>,
+    packed_attn_tok_cur: std::cell::Cell<usize>,
     /// multimodal vision embedding overrides per stream (`pos -> [f32; E]`), bypassing `tok_embd` + `tok_norm`
     embd_overrides: RefCell<Vec<std::collections::HashMap<usize, Vec<f32>>>>,
     /// lazy GPU staging buffers `(embds_f32, rows_u32)` for `k_embed_override` (0 VRAM when unused)
@@ -2096,15 +2118,20 @@ impl Engine {
                 let max_fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
                 want_hot_lines.min(1536).min(max_fp) * crate::paged::FULL_SLOTS * full_fmt.page_bytes()
             } else { 0 };
+            // Fixed-point loop: re-plan whenever either `ws_slots` or `max_gu + max_dn` grows
+            // (e.g. pass 1 spills only `gu` -> pass 2 spills `dn` too -> ring bytes grow by `dn`).
             ws_slots = crate::wstream::WeightStream::choose_slots(n_outer0.max(min_outer_spill));
             let mut stage_bytes = ws_slots * (max_gu0 + max_dn0);
-            pl = crate::tier::plan_with_spill(&g, budget.saturating_sub(stage_bytes + hot_floor), min_outer_spill);
-            let (n_outer1, max_gu1, max_dn1) = pl.outer_host_moe_stats();
-            let slots1 = crate::wstream::WeightStream::choose_slots(n_outer1.max(min_outer_spill));
-            if slots1 != ws_slots {
-                ws_slots = slots1;
-                stage_bytes = ws_slots * (max_gu1 + max_dn1);
+            for _ in 0..4 {
                 pl = crate::tier::plan_with_spill(&g, budget.saturating_sub(stage_bytes + hot_floor), min_outer_spill);
+                let (n_outer1, max_gu1, max_dn1) = pl.outer_host_moe_stats();
+                let slots1 = crate::wstream::WeightStream::choose_slots(n_outer1.max(min_outer_spill));
+                let stage1 = slots1 * (max_gu1 + max_dn1);
+                if slots1 == ws_slots && stage1 == stage_bytes {
+                    break;
+                }
+                ws_slots = slots1;
+                stage_bytes = stage1;
             }
         }
         let (w, whost) = gpu.load_weights(&g, &mut pl);
@@ -2387,7 +2414,8 @@ impl Engine {
             pf_listed: std::cell::Cell::new(std::env::var("INK_PF_LISTED").is_ok()),
             listed_prefills: std::cell::Cell::new(0),
             spec: RefCell::new(None), dspark: RefCell::new(None), dspark_taps: RefCell::new(None), batched: Default::default(),
-            rng, packed_meta: Default::default(),
+            rng, packed_meta: RefCell::new([None, None, None, None]), packed_meta_host: RefCell::new([None, None, None, None]), packed_meta_slot: Cell::new(0),
+            packed_attn_tok_ring: RefCell::new(None), packed_attn_tok_cur: Cell::new(0),
             embd_overrides: RefCell::new((0..streams).map(|_| std::collections::HashMap::new()).collect()),
             embd_ovr_buf: RefCell::new(None),
             latent_buf: RefCell::new(None),
@@ -2491,14 +2519,24 @@ impl Engine {
                     }
                     let spare_after_sum = page_budget_bytes.saturating_sub(swa_min_bytes + n_full_p * sum_per_page);
                     if want_hot_lines > 0 && spare_after_sum > 0 {
-                        // Once mandatory `swa_min` and Quest summaries are covered, prioritize the
-                        // VRAM hot-page cache up to `want_hot_lines` (avoiding LRU thrash when
-                        // `B * (top_k + sink + recent)` exceeds `cap_pages`), leaving remaining
-                        // VRAM for surplus SWA pages.
+                        // Once mandatory `swa_min` (+ 1 extra chunk of SWA prefill slack) and Quest
+                        // summaries are covered, let the VRAM hot-page cache absorb surplus VRAM up
+                        // to `(streams * 64).min(4096)` (or explicit `hot_cache_ovr`) instead of
+                        // inflating unused SWA pages; this drastically lifts long-context hot-cache
+                        // hit rates at B=32..64!
                         let p2l_bytes = n_full * n_full_p * 2;
+                        let swa_slack_bytes = chunk.div_ceil(crate::paged::KV_BLK) * n_swa * swa_pb;
                         let max_hot_vram = spare_after_sum.saturating_sub(p2l_bytes);
                         let line_bytes = n_full * full_pb + n_full * 8;
-                        hot_cap_pages = want_hot_lines.min(n_full_p).min(max_hot_vram / line_bytes);
+                        let hot_cap_hi = match hot_cache_ovr {
+                            Some(n) => n.min(65534),
+                            None => want_hot_lines.max((streams * 64).min(4096)),
+                        };
+                        let hot_from_surplus = spare_after_sum
+                            .saturating_sub(p2l_bytes + swa_slack_bytes)
+                            / line_bytes;
+                        let target_hot = hot_from_surplus.max(want_hot_lines).min(hot_cap_hi);
+                        hot_cap_pages = target_hot.min(n_full_p).min(max_hot_vram / line_bytes);
                     }
                     let hot_vram = hot_cap_pages * (n_full * full_pb + n_full * 8) + n_full * n_full_p * 2;
                     let vram_for_swa = page_budget_bytes.saturating_sub(n_full_p * sum_per_page + if hot_cap_pages > 0 { hot_vram } else { 0 });
@@ -2647,6 +2685,8 @@ impl Engine {
                     cand_keys_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
                     mapped_pages_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
                     summarized_to: (0..n_str).map(|_| Cell::new(0)).collect(),
+                    quest_req_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<QuestBatchReq>()),
+                    quest_req_cur: Cell::new(0),
                     pid_gen: RefCell::new(vec![0u64; if key_by_pid && !in_place_kivi { n_pages } else { 0 }]),
                     pid_list_buf: RefCell::new(None),
                     disk_pages_read: Cell::new(0),
@@ -2855,8 +2895,27 @@ impl Engine {
         let t = t.div_ceil(64) * 64;
         if t <= self.ba.get().cap { return; }
         let nb = BArena::new(self.ar.total, t, self.kvb);
-        self.realloc_act(nb.end as usize * 4);
+        let cur_bytes = self.act.borrow().length();
+        let need_bytes = (nb.end as usize * 4).max(cur_bytes);
+        self.realloc_act(need_bytes);
         self.ba.set(nb);
+    }
+
+    /// Ensure `self.act` has room after `b.phase_base` for `want_count` batched LM-head output rows
+    /// (`fout` + `[want_count][vocab_pad + 512]` logits/amax scratch) so all streams run in ONE
+    /// `k_gemm_qx` pass with zero extra buffer allocation (at `cap=512`, `b.end` already covers 64+ rows!).
+    pub(super) fn ensure_batch_logits(&self, total_t: usize, want_count: usize) {
+        if want_count < 2 { return; }
+        let b = self.ba.get();
+        let align64 = |n: usize| n.div_ceil(64) * 64;
+        let row_stride = align64(self.ar.vocab_pad as usize) + 512;
+        let fout_floats = align64(total_t * E) + if want_count < total_t { align64(want_count * E) } else { 0 };
+        let need_floats = (b.phase_base as usize) + fout_floats + want_count.min(MAX_BATCH) * row_stride;
+        let need_bytes = (b.end as usize).max(need_floats) * 4;
+        if self.act.borrow().length() < need_bytes {
+            self.gpu.sync();
+            self.realloc_act(need_bytes);
+        }
     }
     /// Allocate everything a prefill of `t` tokens ending at context length `n` needs and let the GPU map it now.
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock

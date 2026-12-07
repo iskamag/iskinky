@@ -961,7 +961,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
     __shared__ float rs[3][NREL];
     __shared__ float kc[HD], vc[HD];
     __shared__ float red[4][8];
-    __shared__ float kbias[3];
+    __shared__ float kbias[3], sink_s[3];
     const uint sp = tgp.x, g = tgp.y;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
@@ -1002,11 +1002,9 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
     float tot[5];
     for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
 
-    float q_reg[3];
     for (int h = 0; h < 3; h++) {
         const float f = clamp(QK_CLIP / (sqrt(tot[h]) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
-        q_reg[h] = q[h] * f;
-        ((float *) qs4[h])[tid] = q_reg[h];
+        ((float *) qs4[h])[tid] = q[h] * f;
     }
     if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
     if (owns) {
@@ -1024,8 +1022,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
             kivi_tail_row_ptr(KV, n_slots, pa.n_pages, kivi_bits, seq, pa.slot, 1u, g, trow)[tid] = (signed char) (int) qv;
         }
     }
-    float sink[3];
-    for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
+    if (tid < 3u) sink_s[tid] = A[a.sink_off + g * 3u + tid];
     threadgroup_barrier(0);
 
     const float * relb = (const float *) (PB + a.relbias_w);
@@ -1038,8 +1035,6 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
 
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, l[3] = {0, 0, 0};
     v4f o[3] = {mk_v4f(0, 0, 0, 0), mk_v4f(0, 0, 0, 0), mk_v4f(0, 0, 0, 0)};
-    v4f rl[3];
-    for (int h = 0; h < 3; h++) rl[h] = *(const v4f *) (&rs[h][pp * 4]);
 
     // Outer loop: EXACTLY one 32-token page per iteration (warp-uniform sealed vs tail decision!).
     for (uint jb = j0; jb < j1; jb += KV_PAGE) {
@@ -1063,8 +1058,9 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
             const float ks = KIVI_UFP8_LUT[kh[HD + tid]] * inv_klv;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                ((float *) qs_page[h])[tid] = q_reg[h] * ks;
-                const float bz = simd_sum(q_reg[h] * kz);
+                const float qh = ((const float *) qs4[h])[tid];
+                ((float *) qs_page[h])[tid] = qh * ks;
+                const float bz = simd_sum(qh * kz);
                 if (lane == 0u) red[sg][h] = bz;
             }
             threadgroup_barrier(0);
@@ -1072,9 +1068,6 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
             threadgroup_barrier(0);
 
             // Step 2: 32-token pure-integer K dot + rel_bias + online softmax
-            // `has_self_in_sealed` is warp-uniform and false on every normal decode step; it is true
-            // only for `prefill_contrast` at a page-aligned prompt end `(pos + 1) % 32 == 0` where the
-            // page is already sealed and only the self-token `a.pos` uses fresh `kc`/`vc`.
             const bool has_self_in_sealed = owns && (a.pos >= page_p0) && (a.pos < page_p0 + KV_PAGE);
             float acc[3] = {0.0f, 0.0f, 0.0f};
             if (valid) {
@@ -1094,32 +1087,32 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
                 if (d < EXT) {
                     const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
                     #pragma unroll
-                    for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(*(const v4f *) (&rs[h][pp * 4]), bb);
                 }
                 if (a.lastbias != 0.0f && p == a.pos) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
             }
-            float pr[3], sc_[3];
+            float pr[3];
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float t = acc[h];
                 t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-                t = valid ? t - sink[h] : -INFINITY;
+                t = valid ? t - sink_s[h] : -INFINITY;
                 const float mx = max(m[h], simd_max(t));
                 if (mx == -INFINITY) {
-                    sc_[h] = 0.0f; pr[h] = 0.0f;
+                    pr[h] = 0.0f;
                 } else {
-                    sc_[h] = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
+                    const float sc_h = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
                     pr[h] = valid ? exp(t - mx) : 0.0f;
-                    l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                    l[h] = l[h] * sc_h + simd_sum(pr[h]) * 0.25f;
                     m[h] = mx;
-                    o[h] *= sc_[h];
+                    o[h] *= sc_h;
                 }
             }
 
             // Step 3: page-amortized pure-integer V accumulate (scale applied ONCE after 8 tokens!)
             v4f raw_v[3] = {mk_v4f(0, 0, 0, 0), mk_v4f(0, 0, 0, 0), mk_v4f(0, 0, 0, 0)};
             float mass[3] = {0.0f, 0.0f, 0.0f};
-            #pragma unroll
+            #pragma unroll 1
             for (ushort q_i = 0; q_i < 8; q_i++) {
                 const uint pq_off = sg * 8u + q_i;
                 if (jb + pq_off >= j1) break;
@@ -1183,26 +1176,27 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
                 const uint d = a.pos - p;
                 if (d < EXT) {
                     const v4f bb = *(const v4f *) (relb + d * NREL + pp * 4);
-                    for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
+                    for (int h = 0; h < 3; h++) acc[h] += dot(*(const v4f *) (&rs[h][pp * 4]), bb);
                 }
                 if (a.lastbias != 0.0f && p == a.pos) for (int h = 0; h < 3; h++) acc[h] += a.lastbias * 0.25f;
             }
-            float pr[3], sc_[3];
+            float pr[3];
             for (int h = 0; h < 3; h++) {
                 float t = acc[h];
                 t += simd_shuffle_xor(t, 1); t += simd_shuffle_xor(t, 2);
-                t = valid ? t - sink[h] : -INFINITY;
+                t = valid ? t - sink_s[h] : -INFINITY;
                 const float mx = max(m[h], simd_max(t));
                 if (mx == -INFINITY) {
-                    sc_[h] = 0.0f; pr[h] = 0.0f;
+                    pr[h] = 0.0f;
                 } else {
-                    sc_[h] = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
+                    const float sc_h = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - mx);
                     pr[h] = valid ? exp(t - mx) : 0.0f;
-                    l[h] = l[h] * sc_[h] + simd_sum(pr[h]) * 0.25f;
+                    l[h] = l[h] * sc_h + simd_sum(pr[h]) * 0.25f;
                     m[h] = mx;
-                    o[h] *= sc_[h];
+                    o[h] *= sc_h;
                 }
             }
+            #pragma unroll 1
             for (ushort q_i = 0; q_i < 8; q_i++) {
                 const uint pq_off = sg * 8u + q_i;
                 if (jb + pq_off >= j1) break;
@@ -1228,6 +1222,24 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
     if (lane == 0) for (int h = 0; h < 3; h++) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
     for (int h = 0; h < 3; h++) os_[sg][h][lane] = o[h];
     threadgroup_barrier(0);
+    if (a.nsplit == 1u && a.pad == 0u) {
+        // Direct single-split reduction straight to output (zero global partial write/atomic/readback!).
+        for (int h = 0; h < 3; h++) {
+            float M = 0.0f;
+            for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
+            float L = exp(-M), O = 0.0f;
+            for (int s2 = 0; s2 < 4; s2++) {
+                if (ms_[s2][h] != -INFINITY) {
+                    const float w = exp(ms_[s2][h] - M);
+                    L += w * ls_[s2][h];
+                    O += w * ((const float *) os_[s2][h])[tid];
+                }
+            }
+            const uint i = (g * 3u + h) * HD + tid;
+            A[a.out_off + i] = (O / L) * sigm(A[a.gate_off + i]);
+        }
+        return;
+    }
     for (int h = 0; h < 3; h++) {
         float M = -INFINITY;
         for (int s2 = 0; s2 < 4; s2++) M = max(M, ms_[s2][h]);
@@ -1299,15 +1311,15 @@ __device__ __forceinline__ void k_attn_paged_kivi_b_launch(void * __b1, void * _
     const uint par = T.par & 1u;
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
+    const bool packed = ((T.par >> 16) & 1u) != 0u;
+    const bool packed_cd = ((T.par >> 17) & 1u) != 0u;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
-    PagedAttnArgs pa = B.pa;
+    PagedAttnArgs pa;
+    float * Abase = paged_attn_b_setup((float *) __b2, B, T, tok, pa);
     if (HAS_LOCAL) pa.local_idx = T.slice;
-    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
-    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    const uint tail_pos0 = kb.pad0 ? (kb.pad0 - 1u) : (T.pos & ~31u);
+    const uint tail_pos0 = kb.pad0 ? (kb.pad0 - 1u) : ((packed && !packed_cd) ? ((T.pos + 1u) & ~31u) : (T.pos & ~31u));
     k_attn_paged_kivi_core<LISTED, HAS_LOCAL>(
-        (const uchar *) __b1, (float *) __b2 + (ulong) T.slice * B.tstride, (uchar *) __b3,
+        (const uchar *) __b1, Abase, (uchar *) __b3,
         ptab + B.pt_base + (ulong) seq * B.pt_stride, LISTED ? (const uint *) __b10 : nullptr,
         HAS_LOCAL ? (const uchar *) __b6 : nullptr, (float *) __b4 + (ulong) seq * B.cs_stride,
         pa, LISTED ? T.sel_off : 0u, kb.n_slots, seq, tail_pos0, kb.kivi_bits, (atomic_uint *) __b7,
@@ -1434,22 +1446,25 @@ extern "C" __global__ void k_score_pages_kivi(void * __b0, void * __b1, void * _
     }
 }
 
-#define QUEST_B_MAX      16u
 #define QUEST_SCORE_TILE 256u
+
+struct QuestBatchReq {
+    uint q_off;
+    float tau;
+    uint slice_off;
+    uint n_mapped;
+    uint n_sinks;
+    uint n_cand;
+    uint top_k;
+    uint sel_off;
+    uint prefetch_k;
+    uint pf_off;
+};
 
 struct QuestScoreSelectBArgs {
     uint slot, n_slots, qclip_w, n_reqs;
     uint mode, n_pages, kivi_bits, pad0;
-    uint q_off[QUEST_B_MAX];
-    float tau[QUEST_B_MAX];
-    uint slice_off[QUEST_B_MAX];
-    uint n_mapped[QUEST_B_MAX];
-    uint n_sinks[QUEST_B_MAX];
-    uint n_cand[QUEST_B_MAX];
-    uint top_k[QUEST_B_MAX];
-    uint sel_off[QUEST_B_MAX];
-    uint prefetch_k[QUEST_B_MAX];
-    uint pf_off[QUEST_B_MAX];
+    ulong reqs_ptr;
 };
 
 // Branchless bitwise IEEE-754 decoders for KIVI FP8 headers (bit-identical to KIVI_E3M4_LUT /
@@ -1559,15 +1574,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
 
     const uint r = blockIdx.x;
     if (r >= a.n_reqs) return;
+    const QuestBatchReq rq = ((const QuestBatchReq *) a.reqs_ptr)[r];
 
     const uint tid = threadIdx.x;
     const uint g = tid >> 5;
     const uint lane = tid & 31u;
 
-    const uint nc = min(a.n_cand[r], 4096u);
-    const uint * KEYS = KEYS_BASE + a.slice_off[r];
-    const uint * MAPPED = MAPPED_BASE + a.slice_off[r];
-    uint * SEL = SEL_BASE + a.sel_off[r];
+    const uint nc = min(rq.n_cand, 4096u);
+    const uint * KEYS = KEYS_BASE + rq.slice_off;
+    const uint * MAPPED = MAPPED_BASE + rq.slice_off;
+    uint * SEL = SEL_BASE + rq.sel_off;
 
     __shared__ float sc[4096];
     __shared__ uchar picked[4096];
@@ -1578,9 +1594,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
     __shared__ uint s_out_cnt, s_pf_cnt;
 
     // 1. Prepare all 24 query heads once per stream in registers (wave g owns group g, 4 dims/lane).
-    const float * qptr = A + (ulong) a.q_off[r];
+    const float * qptr = A + (ulong) rq.q_off;
     const float * qclip = (const float *) (PB + a.qclip_w);
-    const float tau = a.tau[r];
+    const float tau = rq.tau;
     float q[3][4];
     if (a.mode == 1u) {
         #pragma unroll
@@ -1734,8 +1750,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
     // 3. Deterministic top-K (+ optional dual-topK prefetch) selection in LDS (lowest index wins ties).
     //    Uses RDNA2 DPP argmax (1 __shfl vs 5 ds_bpermutes) and double-buffered `wv[2][8]`/`wi[2][8]`
     //    so each `k` iteration takes ONLY 1 `threadgroup_barrier(0)`; `nc <= 256` (<=8K ctx) stays in registers!
-    const uint top_k = a.top_k[r];
-    const uint prefetch_k = a.prefetch_k[r];
+    const uint top_k = rq.top_k;
+    const uint prefetch_k = rq.prefetch_k;
     const uint k_pick = min(top_k, nc);
     const uint k_wide = (prefetch_k > top_k) ? min(prefetch_k, nc) : k_pick;
     float my_sc = (nc <= 256u && tid < nc) ? sc[tid] : -INFINITY;
@@ -1785,13 +1801,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
 
     // 4. Compact ascending indices in LDS (reusing dead `sc[]` and `gsc[][]`) and emit `SEL` / `PF`
     //    in parallel across 256 threads. Bit 31 of `n_mapped[r]` skips all `MAPPED` PCIe reads.
-    const uint n_mapped_raw = a.n_mapped[r];
+    const uint n_mapped_raw = rq.n_mapped;
     const bool mapped_id = (n_mapped_raw & 0x80000000u) != 0u;
     const uint n_mapped = n_mapped_raw & 0x7FFFFFFFu;
     const bool emit_pf = (prefetch_k > top_k);
     if (tid == 0u) {
-        const uint n_sinks = a.n_sinks[r];
-        const uint n_cand = a.n_cand[r];
+        const uint n_sinks = rq.n_sinks;
+        const uint n_cand = rq.n_cand;
         uint * out_idx = (uint *) sc;
         uint * pf_idx = (uint *) gsc;
         uint out = 0u, pcnt = 0u;
@@ -1821,7 +1837,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_quest_score_select_b(
     if (emit_pf) {
         const uint pcnt = s_pf_cnt;
         const uint * pf_idx = (const uint *) gsc;
-        uint * PF = SEL_BASE + a.pf_off[r];
+        uint * PF = SEL_BASE + rq.pf_off;
         if (tid == 0u) PF[0] = pcnt;
         for (uint i = tid; i < pcnt; i += 256u) {
             const uint idx = pf_idx[i];

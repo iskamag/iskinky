@@ -601,6 +601,7 @@ static bool test_fused_quest_score_select_b() {
         fa.mode = mode;
         fa.n_pages = n_pages;
         fa.kivi_bits = kivi_bits;
+        std::vector<QuestBatchReq> h_reqs(n_reqs);
 
         for (uint r = 0; r < n_reqs; r++) {
             uint n_map = n_sinks[r] + n_cand[r] + n_recent[r];
@@ -609,16 +610,16 @@ static bool test_fused_quest_score_select_b() {
             uint q_off = r * q_stride + 16u;
             uint sl_off = r * max_slice;
 
-            fa.q_off[r] = q_off;
-            fa.tau[r] = taus[r];
-            fa.slice_off[r] = sl_off;
-            fa.n_mapped[r] = n_map | (((r & 1u) == 0u) ? 0x80000000u : 0u);
-            fa.n_sinks[r] = n_sinks[r];
-            fa.n_cand[r] = n_cand[r];
-            fa.top_k[r] = top_k[r];
-            fa.sel_off[r] = sel_off;
-            fa.prefetch_k[r] = prefetch_k[r];
-            fa.pf_off[r] = pf_off;
+            h_reqs[r].q_off = q_off;
+            h_reqs[r].tau = taus[r];
+            h_reqs[r].slice_off = sl_off;
+            h_reqs[r].n_mapped = n_map | (((r & 1u) == 0u) ? 0x80000000u : 0u);
+            h_reqs[r].n_sinks = n_sinks[r];
+            h_reqs[r].n_cand = n_cand[r];
+            h_reqs[r].top_k = top_k[r];
+            h_reqs[r].sel_off = sel_off;
+            h_reqs[r].prefetch_k = prefetch_k[r];
+            h_reqs[r].pf_off = pf_off;
 
             // Reference 2-kernel path for stream `r`
             void * d_keys_r = (uint *) d_keys + sl_off;
@@ -648,11 +649,15 @@ static bool test_fused_quest_score_select_b() {
         }
 
         // Fused batched 1-dispatch kernel across all 4 streams at once
+        void * d_reqs = dev_alloc(n_reqs * sizeof(QuestBatchReq));
+        CK(hipMemcpy(d_reqs, h_reqs.data(), n_reqs * sizeof(QuestBatchReq), hipMemcpyHostToDevice));
+        fa.reqs_ptr = (ulong) d_reqs;
         void * d_fa = dev_alloc(sizeof(fa)); CK(hipMemcpy(d_fa, &fa, sizeof(fa), hipMemcpyHostToDevice));
         void * fargs[12] = { nullptr, d_pb, d_a, nullptr, nullptr, d_fa, nullptr, nullptr, (void *) d_data, d_sel_fused, d_keys, d_mapped };
         launch12(fn((const void *) k_quest_score_select_b), n_reqs, 1, 1, 256, fargs);
         CK(hipDeviceSynchronize());
         CK(hipFree(d_fa));
+        CK(hipFree(d_reqs));
 
         std::vector<uint> h_ref(sel_words), h_fus(sel_words);
         CK(hipMemcpy(h_ref.data(), d_sel_ref, sel_words * 4, hipMemcpyDeviceToHost));

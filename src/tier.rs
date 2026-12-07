@@ -53,10 +53,13 @@ fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-/// Interleaved outer-layer spill order (Tail/Stem alternated with max spacing so async SDMA
-/// weight streaming hides DMA behind the 36-layer VRAM loop core and Tail/Stem compute):
-/// first to spill -> last to spill: `[18, 0, 21, 3, 19, 1, 22, 4, 20, 2, 23, 5]`.
-pub const OUTER_SPILL_ORDER: [usize; 12] = [18, 0, 21, 3, 19, 1, 22, 4, 20, 2, 23, 5];
+/// Interleaved outer-layer spill order (Tail/Stem spaced so async SDMA weight streaming hides DMA
+/// behind the 36-layer VRAM loop core and Tail/Stem compute):
+/// first to spill -> last to spill: `[18, 0, 5, 22, 19, 2, 23, 3, 20, 1, 21, 4]`.
+/// At 2 layers (`[0, 18]`), gaps are 42 layers (`0->18`) and 6 tail + lm_head (~7.5L).
+/// At 3 layers (`[0, 5, 18]`), gaps are 5 layers (`0->5`), 37 layers (`5->18`), and 6 tail + lm_head
+/// (`18->0`), AND only 1 tail layer (`18`) is offloaded so `--loop-cd` contrast tail stays 100% resident!
+pub const OUTER_SPILL_ORDER: [usize; 12] = [18, 0, 5, 22, 19, 2, 23, 3, 20, 1, 21, 4];
 
 /// Higher return value = earlier spill to Host RAM (placed later in the greedy Device fill).
 fn outer_spill_rank(layer: usize) -> u32 {
@@ -198,21 +201,21 @@ mod tests {
         let mut names = vec![
             ("token_embd.weight", false),
             ("blk.0.ffn_gate_up_exps.weight", true),
-            ("blk.5.ffn_down_exps.weight", true),
+            ("blk.4.ffn_down_exps.weight", true),
             ("blk.6.ffn_gate_up_exps.weight", true),
             ("blk.17.ffn_down_exps.weight", true),
             ("blk.18.ffn_gate_up_exps.weight", true),
-            ("blk.23.ffn_down_exps.weight", true),
+            ("blk.21.ffn_down_exps.weight", true),
         ];
         names.sort_by(|a, b| expert_tier_key(a.0, a.1).cmp(&expert_tier_key(b.0, b.1)));
         let ordered: Vec<&str> = names.into_iter().map(|(n, _)| n).collect();
         // Non-expert first, then 3x loop core (17, 6), then 1x outer layers with interleaved spill
-        // order at the tail (L5/L23 stay resident longest; L0 and L18 spill first!).
+        // order at the tail (L4/L21 stay resident longest; L0 and L18 spill first!).
         assert_eq!(ordered[0], "token_embd.weight");
         assert_eq!(ordered[1], "blk.17.ffn_down_exps.weight");
         assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
-        assert_eq!(ordered[3], "blk.5.ffn_down_exps.weight");
-        assert_eq!(ordered[4], "blk.23.ffn_down_exps.weight");
+        assert_eq!(ordered[3], "blk.4.ffn_down_exps.weight");
+        assert_eq!(ordered[4], "blk.21.ffn_down_exps.weight");
         assert_eq!(ordered[5], "blk.0.ffn_gate_up_exps.weight");
         assert_eq!(ordered[6], "blk.18.ffn_gate_up_exps.weight");
         assert!(is_host_always("token_embd.weight"));

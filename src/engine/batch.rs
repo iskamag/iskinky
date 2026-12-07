@@ -245,6 +245,45 @@ impl Engine {
         let cd = logits && alpha != 0.0;
         let dual_tail = cd && self.dual_tail_enabled(items.len());
         let ntok = items.len();
+
+        // Unified Tiled-GEMM Gigadecode fast path (`B >= 16`, configurable via `INK_GEMM_DECODE_MIN`,
+        // opt-out via `INK_NO_GEMM_DECODE=1`): routes wide-B decode through `encode_prefill_packed_ex`
+        // so QKV/WO/LM-head use 64-col `k_gemm_qx`, Router/CtrlDown use high-occupancy `k_gemm_f16_sm16`,
+        // MoE uses LDS-tiled `k_moe_gemm_q9` + `k_moe_down_q` + async SDMA `WeightStream`, and attention
+        // uses fast adaptive split-K decode attention + Quest + VRAM hot-cache!
+        let gemm_min = std::env::var("INK_GEMM_DECODE_MIN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16);
+        let use_gemm_decode = ntok >= gemm_min
+            && ntok <= self.chunk
+            && !strict_parity()
+            && !env_flag("INK_NO_GEMM_DECODE")
+            && cfg.inject.is_none()
+            && !cfg.hidden
+            && !cfg.stats
+            && self.loop_kv.is_per_loop();
+        if use_gemm_decode {
+            if self.ba.get().cap < ntok {
+                self.gpu.sync();
+                self.ensure_batch(ntok);
+            }
+            let capture_multi = logits && sampling.is_none();
+            if capture_multi {
+                self.batch_arena_ex(ntok, ntok);
+            }
+            let segs: Vec<PackedSeg> = items.iter().enumerate().map(|(b, &(seq, pos))| PackedSeg {
+                seq,
+                p0: pos,
+                len: 1,
+                want_logits: logits,
+                sample: sampling.map_or_else(BatchSample::greedy, |s| s[b]),
+                swa_min_kpos: self.swa_min_kpos(seq),
+            }).collect();
+            self.encode_prefill_packed_ex(cb, &segs, capture_multi, sampling.is_some(), sampling.is_some());
+            return;
+        }
+
         let want_logits_cap = if !logits {
             1
         } else if sampling.is_none() || cfg.stats {
