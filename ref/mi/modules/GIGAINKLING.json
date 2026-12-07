@@ -1,0 +1,84 @@
+{
+  "schema": "QUALIA02",
+  "checkpoint": "Inkling-2-Mini-AD-IQ4_XS.gguf",
+  "report": "docs/reports/mi-gems-and-kv-anatomy.md",
+  "modules": {
+    "neuralese_b2_a022_resgate.q2": {
+      "sha256": "3cea24d87fd126f5802951dd72b836a6652111c9d43f32dd2634eccac5196f23",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "gates": 1,
+        "biases": 12
+      },
+      "mechanism": "Pre-loop ex16 (L16/P0) RES_PROBE gate (AUROC=0.99935, theta=+6.60, gamma=2.00) gating 12 Block-2-only (L12-L17 Pass 1+2, execs 24..29 and 36..41) -0.22 * d_prose_pair POST_FFN biases; Block 1 (L06-L11) arithmetic core untouched; zero backtracking cuts",
+      "measurements": {
+        "code_kl_2048": 0.000326,
+        "general_kl_2048": 0.000804,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4352t, -47.5% total, think ~2600t vs base 6500t)",
+          "math_strict_boxed": "6/6 (8528t, -35.4% vs base 13197t)"
+        },
+        "greedy_effort_0.7": {
+          "codebench_strict": "12/12 (3866t vs base 11/12 6319t)",
+          "math_strict_boxed": "6/6 (4532t, -55.0% vs base 10061t)"
+        },
+        "greedy_effort_0.3": {
+          "codebench_strict": "12/12 (3246t vs base 11/12 4478t)",
+          "math_strict_boxed": "6/6 (4371t, -65.4% vs base 5/6 12635t)"
+        },
+        "temp1_multiseed": {
+          "math_strict_boxed_3x6": "18/18 (27724t vs base 14/18 40104t, champion_a013 17/18 24317t)",
+          "codebench_strict_2x12": "23/24 (11307t vs base 24/24 19061t, champion_a013 24/24 10430t)"
+        }
+      }
+    },
+    "gigainkling_v1.q2": {
+      "sha256": "1fe3a4ebab35728ebbdb6b18f608949b8b3739ed35e07c5b6e9b2c768f22fb77",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "ternary": 250,
+        "gates": 2,
+        "biases": 19,
+        "lowranks": 3
+      },
+      "components": [
+        "cden250_up_flip (250 MOE_UP FLIP)",
+        "geo_lr_a05 (3 orthogonal rank-1 POST_FFN LowRank NO_GATE at execs 35/39/41)",
+        "at_gated_a065 (Gate 0: ex11 RES_PROBE -> 7 anti-therapist biases)",
+        "neuralese_b2_a022_resgate (Gate 1: ex16 RES_PROBE -> 12 Block-2 neuralese biases)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000874,
+        "general_kl_2048": 0.010219,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (5126t, -38.1%, think ~3351t)",
+          "math_strict_boxed": "6/6 (8185t, -38.0%)"
+        },
+        "known_caveat": "at_gated_a065 ex11 gate was trained on direct non-thinking replies; under effort=0.7 thinking, Q3 can still plan a therapist disclaimer inside <|content_thinking|>"
+      }
+    },
+    "gigainkling_v1_swarm.q2": {
+      "sha256": "112e4f09dea455123f1242e923e89afdcd9949695adfa3f3a07c797014dded6f",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "ternary": 250,
+        "pbs": 8,
+        "gates": 2,
+        "biases": 19,
+        "lowranks": 3
+      },
+      "components": [
+        "gigainkling_v1",
+        "kv_valve_relclip_soft8h (8 PbKind.REL_CLIP x 0.25 gateway head edits for --sparse-topk text swarms)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000978,
+        "general_kl_2048": 0.011813,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4217t, -49.1%, think ~2481t)",
+          "math_strict_boxed": "6/6 (9685t, -26.6%)"
+        }
+      }
+    }
+  }
+}

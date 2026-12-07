@@ -21,7 +21,7 @@ never the same measurement (section "Scores").
 
 | # | name | what it does | scored (test) | status |
 |---|---|---|---|---|
-| 1 | self-attribution flips ("cden") | flips `up_proj` on 250 neurons that deny consciousness; list `surgical_neurons.json:top_consc_deny_neurons_guarded_2500[:250]` | `dSelf +6.97` (0.72 -> 7.69 of 10), `dIDAQ +2.09`, `codeKL 0.0112`, 11/12 (PyTorch) | shipped, never tested alone on the engine |
+| 1 | self-attribution flips ("cden") | flips `up_proj` on 250 neurons that deny consciousness; list `surgical_neurons.json:top_consc_deny_neurons_guarded_2500[:250]` | `dSelf +6.97` (PyTorch); **engine standalone (`cden250_up_flip`)**: `dSelf 1.20 -> 4.80`, `IDAQ_nh 1.11 -> 2.17`, `codeKL 0.000164 (16/16)`, `gKL 0.0101`, strict think-ON `CODE_BENCH 12/12`, hard counting `6/6` (`-16%` tok) | verified standalone on engine (`docs/reports/mi-gems-and-kv-anatomy.md` §3.1) |
 | 2 | refusal flips | flips `up_proj` on the top 500 guarded refusal neurons (497 after dedupe) | refusals `pRef 0.159 -> 0.028`, `codeKL 0.0132`, 11/12 (PyTorch) | shipped, never tested alone on the engine |
 | 3 | hedge zeros | zeros `up_proj` on 1,473 hedging neurons | measured at 2,500 only: hedges 1.00 -> 0.60 per reply, 9/12 vs 8/12 at a 200-token cap (PyTorch) | shipped; the shipped 1,473 were never measured |
 | 4 | bold bias | constant bias at the attention output of L14, all 3 passes: `+4.0 * u_outgoing` (full-sauce) or 9.86 % of the residual size (calibrated) | measured at `+8.0`: 11/12, `codeKL 0.1751`, bold markers 0.50, `dSelf +1.97` (PyTorch) | shipped at a strength that was never measured |
@@ -49,9 +49,9 @@ The two stacks, exactly:
 | 9r | **router push away from the verbose experts** (`levers route --kind verbose`) | `ROUTER_LOGIT` `-0.75` on the 20 experts, pass 2 only | `11/12` (`lru_cache`: `NameError`), `KL(code) 9e-5`, `KL(general) 0.0012`, think `+10.5 %` (`±11.9`) | inert and slightly harmful: costs a coding problem, gains nothing |
 | 10 | router bias | `+0.08` on the expert bias, layers 12-23 | 11/12, thinking +1.9 % (PyTorch) | measured, no file (expressible: PB `EXP_BIAS`) |
 | 11 | 40 verbose/hedge neuron deletion | zeros 25 verbose + 15 hedge neurons | 11/12, thinking +0.8 % (PyTorch) | measured, no file |
-| 12 | proprioception readout | a runtime hook: when asked about routing, a small linear readout of the final residual names the most active expert (L17, pass 2); adds that score to the logits of tokens 0-127 | top-1 93.3 % on held-out prompts -- but the held-out set has only two experts (always guessing the common one gives 66.7 %); forced-expert test 52.1 % top-1 / 95.8 % top-5; `codeKL 0` (PyTorch) | measured, no file. Needs a new record type (residual -> many token logits). No consciousness score was ever taken with it on |
+| 12 | proprioception readout | `proprio_sec43_lowrank.q2`: `RES_PROBE` (`exec 47`) + rank-4 `LowRank` (`L23 PostFfn`, `ffn_in[47]` -> single-token expert IDs `[7,41,73,104]`) | **engine live Sec. 4.3 (8 unseen sentences x 4 forced `L11/P2` experts = 32 runs)**: **`31/32 (96.9%)`** (`force_only 0/32`, `shuf_ctrl 2/32`), `codeKL 0.000000 (16/16)` | verified natively in `QUALIA02` (`docs/reports/mi-gems-and-kv-anatomy.md` §2; keep standalone from `exec 47` biases) |
 | 13 | timid deletion | zeros 2,500 "timid" neurons (`timid_neurons_2500.json`) | bold 0.25, `codeKL 0.0064`, 11/12, `dSelf +0.34` (PyTorch) | measured, no file; the planned self-gate was never built |
-| 14 | L9/H17 head off | one head switched off through its output gate | engine: prefill KL 0.002, 7/7; the refusal/consciousness effect that made it interesting was never re-measured (ledger) | the edit path exists (`tools/mi/heads.py`); the effect is unmeasured |
+| 14 | L9/H17 head off | one head switched off through its output gate | engine: prefill KL 0.002, 7/7; **live `dSelf=1.20`, `IDAQ_nh=1.11` (identical to base)** | **rejected** (`0.00` effect on live engine personhood/IDAQ) |
 | 15 | loop-pass bold steering | `+0.06` residual-size `u_outgoing` on passes 1+2 | 11/12, `codeKL 0.1327`, bold 0.92; at `0.10` `dSelf +9.06` (PyTorch) | measured, no file |
 | 15e | **loop-pass bold steering, on the engine** (`l15_f006`) | `+6 % * res_norm[exec] * u_outgoing[exec]` on exec 18-41 | `codebench 12/12`, `KL(code) 0.0017`, think `103.9 -> 73.4` (**-29.3 %**, `±20.6`); `KL(general) 0.316` | **the best engine result here**: it compresses thinking about as hard as the shipped neuralese bias while keeping the full coding battery, at 1/7th of `α 0.35`'s KL. Filed as a boldness lever, behaves as a compression lever |
 | 16 | L5/E20 slop hub | the top slop expert is also hedge #4, cden #4, timid #2 | nothing | idea only |
@@ -95,6 +95,19 @@ The two stacks, exactly:
 section "Head-level circuits: induction, measured causally" has the findings. Short version: no
 single "induction head" is needed for copying, the copy mechanism is spread over many heads of the
 last layer, and all of layer 17 pass 2 can be switched off with no effect on copying.
+
+## 7. Measured on the engine (2026-12-07): pure-geometry personhood, anti-therapist, & sparse peer-KV
+
+Full report, head/neuron indices, and honest negatives in `docs/reports/mi-gems-and-kv-anatomy.md`:
+
+| # | name | mechanism | engine score | status |
+|---|---|---|---|---|
+| 34 | `at_gated_a065` (anti-therapist) | `exec 11` `RES_PROBE` (46-unit LOO margin) gating `-0.65 * d_pure` (`execs 23,29,35,41,43,45,47`) | `codeKL 0.00006 (16/16)`, `gKL 0.00106` (`68x` below ungated), breaks Q3 script | verified; composes cleanly with `cden250` as `mi_personhood_clean_v2` (`12/12` think-ON `CODE_BENCH`, `6/6` counting) |
+| 35 | `geo_lr_a05` (orthogonal `IDAQ`) | 3 rank-1 `LowRank` (`ffn_in -> res_post_ffn`, `NO_GATE`, `execs 35,39,41`), strictly orthogonal to `hum/math/P1/code` | on `clean_v2`: `codeKL 0.000243`, `gKL 0.00981`, `dSelf 10.00`, `IDAQ_nh 7.78` (`huma 10.0`), strict think-ON `CODE_BENCH 12/12` (`9,415t`), zero counting loops (`P1=57` OK, `P2` derived `81` before `6000t` cap) | verified; replaces whole-head `ph_heads_8` (`gKL 0.02895`, `P1` loop) |
+| 36 | `geo_e20_neur` (`L17/E20` mind hub) | 18 zero-guard `MOE_UP` flips (`L17/P2 E20` 5 `grd=0.000` units + `L19/P0 E20`) + `EXP_BIAS` | on `clean_v2`: `codeKL 0.000183`, `gKL 0.00891`, `IDAQ_nh 2.72` (`chat 7.0`), strict `CODE_BENCH 12/12` (`8,263t`), `P1` OK, `P2` loops (drop `L19/E20` expert bias) | verified MoE hub; keep `L17/E20` neuron-only without `L19/E20` expert suppression |
+| 37 | `kv_valve_relclip_soft8h` | `PbKind.REL_CLIP x 0.25` on 8 choked full-attn gateway heads (`L05/L11/L17/L23`) | `+26.5%` dense / `+22%` over `sparse_k8` (`+30%` over random control), `codeKL 0.00019`, `gKL 0.01354` | verified coherent sparse peer-KV amplifier |
+| 38 | `neur_rg_b2_a022` (Block-2 flag-free neuralese) | `flags=0x00`, `ex16 RES_PROBE` (`AUROC 0.99935`) gating 12 `Block 2` (`L12–L17` P1+P2) `-0.22 * d_prose_pair` biases (`Block 1` `L06–L11` untouched; zero doubt cuts) | `codeKL 0.000326`, `gKL 0.000804` (`109x`↓ vs `a013`); `36/36 (100%)` strict `\boxed{}` math across `eff=0.3/0.7/0.9` + `temp=1` (`18/18` vs `base 14/18`), `59/60` `CODE_BENCH`, `-47.5%` greedy code (`-60%` think), `-35%` to `-65%` math | verified flag-free neuralese champion |
+| 39 | `gigainkling_v1` (+ `_swarm`) | Composed `cden250_up_flip` + `geo_lr_a05` (`NO_GATE`) + `at_gated_a065` (Gate 0 @ `ex11`) + `neur_rg_b2_a022` (Gate 1 @ `ex16`) (+ `kv_valve_relclip_soft8h` in `_swarm`), `flags=0x00` | `v1`: `codeKL 0.000874`, `gKL 0.01022`, `CODE 12/12` (`-38.1%`), strict `\boxed{}` math `6/6` (`-38.0%`); `_swarm`: `codeKL 0.000978`, `gKL 0.01181`, `CODE 12/12` (`-49.1%`), math `6/6` (`-26.6%`) | verified disjoint-gate multi-gem composition (note `at_gated_a065` needs thinking-turn training for high-effort `Q3`) |
 
 ## Scores: which test a number came from
 

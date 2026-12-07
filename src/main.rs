@@ -1792,13 +1792,8 @@ fn mmproj_encode(o: &Opts) {
     );
 }
 
-/// Dev-only local activation prober: captures requested taps across requested execs into `.npy` + `meta.json`.
-fn probe(o: &Opts) {
-    if o.probe_spec.is_empty() || o.out_path.is_empty() {
-        eprintln!("usage: inkling probe -m MODEL --probe-spec spec.json -p PROMPT -n N --out DIR");
-        std::process::exit(2);
-    }
-    let spec_txt = std::fs::read_to_string(&o.probe_spec).expect("read --probe-spec");
+fn parse_probe_spec(path: &str) -> (Vec<String>, Vec<usize>, String, bool) {
+    let spec_txt = std::fs::read_to_string(path).expect("read --probe-spec");
     let jv = inkling::json::parse_json(&spec_txt).expect("parse --probe-spec JSON");
     let taps: Vec<String> = jv.get("taps").and_then(|v| v.as_arr())
         .expect("probe spec missing 'taps' array")
@@ -1806,18 +1801,59 @@ fn probe(o: &Opts) {
     let execs: Vec<usize> = jv.get("execs").and_then(|v| v.as_arr())
         .expect("probe spec missing 'execs' array")
         .iter().map(|x| x.as_u64().expect("exec u64") as usize).collect();
-    // "mode": "prefill" (teacher-forced prompt rows), "decode" (generated rows, the default) or "both".
-    // An unknown tap name is rejected: the engine would otherwise write an all-zero array of the default
-    // width that `probe_io` cannot distinguish from a real capture.
     let mode = jv.get("mode").and_then(|v| v.as_str()).unwrap_or("decode").to_string();
     let last_only = jv.get("last_only").and_then(|v| v.as_bool()).unwrap_or(false);
     assert!(matches!(mode.as_str(), "prefill" | "decode" | "both"), "probe spec 'mode' must be prefill|decode|both");
-    let want_prefill = mode != "decode";
-    let want_decode = mode != "prefill";
     for tap in &taps {
         assert!(engine::probe_tap_known(tap), "unknown probe tap {tap:?}");
     }
     assert!(!execs.is_empty(), "probe spec 'execs' is empty");
+    (taps, execs, mode, last_only)
+}
+
+fn save_probe_dir(eng: &Engine, model: &str, mode: &str, out_path: &str, labels: &[String]) {
+    let out_dir = std::path::Path::new(out_path);
+    std::fs::create_dir_all(out_dir).expect("create probe out dir");
+    let pc = eng.probe.borrow_mut().take().unwrap();
+    let mut think = String::with_capacity(pc.tokens.len());
+    for &(a, n) in &pc.samples {
+        for b in eng.think_labels(&pc.tokens[a..a + n], false) { think.push(if b { '1' } else { '0' }); }
+    }
+    for tap in &pc.taps {
+        let dim = engine::probe_tap_dim(tap);
+        let data = &pc.captured[tap];
+        let p = out_dir.join(format!("{tap}.npy"));
+        inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
+    }
+    let labels_json = if labels.is_empty() { String::new() } else {
+        format!(",\"labels\":[{}]", labels.iter().map(|s| inkling::json::json_escape(s)).collect::<Vec<_>>().join(","))
+    };
+    let meta = format!(
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]{}}}\n",
+        inkling::json::json_escape(model),
+        eng.model_fingerprint(),
+        inkling::json::json_escape(mode),
+        pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
+        pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
+        pc.n_tokens,
+        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
+        inkling::json::json_escape(&think),
+        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        labels_json,
+    );
+    std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
+    eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
+}
+
+/// Dev-only local activation prober: captures requested taps across requested execs into `.npy` + `meta.json`.
+fn probe(o: &Opts) {
+    if o.probe_spec.is_empty() || o.out_path.is_empty() {
+        eprintln!("usage: inkling probe -m MODEL --probe-spec spec.json -p PROMPT -n N --out DIR");
+        std::process::exit(2);
+    }
+    let (taps, execs, mode, last_only) = parse_probe_spec(&o.probe_spec);
+    let want_prefill = mode != "decode";
+    let want_decode = mode != "prefill";
 
     let mut eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
@@ -1890,35 +1926,7 @@ fn probe(o: &Opts) {
         eng.probe.borrow_mut().as_mut().unwrap().samples.push((start, end - start));
     }
 
-    let out_dir = std::path::Path::new(&o.out_path);
-    std::fs::create_dir_all(out_dir).expect("create probe out dir");
-    let pc = eng.probe.borrow_mut().take().unwrap();
-    // the engine's own `<|content_thinking|>` state per captured row: ground truth for a clean
-    // think-vs-visible contrast, without a vocab on the consumer side
-    let mut think = String::with_capacity(pc.tokens.len());
-    for &(a, n) in &pc.samples {
-        for b in eng.think_labels(&pc.tokens[a..a + n], false) { think.push(if b { '1' } else { '0' }); }
-    }
-    for tap in &pc.taps {
-        let dim = engine::probe_tap_dim(tap);
-        let data = &pc.captured[tap];
-        let p = out_dir.join(format!("{tap}.npy"));
-        inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
-    }
-    let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]}}\n",
-        inkling::json::json_escape(&o.model),
-        eng.model_fingerprint(),
-        inkling::json::json_escape(&mode),
-        pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
-        pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
-        pc.n_tokens,
-        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
-        inkling::json::json_escape(&think),
-        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
-    );
-    std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
-    eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
+    save_probe_dir(&eng, &o.model, &mode, &o.out_path, &[]);
 }
 
 /// Thin local steering sweep driver: synthesizes a temporary QUALIA02 cartridge from `--dir` + `--execs` + `--alpha`.
@@ -2495,6 +2503,7 @@ fn swarm_load(o: &Opts, streams: usize) -> Engine {
         ..Default::default()
     });
     if o.no_relbias { eng.zero_rel_bias(); }
+    if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }
     eng
 }
 
@@ -2634,7 +2643,20 @@ struct ReaderOut { tokens: Vec<u32>, text: String, logits: Vec<f32>, prefill_ms:
 
 fn swarm_reader(eng: &Engine, tk: &Tokenizer, reader: usize, instr: &[u32], p0: usize, min_kpos: usize, ntok: usize) -> ReaderOut {
     let t0 = std::time::Instant::now();
+    let probe_start = eng.probe.borrow_mut().as_mut().map(|p| {
+        p.enabled = true;
+        p.last_only = true;
+        p.begin_step();
+        p.n_tokens
+    });
     inkling::swarm::reader_prefill(eng, reader, instr, p0, min_kpos);
+    if let Some(start) = probe_start {
+        let mut pb = eng.probe.borrow_mut();
+        let p = pb.as_mut().unwrap();
+        p.enabled = false;
+        let end = p.n_tokens;
+        p.samples.push((start, end - start));
+    }
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let logits = eng.logits().to_vec();
     let pos = p0 + instr.len();
@@ -2762,11 +2784,21 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         format!("{}{}\n\nA panel of {} independent agents has each reasoned about this problem.\nGive the final answer only:", o.prompt, panel, keep.len())
     };
     let instr = tk.encode(&(chat(&instr_text) + &o.assistant_prefix), true);
+    let probe_active = !o.probe_spec.is_empty() && !o.out_path.is_empty();
+    let mut probe_labels: Vec<String> = Vec::new();
+    if probe_active {
+        let (taps, execs, _, _) = parse_probe_spec(&o.probe_spec);
+        let mut pc = engine::ProbeCollector::new(&eng.gpu, taps, execs, 1);
+        pc.enabled = false;
+        pc.last_only = true;
+        *eng.probe.borrow_mut() = Some(pc);
+    }
     let mut outs = Vec::new();
 
     // control: the same reader instruction, no bus
     eng.reset_stream(reader);
     let ctrl = swarm_reader(&eng, &tk, reader, &instr, 0, 0, o.n);
+    if probe_active { probe_labels.push("control".into()); }
     let ctrl_hit = if o.reference.is_empty() { String::new() }
         else { format!(" score {}", if ctrl.text.contains(&o.reference) { "HIT" } else { "MISS" }) };
     println!("[swarm] control (no bus): {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s{}  answer {:?}",
@@ -2807,6 +2839,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         let min_kpos = if cfg.aperture == inkling::swarm::Aperture::Far { p0 } else { 0 };
         println!("[swarm] gain {g}: bus {} {} pages ({} tokens), p0 {p0}, publish {:.1} ms", layout.label(), bus.pages, bus.pages * 32, publish_ms);
         let out = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
+        if probe_active { probe_labels.push(format!("{}_g{g}", layout.label())); }
         let dense = inkling::swarm::bus::assert_dense(&eng, reader, p0 + instr.len() - 1, min_kpos);
         println!("[swarm] gain {g}: post-forward dense invariant {:?}", dense);
         if dense.is_err() { panic!("[swarm] dense invariant failed: {:?}", dense); }
@@ -2842,6 +2875,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
             inkling::swarm::bus::assert_bus_dense(&eng, reader, zero.pages, cfg.aperture)
                 .unwrap_or_else(|e| panic!("[swarm] zero admission: {e}"));
             let zout = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
+            if probe_active { probe_labels.push(format!("zero_g{g}")); }
             let d = inkling::swarm::kld(&inkling::swarm::softmax(&real_logits, eng.softcap),
                                         &inkling::swarm::softmax(&zout.logits, eng.softcap));
             let pd = zout.tokens.iter().zip(&out.tokens).take_while(|(a, b)| a != b).count();
@@ -2861,10 +2895,13 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         bus.release(&eng);
         let after = eng.paged.borrow().as_ref().unwrap().full.pages.live();
         println!("[swarm] gain {g}: release ok, live full pages {before} -> {after}");
-        if !o.out_path.is_empty() && !gain_sweep {
+        if !o.out_path.is_empty() && !gain_sweep && !probe_active {
             let _ = std::fs::write(&o.out_path, &out.text);
         }
         outs.push(out);
+    }
+    if probe_active {
+        save_probe_dir(&eng, &o.model, "prefill", &o.out_path, &probe_labels);
     }
     outs
 }
