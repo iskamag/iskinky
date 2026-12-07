@@ -49,8 +49,9 @@ pub struct WeightStream {
 }
 
 impl WeightStream {
-    /// Recommended staging slot count for `n_offloaded` outer layers (`1` slot for 1..=2 layers,
-    /// `2` slots for >= 3 layers; overridable via `INK_WEIGHT_STREAM_SLOTS=1|2`).
+    /// Recommended staging slot count for `n_offloaded` outer layers (`1` slot for 1..=4 spaced
+    /// layers so we don't spend 526 MiB VRAM on a 2nd ring slot and cascade an extra layer spill;
+    /// `2` slots for >= 5 layers where layers become adjacent; overridable via `INK_WEIGHT_STREAM_SLOTS`).
     pub fn choose_slots(n_offloaded: usize) -> usize {
         if n_offloaded == 0 {
             return 0;
@@ -60,7 +61,7 @@ impl WeightStream {
                 return n.clamp(1, 2);
             }
         }
-        if n_offloaded >= 3 { 2 } else { 1 }
+        if n_offloaded >= 5 { 2 } else { 1 }
     }
 
     /// Build a weight-streaming staging ring for all host-tiered outer MoE layers (`order` sorted
@@ -310,8 +311,9 @@ mod tests {
         if std::env::var_os("INK_WEIGHT_STREAM_SLOTS").is_none() {
             assert_eq!(WeightStream::choose_slots(1), 1);
             assert_eq!(WeightStream::choose_slots(2), 1);
-            assert_eq!(WeightStream::choose_slots(3), 2);
-            assert_eq!(WeightStream::choose_slots(4), 2);
+            assert_eq!(WeightStream::choose_slots(3), 1);
+            assert_eq!(WeightStream::choose_slots(4), 1);
+            assert_eq!(WeightStream::choose_slots(5), 2);
         }
     }
 }

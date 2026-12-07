@@ -2056,88 +2056,97 @@ impl Engine {
         let mapped_base = st.mapped_pages_buf.contents().as_ptr() as *mut u32;
         let mut out = Vec::with_capacity(reqs.len());
 
-        for chunk in reqs.chunks(QUEST_B_MAX) {
-            let mut qa = QuestScoreSelectBArgs {
-                slot: slot_i as u32,
-                n_slots: st.n_slots as u32,
-                qclip_w,
-                n_reqs: chunk.len() as u32,
-                mode,
-                n_pages,
-                kivi_bits,
-                pad0: 0,
-                ..Default::default()
-            };
-            for (ri, req) in chunk.iter().enumerate() {
-                let (c0, c1) = st.cfg.candidate_range(req.total_pages).expect("candidate_range");
-                let slice_off = ((req.parity & 1) * st.streams + req.seq) * st.max_pages;
-                let keys_dst = unsafe { std::slice::from_raw_parts_mut(keys_base.add(slice_off), st.max_pages) };
-                let map_dst = unsafe { std::slice::from_raw_parts_mut(mapped_base.add(slice_off), st.max_pages) };
-                let entries = &p.seqs[req.seq].full.entries;
-                let lim = req.total_pages.min(entries.len());
-                let mut n_sinks = 0usize;
-                let mut n_cand = 0usize;
-                let mut n_mapped = 0usize;
-                let mut identity = true;
-                for page in 0..c0.min(lim) {
-                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_mapped += 1;
-                        n_sinks += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                for page in c0..c1.min(lim) {
-                    let key = if st.key_by_pid {
-                        let pid = entries[page];
-                        if pid == crate::paged::INVALID { identity = false; continue; }
-                        pid
-                    } else {
-                        page as u32
-                    };
-                    if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
-                    n_cand += 1;
+        let mut batch_reqs: Vec<QuestBatchReq> = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let (c0, c1) = st.cfg.candidate_range(req.total_pages).expect("candidate_range");
+            let slice_off = ((req.parity & 1) * st.streams + req.seq) * st.max_pages;
+            let keys_dst = unsafe { std::slice::from_raw_parts_mut(keys_base.add(slice_off), st.max_pages) };
+            let map_dst = unsafe { std::slice::from_raw_parts_mut(mapped_base.add(slice_off), st.max_pages) };
+            let entries = &p.seqs[req.seq].full.entries;
+            let lim = req.total_pages.min(entries.len());
+            let mut n_sinks = 0usize;
+            let mut n_cand = 0usize;
+            let mut n_mapped = 0usize;
+            let mut identity = true;
+            for page in 0..c0.min(lim) {
+                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
                     n_mapped += 1;
+                    n_sinks += 1;
+                } else {
+                    identity = false;
                 }
-                let mut n_recent = 0usize;
-                for page in c1..lim {
-                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_mapped += 1;
-                        n_recent += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                if !identity {
-                    // Sparse `forget()` holes present: materialize dense ascending logical page map.
-                    let mut wi = 0usize;
-                    for page in 0..lim {
-                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                            let pg_u = page as u32;
-                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
-                            wi += 1;
-                        }
-                    }
-                }
-                assert!(n_cand <= 4096, "k_quest_score_select_b supports <= 4096 candidate pages (128K ctx)");
-                let k_pick = st.cfg.top_k.min(n_cand);
-                let sel_off = (req.list_slot * list_stride) as u32;
-                let emit_pf = req.emit_pf && has_hot_pf;
-                let pf_off = if emit_pf { (self.pf_list_slot(req.seq) * list_stride) as u32 } else { 0 };
-                qa.q_off[ri] = req.q_off;
-                qa.tau[ri] = req.tau;
-                qa.slice_off[ri] = slice_off as u32;
-                qa.n_mapped[ri] = (n_mapped as u32) | if identity { 0x8000_0000u32 } else { 0 };
-                qa.n_sinks[ri] = n_sinks as u32;
-                qa.n_cand[ri] = n_cand as u32;
-                qa.top_k[ri] = k_pick as u32;
-                qa.sel_off[ri] = sel_off;
-                qa.prefetch_k[ri] = if emit_pf { st.cfg.prefetch_k.min(n_cand) as u32 } else { 0 };
-                qa.pf_off[ri] = pf_off;
-                out.push((sel_off, n_sinks + k_pick + n_recent));
             }
-            self.go(e, C_ATTN, "k_quest_score_select_b", &qa, (chunk.len(), 1, 1), 256);
+            for page in c0..c1.min(lim) {
+                let key = if st.key_by_pid {
+                    let pid = entries[page];
+                    if pid == crate::paged::INVALID { identity = false; continue; }
+                    pid
+                } else {
+                    page as u32
+                };
+                if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
+                n_cand += 1;
+                n_mapped += 1;
+            }
+            let mut n_recent = 0usize;
+            for page in c1..lim {
+                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                    n_mapped += 1;
+                    n_recent += 1;
+                } else {
+                    identity = false;
+                }
+            }
+            if !identity {
+                // Sparse `forget()` holes present: materialize dense ascending logical page map.
+                let mut wi = 0usize;
+                for page in 0..lim {
+                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                        let pg_u = page as u32;
+                        if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
+                        wi += 1;
+                    }
+                }
+            }
+            assert!(n_cand <= 4096, "k_quest_score_select_b supports <= 4096 candidate pages (128K ctx)");
+            let k_pick = st.cfg.top_k.min(n_cand);
+            let sel_off = (req.list_slot * list_stride) as u32;
+            let emit_pf = req.emit_pf && has_hot_pf;
+            let pf_off = if emit_pf { (self.pf_list_slot(req.seq) * list_stride) as u32 } else { 0 };
+            batch_reqs.push(QuestBatchReq {
+                q_off: req.q_off,
+                tau: req.tau,
+                slice_off: slice_off as u32,
+                n_mapped: (n_mapped as u32) | if identity { 0x8000_0000u32 } else { 0 },
+                n_sinks: n_sinks as u32,
+                n_cand: n_cand as u32,
+                top_k: k_pick as u32,
+                sel_off,
+                prefetch_k: if emit_pf { st.cfg.prefetch_k.min(n_cand) as u32 } else { 0 },
+                pf_off,
+            });
+            out.push((sel_off, n_sinks + k_pick + n_recent));
         }
+
+        let ring_cap = st.quest_req_ring.length() / std::mem::size_of::<QuestBatchReq>();
+        assert!(batch_reqs.len() <= ring_cap, "quest_req_ring capacity exceeded");
+        let mut cur = st.quest_req_cur.get();
+        if cur + batch_reqs.len() > ring_cap { cur = 0; }
+        st.quest_req_cur.set(cur + batch_reqs.len());
+        let byte_off = cur * std::mem::size_of::<QuestBatchReq>();
+        st.quest_req_ring.write_range(byte_off, &batch_reqs);
+        let qa = QuestScoreSelectBArgs {
+            slot: slot_i as u32,
+            n_slots: st.n_slots as u32,
+            qclip_w,
+            n_reqs: batch_reqs.len() as u32,
+            mode,
+            n_pages,
+            kivi_bits,
+            pad0: 0,
+            reqs_ptr: (st.quest_req_ring.dev_ptr() as u64) + (byte_off as u64),
+        };
+        self.go(e, C_ATTN, "k_quest_score_select_b", &qa, (batch_reqs.len(), 1, 1), 256);
 
         e.unbind(8);
         e.unbind(9);

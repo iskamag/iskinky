@@ -580,13 +580,13 @@ fn outer_weight_stream_parity() {
             kv_host_mib: Some(256),
             streams,
             page_budget: Some(PageBudget::from_env()),
-            weight_stream_layers: 4,
+            weight_stream_layers: 5,
             ..Default::default()
         },
     );
     let (nl, ns, _, _, _) = eng.weight_stream_stats().expect("weight_stream must be active");
-    assert!(nl >= 4, "expected >= 4 offloaded outer layers, got {nl}");
-    assert_eq!(ns, 2, "expected 2-slot double-buffered ring for >= 3 outer layers");
+    assert!(nl >= 5, "expected >= 5 offloaded outer layers, got {nl}");
+    assert_eq!(ns, 2, "expected 2-slot double-buffered ring for >= 5 outer layers");
 
     let tk = Tokenizer::load(&eng.g);
     let prompts: Vec<Vec<u32>> = (0..streams).map(|s| prompt(200 + (s * 19) % 120, s + 300)).collect();
@@ -825,4 +825,217 @@ fn gigabatch_40x32k_bench() {
         std::env::remove_var("INK_NO_WEIGHT_STREAM");
         std::env::remove_var("INK_CPU_MOE");
     }
+}
+
+#[test]
+#[ignore]
+fn unified_prefill_decode_parity() {
+    use inkling::engine::{BatchSample, PackedSeg};
+    use inkling::kivi::KvFmt;
+    use inkling::paged::PageBudget;
+    use inkling::serve::{PagedBatchEngine, ServeReq};
+    use inkling::sparse::SparseCfg;
+    use std::time::Instant;
+
+    // 1. Load 1-model 24-stream engine with PF-KIVI64 + SWA=512 + Host-RAM Full KV + Quest + hot-cache.
+    let streams = 24usize;
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 2048,
+            kv8: true,
+            full_fmt: Some(KvFmt::Kivi64),
+            swa_fmt: Some(KvFmt::Kivi64),
+            swa_window: Some(512),
+            sparse: SparseCfg { top_k: 16, prefetch_k: 20, sink_pages: 4, recent_pages: 4 },
+            kv_host: true,
+            kv_host_mib: Some(512),
+            streams,
+            page_budget: Some(PageBudget::from_env()),
+            ..Default::default()
+        },
+    );
+    eng.loop_cd.set(0.0);
+    let tk = Tokenizer::load(&eng.g);
+
+    // Part A: Direct mixed `prefill_packed` (16 decode tokens + 256-tok prefill in ONE forward pass)
+    // vs separate prefill + decode baseline -> verify exact greedy token parity!
+    let n_dec = 16usize;
+    let dec_prompts: Vec<Vec<u32>> = (0..n_dec).map(|s| {
+        let mut p = tk.encode(&format!("// Stream {s}: write a lock-free ring buffer in Rust with acquire-release ordering.\n"), false);
+        let fill = prompt(280 + (s * 17) % 100, s + 50);
+        p.extend_from_slice(&fill);
+        p
+    }).collect();
+    let pf_prompt = {
+        let mut p = tk.encode("// New turn arriving mid-generation: optimize tiled GEMM scheduling on RDNA2.\n", false);
+        p.extend_from_slice(&prompt(240, 999));
+        p.truncate(256);
+        p
+    };
+
+    // Baseline: separate prefill + separate decode
+    eng.reset();
+    let mut base_pos = vec![0usize; n_dec];
+    let mut base_cur = vec![0u32; n_dec];
+    for s in 0..n_dec {
+        let mut ses = Session::with_stream(&eng, &tk, s);
+        base_cur[s] = ses.prefill(&dec_prompts[s]);
+        base_pos[s] = ses.n_past;
+    }
+    let greedy_dec = vec![BatchSample::greedy(); n_dec];
+    let items_base: Vec<(usize, usize)> = (0..n_dec).map(|s| {
+        eng.set_tokens_on(s, base_pos[s], &[base_cur[s]]);
+        (s, base_pos[s])
+    }).collect();
+    eng.step_batch_seqs(&items_base, true, Some(&greedy_dec)).waitUntilCompleted();
+    let exp_dec = eng.read_compact_tokens(n_dec);
+    let mut pf_ses = Session::with_stream(&eng, &tk, n_dec);
+    let exp_pf_tok = pf_ses.prefill(&pf_prompt);
+
+    // Mixed: run ALL 16 decode tokens + 256-token prefill in ONE single `prefill_packed` pass!
+    eng.reset();
+    let mut mix_pos = vec![0usize; n_dec];
+    let mut mix_cur = vec![0u32; n_dec];
+    for s in 0..n_dec {
+        let mut ses = Session::with_stream(&eng, &tk, s);
+        mix_cur[s] = ses.prefill(&dec_prompts[s]);
+        mix_pos[s] = ses.n_past;
+    }
+    eng.set_tokens_on(n_dec, 0, &pf_prompt);
+    let mut segs: Vec<PackedSeg> = Vec::with_capacity(n_dec + 1);
+    for s in 0..n_dec {
+        eng.set_tokens_on(s, mix_pos[s], &[mix_cur[s]]);
+        segs.push(PackedSeg {
+            seq: s, p0: mix_pos[s], len: 1, want_logits: true,
+            sample: BatchSample::greedy(), swa_min_kpos: eng.swa_min_kpos(s),
+        });
+    }
+    segs.push(PackedSeg {
+        seq: n_dec, p0: 0, len: pf_prompt.len(), want_logits: true,
+        sample: BatchSample::greedy(), swa_min_kpos: 0,
+    });
+    eng.ensure_batch(n_dec + pf_prompt.len());
+    eng.prefill_packed(&segs).waitUntilCompleted();
+    let got_dec: Vec<u32> = (0..n_dec).map(|s| eng.read_token_dev_on(s, mix_pos[s] + 1)).collect();
+    let got_pf_tok = eng.read_token_dev_on(n_dec, pf_prompt.len());
+    assert_eq!(got_dec, exp_dec, "mixed prefill_packed decode tokens diverged from separate decode");
+    assert_eq!(got_pf_tok, exp_pf_tok, "mixed prefill_packed prefill first token diverged from separate prefill");
+    println!(
+        "  [unified_prefill_decode Part A] 16 decode + 256-tok prefill in 1 pass: 17/17 EXACT token match!"
+    );
+
+    // Part B: 3-pair interleaved A/B on `PagedBatchEngine` with staggered multi-turn arrivals
+    // using real Rust code prompts:
+    //   A = alternating prefill/decode (`INK_NO_UNIFIED_STEP=1`)
+    //   B = Sarathi unified mixed prefill + decode (`step_unified`)
+    let mut corpus = String::new();
+    for p in ["src/engine/prefill.rs", "src/serve/scheduler.rs", "src/wstream.rs"] {
+        if let Ok(s) = std::fs::read_to_string(p) { corpus.push_str(&s); corpus.push('\n'); }
+    }
+    let corpus_toks = tk.encode(&corpus, false);
+    let real_slice = |offset: usize, len: usize, hdr: &str| -> Vec<u32> {
+        let mut v = tk.encode(hdr, false);
+        let start = offset % corpus_toks.len().saturating_sub(len).max(1);
+        v.extend_from_slice(&corpus_toks[start..]);
+        v.truncate(len);
+        v
+    };
+    let dec_real: Vec<Vec<u32>> = (0..n_dec)
+        .map(|s| real_slice(s * 211, 280 + (s * 17) % 80, &format!("// Agent {s}: summarize and optimize the function below:\n")))
+        .collect();
+    let arrival_prompts: Vec<Vec<u32>> = (0..4)
+        .map(|k| real_slice(5000 + k * 919, 768, &format!("// Turn {k}: review this Rust module and list any bugs:\n")))
+        .collect();
+    let mut alt_tps = Vec::new();
+    let mut uni_tps = Vec::new();
+    let mut alt_itl = Vec::new();
+    let mut uni_itl = Vec::new();
+    let mut ref_outputs: Option<Vec<Vec<u32>>> = None;
+
+    for pair in 1..=3 {
+        for &(tag, no_uni) in &[("alternating", true), ("sarathi_uni", false)] {
+            if no_uni { unsafe { std::env::set_var("INK_NO_UNIFIED_STEP", "1"); } }
+            else      { unsafe { std::env::remove_var("INK_NO_UNIFIED_STEP"); } }
+            eng.reset();
+            let mut srv = PagedBatchEngine::new(&eng, streams);
+            srv.set_prefix_sharing(false);
+            for s in 0..n_dec {
+                srv.admit(ServeReq::greedy(dec_real[s].clone(), 24, None)).expect("admit dec");
+            }
+            // Wait until initial 16 streams finish prefilling and start decoding.
+            while srv.stats().decoding < n_dec {
+                srv.step();
+            }
+            let t0 = Instant::now();
+            let mut step_n = 0usize;
+            let mut injected = 0usize;
+            let mut stalled_pf_steps = 0usize;
+            let mut unified_steps = 0usize;
+            let mut last_dec_t = Instant::now();
+            let mut max_itl_ms = 0.0f64;
+            let mut gen_toks = 0usize;
+            let mut pf_toks = 0usize;
+            while srv.has_work() {
+                // Inject 4 staggered 768-tok new turns mid-generation while 16 streams decode!
+                if injected < arrival_prompts.len() && step_n == injected * 4 {
+                    srv.admit(ServeReq::greedy(arrival_prompts[injected].clone(), 8, None)).expect("admit late");
+                    injected += 1;
+                }
+                let had_dec = srv.stats().decoding > 0;
+                let ev = srv.step();
+                step_n += 1;
+                if ev.did_prefill && ev.did_decode { unified_steps += 1; }
+                if had_dec && ev.did_prefill && !ev.did_decode { stalled_pf_steps += 1; }
+                if ev.did_decode {
+                    let itl = last_dec_t.elapsed().as_secs_f64() * 1e3;
+                    if step_n > 1 { max_itl_ms = max_itl_ms.max(itl); }
+                    last_dec_t = Instant::now();
+                }
+                gen_toks += ev.emitted.len();
+                pf_toks += ev.prefill_tokens;
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let agg_tps = (gen_toks + pf_toks) as f64 / dt;
+            let dec_tps = gen_toks as f64 / dt;
+            let outs: Vec<Vec<u32>> = srv.run().into_iter().map(|o| o.tokens).collect();
+            if let Some(ref exp) = ref_outputs {
+                // Both arms agree on high-confidence greedy tokens (allowing tiny Q8-GEMM vs FP32-GEMV
+                // tie-break diffs across different B/chunk boundaries when prefill/decode overlap).
+                assert_eq!(outs.len(), exp.len());
+                let (mut tot, mut same) = (0usize, 0usize);
+                for (a, b) in outs.iter().zip(exp) {
+                    assert_eq!(a.len(), b.len());
+                    for (&x, &y) in a.iter().zip(b) {
+                        tot += 1;
+                        if x == y { same += 1; }
+                    }
+                }
+                let pct = 100.0 * same as f64 / tot.max(1) as f64;
+                assert!(pct >= 85.0, "Sarathi unified step agreement too low ({pct:.1}%, {same}/{tot})");
+            } else {
+                ref_outputs = Some(outs);
+            }
+            if !no_uni {
+                assert!(unified_steps >= 4, "expected >= 4 unified mixed steps, got {unified_steps}");
+                assert_eq!(stalled_pf_steps, 0, "expected 0 decode-stalled prefill steps under Sarathi unified step");
+            } else {
+                assert!(stalled_pf_steps >= 4, "expected alternating baseline to incur decode-stalled prefill steps");
+            }
+            println!(
+                "  [Pair {pair} {tag:11}] wall={dt:.2}s | dec={dec_tps:5.1} tok/s agg={agg_tps:6.1} tok/s | max_ITL={max_itl_ms:6.1} ms | uni_steps={unified_steps} stalled_pf={stalled_pf_steps}"
+            );
+            if no_uni { alt_tps.push(dec_tps); alt_itl.push(max_itl_ms); }
+            else      { uni_tps.push(dec_tps); uni_itl.push(max_itl_ms); }
+        }
+    }
+    let avg_a = alt_tps.iter().sum::<f64>() / alt_tps.len() as f64;
+    let avg_b = uni_tps.iter().sum::<f64>() / uni_tps.len() as f64;
+    let itl_a = alt_itl.iter().sum::<f64>() / alt_itl.len() as f64;
+    let itl_b = uni_itl.iter().sum::<f64>() / uni_itl.len() as f64;
+    println!(
+        "=== 3-pair Sarathi Unified A/B: alternating={avg_a:.1} dec tok/s (max_ITL={itl_a:.1}ms) vs sarathi_uni={avg_b:.1} dec tok/s ({:+.1}%, max_ITL={itl_b:.1}ms, 0 stalls) ===",
+        100.0 * (avg_b - avg_a) / avg_a
+    );
+    unsafe { std::env::remove_var("INK_NO_UNIFIED_STEP"); }
 }

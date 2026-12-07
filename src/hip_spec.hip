@@ -403,6 +403,23 @@ extern "C" __global__ void k_scale_f32(void * __b0, void * __b1, void * __b2, vo
     }
 }
 
+struct BlendF32Args {
+    uint dst_off, src_off, n, pad;
+    float a, b, pad2[2];
+};
+
+// In-place linear blend for tiled-GEMM --loop-cd pre-LM-head contrast:
+// A[dst_off + i] = a * A[dst_off + i] + b * A[src_off + i].
+// Grid = ((n + 255) / 256, 1, 1), block = 256. Slot 2 = A, 5 = BlendF32Args.
+extern "C" __global__ void k_blend_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
+    float * A = (float *) __b2;
+    const BlendF32Args & args = *(const BlendF32Args *) __b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < args.n) {
+        A[args.dst_off + i] = args.a * A[args.dst_off + i] + args.b * A[args.src_off + i];
+    }
+}
+
 struct LowRankArgs {
     uint x_off, a_off, b_off, out_off, tstride, ntok, dim, r, gate_off, has_gate, pad[2];
 };
@@ -508,11 +525,9 @@ extern "C" __global__ void k_attn_paged_kv4_b(void * __b0, void * __b1, void * _
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
-    PagedAttnArgs pa = B.pa;
-    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
-    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<false>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr,
+    PagedAttnArgs pa;
+    float * Abase = paged_attn_b_setup(A, B, T, tok, pa);
+    k_attn_paged_kv4_core<false>(PB, Abase, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride, nullptr,
                           CS + (ulong) seq * B.cs_stride, pa, 0u, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
@@ -535,11 +550,9 @@ extern "C" __global__ void k_attn_paged_kv4_listed_b(void * __b0, void * __b1, v
     const uint sm = (T.par >> 8) & 0xFFu;
     const uint seq = sm ? (sm - 1u) : tok;
     const uint * ptab = (const uint *) (par ? __b9 : __b8);
-    PagedAttnArgs pa = B.pa;
-    pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
-    pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    k_attn_paged_kv4_core<true>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride,
+    PagedAttnArgs pa;
+    float * Abase = paged_attn_b_setup(A, B, T, tok, pa);
+    k_attn_paged_kv4_core<true>(PB, Abase, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride,
                           (const uint *) __b10, CS + (ulong) seq * B.cs_stride, pa, T.sel_off, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
 }
