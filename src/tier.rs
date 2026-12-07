@@ -53,13 +53,13 @@ fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-/// Interleaved outer-layer spill order (Tail/Stem spaced so async SDMA weight streaming hides DMA
-/// behind the 36-layer VRAM loop core and Tail/Stem compute):
-/// first to spill -> last to spill: `[18, 0, 5, 22, 19, 2, 23, 3, 20, 1, 21, 4]`.
-/// At 2 layers (`[0, 18]`), gaps are 42 layers (`0->18`) and 6 tail + lm_head (~7.5L).
-/// At 3 layers (`[0, 5, 18]`), gaps are 5 layers (`0->5`), 37 layers (`5->18`), and 6 tail + lm_head
-/// (`18->0`), AND only 1 tail layer (`18`) is offloaded so `--loop-cd` contrast tail stays 100% resident!
-pub const OUTER_SPILL_ORDER: [usize; 12] = [18, 0, 5, 22, 19, 2, 23, 3, 20, 1, 21, 4];
+/// Stem-first spaced outer-layer spill order:
+/// - 1..2 spilled layers (`[0]`, `[0, 5]`): pure stem (1x/step under `--loop-cd`), ZERO tail
+///   layers spilled so contrast + real tails stay 100% VRAM-resident!
+/// - 3..4 spilled layers (`[0, 5, 18]`, `[0, 5, 18, 2]`): interleaves L18 behind the 36-layer
+///   VRAM loop core (100% DMA-hidden on `5 -> 18`!) instead of bunching adjacent stem layers,
+///   keeping at most 1 tail layer spilled up to 4 offloaded layers!
+pub const OUTER_SPILL_ORDER: [usize; 12] = [0, 5, 18, 2, 22, 4, 1, 19, 3, 23, 20, 21];
 
 /// Higher return value = earlier spill to Host RAM (placed later in the greedy Device fill).
 fn outer_spill_rank(layer: usize) -> u32 {
@@ -209,15 +209,15 @@ mod tests {
         ];
         names.sort_by(|a, b| expert_tier_key(a.0, a.1).cmp(&expert_tier_key(b.0, b.1)));
         let ordered: Vec<&str> = names.into_iter().map(|(n, _)| n).collect();
-        // Non-expert first, then 3x loop core (17, 6), then 1x outer layers with interleaved spill
-        // order at the tail (L4/L21 stay resident longest; L0 and L18 spill first!).
+        // Non-expert first, then 3x loop core (17, 6), then outer layers in reverse OUTER_SPILL_ORDER
+        // (L21/L4 stay resident longest; L18 spills 3rd behind L5/L0; L0 spills FIRST!).
         assert_eq!(ordered[0], "token_embd.weight");
         assert_eq!(ordered[1], "blk.17.ffn_down_exps.weight");
         assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
-        assert_eq!(ordered[3], "blk.4.ffn_down_exps.weight");
-        assert_eq!(ordered[4], "blk.21.ffn_down_exps.weight");
-        assert_eq!(ordered[5], "blk.0.ffn_gate_up_exps.weight");
-        assert_eq!(ordered[6], "blk.18.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[3], "blk.21.ffn_down_exps.weight");
+        assert_eq!(ordered[4], "blk.4.ffn_down_exps.weight");
+        assert_eq!(ordered[5], "blk.18.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[6], "blk.0.ffn_gate_up_exps.weight");
         assert!(is_host_always("token_embd.weight"));
         assert!(!is_host_always("output.weight"));
     }

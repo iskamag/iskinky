@@ -266,8 +266,11 @@ template <> struct Rows<ROWS_KV4> {
             return;
         }
         const uint pid = pb->pt[pg_index(page, pb->wrap)];
-        const uchar * kb = kv4_blk_cptr(KV4, pb->n_pages, pid, pb->slot, 0u, g);
-        const uchar * vb = kv4_blk_cptr(KV4, pb->n_pages, pid, pb->slot, 1u, g);
+        const uchar * rbuf;
+        uint rnp, rpid;
+        hot_resolve((ulong) pb->hot_desc, pb->slot, pid, KV4, pb->n_pages, rbuf, rnp, rpid);
+        const uchar * kb = kv4_blk_cptr(rbuf, rnp, rpid, pb->slot, 0u, g);
+        const uchar * vb = kv4_blk_cptr(rbuf, rnp, rpid, pb->slot, 1u, g);
         u.k.x = ((const uint *) (kb + off * 64u))[du];
         u.v.x = ((const uint *) (vb + off * 64u))[du];
         u.a = ((const float *) (kb + KV4_BLK_WORDS_B))[off];
@@ -461,6 +464,7 @@ extern "C" __global__ void k_attn_b_kv4_packed(
     pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<AQT, 128, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
@@ -486,6 +490,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_kv4_packed16(
     pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<16, 256, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 

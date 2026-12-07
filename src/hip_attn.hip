@@ -77,7 +77,7 @@ __device__ __forceinline__ float at_shfl_xor(float v, int lane_mask) { return __
 // full-attention table. A listed read adds the page set: `sel[sel_off ..]` is an ascending list of
 // mapped logical pages and `nkeys` its key count (a multiple of KV_PAGE); `sel == nullptr` means the
 // contiguous range.
-struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; };
+struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; const void * hot_desc = nullptr; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which);
 
 // ---- row sources ------------------------------------------------------------------------------------------

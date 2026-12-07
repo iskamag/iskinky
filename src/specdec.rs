@@ -11,8 +11,12 @@ use std::collections::HashMap;
 
 use crate::sampler::Sampler;
 
-/// Maximum verify block size (`1` committed input token + up to `7` speculative drafts = `8`, matching `MVB_MAX_NT`).
+/// Maximum single-stream / GEMV verify block size (`1` committed input token + up to `7` drafts = `8`, matching `MVB_MAX_NT`).
 pub const SPEC_MAX_VERIFY: usize = 8;
+
+/// Maximum packed multi-stream wide tiled-GEMM verify tokens across up to `MAX_BATCH` (64) streams
+/// (fits inside `BArena` dead Phase 1 + `b.sk` `--loop-cd` scratch even at `kvb = 1` with 0 extra VRAM!).
+pub const SPEC_MAX_VERIFY_WIDE: usize = 160;
 
 /// Loop-skipping self-speculation mode (0 MiB extra model weights).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

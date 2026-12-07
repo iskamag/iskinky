@@ -522,8 +522,9 @@ pub const KERNELS: &[&str] = &[
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
     "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
-    "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits",
+    "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits", "k_dspark_markov_logits_b",
     "k_dspark_argmax1", "k_dspark_argmax2",
+    "k_verify_hist_save_slab",
     "k_embed_override",
 ];
 
@@ -709,7 +710,10 @@ pub(super) struct HotReq {
 }
 /// Speculative 48-slot conv-state rollback (`k_spec_cs_restore`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, slice0: u32 }
+struct SpecCsRestoreArgs { cs_base: u32, acc: u32, n_total: u32, slice0: u32, hist_stride: u32, pad0: u32, pad1: u32, pad2: u32 }
+/// Save one contiguous `[total_t, n_ch]` conv-input slab from `BArena` into `SpecScratch::hist` (`k_verify_hist_save_slab`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct VerifyHistSlabArgs { hist_slot: u32, hist_stride: u32, total_t: u32, src_off: u32, ch_off: u32, n_ch: u32, pad0: u32, pad1: u32 }
 /// Multi-span packed verify K/V prep (`k_verify_kvprep_multi`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct VerifyKvPrepMultiArgs {
@@ -801,10 +805,14 @@ struct LogitBiasArgs { logits_off: u32, tstride: u32, ntok: u32, n_pairs: u32 }
 
 /// Lazy GPU scratch buffers for lossless speculative verification & rollback (`Engine::verify_batch_on`).
 struct SpecScratch {
-    /// Pre-verify snapshot of all 48 slots' 3-tap conv state (`N_SLOT * NCH * 3` floats = 3.66 MiB)
+    /// Pre-verify snapshot of all 48 slots' 3-tap conv state (`streams * N_SLOT * NCH * 3` floats)
     cs_pre: Buf,
-    /// Per-slot raw pre-conv inputs `(k, v, wo, moe)` for up to 8 verify tokens (`48 * 8 * NCH` floats = 10.2 MiB)
+    /// Per-slot raw pre-conv inputs `(k, v, wo, moe)` for up to `hist_cap` verify tokens (`48 * hist_cap * NCH` floats)
     hist: Buf,
+    /// Token stride of `hist` (`SPEC_MAX_VERIFY` initially, grown lazily up to `SPEC_MAX_VERIFY_WIDE`)
+    hist_cap: usize,
+    /// Stride used by the most recent verify round (`SPEC_MAX_VERIFY` for narrow/loop verify, `hist_cap` for wide verify)
+    last_hist_stride: usize,
     /// Lazy Prelude+Loop-0 CS snapshots (`[8][18 * NCH * 3]` floats = 11.0 MiB) for `--spec-loop` rollback
     cs_l0: Option<Buf>,
 }
@@ -1616,6 +1624,9 @@ pub struct Engine {
     in_packed: std::cell::Cell<bool>,
     /// True while encoding `--loop-cd` contrast tail passes (skips `BIAS_FLAG_NO_CD_TAIL` biases)
     in_cd_tail: std::cell::Cell<bool>,
+    /// When `verify_batch_multi_wide` captured full target logits directly in `self.act` (`BArena`),
+    /// stores `(logits_off_floats, row_stride_floats, total_ntok)` so `Engine::batch_logits(slot)` reads zero-copy.
+    wide_logits_view: std::cell::Cell<Option<(usize, usize, usize)>>,
     /// Dev-only mechinterp probe collector (`inkling probe`, `None` in production = 0 overhead)
     pub probe: RefCell<Option<ProbeCollector>>,
     /// Dev-only router logit capture for `routes --scores` (`None` in production = 0 overhead)
@@ -2294,7 +2305,7 @@ impl Engine {
         let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 }).max(if any_kivi { HD } else { 0 });
         let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * bak_row);
         let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * bak_row);
-        let toks = gpu.buffer_host((streams * (max_ctx + 8) + MAX_BATCH.max(streams) + 16) * 4);
+        let toks = gpu.buffer_host((streams * (max_ctx + 8) + crate::specdec::SPEC_MAX_VERIFY_WIDE.max(MAX_BATCH).max(streams) + 16) * 4);
         let rng = gpu.buffer_host(streams.max(1) * 8);
         let ctr = gpu.buffer((streams.max(MAX_BATCH) * 2 * 64).max(4096) * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
@@ -2405,7 +2416,7 @@ impl Engine {
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
             qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
-            qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false),
+            qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false), wide_logits_view: std::cell::Cell::new(None),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kv4_swa, kv_host, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,
@@ -2907,12 +2918,16 @@ impl Engine {
     /// (`fout` + `[want_count][vocab_pad + 512]` logits/amax scratch) so all streams run in ONE
     /// `k_gemm_qx` pass with zero extra buffer allocation (at `cap=512`, `b.end` already covers 64+ rows!).
     pub(super) fn ensure_batch_logits(&self, total_t: usize, want_count: usize) {
-        if want_count < 2 { return; }
+        self.ensure_batch_logits_cap(total_t, want_count, want_count.min(MAX_BATCH));
+    }
+
+    pub(super) fn ensure_batch_logits_cap(&self, total_t: usize, want_count: usize, logits_rows: usize) {
+        if logits_rows == 0 { return; }
         let b = self.ba.get();
         let align64 = |n: usize| n.div_ceil(64) * 64;
         let row_stride = align64(self.ar.vocab_pad as usize) + 512;
         let fout_floats = align64(total_t * E) + if want_count < total_t { align64(want_count * E) } else { 0 };
-        let need_floats = (b.phase_base as usize) + fout_floats + want_count.min(MAX_BATCH) * row_stride;
+        let need_floats = (b.phase_base as usize) + fout_floats + logits_rows * row_stride;
         let need_bytes = (b.end as usize).max(need_floats) * 4;
         if self.act.borrow().length() < need_bytes {
             self.gpu.sync();

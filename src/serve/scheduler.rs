@@ -4047,7 +4047,7 @@ impl<'a> PagedBatchEngine<'a> {
             return ev;
         }
 
-        if dec_idx.len() <= crate::specdec::SPEC_MAX_VERIFY
+        if dec_idx.len() <= crate::engine::MAX_BATCH
             && (self.spec.max_draft > 0 || self.eng.dspark_enabled())
         {
             if let Some(ev) = self.step_decode_spec_multi(&dec_idx, t0) {
@@ -4164,25 +4164,47 @@ impl<'a> PagedBatchEngine<'a> {
         (res, replayed.or(row))
     }
 
-    /// True multi-stream packed speculative decode for `B = 2..=4` swarms:
-    /// drafts for every synced/SAM-ready stream under the shared `sum(1 + k_i) <= 8` budget,
-    /// verifies ALL `B` streams simultaneously in ONE `verify_batch_multi` target pass (unsynced
-    /// peers ride along as len-1 blocks), and commits/rolls back via ONE `commit_verify_multi`.
+    /// True multi-stream packed speculative decode for `B = 2..=MAX_BATCH` swarms:
+    /// drafts for every synced/SAM-ready stream under the shared `sum(1 + k_i) <= SPEC_MAX_VERIFY_WIDE (160)`
+    /// budget (clamped to `SPEC_MAX_VERIFY = 8` when `INK_LOOP_KV != per_loop`), verifies ALL `B` streams
+    /// simultaneously in ONE `verify_batch_multi_ex` target pass (GEMV for `<= 8` tokens, unified tiled-GEMM
+    /// `BArena` for `9..=160` tokens), and commits/rolls back via ONE `commit_verify_multi`.
     pub(super) fn step_decode_spec_multi(&mut self, dec_idx: &[usize], t0: Instant) -> Option<StepEvent> {
         let b = dec_idx.len();
-        let extra_budget = crate::specdec::SPEC_MAX_VERIFY.saturating_sub(b);
+        // Keep narrow batches (`B <= 4`) inside `SPEC_MAX_VERIFY (8)` so they stay on the faster,
+        // bit-exact `BatchDec` GEMV path (avoiding the 8->9 `BArena` latency cliff and preserving
+        // 100% lossless greedy parity with single-stream decode); lift `B >= 5` swarms up to
+        // `SPEC_MAX_VERIFY_WIDE (160)` on the unified tiled-GEMM verify path!
+        let max_total = if b > crate::specdec::SPEC_MAX_VERIFY / 2 && self.eng.loop_kv.is_per_loop() {
+            crate::specdec::SPEC_MAX_VERIFY_WIDE.min(self.eng.chunk)
+        } else {
+            crate::specdec::SPEC_MAX_VERIFY
+        };
+        let extra_budget = max_total.saturating_sub(b);
         if b < 2 || extra_budget == 0 {
             return None;
         }
-        // Ensure 2-page COW+boundary headroom per active stream before launching speculative verify.
-        let need_pg = 2 * b;
+        // Ensure exact worst-case COW + page-boundary headroom for all active streams before launching verify.
         loop {
-            let (fs, ff) = {
+            let (fs, ff, need_s, need_f) = {
                 let pg = self.eng.paged.borrow();
                 let p = pg.as_ref().unwrap();
-                (p.free_pages(0), p.free_pages(1))
+                let mut ns = 0usize;
+                let mut nf = 0usize;
+                for &ai in dec_idx {
+                    let a = &self.active[ai];
+                    let p0 = a.n_past;
+                    let pg0 = p0 / KV_BLK;
+                    let pg1 = (p0 + crate::specdec::SPEC_MAX_VERIFY - 1) / KV_BLK;
+                    let sq = &p.seqs[a.slot];
+                    let cow_s = usize::from(sq.swa.entry(pg0) != INVALID && p.swa.pages.refs(sq.swa.entry(pg0)) > 1);
+                    let cow_f = usize::from(sq.full.entry(pg0) != INVALID && p.full.pages.refs(sq.full.entry(pg0)) > 1);
+                    ns += usize::from(sq.last_page[0] < pg1 as i64) + cow_s;
+                    nf += usize::from(sq.last_page[1] < pg1 as i64) + cow_f;
+                }
+                (p.free_pages(0), p.free_pages(1), ns.max(1), nf.max(1))
             };
-            if fs >= need_pg && ff >= need_pg { break; }
+            if fs >= need_s && ff >= need_f { break; }
             let skip_ids: Vec<CacheId> = self.chunk_cache.entries.values()
                 .filter(|e| e.is_gpu() && e.has_seam() && dec_idx.iter().any(|&ai| e.keys.as_slice() == self.active[ai].cache_keys()))
                 .map(|e| e.id)
@@ -4236,10 +4258,11 @@ impl<'a> PagedBatchEngine<'a> {
 
         // Pass 1 (CPU, ~2 us): prioritize zero-cost DualSAM hits across all streams first!
         // Verbatim SAM hits (n >= 8) have 0 ms draft overhead and ~90% acceptance, so they
-        // always win ROI even at B = 4..=7.
+        // always win ROI across both narrow (B=2..=8) and wide (B=16..=40) batches.
+        let per_stream_cap = crate::specdec::SPEC_MAX_VERIFY - 1;
         for (i, &ai) in dec_idx.iter().enumerate() {
             if !eligible[i] || rem_budget == 0 { continue; }
-            let cap = rem_budget.min(max_ds[i]);
+            let cap = rem_budget.min(max_ds[i]).min(per_stream_cap);
             if let Some((_, toks)) = self.propose_sam(ai, 8, cap) {
                 rem_budget = rem_budget.saturating_sub(toks.len());
                 sam_total += toks.len();
@@ -4257,16 +4280,39 @@ impl<'a> PagedBatchEngine<'a> {
         // Pass 2: ROI-gated asymmetric convex water-filling for DSpark streams!
         // Allocate remaining draft slots greedily to whichever stream yields the highest marginal
         // expected token `p_i^(k_i + 1)`, and gate entry against plain B-stream decode throughput
-        // `B / T_plain(B)` when no DualSAM hits already amortize the verify pass.
+        // `B / plain_ms(B)` when no DualSAM hits already amortize the verify pass.
         if rem_budget > 0 && self.eng.dspark_enabled() {
-            // Measured RX 6800 latencies (ms) for plain B-stream decode and T-token Dual-Row verify.
-            const PLAIN_MS: [f32; 9] = [0.0, 15.8, 20.1, 24.0, 27.5, 31.5, 34.4, 37.2, 40.0];
-            const VER_MS: [f32; 9] = [0.0, 16.1, 22.3, 24.5, 26.5, 30.5, 33.0, 36.0, 38.0];
-            let ds_max = self.eng.dspark_max_draft();
+            // Measured RX 6800 latency curves (ms) for plain B-stream decode (GEMV B<16, tiled GEMM B>=16)
+            // and T-token multi-stream verify (BatchDec GEMV T<=8, unified tiled-GEMM BArena T=9..=160).
+            let plain_ms = |nb: usize| -> f32 {
+                const SMALL: [f32; 9] = [0.0, 15.8, 20.1, 24.0, 27.5, 31.5, 34.4, 37.2, 40.0];
+                if nb <= 8 {
+                    SMALL[nb]
+                } else if nb < 16 {
+                    40.0 + (nb - 8) as f32 * 2.5
+                } else if nb <= 40 {
+                    60.0 + (nb - 16) as f32 * 0.45
+                } else {
+                    70.8 + (nb - 40) as f32 * 0.55
+                }
+            };
+            let verify_ms = |t: usize| -> f32 {
+                const SMALL: [f32; 9] = [0.0, 16.1, 22.3, 24.5, 26.5, 30.5, 33.0, 36.0, 38.0];
+                if t <= 8 {
+                    SMALL[t]
+                } else if t <= 16 {
+                    54.0 + (t - 9) as f32 * 1.15
+                } else if t <= 64 {
+                    62.0 + (t - 16) as f32 * 0.50
+                } else {
+                    86.0 + (t - 64) as f32 * 0.52
+                }
+            };
+            let ds_max = self.eng.dspark_max_draft().min(per_stream_cap);
             let mut ds_k = vec![0usize; b];
             let mut ds_p = vec![0.0f32; b];
             let mut ds_cap = vec![0usize; b];
-            let mut any_stoch = false;
+            let mut stoch_cnt = 0usize;
             for (i, &ai) in dec_idx.iter().enumerate() {
                 if !eligible[i] || !raw_drafts[i].0.is_empty() { continue; }
                 let a = &self.active[ai];
@@ -4275,24 +4321,29 @@ impl<'a> PagedBatchEngine<'a> {
                     if cap >= 1 {
                         ds_cap[i] = cap;
                         ds_p[i] = self.eng.dspark_acc_ema(a.slot).clamp(0.15, 0.96);
-                        if a.sample.temp > 0.0 { any_stoch = true; }
+                        if a.sample.temp > 0.0 { stoch_cnt += 1; }
                     }
                 }
             }
-            let plain_tps = (b as f32) / PLAIN_MS[b.min(8)];
+            let any_stoch = stoch_cnt > 0;
+            let plain_tps = (b as f32) / plain_ms(b);
             // Measured verify-round overhead above pure `T`-token target verify:
-            // DSpark batched draft (~3.5 ms) + tap inject + stochastic logits D2H/rejection (~4.3 ms).
-            let draft_overhead = if sam_total > 0 {
-                3.5 + if any_stoch { 2.5 } else { 0.5 }
+            // DSpark batched draft + tap inject + stochastic logits D2H/rejection (if any).
+            let wide_ov = if b > 8 { 1.5 + 0.12 * (b as f32) } else { 0.0 };
+            let stoch_ov = if any_stoch {
+                if b > 8 { 2.0 + 1.5 * (stoch_cnt as f32) } else if sam_total > 0 { 2.5 } else { 3.8 }
+            } else if sam_total > 0 {
+                0.5
             } else {
-                4.0 + if any_stoch { 3.8 } else { 0.8 }
+                0.8
             };
+            let draft_overhead = (if sam_total > 0 { 3.5 } else { 4.0 }) + wide_ov + stoch_ov;
             // Start from baseline tokens (`B + expected SAM accepted`).
             let mut exp_tok = (b as f32) + (sam_total as f32) * 0.85;
             let mut total_t = b + sam_total;
             let mut best_k = vec![0usize; b];
             let mut best_tps = if sam_total > 0 {
-                exp_tok / (VER_MS[total_t.min(8)] + if any_stoch { 1.5 } else { 0.3 })
+                exp_tok / (verify_ms(total_t) + if any_stoch { 1.5 } else { 0.3 })
             } else {
                 plain_tps
             };
@@ -4313,7 +4364,7 @@ impl<'a> PagedBatchEngine<'a> {
                 exp_tok += pick_gain;
                 cur_pow[i] *= ds_p[i];
                 total_t += 1;
-                let cand_tps = exp_tok / (VER_MS[total_t.min(8)] + draft_overhead);
+                let cand_tps = exp_tok / (verify_ms(total_t) + draft_overhead);
                 if cand_tps > best_tps {
                     best_tps = cand_tps;
                     best_k.copy_from_slice(&cur_k);
@@ -4366,7 +4417,9 @@ impl<'a> PagedBatchEngine<'a> {
         let blocks: Vec<(usize, usize, &[u32])> = plans.iter()
             .map(|p| (p.slot, p.pos, p.vtoks.as_slice()))
             .collect();
-        let ams = self.eng.verify_batch_multi(&blocks);
+        let any_stoch = plans.iter().any(|p| self.active[p.ai].sample.temp > 0.0);
+        let ldump = crate::logit_dump::enabled();
+        let ams = self.eng.verify_batch_multi_ex(&blocks, any_stoch || ldump);
 
         let mut ev = StepEvent {
             did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: b,
@@ -4378,7 +4431,6 @@ impl<'a> PagedBatchEngine<'a> {
         let mut total_emitted = 0usize;
         let mut total_acc = 0usize;
 
-        let ldump = crate::logit_dump::enabled();
         // the round's rows are batch arena slices `0..total`; only they can be read back
         let dump_rows = ldump && self.eng.batch_info().0 == slice0;
         for (p, am) in plans.iter().zip(ams.iter()) {

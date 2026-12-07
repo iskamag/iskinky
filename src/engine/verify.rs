@@ -31,14 +31,18 @@ impl Engine {
     }
 
     /// Multi-stream packed speculative verification: verifies `blocks = [(seq, pos0, tokens), ...]`
-    /// with `sum(tokens.len()) <= SPEC_MAX_VERIFY (8)` in ONE shared target forward pass (all dense
-    /// GEMVs, MoE `gu`/`down`, loop controllers, LM head, and argmax run once across all streams!).
-    ///
-    /// Returns per-block greedy target argmax vectors matching each block's length. Full logits for
-    /// packed slice `slice0 + b` remain readable via `self.batch_logits(slice0 + b)`.
-    /// Caller MUST follow with `self.commit_verify_multi(&commits)` where each entry is
-    /// `(seq, pos0, slice0, acc, tokens.len())`.
+    /// with `sum(tokens.len()) <= SPEC_MAX_VERIFY_WIDE (160)` in ONE shared target forward pass.
+    /// Small rounds (`<= 8` tokens) run the exact `BatchDec` GEMV path; wide rounds (`> 8` tokens,
+    /// up to `MAX_BATCH = 64` streams) run the unified tiled-GEMM `BArena` path (`k_gemm_qx`,
+    /// `k_moe_gemm_q9/q10`, `k_moe_down_q`, `k_gemm_f16_sm16`, `cd_batched`, Quest + VRAM hot-cache,
+    /// async SDMA `w_stream`) with full 48-slot conv-state rollback.
     pub fn verify_batch_multi(&self, blocks: &[(usize, usize, &[u32])]) -> Vec<Vec<u32>> {
+        self.verify_batch_multi_ex(blocks, true)
+    }
+
+    /// Like `verify_batch_multi`, with `need_logits = false` allowing wide greedy rounds to chunk
+    /// the LM head inside existing `BArena` scratch (0 extra logits VRAM!).
+    pub fn verify_batch_multi_ex(&self, blocks: &[(usize, usize, &[u32])], need_logits: bool) -> Vec<Vec<u32>> {
         assert!(!blocks.is_empty(), "verify_batch_multi requires at least one block");
         assert!(self.paged_decode(), "verify_batch_multi requires paged KV (INK_PAGED_KV=1)");
         assert!(!self.tier_on(), "verify_batch_multi does not run with --kv-disk active");
@@ -49,20 +53,28 @@ impl Engine {
         let mut qsegs = Vec::with_capacity(blocks.len());
         for &(seq, pos0, tokens) in blocks {
             let n = tokens.len();
-            assert!(n >= 1, "verify block must be non-empty");
+            assert!(n >= 1 && n <= crate::specdec::SPEC_MAX_VERIFY,
+                "verify block len {n} out of range 1..={}", crate::specdec::SPEC_MAX_VERIFY);
             assert!(seq < self.streams, "stream {seq} of {}", self.streams);
             assert!(pos0 + n < self.max_ctx, "verify block exceeds max_ctx");
             spans.push(VerifySpan { seq, pos0, slice0: total_ntok, ntok: n });
             qsegs.push(PackedSeg {
-                seq, p0: pos0, len: n, want_logits: false,
-                sample: BatchSample::default(), swa_min_kpos: 0,
+                seq, p0: pos0, len: n, want_logits: true,
+                sample: BatchSample::greedy(), swa_min_kpos: self.swa_min_kpos(seq),
             });
             total_ntok += n;
         }
-        assert!(total_ntok <= crate::specdec::SPEC_MAX_VERIFY,
-            "verify_batch_multi total_ntok={total_ntok} exceeds SPEC_MAX_VERIFY");
+        assert!(total_ntok <= crate::specdec::SPEC_MAX_VERIFY_WIDE,
+            "verify_batch_multi total_ntok={total_ntok} exceeds SPEC_MAX_VERIFY_WIDE ({})",
+            crate::specdec::SPEC_MAX_VERIFY_WIDE);
 
+        if total_ntok > crate::specdec::SPEC_MAX_VERIFY {
+            return self.verify_batch_multi_wide(blocks, &spans, &qsegs, total_ntok, need_logits);
+        }
+
+        self.wide_logits_view.set(None);
         self.ensure_spec_scratch();
+        self.spec.borrow_mut().as_mut().unwrap().last_hist_stride = crate::specdec::SPEC_MAX_VERIFY;
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = alpha != 0.0;
@@ -246,6 +258,67 @@ impl Engine {
         spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect()
     }
 
+    /// Wide tiled-GEMM multi-stream verification (`9..=SPEC_MAX_VERIFY_WIDE` tokens across up to
+    /// `MAX_BATCH` streams) built on `encode_prefill_packed_wide_verify` + `SpecScratch` rollback.
+    fn verify_batch_multi_wide(
+        &self,
+        blocks: &[(usize, usize, &[u32])],
+        spans: &[VerifySpan],
+        qsegs: &[PackedSeg],
+        total_ntok: usize,
+        need_logits: bool,
+    ) -> Vec<Vec<u32>> {
+        assert!(self.loop_kv.is_per_loop(), "wide multi-stream verify requires per-loop KV");
+        let hist_stride = self.ensure_spec_hist_cap(total_ntok);
+        if self.ba.get().cap < total_ntok {
+            self.gpu.sync();
+            self.ensure_batch(total_ntok);
+        }
+        for &(seq, pos0, tokens) in blocks {
+            self.set_tokens_on(seq, pos0, tokens);
+            if self.sparse_on() {
+                let done_pages = pos0 / crate::paged::KV_BLK;
+                if done_pages > 0 {
+                    self.summarize_full_pages(seq, done_pages, pos0);
+                }
+            }
+        }
+        let cb = self.gpu.cmd();
+        {
+            let e = Enc::new(&cb);
+            self.bind(&e);
+            // 1. Snapshot all 48 slots' 3-tap CS for every participating stream into `spec.cs_pre`.
+            {
+                let n = (N_SLOT * NCH * 3) as u32;
+                let sp = self.spec.borrow();
+                let cs_pre = &sp.as_ref().unwrap().cs_pre;
+                for s in spans {
+                    let off = self.cs_off(s.seq, 0);
+                    e.buf(cs_pre, s.seq * (n as usize) * 4, 8);
+                    self.go(&e, C_LOOPCD, "k_loopcd_cs", &CsBakArgs { off, n, dir: 0, pad: 0 }, ((n as usize).div_ceil(256), 1, 1), 256);
+                }
+                e.unbind(8);
+            }
+            // 2. Prepare paged KV tables for every stream's `[pos0 .. pos0 + ntok)` & sync BOTH parities.
+            for s in spans {
+                let copies = {
+                    let mut pg = self.paged.borrow_mut();
+                    pg.as_mut().unwrap().prepare_verify(s.seq, s.pos0, s.ntok)
+                };
+                for (kind, src, dst) in copies { self.paged_page_copy(&e, kind, src, dst); }
+                self.paged_write_dirty(&e, s.seq, 0);
+                self.paged_write_dirty(&e, s.seq, 1);
+            }
+            e.end();
+        }
+        // 3. Run ONE unified tiled-GEMM forward pass + hist capture + batched LM head + GPU argmax!
+        self.encode_prefill_packed_wide_verify(&cb, qsegs, hist_stride, need_logits);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let flat = self.read_compact_tokens(total_ntok);
+        spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect()
+    }
+
     /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `verify_batch_on`
     /// call: releases any rejected pages, retires dead SWA pages, and restores all 48 slots' 3-tap
     /// conv state to exact position `pos + acc` when `acc < ntok`.
@@ -265,6 +338,8 @@ impl Engine {
             acc: acc as u32,
             n_total: (N_SLOT * NCH) as u32,
             slice0: slice0 as u32,
+            hist_stride: s.last_hist_stride as u32,
+            pad0: 0, pad1: 0, pad2: 0,
         };
         self.go(e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
         e.unbind(8);
@@ -738,18 +813,20 @@ impl Engine {
             if acc < ntok {
                 self.paged_write_dirty(&e, seq, 0);
                 self.paged_write_dirty(&e, seq, 1);
-                let a = SpecCsRestoreArgs {
-                    cs_base: self.cs_off(seq, 0),
-                    acc: acc as u32,
-                    n_total: (N_SLOT * NCH) as u32,
-                    slice0: 0,
-                };
-                {
+                let a = {
                     let sp = self.spec.borrow();
                     let s = sp.as_ref().unwrap();
                     e.buf(&s.cs_pre, seq * N_SLOT * NCH * 3 * 4, 8);
                     e.buf(&s.hist, 0, 9);
-                }
+                    SpecCsRestoreArgs {
+                        cs_base: self.cs_off(seq, 0),
+                        acc: acc as u32,
+                        n_total: (N_SLOT * NCH) as u32,
+                        slice0: 0,
+                        hist_stride: crate::specdec::SPEC_MAX_VERIFY as u32,
+                        pad0: 0, pad1: 0, pad2: 0,
+                    }
+                };
                 self.go(&e, C_LOOPCD, "k_spec_cs_restore", &a, ((N_SLOT * NCH).div_ceil(256), 1, 1), 256);
                 e.unbind(8);
                 e.unbind(9);
@@ -979,9 +1056,9 @@ impl Engine {
                         seq: sp.seq,
                         list_slot: self.span_set_slot(i, early),
                         total_pages: hi + 1,
-                        q_off: ((sp.slice0 + sp.ntok - 1) * d.stride) as u32 + ar.q,
-                        tau: vam.tau[rel_s0 + sp.ntok - 1],
-                        parity: (sp.pos0 + sp.ntok - 1) & 1,
+                        q_off: (sp.slice0 * d.stride) as u32 + ar.q,
+                        tau: vam.tau[rel_s0],
+                        parity: sp.pos0 & 1,
                         emit_pf: false,
                     });
                     sparse_idx.push(i);
@@ -1064,8 +1141,8 @@ impl Engine {
                 let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
                 let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
                 let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
-                let tau_last = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + sp.ntok) as f32 / self.log_floor).max(1.0)).ln() };
-                let select = (!l.swa).then(|| (tau_last, sp.slice0 + sp.ntok - 1, (sp.pos0 + sp.ntok - 1) & 1));
+                let tau0 = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + 1) as f32 / self.log_floor).max(1.0)).ln() };
+                let select = (!l.swa).then(|| (tau0, sp.slice0, sp.pos0 & 1));
                 let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
                                          ar.q, l.q_clip, select);
                 let mut maxsplit = 1usize;
