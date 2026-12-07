@@ -76,27 +76,40 @@ impl<'a> Session<'a> {
         let mut last: Option<CmdBuf> = None;
         let dspark_on = self.eng.dspark_enabled();
         let tail = self.eng.pf_tail_tokens();
+        let (probe_on, probe_last_only) = self.eng.probe.borrow().as_ref()
+            .map(|p| (p.enabled, p.last_only)).unwrap_or((false, false));
         while p0 < end {
             let t = (end - p0).min(self.eng.chunk);
+            let is_last = p0 + t == end;
+            let flush_chunk = probe_on && (!probe_last_only || is_last);
+            if probe_on && probe_last_only {
+                self.eng.probe.borrow_mut().as_mut().unwrap().enabled = is_last;
+            }
             let cb = self.eng.gpu.cmd();
             let cheap = self.eng.pf_fast.get() && (end - (p0 + t)) >= tail;
             self.eng.pf_cheat.set(cheap);
-            self.eng.encode_prefill_on(self.stream, &cb, p0, t, p0 + t == end, true);
+            self.eng.encode_prefill_on(self.stream, &cb, p0, t, is_last, true);
             self.eng.pf_cheat.set(false);
             cb.commit();
             // dev probe: flush this chunk before the staging buffer is reused (one extra wait per chunk)
-            let probing = self.eng.probe.borrow().is_some();
-            if dspark_on || probing {
+            if dspark_on || flush_chunk {
                 cb.waitUntilCompleted();
                 if dspark_on { self.eng.dspark_inject_taps(self.stream, p0, t); }
-                if probing {
-                    let ids = &all[p0 - self.n_past..p0 - self.n_past + t];
+                if flush_chunk {
+                    let ids = if probe_last_only {
+                        &all[all.len() - 1..]
+                    } else {
+                        &all[p0 - self.n_past..p0 - self.n_past + t]
+                    };
                     self.eng.probe.borrow_mut().as_mut().unwrap().finish_step(ids);
                 }
             } else {
                 last = Some(cb);
             }
             p0 += t;
+        }
+        if probe_on && probe_last_only {
+            self.eng.probe.borrow_mut().as_mut().unwrap().enabled = true;
         }
         if let Some(cb) = last { cb.waitUntilCompleted(); }
         // INK_PAGED_KV: the prefill wrote the pages; both decode parity tables get the mappings now

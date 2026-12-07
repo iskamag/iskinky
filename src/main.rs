@@ -1810,6 +1810,7 @@ fn probe(o: &Opts) {
     // An unknown tap name is rejected: the engine would otherwise write an all-zero array of the default
     // width that `probe_io` cannot distinguish from a real capture.
     let mode = jv.get("mode").and_then(|v| v.as_str()).unwrap_or("decode").to_string();
+    let last_only = jv.get("last_only").and_then(|v| v.as_bool()).unwrap_or(false);
     assert!(matches!(mode.as_str(), "prefill" | "decode" | "both"), "probe spec 'mode' must be prefill|decode|both");
     let want_prefill = mode != "decode";
     let want_decode = mode != "prefill";
@@ -1826,17 +1827,22 @@ fn probe(o: &Opts) {
     let max_dim = taps.iter().map(|t| engine::probe_tap_dim(t)).max().unwrap();
     let rows_max = (budget << 20) / (execs.len() * taps.len() * max_dim * 4).max(1);
     // the prefill chunk must stay a multiple of 32 (`INK_CHUNK` asserts it)
-    let rows_cap = if want_prefill { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
-    if want_prefill {
+    let rows_cap = if want_prefill && !last_only { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
+    if want_prefill && !last_only {
         assert!(rows_max >= 32, "probe stage budget too small for {} taps x {} execs x {max_dim}", taps.len(), execs.len());
         eng.chunk = eng.chunk.min(rows_cap);
         eprintln!("[probe] prefill capture: mode {mode}, {} rows/chunk (stage {} MiB)", rows_cap,
                   rows_cap * execs.len() * taps.len() * max_dim * 4 >> 20);
+    } else if want_prefill && last_only {
+        eprintln!("[probe] prefill last_only capture: 1 row/prompt (stage {} MiB)",
+                  (execs.len() * taps.len() * max_dim * 4).div_ceil(1 << 20));
     }
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk);
     let tk = Tokenizer::load(&eng.g);
-    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap));
+    let mut pc_init = engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap);
+    pc_init.last_only = last_only;
+    *eng.probe.borrow_mut() = Some(pc_init);
     // `--prompts FILE` captures a corpus in one model load: one row span per line, in file order
     let prompts: Vec<String> = if o.prompts_file.is_empty() {
         vec![o.prompt.clone()]
@@ -1851,8 +1857,21 @@ fn probe(o: &Opts) {
         let prompt = tk.encode(&text, true);
         let mut sess = Session::new(&eng, &tk);   // resets KV/conv state for the next sample
         let start = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        {
+            let mut pb = eng.probe.borrow_mut();
+            let p = pb.as_mut().unwrap();
+            p.enabled = want_prefill;
+            p.last_only = last_only;
+            p.begin_step();
+        }
         let mut tok = sess.prefill(&prompt);      // `Session::prefill` flushes the probe per chunk
         if want_decode {
+            {
+                let mut pb = eng.probe.borrow_mut();
+                let p = pb.as_mut().unwrap();
+                p.enabled = true;
+                p.last_only = false;
+            }
             for _ in 0..max_n {
                 eng.probe.borrow_mut().as_mut().unwrap().begin_step();
                 let pos = sess.n_past;

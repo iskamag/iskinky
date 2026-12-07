@@ -459,12 +459,18 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts, page_sets); }
-        if tap_on {
+        let want_head = self.probe_wants("head_in", 47);
+        if tap_on || want_head {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
             st_all.push(b.vec(cur));
             let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
             self.mix_t(&e, C_OMIX, &[j_all], t);
-            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+            if tap_on {
+                self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+            }
+            if want_head {
+                self.record_probe_rows(&e, "head_in", 47, b.inp[0], E as u32, E, t);
+            }
         }
         if let Some(dv) = snap {
             let mut cx = Cx { e, cb: None };
@@ -730,6 +736,7 @@ impl Engine {
         else if t > 16 && (!l.swa || p0 + t <= swin) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
+        self.record_probe_rows(e, "attn_z", exec, b.attn_g, (NH * HD) as u32, NH * HD, t);
         self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
@@ -759,6 +766,7 @@ impl Engine {
             self.mix_t(e, C_MIXF, &[jf], t);
             b.fin
         };
+        self.record_probe_rows(e, "ffn_in", exec, x, es, E, t);
         // ---- router + top-k + expert grouping
         let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es, in_off: x, out_off: b.rlog,
                         ldo: NEXP as u32, wsrc: 1, ..Default::default() };
@@ -835,6 +843,7 @@ impl Engine {
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+        self.record_probe_rows(e, "ffn_y", exec, b.ffn_y, es, E, t);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let cv = ConvBArgs { y_off: b.ffn_y, ldy: es, res_off: vo(mid), out_off: vo(out), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,

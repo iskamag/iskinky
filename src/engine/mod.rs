@@ -1430,6 +1430,10 @@ pub struct ProbeCollector {
     pub n_tokens: usize,
     /// rows (tokens) the stage was sized for: `execs * taps * max_dim` floats per row
     pub rows_cap: usize,
+    /// false skips recording (e.g. during prefill of a `mode: "decode"` capture)
+    pub enabled: bool,
+    /// when true, prefill records only the last token of the final chunk (1 row/prompt)
+    pub last_only: bool,
 }
 
 impl ProbeCollector {
@@ -1453,12 +1457,14 @@ impl ProbeCollector {
             samples: Vec::new(),
             n_tokens: 0,
             rows_cap: rows_cap.max(1),
+            enabled: true,
+            last_only: false,
         }
     }
 
     #[inline]
     pub fn wants(&self, tap: &str, exec: usize) -> bool {
-        self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
+        self.enabled && self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
     }
 
     #[inline]
@@ -1523,17 +1529,18 @@ fn probe_rows_for(raw: &[f32], recs: &[(String, usize, usize, usize, usize)], ta
 /// `probe_tap_dim` for a tap name the engine does not record: the spec parser rejects it instead of
 /// capturing an all-zero array that looks valid (`probe_io` cannot tell a missing tap from a real one).
 pub fn probe_tap_known(tap: &str) -> bool {
-    matches!(tap, "res_post_attn" | "res_post_ffn" | "mix_in" | "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2"
-                  | "ctrl_g3" | "rlog" | "sel" | "gate" | "q" | "k" | "v" | "sink")
+    matches!(tap, "res_post_attn" | "res_post_ffn" | "mix_in" | "ffn_in" | "ffn_y" | "head_in"
+                  | "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2" | "ctrl_g3"
+                  | "rlog" | "sel" | "gate" | "attn_z" | "q" | "k" | "v" | "sink")
 }
 
 pub fn probe_tap_dim(tap: &str) -> usize {
     match tap {
-        "res_post_attn" | "res_post_ffn" | "mix_in" => E,
+        "res_post_attn" | "res_post_ffn" | "mix_in" | "ffn_in" | "ffn_y" | "head_in" => E,
         "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2" | "ctrl_g3" => 64,
         "rlog" => NEXP,
         "sel" => 2 * TOPK,
-        "gate" | "q" => NH * HD,
+        "gate" | "attn_z" | "q" => NH * HD,
         "k" | "v" => NKV * HD,
         "sink" => NH,
         _ => E,

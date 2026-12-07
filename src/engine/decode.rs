@@ -305,11 +305,16 @@ impl Engine {
                 // Fused --loop-cd lm_head: output_mix into ar.fout, then read output.weight ONCE for
                 // both ar.fout (final) and ar.fout2 (deferred early contrast), folding in registers.
                 self.output_mix(e, cur, &blocks, ar.fout);
+                self.record_probe_tap(e, "head_in", 47, ar.fout, E);
                 self.mv_loopcd(e, ar.fout, ar.fout2, ar.logits, alpha);
             } else {
                 self.output_logits(e, cur, &blocks, ar.logits);
+                self.record_probe_tap(e, "head_in", 47, ar.fout, E);
             }
             self.apply_qualia_logits(e, ar.logits, 0, 1);
+        } else if self.probe_wants("head_in", 47) {
+            self.output_mix(e, cur, &blocks, ar.fout);
+            self.record_probe_tap(e, "head_in", 47, ar.fout, E);
         }
         if logits && argmax {
             let nparts = 128u32;
@@ -957,6 +962,7 @@ impl Engine {
             }
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
+        if !in_cd { self.record_probe_tap(e, "attn_z", exec, ar.attn_g, NH * HD); }
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
@@ -973,7 +979,7 @@ impl Engine {
         let mut st = blocks.clone(); st.push(mid);
         // INK_FUSE_MIX: the mix runs on block 0 of the matvec that consumes it (ctrl_dec's controller, or the
         // router) instead of a dispatch of its own; default is the two-dispatch path
-        let fuse = fuse_mix();
+        let fuse = fuse_mix() && !self.probe_wants("ffn_in", exec);
         let (x_off, mixf) = if let Some(lw) = ctl {
             let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
             jf.ncopy[0][0] = ar.cat[3] as i32;
@@ -990,6 +996,7 @@ impl Engine {
             let jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32]);
             if fuse { (ar.fin, Some(jf)) } else { self.mix(e, C_MIXF, &[jf]); (ar.fin, None) }
         };
+        if !in_cd { self.record_probe_tap(e, "ffn_in", exec, x_off, E); }
         // ---- router with fused top-k (split only when RouterLogit/RouteSoft/probe/scores active)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let split_router = self.qualia_needs_split_router(ip, slot);

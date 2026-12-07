@@ -2207,6 +2207,12 @@ impl Engine {
         e.unbind(8);
     }
 
+    /// True when the active probe collector asks for `(tap, exec)` (`false` in production).
+    #[inline]
+    pub(super) fn probe_wants(&self, tap: &str, exec: usize) -> bool {
+        self.probe.borrow().as_ref().is_some_and(|p| p.wants(tap, exec))
+    }
+
     /// Dev-only activation probe copy of `rows` rows of `dim` floats from the activation arena, packed
     /// into the staging buffer (`None` in production = 0 overhead). `row_stride` is the arena stride
     /// between rows: `E`/`NEXP`/... for a prefill chunk, 0 for a single-token decode step.
@@ -2216,6 +2222,11 @@ impl Engine {
         let mut pb = self.probe.borrow_mut();
         let Some(ref mut p) = *pb else { return; };
         if !p.wants(tap, exec) { return; }
+        let (src_off, rows) = if p.last_only && rows > 1 {
+            (src_off + (rows - 1) as u32 * row_stride, 1usize)
+        } else {
+            (src_off, rows)
+        };
         let dst = p.cursor;
         assert!(dst + rows * dim <= p.stage_floats(),
                 "probe stage overflow: {tap} needs {} > {} floats (raise INK_PROBE_STAGE_MB or lower the chunk)",
