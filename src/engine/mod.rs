@@ -1612,6 +1612,8 @@ pub struct Engine {
     qualia_ctrlscales: RefCell<Vec<crate::qualia::CtrlScale>>,
     qualia_lowranks_src: RefCell<Vec<crate::qualia::LowRank>>,
     qualia_logits_src: RefCell<Vec<crate::qualia::LogitBias>>,
+    /// True while encoding multi-stream packed prefill / unified gigadecode (`encode_prefill_packed_ex`)
+    in_packed: std::cell::Cell<bool>,
     /// True while encoding `--loop-cd` contrast tail passes (skips `BIAS_FLAG_NO_CD_TAIL` biases)
     in_cd_tail: std::cell::Cell<bool>,
     /// Dev-only mechinterp probe collector (`inkling probe`, `None` in production = 0 overhead)
@@ -2403,7 +2405,7 @@ impl Engine {
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
             qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
-            qualia_logits_src: RefCell::new(Vec::new()), in_cd_tail: std::cell::Cell::new(false),
+            qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kv4_swa, kv_host, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,

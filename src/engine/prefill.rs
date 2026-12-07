@@ -101,7 +101,7 @@ impl Engine {
     pub(super) fn xh_dn_off(&self) -> u32 { (self.chunk * E) as u32 }
 
     pub(super) fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
-        if !self.pf_legacy && !segs.is_empty() && t <= 128
+        if !self.pf_legacy && (self.in_packed.get() || env_flag("INK_FORCE_F16_SM")) && !segs.is_empty() && t <= 128
             && segs.iter().all(|s| s.wtype == T_F16 && s.k >= 512 && s.k % 8 == 0 && (s.in2 == 0 || (s.k / 2) % 8 == 0))
         {
             let tiles_p: u32 = segs.iter().map(|s| s.nrows.div_ceil(128)).sum();
@@ -1259,6 +1259,7 @@ impl Engine {
         let meta_offs = (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc);
 
         let tap_on = self.dspark_enabled();
+        let prev_in_packed = self.in_packed.replace(true);
         self.wstream_begin(total_t);
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
@@ -1473,6 +1474,7 @@ impl Engine {
             }
         }
         self.wstream_end();
+        self.in_packed.set(prev_in_packed);
         e.end();
     }
 
