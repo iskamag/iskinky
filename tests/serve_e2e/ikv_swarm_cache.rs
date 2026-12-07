@@ -115,7 +115,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Mounted `.ikv` stitched run (0 GPU VRAM on mount, unaligned streaming relocation on hit!)
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -164,7 +164,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         short_prompt.extend_from_slice(&cart_loaded.tokens);
         short_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -233,7 +233,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         big_prompt.extend_from_slice(&cart_big.tokens);
         big_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);

@@ -1984,6 +1984,7 @@ impl<'a> PagedBatchEngine<'a> {
                     }
                 }
             }
+            let mut host_seam_swa = 0usize;
             for sp in &spans {
                 if !sp.src_is_gpu {
                     let aligned = sp.dst_off % KV_BLK == 0 && sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0;
@@ -1991,7 +1992,9 @@ impl<'a> PagedBatchEngine<'a> {
                         extra_full += sp.len / KV_BLK;
                     }
                     if sp.use_tail_seam {
-                        extra_swa += self.chunk_cache.get(sp.src_id).map_or(0, |e| e.swa_page_count());
+                        host_seam_swa = host_seam_swa.max(
+                            self.chunk_cache.get(sp.src_id).map_or(0, |e| e.swa_page_count())
+                        );
                     }
                 }
             }
@@ -2098,6 +2101,10 @@ impl<'a> PagedBatchEngine<'a> {
                     "candidate placement does not resolve: {e:?} ({}, prompt {prompt_len})",
                     placement.shape(&self.chunk_cache)),
             };
+            // `attach_stitched_prompt` clears the stream's SWA before pasting a Host tail seam, so
+            // the pasted seam occupies the stream's own SWA window rather than stacking on top of
+            // `base.swa` (on top of the 2 transient strip-reloc tmp pages already in `extra_swa`).
+            extra_swa += host_seam_swa.min(self.eng.swa_keep_pages()).saturating_sub(base.swa);
             let need = crate::kv_native::Demand {
                 swa: base.swa + out_swa + cow,
                 full: base.full + out_full + cow,
@@ -2170,7 +2177,7 @@ impl<'a> PagedBatchEngine<'a> {
                 if self.active.is_empty() && !self.queue.is_empty() {
                     let q = self.queue.pop_front().unwrap();
                     let reason = format!(
-                        "insufficient KV capacity: prompt {} + max_new {} needs more full pages than the pool can free",
+                        "insufficient KV capacity: prompt {} + max_new {} needs more KV pages than the pool can free",
                         q.req.prompt.len(), q.req.max_new);
                     let prompt_tokens = q.req.prompt.len();
                     self.fail_seq(q.id, prompt_tokens, 0, reason, ev);
@@ -2561,45 +2568,63 @@ impl<'a> PagedBatchEngine<'a> {
                         self.eng.gpu_reloc_paged_rows_ex(1, src_pt, &dst_pt, 0, 0, &[run], None, dst_tail);
                     }
                     ResolvedSrc::HostPages(host_slice) => {
-                        // Stream-relocate Host pages in strips using at most `2` temporary GPU pages
-                        // (guaranteed available by `try_fit_queued`'s `extra_full = 2` headroom!).
-                        let mut done = 0usize;
-                        let mut promoted = false;
-                        while done < sp.len {
-                            let s_pos = sp.src_off_in_slice + done;
-                            let strip_len = (sp.len - done).min(KV_BLK);
-                            let sp0 = s_pos / KV_BLK;
-                            let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
-                            let n_tmp = sp1 - sp0; // guaranteed <= 2!
-                            let tmp_pids: Vec<u32> = {
-                                let mut pg = self.eng.paged.borrow_mut();
-                                let p = pg.as_mut().unwrap();
-                                (0..n_tmp).map(|_| p.full.alloc()).collect()
-                            };
-                            self.eng.gpu.sync();
-                            for (k, &pid) in tmp_pids.iter().enumerate() {
-                                self.eng.write_page_all_slots_raw(1, pid, &host_slice[sp0 + k]);
+                        if self.eng.kind_kivi(1) {
+                            let end = sp.dst_off + sp.len;
+                            let dst_tail = Some((slot, sp.dst_off, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                            self.eng.reloc_kivi_from_host(
+                                1,
+                                host_slice,
+                                &dst_pt,
+                                0,
+                                sp.src_off_in_slice,
+                                sp.dst_off,
+                                sp.len,
+                                dst_tail,
+                            );
+                            if sp.len > 0 {
+                                self.chunk_cache.host_promotions += 1;
                             }
-                            let run = RowReloc {
-                                old_pos: s_pos % KV_BLK,
-                                new_pos: sp.dst_off + done,
-                                len: strip_len,
-                            };
-                            let end = run.new_pos + run.len;
-                            let dst_tail = Some((slot, run.new_pos, (end % KV_BLK != 0).then_some(end / KV_BLK)));
-                            self.eng.gpu_reloc_paged_rows_ex(1, &tmp_pids, &dst_pt, 0, 0, &[run], None, dst_tail);
-                            {
-                                let mut pg = self.eng.paged.borrow_mut();
-                                let p = pg.as_mut().unwrap();
-                                for pid in tmp_pids {
-                                    p.unpin_pid(1, pid);
+                        } else {
+                            // Stream-relocate Host pages in strips using at most `2` temporary GPU pages
+                            // (guaranteed available by `try_fit_queued`'s `extra_full = 2` headroom!).
+                            let mut done = 0usize;
+                            let mut promoted = false;
+                            while done < sp.len {
+                                let s_pos = sp.src_off_in_slice + done;
+                                let strip_len = (sp.len - done).min(KV_BLK);
+                                let sp0 = s_pos / KV_BLK;
+                                let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
+                                let n_tmp = sp1 - sp0; // guaranteed <= 2!
+                                let tmp_pids: Vec<u32> = {
+                                    let mut pg = self.eng.paged.borrow_mut();
+                                    let p = pg.as_mut().unwrap();
+                                    (0..n_tmp).map(|_| p.full.alloc()).collect()
+                                };
+                                self.eng.gpu.sync();
+                                for (k, &pid) in tmp_pids.iter().enumerate() {
+                                    self.eng.write_page_all_slots_raw(1, pid, &host_slice[sp0 + k]);
                                 }
+                                let run = RowReloc {
+                                    old_pos: s_pos % KV_BLK,
+                                    new_pos: sp.dst_off + done,
+                                    len: strip_len,
+                                };
+                                let end = run.new_pos + run.len;
+                                let dst_tail = Some((slot, run.new_pos, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                                self.eng.gpu_reloc_paged_rows_ex(1, &tmp_pids, &dst_pt, 0, 0, &[run], None, dst_tail);
+                                {
+                                    let mut pg = self.eng.paged.borrow_mut();
+                                    let p = pg.as_mut().unwrap();
+                                    for pid in tmp_pids {
+                                        p.unpin_pid(1, pid);
+                                    }
+                                }
+                                promoted = true;
+                                done += strip_len;
                             }
-                            promoted = true;
-                            done += strip_len;
-                        }
-                        if promoted {
-                            self.chunk_cache.host_promotions += 1;
+                            if promoted {
+                                self.chunk_cache.host_promotions += 1;
+                            }
                         }
                     }
                 }
@@ -2720,41 +2745,57 @@ impl<'a> PagedBatchEngine<'a> {
                             self.eng.gpu_reloc_paged_rows_ex(0, swa_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run], None, dst_tail);
                         }
                         ResolvedTailSeam::Host { swa_pages, .. } => {
-                            // Stream-relocate Host SWA pages in strips using at most `2` temporary SWA pages
-                            // (guaranteed available by `try_fit_queued`'s `extra_swa` headroom!).
-                            let mut done = 0usize;
-                            while done < paste_len {
-                                let s_pos = src_rel_off + done;
-                                let strip_len = (paste_len - done).min(KV_BLK);
-                                let sp0 = s_pos / KV_BLK;
-                                let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
-                                let n_tmp = sp1 - sp0; // guaranteed <= 2!
-                                let tmp_pids: Vec<u32> = {
-                                    let mut pg = self.eng.paged.borrow_mut();
-                                    let p = pg.as_mut().unwrap();
-                                    (0..n_tmp).map(|_| p.swa.alloc()).collect()
-                                };
-                                self.eng.gpu.sync();
-                                for (k, &pid) in tmp_pids.iter().enumerate() {
-                                    self.eng.write_page_all_slots_raw(0, pid, &swa_pages[sp0 + k]);
-                                }
-                                let run = RowReloc {
-                                    old_pos: s_pos % KV_BLK,
-                                    new_pos: paste_dst_start + done,
-                                    len: strip_len,
-                                };
-                                let end = run.new_pos + run.len;
-                                let prev_swa = if done > 0 || (swa_valid_from.is_some() && !covers_full_window) { run.new_pos } else { 0 };
+                            if self.eng.kind_kivi(0) {
+                                let end = paste_dst_start + paste_len;
+                                let prev_swa = if swa_valid_from.is_some() && !covers_full_window { paste_dst_start } else { 0 };
                                 let dst_tail = Some((slot, prev_swa, (end % KV_BLK != 0).then_some(end / KV_BLK)));
-                                self.eng.gpu_reloc_paged_rows_ex(0, &tmp_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run], None, dst_tail);
-                                {
-                                    let mut pg = self.eng.paged.borrow_mut();
-                                    let p = pg.as_mut().unwrap();
-                                    for pid in tmp_pids {
-                                        p.unpin_pid(0, pid);
+                                self.eng.reloc_kivi_from_host(
+                                    0,
+                                    swa_pages,
+                                    &dst_swa_pt,
+                                    dst_swa_wrap,
+                                    src_rel_off,
+                                    paste_dst_start,
+                                    paste_len,
+                                    dst_tail,
+                                );
+                            } else {
+                                // Stream-relocate Host SWA pages in strips using at most `2` temporary SWA pages
+                                // (guaranteed available by `try_fit_queued`'s `extra_swa` headroom!).
+                                let mut done = 0usize;
+                                while done < paste_len {
+                                    let s_pos = src_rel_off + done;
+                                    let strip_len = (paste_len - done).min(KV_BLK);
+                                    let sp0 = s_pos / KV_BLK;
+                                    let sp1 = (s_pos + strip_len).div_ceil(KV_BLK);
+                                    let n_tmp = sp1 - sp0; // guaranteed <= 2!
+                                    let tmp_pids: Vec<u32> = {
+                                        let mut pg = self.eng.paged.borrow_mut();
+                                        let p = pg.as_mut().unwrap();
+                                        (0..n_tmp).map(|_| p.swa.alloc()).collect()
+                                    };
+                                    self.eng.gpu.sync();
+                                    for (k, &pid) in tmp_pids.iter().enumerate() {
+                                        self.eng.write_page_all_slots_raw(0, pid, &swa_pages[sp0 + k]);
                                     }
+                                    let run = RowReloc {
+                                        old_pos: s_pos % KV_BLK,
+                                        new_pos: paste_dst_start + done,
+                                        len: strip_len,
+                                    };
+                                    let end = run.new_pos + run.len;
+                                    let prev_swa = if done > 0 || (swa_valid_from.is_some() && !covers_full_window) { run.new_pos } else { 0 };
+                                    let dst_tail = Some((slot, prev_swa, (end % KV_BLK != 0).then_some(end / KV_BLK)));
+                                    self.eng.gpu_reloc_paged_rows_ex(0, &tmp_pids, &dst_swa_pt, 0, dst_swa_wrap, &[run], None, dst_tail);
+                                    {
+                                        let mut pg = self.eng.paged.borrow_mut();
+                                        let p = pg.as_mut().unwrap();
+                                        for pid in tmp_pids {
+                                            p.unpin_pid(0, pid);
+                                        }
+                                    }
+                                    done += strip_len;
                                 }
-                                done += strip_len;
                             }
                         }
                     }

@@ -1831,7 +1831,7 @@ fn save_probe_dir(eng: &Engine, model: &str, mode: &str, out_path: &str, labels:
     let meta = format!(
         "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]{}}}\n",
         inkling::json::json_escape(model),
-        eng.model_fingerprint(),
+        eng.qualia_fingerprint(),
         inkling::json::json_escape(mode),
         pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
         pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),

@@ -92,11 +92,14 @@ fn production_stack_unified_e2e() {
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     assert!(eng.sparse_on(), "sparse-paged full-attention must be enabled in production_stack");
 
-    // 1. `.qualia` fingerprinting & application
+    // 1. `.qualia` application must NOT change `model_fingerprint()` (so `.ikv` / disk caches stay reusable),
+    //    while `qualia_fingerprint()` records the diagnostic FNV-1a hash of the applied cartridge.
     let fp_base = eng.model_fingerprint();
+    assert_eq!(eng.qualia_fingerprint(), 0);
     eng.apply_qualia(&qpath);
     let fp_qualia = eng.model_fingerprint();
-    assert_ne!(fp_base, fp_qualia, "model_fingerprint must change after apply_qualia");
+    assert_eq!(fp_base, fp_qualia, "model_fingerprint must stay invariant to .qualia");
+    assert_ne!(eng.qualia_fingerprint(), 0, "qualia_fingerprint must record applied cartridge");
 
     let tk = Tokenizer::load(&eng.g);
 
@@ -171,7 +174,7 @@ fn production_stack_unified_e2e() {
         .collect::<String>();
     let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", PackOpts { bos_sink: 8, ..Default::default() }, &ikv_path)
         .expect("pack_ikv under kv4+qualia");
-    assert_eq!(hdr.model_fp, fp_qualia, ".ikv header must carry the .qualia fingerprint");
+    assert_eq!(hdr.model_fp, fp_base, ".ikv header must carry model geometry fingerprint (invariant to .qualia)");
     assert!(hdr.has_seam(), "v2 .ikv under kv4+qualia must carry trailing SWA+CS seam");
 
     // Also pack a sub-1024-tok pos-0 `.ikv` (`bos_sink=0`) with SWA+CS seam under `--kv4 --loop-cd --qualia`
@@ -227,10 +230,8 @@ fn production_stack_unified_e2e() {
         let mut srv = PagedBatchEngine::new(&eng, 8)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
-            // a mounted .ikv is a span from another prefix: reuse is an explicit injection here
-            .with_span_inject(true)
             .with_cpu_offload(true, 256);
-        srv.mount_ikv(&ikv_path).expect("mount .ikv with matching .qualia fingerprint");
+        srv.mount_ikv(&ikv_path).expect("mount .ikv with .qualia active (no span_inject or qualia_fp gate)");
 
         // 3a. Turn 1: DSpark + hard ThinkingBudget (8 thinking tokens) + multi-turn prefix capture
         let t1_prompt = tk.encode(

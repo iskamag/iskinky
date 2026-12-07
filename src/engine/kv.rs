@@ -334,7 +334,7 @@ impl Engine {
     }
     /// `(n_swa_slots, n_full_slots)` for the paged pools.
     pub fn paged_slot_counts(&self) -> (usize, usize) { self.paged_slots() }
-    /// Geometry + `.qualia` fingerprint used to reject disk/.ikv caches from a different model or cartridge.
+    /// Geometry + KV-format fingerprint used to reject disk/.ikv caches from a different model or KV layout.
     pub fn model_fingerprint(&self) -> u64 {
         let (n_swa, n_full) = self.paged_slots();
         let mut base = crate::kvcache_disk::model_fingerprint(
@@ -367,8 +367,11 @@ impl Engine {
         if self.swa_win != EXT {
             base ^= (self.swa_win as u64).wrapping_mul(0x7377_6177_696E_0001u64);
         }
-        let qf = self.qualia_fp.get();
-        if qf == 0 { base } else { base ^ qf.wrapping_mul(0x9E37_79B9_7F4A_7C15) }
+        base
+    }
+    /// Diagnostic FNV-1a hash of applied `.qualia` cartridge(s) (0 = base model; never gates KV/.ikv caches).
+    pub fn qualia_fingerprint(&self) -> u64 {
+        self.qualia_fp.get()
     }
     /// Copy stream `seq`'s 3-tap conv state (`N_SLOT * NCH * 3 * 4` bytes = 3.66 MiB) to host.
     pub fn cs_stream_bytes(&self, seq: usize) -> Vec<u8> {
@@ -844,6 +847,182 @@ impl Engine {
             let dpid = dst_pt[crate::paged::table_index(dpg, dst_wrap)];
             assert_ne!(dpid, crate::paged::INVALID, "kivi reloc: unmapped destination page {dpg}");
             self.write_page_all_slots_raw(kind, dpid, &dst_blk);
+        }
+        if let Some((ds, dt)) = dst_tail_out {
+            self.write_tail_stream_raw(kind, ds, &dt);
+        }
+    }
+
+    /// Direct host-to-GPU KIVI row relocation for `HostPages` spans (`.ikv` cartridges,
+    /// chunk-cache host pages, and SWA tail seams). Unpacks source KIVI rows straight from
+    /// `host_pages` in host RAM, merges any preserved leading rows from `dst_tail`, repacks
+    /// each destination page once, and writes directly into `dst_pt` (+ `dst_tail` if partial)
+    /// — eliminating temporary GPU pages, GPU upload→download bounce-backs, and intermediate
+    /// KV8 tail precision loss on unaligned spans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reloc_kivi_from_host<P: AsRef<[u8]> + Sync>(
+        &self,
+        kind: usize,
+        host_pages: &[P],
+        dst_pt: &[u32],
+        dst_wrap: u32,
+        src_off: usize,
+        dst_off: usize,
+        len: usize,
+        dst_tail: Option<(usize, usize, Option<usize>)>,
+    ) {
+        if len == 0 {
+            return;
+        }
+        self.gpu.sync();
+        let is_swa = kind == 0;
+        let fmt = self.kind_fmt(kind);
+        let hb = fmt.head_bytes();
+        let pb = fmt.page_bytes();
+        let k_4b = fmt.k_is_4b(is_swa);
+        let v_4b = fmt.v_is_4b(is_swa);
+        let half_len = [
+            if k_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+            if v_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES },
+        ];
+        let half_sub = [0usize, crate::kivi::half_sub_off(1, k_4b)];
+        let n_slots = {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("paged pool");
+            if is_swa { p.swa.n_slots } else { p.full.n_slots }
+        };
+
+        let orig_dst_tail = dst_tail
+            .filter(|&(_, prev, _)| prev > 0 && prev % crate::paged::KV_BLK != 0)
+            .map(|(s, _, _)| self.read_tail_stream_raw(kind, s));
+
+        let dpg0 = dst_off / crate::paged::KV_BLK;
+        let dpg1 = (dst_off + len).div_ceil(crate::paged::KV_BLK);
+        let n_dpg = dpg1 - dpg0;
+        let stride_bytes = n_slots * pb;
+        let mut dst_tail_out: Option<(usize, Vec<u8>)> = dst_tail
+            .and_then(|(ds, _, wpg)| wpg.filter(|&p| p >= dpg0 && p < dpg1).map(|_| ds))
+            .map(|ds| (ds, vec![0u8; n_slots * crate::kivi::KIVI_TAIL_SLOT_BYTES]));
+
+        let pack_one = |dpg: usize, dst_blk: &mut [u8], mut tail_dst: Option<&mut [u8]>| {
+            let row0 = if dpg == dpg0 { dst_off % crate::paged::KV_BLK } else { 0 };
+            let row1 = if dpg + 1 == dpg1 {
+                let rem = (dst_off + len) % crate::paged::KV_BLK;
+                if rem == 0 { crate::paged::KV_BLK } else { rem }
+            } else {
+                crate::paged::KV_BLK
+            };
+            let preserve_n = dst_tail
+                .filter(|&(_, prev, _)| prev > 0 && prev % crate::paged::KV_BLK != 0 && dpg == prev / crate::paged::KV_BLK)
+                .map_or(0, |(_, prev, _)| prev % crate::paged::KV_BLK);
+
+            for s in 0..n_slots {
+                for which in 0..2usize {
+                    let is_4b = if which == 0 { k_4b } else { v_4b };
+                    for g in 0..NKV {
+                        let mut mat = [[0.0f32; HD]; crate::paged::KV_BLK];
+                        let mut written = [false; crate::paged::KV_BLK];
+                        let mut first_w: Option<usize> = None;
+                        if preserve_n > 0 {
+                            let ot = orig_dst_tail.as_ref().unwrap();
+                            let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                            for r in 0..preserve_n {
+                                crate::kvrec::row_to_f32(&ot[tbase + r * HD..tbase + (r + 1) * HD], 1, &mut mat[r]);
+                                written[r] = true;
+                                if first_w.is_none() { first_w = Some(r); }
+                            }
+                        }
+                        for doff in row0..row1 {
+                            let sp = src_off + (dpg * crate::paged::KV_BLK + doff - dst_off);
+                            let sblk = host_pages[sp / crate::paged::KV_BLK].as_ref();
+                            let hoff = s * pb + g * hb + half_sub[which];
+                            crate::kivi::unpack_row(&sblk[hoff..hoff + half_len[which]], is_4b, sp % crate::paged::KV_BLK, &mut mat[doff]);
+                            written[doff] = true;
+                            if first_w.is_none() { first_w = Some(doff); }
+                        }
+                        if let Some(fw) = first_w {
+                            let fill = mat[fw];
+                            for r in 0..crate::paged::KV_BLK {
+                                if !written[r] { mat[r] = fill; }
+                            }
+                        }
+                        let dhoff = s * pb + g * hb + half_sub[which];
+                        crate::kivi::pack_half_block(&mat, is_4b, &mut dst_blk[dhoff..dhoff + half_len[which]]);
+                        if let Some(ref mut dt) = tail_dst {
+                            let tbase = (s * 2 * NKV + which * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES;
+                            for r in 0..crate::paged::KV_BLK {
+                                if written[r] {
+                                    crate::kvrec::f32_to_row(&mat[r], 1, &mut dt[tbase + r * HD..tbase + (r + 1) * HD]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let write_tail_pg = dst_tail.and_then(|(_, _, wpg)| wpg);
+        let n_threads = if n_dpg <= 4 {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8)).min(n_dpg)
+        };
+        if n_threads == 1 {
+            let mut dst_blk = vec![0u8; stride_bytes];
+            for dpg in dpg0..dpg1 {
+                let tail_slice = if write_tail_pg == Some(dpg) {
+                    dst_tail_out.as_mut().map(|(_, v)| v.as_mut_slice())
+                } else {
+                    None
+                };
+                pack_one(dpg, &mut dst_blk, tail_slice);
+                let dpid = dst_pt[crate::paged::table_index(dpg, dst_wrap)];
+                assert_ne!(dpid, crate::paged::INVALID, "kivi host reloc: unmapped destination page {dpg}");
+                self.write_page_all_slots_raw(kind, dpid, &dst_blk);
+            }
+        } else {
+            const BATCH: usize = 64;
+            let mut batch_buf = vec![0u8; BATCH.min(n_dpg) * stride_bytes];
+            let mut off = 0usize;
+            while off < n_dpg {
+                let cnt = (n_dpg - off).min(BATCH);
+                let cur_buf = &mut batch_buf[..cnt * stride_bytes];
+                let dpg_start = dpg0 + off;
+                let per_t = cnt.div_ceil(n_threads);
+                std::thread::scope(|sc| {
+                    let mut rem: &mut [u8] = cur_buf;
+                    let mut local = 0usize;
+                    while local < cnt {
+                        let take = (cnt - local).min(per_t);
+                        let (chunk, rest) = rem.split_at_mut(take * stride_bytes);
+                        rem = rest;
+                        let base_dpg = dpg_start + local;
+                        sc.spawn(move || {
+                            for i in 0..take {
+                                let dpg = base_dpg + i;
+                                if write_tail_pg != Some(dpg) {
+                                    pack_one(dpg, &mut chunk[i * stride_bytes..(i + 1) * stride_bytes], None);
+                                }
+                            }
+                        });
+                        local += take;
+                    }
+                });
+                if let Some(wpg) = write_tail_pg {
+                    if wpg >= dpg_start && wpg < dpg_start + cnt {
+                        let i = wpg - dpg_start;
+                        let tail_slice = dst_tail_out.as_mut().map(|(_, v)| v.as_mut_slice());
+                        pack_one(wpg, &mut cur_buf[i * stride_bytes..(i + 1) * stride_bytes], tail_slice);
+                    }
+                }
+                for i in 0..cnt {
+                    let dpg = dpg_start + i;
+                    let dpid = dst_pt[crate::paged::table_index(dpg, dst_wrap)];
+                    assert_ne!(dpid, crate::paged::INVALID, "kivi host reloc: unmapped destination page {dpg}");
+                    self.write_page_all_slots_raw(kind, dpid, &cur_buf[i * stride_bytes..(i + 1) * stride_bytes]);
+                }
+                off += cnt;
+            }
         }
         if let Some((ds, dt)) = dst_tail_out {
             self.write_tail_stream_raw(kind, ds, &dt);
@@ -2998,7 +3177,7 @@ impl KvFormat {
         }
     }
 
-    /// Refuse a blob that came from a different layout, model or cartridge. Optional fields (`0`)
+    /// Refuse a blob that came from a different layout or model. Optional fields (`0`)
     /// are skipped so a v1 `.ikv` without a seam still validates; the fingerprint already covers
     /// vocab/rope/geometry.
     pub fn check(&self, want: &KvFormat) -> Result<(), String> {
@@ -3028,7 +3207,7 @@ impl KvFormat {
             return Err(format!("KV conv-seam width mismatch: blob {} B, engine {} B", self.cs_bytes, want.cs_bytes));
         }
         if self.fingerprint != want.fingerprint {
-            return Err("K/V blob was produced by a different model or .qualia cartridge".into());
+            return Err("K/V blob was produced by a different model".into());
         }
         Ok(())
     }

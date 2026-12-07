@@ -1621,7 +1621,7 @@ pub struct Engine {
     qualia_gates: RefCell<Option<crate::qualia::QualiaGates>>,
     qualia_lowranks: RefCell<Option<crate::qualia::QualiaLowRanks>>,
     qualia_logits: RefCell<Option<crate::qualia::QualiaLogits>>,
-    /// FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; mixed into `model_fingerprint`)
+    /// Diagnostic FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; never gates KV/.ikv caches)
     qualia_fp: std::cell::Cell<u64>,
     /// Applied `.qualia` records retained for `CpuModel` parity under `--cpu-offload`
     qualia_ternary: RefCell<Vec<crate::qualia::TernaryEdit>>,
