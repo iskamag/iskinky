@@ -40,8 +40,7 @@ impl Sampler {
         self.next_f32() as f64
     }
 
-    /// Exact post-(softcap, top-k, temp, top-p) normalized distribution `p(id)` for rejection sampling.
-    pub fn probs(&mut self, logits: &[f32]) -> Vec<(u32, f32)> {
+    fn collect_topk(&mut self, logits: &[f32]) {
         let k = self.top_k.min(logits.len());
         self.cand.clear();
         let mut floor = f32::NEG_INFINITY;
@@ -56,53 +55,99 @@ impl Sampler {
                 floor = self.cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
             }
         }
-        self.cand.sort_by(|a, b| b.0.total_cmp(&a.0));
+        self.cand.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    /// Exact post-(softcap, top-k, temp, top-p) normalized distribution `p(id)` from pre-sorted
+    /// descending `(logit, token_id)` top-K candidates (e.g., GPU `k_topk_logits_b` output).
+    pub fn probs_from_topk(&self, topk: &[(f32, u32)]) -> Vec<(u32, f32)> {
+        let k = self.top_k.min(topk.len());
+        if k == 0 { return Vec::new(); }
         let c = self.softcap;
         let t = self.temp;
-        let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| (if c > 0.0 { c * (x / c).tanh() } else { x }) / t).collect();
-        let m = scaled[0];
-        let mut p: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
-        let sum: f32 = p.iter().sum();
+        let mut p: Vec<f32> = Vec::with_capacity(k);
+        let mut m = f32::NEG_INFINITY;
+        for &(x, _) in &topk[..k] {
+            let s = (if c > 0.0 { c * (x / c).tanh() } else { x }) / t;
+            if s > m { m = s; }
+            p.push(s);
+        }
+        let mut sum = 0.0f32;
+        for v in p.iter_mut() { *v = (*v - m).exp(); sum += *v; }
         for v in p.iter_mut() { *v /= sum; }
-        let mut cum = 0.0;
+        let mut cum = 0.0f32;
         let mut n = p.len();
         for (i, &v) in p.iter().enumerate() { cum += v; if cum >= self.top_p { n = i + 1; break; } }
         let total: f32 = p[..n].iter().sum();
         let inv = if total > 0.0 { 1.0 / total } else { 1.0 };
-        (0..n).map(|i| (self.cand[i].1, p[i] * inv)).collect()
+        (0..n).map(|i| (topk[i].1, p[i] * inv)).collect()
     }
 
-    pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        // top-k on raw logits (softcap is monotonic, so the order is the same)
-        let k = self.top_k.min(logits.len());
-        self.cand.clear();
-        let mut floor = f32::NEG_INFINITY;
-        for (i, &x) in logits.iter().enumerate() {
-            if x <= floor && self.cand.len() == k { continue; }
-            if self.cand.len() < k {
-                self.cand.push((x, i as u32));
-                if self.cand.len() == k { floor = self.cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min); }
-            } else {
-                let j = self.cand.iter().position(|c| c.0 == floor).unwrap();
-                self.cand[j] = (x, i as u32);
-                floor = self.cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-            }
-        }
-        self.cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    /// Sample one token from pre-sorted descending `(logit, token_id)` top-K candidates,
+    /// bit-identical to `sample(&logits)` when `topk` holds the exact top `self.top_k` entries.
+    pub fn sample_from_topk(&mut self, topk: &[(f32, u32)]) -> u32 {
+        let k = self.top_k.min(topk.len());
+        if k == 0 { return 0; }
+        if self.temp <= 0.0 || k == 1 { return topk[0].1; }
         let c = self.softcap;
         let t = self.temp;
-        let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| (if c > 0.0 { c * (x / c).tanh() } else { x }) / t).collect();
-        let m = scaled[0];
-        let mut p: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
-        let sum: f32 = p.iter().sum();
+        let mut p: Vec<f32> = Vec::with_capacity(k);
+        let mut m = f32::NEG_INFINITY;
+        for &(x, _) in &topk[..k] {
+            let s = (if c > 0.0 { c * (x / c).tanh() } else { x }) / t;
+            if s > m { m = s; }
+            p.push(s);
+        }
+        let mut sum = 0.0f32;
+        for v in p.iter_mut() { *v = (*v - m).exp(); sum += *v; }
         for v in p.iter_mut() { *v /= sum; }
-        // top-p cut
-        let mut cum = 0.0;
+        let mut cum = 0.0f32;
         let mut n = p.len();
         for (i, &v) in p.iter().enumerate() { cum += v; if cum >= self.top_p { n = i + 1; break; } }
         let total: f32 = p[..n].iter().sum();
         let mut r = if self.forced_u > 0.0 { std::mem::take(&mut self.forced_u) } else { self.next_f32() } * total;
-        for i in 0..n { r -= p[i]; if r <= 0.0 { return self.cand[i].1; } }
-        self.cand[n - 1].1
+        for i in 0..n { r -= p[i]; if r <= 0.0 { return topk[i].1; } }
+        topk[n - 1].1
+    }
+
+    /// Exact post-(softcap, top-k, temp, top-p) normalized distribution `p(id)` for rejection sampling.
+    pub fn probs(&mut self, logits: &[f32]) -> Vec<(u32, f32)> {
+        self.collect_topk(logits);
+        self.probs_from_topk(&self.cand)
+    }
+
+    pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        self.collect_topk(logits);
+        let cand = std::mem::take(&mut self.cand);
+        let tok = self.sample_from_topk(&cand);
+        self.cand = cand;
+        tok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topk_probs_and_sample_match_full_logits_bit_exact() {
+        let mut logits = vec![-5.0f32; 4096];
+        for i in 0..4096 {
+            logits[i] = ((i * 73 % 997) as f32 - 500.0) * 0.03;
+        }
+        // Inject exact bit-equal ties near the top to test lowest-index tie-break.
+        logits[100] = 14.5;
+        logits[250] = 14.5;
+        logits[42] = 14.5;
+        let mut topk: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+        topk.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        topk.truncate(40);
+
+        let mut s_full = Sampler::new(0.7, 40, 0.9, 30.0, 12345);
+        let mut s_topk = Sampler::new(0.7, 40, 0.9, 30.0, 12345);
+        assert_eq!(s_full.probs(&logits), s_topk.probs_from_topk(&topk));
+        for _ in 0..32 {
+            assert_eq!(s_full.sample(&logits), s_topk.sample_from_topk(&topk));
+        }
     }
 }

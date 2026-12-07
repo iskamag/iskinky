@@ -333,6 +333,93 @@ where
     (emitted, accepted, accepted + 1)
 }
 
+/// Top-K variant of `verify_rejection_deterministic_rows`: operates on GPU-extracted sorted
+/// `(logit, token_id)` top-K slices (`K <= 128`), avoiding full-vocab PCIe D2H copies.
+pub fn verify_rejection_deterministic_topk(
+    drafts: &[u32],
+    topk_rows: &[Vec<(f32, u32)>],
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
+    assert_eq!(topk_rows.len(), drafts.len() + 1, "topk_rows length mismatch");
+    if sampler.greedy() {
+        let am: Vec<u32> = topk_rows.iter().map(|r| r.first().map_or(0, |&(_, id)| id)).collect();
+        return verify_greedy(drafts, &am);
+    }
+    let mut emitted = Vec::with_capacity(drafts.len() + 1);
+    let mut accepted = 0usize;
+    for (i, &d) in drafts.iter().enumerate() {
+        let t = sampler.sample_from_topk(&topk_rows[i]);
+        emitted.push(t);
+        if t == d {
+            accepted += 1;
+        } else {
+            return (emitted, accepted, accepted + 1);
+        }
+    }
+    let bonus = sampler.sample_from_topk(&topk_rows[drafts.len()]);
+    emitted.push(bonus);
+    (emitted, accepted, accepted + 1)
+}
+
+/// Top-K variant of `verify_rejection_stochastic_rows`: exact lossless Leviathan/Chen rejection
+/// sampling over GPU-extracted sorted `(logit, token_id)` top-K slices (`K <= 128`), bit-identical
+/// to `verify_rejection_stochastic` when `sampler.top_k <= 128`.
+pub fn verify_rejection_stochastic_topk(
+    drafts: &[u32],
+    draft_q: &[DraftDist],
+    topk_rows: &[Vec<(f32, u32)>],
+    sampler: &mut Sampler,
+) -> (Vec<u32>, usize, usize) {
+    assert_eq!(drafts.len(), draft_q.len(), "drafts/draft_q length mismatch");
+    assert_eq!(topk_rows.len(), drafts.len() + 1, "topk_rows length mismatch");
+    if sampler.greedy() {
+        let am: Vec<u32> = topk_rows.iter().map(|r| r.first().map_or(0, |&(_, id)| id)).collect();
+        return verify_greedy(drafts, &am);
+    }
+    let mut emitted = Vec::with_capacity(drafts.len() + 1);
+    let mut accepted = 0usize;
+    for (i, &d) in drafts.iter().enumerate() {
+        let p_dist = sampler.probs_from_topk(&topk_rows[i]);
+        let p_d = p_dist.iter().find(|&&(id, _)| id == d).map_or(0.0f32, |&(_, p)| p);
+        let q_d = draft_q[i].prob_of(d);
+        let accept_prob = if q_d > 0.0 { (p_d / q_d).min(1.0) } else if p_d > 0.0 { 1.0 } else { 0.0 };
+        let u = sampler.next_u01() as f32;
+        if u < accept_prob {
+            emitted.push(d);
+            accepted += 1;
+        } else {
+            let mut resid: Vec<(u32, f32)> = Vec::with_capacity(p_dist.len());
+            let mut sum = 0.0f64;
+            for &(id, p) in &p_dist {
+                let r = (p - draft_q[i].prob_of(id)).max(0.0);
+                if r > 0.0 {
+                    resid.push((id, r));
+                    sum += r as f64;
+                }
+            }
+            let tok = if sum > 0.0 {
+                let mut r_u = sampler.next_u01() * sum;
+                let mut picked = resid[0].0;
+                for &(id, r) in &resid {
+                    r_u -= r as f64;
+                    if r_u <= 0.0 {
+                        picked = id;
+                        break;
+                    }
+                }
+                picked
+            } else {
+                sampler.sample_from_topk(&topk_rows[i])
+            };
+            emitted.push(tok);
+            return (emitted, accepted, accepted + 1);
+        }
+    }
+    let bonus = sampler.sample_from_topk(&topk_rows[drafts.len()]);
+    emitted.push(bonus);
+    (emitted, accepted, accepted + 1)
+}
+
 // ============================================================================
 // O(1) Dual Suffix Automaton Drafter (`TokenSam` + `DualSamDrafter`)
 // ============================================================================
@@ -758,5 +845,42 @@ mod tests {
         // greedy mode samples nothing and follows the drafts
         let mut g = Sampler::new(0.0, 4, 1.0, 0.0, 1);
         assert_eq!(verify_rejection_deterministic_rows(&[2], |_| lg.clone(), &mut g), ([2, 2].to_vec(), 1, 2));
+    }
+
+    #[test]
+    fn topk_rejection_verifiers_match_full_logits_bit_exact() {
+        let mut rows_lg: Vec<Vec<f32>> = Vec::new();
+        let mut rows_tk: Vec<Vec<(f32, u32)>> = Vec::new();
+        for r in 0..4usize {
+            let mut lg = vec![-4.0f32; 512];
+            for i in 0..512 {
+                lg[i] = (((i * 37 + r * 91) % 311) as f32 - 155.0) * 0.04;
+            }
+            lg[10 + r] = 6.5;
+            lg[20 + r] = 6.2;
+            let mut tk: Vec<(f32, u32)> = lg.iter().enumerate().map(|(i, &v)| (v, i as u32)).collect();
+            tk.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            tk.truncate(40);
+            rows_lg.push(lg);
+            rows_tk.push(tk);
+        }
+        let drafts = [10u32, 11, 22];
+        let q: Vec<DraftDist> = drafts.iter().map(|&d| DraftDist { probs: vec![(d, 0.7), (d + 10, 0.3)] }).collect();
+        let lg_refs: Vec<&[f32]> = rows_lg.iter().map(|v| v.as_slice()).collect();
+
+        for seed in 1..=16u64 {
+            let mut s1 = Sampler::new(0.7, 40, 0.9, 30.0, seed);
+            let mut s2 = Sampler::new(0.7, 40, 0.9, 30.0, seed);
+            assert_eq!(
+                verify_rejection_stochastic(&drafts, &q, &lg_refs, &mut s1),
+                verify_rejection_stochastic_topk(&drafts, &q, &rows_tk, &mut s2),
+            );
+            let mut d1 = Sampler::new(0.7, 40, 0.9, 30.0, seed + 100);
+            let mut d2 = Sampler::new(0.7, 40, 0.9, 30.0, seed + 100);
+            assert_eq!(
+                verify_rejection_deterministic(&drafts, &lg_refs, &mut d1),
+                verify_rejection_deterministic_topk(&drafts, &rows_tk, &mut d2),
+            );
+        }
     }
 }

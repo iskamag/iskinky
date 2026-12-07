@@ -53,18 +53,21 @@ fn layer_of(name: &str) -> u32 {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-/// Stem-first spaced outer-layer spill order:
-/// - 1..2 spilled layers (`[0]`, `[0, 5]`): pure stem (1x/step under `--loop-cd`), ZERO tail
-///   layers spilled so contrast + real tails stay 100% VRAM-resident!
-/// - 3..4 spilled layers (`[0, 5, 18]`, `[0, 5, 18, 2]`): interleaves L18 behind the 36-layer
-///   VRAM loop core (100% DMA-hidden on `5 -> 18`!) instead of bunching adjacent stem layers,
-///   keeping at most 1 tail layer spilled up to 4 offloaded layers!
-pub const OUTER_SPILL_ORDER: [usize; 12] = [0, 5, 18, 2, 22, 4, 1, 19, 3, 23, 20, 21];
+/// Spaced outer-layer spill order (`5` stem, `18` tail, `0` stem, ...):
+/// - 1 spilled layer (`[5]`): pure stem (1x/step under `--loop-cd`), fits permanently in the 1-slot
+///   ring with zero steady-state DMA.
+/// - 2 spilled layers (`[5, 18]`): optimal `B = 64` layout! `L5 -> L18` is hidden behind all 36
+///   VRAM-resident loop layers (~55-75 ms, 0 stall), `L18` stays cached in slot 0 across contrast
+///   and real tails (`wrap_next_step = !in_cd_tail`, zero double-DMA!), and `Real L18 -> next L5`
+///   is hidden behind 10 outer layers (`L19..23` + `L0..4`) + `lm_head` (~25-35 ms).
+/// - 3..4 spilled layers (`[5, 18, 0]`, `[5, 18, 0, 2]`): keeps at most 1 tail layer spilled so
+///   `L18` never double-DMAs under `--loop-cd`.
+pub const OUTER_SPILL_ORDER: [usize; 12] = [5, 18, 0, 2, 22, 4, 1, 19, 3, 23, 20, 21];
 
 /// Higher return value = earlier spill to Host RAM (placed later in the greedy Device fill).
 fn outer_spill_rank(layer: usize) -> u32 {
     match OUTER_SPILL_ORDER.iter().position(|&l| l == layer) {
-        // First to spill (pos 0 = L18) gets largest key so it lands at the tail of `ts`.
+        // First to spill (pos 0 = L5) gets largest key so it lands at the tail of `ts`.
         Some(pos) => (OUTER_SPILL_ORDER.len() - pos) as u32,
         None => 0,
     }
@@ -210,14 +213,14 @@ mod tests {
         names.sort_by(|a, b| expert_tier_key(a.0, a.1).cmp(&expert_tier_key(b.0, b.1)));
         let ordered: Vec<&str> = names.into_iter().map(|(n, _)| n).collect();
         // Non-expert first, then 3x loop core (17, 6), then outer layers in reverse OUTER_SPILL_ORDER
-        // (L21/L4 stay resident longest; L18 spills 3rd behind L5/L0; L0 spills FIRST!).
+        // (L21/L4 stay resident longest; L0 spills 3rd behind L18/L5; L18 spills ahead of L0).
         assert_eq!(ordered[0], "token_embd.weight");
         assert_eq!(ordered[1], "blk.17.ffn_down_exps.weight");
         assert_eq!(ordered[2], "blk.6.ffn_gate_up_exps.weight");
         assert_eq!(ordered[3], "blk.21.ffn_down_exps.weight");
         assert_eq!(ordered[4], "blk.4.ffn_down_exps.weight");
-        assert_eq!(ordered[5], "blk.18.ffn_gate_up_exps.weight");
-        assert_eq!(ordered[6], "blk.0.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[5], "blk.0.ffn_gate_up_exps.weight");
+        assert_eq!(ordered[6], "blk.18.ffn_gate_up_exps.weight");
         assert!(is_host_always("token_embd.weight"));
         assert!(!is_host_always("output.weight"));
     }
