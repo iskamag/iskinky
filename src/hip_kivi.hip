@@ -610,7 +610,9 @@ extern "C" __global__ void k_packed_kvprep_kivi_b(
     const uint s = META[pa.tok_seg_off + t];
     const uint seq = META[pa.seg_seq_off + s];
     const uint st0 = META[pa.seg_t0_off + s];
-    const uint sp0 = META[pa.seg_p0_off + s];
+    const uint sp0_raw = META[pa.seg_p0_off + s];
+    const bool skip_full = (sp0_raw & 0x80000000u) != 0u;
+    const uint sp0 = sp0_raw & 0x7fffffffu;
     const uint slen = META[pk.seg_len_off + s];
     const int lt = (int) (t - st0);
     const uint pos = sp0 + (t - st0);
@@ -665,6 +667,7 @@ extern "C" __global__ void k_packed_kvprep_kivi_b(
         else A[a.qp_off + t * (NH * HD) + (g * 3 + h) * HD + tid] = q[h] * f;
     }
     if (tid < 48) A[a.rp_off + t * (NH * NREL) + (g * 3 + tid / 16) * NREL + tid % 16] = r * clamp(REL_CLIP / (sqrt(rn) + 1e-6f), 0.0f, 1.0f) * tau;
+    if (a.is_full && skip_full) return;
 
     const float kf = clamp(QK_CLIP / (sqrt(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrt(tot[4] / HD + 1e-6f);
     const float k = kv[0] * kf, v = kv[1] * vf;
@@ -891,6 +894,7 @@ __device__ __forceinline__ void k_attn_b_kivi_launch(void * __b1, void * __b2, v
     pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
     pb.n_slots = ka.n_slots; pb.seq = ka.seq; pb.tail_pos0 = ka.tail_pos0; pb.kivi_bits = ka.kivi_bits;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_body<QT, TH, ROWS_KIVI>(PB, A, (kv_t *) __b3, pa.a, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 

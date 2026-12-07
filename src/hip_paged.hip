@@ -858,6 +858,7 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
@@ -872,6 +873,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
@@ -1154,6 +1156,7 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     if (a.has_pf) {
         for (uint r = sg; r < n_reqs; r += 8u) {
             const HotPlanReq & rq = s_reqs[r];
+            if (rq.pf_off == 0xFFFFFFFFu) continue;
             const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
             const uint * pf = SEL + rq.pf_off;
             const uint npf = pf[0];

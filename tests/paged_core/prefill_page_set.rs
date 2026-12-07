@@ -151,3 +151,203 @@ fn forget_leaves_pages_unmapped_and_the_next_prefill_reads_the_set() {
     bits_eq(&forgotten, &again, "deterministic across runs");
     println!("[prefill_page_set] forget: 4 pages stay unmapped, {listed} listed launches, {}/{} logits moved", changed, plain.len());
 }
+
+#[test]
+#[ignore]
+fn sparse_prefill_and_packed_replay_parity() {
+    use inkling::serve::{CtxAttach, PagedBatchEngine, ServeReq};
+    use inkling::shared_kv::{Aperture, Publish};
+    use inkling::sparse::SparseCfg;
+
+    let eng = Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: 2048,
+        streams: 4,
+        sparse: SparseCfg { top_k: 4, prefetch_k: 8, sink_pages: 2, recent_pages: 2 },
+        page_budget: Some(PageBudget::from_env()),
+        ..Default::default()
+    });
+    let toks = prompt(640); // 512 prior (16 pages -> c0=2, c1=14, 12 cands > top_k=4) + 128 continuation
+
+    // 1. Single-stream sparse Quest prefill (clean + with `forget` holes, deterministic & hole-free)
+    let run_single_sp = |do_forget: bool| -> (Vec<f32>, usize) {
+        eng.reset_stream(0);
+        eng.set_tokens_on(0, 0, &toks);
+        eng.reserve(toks.len() + 1, true);
+        eng.ensure_batch(512);
+        let _ = prefill_chunk(&eng, 0, 0, &toks[..512]);
+        if do_forget {
+            let unm = eng.forget(0, 4 * KV_BLK, 2 * KV_BLK);
+            assert_eq!(unm, 4, "forget must drop 2 pages in each kind");
+        }
+        eng.listed_prefills.set(0);
+        let lg = prefill_chunk(&eng, 0, 512, &toks[512..640]);
+        let lp = eng.listed_prefills.get();
+        eng.reset_stream(0);
+        (lg, lp)
+    };
+    let (sp_single_a, lp_single) = run_single_sp(false);
+    let (sp_single_b, _) = run_single_sp(false);
+    assert!(lp_single >= 8, "single-stream sparse prefill must run listed Quest attention across all 8 full layers, got {lp_single}");
+    assert!(sp_single_a.iter().all(|x| x.is_finite()), "single-stream sparse logits must be finite");
+    bits_eq(&sp_single_a, &sp_single_b, "single-stream sparse prefill determinism");
+
+    let (sp_forget_a, lp_forget) = run_single_sp(true);
+    let (sp_forget_b, _) = run_single_sp(true);
+    assert!(lp_forget >= 8, "sparse prefill with forget holes must run listed Quest attention, got {lp_forget}");
+    assert!(sp_forget_a.iter().all(|x| x.is_finite()), "sparse prefill with forget holes must be finite");
+    bits_eq(&sp_forget_a, &sp_forget_b, "sparse prefill with forget holes determinism");
+
+    // 2. Packed sparse Quest prefill (`prefill_packed`, 2 streams with 128-tok continuations -> 2 sub-blocks each)
+    let run_packed_sp = || -> (Vec<f32>, Vec<f32>, usize) {
+        eng.reset_stream(0);
+        eng.reset_stream(1);
+        eng.set_tokens_on(0, 0, &toks);
+        eng.set_tokens_on(1, 0, &toks);
+        eng.ensure_batch(512);
+        let _ = eng.prefill_packed(&[
+            PackedSeg { seq: 0, p0: 0, len: 512, want_logits: false, sample: BatchSample::greedy(), swa_min_kpos: 0 },
+        ]).waitUntilCompleted();
+        let _ = eng.prefill_packed(&[
+            PackedSeg { seq: 1, p0: 0, len: 512, want_logits: false, sample: BatchSample::greedy(), swa_min_kpos: 0 },
+        ]).waitUntilCompleted();
+        eng.listed_prefills.set(0);
+        let lgs = eng.prefill_packed_with_logits(&[
+            PackedSeg { seq: 0, p0: 512, len: 128, want_logits: true, sample: BatchSample::greedy(), swa_min_kpos: 0 },
+            PackedSeg { seq: 1, p0: 512, len: 128, want_logits: true, sample: BatchSample::greedy(), swa_min_kpos: 0 },
+        ]);
+        let lp = eng.listed_prefills.get();
+        eng.reset_stream(0);
+        eng.reset_stream(1);
+        (lgs[0].clone().unwrap(), lgs[1].clone().unwrap(), lp)
+    };
+    let (pk0, pk1, lp_packed) = run_packed_sp();
+    assert!(lp_packed >= 16, "packed sparse prefill (2 streams x 8 full layers) must run Quest listed attention, got {lp_packed}");
+    assert!(pk0.iter().all(|x| x.is_finite()) && pk1.iter().all(|x| x.is_finite()));
+    bits_eq(&pk0, &pk1, "packed sparse prefill parity across identical streams");
+
+    // 3. Packed Sarathi SWA Replay vs Synchronous `attach_range` (`replay_window`) parity!
+    // Use real tokenized prose so greedy tokens have genuine semantic margins (not random-token ties).
+    let tk = inkling::tokenizer::Tokenizer::load(&eng.g);
+    let mut prose = String::new();
+    for i in 0..40 {
+        prose.push_str(&format!(
+            "Paragraph {i}: The quick brown fox jumps over the lazy dog near the quiet river bank while engineers verify paged key-value caches without holes.\n"
+        ));
+    }
+    let mut real_toks = tk.encode(&prose, true);
+    while real_toks.len() < 600 {
+        let extra = real_toks.clone();
+        real_toks.extend_from_slice(&extra);
+    }
+    let (init_swa, init_full) = {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        (p.free_pages(0), p.free_pages(1))
+    };
+    // 3a. 256-token seam=false span (fits in 1 step_unified chunk alongside decoding peer) + 64-tok continuation
+    let span_toks = &real_toks[..256];
+    let tail_toks = &real_toks[256..320];
+    let peer_toks = &real_toks[320..416];
+
+    // Reference: standalone `ChunkCache::attach_range` (sync `replay_window`) + continuation + 8 greedy decode tokens
+    let ref_out: Vec<u32> = {
+        let mut cc = inkling::serve::ChunkCache::new();
+        eng.reset_stream(0);
+        eng.set_tokens_on(0, 0, span_toks);
+        eng.ensure_batch(256);
+        eng.prefill_packed(&[
+            PackedSeg { seq: 0, p0: 0, len: 256, want_logits: false, sample: BatchSample::greedy(), swa_min_kpos: 0 },
+        ]).waitUntilCompleted();
+        eng.paged_finish_prefill_on(0);
+        let cid = cc.publish_native(&eng, 0, span_toks, span_toks, 0, 256, "ref", "span", 0, Publish::Share, false).unwrap();
+        eng.reset_stream(0);
+
+        let m = cc.attach_range(&eng, 1, cid, 0, 0, 0, 1, Aperture::Near).unwrap();
+        assert_eq!(m.replay, 256, "seam=false 256-tok span must replay 256 tokens");
+        eng.set_tokens_on(1, 256, tail_toks);
+        eng.ensure_batch(64);
+        eng.prefill_packed(&[
+            PackedSeg { seq: 1, p0: 256, len: 64, want_logits: true, sample: BatchSample::greedy(), swa_min_kpos: eng.swa_min_kpos(1) },
+        ]).waitUntilCompleted();
+        eng.paged_finish_prefill_on(1);
+        let mut out = Vec::new();
+        let mut tok = eng.token_at_on(1, 320);
+        out.push(tok);
+        let mut pos = 320;
+        for _ in 1..8 {
+            eng.set_tokens_on(1, pos, &[tok]);
+            eng.step_on(1, pos, true, true).waitUntilCompleted();
+            tok = eng.token_at_on(1, pos + 1);
+            out.push(tok);
+            pos += 1;
+        }
+        cc.detach(&eng, &m);
+        let _ = cc.release(&eng, cid);
+        eng.reset_stream(1);
+        out
+    };
+
+    // Candidate A: `PagedBatchEngine` with concurrent decoding peer (exercises `attach_range_deferred`
+    // + packed `skip_full` SWA replay inside `step_unified`!)
+    let cand_out: Vec<u32> = {
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false);
+        let (cid, _) = srv.publish_native_ex(span_toks, &[], "", "srv", "span", 0, "share", false).unwrap();
+        let peer_id = srv.admit(ServeReq {
+            prompt: peer_toks.to_vec(), max_new: 16, sample: BatchSample::greedy(), seed: 1, eos: None,
+            contexts: Vec::new(),
+        }).unwrap();
+        for _ in 0..4 {
+            srv.step();
+            if srv.stats().decoding >= 1 { break; }
+        }
+        assert!(srv.stats().decoding >= 1, "peer must be decoding before admitting deferred-replay stream");
+        let req_id = srv.admit(ServeReq {
+            prompt: tail_toks.to_vec(), max_new: 8, sample: BatchSample::greedy(), seed: 1, eos: None,
+            contexts: vec![CtxAttach { id: cid, at: 0, gain: 1, from_page: 0, pages: 0 }],
+        }).unwrap();
+        let outcomes = srv.run();
+        let st = srv.stats();
+        assert_eq!(st.mount_replayed_tokens, 256, "deferred replay must account for 256 replayed tokens");
+        srv.release_peer(cid).unwrap();
+        let _ = outcomes.iter().find(|o| o.id == peer_id).expect("peer finished");
+        outcomes.into_iter().find(|o| o.id == req_id).expect("mounted req finished").tokens
+    };
+    assert_eq!(cand_out, ref_out, "packed Sarathi SWA replay (256 tok) must match synchronous attach_range token-for-token");
+
+    // Candidate B: 512-tok seam=false span split across 2 `step_unified` chunks (511 + 1, so chunk 2
+    // exercises `skip_full` len=1 + sparse Quest prefill over 15 mounted pages!)
+    {
+        let span512 = &real_toks[..512];
+        let tail64 = &real_toks[512..576];
+        let mut srv = PagedBatchEngine::new(&eng, 4).with_prefix_sharing(false);
+        let (cid, _) = srv.publish_native_ex(span512, &[], "", "srv", "span512", 0, "share", false).unwrap();
+        let peer_id = srv.admit(ServeReq {
+            prompt: peer_toks.to_vec(), max_new: 16, sample: BatchSample::greedy(), seed: 2, eos: None,
+            contexts: Vec::new(),
+        }).unwrap();
+        for _ in 0..4 {
+            srv.step();
+            if srv.stats().decoding >= 1 { break; }
+        }
+        let req_id = srv.admit(ServeReq {
+            prompt: tail64.to_vec(), max_new: 8, sample: BatchSample::greedy(), seed: 2, eos: None,
+            contexts: vec![CtxAttach { id: cid, at: 0, gain: 1, from_page: 0, pages: 0 }],
+        }).unwrap();
+        let outcomes = srv.run();
+        let st = srv.stats();
+        assert_eq!(st.mount_replayed_tokens, 512, "split deferred replay must account for 512 replayed tokens");
+        srv.release_peer(cid).unwrap();
+        let _ = outcomes.iter().find(|o| o.id == peer_id).expect("peer finished");
+        let out512 = outcomes.into_iter().find(|o| o.id == req_id).expect("mounted 512 req finished").tokens;
+        assert_eq!(out512.len(), 8);
+    }
+
+    let (end_swa, end_full) = {
+        let pg = eng.paged.borrow();
+        let p = pg.as_ref().unwrap();
+        (p.free_pages(0), p.free_pages(1))
+    };
+    assert_eq!(end_swa, init_swa, "SWA page leak after sparse prefill + packed replay");
+    assert_eq!(end_full, init_full, "Full page leak after sparse prefill + packed replay");
+    println!("[prefill_page_set] sparse prefill (single={lp_single}, forget={lp_forget}, packed={lp_packed}) + packed Sarathi SWA replay parity PASS (8/8 exact tokens + split 511+1 sparse replay, 0 leaked pages)");
+}

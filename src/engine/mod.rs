@@ -662,6 +662,10 @@ pub(super) struct QuestSelectReq {
     pub seq: usize,
     pub list_slot: usize,
     pub total_pages: usize,
+    /// Optional explicit upper bound on Quest-scored candidate pages (`None` = standard decode
+    /// `total_pages - recent_pages`; `Some(c1)` for prefill so current-chunk unsummarized pages
+    /// `[done_pages .. total_pages)` stay unscored dense local context!).
+    pub cand_end: Option<usize>,
     pub q_off: u32,
     pub tau: f32,
     pub parity: usize,
@@ -2396,7 +2400,10 @@ impl Engine {
         // the one channel a reader is handed: `[slot][page]` u32 lists of ascending logical pages.
         // Two builders: `Engine::page_set` (the pages of a range) and the Quest selector.
         let page_sets = if paged_mode {
-            let slots = kv::page_set_slots(streams) + verify::page_set_slots() + streams;
+            let slots = kv::page_set_slots(streams)
+                + verify::page_set_slots()
+                + streams
+                + kv::pf_sparse_slots(streams, chunk);
             Some(gpu.buffer_host(slots * (max_ctx.div_ceil(crate::paged::KV_BLK) + 1) * 4))
         } else { None };
         let pad_tok = match g.kv.get("tokenizer.ggml.padding_token_id") {
