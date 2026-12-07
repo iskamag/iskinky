@@ -13,7 +13,8 @@ use crate::paged::{INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;
 use crate::specdec::{
-    verify_greedy, verify_rejection_deterministic_rows, verify_rejection_stochastic_rows,
+    verify_greedy, verify_rejection_deterministic_rows, verify_rejection_deterministic_topk,
+    verify_rejection_stochastic_rows, verify_rejection_stochastic_topk,
     DualSamDrafter, SpecCfg, TokenSam,
 };
 use super::cache::*;
@@ -274,6 +275,9 @@ pub struct PagedBatchEngine<'a> {
     pub(super) pending_promote: Option<ParkedCpuStream>,
     pub(super) inflight_b1: Option<InflightB1>,
     pub(super) spec: SpecCfg,
+    /// Empirical acceptance EMA for pure-SAM multi-stream rounds (`[0]` greedy, `[1]` stochastic),
+    /// keeping `--spec-lookup` ROI-gated so low-accept stochastic wide batches stay on full-speed gigadecode.
+    pub(super) sam_acc_ema: [f32; 2],
     /// Shared immutable Suffix Automaton across all mounted `.ikv` cartridges (0 per-stream clone).
     pub(super) ikv_sam: TokenSam,
     pub(super) chunk_cache: ChunkCache,
@@ -343,6 +347,7 @@ impl<'a> PagedBatchEngine<'a> {
             pending_promote: None,
             inflight_b1: None,
             spec: SpecCfg::default(),
+            sam_acc_ema: [0.82, 0.45],
             ikv_sam: TokenSam::new(),
             chunk_cache: ChunkCache::new(),
             next_id: 1,
@@ -851,6 +856,61 @@ impl<'a> PagedBatchEngine<'a> {
         }).collect()
     }
 
+    /// Logical token length mounted by `p` (resolving `pages == 0` against the span's page count).
+    fn pending_mount_len(&self, p: &PendingMount) -> usize {
+        let Some(e) = self.chunk_cache.get(p.id) else { return 0; };
+        let np_all = e.page_count();
+        let from = p.from_page.min(np_all);
+        let np = if p.pages == 0 { np_all.saturating_sub(from) } else { p.pages };
+        np * KV_BLK * p.gain
+    }
+
+    /// Choose `Aperture::Far` (zero-replay full-attention mount) when a later contiguous mount in
+    /// `pending[start..]` is mathematically guaranteed to overwrite the entire SWA ring and conv
+    /// state (`m_end - cur_end >= 2 * swa_window`, or carries a full seam covering `>= swa_window`),
+    /// avoiding dead synchronous `B = 1` SWA replays with bit-exact final KV/CS state.
+    fn contiguous_mount_aperture_from(
+        &self,
+        pending: &VecDeque<PendingMount>,
+        start: usize,
+        cur_end: usize,
+    ) -> Aperture {
+        let swa_w = self.eng.swa_window();
+        if swa_w == 0 {
+            return Aperture::Near;
+        }
+        let mut pos = cur_end;
+        for pm in pending.iter().skip(start) {
+            if pm.at != pos {
+                break;
+            }
+            let Some(e) = self.chunk_cache.get(pm.id) else { break; };
+            let np_all = e.page_count();
+            let from = pm.from_page.min(np_all);
+            let np = if pm.pages == 0 { np_all.saturating_sub(from) } else { pm.pages };
+            let m_len = np * KV_BLK * pm.gain;
+            if m_len == 0 {
+                break;
+            }
+            let m_end = pm.at + m_len;
+            if m_len >= swa_w && matches!(e.kind, shared_kv::Publish::Share | shared_kv::Publish::Copy) {
+                let reaches_tail = from + np == np_all && e.tokens.len() == np_all * KV_BLK;
+                let has_seam = reaches_tail && e.has_seam() && e.swa_page_count() > 0;
+                if (has_seam && m_end.saturating_sub(cur_end) >= swa_w)
+                    || m_end.saturating_sub(cur_end) >= 2 * swa_w
+                {
+                    return Aperture::Far;
+                }
+            }
+            pos = m_end;
+        }
+        Aperture::Near
+    }
+
+    fn contiguous_mount_aperture(&self, pending: &VecDeque<PendingMount>, cur_end: usize) -> Aperture {
+        self.contiguous_mount_aperture_from(pending, 0, cur_end)
+    }
+
     /// SCR edit path: if the prompt diverges *inside* a cached ancestor, materialise the ancestor's
     /// pages in `slot`, then relocate its surviving spans and compute only the difference. The
     /// ancestor shares a run with the prompt at any offset, not necessarily the opening. Returns
@@ -967,7 +1027,10 @@ impl<'a> PagedBatchEngine<'a> {
     fn finish_active_seq(&mut self, a: ActiveSeq, consumed_final: bool, ev: &mut StepEvent) {
         let reason = if a.finish_reason.is_empty() { "length" } else { a.finish_reason };
         let hit_stop = reason == "eos" || reason == "stop";
-        if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount {
+        // Skip implicit prefix-tree capture when `publish_output` is set: KV-native callers manage
+        // span lifetime & seam residency explicitly via `/v1/kv/serve` + `/context/release` and
+        // must not double-pin SWA pages or trigger spurious host spills.
+        if self.prefix_sharing && a.publish_output.is_none() && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount {
             if !consumed_final
                 && a.n_past > a.prompt.len()
                 && a.n_past >= KV_BLK
@@ -1123,7 +1186,8 @@ impl<'a> PagedBatchEngine<'a> {
             let p = pending.pop_front().unwrap();
             let is_ctrl = self.chunk_cache.get(p.id)
                 .is_some_and(|e| matches!(e.kind, shared_kv::Publish::Zero | shared_kv::Publish::Header));
-            let m = match self.chunk_cache.attach_range(self.eng, slot, p.id, p.from_page, p.pages, p.at, p.gain, Aperture::Near) {
+            let aperture = self.contiguous_mount_aperture(&pending, p.at + self.pending_mount_len(&p));
+            let m = match self.chunk_cache.attach_range(self.eng, slot, p.id, p.from_page, p.pages, p.at, p.gain, aperture) {
                 Ok(m) => m,
                 Err(e) => return self.retire_unmountable(q, slot, mounts, e.to_string(), ev),
             };
@@ -3086,7 +3150,7 @@ impl<'a> PagedBatchEngine<'a> {
         while i < self.active.len() {
             let mut failed: Option<String> = None;
             loop {
-                let (slot, at, id, gain, from_page, pages) = {
+                let (slot, at, id, gain, from_page, pages, aperture) = {
                     let a = &self.active[i];
                     if a.state != SeqState::Prefilling { break; }
                     let Some(p) = a.pending.front() else { break; };
@@ -3095,11 +3159,13 @@ impl<'a> PagedBatchEngine<'a> {
                         break;
                     }
                     if p.at != a.n_past { break; }
-                    (a.slot, p.at, p.id, p.gain, p.from_page, p.pages)
+                    let cur_end = p.at + self.pending_mount_len(p);
+                    let ap = self.contiguous_mount_aperture_from(&a.pending, 1, cur_end);
+                    (a.slot, p.at, p.id, p.gain, p.from_page, p.pages, ap)
                 };
                 let is_ctrl = self.chunk_cache.get(id)
                     .is_some_and(|e| matches!(e.kind, shared_kv::Publish::Zero | shared_kv::Publish::Header));
-                match self.chunk_cache.attach_range(self.eng, slot, id, from_page, pages, at, gain, Aperture::Near) {
+                match self.chunk_cache.attach_range(self.eng, slot, id, from_page, pages, at, gain, aperture) {
                     Ok(m) => {
                         if let Err(e) = shared_kv::assert_mounted_dense(self.eng, &m) {
                             self.chunk_cache.detach(self.eng, &m);
@@ -3313,7 +3379,7 @@ impl<'a> PagedBatchEngine<'a> {
             if seg.want_logits {
                 self.eng.paged_finish_prefill_on(a.slot);
                 let first_tok = self.eng.token_at_on(a.slot, a.n_past);
-                if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
+                if self.prefix_sharing && a.publish_output.is_none() && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
                     let fl = captured_logits.as_ref().and_then(|v| v[si].clone()).map(|lg| (lg, cd_bits, cd_pass));
                     cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
                 }
@@ -3593,7 +3659,7 @@ impl<'a> PagedBatchEngine<'a> {
                 }
                 if let Some(first_tok) = tok_opt {
                     self.eng.paged_finish_prefill_on(a.slot);
-                    if self.prefix_sharing && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
+                    if self.prefix_sharing && a.publish_output.is_none() && self.eng.swa_min_kpos(a.slot) == 0 && !a.has_control_mount && a.prompt.len() >= KV_BLK {
                         let fl = captured_logits[si].clone().map(|lg| (lg, cd_bits, cd_pass));
                         cache_captures.push((a.slot, a.cache_keys().to_vec(), fl));
                     }
@@ -4280,39 +4346,61 @@ impl<'a> PagedBatchEngine<'a> {
         // Pass 2: ROI-gated asymmetric convex water-filling for DSpark streams!
         // Allocate remaining draft slots greedily to whichever stream yields the highest marginal
         // expected token `p_i^(k_i + 1)`, and gate entry against plain B-stream decode throughput
-        // `B / plain_ms(B)` when no DualSAM hits already amortize the verify pass.
+        // `B / plain_ms(B)` so wide batches never enter a speculative round slower than plain gigadecode.
+        let cd_mul = if self.eng.loop_cd.get() != 0.0 { 1.18f32 } else { 1.0f32 };
+        // Measured RX 6800 latency curves (ms) for plain B-stream decode (GEMV B<16, tiled GEMM B>=16)
+        // and T-token multi-stream verify (BatchDec GEMV T<=8, unified tiled-GEMM BArena T=9..=160).
+        let plain_ms = |nb: usize| -> f32 {
+            const SMALL: [f32; 9] = [0.0, 15.8, 20.1, 24.0, 27.5, 31.5, 34.4, 37.2, 40.0];
+            let base = if nb <= 8 {
+                SMALL[nb]
+            } else if nb < 16 {
+                40.0 + (nb - 8) as f32 * 2.5
+            } else if nb <= 40 {
+                58.0 + (nb - 16) as f32 * 0.50
+            } else {
+                70.0 + (nb - 40) as f32 * 0.90
+            };
+            base * cd_mul
+        };
+        let verify_ms = |t: usize| -> f32 {
+            const SMALL: [f32; 9] = [0.0, 16.1, 22.3, 24.5, 26.5, 30.5, 33.0, 36.0, 38.0];
+            let base = if t <= 8 {
+                SMALL[t]
+            } else if t <= 16 {
+                54.0 + (t - 9) as f32 * 1.15
+            } else if t <= 64 {
+                62.0 + (t - 16) as f32 * 0.55
+            } else {
+                88.4 + (t - 64) as f32 * 0.58
+            };
+            base * cd_mul
+        };
+        let plain_tps = (b as f32) / plain_ms(b);
+        let stoch_cnt = dec_idx.iter().filter(|&&ai| self.active[ai].sample.temp > 0.0).count();
+        let any_stoch_batch = stoch_cnt > 0;
+        let gpu_topk_ok = !crate::logit_dump::enabled()
+            && dec_idx.iter().all(|&ai| {
+                let s = self.active[ai].sample;
+                s.temp <= 0.0 || s.top_k <= 128
+            });
+        let sam_p = self.sam_acc_ema[usize::from(any_stoch_batch)].clamp(0.15, 0.92);
+        let sam_only_tps = if sam_total > 0 {
+            let sam_exp = (b as f32) + (sam_total as f32) * sam_p;
+            let sam_ov = if any_stoch_batch {
+                if gpu_topk_ok { 0.8 + 0.04 * (stoch_cnt as f32) } else { 1.5 + 1.5 * (stoch_cnt as f32) }
+            } else {
+                0.3
+            };
+            sam_exp / (verify_ms(b + sam_total) + sam_ov)
+        } else {
+            0.0
+        };
         if rem_budget > 0 && self.eng.dspark_enabled() {
-            // Measured RX 6800 latency curves (ms) for plain B-stream decode (GEMV B<16, tiled GEMM B>=16)
-            // and T-token multi-stream verify (BatchDec GEMV T<=8, unified tiled-GEMM BArena T=9..=160).
-            let plain_ms = |nb: usize| -> f32 {
-                const SMALL: [f32; 9] = [0.0, 15.8, 20.1, 24.0, 27.5, 31.5, 34.4, 37.2, 40.0];
-                if nb <= 8 {
-                    SMALL[nb]
-                } else if nb < 16 {
-                    40.0 + (nb - 8) as f32 * 2.5
-                } else if nb <= 40 {
-                    60.0 + (nb - 16) as f32 * 0.45
-                } else {
-                    70.8 + (nb - 40) as f32 * 0.55
-                }
-            };
-            let verify_ms = |t: usize| -> f32 {
-                const SMALL: [f32; 9] = [0.0, 16.1, 22.3, 24.5, 26.5, 30.5, 33.0, 36.0, 38.0];
-                if t <= 8 {
-                    SMALL[t]
-                } else if t <= 16 {
-                    54.0 + (t - 9) as f32 * 1.15
-                } else if t <= 64 {
-                    62.0 + (t - 16) as f32 * 0.50
-                } else {
-                    86.0 + (t - 64) as f32 * 0.52
-                }
-            };
             let ds_max = self.eng.dspark_max_draft().min(per_stream_cap);
             let mut ds_k = vec![0usize; b];
             let mut ds_p = vec![0.0f32; b];
             let mut ds_cap = vec![0usize; b];
-            let mut stoch_cnt = 0usize;
             for (i, &ai) in dec_idx.iter().enumerate() {
                 if !eligible[i] || !raw_drafts[i].0.is_empty() { continue; }
                 let a = &self.active[ai];
@@ -4321,32 +4409,33 @@ impl<'a> PagedBatchEngine<'a> {
                     if cap >= 1 {
                         ds_cap[i] = cap;
                         ds_p[i] = self.eng.dspark_acc_ema(a.slot).clamp(0.15, 0.96);
-                        if a.sample.temp > 0.0 { stoch_cnt += 1; }
                     }
                 }
             }
-            let any_stoch = stoch_cnt > 0;
-            let plain_tps = (b as f32) / plain_ms(b);
             // Measured verify-round overhead above pure `T`-token target verify:
-            // DSpark batched draft + tap inject + stochastic logits D2H/rejection (if any).
+            // DSpark batched draft + tap inject + stochastic top-K GPU extraction (or full D2H fallback).
             let wide_ov = if b > 8 { 1.5 + 0.12 * (b as f32) } else { 0.0 };
-            let stoch_ov = if any_stoch {
-                if b > 8 { 2.0 + 1.5 * (stoch_cnt as f32) } else if sam_total > 0 { 2.5 } else { 3.8 }
+            let stoch_ov = if any_stoch_batch {
+                if gpu_topk_ok {
+                    if b > 8 { 1.2 + 0.05 * (stoch_cnt as f32) } else { 0.7 }
+                } else if b > 8 {
+                    2.0 + 1.5 * (stoch_cnt as f32)
+                } else if sam_total > 0 {
+                    2.5
+                } else {
+                    3.8
+                }
             } else if sam_total > 0 {
                 0.5
             } else {
                 0.8
             };
             let draft_overhead = (if sam_total > 0 { 3.5 } else { 4.0 }) + wide_ov + stoch_ov;
-            // Start from baseline tokens (`B + expected SAM accepted`).
-            let mut exp_tok = (b as f32) + (sam_total as f32) * 0.85;
+            // Start from baseline tokens (`B + expected SAM accepted`), NEVER dropping below `plain_tps`!
+            let mut exp_tok = (b as f32) + (sam_total as f32) * sam_p;
             let mut total_t = b + sam_total;
             let mut best_k = vec![0usize; b];
-            let mut best_tps = if sam_total > 0 {
-                exp_tok / (verify_ms(total_t) + if any_stoch { 1.5 } else { 0.3 })
-            } else {
-                plain_tps
-            };
+            let mut best_tps = plain_tps.max(sam_only_tps);
             let mut cur_k = vec![0usize; b];
             let mut cur_pow: Vec<f32> = ds_p.clone();
             for _ in 0..rem_budget {
@@ -4381,6 +4470,11 @@ impl<'a> PagedBatchEngine<'a> {
                 }
             }
             let _ = ds_k;
+        }
+        // On wide batches (`B >= 5`), if DSpark declined and pure SAM hits alone don't beat plain
+        // gigadecode throughput, skip verify and let unified gigadecode run at full speed!
+        if ds_reqs.is_empty() && sam_total > 0 && b > crate::specdec::SPEC_MAX_VERIFY / 2 && sam_only_tps <= plain_tps {
+            return None;
         }
 
         // Pass 3 (GPU, 1x weight read across all DSpark streams!): batched multi-stream DSpark drafting!
@@ -4419,7 +4513,24 @@ impl<'a> PagedBatchEngine<'a> {
             .collect();
         let any_stoch = plans.iter().any(|p| self.active[p.ai].sample.temp > 0.0);
         let ldump = crate::logit_dump::enabled();
-        let ams = self.eng.verify_batch_multi_ex(&blocks, any_stoch || ldump);
+        let use_gpu_topk = any_stoch && !ldump && plans.iter().all(|p| {
+            let s = self.active[p.ai].sample;
+            s.temp <= 0.0 || s.top_k <= 128
+        });
+        let row_topk_vec: Option<Vec<u32>> = use_gpu_topk.then(|| {
+            let mut ks = Vec::with_capacity(slice0);
+            for p in &plans {
+                let s = self.active[p.ai].sample;
+                let k = if s.temp <= 0.0 { 1 } else { s.top_k.clamp(1, 128) as u32 };
+                for _ in 0..p.vtoks.len() { ks.push(k); }
+            }
+            ks
+        });
+        let (ams, topk_rows) = self.eng.verify_batch_multi_topk(
+            &blocks,
+            row_topk_vec.as_deref(),
+            (any_stoch && !use_gpu_topk) || ldump,
+        );
 
         let mut ev = StepEvent {
             did_prefill: false, did_decode: true, prefill_tokens: 0, decode_batch: b,
@@ -4441,6 +4552,9 @@ impl<'a> PagedBatchEngine<'a> {
             let (emitted, n_acc, n_commit) = if p.drafts.is_empty() {
                 let tok = if s.temp <= 0.0 {
                     am[0]
+                } else if let Some(ref tk_all) = topk_rows {
+                    let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                    smp.sample_from_topk(&tk_all[p.slice0])
                 } else {
                     let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
                     smp.sample(&self.eng.batch_logits(p.slice0))
@@ -4449,6 +4563,13 @@ impl<'a> PagedBatchEngine<'a> {
                 (vec![tok], 0usize, 1usize)
             } else if s.temp <= 0.0 {
                 verify_greedy(&p.drafts, am)
+            } else if let Some(ref tk_all) = topk_rows {
+                let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
+                let slice_tk = &tk_all[p.slice0..p.slice0 + p.vtoks.len()];
+                match p.draft_dists.as_deref() {
+                    Some(dq) => verify_rejection_stochastic_topk(&p.drafts, dq, slice_tk, &mut smp),
+                    None => verify_rejection_deterministic_topk(&p.drafts, slice_tk, &mut smp),
+                }
             } else {
                 let mut smp = Sampler::new(s.temp, s.top_k, s.top_p, self.eng.softcap, p.seed);
                 let (rr, fr) = self.verify_rows(p.drafts.as_slice(), p.draft_dists.as_deref(), p.slice0, &mut smp);
@@ -4517,6 +4638,11 @@ impl<'a> PagedBatchEngine<'a> {
             self.finish_active_seq(a, false, &mut ev);
         }
 
+        if ds_reqs.is_empty() && total_prop > 0 {
+            let obs = (total_acc as f32) / (total_prop as f32);
+            let idx = usize::from(any_stoch);
+            self.sam_acc_ema[idx] = 0.75 * self.sam_acc_ema[idx] + 0.25 * obs;
+        }
         self.stats.spec.verify_rounds += 1;
         self.stats.spec.draft_proposed += total_prop;
         self.stats.spec.draft_accepted += total_acc;

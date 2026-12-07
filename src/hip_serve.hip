@@ -482,7 +482,11 @@ extern "C" __global__ void k_topk_logits_b(
         }
     }
 
-    float * tk = A + (ulong) b * a.tstride + a.topk_off;
+    // pad0 != 0: compact packed rows `A + topk_off + b * (2 * SAMPLE_MAX_K)` for multi-chunk
+    // wide speculative verify (160 rows -> 160 KiB instead of 160 MiB full-vocab logits!).
+    float * tk = a.pad0
+        ? (A + a.topk_off + (ulong) b * (2u * SAMPLE_MAX_K))
+        : (A + (ulong) b * a.tstride + a.topk_off);
     if (tid < K) {
         tk[tid] = cv[tid];
         tk[SAMPLE_MAX_K + tid] = as_type<float>(ci[tid]);

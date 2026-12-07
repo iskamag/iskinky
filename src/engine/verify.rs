@@ -43,6 +43,18 @@ impl Engine {
     /// Like `verify_batch_multi`, with `need_logits = false` allowing wide greedy rounds to chunk
     /// the LM head inside existing `BArena` scratch (0 extra logits VRAM!).
     pub fn verify_batch_multi_ex(&self, blocks: &[(usize, usize, &[u32])], need_logits: bool) -> Vec<Vec<u32>> {
+        self.verify_batch_multi_topk(blocks, None, need_logits).0
+    }
+
+    /// Multi-stream speculative verification with optional GPU top-K extraction (`row_topk`, length
+    /// `sum(tokens.len())`, each `K` in `1..=128`): runs `k_topk_logits_b` on GPU and transfers only
+    /// `<= 160 KiB` total instead of up to `160 MiB` of full-vocab logits!
+    pub fn verify_batch_multi_topk(
+        &self,
+        blocks: &[(usize, usize, &[u32])],
+        row_topk: Option<&[u32]>,
+        need_logits: bool,
+    ) -> (Vec<Vec<u32>>, Option<Vec<Vec<(f32, u32)>>>) {
         assert!(!blocks.is_empty(), "verify_batch_multi requires at least one block");
         assert!(self.paged_decode(), "verify_batch_multi requires paged KV (INK_PAGED_KV=1)");
         assert!(!self.tier_on(), "verify_batch_multi does not run with --kv-disk active");
@@ -67,12 +79,16 @@ impl Engine {
         assert!(total_ntok <= crate::specdec::SPEC_MAX_VERIFY_WIDE,
             "verify_batch_multi total_ntok={total_ntok} exceeds SPEC_MAX_VERIFY_WIDE ({})",
             crate::specdec::SPEC_MAX_VERIFY_WIDE);
+        if let Some(ks) = row_topk {
+            assert_eq!(ks.len(), total_ntok, "row_topk length mismatch");
+        }
 
         if total_ntok > crate::specdec::SPEC_MAX_VERIFY {
-            return self.verify_batch_multi_wide(blocks, &spans, &qsegs, total_ntok, need_logits);
+            return self.verify_batch_multi_wide(blocks, &spans, &qsegs, total_ntok, row_topk, need_logits);
         }
 
         self.wide_logits_view.set(None);
+        self.wide_topk_view.set(None);
         self.ensure_spec_scratch();
         self.spec.borrow_mut().as_mut().unwrap().last_hist_stride = crate::specdec::SPEC_MAX_VERIFY;
         let alpha = self.loop_cd.get();
@@ -245,6 +261,21 @@ impl Engine {
         for b in 0..total_ntok { am.out_idx[b] = co + b as u32; }
         self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, total_ntok, 1), 1024);
         self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (total_ntok, 1, 1), 32);
+        if let Some(ks) = row_topk {
+            let mut tk = TopkLogitsBArgs {
+                logits_off: d.logits_off,
+                n: self.n_vocab as u32,
+                topk_off: d.logits_off + d.amax_rel,
+                tstride: d.logits_stride as u32,
+                ntok: total_ntok as u32,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+                top_k: [1; 64],
+            };
+            for b in 0..total_ntok { tk.top_k[b] = ks[b].clamp(1, 128); }
+            self.go(&e, C_ARGMAX, "k_topk_logits_b", &tk, (total_ntok, 1, 1), 256);
+        }
         // `--logits-dump`: per-row summaries after the argmax, read by `logit_stats_rows`
         if crate::logit_dump::enabled() {
             self.encode_logit_stats(&e, &d.buf, total_ntok, d.logits_stride as u32, d.logits_off, false);
@@ -255,7 +286,22 @@ impl Engine {
         cb.commit();
         cb.waitUntilCompleted();
         let flat = self.read_compact_tokens(total_ntok);
-        spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect()
+        let ams = spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect();
+        let topk_out = row_topk.map(|ks| {
+            let mut rows = Vec::with_capacity(total_ntok);
+            for b in 0..total_ntok {
+                let k = ks[b].clamp(1, 128) as usize;
+                let off = d.logits_off as usize + b * d.logits_stride + d.amax_rel as usize;
+                let raw = d.buf.read_range::<f32>(off * 4, 256);
+                let mut row = Vec::with_capacity(k);
+                for j in 0..k {
+                    row.push((raw[j], raw[128 + j].to_bits()));
+                }
+                rows.push(row);
+            }
+            rows
+        });
+        (ams, topk_out)
     }
 
     /// Wide tiled-GEMM multi-stream verification (`9..=SPEC_MAX_VERIFY_WIDE` tokens across up to
@@ -266,8 +312,9 @@ impl Engine {
         spans: &[VerifySpan],
         qsegs: &[PackedSeg],
         total_ntok: usize,
+        row_topk: Option<&[u32]>,
         need_logits: bool,
-    ) -> Vec<Vec<u32>> {
+    ) -> (Vec<Vec<u32>>, Option<Vec<Vec<(f32, u32)>>>) {
         assert!(self.loop_kv.is_per_loop(), "wide multi-stream verify requires per-loop KV");
         let hist_stride = self.ensure_spec_hist_cap(total_ntok);
         if self.ba.get().cap < total_ntok {
@@ -311,12 +358,30 @@ impl Engine {
             }
             e.end();
         }
-        // 3. Run ONE unified tiled-GEMM forward pass + hist capture + batched LM head + GPU argmax!
-        self.encode_prefill_packed_wide_verify(&cb, qsegs, hist_stride, need_logits);
+        // 3. Run ONE unified tiled-GEMM forward pass + hist capture + batched LM head + GPU argmax/top-K!
+        self.encode_prefill_packed_wide_verify(&cb, qsegs, hist_stride, need_logits, row_topk);
         cb.commit();
         cb.waitUntilCompleted();
         let flat = self.read_compact_tokens(total_ntok);
-        spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect()
+        let ams = spans.iter().map(|s| flat[s.slice0..s.slice0 + s.ntok].to_vec()).collect();
+        let topk_out = row_topk.map(|ks| {
+            let (topk_off, n_rows) = self.wide_topk_view.get().expect("wide_topk_view missing");
+            assert_eq!(n_rows, total_ntok);
+            // ONE single compact PCIe D2H copy (<= 160 KiB for 160 rows!) instead of 160 MiB!
+            let raw = self.act.borrow().read_range::<f32>(topk_off * 4, total_ntok * 256);
+            let mut rows = Vec::with_capacity(total_ntok);
+            for b in 0..total_ntok {
+                let k = ks[b].clamp(1, 128) as usize;
+                let base = b * 256;
+                let mut row = Vec::with_capacity(k);
+                for j in 0..k {
+                    row.push((raw[base + j], raw[base + 128 + j].to_bits()));
+                }
+                rows.push(row);
+            }
+            rows
+        });
+        (ams, topk_out)
     }
 
     /// Commit the accepted prefix `[pos .. pos + acc)` (`1 <= acc <= ntok`) of a `verify_batch_on`

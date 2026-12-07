@@ -1071,8 +1071,9 @@ impl Engine {
         segs: &[PackedSeg],
         hist_stride: usize,
         need_logits: bool,
+        wide_topk: Option<&[u32]>,
     ) {
-        self.encode_prefill_packed_core(cb, segs, false, true, true, Some((hist_stride, need_logits)));
+        self.encode_prefill_packed_core(cb, segs, false, true, true, Some((hist_stride, need_logits, wide_topk)));
     }
 
     fn encode_prefill_packed_core(
@@ -1082,7 +1083,7 @@ impl Engine {
         capture_multi_logits: bool,
         do_sample: bool,
         write_compact: bool,
-        wide_verify: Option<(usize, bool)>,
+        wide_verify: Option<(usize, bool, Option<&[u32]>)>,
     ) {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
@@ -1099,9 +1100,12 @@ impl Engine {
         }
 
         let is_wide_verify = wide_verify.is_some();
-        let hist_stride_opt = wide_verify.map(|(hs, _)| hs);
-        let wide_need_logits = wide_verify.map_or(false, |(_, nl)| nl);
+        let hist_stride_opt = wide_verify.map(|(hs, _, _)| hs);
+        let wide_need_logits = wide_verify.map_or(false, |(_, nl, _)| nl);
+        let wide_topk = wide_verify.and_then(|(_, _, tk)| tk);
+        let use_topk = wide_topk.is_some();
         self.wide_logits_view.set(None);
+        self.wide_topk_view.set(None);
 
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
@@ -1114,8 +1118,9 @@ impl Engine {
         // before ONE tiled `k_gemm_qx` LM-head pass (saves 40x serial contrast tails & 2x LM-head reads!).
         let cd_batched = cd && split_dec && (is_wide_verify || (want_count >= 2 && all_dec && want_count == total_t));
         if is_wide_verify {
-            let logits_rows = if wide_need_logits { total_t } else { total_t.min(MAX_BATCH) };
-            self.ensure_batch_logits_cap(total_t, total_t, logits_rows);
+            let logits_rows = if wide_need_logits && !use_topk { total_t } else { total_t.min(MAX_BATCH) };
+            let topk_floats = if use_topk { total_t * 256 } else { 0 };
+            self.ensure_batch_logits_cap_ex(total_t, total_t, logits_rows, topk_floats);
         } else if want_count >= 2 && (!cd || cd_batched) {
             self.ensure_batch_logits(total_t, want_count);
         }
@@ -1518,7 +1523,9 @@ impl Engine {
                 self.go(&e, C_LOOPCD, "k_blend_f32", &ba, ((n as usize).div_ceil(256), 1, 1), 256);
             }
             let fout_floats = align64(total_t * E);
-            let logits_off = b.phase_base + fout_floats as u32;
+            let topk_base_off = b.phase_base + fout_floats as u32;
+            let topk_floats = if use_topk { align64(total_t * 256) } else { 0 };
+            let logits_off = topk_base_off + topk_floats as u32;
             let vocab_pad = align64(self.ar.vocab_pad as usize);
             let row_stride = vocab_pad + 512;
             let amax_rel = vocab_pad as u32;
@@ -1526,7 +1533,7 @@ impl Engine {
             let nparts = 128u32;
             for c0 in (0..total_t).step_by(MAX_BATCH) {
                 let cn = (total_t - c0).min(MAX_BATCH);
-                let chunk_logits_off = logits_off + if wide_need_logits { (c0 * row_stride) as u32 } else { 0 };
+                let chunk_logits_off = logits_off + if wide_need_logits && !use_topk { (c0 * row_stride) as u32 } else { 0 };
                 let mut lm_seg = Self::gseg(&self.output, fout_all_off + (c0 * E) as u32, chunk_logits_off);
                 lm_seg.ldo = row_stride as u32;
                 self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
@@ -1547,8 +1554,27 @@ impl Engine {
                 }
                 self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, cn, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (cn, 1, 1), 32);
+                if let Some(ks) = wide_topk {
+                    let mut tk = TopkLogitsBArgs {
+                        logits_off: chunk_logits_off,
+                        n: self.n_vocab as u32,
+                        topk_off: topk_base_off + (c0 * 256) as u32,
+                        tstride: row_stride as u32,
+                        ntok: cn as u32,
+                        pad0: 1, // compact 256-float/row output into topk_base_off
+                        pad1: 0,
+                        pad2: 0,
+                        top_k: [1; 64],
+                    };
+                    for j in 0..cn {
+                        tk.top_k[j] = ks[c0 + j].clamp(1, 128);
+                    }
+                    self.go(&e, C_ARGMAX, "k_topk_logits_b", &tk, (cn, 1, 1), 256);
+                }
             }
-            if wide_need_logits {
+            if use_topk {
+                self.wide_topk_view.set(Some((topk_base_off as usize, total_t)));
+            } else if wide_need_logits {
                 self.wide_logits_view.set(Some((logits_off as usize, row_stride, total_t)));
             }
         } else if want_count >= 2 && (!cd || cd_batched) {

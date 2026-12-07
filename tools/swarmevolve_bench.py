@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end strictly token-space KV-native SwarmEvolve benchmark at wide batch (B=32..40).
+"""End-to-end strictly token-space KV-native SwarmEvolve benchmark at wide batch (B=32..64).
 
 Drives a live `inkling serve-paged` server using ONLY public token-space KV-native HTTP APIs:
   - POST /v1/tokenize, POST /v1/detokenize
@@ -23,6 +23,7 @@ import re
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -375,7 +376,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             "sender": "swarmevolve-spec",
             "summary": "match_glob problem spec",
             "mode": "real",
-            "seam": False,
+            "seam": True,
         },
     )
     spec_span_id = int(pub["id"])
@@ -383,7 +384,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     assert int(spec_info["pages"]) == spec_pages, (spec_info, spec_pages)
     print(
         f"[swarmevolve] published shared spec span_id={spec_span_id} "
-        f"({len(spec_toks_aligned)} toks = {spec_pages} pages, seam=false)"
+        f"({len(spec_toks_aligned)} toks = {spec_pages} pages, seam=true)"
     )
 
     gen0_strategy_toks = [
@@ -392,187 +393,368 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     bridge_cand_a_toks = client.tokenize("\nPrevious Candidate A (mounted KV):\n", special=False)[0]
     bridge_cand_b_toks = client.tokenize("\nPrevious Candidate B (mounted KV):\n", special=False)[0]
 
+    def publish_aligned_header(toks: list[int], sender: str, summary: str) -> tuple[int, int]:
+        rem = (KV_BLK - (len(toks) % KV_BLK)) % KV_BLK
+        aligned = toks + [pad_fill_tok] * rem
+        p = client.post(
+            "/v1/kv/publish",
+            {
+                "tokens": aligned,
+                "sender": sender,
+                "summary": summary,
+                "mode": "real",
+                "seam": False,
+            },
+        )
+        return int(p["id"]), len(aligned) // KV_BLK
+
+    bridge_a_span_id, bridge_a_pages = publish_aligned_header(
+        bridge_cand_a_toks, "swarmevolve-bridge-a", "Candidate A bridge header"
+    )
+    bridge_b_span_id, bridge_b_pages = publish_aligned_header(
+        bridge_cand_b_toks, "swarmevolve-bridge-b", "Candidate B bridge header"
+    )
+
     elites: list[AgentResult] = []
     live_elite_ids: set[int] = set()
     gen_summaries: list[dict[str, Any]] = []
     t_total_start = time.perf_counter()
 
+    def build_plan(
+        wave: int,
+        idx: int,
+        cur_elites: list[AgentResult],
+        pair_fb_cache: dict[tuple[int, int, int], list[int]],
+    ) -> tuple[list[dict[str, Any]], int, list[int]]:
+        if wave == 0 or not cur_elites:
+            pb = PlanBuilder()
+            pb.map_span(spec_span_id, 0, spec_pages)
+            pb.write(gen0_strategy_toks[idx % len(gen0_strategy_toks)])
+            prompt_pages = pb.finish_aligned_frontier(frontier_toks)
+            return pb.steps, prompt_pages, []
+
+        n_el = len(cur_elites)
+        ea = cur_elites[idx % n_el]
+        eb = cur_elites[(idx // n_el + 1) % n_el] if n_el >= 2 else ea
+        mi = idx % len(MUTATION_DIRECTIVES)
+        key = (ea.span_id or 0, eb.span_id or 0, mi)
+        if key not in pair_fb_cache:
+            fb_text = (
+                f"\nUnit-test feedback:\n"
+                f"- Candidate A: {compact_failures(ea)}\n"
+                f"- Candidate B: {compact_failures(eb)}\n"
+                f"Instruction: {MUTATION_DIRECTIVES[mi]}\n"
+                f"Write the improved pure-Python `match_glob(pattern: str, text: str) -> bool` now.\n"
+            )
+            pair_fb_cache[key] = client.tokenize(fb_text, special=False)[0]
+
+        pb = PlanBuilder()
+        pb.map_span(spec_span_id, 0, spec_pages)
+        ea_pages = min(ea.out_pages, args.max_elite_pages)
+        mounted_ids: list[int] = []
+        if ea.span_id is not None and ea_pages > 0:
+            pb.map_span(bridge_a_span_id, 0, bridge_a_pages)
+            pb.map_span(ea.span_id, ea.prompt_pages, ea_pages)
+            mounted_ids.append(ea.span_id)
+        if eb.span_id != ea.span_id and eb.span_id is not None:
+            eb_pages = min(eb.out_pages, args.max_elite_pages)
+            if eb_pages > 0:
+                pb.map_span(bridge_b_span_id, 0, bridge_b_pages)
+                pb.map_span(eb.span_id, eb.prompt_pages, eb_pages)
+                mounted_ids.append(eb.span_id)
+        pb.write(pair_fb_cache[key])
+        prompt_pages = pb.finish_aligned_frontier(frontier_toks)
+        return pb.steps, prompt_pages, mounted_ids
+
+    def run_single_agent(
+        wave: int,
+        idx: int,
+        steps: list[dict[str, Any]],
+        prompt_pages: int,
+    ) -> AgentResult:
+        a_t0 = time.perf_counter()
+        temp = args.temp if wave == 0 else max(0.35, args.temp - 0.15 * wave)
+        res = client.post(
+            "/v1/kv/serve",
+            {
+                "steps": steps,
+                "max_new": args.max_new,
+                "temperature": temp,
+                "top_k": 40,
+                "top_p": 0.95,
+                "seed": args.seed + wave * 1000 + idx,
+                "stop_tokens": stop_tokens,
+                "publish_output": True,
+                "publish_seam": False,
+                "publish_sender": f"g{wave}_a{idx}",
+                "publish_summary": f"gen{wave} agent{idx}",
+            },
+            retries_503=12,
+        )
+        elapsed = time.perf_counter() - a_t0
+        out_toks = res["tokens"]
+        span_id = int(res["span_id"]) if "span_id" in res and res["span_id"] is not None else None
+        out_pages = 0
+        if span_id is not None:
+            info = client.get(f"/kv/{span_id}")
+            out_pages = max(0, int(info["pages"]) - prompt_pages)
+        text = frontier_prefix + client.detokenize(out_toks)
+        code = extract_code(text)
+        passed, mask, fitness, failures, err = grade_code(code)
+        return AgentResult(
+            gen=wave,
+            idx=idx,
+            req_id=int(res["id"]),
+            span_id=span_id,
+            prompt_pages=prompt_pages,
+            out_pages=out_pages,
+            prompt_tokens=int(res["prompt_tokens"]),
+            gen_tokens=len(out_toks),
+            mounted_pages=int(res["mounted_pages"]),
+            prefilled_tokens=int(res["prefilled_tokens"]),
+            padded_tokens=int(res["padded_tokens"]),
+            finish_reason=str(res["finish_reason"]),
+            text=text,
+            code=code,
+            passed=passed,
+            total=n_tests,
+            pass_mask=mask,
+            fitness=fitness,
+            failures=failures,
+            error=err,
+            elapsed_s=elapsed,
+        )
+
+    steady_tok_s = 0.0
     try:
-        for gen in range(args.gens):
-            g_stats_before = client.get("/stats")
-            g_t0 = time.perf_counter()
-
-            plans: list[tuple[int, list[dict[str, Any]], int]] = []
-            if gen == 0 or not elites:
-                for idx in range(args.batch):
-                    pb = PlanBuilder()
-                    pb.map_span(spec_span_id, 0, spec_pages)
-                    pb.write(gen0_strategy_toks[idx % len(gen0_strategy_toks)])
-                    prompt_pages = pb.finish_aligned_frontier(frontier_toks)
-                    plans.append((idx, pb.steps, prompt_pages))
-            else:
+        if args.sync_gens:
+            for gen in range(args.gens):
+                g_stats_before = client.get("/stats")
+                g_t0 = time.perf_counter()
                 pair_fb_cache: dict[tuple[int, int, int], list[int]] = {}
-                n_el = len(elites)
+                plans: list[tuple[int, list[dict[str, Any]], int]] = []
                 for idx in range(args.batch):
-                    ea = elites[idx % n_el]
-                    eb = elites[(idx // n_el + 1) % n_el] if n_el >= 2 else ea
-                    mi = idx % len(MUTATION_DIRECTIVES)
-                    key = (ea.span_id or 0, eb.span_id or 0, mi)
-                    if key not in pair_fb_cache:
-                        fb_text = (
-                            f"\nUnit-test feedback:\n"
-                            f"- Candidate A: {compact_failures(ea)}\n"
-                            f"- Candidate B: {compact_failures(eb)}\n"
-                            f"Instruction: {MUTATION_DIRECTIVES[mi]}\n"
-                            f"Write the improved pure-Python `match_glob(pattern: str, text: str) -> bool` now.\n"
-                        )
-                        pair_fb_cache[key] = client.tokenize(fb_text, special=False)[0]
+                    steps, prompt_pages, _ = build_plan(gen, idx, elites, pair_fb_cache)
+                    plans.append((idx, steps, prompt_pages))
 
-                    pb = PlanBuilder()
-                    pb.map_span(spec_span_id, 0, spec_pages)
-                    pb.write(bridge_cand_a_toks)
-                    ea_pages = min(ea.out_pages, args.max_elite_pages)
-                    pb.map_span(ea.span_id, ea.prompt_pages, ea_pages)
-                    if eb.span_id != ea.span_id:
-                        pb.write(bridge_cand_b_toks)
-                        eb_pages = min(eb.out_pages, args.max_elite_pages)
-                        pb.map_span(eb.span_id, eb.prompt_pages, eb_pages)
-                    pb.write(pair_fb_cache[key])
-                    prompt_pages = pb.finish_aligned_frontier(frontier_toks)
-                    plans.append((idx, pb.steps, prompt_pages))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=args.batch) as pool:
+                    results = list(pool.map(lambda it: run_single_agent(gen, it[0], it[1], it[2]), plans))
 
-            def run_agent(item: tuple[int, list[dict[str, Any]], int]) -> AgentResult:
-                idx, steps, prompt_pages = item
-                a_t0 = time.perf_counter()
-                temp = args.temp if gen == 0 else max(0.35, args.temp - 0.15 * gen)
-                res = client.post(
-                    "/v1/kv/serve",
-                    {
-                        "steps": steps,
-                        "max_new": args.max_new,
-                        "temperature": temp,
-                        "top_k": 40,
-                        "top_p": 0.95,
-                        "seed": args.seed + gen * 1000 + idx,
-                        "stop_tokens": stop_tokens,
-                        "publish_output": True,
-                        "publish_seam": False,
-                        "publish_sender": f"g{gen}_a{idx}",
-                        "publish_summary": f"gen{gen} agent{idx}",
-                    },
-                    retries_503=6,
+                g_wall = time.perf_counter() - g_t0
+                g_stats_after = client.get("/stats")
+
+                combined = list(elites) + results
+                next_elites = select_elites(combined, k=args.elites)
+                next_elite_ids = {e.span_id for e in next_elites if e.span_id is not None}
+
+                to_release: set[int] = set()
+                for r in results:
+                    if r.span_id is not None and r.span_id not in next_elite_ids:
+                        to_release.add(r.span_id)
+                for sid in live_elite_ids:
+                    if sid not in next_elite_ids:
+                        to_release.add(sid)
+                for sid in to_release:
+                    client.release(sid)
+                elites = next_elites
+                live_elite_ids = next_elite_ids
+
+                scores = [r.passed for r in results]
+                gen_toks = sum(r.gen_tokens for r in results)
+                mounted_pgs = sum(r.mounted_pages for r in results)
+                prefilled_toks = sum(r.prefilled_tokens for r in results)
+                padded_toks = sum(r.padded_tokens for r in results)
+                valid_cnt = sum(1 for r in results if r.code is not None and r.error != "compile_err")
+                perfect_cnt = sum(1 for r in results if r.passed == n_tests)
+                d_spec_rounds = g_stats_after["spec_rounds"] - g_stats_before["spec_rounds"]
+                d_spec_prop = g_stats_after["spec_proposed"] - g_stats_before["spec_proposed"]
+                d_spec_acc = g_stats_after["spec_accepted"] - g_stats_before["spec_accepted"]
+                acc_pct = (100.0 * d_spec_acc / d_spec_prop) if d_spec_prop > 0 else 0.0
+                agg_tps = gen_toks / max(g_wall, 1e-9)
+
+                summary = {
+                    "gen": gen,
+                    "agents": len(results),
+                    "wall_s": round(g_wall, 2),
+                    "gen_tokens": gen_toks,
+                    "agg_tok_s": round(agg_tps, 1),
+                    "mounted_pages": mounted_pgs,
+                    "kv_reuse_tokens": mounted_pgs * KV_BLK,
+                    "prefilled_tokens": prefilled_toks,
+                    "padded_tokens": padded_toks,
+                    "valid_code": valid_cnt,
+                    "mean_passed": round(statistics.mean(scores), 2),
+                    "median_passed": round(statistics.median(scores), 2),
+                    "best_passed": max(scores),
+                    "elite_best_passed": elites[0].passed if elites else 0,
+                    "perfect": perfect_cnt,
+                    "total_tests": n_tests,
+                    "spec_rounds": d_spec_rounds,
+                    "spec_proposed": d_spec_prop,
+                    "spec_accepted": d_spec_acc,
+                    "spec_accept_pct": round(acc_pct, 1),
+                    "released_spans": len(to_release),
+                    "free_swa_pages": g_stats_after["free_swa_pages"],
+                    "free_full_pages": g_stats_after["free_full_pages"],
+                }
+                gen_summaries.append(summary)
+                print(
+                    f"[Gen {gen}] B={len(results)} wall={g_wall:.1f}s gen={gen_toks} tok ({agg_tps:.1f} tok/s) | "
+                    f"score mean={summary['mean_passed']:.2f}/{n_tests} med={summary['median_passed']:.1f} "
+                    f"best={summary['best_passed']}/{n_tests} perfect={perfect_cnt}/{len(results)} valid={valid_cnt} | "
+                    f"KV map={mounted_pgs} pg ({mounted_pgs * KV_BLK} tok reused) prefill={prefilled_toks} pad={padded_toks} | "
+                    f"spec rounds={d_spec_rounds} acc={d_spec_acc}/{d_spec_prop} ({acc_pct:.1f}%) | "
+                    f"free_swa={g_stats_after['free_swa_pages']} free_full={g_stats_after['free_full_pages']}"
                 )
-                elapsed = time.perf_counter() - a_t0
-                out_toks = res["tokens"]
-                span_id = int(res["span_id"]) if "span_id" in res and res["span_id"] is not None else None
-                out_pages = 0
-                if span_id is not None:
-                    info = client.get(f"/kv/{span_id}")
-                    out_pages = max(0, int(info["pages"]) - prompt_pages)
-                text = frontier_prefix + client.detokenize(out_toks)
-                code = extract_code(text)
-                passed, mask, fitness, failures, err = grade_code(code)
-                return AgentResult(
-                    gen=gen,
-                    idx=idx,
-                    req_id=int(res["id"]),
-                    span_id=span_id,
-                    prompt_pages=prompt_pages,
-                    out_pages=out_pages,
-                    prompt_tokens=int(res["prompt_tokens"]),
-                    gen_tokens=len(out_toks),
-                    mounted_pages=int(res["mounted_pages"]),
-                    prefilled_tokens=int(res["prefilled_tokens"]),
-                    padded_tokens=int(res["padded_tokens"]),
-                    finish_reason=str(res["finish_reason"]),
-                    text=text,
-                    code=code,
-                    passed=passed,
-                    total=n_tests,
-                    pass_mask=mask,
-                    fitness=fitness,
-                    failures=failures,
-                    error=err,
-                    elapsed_s=elapsed,
-                )
+                if elites:
+                    print(
+                        f"  [Gen {gen} top elite] score={elites[0].passed}/{n_tests} finish={elites[0].finish_reason} "
+                        f"toks={elites[0].gen_tokens} out_pg={elites[0].out_pages} | {compact_failures(elites[0], 2)}"
+                    )
+        else:
+            # Continuous sliding-window steady-state evolution: keep ALL `B` slots 100% saturated
+            # without generation-barrier tail stragglers; immediately refill every finished slot
+            # with a next-wave offspring mounting the current top elites' KV pages via Step::Map!
+            total_agents = args.batch * args.gens
+            lock = threading.Lock()
+            span_refs: dict[int, int] = {}
+            retired_spans: set[int] = set()
+            pair_fb_cache: dict[tuple[int, int, int], list[int]] = {}
+            wave_results: list[list[AgentResult]] = [[] for _ in range(args.gens)]
+            launched = 0
+            completed = 0
+            t_steady_start: float | None = None
+            toks_steady_start = 0
+            t_steady_end: float | None = None
+            toks_steady_end = 0
+
+            def release_if_unreferenced(sid: int) -> None:
+                if sid not in live_elite_ids and span_refs.get(sid, 0) == 0:
+                    retired_spans.discard(sid)
+                    span_refs.pop(sid, None)
+                    client.release(sid)
+
+            def submit_next(pool: concurrent.futures.ThreadPoolExecutor) -> concurrent.futures.Future | None:
+                nonlocal launched
+                with lock:
+                    if launched >= total_agents:
+                        return None
+                    agent_seq = launched
+                    launched += 1
+                    wave = agent_seq // args.batch
+                    idx = agent_seq % args.batch
+                    cur_elites = list(elites)
+                    steps, prompt_pages, mounted_ids = build_plan(wave, idx, cur_elites, pair_fb_cache)
+                    for sid in mounted_ids:
+                        span_refs[sid] = span_refs.get(sid, 0) + 1
+                return pool.submit(lambda: (run_single_agent(wave, idx, steps, prompt_pages), mounted_ids))
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.batch) as pool:
-                results = list(pool.map(run_agent, plans))
+                in_flight: set[concurrent.futures.Future] = set()
+                for _ in range(min(args.batch, total_agents)):
+                    fut = submit_next(pool)
+                    if fut is not None:
+                        in_flight.add(fut)
 
-            g_wall = time.perf_counter() - g_t0
-            g_stats_after = client.get("/stats")
+                while in_flight:
+                    done, in_flight = concurrent.futures.wait(
+                        in_flight, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for fut in done:
+                        r, mounted_ids = fut.result()
+                        to_rel: list[int] = []
+                        with lock:
+                            completed += 1
+                            wave_results[r.gen].append(r)
+                            # Sample steady-state window while all B slots remain saturated
+                            # (between first completion and final launch).
+                            if t_steady_start is None and launched < total_agents:
+                                st_now = client.get("/stats")
+                                t_steady_start = time.perf_counter()
+                                toks_steady_start = st_now["gen_tokens"]
+                            for sid in mounted_ids:
+                                ref = span_refs.get(sid, 1) - 1
+                                if ref <= 0:
+                                    span_refs.pop(sid, None)
+                                else:
+                                    span_refs[sid] = ref
+                                if sid in retired_spans and span_refs.get(sid, 0) == 0:
+                                    to_rel.append(sid)
+                            next_elites = select_elites(list(elites) + [r], k=args.elites)
+                            next_elite_ids = {e.span_id for e in next_elites if e.span_id is not None}
+                            if r.span_id is not None and r.span_id not in next_elite_ids:
+                                if span_refs.get(r.span_id, 0) == 0:
+                                    to_rel.append(r.span_id)
+                                else:
+                                    retired_spans.add(r.span_id)
+                            for sid in list(live_elite_ids):
+                                if sid not in next_elite_ids:
+                                    if span_refs.get(sid, 0) == 0:
+                                        to_rel.append(sid)
+                                    else:
+                                        retired_spans.add(sid)
+                            elites = next_elites
+                            live_elite_ids = next_elite_ids
+                            for sid in set(to_rel):
+                                retired_spans.discard(sid)
+                            if t_steady_end is None and launched >= total_agents:
+                                st_now = client.get("/stats")
+                                t_steady_end = time.perf_counter()
+                                toks_steady_end = st_now["gen_tokens"]
+                        for sid in set(to_rel):
+                            client.release(sid)
+                        nf = submit_next(pool)
+                        if nf is not None:
+                            in_flight.add(nf)
 
-            combined = list(elites) + results
-            next_elites = select_elites(combined, k=args.elites)
-            next_elite_ids = {e.span_id for e in next_elites if e.span_id is not None}
+                for sid in list(retired_spans):
+                    release_if_unreferenced(sid)
 
-            to_release: set[int] = set()
-            for r in results:
-                if r.span_id is not None and r.span_id not in next_elite_ids:
-                    to_release.add(r.span_id)
-            for sid in live_elite_ids:
-                if sid not in next_elite_ids:
-                    to_release.add(sid)
-            for sid in to_release:
-                client.release(sid)
-            elites = next_elites
-            live_elite_ids = next_elite_ids
+            if t_steady_start is not None and t_steady_end is not None and t_steady_end > t_steady_start:
+                steady_tok_s = (toks_steady_end - toks_steady_start) / (t_steady_end - t_steady_start)
 
-            scores = [r.passed for r in results]
-            gen_toks = sum(r.gen_tokens for r in results)
-            mounted_pgs = sum(r.mounted_pages for r in results)
-            prefilled_toks = sum(r.prefilled_tokens for r in results)
-            padded_toks = sum(r.padded_tokens for r in results)
-            valid_cnt = sum(1 for r in results if r.code is not None and r.error != "compile_err")
-            perfect_cnt = sum(1 for r in results if r.passed == n_tests)
-            d_spec_rounds = g_stats_after["spec_rounds"] - g_stats_before["spec_rounds"]
-            d_spec_prop = g_stats_after["spec_proposed"] - g_stats_before["spec_proposed"]
-            d_spec_acc = g_stats_after["spec_accepted"] - g_stats_before["spec_accepted"]
-            acc_pct = (100.0 * d_spec_acc / d_spec_prop) if d_spec_prop > 0 else 0.0
-            agg_tps = gen_toks / max(g_wall, 1e-9)
-
-            summary = {
-                "gen": gen,
-                "agents": len(results),
-                "wall_s": round(g_wall, 2),
-                "gen_tokens": gen_toks,
-                "agg_tok_s": round(agg_tps, 1),
-                "mounted_pages": mounted_pgs,
-                "kv_reuse_tokens": mounted_pgs * KV_BLK,
-                "prefilled_tokens": prefilled_toks,
-                "padded_tokens": padded_toks,
-                "valid_code": valid_cnt,
-                "mean_passed": round(statistics.mean(scores), 2),
-                "median_passed": round(statistics.median(scores), 2),
-                "best_passed": max(scores),
-                "elite_best_passed": elites[0].passed if elites else 0,
-                "perfect": perfect_cnt,
-                "total_tests": n_tests,
-                "spec_rounds": d_spec_rounds,
-                "spec_proposed": d_spec_prop,
-                "spec_accepted": d_spec_acc,
-                "spec_accept_pct": round(acc_pct, 1),
-                "released_spans": len(to_release),
-                "free_swa_pages": g_stats_after["free_swa_pages"],
-                "free_full_pages": g_stats_after["free_full_pages"],
-            }
-            gen_summaries.append(summary)
-            print(
-                f"[Gen {gen}] B={len(results)} wall={g_wall:.1f}s gen={gen_toks} tok ({agg_tps:.1f} tok/s) | "
-                f"score mean={summary['mean_passed']:.2f}/{n_tests} med={summary['median_passed']:.1f} "
-                f"best={summary['best_passed']}/{n_tests} perfect={perfect_cnt}/{len(results)} valid={valid_cnt} | "
-                f"KV map={mounted_pgs} pg ({mounted_pgs * KV_BLK} tok reused) prefill={prefilled_toks} pad={padded_toks} | "
-                f"spec rounds={d_spec_rounds} acc={d_spec_acc}/{d_spec_prop} ({acc_pct:.1f}%) | "
-                f"free_swa={g_stats_after['free_swa_pages']} free_full={g_stats_after['free_full_pages']}"
-            )
+            st_after = client.get("/stats")
+            for wave, results in enumerate(wave_results):
+                scores = [r.passed for r in results]
+                gen_toks = sum(r.gen_tokens for r in results)
+                mounted_pgs = sum(r.mounted_pages for r in results)
+                prefilled_toks = sum(r.prefilled_tokens for r in results)
+                padded_toks = sum(r.padded_tokens for r in results)
+                valid_cnt = sum(1 for r in results if r.code is not None and r.error != "compile_err")
+                perfect_cnt = sum(1 for r in results if r.passed == n_tests)
+                summary = {
+                    "gen": wave,
+                    "agents": len(results),
+                    "gen_tokens": gen_toks,
+                    "mounted_pages": mounted_pgs,
+                    "kv_reuse_tokens": mounted_pgs * KV_BLK,
+                    "prefilled_tokens": prefilled_toks,
+                    "padded_tokens": padded_toks,
+                    "valid_code": valid_cnt,
+                    "mean_passed": round(statistics.mean(scores), 2) if scores else 0.0,
+                    "median_passed": round(statistics.median(scores), 2) if scores else 0.0,
+                    "best_passed": max(scores) if scores else 0,
+                    "perfect": perfect_cnt,
+                    "total_tests": n_tests,
+                }
+                gen_summaries.append(summary)
+                print(
+                    f"[Wave {wave}] N={len(results)} gen={gen_toks} tok | "
+                    f"score mean={summary['mean_passed']:.2f}/{n_tests} med={summary['median_passed']:.1f} "
+                    f"best={summary['best_passed']}/{n_tests} perfect={perfect_cnt}/{len(results)} valid={valid_cnt} | "
+                    f"KV map={mounted_pgs} pg ({mounted_pgs * KV_BLK} tok reused) prefill={prefilled_toks} pad={padded_toks}"
+                )
             if elites:
                 print(
-                    f"  [Gen {gen} top elite] score={elites[0].passed}/{n_tests} finish={elites[0].finish_reason} "
+                    f"  [Top elite] score={elites[0].passed}/{n_tests} finish={elites[0].finish_reason} "
                     f"toks={elites[0].gen_tokens} out_pg={elites[0].out_pages} | {compact_failures(elites[0], 2)}"
                 )
+            _ = st_after
     finally:
         for sid in list(live_elite_ids):
             client.release(sid)
+        client.release(bridge_a_span_id)
+        client.release(bridge_b_span_id)
         client.release(spec_span_id)
 
     total_wall = time.perf_counter() - t_total_start
@@ -586,12 +768,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     report = {
         "batch": args.batch,
         "gens": args.gens,
+        "mode": "sync" if args.sync_gens else "continuous",
         "max_new": args.max_new,
         "total_tests": n_tests,
         "total_wall_s": round(total_wall, 2),
         "peak_batch": stats_end["peak_batch"],
         "total_gen_tokens": total_gen_toks,
         "overall_agg_tok_s": round(total_gen_toks / max(total_wall, 1e-9), 1),
+        "steady_state_tok_s": round(steady_tok_s, 1),
         "total_mounted_pages": total_mounted,
         "total_kv_reuse_tokens": total_mounted * KV_BLK,
         "total_spec_rounds": total_spec_rounds,
@@ -606,9 +790,10 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "best_solution_passed": elites[0].passed if elites else 0,
         "best_solution_code": elites[0].code if elites else None,
     }
+    steady_note = f" | steady={report['steady_state_tok_s']:.1f} tok/s" if steady_tok_s > 0 else ""
     print(
-        f"[swarmevolve SUMMARY] B={args.batch} gens={args.gens} wall={total_wall:.1f}s | "
-        f"peak_batch={report['peak_batch']} total_gen={total_gen_toks} ({report['overall_agg_tok_s']:.1f} tok/s) | "
+        f"[swarmevolve SUMMARY] mode={report['mode']} B={args.batch} gens={args.gens} wall={total_wall:.1f}s | "
+        f"peak_batch={report['peak_batch']} total_gen={total_gen_toks} ({report['overall_agg_tok_s']:.1f} tok/s{steady_note}) | "
         f"mounted={total_mounted} pg ({total_mounted * KV_BLK} tok reused) | "
         f"spec={total_spec_acc}/{total_spec_prop} ({report['total_spec_accept_pct']:.1f}%) | "
         f"best={report['best_solution_passed']}/{n_tests} | "
@@ -633,8 +818,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> None:
     p = argparse.ArgumentParser(description="Strictly token-space KV-native SwarmEvolve benchmark")
     p.add_argument("--url", default="http://127.0.0.1:8095", help="Base URL of running `inkling serve-paged`")
-    p.add_argument("--batch", type=int, default=32, help="Concurrent agents per generation")
-    p.add_argument("--gens", type=int, default=3, help="Number of evolutionary generations")
+    p.add_argument("--batch", type=int, default=64, help="Concurrent agents in flight (default 64)")
+    p.add_argument("--gens", type=int, default=3, help="Number of evolutionary waves (total agents = batch * gens)")
+    p.add_argument("--sync-gens", action="store_true", help="Wait for each generation barrier instead of continuous sliding-window refill")
     p.add_argument("--max-new", type=int, default=768, help="Max generated tokens per agent")
     p.add_argument("--elites", type=int, default=4, help="Top-K diverse elites retained for crossover")
     p.add_argument("--max-elite-pages", type=int, default=20, help="Cap mounted KV pages per elite parent")

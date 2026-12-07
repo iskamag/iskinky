@@ -1627,6 +1627,9 @@ pub struct Engine {
     /// When `verify_batch_multi_wide` captured full target logits directly in `self.act` (`BArena`),
     /// stores `(logits_off_floats, row_stride_floats, total_ntok)` so `Engine::batch_logits(slot)` reads zero-copy.
     wide_logits_view: std::cell::Cell<Option<(usize, usize, usize)>>,
+    /// When `verify_batch_multi_wide` extracted compact GPU top-K (`k_topk_logits_b`, 256 floats/row)
+    /// directly in `self.act`, stores `(topk_base_off_floats, total_ntok)`.
+    wide_topk_view: std::cell::Cell<Option<(usize, usize)>>,
     /// Dev-only mechinterp probe collector (`inkling probe`, `None` in production = 0 overhead)
     pub probe: RefCell<Option<ProbeCollector>>,
     /// Dev-only router logit capture for `routes --scores` (`None` in production = 0 overhead)
@@ -2416,7 +2419,7 @@ impl Engine {
             qualia_fp: std::cell::Cell::new(0), qualia_ternary: RefCell::new(Vec::new()), qualia_gains: RefCell::new(Vec::new()),
             qualia_bias_edits: RefCell::new(Vec::new()), qualia_gates_src: RefCell::new(Vec::new()),
             qualia_ctrlscales: RefCell::new(Vec::new()), qualia_lowranks_src: RefCell::new(Vec::new()),
-            qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false), wide_logits_view: std::cell::Cell::new(None),
+            qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false), wide_logits_view: std::cell::Cell::new(None), wide_topk_view: std::cell::Cell::new(None),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kv4, kv4_swa, kv_host, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,
@@ -2472,10 +2475,17 @@ impl Engine {
                 } else {
                     crate::specdec::SPEC_MAX_VERIFY
                 };
-                let wide_logits_bytes = if wide_hist_cap > crate::specdec::SPEC_MAX_VERIFY {
+                let wide_logits_bytes = if wide_hist_cap > crate::specdec::SPEC_MAX_VERIFY && crate::logit_dump::enabled() {
                     let row_stride = (eng.ar.vocab_pad as usize).div_ceil(64) * 64 + 512;
                     let fout_floats = (wide_hist_cap * E).div_ceil(64) * 64;
                     (ba_ref.phase_base as usize + fout_floats + wide_hist_cap * row_stride) * 4
+                } else if wide_hist_cap > crate::specdec::SPEC_MAX_VERIFY {
+                    // Wide stochastic verify reuses MAX_BATCH (64) logit rows + compact GPU top-K
+                    // (256 floats/row = <=160 KiB), avoiding a 160 MiB full-vocab logits buffer!
+                    let row_stride = (eng.ar.vocab_pad as usize).div_ceil(64) * 64 + 512;
+                    let fout_floats = (wide_hist_cap * E).div_ceil(64) * 64;
+                    let topk_floats = (wide_hist_cap * 256).div_ceil(64) * 64;
+                    (ba_ref.phase_base as usize + fout_floats + topk_floats + wide_hist_cap.min(MAX_BATCH) * row_stride) * 4
                 } else {
                     0
                 };
@@ -2937,12 +2947,16 @@ impl Engine {
     }
 
     pub(super) fn ensure_batch_logits_cap(&self, total_t: usize, want_count: usize, logits_rows: usize) {
+        self.ensure_batch_logits_cap_ex(total_t, want_count, logits_rows, 0);
+    }
+
+    pub(super) fn ensure_batch_logits_cap_ex(&self, total_t: usize, want_count: usize, logits_rows: usize, extra_floats: usize) {
         if logits_rows == 0 { return; }
         let b = self.ba.get();
         let align64 = |n: usize| n.div_ceil(64) * 64;
         let row_stride = align64(self.ar.vocab_pad as usize) + 512;
         let fout_floats = align64(total_t * E) + if want_count < total_t { align64(want_count * E) } else { 0 };
-        let need_floats = (b.phase_base as usize) + fout_floats + logits_rows * row_stride;
+        let need_floats = (b.phase_base as usize) + fout_floats + align64(extra_floats) + logits_rows * row_stride;
         let need_bytes = (b.end as usize).max(need_floats) * 4;
         if self.act.borrow().length() < need_bytes {
             self.gpu.sync();
