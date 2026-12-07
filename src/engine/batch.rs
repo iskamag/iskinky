@@ -245,6 +245,7 @@ impl Engine {
         let cd = logits && alpha != 0.0;
         let dual_tail = cd && self.dual_tail_enabled(items.len());
         let ntok = items.len();
+        self.wide_logits_view.set(None);
 
         // Unified Tiled-GEMM Gigadecode fast path (`B >= 16`, configurable via `INK_GEMM_DECODE_MIN`,
         // opt-out via `INK_NO_GEMM_DECODE=1`): routes wide-B decode through `encode_prefill_packed_ex`
@@ -456,6 +457,7 @@ impl Engine {
         compact_off: Option<u32>,
     ) {
         let ntok = items.len();
+        self.wide_logits_view.set(None);
         assert!(ntok <= MAX_BATCH, "encode_batch_sample supports up to {MAX_BATCH} items");
         let all_greedy = samps.iter().all(|s| s.is_greedy());
         let co = compact_off.unwrap_or(u32::MAX);
@@ -558,8 +560,12 @@ impl Engine {
         }
     }
 
-    /// One stream's logits of the last batched step (test/dev read; a decode loop reads `token_at`).
+    /// One stream's logits of the last batched step or wide verify round (test/dev/stochastic read).
     pub fn batch_logits(&self, seq: usize) -> Vec<f32> {
+        if let Some((off, stride, ntok)) = self.wide_logits_view.get() {
+            assert!(seq < ntok, "wide verify logits slot {seq} of {ntok}");
+            return self.act.borrow().read_range::<f32>((off + seq * stride) * 4, self.n_vocab);
+        }
         let bd = self.batched.borrow();
         let d = bd.as_ref().expect("batch_logits before the first batched step");
         assert!(seq < d.logits_cap, "stream {seq} of {}", d.logits_cap);
@@ -760,6 +766,7 @@ impl Engine {
     /// back because the 3-tap ring is not idempotent.
     pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seqs: &[usize], d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize, shared_plan: Option<&SharedReadPlan>) {
         let ntok = items.len();
+        self.wide_logits_view.set(None);
         for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 0); }
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
@@ -1127,6 +1134,7 @@ impl Engine {
     pub(super) fn layer_batch(&self, e: &Enc, items: &[(usize, usize)], seqs: &[usize], d: &BatchDec, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                    msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], shared_plan: Option<&SharedReadPlan>) -> usize {
         let ntok = items.len();
+        self.wide_logits_view.set(None);
         self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
         let ar = self.ar;
@@ -2271,8 +2279,8 @@ impl Engine {
 
     /// Attach an Inkling-2-Mini native DSpark block-8 drafter GGUF (`--dspark <path>`).
     pub fn attach_dspark(&self, path: &str, max_draft: usize) {
-        let cap = self.chunk.max(MAX_BATCH);
-        let ds = crate::dspark::DsparkEngine::load(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft, self.streams);
+        let cap = self.chunk.max(crate::specdec::SPEC_MAX_VERIFY_WIDE).max(MAX_BATCH);
+        let ds = crate::dspark::DsparkEngine::load_ex(path, &self.gpu, self.max_ctx, self.n_vocab, max_draft, self.streams, self.kv_host);
         let taps = crate::dspark::DsparkTapBuf::new(&self.gpu, cap);
         *self.dspark.borrow_mut() = Some(ds);
         *self.dspark_taps.borrow_mut() = Some(taps);
@@ -2382,9 +2390,26 @@ impl Engine {
 
     pub(super) fn ensure_spec_scratch(&self) {
         if self.spec.borrow().is_some() { return; }
+        let hist_cap = crate::specdec::SPEC_MAX_VERIFY;
         let cs_pre = self.gpu.buffer(self.streams * N_SLOT * NCH * 3 * 4);
-        let hist = self.gpu.buffer(N_SLOT * crate::specdec::SPEC_MAX_VERIFY * NCH * 4);
-        *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist, cs_l0: None });
+        let hist = self.gpu.buffer(N_SLOT * hist_cap * NCH * 4);
+        *self.spec.borrow_mut() = Some(SpecScratch { cs_pre, hist, hist_cap, last_hist_stride: hist_cap, cs_l0: None });
+    }
+
+    /// Ensure `SpecScratch::hist` holds at least `cap` verify token slices across all 48 slots.
+    pub(super) fn ensure_spec_hist_cap(&self, cap: usize) -> usize {
+        self.ensure_spec_scratch();
+        let mut sp = self.spec.borrow_mut();
+        let s = sp.as_mut().unwrap();
+        if cap > s.hist_cap {
+            let new_cap = cap.max(crate::specdec::SPEC_MAX_VERIFY).next_power_of_two().min(crate::specdec::SPEC_MAX_VERIFY_WIDE);
+            let new_cap = new_cap.max(cap);
+            self.gpu.sync();
+            s.hist = self.gpu.buffer(N_SLOT * new_cap * NCH * 4);
+            s.hist_cap = new_cap;
+        }
+        s.last_hist_stride = s.hist_cap;
+        s.hist_cap
     }
 
     pub(super) fn ensure_spec_loop_scratch(&self) {

@@ -79,6 +79,111 @@ impl Engine {
         self.rebind_base(e);
     }
 
+    /// Run the shared target LM head (`self.output`) for DSpark using `k_quant8` + `k_gemm_qx`,
+    /// reading `self.output` ONCE across up to 64 draft hidden rows instead of `k_dspark_mm`'s 8-row tiles.
+    pub fn dspark_lm_head_qx(
+        &self,
+        e: &Enc,
+        x_buf: &Buf,
+        x_off_floats: u32,
+        out_buf: &Buf,
+        out_off_floats: u32,
+        out_stride: u32,
+        n_vocab: usize,
+        ntok: usize,
+    ) {
+        assert!(ntok >= 1 && ntok <= MAX_BATCH, "dspark_lm_head_qx ntok={ntok}");
+        let k = E;
+        let qbytes = (ntok * k).div_ceil(64) * 64;
+        let sbytes = ntok * (k / 32) * 4;
+        self.ensure_xq(qbytes + sbytes);
+        let xq = self.xq.borrow();
+        let xq = xq.as_ref().expect("dspark_lm_head_qx xq");
+        let qa = QuantArgs {
+            src_off: x_off_floats, src_stride: k as u32, rows: ntok as u32, k: k as u32,
+            dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32,
+        };
+        e.pso(&self.gpu.pso("k_quant8"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(x_buf, 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&qa, 5);
+        e.dispatch(((ntok * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.barrier();
+        let nrows = (n_vocab as u32).min(self.output.rows);
+        let tiles = nrows.div_ceil(64);
+        let mut a = QxArgs { nseg: 1, t: ntok as u32, q_off: 0, s_off: 0, ..Default::default() };
+        a.seg[0] = QxSeg {
+            w_lo: self.output.off as u32,
+            w_hi: (self.output.off >> 32) as u32,
+            row_bytes: self.output.row_bytes,
+            wtype: self.output.ty,
+            nrows,
+            k: k as u32,
+            tile_start: 0,
+            out_off: out_off_floats,
+            ldo: out_stride,
+            wsrc: 0,
+        };
+        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.buf(&self.w, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(out_buf, 0, 2);
+        e.buf(xq, 0, 3);
+        e.buf(xq, qbytes, 4);
+        e.bytes(&a, 5);
+        e.dispatch((tiles as usize, ntok.div_ceil(64), 1), 128);
+        e.barrier();
+    }
+
+    /// Run `k_gemm_qx` (`64x64` int8 tiled GEMM) directly on DSpark's own pre-quantized `(xq_buf, xd_buf)`
+    /// against any quantized weight buffer (`w_buf`, `w_off`). Zero extra `Engine::xq` allocations and
+    /// reads DSpark's 3-layer weights 8x fewer times than `k_dspark_mm`'s 8-token tiles at wide batch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dspark_gemm_qx_prequant(
+        &self,
+        e: &Enc,
+        w_buf: &Buf,
+        w_off: u64,
+        row_bytes: u32,
+        wtype: u32,
+        nrows: usize,
+        k: usize,
+        xq_buf: &Buf,
+        xd_buf: &Buf,
+        out_buf: &Buf,
+        out_off_floats: u32,
+        out_stride: u32,
+        ntok: usize,
+    ) {
+        assert!(ntok >= 1 && k % 128 == 0, "dspark_gemm_qx_prequant ntok={ntok} k={k}");
+        let tiles = (nrows as u32).div_ceil(64);
+        let mut a = QxArgs { nseg: 1, t: ntok as u32, q_off: 0, s_off: 0, ..Default::default() };
+        a.seg[0] = QxSeg {
+            w_lo: w_off as u32,
+            w_hi: (w_off >> 32) as u32,
+            row_bytes,
+            wtype,
+            nrows: nrows as u32,
+            k: k as u32,
+            tile_start: 0,
+            out_off: out_off_floats,
+            ldo: out_stride,
+            wsrc: 0,
+        };
+        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.buf(w_buf, 0, 0);
+        e.buf(&self.pb, 0, 1);
+        e.buf(out_buf, 0, 2);
+        e.buf(xq_buf, 0, 3);
+        e.buf(xd_buf, 0, 4);
+        e.bytes(&a, 5);
+        e.dispatch((tiles as usize, ntok.div_ceil(64), 1), 128);
+        e.barrier();
+    }
+
     /// Convert a dispatch's f32 GEMM input into the fp16 scratch (slot 3) and return its offset in halves,
     /// or None when the dispatch cannot be staged (several input slabs, a split input, K not a multiple of 64).
     pub(super) fn stage_x(&self, e: &Enc, src_off: u32, k: u32, rows: u32, stride: u32, dst_half: u32) -> Option<u32> {
@@ -957,6 +1062,28 @@ impl Engine {
         do_sample: bool,
         write_compact: bool,
     ) {
+        self.encode_prefill_packed_core(cb, segs, capture_multi_logits, do_sample, write_compact, None);
+    }
+
+    pub(super) fn encode_prefill_packed_wide_verify(
+        &self,
+        cb: &CmdBuf,
+        segs: &[PackedSeg],
+        hist_stride: usize,
+        need_logits: bool,
+    ) {
+        self.encode_prefill_packed_core(cb, segs, false, true, true, Some((hist_stride, need_logits)));
+    }
+
+    fn encode_prefill_packed_core(
+        &self,
+        cb: &CmdBuf,
+        segs: &[PackedSeg],
+        capture_multi_logits: bool,
+        do_sample: bool,
+        write_compact: bool,
+        wide_verify: Option<(usize, bool)>,
+    ) {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
         let total_t: usize = segs.iter().map(|s| s.len).sum();
@@ -971,25 +1098,33 @@ impl Engine {
             }
         }
 
+        let is_wide_verify = wide_verify.is_some();
+        let hist_stride_opt = wide_verify.map(|(hs, _)| hs);
+        let wide_need_logits = wide_verify.map_or(false, |(_, nl)| nl);
+        self.wide_logits_view.set(None);
+
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let want_count = segs.iter().filter(|s| s.want_logits).count();
-        let cd = want_count > 0 && alpha != 0.0;
+        let cd = (want_count > 0 || is_wide_verify) && alpha != 0.0;
         let split_dec = self.loop_kv.is_per_loop();
         let all_dec = segs.iter().all(|s| s.len == 1);
         // Batched tiled-GEMM `--loop-cd` contrast tail: runs the 6-layer contrast tail once across
-        // all `all_dec` streams into `fout2` (`b.sk`), blends `(1+a)*fout - a*fout2` before ONE
-        // single `k_gemm_qx` LM-head pass (saves 40x serial contrast tails & 2x LM-head reads!).
-        let cd_batched = cd && want_count >= 2 && all_dec && split_dec && want_count == total_t;
-        if want_count >= 2 && (!cd || cd_batched) {
+        // all `all_dec` or `wide_verify` tokens into `fout2` (`b.sk`), blends `(1+a)*fout - a*fout2`
+        // before ONE tiled `k_gemm_qx` LM-head pass (saves 40x serial contrast tails & 2x LM-head reads!).
+        let cd_batched = cd && split_dec && (is_wide_verify || (want_count >= 2 && all_dec && want_count == total_t));
+        if is_wide_verify {
+            let logits_rows = if wide_need_logits { total_t } else { total_t.min(MAX_BATCH) };
+            self.ensure_batch_logits_cap(total_t, total_t, logits_rows);
+        } else if want_count >= 2 && (!cd || cd_batched) {
             self.ensure_batch_logits(total_t, want_count);
         }
-        if !all_dec || !self.has_think_only_qualia() {
+        if is_wide_verify || !all_dec || !self.has_think_only_qualia() {
             self.prepare_qualia_think_packed(segs);
         }
 
         // Summarize any newly completed full-attention pages before Quest scoring runs.
-        if self.sparse_on() {
+        if !is_wide_verify && self.sparse_on() {
             for s in segs {
                 if s.len == 1 && s.p0 > 0 && s.p0 % crate::paged::KV_BLK == 0 {
                     self.summarize_full_pages(s.seq, s.p0 / crate::paged::KV_BLK, s.p0);
@@ -999,7 +1134,7 @@ impl Engine {
 
         // Check SWA page headroom for all segments together; if tight, sync and retire stale SWA
         // pages older than each segment's read window before mapping.
-        {
+        if !is_wide_verify {
             let (need, free) = {
                 let pg = self.paged.borrow();
                 let p = pg.as_ref().expect("packed prefill without a page pool");
@@ -1098,13 +1233,14 @@ impl Engine {
             } else { 0u32 };
             (off, klo_off, n)
         };
-        let (qtiles_off, qtile_klo_off, n_qtiles) = build_qtiles(&mut meta, if total_t > 16 { 16 } else { 8 });
-        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if total_t > 16 && any_swa_wrap {
+        let use_big_qt = !is_wide_verify && total_t > 16;
+        let (qtiles_off, qtile_klo_off, n_qtiles) = build_qtiles(&mut meta, if use_big_qt { 16 } else { 8 });
+        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if use_big_qt && any_swa_wrap {
             build_qtiles(&mut meta, 8)
         } else {
             (qtiles_off, qtile_klo_off, n_qtiles)
         };
-        let tile_qts = [if total_t > 16 { 16 } else { 8 }, if total_t > 16 && any_swa_wrap { 8 } else if total_t > 16 { 16 } else { 8 }];
+        let tile_qts = [if use_big_qt { 16 } else { 8 }, if use_big_qt && any_swa_wrap { 8 } else if use_big_qt { 16 } else { 8 }];
         let mut set_offs = [0u32; 8];
         for kind in 0..2 {
             for (qi, &qt) in tile_qts.iter().enumerate() {
@@ -1122,7 +1258,13 @@ impl Engine {
                 kivi_tail_offs[qi] = meta.len() as u32;
                 for s in segs {
                     if !is_pf_seg(s) { continue; }
-                    let tp0 = ((s.p0 + s.len) & !(crate::paged::KV_BLK - 1)) as u32;
+                    // Wide verify leaves all verify tokens unsealed in `tail_buf[pos - (p0 & ~31)]`
+                    // until `commit_verify_multi` seals completed pages after acceptance/rollback.
+                    let tp0 = if is_wide_verify {
+                        (s.p0 & !(crate::paged::KV_BLK - 1)) as u32
+                    } else {
+                        ((s.p0 + s.len) & !(crate::paged::KV_BLK - 1)) as u32
+                    };
                     for _ in 0..s.len.div_ceil(qt) { meta.push(tp0); }
                 }
                 kivi_loc_offs[qi] = meta.len() as u32;
@@ -1138,45 +1280,49 @@ impl Engine {
 
         let mut e = Enc::new(cb);
         self.bind(&e);
-        if all_dec && self.has_think_only_qualia() {
+        if !is_wide_verify && all_dec && self.has_think_only_qualia() {
             let items: Vec<(usize, usize)> = segs.iter().map(|s| (s.seq, s.p0)).collect();
             self.encode_qualia_think_gpu(&e, &items);
         }
         // Map pages (+ COW if needed) and flush parity 0 (plus parity 1 for decode / --loop-cd).
-        for s in segs {
-            let mut used_step_cow = false;
-            let (cf, cs) = {
-                let mut pg = self.paged.borrow_mut();
-                let p = pg.as_mut().expect("packed prefill without a page pool");
-                let page = (s.p0 / crate::paged::KV_BLK) as i64;
-                let can_step_cow = s.len == 1
-                    && s.p0 == p.seqs[s.seq].n_pos
-                    && page <= p.seqs[s.seq].last_page[0] + 1
-                    && page <= p.seqs[s.seq].last_page[1] + 1;
-                if can_step_cow {
-                    used_step_cow = true;
-                    let copies = p.prepare_cow(s.seq, s.p0);
-                    p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
-                    (copies[1].into_iter().collect(), copies[0].into_iter().collect())
-                } else {
-                    let cf = p.prepare_prefill_cow(s.seq, 1, s.p0, s.len);
-                    let cs = p.prepare_prefill_cow(s.seq, 0, s.p0, s.len);
-                    p.seqs[s.seq].n_pos = s.p0 + s.len;
-                    p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
-                    (cf, cs)
+        // Wide verify already ran `prepare_verify` + COW + both-parity flush before calling us.
+        if !is_wide_verify {
+            for s in segs {
+                let mut used_step_cow = false;
+                let (cf, cs) = {
+                    let mut pg = self.paged.borrow_mut();
+                    let p = pg.as_mut().expect("packed prefill without a page pool");
+                    let page = (s.p0 / crate::paged::KV_BLK) as i64;
+                    let can_step_cow = s.len == 1
+                        && s.p0 == p.seqs[s.seq].n_pos
+                        && page <= p.seqs[s.seq].last_page[0] + 1
+                        && page <= p.seqs[s.seq].last_page[1] + 1;
+                    if can_step_cow {
+                        used_step_cow = true;
+                        let copies = p.prepare_cow(s.seq, s.p0);
+                        p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
+                        (copies[1].into_iter().collect(), copies[0].into_iter().collect())
+                    } else {
+                        let cf = p.prepare_prefill_cow(s.seq, 1, s.p0, s.len);
+                        let cs = p.prepare_prefill_cow(s.seq, 0, s.p0, s.len);
+                        p.seqs[s.seq].n_pos = s.p0 + s.len;
+                        p.seqs[s.seq].swa_min_kpos = s.swa_min_kpos;
+                        (cf, cs)
+                    }
+                };
+                for (src, dst) in cf { self.paged_page_copy(&e, 1, src, dst); }
+                for (src, dst) in cs { self.paged_page_copy(&e, 0, src, dst); }
+                self.paged_write_dirty(&e, s.seq, 0);
+                if alpha != 0.0 || used_step_cow || s.len == 1 {
+                    self.paged_write_dirty(&e, s.seq, 1);
                 }
-            };
-            for (src, dst) in cf { self.paged_page_copy(&e, 1, src, dst); }
-            for (src, dst) in cs { self.paged_page_copy(&e, 0, src, dst); }
-            self.paged_write_dirty(&e, s.seq, 0);
-            if alpha != 0.0 || used_step_cow || s.len == 1 {
-                self.paged_write_dirty(&e, s.seq, 1);
             }
         }
         // KIVI packed page-seal descriptors per kind: `[seq, pid, t0_tmp, valid_off]` per completed page.
+        // Wide verify defers KIVI page sealing to `commit_verify_multi`.
         let mut kivi_seal_desc = [(0u32, 0usize); 2];
         let mut kivi_defer_tails: Vec<(usize, usize, usize)> = Vec::new();
-        if self.any_kivi() {
+        if self.any_kivi() && !is_wide_verify {
             for (si, s) in segs.iter().enumerate() {
                 let first_pg = s.p0 / crate::paged::KV_BLK;
                 let last_pg = (s.p0 + s.len - 1) / crate::paged::KV_BLK;
@@ -1211,17 +1357,40 @@ impl Engine {
         }
         // Build prefill page sets ONLY for prefill segments (`is_pf_seg`); decode tokens use their
         // own decode page-set slots (`decode=true`) + GPU Quest selection inside `layer_b_packed`.
+        // In wide-verify mode with `--sparse-topk`, `len > 1` full-attention spans ALSO use Quest
+        // (`pf_sparse_segs`) + VRAM hot-cache via their per-stream decode page-set slots, querying
+        // with the guaranteed-committed anchor token `s.p0` so rejected drafts never perturb Quest!
+        let mut pf_sparse_segs: Vec<(usize, usize, usize, usize)> = Vec::new(); // (si, t_idx_first, seq, last_pos)
         let mut tile_base = [0usize; 2];
         for (si, s) in segs.iter().enumerate() {
             if !is_pf_seg(s) { continue; }
             for kind in 0..2 {
-                let slot = self.page_set_slot(si, kind, false);
-                let set = self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, slot);
-                let (sel, nk) = set.unwrap_or((0, 0));
-                if nk != 0 {
-                    let n_layers = self.layers.iter().filter(|l| l.swa == (kind == 0)).count();
-                    self.listed_prefills.set(self.listed_prefills.get() + n_layers);
-                }
+                let (sel, nk) = if is_wide_verify && kind == 1 && self.sparse_on() {
+                    let last_pos = s.p0 + s.len - 1;
+                    let total_pages = last_pos / crate::paged::KV_BLK + 1;
+                    let prev_tp0 = self.kivi_tail_pos0_override.replace(Some(s.p0 & !(crate::paged::KV_BLK - 1)));
+                    let can_sp = self.sparse_can_select(s.seq, total_pages);
+                    self.kivi_tail_pos0_override.set(prev_tp0);
+                    if can_sp {
+                        let list_slot = self.page_set_slot(s.seq, 1, true);
+                        let sel_off = (list_slot * self.list_stride()) as u32;
+                        let n_sel = self.sparse_selected_count(s.seq, total_pages);
+                        pf_sparse_segs.push((si, seg_t0[si], s.seq, last_pos));
+                        (sel_off, (n_sel * crate::paged::KV_BLK) as u32)
+                    } else {
+                        let slot = self.page_set_slot(si, kind, false);
+                        self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, slot).unwrap_or((0, 0))
+                    }
+                } else {
+                    let slot = self.page_set_slot(si, kind, false);
+                    let set = self.prefill_page_set(s.seq, kind, s.p0, s.len, s.swa_min_kpos, slot);
+                    let (sel, nk) = set.unwrap_or((0, 0));
+                    if nk != 0 {
+                        let n_layers = self.layers.iter().filter(|l| l.swa == (kind == 0)).count();
+                        self.listed_prefills.set(self.listed_prefills.get() + n_layers);
+                    }
+                    (sel, nk)
+                };
                 for (qi, &qt) in tile_qts.iter().enumerate() {
                     let nt = s.len.div_ceil(qt);
                     for q in 0..nt {
@@ -1259,11 +1428,11 @@ impl Engine {
         let meta_offs = (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc);
 
         let tap_on = self.dspark_enabled();
-        let prev_in_packed = self.in_packed.replace(true);
+        let prev_in_packed = self.in_packed.replace(is_wide_verify || !dec_segs.is_empty());
         self.wstream_begin(total_t);
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
-            cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_segs, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -1277,13 +1446,13 @@ impl Engine {
             for ip in LOOP_START..LOOP_END {
                 if tap_on && pass == 1 && ip == 11 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 1); }
                 if tap_on && pass == 2 && ip == 17 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 2); }
-                cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, meta_offs, &kivi_defer_tails, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_segs, hist_stride_opt, meta_offs, &kivi_defer_tails, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 1, total_t, &bak_slots, &meta_offs); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if cd && pass == cd_pass {
                 if cd_batched {
-                    assert!(b.sk + (total_t * E) as u32 <= b.sv, "cd_batched fout2 overflowed b.sk");
+                    assert!(b.sk + (total_t * E) as u32 <= b.phase_base, "cd_batched fout2 overflowed b.sk..phase_base");
                     for (bi, s) in segs.iter().enumerate() {
                         self.cs_bak_tok(&e, s.seq, bi, 0);
                     }
@@ -1293,7 +1462,7 @@ impl Engine {
                     let early_pinned = [prelude, bank.0, bank.1];
                     self.in_cd_tail.set(true);
                     for ip in LOOP_END..N_PHYS {
-                        early_cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, meta_offs, &kivi_defer_tails, ip, ip, early_cur, &mut early_blocks, None, &mut early_va, &early_pinned);
+                        early_cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_segs, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, early_cur, &mut early_blocks, None, &mut early_va, &early_pinned);
                     }
                     self.in_cd_tail.set(false);
                     let mut st_e: Vec<u32> = early_blocks.iter().map(|&v| b.vec(v)).collect();
@@ -1323,7 +1492,7 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_segs, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
         if tap_on {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
@@ -1333,10 +1502,56 @@ impl Engine {
             self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, total_t, 3);
         }
 
-        // Batched tiled-GEMM LM head + GPU sampling when >= 2 segments want logits (plain or `cd_batched`):
-        // reads `output.weight` ONCE for up to 64 streams via `k_gemm_qx` straight into dead Phase 1
-        // scratch (`b.phase_base`), eliminating 40x serial `k_mv` weight reads!
-        if want_count >= 2 && (!cd || cd_batched) {
+        // Wide speculative verify LM head + GPU argmax over ALL `total_t` tokens (`9..=160`):
+        // runs chunked `k_gemm_qx` + `k_argmax_b1/b2` writing greedy argmaxes to `compact_tok[0..total_t]`,
+        // keeping full logits resident in `self.act` (exposed via `wide_logits_view`) when `wide_need_logits`.
+        if is_wide_verify {
+            let align64 = |n: usize| n.div_ceil(64) * 64;
+            let fout_all_off = b.phase_base;
+            let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st_all.push(b.vec(cur));
+            let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[fout_all_off], &[self.output_norm as i32], E as u32);
+            self.mix_t(&e, C_OMIX, &[j_all], total_t);
+            if cd_batched {
+                let n = (total_t * E) as u32;
+                let ba = BlendF32Args { dst_off: fout_all_off, src_off: b.sk, n, pad: 0, a: 1.0 + alpha, b: -alpha, pad2: [0.0; 2] };
+                self.go(&e, C_LOOPCD, "k_blend_f32", &ba, ((n as usize).div_ceil(256), 1, 1), 256);
+            }
+            let fout_floats = align64(total_t * E);
+            let logits_off = b.phase_base + fout_floats as u32;
+            let vocab_pad = align64(self.ar.vocab_pad as usize);
+            let row_stride = vocab_pad + 512;
+            let amax_rel = vocab_pad as u32;
+            let co = self.compact_tok_off() as u32;
+            let nparts = 128u32;
+            for c0 in (0..total_t).step_by(MAX_BATCH) {
+                let cn = (total_t - c0).min(MAX_BATCH);
+                let chunk_logits_off = logits_off + if wide_need_logits { (c0 * row_stride) as u32 } else { 0 };
+                let mut lm_seg = Self::gseg(&self.output, fout_all_off + (c0 * E) as u32, chunk_logits_off);
+                lm_seg.ldo = row_stride as u32;
+                self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
+                self.apply_qualia_logits(&e, chunk_logits_off, row_stride as u32, cn);
+                let mut am = ArgmaxBatchArgs {
+                    logits_off: chunk_logits_off,
+                    n: self.n_vocab as u32,
+                    part_off: chunk_logits_off + amax_rel,
+                    nparts,
+                    tstride: row_stride as u32,
+                    ntok: cn as u32,
+                    compact_off: u32::MAX,
+                    pad: 0,
+                    out_idx: [0; 64],
+                };
+                for j in 0..cn {
+                    am.out_idx[j] = co + (c0 + j) as u32;
+                }
+                self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, cn, 1), 1024);
+                self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (cn, 1, 1), 32);
+            }
+            if wide_need_logits {
+                self.wide_logits_view.set(Some((logits_off as usize, row_stride, total_t)));
+            }
+        } else if want_count >= 2 && (!cd || cd_batched) {
             let mut want_tok_idxs: Vec<usize> = Vec::with_capacity(want_count);
             let mut want_items: Vec<(usize, usize)> = Vec::with_capacity(want_count);
             let mut want_samps: Vec<BatchSample> = Vec::with_capacity(want_count);
@@ -1594,12 +1809,15 @@ impl Engine {
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layer_b_packed(
         &self,
         e: &Enc,
         t: usize,
         packed_segs: &[PackedSeg],
         dec_segs: &[(usize, usize, usize, usize)],
+        pf_sparse_segs: &[(usize, usize, usize, usize)],
+        hist_stride_opt: Option<usize>,
         meta_offs: (usize, u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [u32; 2], [u32; 2], [(u32, usize); 2]),
         kivi_defer_tails: &[(usize, usize, usize)],
         slot: usize,
@@ -1610,6 +1828,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> usize {
+        let save_hist = if !self.in_cd_tail.get() { hist_stride_opt } else { None };
         let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
@@ -1663,6 +1882,24 @@ impl Engine {
         self.gemm(e, C_QKV, &segs, t);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::AttnGatePre, b.gate, (NH * HD) as u32, t, 0);
 
+        // Wide speculative verify: capture raw K & V conv inputs for exact 48-slot CS rollback.
+        if let Some(hs) = save_hist {
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
+            let kv_ch = (NKV * HD) as u32;
+            let hk = VerifyHistSlabArgs {
+                hist_slot: slot as u32, hist_stride: hs as u32, total_t: tt,
+                src_off: b.k, ch_off: 0, n_ch: kv_ch, pad0: 0, pad1: 0,
+            };
+            self.go(e, C_KVPREP, "k_verify_hist_save_slab", &hk, ((NKV * HD).div_ceil(256), t, 1), 256);
+            let hv = VerifyHistSlabArgs {
+                hist_slot: slot as u32, hist_stride: hs as u32, total_t: tt,
+                src_off: b.v, ch_off: kv_ch, n_ch: kv_ch, pad0: 0, pad1: 0,
+            };
+            self.go(e, C_KVPREP, "k_verify_hist_save_slab", &hv, ((NKV * HD).div_ceil(256), t, 1), 256);
+            e.unbind(8);
+        }
+
         // ---- Packed K/V prep + K/V state update + packed paged attention
         let kind = if l.swa { 0 } else { 1 };
         let (n_pages, slot_i) = self.paged_geometry(l.swa, slot);
@@ -1703,7 +1940,7 @@ impl Engine {
         let pka = PackedKvPrepArgs {
             a: ka, n_pages, slot: slot_i, pt_wrap, cs_stride: CS_SEQ as u32,
             pt_base, pt_stride, tok_seg_off, seg_seq_off, seg_t0_off, seg_p0_off,
-            pad0: if use_kivi && reader { 1 } else { 0 }, pad1: 0,
+            pad0: (if use_kivi && reader { 1 } else { 0 }) | (if use_kivi && hist_stride_opt.is_some() { 2 } else { 0 }), pad1: 0,
         };
         if use_kivi {
             let kivi_bits = self.kivi_bits(l.swa);
@@ -1748,19 +1985,69 @@ impl Engine {
             k2: if use_kivi && reader { lk } else { 0 }, v2: if use_kivi && reader { lv } else { 0 },
             cap2: if use_kivi && reader { tt } else { 0 }, p0_2: 0,
         };
-        let use_qt16 = t > 16 && (!l.swa || !any_swa_wrap);
+        let use_qt16 = hist_stride_opt.is_none() && t > 16 && (!l.swa || !any_swa_wrap);
         let qi = if use_qt16 { 0usize } else { 1usize };
         let (q_off, klo_off, nq_grid) = if use_qt16 {
             (qtiles_off, qtile_klo_off, n_qtiles)
         } else {
             (qtiles8_off, qtile8_klo_off, n_qtiles8)
         };
+        // In wide-verify mode with `--sparse-topk`, run batched Quest page selection + VRAM hot-cache
+        // sync for all `len > 1` full-attention verify spans before launching `k_attn_b_*_packed`!
+        let mut pf_hot_desc = (0u32, 0u32);
+        if nq_grid > 0 && !l.swa && !reader && !pf_sparse_segs.is_empty() {
+            let list_stride = self.list_stride();
+            let mut pf_reqs: Vec<QuestSelectReq> = Vec::with_capacity(pf_sparse_segs.len());
+            let mut pf_hot: Vec<HotReq> = Vec::with_capacity(pf_sparse_segs.len());
+            for &(si, t_idx_first, seq, last_pos) in pf_sparse_segs {
+                let first_pos = packed_segs[si].p0;
+                let total_pages = last_pos / crate::paged::KV_BLK + 1;
+                let tau = 1.0 + self.log_alpha * (((first_pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+                let list_slot = self.page_set_slot(seq, 1, true);
+                pf_reqs.push(QuestSelectReq {
+                    seq,
+                    list_slot,
+                    total_pages,
+                    q_off: b.q + (t_idx_first * NH * HD) as u32,
+                    tau,
+                    parity: first_pos & 1,
+                    emit_pf: true,
+                });
+            }
+            let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &pf_reqs);
+            for (&(si, _, seq, _), (sel_off, n_sel)) in pf_sparse_segs.iter().zip(sel_res) {
+                pf_hot.push(HotReq {
+                    seq,
+                    sel_off,
+                    n_sel,
+                    sealed_lim: packed_segs[si].p0 / crate::paged::KV_BLK,
+                    pf_off: (self.pf_list_slot(seq) * list_stride) as u32,
+                    par: 0,
+                });
+            }
+            {
+                let pg = self.paged.borrow();
+                let p = pg.as_ref().expect("packed prefill without a pool");
+                e.buf(&p.full.buf, 0, 3);
+                e.buf(&p.tables[0], 0, 8);
+            }
+            {
+                let pm = self.packed_meta.borrow();
+                e.buf(pm[meta_slot].as_ref().unwrap(), 0, 9);
+            }
+            e.unbind(10);
+            e.unbind(11);
+            if !pf_hot.is_empty() {
+                self.hot_cache_sync_and_prefetch(slot_i as usize, &pf_hot);
+                pf_hot_desc = self.hot_cache_desc_ptr();
+            }
+        }
         // the tile's page set (list offset and key count per tile) lives in META after the tile tables
         let set = if l.swa { 0 } else { 4 };
         let set = &set_offs[set + if use_qt16 { 0 } else { 2 }..set + if use_qt16 { 0 } else { 2 } + 2];
         let pba = PackedBAttnArgs {
             a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off,
-            sel_off0: set[0], nkeys0: set[1], pad: [0; 3],
+            sel_off0: set[0], nkeys0: set[1], pad: [pf_hot_desc.0, pf_hot_desc.1, 0],
         };
         if let Some(ps) = self.page_sets.as_ref() { e.buf(ps, 0, 7); }
         let atg = if use_qt16 { 256usize } else { 128usize };
@@ -1818,7 +2105,7 @@ impl Engine {
                     nsplit: nkeys.div_ceil(kps) as u32,
                     sp0: 0,
                     tau,
-                    par: (1u32 << 16) | (if self.in_cd_tail.get() { 1u32 << 17 } else { 0 }) | (((seq as u32) + 1) << 8),
+                    par: (1u32 << 16) | (if self.in_cd_tail.get() || hist_stride_opt.is_some() { 1u32 << 17 } else { 0 }) | (((seq as u32) + 1) << 8),
                     sel_off: 0,
                     slice: t_idx as u32,
                 };
@@ -1945,6 +2232,16 @@ impl Engine {
 
         // ---- output projection + packed post-conv (+ residual) + packed state update
         self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        if let Some(hs) = save_hist {
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
+            let hwo = VerifyHistSlabArgs {
+                hist_slot: slot as u32, hist_stride: hs as u32, total_t: tt,
+                src_off: b.wo_y, ch_off: (2 * NKV * HD) as u32, n_ch: es, pad0: 0, pad1: 0,
+            };
+            self.go(e, C_WOPOST, "k_verify_hist_save_slab", &hwo, (E.div_ceil(256), t, 1), 256);
+            e.unbind(8);
+        }
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
@@ -2057,6 +2354,16 @@ impl Engine {
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+        if let Some(hs) = save_hist {
+            let sp = self.spec.borrow();
+            e.buf(&sp.as_ref().unwrap().hist, 0, 8);
+            let hffn = VerifyHistSlabArgs {
+                hist_slot: slot as u32, hist_stride: hs as u32, total_t: tt,
+                src_off: b.ffn_y, ch_off: (2 * NKV * HD + E) as u32, n_ch: es, pad0: 0, pad1: 0,
+            };
+            self.go(e, C_FFNPOST, "k_verify_hist_save_slab", &hffn, (E.div_ceil(256), t, 1), 256);
+            e.unbind(8);
+        }
 
         // ---- FFN packed post-conv + residual + packed state update
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);

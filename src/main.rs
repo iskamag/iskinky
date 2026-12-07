@@ -397,7 +397,8 @@ fn set_loop_cd(eng: &Engine, o: &Opts) {
 
 fn dspark_reserve_bytes(o: &Opts, streams: usize) -> usize {
     if !o.dspark_path.is_empty() {
-        inkling::dspark::dspark_vram_reserve(o.ctx, streams)
+        let kv_host = engine::KV_HOST.load(std::sync::atomic::Ordering::Relaxed);
+        inkling::dspark::dspark_vram_reserve_ex(o.ctx, streams, kv_host)
     } else {
         0
     }

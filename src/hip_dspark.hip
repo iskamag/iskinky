@@ -893,6 +893,131 @@ extern "C" __global__ void k_dspark_markov_logits(void * __b0, void * __b1, void
     }
 }
 
+#define DS_MK_MAX_B 16u
+
+struct DsMarkovBatchArgs {
+    uint n_vocab, n_items;
+    float softcap;
+    uint nparts;
+    uint mk_off[DS_MK_MAX_B];
+    uint base_off[DS_MK_MAX_B];
+    uint out_idx[DS_MK_MAX_B];
+};
+
+// Batched rank-256 Markov logits + online argmax/Z across up to `DS_MK_MAX_B` (16) streams in ONE
+// pass over `markov_w2` (52 MiB int8 -> up to 16x bandwidth savings at B=16..40!).
+// Grid = (nparts, 1, 1), block = 256 (8 waves/WG).
+// Slots: 0 = markov_w2_i8, 1 = markov_w2_b, 2 = markov_buf ([B][256] f32), 3 = base_logits,
+//        4 = DsMarkovBatchArgs, 5 = pv ([B][nparts]), 6 = pi ([B][nparts]), 7 = pz ([B][nparts]).
+extern "C" __global__ void k_dspark_markov_logits_b(void * __b0, void * __b1, void * __b2,
+                                                    void * __b3, void * __b4, void * __b5,
+                                                    void * __b6, void * __b7) {
+    const uchar * W2 = (const uchar *) __b0;
+    const float * b2 = (const float *) __b1;
+    const float * mk_all = (const float *) __b2;
+    const float * base = (const float *) __b3;
+    const DsMarkovBatchArgs & a = *(const DsMarkovBatchArgs *) __b4;
+    float * pv_all = (float *) __b5;
+    uint * pi_all = (uint *) __b6;
+    float * pz_all = (float *) __b7;
+
+    const uint nb = min(a.n_items, DS_MK_MAX_B);
+    if (nb == 0u) return;
+    const uint tid = threadIdx.x;
+    const uint wave = tid >> 5;
+    const uint lane = tid & 31u;
+
+    __shared__ signed char mq[DS_MK_MAX_B][DS_RANK];
+    __shared__ float msc[DS_MK_MAX_B];
+    __shared__ float red[8];
+
+    for (uint b = 0u; b < nb; b++) {
+        const float mv = mk_all[a.mk_off[b] + tid];
+        const float wm = simd_max(fabsf(mv));
+        if (lane == 0u) red[wave] = wm;
+        threadgroup_barrier(0);
+        float mmax = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) mmax = fmaxf(mmax, red[w]);
+        const float sc = (mmax > 0.0f) ? (mmax / 127.0f) : 0.0f;
+        const float inv = (mmax > 0.0f) ? (127.0f / mmax) : 0.0f;
+        mq[b][tid] = (signed char) min(max(__float2int_rn(mv * inv), -127), 127);
+        if (tid == 0u) msc[b] = sc;
+        threadgroup_barrier(0);
+    }
+
+    int m0[DS_MK_MAX_B], m1[DS_MK_MAX_B];
+    float bv[DS_MK_MAX_B], bz[DS_MK_MAX_B];
+    uint bi[DS_MK_MAX_B];
+    for (uint b = 0u; b < nb; b++) {
+        m0[b] = *(const int *) (mq[b] + lane * 8u);
+        m1[b] = *(const int *) (mq[b] + lane * 8u + 4u);
+        bv[b] = -1e38f;
+        bi[b] = 0u;
+        bz[b] = 0.0f;
+    }
+
+    const uint stride = gridDim.x * 8u;
+    for (uint row = blockIdx.x * 8u + wave; row < a.n_vocab; row += stride) {
+        const uchar * wr = W2 + (ulong) row * DS_W2_ROW_BYTES;
+        const float wsc = *(const float *) (wr + DS_RANK);
+        const int * w4 = (const int *) (wr + lane * 8u);
+        const int w0 = w4[0], w1 = w4[1];
+        const float bias_r = (lane == 0u) ? b2[row] : 0.0f;
+        for (uint b = 0u; b < nb; b++) {
+            int isum = __builtin_amdgcn_sdot4(w0, m0[b], 0, false);
+            isum = __builtin_amdgcn_sdot4(w1, m1[b], isum, false);
+            const float acc = simd_sum((float) isum) * (wsc * msc[b]);
+            if (lane == 0u) {
+                float v = base[(ulong) a.base_off[b] + row] + acc + bias_r;
+                if (a.softcap > 0.0f) v = a.softcap * tanhf(v / a.softcap);
+                if (v > bv[b] || (v == bv[b] && row < bi[b])) {
+                    bz[b] = (v - bv[b] < 12.0f) ? (bz[b] * __expf(bv[b] - v) + 1.0f) : 1.0f;
+                    bv[b] = v;
+                    bi[b] = row;
+                } else if (bv[b] - v < 12.0f) {
+                    bz[b] += __expf(v - bv[b]);
+                }
+            }
+        }
+    }
+
+    __shared__ float sv[8];
+    __shared__ uint si[8];
+    __shared__ float sz[8];
+    for (uint b = 0u; b < nb; b++) {
+        if (lane == 0u) {
+            sv[wave] = bv[b];
+            si[wave] = bi[b];
+            sz[wave] = bz[b];
+        }
+        threadgroup_barrier(0);
+        if (tid == 0u) {
+            float tv = sv[0];
+            uint ti = si[0];
+            float tz = sz[0];
+            for (int w = 1; w < 8; w++) {
+                const float ov = sv[w];
+                const uint oi = si[w];
+                const float oz = sz[w];
+                const float mx = fmaxf(tv, ov);
+                const float z = ((mx - tv < 12.0f) ? (tz * __expf(tv - mx)) : 0.0f)
+                              + ((mx - ov < 12.0f) ? (oz * __expf(ov - mx)) : 0.0f);
+                if (ov > tv || (ov == tv && oi < ti)) {
+                    tv = ov;
+                    ti = oi;
+                }
+                tz = z;
+            }
+            const ulong off = (ulong) a.out_idx[b] * a.nparts + blockIdx.x;
+            pv_all[off] = tv;
+            pi_all[off] = ti;
+            pz_all[off] = tz;
+        }
+        threadgroup_barrier(0);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // 12. Fast 2-stage GPU argmax + online-softmax top-1 probability over [n_vocab] f32 logits
 //     (lowest index wins ties; skips expf when bv - v >= 12.0f -> <1 us overhead)

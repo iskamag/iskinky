@@ -986,7 +986,7 @@ impl Engine {
 
     /// Read `n` emitted tokens from the compact trailing slice of `toks` in one small D2H transfer.
     pub fn read_compact_tokens(&self, n: usize) -> Vec<u32> {
-        assert!(n <= MAX_BATCH.max(self.streams));
+        assert!(n <= crate::specdec::SPEC_MAX_VERIFY_WIDE.max(MAX_BATCH).max(self.streams));
         let off = self.compact_tok_off();
         let raw = self.toks.read_range::<i32>(off * 4, n);
         raw.into_iter().map(|v| v as u32).collect()
@@ -1985,6 +1985,27 @@ impl Engine {
                 true
             }
         })
+    }
+
+    /// Exact number of logical pages that `sparse_select_batch_gpu` will emit for `(seq, total_pages)`.
+    pub(super) fn sparse_selected_count(&self, seq: usize, total_pages: usize) -> usize {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("sparse_selected_count without SparseState");
+        let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
+        if !st.key_by_pid {
+            let n_sinks = c0.min(total_pages);
+            let n_cand = c1.min(total_pages).saturating_sub(n_sinks);
+            let n_recent = total_pages.saturating_sub(c1.min(total_pages));
+            return n_sinks + st.cfg.top_k.min(n_cand) + n_recent;
+        }
+        let pg = self.paged.borrow();
+        let p = pg.as_ref().expect("sparse_selected_count without paged pool");
+        let entries = &p.seqs[seq].full.entries;
+        let lim = total_pages.min(entries.len());
+        let n_sinks = (0..c0.min(lim)).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        let n_cand = (c0..c1.min(lim)).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        let n_recent = (c1..lim).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        n_sinks + st.cfg.top_k.min(n_cand) + n_recent
     }
 
     /// Collect dense, hole-free `(sinks, cands, recent)` mapped logical pages and parallel

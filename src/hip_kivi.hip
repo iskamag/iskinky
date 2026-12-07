@@ -683,6 +683,16 @@ extern "C" __global__ void k_packed_kvprep_kivi_b(
     TMP[tmp_stride + (ulong) t * (NKV * HD) + (ulong) g * HD + tid] = h16(v);
 
     // Populate segment's tail_buf for its final page (partial tail or --loop-cd); defer if mid-page start crosses pages.
+    // In wide speculative verify mode (`(pa.pad0 & 2u) != 0u`, `slen <= 8`), write EVERY token directly into
+    // `tail_buf[seq][slot][pos - (sp0 & ~31u)]` (< 40 rows) so rejected tokens never seal a page before commit!
+    if ((pa.pad0 & 2u) != 0u) {
+        const uint trow = pos - (sp0 & ~31u);
+        const uint ck = kivi_kv8_code(max(max(red[0][5], red[1][5]), max(red[2][5], red[3][5])) * kf);
+        const uint cv = kivi_kv8_code(max(max(red[0][6], red[1][6]), max(red[2][6], red[3][6])) * vf);
+        kivi_tail_row_ptr(KV, pk.n_slots, pa.n_pages, pk.kivi_bits, seq, pa.slot, 0u, g, trow)[tid] = (signed char) (int) kivi_kv8_quant(k, kivi_kv8_scale(ck), ck, tid);
+        kivi_tail_row_ptr(KV, pk.n_slots, pa.n_pages, pk.kivi_bits, seq, pa.slot, 1u, g, trow)[tid] = (signed char) (int) kivi_kv8_quant(v, kivi_kv8_scale(cv), cv, tid);
+        return;
+    }
     const uint first_pg = sp0 / KV_PAGE;
     const uint last_pg = (sp0 + slen - 1u) / KV_PAGE;
     const bool defer_tail = ((sp0 & 31u) != 0u) && (last_pg > first_pg);
@@ -842,8 +852,11 @@ template <> struct Rows<ROWS_KIVI> {
             return;
         }
         const uint pid = pb->pt[pg_index(page, pb->wrap)];
-        const uchar * kh = kivi_half_cptr(KVB, pb->n_pages, pid, pb->slot, 0u, g, pb->kivi_bits);
-        const uchar * vh = kivi_half_cptr(KVB, pb->n_pages, pid, pb->slot, 1u, g, pb->kivi_bits);
+        const uchar * rbuf;
+        uint rnp, rpid;
+        hot_resolve((ulong) pb->hot_desc, pb->slot, pid, KVB, pb->n_pages, rbuf, rnp, rpid);
+        const uchar * kh = kivi_half_cptr(rbuf, rnp, rpid, pb->slot, 0u, g, pb->kivi_bits);
+        const uchar * vh = kivi_half_cptr(rbuf, rnp, rpid, pb->slot, 1u, g, pb->kivi_bits);
         u.k = kivi_fetch_unit8_half(kh, kivi_half_is_4b(0u, pb->kivi_bits), off, du);
         u.v = kivi_fetch_unit8_half(vh, kivi_half_is_4b(1u, pb->kivi_bits), off, du);
     }
@@ -906,6 +919,7 @@ __device__ __forceinline__ void k_attn_b_kivi_packed_launch(void * __b1, void * 
     pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0u;
     pb.n_slots = pk.n_slots; pb.seq = seq; pb.tail_pos0 = META[pk.tail_pos0_off + blockIdx.x]; pb.kivi_bits = pk.kivi_bits;
+    pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     AttnBArgs al = pa.a;
     if (al.cap2 != 0u) {
         const uint st0 = META[pk.pad0 + blockIdx.x * 2u + 0u];

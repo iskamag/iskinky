@@ -169,7 +169,29 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
 
 struct SpecCsRestoreArgs {
     uint cs_base, acc, n_total, slice0;
+    uint hist_stride, pad0, pad1, pad2;
 };
+
+struct VerifyHistSlabArgs {
+    uint hist_slot, hist_stride, total_t, src_off;
+    uint ch_off, n_ch, pad0, pad1;
+};
+
+// Save one contiguous `[total_t, n_ch]` conv-input slab (K, V, WO, or FFN) from BArena `A[src_off]`
+// into `HIST[hist_slot][0..total_t][ch_off..ch_off+n_ch]` for exact wide-verify CS rollback.
+// Grid = ((n_ch + 255) / 256, total_t, 1), block = 256. Slot 2 = A, 5 = VerifyHistSlabArgs, 8 = HIST.
+extern "C" __global__ void k_verify_hist_save_slab(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                                   void * __b6, void * __b7, void * __b8) {
+    const float * A = (const float *) __b2;
+    const VerifyHistSlabArgs & a = *(const VerifyHistSlabArgs *) __b5;
+    float * HIST = (float *) __b8;
+    const uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint t = blockIdx.y;
+    if (c < a.n_ch && t < a.total_t) {
+        const ulong dst = ((ulong) a.hist_slot * a.hist_stride + t) * SPEC_NCH + a.ch_off + c;
+        HIST[dst] = A[(ulong) a.src_off + (ulong) t * a.n_ch + c];
+    }
+}
 
 struct CopyF32Args {
     uint src_off, dst_off, n, pad;
@@ -497,10 +519,11 @@ extern "C" __global__ void k_spec_cs_restore(void * __b0, void * __b1, void * __
     float h0 = PRE[idx * 3 + 0];
     float h1 = PRE[idx * 3 + 1];
     float h2 = PRE[idx * 3 + 2];
+    const uint hs = a.hist_stride ? a.hist_stride : SPEC_MAX_T;
     for (uint b = 0; b < a.acc; b++) {
         h0 = h1;
         h1 = h2;
-        h2 = HIST[((ulong) slot * SPEC_MAX_T + (a.slice0 + b)) * SPEC_NCH + ch];
+        h2 = HIST[((ulong) slot * hs + (a.slice0 + b)) * SPEC_NCH + ch];
     }
     float * dst = CS + a.cs_base + idx * 3;
     dst[0] = h0;

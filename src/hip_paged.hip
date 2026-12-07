@@ -753,8 +753,11 @@ struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint
 // the tile's paged row (declared in src/hip_attn.hip): logical page and offset -> pool row
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which) {
     const uint pid = pb.pt[pg_index(page, pb.wrap)];
-    const ulong base = (((ulong) pb.slot * pb.n_pages + pid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
-    return KV + base;
+    const uchar * rbuf;
+    uint rnp, rpid;
+    hot_resolve((ulong) pb.hot_desc, pb.slot, pid, (const uchar *) KV, pb.n_pages, rbuf, rnp, rpid);
+    const ulong base = (((ulong) pb.slot * rnp + rpid) * 2 * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
+    return ((const kv_t *) rbuf) + base;
 }
 
 // Prefill K/V prep for a full-attention slot: a copy of the generated k_kvprep_b_impl (same conv,
