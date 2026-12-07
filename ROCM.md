@@ -59,14 +59,14 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 capabilities, and `modalities.input: ["text", "image"]` when `--mmproj` is loaded), `OPTIONS` CORS preflight, `POST /generate`, `POST /v1/completions`, OpenAI `POST /v1/chat/completions`
 (Inkling-2-Mini's GGUF chat/tool/vision template, `image_url`/`input_image` multimodal inputs, `tools`/`tool_calls`, `reasoning_content`, `reasoning_effort` / `reasoning` /
 `thinking` / `enable_thinking` controls with hard thinking-token budget enforcement, `stop`, `n`, `chat.completion.chunk`
-SSE), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=8`
-plain batched decode (`MVB_MAX_NT=8`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`,
-`INK_VSPLITS` override), and ROI-gated multi-stream Priority DualSAM + DSpark speculation.
+SSE), pure-CPU tokenizer helpers (`POST /v1/tokenize`, `POST /v1/detokenize`), and `.ikv` cartridge endpoints (`POST /v1/ikv/mount`, `POST /v1/ikv/pack`). `PagedBatchEngine` supports `B=1..=64`
+(`MAX_BATCH=64`): narrow batched decode (`B < 16`) on compact `BatchDec` GEMVs (`MVB_MAX_NT=8` chunks), unified tiled-GEMM gigadecode (`B >= 16`, `INK_GEMM_DECODE_MIN` / `INK_NO_GEMM_DECODE`) via `encode_prefill_packed_ex` (`k_gemm_qx`, `k_gemm_f16_sm8/16`, `k_moe_gemm_q9/q10`, `k_moe_down_q`, batched `cd_batched`), Sarathi unified mixed prefill + decode (`step_unified`, `INK_NO_UNIFIED_STEP`), async SDMA outer-layer MoE weight streaming (`src/wstream.rs`, `Gpu::w_stream`, `--weight-stream-layers`, stem-first spaced `tier::OUTER_SPILL_ORDER`), `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail verification (`verify_splits=16`, `INK_VSPLITS` override) for `B <= 4`, and wide tiled-GEMM multi-stream DualSAM + DSpark speculation (`SPEC_MAX_VERIFY_WIDE=160`, `k_verify_hist_save_slab`, `k_dspark_markov_logits_b`, Host-RAM DSpark Layer-1 Full KV under `--kv-host`) for `B=5..=64`.
 The KV-native endpoint `POST /v1/kv/serve` takes `write`/`pad`/`map` plan steps (with optional `eos`,
 `stop_tokens`, `publish_output`, and `publish_seam`) and returns token IDs, `finish_reason`, action metrics, and
 optional `span_id`; `POST /v1/kv/publish` and `/context/publish` publish spans (optional `"seam": true|false`), and `POST /v1/kv/forget` unmaps pages from an active request. `/context/demote`
 moves an unmounted span to `"host"` (default) or `"disk"` (`.ikv` v2 spill) under the same id;
 `GET /kv/{id}` reports its tier, bytes, seam/logits availability, leases, and refcount.
+`tools/swarmevolve_bench.py` drives strictly token-space KV-native multi-generation coding swarms over these endpoints (zero latent reasoning, zero privileged prefixes; arbitrary-offset NoPE `Step::Map` elite KV crossover + `/context/release` cleanup).
 See [docs/shared-kv.md](docs/shared-kv.md).
 `ChunkCache` combines GPU
 refcounted prefixes, three-tier GPU↔Host-RAM↔Disk spilling & in-place auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`, `INK_KV_SPILL_DIR`),
@@ -101,7 +101,7 @@ Host-RAM `inkling2v` ViT vision encoder using multi-threaded AVX2+F16C, zero VRA
 stalls, supporting PNG/JPEG/BMP/GIF via data URLs, files, or HTTP URLs), `--spec-lookup`
 (lossless n-gram lookup speculative decode in single-stream and `B=1` serving), `--cpu-offload` (dynamic
 CPU↔GPU decode demotion during long prefills + auto-promotion back to GPU in `batch-paged`/`serve-paged`),
-`--host-cache-mib` (Host-RAM KV spill cache, default `6144` MiB), and `--kv-disk` (paged/dense NVMe spill).
+`--host-cache-mib` (Host-RAM KV spill cache, default `6144` MiB), `--weight-stream-layers <N>` (minimum outer MoE layers pinned to Host RAM for async SDMA `w_stream` staging), and `--kv-disk` (paged/dense NVMe spill).
 
 Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefill chunk, default
 256), `INK_VRAM_RESERVE` (bytes kept free, default 1 GiB; 512 MiB is plenty on the dev card), `INK_STRICT_PARITY` (bit-exact reference arithmetic

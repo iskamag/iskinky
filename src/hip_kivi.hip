@@ -845,10 +845,15 @@ template <> struct Rows<ROWS_KIVI> {
         }
         if (pos >= pb->tail_pos0) {
             const uint trow = pos - pb->tail_pos0;
-            const signed char * kr = kivi_tail_row_cptr(KVB, pb->n_slots, pb->n_pages, pb->kivi_bits, pb->seq, pb->slot, 0u, g, trow);
-            const signed char * vr = kivi_tail_row_cptr(KVB, pb->n_slots, pb->n_pages, pb->kivi_bits, pb->seq, pb->slot, 1u, g, trow);
-            u.k = kivi_fetch_unit8_kv8(kr, du);
-            u.v = kivi_fetch_unit8_kv8(vr, du);
+            if (trow < KIVI_TAIL_ROWS) {
+                const signed char * kr = kivi_tail_row_cptr(KVB, pb->n_slots, pb->n_pages, pb->kivi_bits, pb->seq, pb->slot, 0u, g, trow);
+                const signed char * vr = kivi_tail_row_cptr(KVB, pb->n_slots, pb->n_pages, pb->kivi_bits, pb->seq, pb->slot, 1u, g, trow);
+                u.k = kivi_fetch_unit8_kv8(kr, du);
+                u.v = kivi_fetch_unit8_kv8(vr, du);
+            } else {
+                u.k = {};
+                u.v = {};
+            }
             return;
         }
         const uint pid = pb->pt[pg_index(page, pb->wrap)];

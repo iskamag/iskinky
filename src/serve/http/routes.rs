@@ -37,6 +37,8 @@ pub(super) enum Post {
     KvServe,
     KvPublish,
     KvForget,
+    Tokenize,
+    Detokenize,
     IkvMount,
     IkvPack,
     ContextPublish,
@@ -68,6 +70,8 @@ impl Route {
             "/v1/kv/serve" => Post::KvServe,
             "/v1/kv/publish" => Post::KvPublish,
             "/v1/kv/forget" => Post::KvForget,
+            "/v1/tokenize" | "/tokenize" => Post::Tokenize,
+            "/v1/detokenize" | "/detokenize" => Post::Detokenize,
             "/v1/ikv/mount" => Post::IkvMount,
             "/v1/ikv/pack" => Post::IkvPack,
             "/context/publish" => Post::ContextPublish,
@@ -189,6 +193,8 @@ pub(super) fn post(
         Post::KvServe => kv_serve(stream, shared, cfg, seed_bump, json),
         Post::KvPublish | Post::ContextPublish => publish(stream, shared, tk, cfg, matches!(route, Post::KvPublish), json),
         Post::KvForget => kv_forget(stream, shared, json),
+        Post::Tokenize => tokenize_req(stream, tk, json),
+        Post::Detokenize => detokenize_req(stream, tk, json),
         Post::IkvMount => ikv_mount(stream, shared, json),
         Post::IkvPack => ikv_pack(stream, shared, json),
         Post::ContextRelease => {
@@ -358,6 +364,38 @@ fn kv_forget(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
         Err(e) => return bad(stream, &e),
     };
     command_to(stream, shared, move |g, tx| g.kv_cmds.push_back(KvCmd::Forget { id, at, remove, tx }));
+}
+
+fn tokenize_req(stream: &mut TcpStream, tk: &Arc<Tokenizer>, json: &JVal) {
+    let Some(text) = json.get("text").and_then(|v| v.as_str()) else {
+        return bad(stream, "missing text");
+    };
+    let special = json.get("special").and_then(|v| v.as_bool()).unwrap_or(true);
+    let toks = tk.encode(text, special);
+    let ids = toks.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+    let body = format!("{{\"tokens\":[{ids}],\"count\":{},\"eos\":{}}}\n", toks.len(), tk.eos);
+    write_http_response(stream, "200 OK", "application/json", &body);
+}
+
+fn detokenize_req(stream: &mut TcpStream, tk: &Arc<Tokenizer>, json: &JVal) {
+    let Some(arr) = json.get("tokens") else {
+        return bad(stream, "missing tokens");
+    };
+    let toks = match parse_tokens(arr, "tokens") {
+        Ok(t) => t,
+        Err(e) => return bad(stream, &e),
+    };
+    let vlen = tk.vocab_len();
+    let mut raw = Vec::with_capacity(toks.len() * 4);
+    for &id in &toks {
+        if (id as usize) >= vlen {
+            return bad(stream, &format!("token id {id} exceeds vocab size {vlen}"));
+        }
+        raw.extend_from_slice(&tk.decode_bytes(id));
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let body = format!("{{\"text\":{}}}\n", json_escape(&text));
+    write_http_response(stream, "200 OK", "application/json", &body);
 }
 
 fn ikv_mount(stream: &mut TcpStream, shared: &Shared, json: &JVal) {

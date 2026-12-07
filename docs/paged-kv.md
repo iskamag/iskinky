@@ -1,9 +1,11 @@
 # Paged KV foundation -- design
 
-Status: Phase 0 + 1 + 2 + 3a + 3a' merged as opt-in `INK_PAGED_KV=1` (paged prefill and decode),
-with fp16, `--kv8`, hybrid `--kv4` (WHT-KV4 full-attention + KV8 SWA), `--kv4-all`, Polarity-Flipped
-LS-KIVI-64 (`--kivi64`, `--swa-kivi64`), and LS-KIVI-72 (`--kivi72`, `--swa-kivi72`) pages, Quest
-`--sparse-topk` paged sparse attention (with cold-page disk skipping), and `--kv-disk`. The dense sliding-window
+Status: Phase 0 + 1 + 2 + 3a + 3a' + `--kv-host` VRAM hot-page cache merged as opt-in `INK_PAGED_KV=1`
+(paged prefill, gigadecode, and wide speculative verification), with fp16, `--kv8`, hybrid `--kv4`
+(WHT-KV4 full-attention + KV8 SWA), `--kv4-all`, Polarity-Flipped LS-KIVI-64 (`--kivi64`, `--swa-kivi64`),
+and LS-KIVI-72 (`--kivi72`, `--swa-kivi72`) pages, Quest `--sparse-topk` paged sparse attention (with
+in-place KIVI FP8-header scoring, `--kv-host` zero-sync GPU VRAM hot-page cache `k_hot_cache_plan`/`fill`/`inval`
++ `hot_resolve` across decode/packed prefill/wide verify, and cold-page disk skipping), and `--kv-disk`. The dense sliding-window
 prefill ring is gone. The readers that take a page set (the prefill tile and the single decode) are in
 [docs/shared-kv.md](shared-kv.md) §4.1.
 This is the first parallelism prerequisite: multi-stream serving, shared-KV swarms, SCR suffix reuse
