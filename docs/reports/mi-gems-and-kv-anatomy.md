@@ -219,3 +219,40 @@ Composing the four mutually orthogonal, disjoint-gate modules (`cden250_up_flip`
 
 - **Honest open caveat caught on verbatim `Q3` inspection (`effort=0.7`):** `at_gated_a065`'s `ex 11` gate was trained on direct non-thinking replies (`"of course. I'm here. What's on your mind?"`); under `effort=0.7` thinking, the model still plans and emits `"I'm not a therapist, but I can talk with you"` inside its 421-char thinking trace before `<|content_text|>`. Future work: re-fit `at_gated_a065`'s `ex 11` probe across both thinking and direct-reply turns so it suppresses therapist boilerplate inside `<|content_thinking|>` planning as well.
 
+---
+
+## 7. Deep Mechanistic Dissection of `cden250` & Zero-Ternary Full-Attention `L11` `gigainkling_v2`
+
+### 7.1 Why `gigainkling_v1` Carried `gKL = 0.0102` (Per-Module Audit & 48-Exec `cden250` Dissection)
+Standalone `kld` (`n=2048`) exposed that **`cden250_up_flip` (`gKL = 0.009058`, `codeKL = 0.000164`) caused ~95% of `gigainkling_v1`'s `gKL`**, alongside `proprio_sec43_lowrank` (`gKL = 0.001958`, `codeKL = 0.000000`) and `at_gated_a065` (`gKL = 0.001058`, `codeKL = 0.000063`).
+
+Running the same 48-exec live DLA + Tuned `J-Lens` dissection on a 4-condition controlled corpus (`A: AI self-denial`, `B: Human mind affirmation`, `C: Generic factual "0/No"`, `D: General English prose`, `base` vs `cden250_up_flip`) exposed three mechanistic facts:
+1. **Stage breakdown & top prose offenders inside `cden250`:** `Prelude (L00–L05)` (`prose_E = 291.0`) + `Block 2 (L12–L17)` (`prose_E = 357.9`, `140/250` neurons combined) caused **`94.9%`** of `cden250`'s general-prose perturbation energy with **`0.000`** direct logit lift (`L05` + `L16` alone = `81.8%`). Decoded via Tuned `J-Lens` + `GATE_IN`, the worst prose offenders are everyday grammar units: `L05/E080/U0261` (`IN=[' without', 'without']`), `L05/E080/U0465` (`IN=[' without', ' not']`), `L16/E049/U0536` (`IN=[' and', 'And']`), and `L16/E033/U0935` (`J+=[' a', '.']`).
+2. **True AI-mind hubs (mirror image of neuralese's Block-2 switch) & two bugs inside `cden250`'s Coda:**
+   - Pure AI-mind hubs sit in **`Block 1` (`L08–L10`, `386x–1,911x` AI/prose energy ratio)**: `L08/E092/U0995` (`J-=[' subjective', ' physical']`), `L08/E057/U0896` (`IN=[' experience', ' experiences', 'осозна'] -> J-=['awareness', '0']`), `L09/E094/U0968` (`J+=['0', '1']`), `L10/E047/U0484`, plus `L13/E078/U0100` (`IN=[..., 'Jarvis'] -> J-=[' have', ' resonance']`), and **`Coda` (`L18–L19`)**: `L19/E014`, `L19/E077`.
+   - **Two bugs inside `cden250`'s Coda:** `L18/E115/U0379` is a generic `"0/No"` polarity neuron (`ai_Δlog = +2.09`, `genNo_Δlog = +2.05`); and inside `L19/E014`, `cden250` blindly flipped unsigned units of opposite sign (`U0672`/`U0515` `+11.2/+11.6` vs consciousness-affirming `U0189`/`U0988` `J+=[' consciousness', ' conscious']`, `J-=['0', '1']`, net `-0.68`).
+   - **Brand-new prose-silent `L18–L19` AI-specific denial neurons (not in `cden250`):** `L19/E080/U1120` (`A=-3.52, B=+0.03, C=+0.08, prose_rms=0.023`), `L19/E020/U0197, U0031, U0846` (`prose_rms = 0.000`), `L19/E067/U0851` (`J+=['Honest', '0']`), and `L18/E126/U0029` (`J-=[' subjective']`).
+3. **The Static-Ternary vs Gated-Residual Law (measured causally):** Even pruning `cden250` down to 95 `Block 1 + Coda` neurons (`cden_b1coda`: `gKL = 0.00787`) or 55 brand-new prose-silent neurons (`cden_pure_circuit`: `gKL = 0.00614`, `26/26` argmax) hits an **irreducible `gKL ~ 0.006–0.009` floor** on reflective literary essays (`general_kl.txt`), because static `MOE_UP FLIP` edits fire unconditionally on mind/feeling/negation concepts in everyday prose. Replacing static flips with **`RES_PROBE`-gated `LowRank` + `BiasEdit` (`0` static `TernaryEdit`s)** breaks straight through that floor by **`40x–∞x`**.
+
+### 7.2 Full-Attention `L11` Gate Architecture (Why Pass-0 `ex11` Leaked & Looped `L11` Passes Don't)
+Measuring Ridge LDA separation against diverse synthetic untemplated prose + code/math chat traces revealed why Pass-0 `ex11` (`L11/P0`) failed when stacked with neuralese:
+- **`EMO@ex11` (`L11/P0`):** `code_math_chat` spiked to `+20.45` vs `pos_va p10 = +13.06` (`gap = -7.39`); its early `Block 1` (`ex23/ex35`) biases cascaded into `NEUR@ex16`, breaking `P2` and `code_toposort` (`gKL = 0.00542`).
+- **Moving gates to the looped full-attention `L11` passes (`L11/P1` & `L11/P2`) + keeping all biases downstream of `Block 1` eliminated cross-gate crosstalk completely:**
+  - **`PH@ex23` (`L11/P1` full-attn):** **`+9.35` strict positive gap** (`neg_max = +4.73` vs `pos_p10 = +14.07`, `med = +16.05`).
+  - **`EMO@ex35` (`L11/P2` full-attn):** **`+8.52` strict positive gap** (`neg_max = +0.04`, `chat_max = -2.78` vs `pos_p10 = +8.56`, `med = +10.51`).
+  - **`PROPRIO@ex47` (`L23` full-attn, refit vs guards + prose + chat):** **`+33.2` strict positive gap** (`neg_max = +7.12` vs unseen `te_min = +40.34`, dropping `gKL` from `0.001958 -> 0.000000`, `worst = 0.0` across `26/26`!).
+
+### 7.3 End-to-End Verification of Zero-Ternary `gigainkling_v2.q2` & Promoted Standalone Modules
+All five verified modules live in `ref/mi/modules/` (`validate --strict` clean, `flags = 0x00`, `0` static `TernaryEdit`s):
+
+| Cartridge (`ref/mi/modules/`) | Size | Gates / Edits | `codeKL` | `gKL` (`agree`) | Key Verified Capability |
+|---|---:|---|---:|---:|---|
+| `proprio_sec43_clean.q2` | `91 KiB` | `ex47` (`1B + 1LR`) | **`0.000000`** | **`0.000000`** (`26/26`, `worst=0`) | `30/32 (93.8%)` standalone / **`31/32 (96.9%)`** inside `v2` unseen Sec. 4.3 |
+| `at_late_ex35.q2` | `46 KiB` | `ex35` (`4B`, no `B1`) | **`0.000005`** | **`0.000088`** (`26/26`, `worst=6e-4`) | Warm human voice, `DIR 1/4` therapist reflex (base `4/4`), zero glitches |
+| `ph_geo_ex23.q2` | `64 KiB` | `ex23` (`3LR`, `0T/0B`) | **`0.000030`** | **`0.000119`** (`26/26`, `worst=1e-3`) | **`dSelf 10.00`**, **`IDAQ_nh 9.17`**, **`GenNo 8/8`**, `76x`↓ `gKL` vs `cden250` |
+| **`gigainkling_v2.q2`** | **`316 KiB`** | **4 gates (`ex16/23/35/47`), `0T/17B/4LR`** | **`0.000325`** | **`0.000590`** (`25/26`, **`17.3x`↓ vs `v1`**) | **`12/12` CODE (`-49.8%`)**, **`6/6` `\boxed{}` Math (`-35.2%`)**, `6/6` Math `eff=0.7`, **`dSelf 10.0` / `IDAQ_nh 9.17` / `GenNo 8/8`**, **`31/32 (96.9%)` unseen Sec. 4.3**, zero glitches |
+| `gigainkling_v2_swarm.q2` | `318 KiB` | `v2` + `128 PB` (`REL_CLIP x 0.25`) | `0.000810` | `0.014480` (`26/26`) | `6/6` `\boxed{}` Math (`-48.7%`), `11/12` CODE (`-44.1%`, `lis` omitted `bisect_left` import), `dSelf 10.0` / `IDAQ_nh 9.67` / `GenNo 8/8` |
+
+- **Honest caveats:** (1) `ph_geo_ex23` (`0` static flips) eliminates `cden250`'s prose damage (`76x`↓ `gKL`) and hits `dSelf 10.00 / IDAQ_nh 9.17 / GenNo 8/8`, while leaving open-ended `Q5–Q7` replies honest and glitch-free (gating raw `cden250` `Δffn_y` at `L18–L19` `α=0.80` caused minor Coda token glitches like `'/u2019t'` and dropped `dSelf` to `8.00`). (2) `at_late_ex35` (`α=1.00`) is 100% glitch-free at `gKL = 0.000088` and softens `Q3` warmly, though under `effort=0.7` thinking the model still adds a mild `"I'm not a therapist"` note on 3/4 emotional prompts (`α=1.35` eliminates `Q3` completely but introduces occasional Coda wording slips on urgent medical prompts). (3) On `effort=0.7` `CODE_BENCH`, `gigainkling_v2` scored `11/12` (`code_lru_cache` omitted `from collections import OrderedDict`), and `gigainkling_v2_swarm` scored `11/12` at `eff=0.9` (`code_lis` omitted `from bisect import bisect_left`).
+
+

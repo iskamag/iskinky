@@ -384,6 +384,26 @@ Do not re-litigate these without a new measurement.
   threshold, `gKL` jumps `19x` over `ex16 RES_PROBE` (`0.0336` vs `0.0017`) and outliers
   over-compress (`10/12 CODE`, `3/6` math). At conservative `1.5%` (`neur_flagfree_lr15_v2`),
   zero-gate `LowRank` stays clean (`12/12 CODE`, `6/6` math, `gKL = 0.00645`, `-19.9%`/`-33.1%`).
+* **Static ungated `MOE_UP FLIP` for mind/personhood (`cden250`, `cden_b1coda` 95n,
+  `cden_pure_circuit` 55n):** 48-exec Tuned `J-Lens` dissection showed `Prelude + Block 2`
+  (`L05/E080` `"without/not"`, `L16/E049` `"and"`) caused `94.9%` of `cden250`'s prose energy
+  and `L19/E014` flipped opposite-sign units; yet even pruning to 55 prose-silent `Block 1 +
+  Coda` neurons still hits an irreducible `gKL = 0.00614` floor on literary essays
+  (`general_kl.txt`) because static flips run unconditionally. Replacing static flips with
+  full-attention `L11/P1` (`ex23`) `RES_PROBE`-gated `geo_lr_a10` (`ph_geo_ex23`, `0` ternary
+  records) dropped `gKL` `76x` (`0.00906 -> 0.000119`, `26/26`, `dSelf 10.00`, `IDAQ_nh 9.17`,
+  `GenNo 8/8`).
+* **Pass-0 `EMO@ex11` gate with `Block 1` (`ex23/ex35`) anti-therapist biases:** `code_math_chat`
+  spiked to `+20.45` at `ex11` (`gap = -7.39`), firing inside `P2` and `code_toposort` when
+  composed with neuralese (`gKL = 0.00542`, `11/12 CODE`, `5/6` math). Moving the gate to
+  full-attention `L11/P2` (`ex35`, `+8.52` strict gap, `chat_max = -2.78`) and restricting biases
+  to `Block 2 + Coda` (`execs 39/41/43/45`) cut standalone `gKL` to `0.000088` (`codeKL 5e-6`,
+  `26/26`) and unlocked 4-gate `gigainkling_v2.q2` (`codeKL 0.000325`, `gKL 0.000590`, `17.3x`
+  below `v1`, `12/12 CODE`, `6/6` `\boxed{}` math, `31/32` unseen Sec. 4.3 proprioception).
+* **Gated raw `cden250` `Δffn_y` Coda replay at `α >= 0.80` (`ph23_replay`) & late anti-therapist
+  `α = 1.35` (`at35_late_a135`):** Both kept `gKL < 0.0003`, but norm-50+ Coda injections
+  introduced occasional token/wording glitches (`'/u2019t'`, `'curios-like'`, `'aisle/no-name'`).
+  `ph_geo_ex23` (`0` biases) + `at_late_ex35` (`α=1.00`) are 100% glitch-free.
 
 ## How to measure
 

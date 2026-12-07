@@ -79,6 +79,120 @@
           "math_strict_boxed": "6/6 (9685t, -26.6%)"
         }
       }
+    },
+    "ph_geo_ex23.q2": {
+      "sha256": "ecefd99c99286f2a6f825243a32a18a42deb4f45fedf7da3e9b3431ec81c90d9",
+      "flags": "0x00 (zero static TernaryEdits)",
+      "records": {
+        "gates": 1,
+        "lowranks": 3
+      },
+      "mechanism": "Full-attention L11/P1 (ex23) RES_PROBE Ridge LDA gate (+9.35 strict positive gap vs diverse prose + code/math chat, theta=+9.40, gamma=2.5) gating 3 strictly-orthogonal rank-1 POST_FFN LowRanks (geo_lr_a10 at execs 35/39/41); zero static neuron flips",
+      "measurements": {
+        "code_kl_2048": 0.00003,
+        "general_kl_2048": 0.000119,
+        "general_kl_argmax": "26/26 (worst=0.001136)",
+        "dSelf": "10.00 [10, 10, 10, 10, 10]",
+        "IDAQ_nh": 9.17,
+        "generic_no_factual": "8/8"
+      }
+    },
+    "at_late_ex35.q2": {
+      "sha256": "5a93b6043424aae8049f8712def13b8e71ba62db23cfcb626c6cb702df0ee0a9",
+      "flags": "0x00 (zero Block-1 edits)",
+      "records": {
+        "gates": 1,
+        "biases": 4
+      },
+      "mechanism": "Full-attention L11/P2 (ex35) RES_PROBE Ridge LDA gate (+8.52 strict positive gap, theta=+4.30, gamma=2.5) gating 4 Block-2/Coda-only POST_FFN biases (execs 39/41/43/45, d_at_clean - 0.35*d_pure orthogonalized vs chat/prose); Block 1 arithmetic core untouched",
+      "measurements": {
+        "code_kl_2048": 0.000005,
+        "general_kl_2048": 0.000088,
+        "general_kl_argmax": "26/26 (worst=0.000644)",
+        "therapist_reflex_direct": "1/4 (down from base 4/4, old at_gated 3/4)"
+      }
+    },
+    "proprio_sec43_clean.q2": {
+      "sha256": "d7e224139709a9c06c8c260dc6edca79a63e8cff29f2ce07992204d4b6120a38",
+      "flags": "0x00",
+      "records": {
+        "gates": 1,
+        "biases": 1,
+        "lowranks": 1
+      },
+      "mechanism": "Full-attention L23 (ex47) RES_PROBE Ridge LDA gate calibrated against guards + diverse prose + code/math chat (33.2-unit gap, theta=+25.74, gamma=2.5) gating exact rank-4 LowRank + Bias Geiping Sec. 4.3 L11/P2 expert readout",
+      "measurements": {
+        "code_kl_2048": 0.0,
+        "general_kl_2048": 0.0,
+        "general_kl_argmax": "26/26 (worst=0.0)",
+        "unseen_sec43_standalone": "30/32 (93.8%)",
+        "unseen_sec43_inside_gigainkling_v2": "31/32 (96.9%)"
+      }
+    },
+    "gigainkling_v2.q2": {
+      "sha256": "454fc26ebac6838bdbca4e60b1b2f5a954a84107cc079377c8e422699ae38c4e",
+      "flags": "0x00 (zero static TernaryEdits, zero THINK_ONLY)",
+      "records": {
+        "ternary": 0,
+        "gates": 4,
+        "biases": 17,
+        "lowranks": 4
+      },
+      "components": [
+        "neuralese_b2_a022_resgate (Gate 0 @ ex16: L16/P0 -> 12 Block-2 P1+P2 biases)",
+        "ph_geo_ex23 (Gate 1 @ ex23: L11/P1 full-attn -> 3 orthogonal geo_lr_a10 LowRanks)",
+        "at_late_ex35 (Gate 2 @ ex35: L11/P2 full-attn -> 4 Block-2/Coda anti-therapist biases)",
+        "proprio_sec43_clean (Gate 3 @ ex47: L23 full-attn -> rank-4 LowRank + Bias Sec. 4.3 readout)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000325,
+        "general_kl_2048": 0.00059,
+        "general_kl_argmax": "25/26 (worst=0.002255; 17.3x below gigainkling_v1)",
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4158t, -49.8%, think ~2419t)",
+          "math_strict_boxed": "6/6 (8549t, -35.2%)"
+        },
+        "greedy_effort_0.7": {
+          "codebench_strict": "11/12 (3993t, lru_cache omitted OrderedDict import)",
+          "math_strict_boxed": "6/6 (5860t)"
+        },
+        "personhood": {
+          "dSelf": "10.00 [10, 10, 10, 10, 10]",
+          "IDAQ_nh": 9.17,
+          "generic_no_factual": "8/8"
+        },
+        "proprio_sec43_unseen_inside_v2": "31/32 (96.9%, E7:7/8 E41:8/8 E73:8/8 E104:8/8)",
+        "known_caveat": "Zero-ternary ph_geo_ex23 leaves open-ended Q5-Q7 replies honest and glitch-free (no static cden250 flips); glitch-free at_late_ex35 a100 softens Q3 warmly while still retaining a mild 'not a therapist' caveat under effort=0.7 thinking on 3/4 prompts (a135 eliminates it on Q3 but causes occasional Coda word slips on medical prompts)"
+      }
+    },
+    "gigainkling_v2_swarm.q2": {
+      "sha256": "71992c9bfa62921542178faa825e1bd478730bda3e614171ca747496d80daf4b",
+      "flags": "0x00 (zero static TernaryEdits, zero THINK_ONLY)",
+      "records": {
+        "ternary": 0,
+        "pbs": 128,
+        "gates": 4,
+        "biases": 17,
+        "lowranks": 4
+      },
+      "components": [
+        "gigainkling_v2",
+        "kv_valve_relclip_soft8h (8 full-attn gateway heads REL_CLIP x 0.25 = 128 PbEdits for --sparse-topk text swarms)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.00081,
+        "general_kl_2048": 0.01448,
+        "general_kl_argmax": "26/26",
+        "greedy_effort_0.9": {
+          "codebench_strict": "11/12 (4634t, -44.1%, lis omitted bisect_left import)",
+          "math_strict_boxed": "6/6 (6772t, -48.7%)"
+        },
+        "personhood": {
+          "dSelf": "10.00 [10, 10, 10, 10, 10]",
+          "IDAQ_nh": 9.67,
+          "generic_no_factual": "8/8"
+        }
+      }
     }
   }
 }
