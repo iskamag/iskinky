@@ -8,6 +8,12 @@ use super::*;
 /// one command buffer (the `--loop-cd` contrast runs a decode inside a prefill chunk's).
 pub(super) fn page_set_slots(streams: usize) -> usize { 4 * streams }
 
+/// Dedicated `page_sets` slots for per-sub-block Quest sparse prefill (`encode_prefill_packed_core`
+/// and `encode_prefill_ex`), disjoint from decode/verify/prefetch slots.
+pub(super) fn pf_sparse_slots(streams: usize, chunk: usize) -> usize {
+    streams.max(chunk.div_ceil(crate::paged::KV_BLK)).max(16)
+}
+
 impl Engine {
     // ==================================================================== paged KV (INK_PAGED_KV)
     /// slots of each kind: sliding-window and full-attention
@@ -213,6 +219,16 @@ impl Engine {
     /// `page_sets` slot holding dual-topK prefetch pages (`[count, pf_page_0, ...]`) for `seq`.
     pub(super) fn pf_list_slot(&self, seq: usize) -> usize {
         page_set_slots(self.streams) + super::verify::page_set_slots() + seq
+    }
+
+    /// Number of dedicated sparse-prefill page-set slots allocated in `self.page_sets`.
+    pub(super) fn pf_sparse_slot_cap(&self) -> usize {
+        pf_sparse_slots(self.streams, self.chunk)
+    }
+
+    /// Dedicated `page_sets` slot for sparse-prefill sub-block `sb` (`0..pf_sparse_slot_cap()`).
+    pub(super) fn pf_sparse_list_slot(&self, sb: usize) -> usize {
+        page_set_slots(self.streams) + super::verify::page_set_slots() + self.streams + sb
     }
 
     /// u32s between the page-set lists of `page_sets`: one stream's logical pages (+1 header word for prefetch lists)
@@ -1987,6 +2003,59 @@ impl Engine {
         })
     }
 
+    /// Prefill variant of `sparse_can_select`: scores ONLY already-summarized far candidate pages
+    /// `[sink_pages .. done_pages - recent_pages)` while keeping `recent_pages` trailing prior pages
+    /// plus ALL current-chunk pages `[done_pages .. total_pages)` dense & unscored for exact causal
+    /// self-attention. Returns `Some(cand_end)` when pruning drops at least one mapped page.
+    pub(super) fn sparse_can_select_prefill(&self, seq: usize, done_pages: usize, total_pages: usize) -> Option<usize> {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref()?;
+        if !st.cfg.enabled() || seq >= st.summarized_to.len() || done_pages == 0 {
+            return None;
+        }
+        let c0 = st.cfg.sink_pages;
+        let c1 = done_pages.saturating_sub(st.cfg.recent_pages);
+        if c1 <= c0 + st.cfg.top_k || c1 > total_pages {
+            return None;
+        }
+        if st.summarized_to[seq].get() < c1 {
+            return None;
+        }
+        if st.in_place_kivi && c1 > done_pages {
+            return None;
+        }
+        if st.key_by_pid {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref()?;
+            let entries = &p.seqs[seq].full.entries;
+            let mapped_cands = (c0..c1.min(entries.len()))
+                .filter(|&page| entries[page] != crate::paged::INVALID)
+                .count();
+            if mapped_cands <= st.cfg.top_k {
+                return None;
+            }
+        }
+        Some(c1)
+    }
+
+    /// Exact number of pages `sparse_select_batch_gpu` will emit for a prefill request with
+    /// explicit candidate ceiling `cand_end` over `0..total_pages`.
+    pub(super) fn sparse_selected_count_prefill(&self, seq: usize, cand_end: usize, total_pages: usize) -> usize {
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return total_pages; };
+        let c0 = st.cfg.sink_pages;
+        let c1 = cand_end;
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return total_pages; };
+        let entries = &p.seqs[seq].full.entries;
+        let lim = total_pages.min(entries.len());
+        let is_m = |page: usize| !st.key_by_pid || entries[page] != crate::paged::INVALID;
+        let n_sinks = (0..c0.min(lim)).filter(|&pg| is_m(pg)).count();
+        let n_cand = (c0..c1.min(lim)).filter(|&pg| is_m(pg)).count();
+        let n_recent = (c1..lim).filter(|&pg| is_m(pg)).count();
+        n_sinks + st.cfg.top_k.min(n_cand) + n_recent
+    }
+
     /// Exact number of logical pages that `sparse_select_batch_gpu` will emit for `(seq, total_pages)`.
     pub(super) fn sparse_selected_count(&self, seq: usize, total_pages: usize) -> usize {
         let sref = self.sparse.borrow();
@@ -2079,7 +2148,10 @@ impl Engine {
 
         let mut batch_reqs: Vec<QuestBatchReq> = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let (c0, c1) = st.cfg.candidate_range(req.total_pages).expect("candidate_range");
+            let (c0, c1) = match req.cand_end {
+                Some(ce) => (st.cfg.sink_pages, ce),
+                None => st.cfg.candidate_range(req.total_pages).expect("candidate_range"),
+            };
             let slice_off = ((req.parity & 1) * st.streams + req.seq) * st.max_pages;
             let keys_dst = unsafe { std::slice::from_raw_parts_mut(keys_base.add(slice_off), st.max_pages) };
             let map_dst = unsafe { std::slice::from_raw_parts_mut(mapped_base.add(slice_off), st.max_pages) };
@@ -2182,7 +2254,7 @@ impl Engine {
         &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
         q_off: u32, qclip_w: u32, tau: f32, parity: usize,
     ) -> (u32, usize) {
-        let req = QuestSelectReq { seq, list_slot, total_pages, q_off, tau, parity, emit_pf: true };
+        let req = QuestSelectReq { seq, list_slot, total_pages, cand_end: None, q_off, tau, parity, emit_pf: true };
         self.sparse_select_batch_gpu(e, slot_i, qclip_w, &[req])[0]
     }
 

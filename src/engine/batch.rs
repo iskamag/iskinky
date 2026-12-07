@@ -1241,6 +1241,7 @@ impl Engine {
                     seq,
                     list_slot,
                     total_pages,
+                    cand_end: None,
                     q_off: (b * d.stride) as u32 + ar.q,
                     tau,
                     parity: pos & 1,

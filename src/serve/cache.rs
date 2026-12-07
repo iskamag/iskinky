@@ -442,6 +442,18 @@ impl Drop for ChunkCache {
     }
 }
 
+/// Deferred SWA + conv-state replay for a mounted `Near` span whose trailing window was not
+/// carried by a stored seam. Executed packed via `prefill_packed_ex` (`skip_full = true`) inside
+/// `step_unified` / `step_prefill` so concurrent decoding peers never stall on a `B = 1` replay!
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredReplay {
+    pub r0: usize,
+    pub end: usize,
+    pub zero_cs: bool,
+    pub floor: usize,
+    pub set_min_kpos: Option<usize>,
+}
+
 impl ChunkCache {
     pub fn tick(&mut self) -> u64 { self.clock += 1; self.clock }
     pub fn now(&self) -> u64 { self.clock }
@@ -1708,20 +1720,28 @@ impl ChunkCache {
 
     pub fn attach(&mut self, eng: &Engine, reader: usize, id: CtxId, at: usize, gain: usize,
                   aperture: Aperture) -> Result<Mount, KvError> {
-        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, None)
+        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, None, false).map(|(m, _)| m)
     }
     pub fn attach_ordered(&mut self, eng: &Engine, reader: usize, id: CtxId, at: usize, gain: usize,
                           aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
-        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, order)
+        self.attach_impl(eng, reader, id, 0, 0, at, gain, aperture, order, false).map(|(m, _)| m)
     }
     pub fn attach_range(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
                         at: usize, gain: usize, aperture: Aperture) -> Result<Mount, KvError> {
-        self.attach_impl(eng, reader, id, from_page, pages, at, gain, aperture, None)
+        self.attach_impl(eng, reader, id, from_page, pages, at, gain, aperture, None, false).map(|(m, _)| m)
+    }
+    /// Like `attach_range`, but defers any required SWA + conv-state window replay to the scheduler's
+    /// packed `step_unified` / `step_prefill` pass (`skip_full = true`) instead of blocking `B = 1`.
+    pub fn attach_range_deferred(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
+                                 at: usize, gain: usize, aperture: Aperture) -> Result<(Mount, Option<DeferredReplay>), KvError> {
+        self.attach_impl(eng, reader, id, from_page, pages, at, gain, aperture, None, true)
     }
     #[allow(clippy::too_many_arguments)]
     fn attach_impl(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
-                   at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
-        let res = self.attach_inner(eng, reader, id, from_page, pages, at, gain, aperture, order);
+                   at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>, defer_replay: bool)
+        -> Result<(Mount, Option<DeferredReplay>), KvError>
+    {
+        let res = self.attach_inner(eng, reader, id, from_page, pages, at, gain, aperture, order, defer_replay);
         match &res {
             Ok(_) => self.kv_counters.attached += 1,
             Err(_) => self.kv_counters.denied += 1,
@@ -1730,7 +1750,9 @@ impl ChunkCache {
     }
     #[allow(clippy::too_many_arguments)]
     fn attach_inner(&mut self, eng: &Engine, reader: usize, id: CtxId, from_page: usize, pages: usize,
-                    at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>) -> Result<Mount, KvError> {
+                    at: usize, gain: usize, aperture: Aperture, order: Option<&[usize]>, defer_replay: bool)
+        -> Result<(Mount, Option<DeferredReplay>), KvError>
+    {
         // Validate all arguments BEFORE promoting a Host/Disk span so rejected attaches never
         // mutate residency or unlink spill files.
         let (np_all, from, np, len, end, base, perm, reaches_tail, replay, needs_promote) = {
@@ -1839,16 +1861,27 @@ impl ChunkCache {
             if end > p.seqs[reader].n_pos { p.seqs[reader].n_pos = end; }
         }
         eng.set_tokens_on(reader, at, &range_toks);
+        let mut deferred_replay: Option<DeferredReplay> = None;
         if replay > 0 {
-            self.replay_window(eng, reader, &range_toks[len * gain - replay..], r0, frontier, floor);
-            if replay < len * gain { eng.set_swa_min_kpos(reader, r0); }
+            if defer_replay {
+                deferred_replay = Some(DeferredReplay {
+                    r0,
+                    end,
+                    zero_cs: r0 != frontier,
+                    floor,
+                    set_min_kpos: (replay < len * gain).then_some(r0),
+                });
+            } else {
+                self.replay_window(eng, reader, &range_toks[len * gain - replay..], r0, frontier, floor);
+                if replay < len * gain { eng.set_swa_min_kpos(reader, r0); }
+            }
         }
         let seam_installed = aperture == Aperture::Near && reaches_tail && !cs.is_empty();
         if seam_installed { eng.restore_stream_cs(reader, &cs); }
         eng.sync_stream_tables(reader);
         if let Some(e) = self.entries.get_mut(&id) { e.refs += 1; }
-        Ok(Mount { id, reader, at, len: len * gain, pages: np * gain, aperture, tail: reaches_tail,
-                   seam: seam_installed, replay, refs })
+        Ok((Mount { id, reader, at, len: len * gain, pages: np * gain, aperture, tail: reaches_tail,
+                    seam: seam_installed, replay, refs }, deferred_replay))
     }
 
     /// Rebuild what a mount that stops short of its span's tail cannot carry: the sliding window and
