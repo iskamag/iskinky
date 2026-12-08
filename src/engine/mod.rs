@@ -934,6 +934,8 @@ struct SparseState {
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
     disk_pages_prefetched: Cell<u64>,
+    /// Tier-2 `e-means` + CoW Radix-64 Lightcuts Voronoi-Stein page table (`> INK_SPARSE_TREE_MIN_PAGES`, default 4096)
+    tree_pool: Option<RefCell<crate::sparse_tree::SparseTreePool>>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -2830,6 +2832,7 @@ impl Engine {
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),
+                    tree_pool: crate::sparse_tree::SparseTreePool::from_env(n_str, n_full).map(RefCell::new),
                 });
             }
         }

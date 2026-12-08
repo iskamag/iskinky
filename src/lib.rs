@@ -24,6 +24,7 @@ pub mod serve;
 pub mod session;
 pub mod shared_kv;
 pub mod sparse;
+pub mod sparse_tree;
 pub mod specdec;
 pub mod swarm;
 pub mod tier;

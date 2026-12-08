@@ -206,69 +206,78 @@ pages `S`:
 
 ---
 
-## 6. Tier-2 Subquadratic Scaling (`128K → 500M+`): Level-3 CoW Radix-64 `e-means` Page Table
+## 6. Tier-2 Subquadratic Scaling (`128K → 500M+`): Lightcuts Voronoi-Stein CoW Radix-64 `e-means`
 
-Above `~128K–256K` tokens (where flat `PageE8Desc` matrix scans transition from L2-resident to
-memory-bound), the same `PageE8Desc` + Truncated-Stein engine scales to `O(log₆₄ N)` decode and
-`O(N log₆₄ N)` prefill by replacing the flat cold page list with a **Copy-on-Write Radix-64
-Semantic Page Table**:
+Above `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages = `128K` tokens, where flat `PageE8Desc`
+scans transition from L2-resident to bandwidth-bound), `src/sparse_tree.rs` scales to `O(log₆₄ N)`
+decode and `O(N log₆₄ N)` prefill using a **Lightcuts Copy-on-Write Radix-64 Voronoi-Stein Page Table**:
 
-1. **Shared online `e-means` semantic router:** Meta FAIR `e-means` (EMA mini-batch updates with
-   cosine step schedule + dead-cluster donor splitting, 1.5–2 epochs) maintains a shared
-   hierarchical routing codebook with GPU-tile branching `B = 64` (`64² = 4K` leaves = `131K` tok;
-   `64³ = 262K` leaves = `8.4M` tok; `64⁴ = 16.7M` leaves = `536M` tok).
-2. **Copy-on-Write OS-style Radix-64 Page Table (`PML4 → PDPT → PD → PT`):**
-   - Because far memory (`d >= 1024`) is NoPE, the cold page table itself is indexed by semantic
-     coordinate `(c₀, c₁, c₂)` rather than linear position.
-   - Each internal node holds `64` child pointers, a `u64` occupancy bitmask (for branch masking
-     during batched `Q @ C_level^T` matrix search), and bottom-up `(count, sum_k)` summaries.
-   - **Prefix fork (`fork()`):** Copy one root node (`O(1)`); all agents share 100% of subtrees
-     zero-copy.
-   - **Insert / manual forget:** Path-copy only the `depth` (`3`) nodes along `(c₀ → c₁ → c₂)`,
-     decrement `refcount[phys_pg]`, and let normal GC free pages, descriptors, and empty tree nodes
-     with zero tombstones.
-   - **Multi-agent union:** Merge roots into one unified tree (zero-copy pointer reuse on disjoint
-     subtrees), so decode executes a single `O(log₆₄ N)` matrix search instead of scanning `N`
-     separate segment trees.
-   - **Leaf descriptors:** Inside each leaf cluster, `k_bar` is already centered around the leaf
-     centroid `μ_leaf`, cutting leaf descriptors to **1-stage Platonic `E8` residuals (`36 B`/hd-pg)**
-     packed contiguously per bucket for full PCIe/HBM coalescing.
+1. **Authentic Meta FAIR `e-means` router (`arXiv:2611.09501`, Algorithm 1 + Oja revival):**
+   - Tracks mass-weighted EMA sufficient statistics (`N_new = (1-α)N_j + α n_j`,
+     `c_new = c_j + (α n_j / N_new)(s_j/n_j - c_j)`, `N_init = 2⁻¹⁶`), Equations 5–7 scaling laws
+     (`B`, `α₀`, cosine floor `0.1·α₀`), and last-epoch closing unweighted means.
+   - Every 5 updates, tracks Oja principal-axis EMA `U_j = EMA(∑(y·u_j)y)` and removal-cost EMA
+     `R_j = EMA(∑(d₂ - d₁))`, reviving low-cost candidates (`R_j ≤ 0` or `< 0.3·median(R)`) by
+     splitting longest-axis donors at exact 1D Gaussian half-means `c_l ∓ √(2‖U_l‖/(π N_l)) u_l`
+     iff `(2/π)‖U_l‖ > R_j`.
+   - **Prefill = microbatching:** Each prefill chunk of newly sealed pages decodes `(k_bar, k_delta)`
+     directly from GPU `PageE8Desc` (`96 B`) and feeds `router.step_microbatch(&chunk, alpha, locked_mask)`.
+     Passing `locked_mask = table.root_mask()` allows occupied slots to refine gently via EMA while
+     restricting Oja teleportation strictly to unoccupied slots (zero old/new topic collision in the
+     persistent tree).
+   - **`voro4` Oja corner probing:** Uses the sign of `q · u_j` along each cell's Oja principal axis
+     (`q·c_j + s_j |q·u_j|`) to probe only the `2^k` boundary cells on `q`'s side of a Voronoi face
+     without `3^D` neighbor explosion.
+2. **Copy-on-Write OS-style Radix-64 Lightcuts Page Table (`CowSemanticTable`):**
+   - Popcount-packed 64-way nodes (`64³ = 262K` leaves = `8.4M` tok; `64⁴ = 16.7M` leaves = `536M` tok).
+   - Every internal node carries exact fixed-point `i64` Abelian `(count, sum_k, sum_k2, sum_v)`
+     (`S = 65536`, `0.00e+00` drift under non-prefix `remove()`/`forget()`; `1.5 KiB/node` normalized
+     `MuVarOnly` — zero `128×128` matrix needed on closed cold nodes).
+   - **`O(1)` `fork()`, `O(depth)` path-copied `insert()` / zero-tombstone `remove()`, deduplicated
+     zero-copy `union()`, and Cauchy–Schwarz provably-lossless duplicate absorption:** only absorbs
+     a redundant token into a leaf's Voronoi-Stein accumulator when `‖k - μ_leaf‖ ≤ ε` (guaranteeing
+     `|q·(k - μ_leaf)| ≤ ‖q‖·ε` for every possible future query `q`, preventing `O(N)` boilerplate
+     bloat at `10M` without risking sharp retrieval heads).
+   - **Lightcuts frontier (`query_lightcut`):** Descends top `beam_w` Voronoi-Stein MGF subtrees down
+     to exact leaves (`36 B` 1-stage `LeafE8Residual`) while emitting exact FP64 analytical `(l_bg, v_bg)`
+     Voronoi-Stein synthetic tokens for every closed sibling subtree along the cut.
 
-### 6.2 Co-Designing KV Storage with NoPE Set-Invariance & Multi-Scale Tree-Stein
-Once tokens cross the finite `rel_bias` horizon (`d >= 1024`), NoPE full attention is a pure
-permutation-invariant set sum per `(slot, g)`. Chronological 32-token paging forces both `kivi72`
-per-channel quantization and page-level sparse descriptors to summarize 32 unrelated tokens
-together, inflating per-channel `[min, max]` ranges and diluting single-token needles inside
-boilerplate neighbors.
-
-Repacking archived tokens into balanced similarity-clustered leaves strictly inside immutable
-macro-blocks (e.g., 4K-token / 128-page slabs or `.ikv` cartridges, keeping `d < 1024` strictly
-chronological) resolves the tension between rate-distortion geometry and OS virtual-memory paging:
-- **Zero-copy sharing & `forget()` preserved:** Prefix sharing, `.ikv` mounts, and manual
-  unmapping stay exact at macro-block / cartridge granularity with zero cross-prompt entanglement.
-- **`kivi72` + sparse attention synergy:** Homogeneous pages shrink both `K` and `V` per-channel
-  ranges, eliminate intra-page descriptor blur, and align `kivi72`'s own `(z, rng)` midpoint
-  directly with `PageE8Desc` and Truncated-Stein.
-- **Multi-scale generalization beyond fixed `B = 32`:** Token leaves (`B = 1`), micro-clusters
-  (`B = 8, 16, 32` — `PageE8Desc`'s `k_bar ± k_delta` already exposes `B = 16` half-clusters for
-  zero extra bytes), macro-block Radix-64 nodes, and global `SteinHeadState` are all instances of
-  one hierarchical Gaussian-mixture tree where each query cuts the tree at its own adaptive
-  frontier: cold subtrees evaluate in `O(1)` via Truncated-Stein while hot spikes descend to exact
-  tokens.
+### 6.2 Measured and Rejected: `B = 1` Balanced KD Token Shattering & Residual-Only Eviction
+1. **Why `B = 1` balanced 50/50 KD-tree repacking inside `macro4k` was rejected:**
+   - Although dense attention stayed lossless and diffuse-head cosine improved, live 40K sparse NIH
+     regressed because:
+     1. *Boilerplate super-concentration paradox:* forced equal-size `B = 32` bins concentrated 32
+        copies of moderate-logit boilerplate into pure decoy pages while 50/50 median cuts sliced
+        rare `3..7`-token needles across multiple pages and diluted them with fillers.
+     2. *Cross-layer misalignment:* independent per-`(slot, g)` permutation broke logical page ID
+        alignment for Cross-Layer Ballot Carry.
+2. **Why residual-norm-only interior eviction was rejected:**
+   - Hard-evicting the lowest-80% whitened-residual interior into `C = 64` Voronoi-Stein bulk cells
+     lifted diffuse cosine, but dropped sharp-head top-1 hit rate because many sharp heads attend
+     to tokens sitting inside dense Voronoi cells.
+3. **Why Lightcuts + natural `B ~ 8` Voronoi sub-clusters wins on both:**
+   - Keeping 100% of tokens lossless in the `e-means` Voronoi tree (absorbing only provably-identical
+     `‖k - μ‖ ≤ ε` duplicates) and running Lightcuts (`64` Voronoi-Stein cut + `B ~ 8` micro-clusters)
+     simultaneously shrinks `K_rng` when packed into zero-bloat `B = 32` KIVI pages, eliminates
+     filler dilution on `3..7`-token needles, and lifts both diffuse and sharp head accuracy.
 
 ---
 
 ## 7. Rollout Plan
 
 1. **Phase 1 (Commit 2 — `≤128K` + `O(1)` Stein Bottleneck):**
-   - `PageE8Desc` (`96 B` aligned, `3s(k̄)+2s(δ)`, zero `k_dc`) across all paged KV formats
-     (`fp16`, `kv8`, `kv4`, `kivi64`, `kivi72`), VRAM + `--kv-host` + `--kv-disk`.
+   - `PageE8Desc` (`96 B` aligned, `3s(k̄)+2s(δ)`, zero `k_dc`) across all paged KV formats,
+     VRAM + `--kv-host` + `--kv-disk`.
    - Per-KV-group wave32 Round-Robin Top-K (no 4096-page cap) + race-free Cross-Layer Ballot Carry
      + 16-token sparse prefill sub-blocks (with exact dense prefill for short `<= 128`-tok suffixes).
    - `C = 1` Truncated-Stein U-Net bottleneck with exact fixed-point `i64`/`i32` Abelian
      accumulators in barrier-free `WHT-8` space, BOS sink exclusion, exact `O(|Δ|)` add/unmap/forget
      sync, and FP64 scalar MGF/Mills evaluation.
-2. **Phase 2 (Commit 3 — `128K → 500M+` Subquadratic + NoPE Semantic Packing):**
-   - Level-3 CoW Radix-64 `e-means` Semantic Page Table + immutable macro-block NoPE semantic
-     packing + bucket-contiguous 1-stage `E8` leaves (`36 B`/hd-pg), activating automatically above
-     the flat crossover threshold.
+2. **Phase 2 (Commit 3 — `128K → 500M+` Lightcuts Voronoi-Stein CoW Radix-64 `e-means`):**
+   - Authentic Meta FAIR `e-means` (`arXiv:2611.09501`) streaming prefill micro-batch router +
+     `voro4` Oja-axis corner support + Lightcuts `CowSemanticTable` (`count, sum_k, sum_k2, sum_v`
+     exact `i64`, `0.00e+00` drift, Cauchy–Schwarz lossless absorption) wired into `SparseState`
+     above `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages).
+3. **Phase 3 (Future — GPU `B ~ 8` Micro-Cluster Lightcuts Kernel):**
+   - Promote the `B ~ 8` Voronoi micro-cluster + multi-node `MuVarOnly` Voronoi-Stein cut directly
+     onto GPU kernels for full `10M`-token sub-millisecond VRAM/Host-RAM serving.

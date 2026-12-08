@@ -2020,22 +2020,76 @@ impl Engine {
         (p as u32, (p >> 32) as u32, self.list_stride() as u32)
     }
 
-    /// Mark stream `seq`'s Truncated-Stein accumulator as needing a clean zero+rebuild on next sync.
+    /// Mark stream `seq`'s Truncated-Stein accumulator and Tier-2 semantic tree as needing reset.
     fn stein_reset_stream(&self, seq: usize) {
         if let Some(st) = self.sparse.borrow().as_ref() {
             let mut tr = st.stein_tracked.borrow_mut();
             if seq < tr.len() { tr[seq].clear(); }
             let mut nr = st.stein_needs_reset.borrow_mut();
             if seq < nr.len() { nr[seq] = true; }
+            if let Some(tp) = st.tree_pool.as_ref() {
+                tp.borrow_mut().on_reset(seq);
+            }
         }
     }
 
-    /// Mark all streams' Truncated-Stein accumulators as needing a clean zero+rebuild.
+    /// Mark all streams' Truncated-Stein accumulators and Tier-2 semantic trees as needing reset.
     fn stein_reset_all(&self) {
         if let Some(st) = self.sparse.borrow().as_ref() {
             for v in st.stein_tracked.borrow_mut().iter_mut() { v.clear(); }
             st.stein_needs_reset.borrow_mut().fill(true);
+            if let Some(tp) = st.tree_pool.as_ref() {
+                let mut pool = tp.borrow_mut();
+                for s in 0..st.streams { pool.on_reset(s); }
+            }
         }
+    }
+
+    /// Synchronize stream `seq`'s Tier-2 `e-means` CoW Radix-64 semantic page table when active pages
+    /// reach `INK_SPARSE_TREE_MIN_PAGES` (default `4096` = `128K` tokens; zero-cost no-op below threshold).
+    fn sync_sparse_tree_stream(&self, seq: usize, upto_pages: usize) {
+        let (min_pages, key_by_pid, sink_pages, max_pages) = {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
+            let Some(tp) = st.tree_pool.as_ref() else { return };
+            let mp = tp.borrow().min_pages;
+            if upto_pages < mp { return; }
+            (mp, st.key_by_pid, st.cfg.sink_pages, st.max_pages)
+        };
+        let end = upto_pages.min(max_pages);
+        let mapped: Vec<(u32, u32, u64)> = {
+            let pg = self.paged.borrow();
+            let Some(p) = pg.as_ref() else { return };
+            let entries = &p.seqs[seq].full.entries;
+            let lim = end.min(entries.len());
+            let p0 = sink_pages.min(lim);
+            (p0..lim)
+                .filter_map(|lp| {
+                    if key_by_pid {
+                        let pid = entries[lp];
+                        (pid != crate::paged::INVALID).then(|| (lp as u32, pid, p.full.pages.gen(pid)))
+                    } else {
+                        Some((lp as u32, lp as u32, 1u64))
+                    }
+                })
+                .collect()
+        };
+        if mapped.len() < min_pages { return; }
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().unwrap();
+        let desc_bytes = st.desc_buf.read_range::<u8>(0, st.desc_buf.length());
+        if let Some(tp) = st.tree_pool.as_ref() {
+            tp.borrow_mut().sync_stream_e8(seq, &mapped, &desc_bytes);
+        }
+    }
+
+    /// Tier-2 `CowSemanticTable` telemetry `(tracked_pages, has_tombstones)` for stream `seq`.
+    pub fn sparse_tree_stats(&self, seq: usize) -> (u64, bool) {
+        self.sparse
+            .borrow()
+            .as_ref()
+            .and_then(|st| st.tree_pool.as_ref())
+            .map_or((0, false), |tp| tp.borrow().stream_stats(seq))
     }
 
     /// Dispatch `k_stein_accum_pages` for stream `seq` over direct physical page IDs `pids`
@@ -2204,6 +2258,7 @@ impl Engine {
             if let Some(st) = self.sparse.borrow().as_ref() {
                 st.summarized_to[seq].set(end);
             }
+            self.sync_sparse_tree_stream(seq, end);
             return;
         }
         let (page0, n_todo, pt_wrap, new_pids, needs_reset) = {
@@ -2273,6 +2328,7 @@ impl Engine {
         if let Some(st) = self.sparse.borrow().as_ref() {
             st.summarized_to[seq].set(page0 + n_todo);
         }
+        self.sync_sparse_tree_stream(seq, page0 + n_todo);
     }
 
     /// Summarize a direct list of complete physical full-attention pids `(pid, gen)` into `DESC[pid]`.
@@ -2819,7 +2875,61 @@ impl Engine {
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
             (st.cfg, st.n_slots, st.key_by_pid, c0, c1, ((parity & 1) * st.streams + seq) * st.max_pages)
         };
-        let (sinks, cands, recent, cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, key_by_pid);
+        let (sinks, mut cands, recent, mut cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, key_by_pid);
+        // Above `INK_SPARSE_TREE_MIN_PAGES` (default 4096 = 128K tok), shortlist cold candidates in O(log_64 N)
+        // via the CoW Radix-64 Lightcuts `e-means` semantic page table before GPU E8 scoring!
+        let use_tree = {
+            let sref = self.sparse.borrow();
+            sref.as_ref().and_then(|st| st.tree_pool.as_ref()).is_some_and(|tp| {
+                let p = tp.borrow();
+                cands.len() >= p.min_pages && p.is_populated(seq, slot_i)
+            })
+        };
+        if use_tree {
+            let ncb = self.gpu.cmd();
+            let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
+            oe.end();
+            let ocb = cx.cb.replace(ncb).unwrap();
+            ocb.commit();
+            ocb.waitUntilCompleted();
+            self.bind(&cx.e);
+
+            let q_raw = self.act.borrow().read_range::<f32>(q_off as usize * 4, NKV * 3 * HD);
+            let qclip = self.pb.read_range::<f32>(qclip_w as usize, NKV * 3 * HD);
+            let mut q_scaled = vec![0.0f32; NKV * 3 * HD];
+            let qk_clip = 22.627416610717773f32;
+            let inv_sqrt_hd = 1.0f32 / (HD as f32).sqrt();
+            for h in 0..(NKV * 3) {
+                let off = h * HD;
+                let mut n2 = 0.0f32;
+                for d in 0..HD {
+                    let v = q_raw[off + d] * qclip[off + d];
+                    q_scaled[off + d] = v;
+                    n2 += v * v;
+                }
+                let f = (qk_clip / (n2.sqrt() + 1e-6)).min(1.0) * tau * inv_sqrt_hd;
+                for d in 0..HD { q_scaled[off + d] *= f; }
+            }
+            let shortlist = {
+                let sref = self.sparse.borrow();
+                let tp = sref.as_ref().unwrap().tree_pool.as_ref().unwrap().borrow();
+                tp.shortlist_candidates(seq, slot_i, &q_scaled, 6, (cfg.top_k * 2).max(32))
+            };
+            if shortlist.len() >= cfg.top_k {
+                let mut sc = Vec::with_capacity(shortlist.len());
+                let mut sk = Vec::with_capacity(shortlist.len());
+                for (lp, key) in shortlist {
+                    if (lp as usize) >= c0 && (lp as usize) < c1 {
+                        sc.push(lp);
+                        sk.push(key);
+                    }
+                }
+                if sc.len() >= cfg.top_k {
+                    cands = sc;
+                    cand_keys = sk;
+                }
+            }
+        }
         let n_cand = cands.len();
         {
             let e = &cx.e;
