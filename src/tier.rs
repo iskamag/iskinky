@@ -43,7 +43,7 @@ static PLACED: RwLock<Option<Weights>> = RwLock::new(None);
 fn is_expert(name: &str) -> bool { name.contains("_exps") }
 
 /// `token_embd.weight` (469 MiB) is only read as 1..8 sparse rows/step (`+2.3 us/step` over PCIe),
-/// so placing it in pinned mapped host RAM frees 469 MiB VRAM (+24K KV4 tokens) at ~0% tok/s cost.
+/// so placing it in pinned mapped host RAM frees 469 MiB VRAM (+24K KIVI tokens) at ~0% tok/s cost.
 /// Set `INK_DEVICE_EMBD=1` to force it back onto device VRAM.
 fn is_host_always(name: &str) -> bool {
     name == "token_embd.weight" && std::env::var("INK_DEVICE_EMBD").map_or(true, |v| v == "0")

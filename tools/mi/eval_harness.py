@@ -425,7 +425,7 @@ class LocalServe(Backend):
     def _argv(self) -> list[str]:
         argv = ["serve-paged", "-m", self.model, "--port", str(self.port),
                 "-b", str(self.max_streams), "-c", str(self.ctx),
-                "--kv4", "--loop-cd", str(self.loop_cd)]
+                "--kivi72", "--loop-cd", str(self.loop_cd)]
         if self.qualia:
             argv += ["--qualia", self._container_path(self.qualia)]
         if self.dspark:

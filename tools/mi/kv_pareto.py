@@ -54,11 +54,11 @@ LOOP_KV_TABLE: dict[str, tuple[int, int, float, float, int, bool]] = {
 KV_MODES: dict[str, tuple[str, int, int, float, bool]] = {
     "fp16": ("--fp16-kv", 256, 256, 0.0000, True),
     "kv8":  ("--kv8",     128, 128, 0.0108, True),
-    "kv4":        ("--kv4",              128,  68, 0.0089, True),   # Lloyd-Max WHT-128 full + KV8 SWA
-    "all48_kv4":  ("--kv4-all",           68,  68, 0.0144, True),   # Lloyd-Max WHT-128 on all 48 slots (full + SWA)
     "kivi72":     ("--kivi72",            72,  72, 0.0090, True),   # LS-KIVI-72 all-48 (K4/V4, 36 KiB/page, 0 WHT)
     "kivi64":     ("--kivi64",            64,  64, 0.0094, True),   # PF-KIVI-64 all-48 (SWA K3/V4, Full K4/V3, 32 KiB/page, 64B CL)
-    # Atlas research modes (--include-atlas):
+    # Atlas / legacy research modes (--include-atlas):
+    "kv4":        ("--kv4 [removed]",    128,  68, 0.0089, False),  # Legacy Lloyd-Max WHT-128 full + KV8 SWA
+    "all48_kv4":  ("--kv4-all [removed]", 68,  68, 0.0144, False),  # Legacy Lloyd-Max WHT-128 on all 48 slots
     "full4_swa3": ("--kv4-swa3 [atlas]",  52,  68, 0.0142, False),  # 4-bit full + 3-bit SWA (worst=0.082)
     "all48_kv3":  ("--kv3-all [atlas]",   52,  52, 0.0277, False),
     "full_k4v2":  ("--kv4-v2 [atlas]",    68,  52, 0.0182, False),  # avg(68,36)=52 B/row

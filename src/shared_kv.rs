@@ -198,15 +198,31 @@ pub fn prefill_stream(eng: &Engine, seq: usize, toks: &[u32], p0: usize, min_kpo
     let opts = crate::engine::PrefillOpts {
         skip_full_kv_write: false, skip_swa_kv_write: false, swa_min_kpos: min_kpos,
     };
+    let (probe_on, probe_last_only) = eng.probe.borrow().as_ref()
+        .map(|p| (p.enabled, p.last_only)).unwrap_or((false, false));
     let mut at = 0usize;
     let mut last = None;
     while at < toks.len() {
         let t = (toks.len() - at).min(eng.chunk);
+        let is_last = at + t == toks.len();
+        let flush_chunk = probe_on && (!probe_last_only || is_last);
+        if probe_on && probe_last_only {
+            eng.probe.borrow_mut().as_mut().unwrap().enabled = is_last;
+        }
         let cb = eng.gpu.cmd();
-        eng.encode_prefill_ex(seq, &cb, p0 + at, t, at + t == toks.len(), true, opts);
+        eng.encode_prefill_ex(seq, &cb, p0 + at, t, is_last, true, opts);
         cb.commit();
-        last = Some(cb);
+        if flush_chunk {
+            cb.waitUntilCompleted();
+            let ids = if probe_last_only { &toks[toks.len() - 1..] } else { &toks[at..at + t] };
+            eng.probe.borrow_mut().as_mut().unwrap().finish_step(ids);
+        } else {
+            last = Some(cb);
+        }
         at += t;
+    }
+    if probe_on && probe_last_only {
+        eng.probe.borrow_mut().as_mut().unwrap().enabled = true;
     }
     if let Some(cb) = last { cb.waitUntilCompleted(); }
     eng.paged_finish_prefill_on(seq);

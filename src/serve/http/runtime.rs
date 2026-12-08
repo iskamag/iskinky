@@ -36,9 +36,9 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     };
     let kv_fmt = eng.kv_format().label();
     eprintln!(
-        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv_fmt={}, kv_host={}, kv8={}, kv4={}, kv4_swa={}, swa_window={}, loop_cd={}, prefill_fast={}, prefix_sharing={}, chunk_reuse={}, swa_replay={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
-        cfg.model_id, cfg.max_batch, eng.max_ctx, kv_fmt, eng.kv_host, eng.kv8, eng.kv4, eng.kv4_swa, eng.swa_window(), eng.loop_cd.get(), eng.prefill_fast(),
-        cfg.prefix_sharing, cfg.chunk_reuse, cfg.chunk_swa_replay, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
+        "[inkling serve-paged] listening on http://{addr} (model={}, max_batch={}, max_ctx={}, kv_fmt={}, kv_host={}, kv8={}, swa_window={}, loop_cd={}, prefill_fast={}, prefix_sharing={}, chunk_reuse={}, stitch_pad={}, swa_replay={}, host_cache_mib={}, cpu_offload={}, spec_draft={}, ikv={})",
+        cfg.model_id, cfg.max_batch, eng.max_ctx, kv_fmt, eng.kv_host, eng.kv8, eng.swa_window(), eng.loop_cd.get(), eng.prefill_fast(),
+        cfg.prefix_sharing, cfg.chunk_reuse, cfg.stitch_pad, cfg.chunk_swa_replay, cfg.host_cache_mib, cfg.cpu_offload, cfg.spec.max_draft, cfg.ikv_paths.len()
     );
 
     let shared = Arc::new((
@@ -53,8 +53,6 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
             max_full_toks,
             streams: cfg.max_batch,
             kv8: eng.kv8,
-            kv4: eng.kv4,
-            kv4_swa: eng.kv4_swa,
             kv_fmt,
             kv_host: eng.kv_host,
             swa_window: eng.swa_window(),
@@ -84,6 +82,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
     let mut engine = PagedBatchEngine::new(eng, cfg.max_batch)
         .with_prefix_sharing(cfg.prefix_sharing)
         .with_chunk_reuse(cfg.chunk_reuse)
+        .with_stitch_pad(cfg.stitch_pad)
         .with_chunk_swa_replay(cfg.chunk_swa_replay)
         .with_host_cache_mib(cfg.host_cache_mib)
         .with_cpu_offload(cfg.cpu_offload, 256)

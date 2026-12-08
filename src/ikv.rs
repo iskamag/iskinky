@@ -6,11 +6,10 @@
 //!   - Prepends an optional throwaway `bos_sink` prefix (default 8 tokens; 0 for pos-0 exact prefix
 //!     cartridges) during prefill, then strips it via `Engine::gpu_reloc_paged_rows` so token 0 of
 //!     an arbitrary-offset file never absorbs the BOS attention sink.
-//!   - Stores raw full-attention pages (`fp16`, `kv8`, or `WHT-KV4`) alongside the exact token IDs.
-//!   - In v2 (default), also stores the trailing SWA window (up to 32 pages / 1024 tokens, `kv8`
-//!     under `--kv4`/`--kv8` or `fp16`) and the 48-slot 3-tap conv seam (`CS_SEQ * 4` bytes) at the
-//!     end of the file, enabling zero-replay paste for sub-1024-token files AND arbitrary-offset
-//!     end-of-prompt files alike!
+//!   - Stores raw full-attention pages (`fp16`, `kv8`, `kivi64`, or `kivi72`) alongside the exact token IDs.
+//!   - In v2 (default), also stores the trailing SWA window (up to 32 pages / 1024 tokens) and the
+//!     48-slot 3-tap conv seam (`CS_SEQ * 4` bytes) at the end of the file, enabling zero-replay paste
+//!     for sub-1024-token files AND arbitrary-offset end-of-prompt files alike!
 //!   - Mounts whole files OR arbitrary page-aligned slices (`sed`/ranged reads!) directly into
 //!     `PagedBatchEngine`'s `ChunkCache` (GPU VRAM or Host RAM spill tier) for cross-user &
 //!     multi-agent reuse at ANY offset with zero full-slot recomputation!
@@ -31,20 +30,16 @@ pub const IKV_VERSION: u32 = 2;
 pub const IKV_ALIGN: usize = 4096;
 pub const DEFAULT_BOS_SINK: usize = 8;
 
-/// KV storage encoding stored in an `.ikv` cartridge.
+/// KV storage encoding stored in an `.ikv` cartridge (explicit discriminants preserve wire layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum IkvMode {
     Fp16 = 0,
     Kv8 = 1,
-    Kv4 = 2,
-    Kv4All = 3,
     Kivi64 = 4,
     Kivi72 = 5,
-    Kv4SwaKivi64 = 6,
     Kv8SwaKivi64 = 7,
     Fp16SwaKivi64 = 8,
-    Kv4SwaKivi72 = 9,
     Kv8SwaKivi72 = 10,
     Fp16SwaKivi72 = 11,
     Kivi72SwaKivi64 = 12,
@@ -57,16 +52,12 @@ impl IkvMode {
         match (eng.full_fmt, eng.swa_fmt) {
             (KvFmt::Kivi64, KvFmt::Kivi64) => IkvMode::Kivi64,
             (KvFmt::Kivi72, KvFmt::Kivi72) => IkvMode::Kivi72,
-            (KvFmt::Kv4, KvFmt::Kivi64) => IkvMode::Kv4SwaKivi64,
             (KvFmt::Kv8, KvFmt::Kivi64) => IkvMode::Kv8SwaKivi64,
             (KvFmt::Fp16, KvFmt::Kivi64) => IkvMode::Fp16SwaKivi64,
-            (KvFmt::Kv4, KvFmt::Kivi72) => IkvMode::Kv4SwaKivi72,
             (KvFmt::Kv8, KvFmt::Kivi72) => IkvMode::Kv8SwaKivi72,
             (KvFmt::Fp16, KvFmt::Kivi72) => IkvMode::Fp16SwaKivi72,
             (KvFmt::Kivi72, KvFmt::Kivi64) => IkvMode::Kivi72SwaKivi64,
             (KvFmt::Kivi64, KvFmt::Kivi72) => IkvMode::Kivi64SwaKivi72,
-            (KvFmt::Kv4, KvFmt::Kv4) => IkvMode::Kv4All,
-            (KvFmt::Kv4, _) => IkvMode::Kv4,
             (KvFmt::Kv8, _) => IkvMode::Kv8,
             _ => IkvMode::Fp16,
         }
@@ -76,19 +67,15 @@ impl IkvMode {
         match v {
             0 => Ok(IkvMode::Fp16),
             1 => Ok(IkvMode::Kv8),
-            2 => Ok(IkvMode::Kv4),
-            3 => Ok(IkvMode::Kv4All),
             4 => Ok(IkvMode::Kivi64),
             5 => Ok(IkvMode::Kivi72),
-            6 => Ok(IkvMode::Kv4SwaKivi64),
             7 => Ok(IkvMode::Kv8SwaKivi64),
             8 => Ok(IkvMode::Fp16SwaKivi64),
-            9 => Ok(IkvMode::Kv4SwaKivi72),
             10 => Ok(IkvMode::Kv8SwaKivi72),
             11 => Ok(IkvMode::Fp16SwaKivi72),
             12 => Ok(IkvMode::Kivi72SwaKivi64),
             13 => Ok(IkvMode::Kivi64SwaKivi72),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown ikv mode {v}"))),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown or deprecated ikv mode {v}"))),
         }
     }
 
@@ -97,14 +84,10 @@ impl IkvMode {
         match self {
             IkvMode::Fp16 => (KvFmt::Fp16, KvFmt::Fp16),
             IkvMode::Kv8 => (KvFmt::Kv8, KvFmt::Kv8),
-            IkvMode::Kv4 => (KvFmt::Kv4, KvFmt::Kv8),
-            IkvMode::Kv4All => (KvFmt::Kv4, KvFmt::Kv4),
             IkvMode::Kivi64 => (KvFmt::Kivi64, KvFmt::Kivi64),
             IkvMode::Kivi72 => (KvFmt::Kivi72, KvFmt::Kivi72),
-            IkvMode::Kv4SwaKivi64 => (KvFmt::Kv4, KvFmt::Kivi64),
             IkvMode::Kv8SwaKivi64 => (KvFmt::Kv8, KvFmt::Kivi64),
             IkvMode::Fp16SwaKivi64 => (KvFmt::Fp16, KvFmt::Kivi64),
-            IkvMode::Kv4SwaKivi72 => (KvFmt::Kv4, KvFmt::Kivi72),
             IkvMode::Kv8SwaKivi72 => (KvFmt::Kv8, KvFmt::Kivi72),
             IkvMode::Fp16SwaKivi72 => (KvFmt::Fp16, KvFmt::Kivi72),
             IkvMode::Kivi72SwaKivi64 => (KvFmt::Kivi72, KvFmt::Kivi64),
@@ -116,14 +99,10 @@ impl IkvMode {
         match self {
             IkvMode::Fp16 => "fp16",
             IkvMode::Kv8 => "kv8",
-            IkvMode::Kv4 => "kv4",
-            IkvMode::Kv4All => "kv4-all",
             IkvMode::Kivi64 => "kivi64",
             IkvMode::Kivi72 => "kivi72",
-            IkvMode::Kv4SwaKivi64 => "kv4+swa-kivi64",
             IkvMode::Kv8SwaKivi64 => "kv8+swa-kivi64",
             IkvMode::Fp16SwaKivi64 => "fp16+swa-kivi64",
-            IkvMode::Kv4SwaKivi72 => "kv4+swa-kivi72",
             IkvMode::Kv8SwaKivi72 => "kv8+swa-kivi72",
             IkvMode::Fp16SwaKivi72 => "fp16+swa-kivi72",
             IkvMode::Kivi72SwaKivi64 => "kivi72+swa-kivi64",
@@ -337,10 +316,8 @@ impl IkvCartridge {
     pub fn validate_for_engine(&self, eng: &Engine) -> Result<(), String> {
         let (full_fmt, swa_fmt) = self.header.mode.fmts();
         let kvb = if matches!(full_fmt, crate::kivi::KvFmt::Fp16) { 2 } else { 1 };
-        let kv4 = full_fmt.is_kv4();
         let blob = crate::engine::KvFormat {
             kvb,
-            kv4,
             full_fmt,
             swa_fmt,
             n_full_slots: self.header.n_full as usize,
@@ -642,7 +619,7 @@ pub fn pack_ikv(
         } else {
             // Stream-relocate 1 output SWA page at a time using a single temp SWA page so `pack-ikv`
             // never needs more SWA pages than normal single-stream prefill (works on tight 1-stream
-            // `--kv4` pools and busy live servers!).
+            // `--kivi72` pools and busy live servers!).
             let (src_swa_pt, src_swa_wrap, tmp_pid, keep_lp) = {
                 let mut pg = eng.paged.borrow_mut();
                 let p = pg.as_mut().unwrap();
@@ -907,7 +884,7 @@ mod tests {
         // 1. v1 backward compatibility (seam = None)
         let hdr_v1 = IkvHeader {
             version: 1,
-            mode: IkvMode::Kv4,
+            mode: IkvMode::Kivi72,
             bos_stripped: DEFAULT_BOS_SINK as u32,
             n_tokens: tokens.len() as u32,
             n_pages: 4,
@@ -943,7 +920,7 @@ mod tests {
         let seam_off = align_up(payload_end, IKV_ALIGN);
         let hdr_v2 = IkvHeader {
             version: IKV_VERSION,
-            mode: IkvMode::Kv4,
+            mode: IkvMode::Kivi72,
             bos_stripped: 0,
             n_tokens: tokens.len() as u32,
             n_pages: 4,
@@ -957,7 +934,7 @@ mod tests {
             swa_page_bytes: 32,
             cs_bytes: cs_seam.len() as u32,
             seam_off: seam_off as u64,
-            label: "src/kv4.rs".into(),
+            label: "src/kivi.rs".into(),
         };
         let tmp_v2 = std::env::temp_dir().join("inkling_test_roundtrip_v2.ikv");
         write_ikv_file(&tmp_v2, &hdr_v2, &tokens, &pages, Some(&seam)).unwrap();

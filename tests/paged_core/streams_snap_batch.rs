@@ -51,16 +51,6 @@ fn rows(eng: &Engine, seq: usize, pos: usize) -> Vec<Vec<u8>> {
                 let pb = class.page_bytes;
                 class.buf.read_range::<u8>((i * class.n_pages + pid as usize) * pb, pb)
             }
-        } else if eng.slot_kv4(swa) {
-            let mut v = Vec::with_capacity(2 * NKV * 68);
-            for which in 0..2 {
-                for g in 0..NKV {
-                    let blk = ((i * class.n_pages + pid as usize) * 2 * NKV + which * NKV + g) * inkling::kv4::KV4_BLK_BYTES;
-                    v.extend(class.buf.read_range::<u8>(blk + off * 64, 64));
-                    v.extend(class.buf.read_range::<u8>(blk + inkling::kv4::KV4_BLK_WORDS_BYTES + off * 4, 4));
-                }
-            }
-            v
         } else {
             let mut v = Vec::with_capacity(2 * NKV * HD * class.kvb);
             for which in 0..2 {

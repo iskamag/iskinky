@@ -1,5 +1,5 @@
-//! End-to-end GPU integration test for Vision (`inkling2v`) + Paging (`--kv4`) + Host-RAM Spill/Promotion
-//! + SCR (`apply_scr_with_keys` / `k_kv4_reloc_rows`) + `--spec-loop` (`l2t`).
+//! End-to-end GPU integration test for Vision (`inkling2v`) + Paging (`--kivi72`) + Host-RAM Spill/Promotion
+//! + SCR (`apply_scr_with_keys`) + `--spec-loop` (`l2t`).
 //!
 //! Run: `flock /tmp/inkling-gpu.lock env INK_VRAM_RESERVE=536870912 INK_CHUNK=64 cargo test --release --test vision_scr_paged -- --ignored --nocapture`
 
@@ -155,15 +155,15 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         enc_a.n_tokens, enc_a.hash, enc_b.n_tokens, enc_b.hash
     );
 
-    // Tight 128 MiB GPU page budget (min 88 MiB = 35 SWA + 2 full pages; leaves ~15 spare SWA pages)
+    // Tight 150 MiB GPU page budget (~84 SWA + ~92 full pages under KIVI72)
     // so 4 filler prompts genuinely trigger Host-RAM spill + promotion in Test 2!
-    let budget = PageBudget { total_mib: Some(256), swa_split: Some(0.82) };
+    let budget = PageBudget { total_mib: Some(150), swa_split: Some(0.82) };
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
             max_ctx: 2048,
-            kv8: true,
-            kv4: true,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
             streams: 2,
             page_budget: Some(budget),
             ..Default::default()
@@ -172,7 +172,7 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
     let tk = Tokenizer::load(&eng.g);
 
     // -------------------------------------------------------------------------
-    // TEST 1: Multi-page cross-chunk (`INK_CHUNK=64`, 81 vision tokens) prefill under --kv4
+    // TEST 1: Multi-page cross-chunk (`INK_CHUNK=64`, 81 vision tokens) prefill under --kivi72
     // -------------------------------------------------------------------------
     let sys_pad = "Always name the exact colors and shapes you see in one short sentence.";
     let (p_a1, ov_a1, img_pos_a1) = build_chat_image_prompt(&tk, sys_pad, &enc_a, "What shape and colors are in this image?");
@@ -294,8 +294,8 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
     }
 
     // -------------------------------------------------------------------------
-    // TEST 3: Vision + SCR (`apply_scr_with_keys`) under `--kv4`
-    //   3a: Unaligned prefix edit (+13 tok shift) -> relocates Image A via `k_kv4_reloc_rows` + SWA seam replay
+    // TEST 3: Vision + SCR (`apply_scr_with_keys`) under `--kivi72`
+    //   3a: Unaligned prefix edit (+13 tok shift) -> relocates Image A via host KIVI row relocation + SWA seam replay
     //   3b: Same-size Image A -> Image B swap under SCR -> MUST NOT reuse Image A's KV pages!
     // -------------------------------------------------------------------------
     {
@@ -310,14 +310,14 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         eng.set_embd_overrides(0, &ov_old);
         let _ = sess.prefill(&p_old);
 
-        // 3a. Shift Image A by an unaligned insertion (+13 tokens in system prompt -> forces k_kv4_reloc_rows!)
+        // 3a. Shift Image A by an unaligned insertion (+13 tokens in system prompt -> forces unaligned row reloc!)
         let sys_shifted = format!(
             "Extra shifted prefix words one two three four five six seven eight nine. {sys_long}"
         );
         let (p_shift, ov_shift, img_pos_shift) = build_chat_image_prompt(&tk, &sys_shifted, &enc_a, "What shape and colors are in this image?");
         let keys_shift = build_vision_cache_keys(&p_shift, &ov_shift);
         let shift_delta = p_shift.len() as isize - p_old.len() as isize;
-        assert_ne!(shift_delta % 32, 0, "shift must be non-32-aligned to exercise k_kv4_reloc_rows");
+        assert_ne!(shift_delta % 32, 0, "shift must be non-32-aligned to exercise unaligned row relocation");
 
         let scr_cfg = ScrConfig::default();
         let st_shift = apply_scr_with_keys(&eng, 0, &keys_old, &keys_shift, &p_shift, &ov_shift, scr_cfg);
@@ -367,7 +367,7 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
     }
 
     // -------------------------------------------------------------------------
-    // TEST 4: Vision + `--kv4` + Zero-VRAM `--spec-loop` (`l2t`)
+    // TEST 4: Vision + `--kivi72` + Zero-VRAM `--spec-loop` (`l2t`)
     // -------------------------------------------------------------------------
     {
         let free_before = eng.paged.borrow().as_ref().unwrap().free_pages(1);
@@ -381,7 +381,7 @@ fn vision_paging_host_spill_scr_and_spec_loop_e2e() {
         let txt = decode_text(&tk, &gen);
         let lo = txt.to_ascii_lowercase();
         eprintln!(
-            "[vision-test 4] Vision + --kv4 + --spec-loop(l2t): rounds={} acc={}/{} -> {txt:?}",
+            "[vision-test 4] Vision + --kivi72 + --spec-loop(l2t): rounds={} acc={}/{} -> {txt:?}",
             sess.spec_stats.verify_rounds, sess.spec_stats.draft_accepted, sess.spec_stats.draft_proposed
         );
         assert!(sess.spec_stats.verify_rounds > 0 && sess.spec_stats.draft_accepted > 0);

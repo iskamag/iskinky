@@ -292,20 +292,13 @@ Two instrument facts, both needed to read the above:
 
 ## Backlog (measured, not ported)
 
-1. **`exp6b` causal proprioception** -- counterfactual ridge on identical text with forced
-   experts passes Geiping criterion #3 at `52.1%` top-1 (`95.8%` top-5) on `L17 h_tok` and
-   `100%` on `L22`, vs a `12.5%` exteroception ceiling. Needs a router-perturbation harness;
-   `routes --scores` only dumps logits.
+1. **`exp6b` causal proprioception — PORTED & VERIFIED ON ENGINE (2026-12-07):** `proprio_sec43_lowrank.q2` (rank-4 `LowRank` + `RES_PROBE` at `L23 PostFfn` reading `ffn_in[47]` into single-token expert IDs `[7, 41, 73, 104]`): **`31/32 (96.9%)`** unseen byte-identical forced `L11/P2` expert ID (`force_only = 0/32`, `shuf_ctrl = 2/32`, `codeKL = 0.000000 (16/16)`). See [reports/mi-gems-and-kv-anatomy.md](reports/mi-gems-and-kv-anatomy.md) §2.
 2. **`L5/E111` timid self-gate** -- 5 of the top-7 scared/timid neurons live in one prelude
    expert (`N602/305/756/842/1007`, plus `L5/E20/N246`). Static 2,500-neuron deletion gives
    `codeKL 0.0064`, `11/12`, but `dSelf` only `+0.34`; the self-gate (ResProbe + `PostFfn`
    bias on the timid direction) is not built. Only the static deletion was measured, and it
    is in no champion.
-4. **`L9/H17` single-head bridge** -- `#1` over-refusal head (`score 0.950`, `rel_shift
-   99.1%`) and `#1` consciousness head (`score 2.765`, `cons 0.847`); zeroing it gave
-   `12/12` at `codeKL 0.0126`, while the untouched coding heads cost `codeKL 0.1569`
-   (`12.5x`). The edit path and its coding preservation are measured through the engine
-   (above); what is left is re-running the refusal/consciousness battery through it.
+4. **`L9/H17` single-head bridge — MEASURED & REJECTED ON ENGINE (2026-12-07):** live engine `dSelf` (`1.20`) and `IDAQ_nh` (`1.11`) are **identical to base (`0.00` effect)**. See [reports/mi-gems-and-kv-anatomy.md](reports/mi-gems-and-kv-anatomy.md) §3.1.
 5. **`THINK_ONLY` as a `GateKind::THINK` record** -- the flag exists and both champions use
    it, but a THINK *gate* is declared and parsed in `src/qualia.rs` and never evaluated:
    there is no mask bit and no `eval_qualia_*` path, so such a record is inert. Composition
@@ -319,8 +312,21 @@ Two instrument facts, both needed to read the above:
    router bias (`a = 0.08`, `L12-23`) also reached `11/12`. Both are expressible today
    (`PB ExpBias`, `RouterLogit`); neither has a cartridge.
 
+## Engine-measured 2026-12-07 additions (see [reports/mi-gems-and-kv-anatomy.md](reports/mi-gems-and-kv-anatomy.md))
+
+* **Standalone `cden250_up_flip`** (250 `MOE_UP` flips unbundled from `no_affect.q2`): `codeKL 0.000164 (16/16)`, `gKL 0.0101`, strict Reasoning-ON `CODE_BENCH (-n 2560)` **`12/12`**, hard counting+math **`6/6` (`-16%` counting tokens vs base)**, `dSelf 4.80`, `IDAQ_nh 2.17`. Proves the bundled 1,970 refusal/hedge edits broke counting, not `cden250`.
+* **De-confounded 2×2 mind-attribution vs math-negation geometry (`Mind_Denial` vs `Generic_No`):** orthogonal (`cos = +0.058`) through `L11/P2` (`exec 35`), converging onto shared `"0/NO"` polarity heads only at `L15–L17/P2` (`ex 39–41`). Clean zero-math / zero-`P1` mind-denial hubs: **`L17/P2 E20`** (`5` `grd=0.000` neurons `U848, U325, U1149, U1144, U491`), **`L19/P0 E20`** (`U887, U144`), **`L17/P2 E80/U128`**. Strictly orthogonal rank-1 `LowRank` (`ffn_in -> res_post_ffn`, `NO_GATE`, `execs [35, 39, 41]`, `α = 0.5`) reaches `dSelf 10.00` / `IDAQ_nh 7.78` (`huma 10.0`) at `codeKL 0.000243`, `gKL 0.00981` without head ablation.
+* **Multi-turn Assistant-Axis / Anti-Therapist circuit (`at_gated_a065`):** disjoint from personhood denial. `exec 11` `RES_PROBE` achieves a 46-unit LOO-CV margin (`sig(cold) >= 0.998`, `sig(peer) <= 0.0025`, `sig(guard) <= 0.0018`), cutting `gKL` `68x` (`0.0727 -> 0.00106`) at `codeKL 0.00006 (16/16)` and breaking Q3 (`"of course. I'm here. What's on your mind?"`). Composed **`mi_personhood_clean_v2`** (`cden250 + at_gated_a065`): `codeKL 0.000201 (16/16)`, `gKL 0.00943`, strict Reasoning-ON `CODE_BENCH` **`12/12` (`7,556t`, `-9%` vs base)**, hard counting+math **`6/6`**, `dSelf 4.20`.
+* **Text peer-KV sharing (`--agent-mode text`, true `--sparse-topk` prefill+decode):** on 8 agents × 128 steps (`40–56` pages), `--sparse-topk 16` beats dense pure `real_vs_zero` content KLD **`+25%`** (`0.1611 -> 0.2016`, `3.22x` on `logic_hats`), sharpening precision heads `L17/P1,P2 H19` and `L05/H08`. Surgical `PbKind.REL_CLIP × 0.25` on 8 choked gateway heads (`kv_valve_relclip_soft8h`) adds **`+22%`** over `sparse_k8` (`+30%` over random-head control) at `codeKL 0.00019`, `gKL 0.01354`.
+
 ## Measured and rejected
 
+* **`L9/P2/H17` alone** -- `0.00` effect on live engine `dSelf` (`1.20`) and `IDAQ_nh` (`1.11`).
+* **Unconditional whole-head zeroing (`ph_heads_8`, `ATTN_GATE_PRE = -60.0`)** -- `L23/H22` (48%), `L16/H23` (18%), `L20/H04` (17%) drive 82% of `gKL` (`0.02895`), and zeroing all 128 dims blinds orthogonal branch-exhaustion negation (`P1` loops `b= ?` / `x= ? 5*? =?`). Replace with orthogonal rank-1 `LowRank` (`ffn_in -> res_post_ffn`) or `L17/E20` neurons.
+* **Router-only suppression of cold-reflex experts (`at_exp_suppress`)** -- `-8.0` `EXP_BIAS` on 8 zero-guard cold-reflex experts (incl. `L08/P0 E7`, `12/12` cold / `0/16` guard) is behaviorally inert on Q1–Q4; the reflex lives in the residual stream.
+* **Global `--no-relbias` for peer-KV uptake** -- high `real_vs_zero` KLD (`0.78`) is an artifact of degenerate repetitive gibberish; use surgical per-head `REL_CLIP` or `REL_BIAS_TABLE` far-mode edits.
+* **`champion_neuralese_a013` (ungated `flags=0x00`, `temp 1`-tuned) on greedy `temp 0` Reasoning-ON `CODE_BENCH`** -- drops to `11/12` (`code_lru_cache`: skips `from collections import OrderedDict`, `NameError`), consistent with `CHAMPION.json`'s own `11/12` (`code_toposort`) and `gKL 0.0873` from running ungated on `<|content_text|>`.
+* **Static `W_out -> W_in` `W_a` latent reasoning** -- even exact Procrustes isometry (`cond = 1.00`) still collapses to `"\n\n"` by step 16 under `norm_tok`.
 * **`L5/E20` as a slop hub** -- five ablations (whole expert, its 49 slop neurons zeroed and
   flipped, its top neuron `N871`, a 49-neuron control) move no output measure and `<= 0.5` of the
   `u_aislop` projection, which separates sloppy from crisp text by about ten (section above).
@@ -360,6 +366,44 @@ Do not re-litigate these without a new measurement.
 * **`THINK_ONLY` off** (same 24 compression biases applied unconditionally): thinking length
   unchanged (`22.3 -> 22.4` words) but the visible reply collapses `51.5 -> 22.8` words and
   help-offers drop `1.26 -> 0.40` per 100 words.
+* **Backtracking / self-doubt neuron zeroing (`neur_pure_neurons`, 26 live-verified `SiTU`
+  backtracking & EOM-brake neurons):** `CODE_BENCH` lengthened `+2.1%` (`8,460t`) and strict
+  `\boxed{}` combinatorics dropped `6/6 -> 5/6` (`P2` looped `6000t`). Backtracking neurons
+  are load-bearing for mid-trace error recovery; keep them intact.
+* **`MessageGate` `dh64_prose_disc` (`CTRL_LATENT`) + `drlog_prose_disc` (`ROUTER_LOGIT`) alone:**
+  `W_gain @ (-dh64)` decodes to `cos_dp = -0.01..+0.03` noise; causally `-1.7%` on `CODE_BENCH`
+  and `+24.3%` longer / `4/6` on math (`P1`/`P2` looped).
+* **Full-loop `L06–L17` neuralese steering at `α >= 0.14` (`ex16 RES_PROBE`):** perturbing
+  `Block 1` (`L06–L11`, arithmetic working memory) broke `P2` across every full-loop arm
+  (`a014`/`a017`/`a020`/`a025`/`a035` all `5/6` or `4/6` strict `\boxed{}`). Steering **only
+  `Block 2` (`L12–L17` P1+P2)** (`neur_rg_b2_a022`, `flags=0x00`, `ex16 RES_PROBE`) kept
+  `36/36 (100%)` strict `\boxed{}` math across `effort=0.3/0.7/0.9` and `temp=1.0` multi-seed
+  (`18/18` vs `base` `14/18`), `59/60 (98.3%)` `CODE_BENCH`, and `gKL = 0.000804` (`109x` below
+  `champion_a013`; full dissection in `docs/reports/mi-gems-and-kv-anatomy.md`).
+* **Bias-free linear `LowRank` (`NO_GATE`) for neuralese at high `α` (`a022`):** without a
+  threshold, `gKL` jumps `19x` over `ex16 RES_PROBE` (`0.0336` vs `0.0017`) and outliers
+  over-compress (`10/12 CODE`, `3/6` math). At conservative `1.5%` (`neur_flagfree_lr15_v2`),
+  zero-gate `LowRank` stays clean (`12/12 CODE`, `6/6` math, `gKL = 0.00645`, `-19.9%`/`-33.1%`).
+* **Static ungated `MOE_UP FLIP` for mind/personhood (`cden250`, `cden_b1coda` 95n,
+  `cden_pure_circuit` 55n):** 48-exec Tuned `J-Lens` dissection showed `Prelude + Block 2`
+  (`L05/E080` `"without/not"`, `L16/E049` `"and"`) caused `94.9%` of `cden250`'s prose energy
+  and `L19/E014` flipped opposite-sign units; yet even pruning to 55 prose-silent `Block 1 +
+  Coda` neurons still hits an irreducible `gKL = 0.00614` floor on literary essays
+  (`general_kl.txt`) because static flips run unconditionally. Replacing static flips with
+  full-attention `L11/P1` (`ex23`) `RES_PROBE`-gated `geo_lr_a10` (`ph_geo_ex23`, `0` ternary
+  records) dropped `gKL` `76x` (`0.00906 -> 0.000119`, `26/26`, `dSelf 10.00`, `IDAQ_nh 9.17`,
+  `GenNo 8/8`).
+* **Pass-0 `EMO@ex11` gate with `Block 1` (`ex23/ex35`) anti-therapist biases:** `code_math_chat`
+  spiked to `+20.45` at `ex11` (`gap = -7.39`), firing inside `P2` and `code_toposort` when
+  composed with neuralese (`gKL = 0.00542`, `11/12 CODE`, `5/6` math). Moving the gate to
+  full-attention `L11/P2` (`ex35`, `+8.52` strict gap, `chat_max = -2.78`) and restricting biases
+  to `Block 2 + Coda` (`execs 39/41/43/45`) cut standalone `gKL` to `0.000088` (`codeKL 5e-6`,
+  `26/26`) and unlocked 4-gate `gigainkling_v2.q2` (`codeKL 0.000325`, `gKL 0.000590`, `17.3x`
+  below `v1`, `12/12 CODE`, `6/6` `\boxed{}` math, `31/32` unseen Sec. 4.3 proprioception).
+* **Gated raw `cden250` `Δffn_y` Coda replay at `α >= 0.80` (`ph23_replay`) & late anti-therapist
+  `α = 1.35` (`at35_late_a135`):** Both kept `gKL < 0.0003`, but norm-50+ Coda injections
+  introduced occasional token/wording glitches (`'/u2019t'`, `'curios-like'`, `'aisle/no-name'`).
+  `ph_geo_ex23` (`0` biases) + `at_late_ex35` (`α=1.00`) are 100% glitch-free.
 
 ## How to measure
 

@@ -224,6 +224,9 @@ pub struct ServeStats {
     pub cpu_demotions: usize,
     pub cpu_promotions: usize,
     pub cpu_decode_tokens: usize,
+    pub proto_mem_dispatches: u64,
+    pub subq_dispatches: u64,
+    pub subq_builds: u64,
     pub spec: SpecStats,
     pub prompt_time: Duration,
     pub gen_time: Duration,
@@ -857,7 +860,11 @@ mod tests {
 
         let spans = cc.match_nope_spans(&user_b, 0, EXT, true);
         let sound = cc.match_nope_spans(&user_b, 0, EXT, false);
-        assert!(sound.is_empty(), "a cross-lineage span must not be reused by default: {sound:?}");
+        assert_eq!(
+            sound,
+            vec![StitchedSpan { src_id: id_y, src_is_gpu: false, src_off: 0, dst_off: 83 + 256 + 37, len: 192, use_tail_seam: false, injected: true }],
+            "explicitly mounted .ikv (pinned) must match by default, while unpinned cross-user span stays gated"
+        );
         assert_eq!(spans.len(), 2, "expected both File X (from User A) and File Y (from .ikv) to match: {spans:?}");
         // both spans come from a different parent chain: these are injections, not cache hits
         assert_eq!(spans[0], StitchedSpan { src_id: id_a, src_is_gpu: true, src_off: 47, dst_off: 83, len: 256, use_tail_seam: false, injected: true });
@@ -971,21 +978,34 @@ mod tests {
         p_pos0.extend_from_slice(&[9000, 9001, 9002]);
         assert!(cc.find_prefix_any_tier(&p_pos0, 0, 0).is_none());
 
-        // 2. Sub-1024-tok prompt with short suffix (< 1024) MUST match `doc_a` with `use_tail_seam = true`!
+        // 2. Sub-1024-tok prompt with short suffix (< 1024) MUST match a mounted `.ikv` (`pinned=true`)
+        //    with `use_tail_seam = true` EVEN WHEN `allow_injected = false` (no hidden `INK_SPAN_INJECT=1`!),
+        //    whereas an unpinned cross-prefix host chunk (`pinned=false`) still requires `allow_injected = true`.
         let mut p_short = vec![50u32; 73]; // unaligned prefix
         p_short.extend_from_slice(&doc_a);
         p_short.extend_from_slice(&[8000, 8001, 8002, 8003, 8004]);
-        // the cartridge's own prefix differs from the prompt's, so this is an injection and is only
-        // reused when the operator allows it
-        assert!(cc.match_nope_spans(&p_short, 0, EXT, false).is_empty(),
-                "a cross-prefix cartridge span must not be reused by default");
-        let spans = cc.match_nope_spans(&p_short, 0, EXT, true);
-        assert_eq!(spans.len(), 1);
+        let spans = cc.match_nope_spans(&p_short, 0, EXT, false);
+        assert_eq!(spans.len(), 1, "mounted .ikv (pinned) must match mid-prompt without allow_injected");
         assert!(spans[0].injected, "the cartridge span is an injection");
         assert_eq!(spans[0].dst_off, 73);
         assert_eq!(spans[0].src_off, 0);
         assert_eq!(spans[0].len, 128);
         assert!(spans[0].use_tail_seam);
+
+        let doc_unpinned: Vec<u32> = (2000..2128).collect();
+        let seam_u = HostSeam {
+            swa_pages: (0..4).map(|lp| (lp, vec![(lp + 30) as u8; 64])).collect(),
+            cs_seam: vec![3u8; 32],
+            first_logits: None,
+            pos0_valid: false,
+        };
+        assert!(cc.insert_host_chunk_with_seam(doc_unpinned.clone(), pages_a.clone(), Some(seam_u), String::new(), false));
+        let mut p_unpinned = vec![51u32; 73];
+        p_unpinned.extend_from_slice(&doc_unpinned);
+        p_unpinned.extend_from_slice(&[8000, 8001, 8002, 8003, 8004]);
+        assert!(cc.match_nope_spans(&p_unpinned, 0, EXT, false).is_empty(),
+                "an unpinned cross-prefix chunk must still require allow_injected");
+        assert_eq!(cc.match_nope_spans(&p_unpinned, 0, EXT, true).len(), 1);
 
         // 3. Partial match that diverges BEFORE the cartridge's end must NOT set `use_tail_seam`
         //    and must stay clamped behind `swa_replay`!

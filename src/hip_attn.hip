@@ -13,11 +13,11 @@
 // One implementation, k_attn_b_tile_t<QT, TH, RS, LISTED> (docs/shared-kv.md §4.1):
 //
 //  * RS is the row source: the dense position rings (k_attn_b, k_attn_b_16), the fp16 / KV8 page pool
-//    (k_attn_b_paged*, k_attn_b_packed*) or the WHT-KV4 page pool (k_attn_b_kv4*; the policy's nibble
-//    dequant and inverse-WHT epilogue live in src/hip_kv4.hip). The arithmetic is the same for all
-//    three, so any two of them are bit-identical on the same rows.
+//    (k_attn_b_paged*, k_attn_b_packed*) or the LS-KIVI page pool (k_attn_b_kivi*; defined in
+//    src/hip_kivi.hip). The arithmetic is the same for all three, so any two of them are bit-identical
+//    on the same rows.
 //  * LISTED reads a page set: key index i is position sel[i >> 5] * 32 + (i & 31), an ascending list of
-//    mapped pages (a stream with an unmapped range, or a Quest selection). The list never holds an
+//    mapped pages (a stream with an unmapped range, or a sparse selection). The list never holds an
 //    unmapped page, so the kernel has no INVALID test; the causal mask, the window and the relative
 //    bias are computed from the positions. Contiguous is the identity list, the <false> instantiation.
 //
@@ -38,7 +38,7 @@
 //  * the next block's K/V units are fetched into registers while the current block's arithmetic
 //    runs: the page-table -> row chain (two dependent memory latencies) overlaps the block's work
 //    instead of idling the block between barriers (one block per CU at QT=16). The units are
-//    dequantised (KV8, KV4) and written to LDS at the top of the next iteration.
+//    dequantised (KV8, KIVI) and written to LDS at the top of the next iteration.
 //  * the relative bias runs only for the blocks within EXT of the tile's first query (a uniform
 //    decision per block), and the row-group reductions are plain wave shuffles.
 //  * two barriers per staged key block: one after the stage, one after the probabilities are
@@ -82,11 +82,10 @@ __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow &
 
 // ---- row sources ------------------------------------------------------------------------------------------
 
-enum RowSrc { ROWS_DENSE = 0, ROWS_PAGED = 1, ROWS_KV4 = 2, ROWS_KIVI = 3 };
+enum RowSrc { ROWS_DENSE = 0, ROWS_PAGED = 1, ROWS_KIVI = 2 };
 
 // One 16-byte unit (8 dims) of K and V of one key, in registers between fetch and store: fp16 rows
-// as int4; KV8 rows as the raw 8 code bytes (k.x, k.y) with the row's two scale words (k.z, k.w);
-// KV4 rows as the two nibble words (k.x, v.x) with the row scales (a, b).
+// as int4; KV8 rows as the raw 8 code bytes (k.x, k.y) with the row's two scale words (k.z, k.w).
 struct KvUnit { int4 k, v; float a, b; };
 
 // KV8 row scale from the two scale words of the row's first eight bytes (kernels.hip `kv_vscale`,
@@ -165,13 +164,9 @@ template <> struct Rows<ROWS_DENSE> {
         const kv_t * kr = loc ? ((const kv_t *) A) + a.k2 + (g * a.cap2 + lp) * HD : KV + a.k_base + (g * a.cap + idx) * HD;
         const kv_t * vr = loc ? ((const kv_t *) A) + a.v2 + (g * a.cap2 + lp) * HD : KV + a.v_base + (g * a.cap + idx) * HD;
 #ifdef KV8
-        if (loc) {
-            u.k = at_fetch_row_unit<true>(kr, du); u.v = at_fetch_row_unit<true>(vr, du);
-            u.k.z = *(const uint *) kr; u.k.w = *(const uint *) (kr + 4);
-            u.v.z = *(const uint *) vr; u.v.w = *(const uint *) (vr + 4);
-        } else {
-            u.k = at_fetch_row_unit<false>(kr, du); u.v = at_fetch_row_unit<false>(vr, du);
-        }
+        u.k = at_fetch_row_unit<true>(kr, du); u.v = at_fetch_row_unit<true>(vr, du);
+        u.k.z = *(const uint *) kr; u.k.w = *(const uint *) (kr + 4);
+        u.v.z = *(const uint *) vr; u.v.w = *(const uint *) (vr + 4);
 #else
         u.k = at_fetch_row_unit<false>(kr, du); u.v = at_fetch_row_unit<false>(vr, du);
 #endif

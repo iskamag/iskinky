@@ -1130,9 +1130,11 @@ impl ChunkCache {
                     }
                     let len = rs - ls;
                     if len >= MIN_STITCH_LEN {
-                        // same path <=> the entry reproduces the prompt up to the span start
+                        // same path <=> the entry reproduces the prompt up to the span start.
+                        // Explicitly mounted `.ikv` cartridges (`entry.pinned`) are mounted specifically
+                        // for arbitrary-offset span reuse and never require `INK_SPAN_INJECT=1`.
                         let injected = !(ls == lp && toks[..ls] == prompt[..lp]);
-                        if injected && !allow_injected { continue; }
+                        if injected && !allow_injected && !entry.pinned { continue; }
                         candidates.push(StitchedSpan {
                             src_id: eid,
                             src_is_gpu: entry.is_gpu(),
@@ -1202,9 +1204,6 @@ impl ChunkCache {
             }
             if !blocked && c.len >= MIN_STITCH_LEN {
                 chosen.push(c);
-                if chosen.len() >= 8 {
-                    break;
-                }
             }
         }
         chosen.sort_by_key(|s| s.dst_off);

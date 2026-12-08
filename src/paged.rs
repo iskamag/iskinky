@@ -165,15 +165,15 @@ impl PageFreelist {
 }
 
 /// a page pool: the device buffer plus the allocator. Slot/page addressing matches hip_paged.hip
-/// (hip_kv4.hip when `fmt == KvFmt::Kv4`, or hip_kivi.hip when `fmt.is_kivi()`, with per-stream
-/// active `kv8` tail staging appended at `tail_base()`).
+/// (or hip_kivi.hip when `fmt.is_kivi()`, with per-stream active `kv8` tail staging appended at
+/// `tail_base()`).
 pub struct PageClass {
     pub buf: Buf,
     pub n_slots: usize,
     pub n_pages: usize,
     /// bytes per K/V element: 2 fp16, 1 with --kv8
     pub kvb: usize,
-    /// bytes of one 32-token page of one slot (128 KiB fp16, 64 KiB kv8, 34 KiB kv4, 32 KiB kivi64, 36 KiB kivi72)
+    /// bytes of one 32-token page of one slot (128 KiB fp16, 64 KiB kv8, 32 KiB kivi64, 36 KiB kivi72)
     pub page_bytes: usize,
     /// storage format of pages in this class
     pub fmt: crate::kivi::KvFmt,
@@ -189,8 +189,10 @@ impl PageClass {
         Self::new_with_page_bytes(gpu, n_slots, n_pages, kvb, page_bytes(kvb))
     }
     pub fn new_with_page_bytes(gpu: &Gpu, n_slots: usize, n_pages: usize, kvb: usize, pb: usize) -> PageClass {
-        let fmt = if pb == crate::kv4::KV4_PAGE_BYTES {
-            crate::kivi::KvFmt::Kv4
+        let fmt = if pb == crate::kivi::KIVI64_PAGE_BYTES {
+            crate::kivi::KvFmt::Kivi64
+        } else if pb == crate::kivi::KIVI72_PAGE_BYTES {
+            crate::kivi::KvFmt::Kivi72
         } else if kvb == 1 {
             crate::kivi::KvFmt::Kv8
         } else {
@@ -331,13 +333,9 @@ pub struct PagedKv {
     pub full: PageClass,
     /// bytes per K/V element (2 fp16, 1 with --kv8); set at load, never changes
     pub kvb: usize,
-    /// true when full-attention pages use WHT-KV4 (`KV4_PAGE_BYTES = 34,816 B`)
-    pub full_kv4: bool,
-    /// true when SWA pages also use WHT-KV4 (`--kv4-all` / `INK_KV4_SWA=1`)
-    pub swa_kv4: bool,
-    /// storage format of full-attention pages (`Fp16`, `Kv8`, `Kv4`, `Kivi64`, `Kivi72`)
+    /// storage format of full-attention pages (`Fp16`, `Kv8`, `Kivi64`, `Kivi72`)
     pub full_fmt: crate::kivi::KvFmt,
-    /// storage format of SWA pages (`Fp16`, `Kv8`, `Kv4`, `Kivi64`, `Kivi72`)
+    /// storage format of SWA pages (`Fp16`, `Kv8`, `Kivi64`, `Kivi72`)
     pub swa_fmt: crate::kivi::KvFmt,
     /// active SWA decode retention in pages (`swa_win / 32 + 1`; default `SWA_PAGES = 33`)
     pub swa_keep: usize,
@@ -405,9 +403,9 @@ pub fn budget_pages(
 
 /// Compute dynamic `(swa_max, swa_split)` when `INK_PAGE_SPLIT` is not explicitly set.
 ///
-/// Under `--kv4` (40 KV8 SWA slots = 2.5 MiB/page vs 8 KV4 Full slots = 0.266 MiB/page), sizes SWA
-/// to the real concurrent active working set (`SWA_PAGES * streams + chunk_pages`) so dense KV4
-/// Full pages absorb all surplus VRAM for long contexts and prefix caches without manual tuning.
+/// Under compact full-attention formats (`--kivi64`/`--kivi72`), sizes SWA to the real concurrent
+/// active working set (`SWA_PAGES * streams + chunk_pages`) so dense Full pages absorb all surplus
+/// VRAM for long contexts and prefix caches without manual tuning.
 #[allow(clippy::too_many_arguments)]
 pub fn dynamic_swa_plan(
     budget_bytes: usize,
@@ -416,10 +414,10 @@ pub fn dynamic_swa_plan(
     swa_min: usize,
     streams: usize,
     chunk: usize,
-    kv4: bool,
+    compact_full: bool,
     explicit_split: Option<f32>,
 ) -> (usize, Option<f32>) {
-    dynamic_swa_plan_for(budget_bytes, n_swa_slots, swa_pb, swa_min, streams, chunk, kv4, SWA_PAGES, explicit_split)
+    dynamic_swa_plan_for(budget_bytes, n_swa_slots, swa_pb, swa_min, streams, chunk, compact_full, SWA_PAGES, explicit_split)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -430,14 +428,14 @@ pub fn dynamic_swa_plan_for(
     swa_min: usize,
     streams: usize,
     chunk: usize,
-    kv4: bool,
+    compact_full: bool,
     swa_keep: usize,
     explicit_split: Option<f32>,
 ) -> (usize, Option<f32>) {
     let active_swa = swa_keep * streams + chunk.div_ceil(KV_BLK);
     let swa_max = (active_swa + streams * swa_keep.min(16)).max(swa_min);
     let swa_split = explicit_split.or_else(|| {
-        if kv4 {
+        if compact_full {
             // Add 1 page of rounding margin so floor division in `budget_pages_hybrid`
             // never lands 1 page shy of `active_swa` when unconstrained by the 0.45 cap.
             let want_swa_bytes = (active_swa + 1) * n_swa_slots * swa_pb;
@@ -549,17 +547,8 @@ impl PagedKv {
     /// allocate the two pools and one empty page table pair per sequence; the prefill fills them.
     /// `n_swa`/`n_full` are slot counts; the pools hold one set of pages per sequence.
     pub fn new(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize) -> PagedKv {
-        Self::new_hybrid(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, kvb, false)
-    }
-
-    pub fn new_hybrid(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize, full_kv4: bool) -> PagedKv {
-        Self::new_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, kvb, full_kv4, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_hybrid_all(gpu: &Gpu, max_ctx: usize, n_swa: usize, n_full: usize, n_seqs: usize, swa_pages: usize, kvb: usize, full_kv4: bool, swa_kv4: bool) -> PagedKv {
-        let n_pages = max_ctx.div_ceil(KV_BLK);
-        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_kv4, swa_kv4)
+        let fmt = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
+        Self::new_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, kvb, fmt, fmt)
     }
 
     /// Allocate pools with explicit page counts `(swa_pool_pages, full_pool_pages)` chosen by the
@@ -578,23 +567,8 @@ impl PagedKv {
         full_pool_pages: usize,
         kvb: usize,
     ) -> PagedKv {
-        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, false, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_budgeted_hybrid(
-        gpu: &Gpu,
-        max_ctx: usize,
-        n_swa: usize,
-        n_full: usize,
-        n_seqs: usize,
-        swa_table_len: usize,
-        swa_pool_pages: usize,
-        full_pool_pages: usize,
-        kvb: usize,
-        full_kv4: bool,
-    ) -> PagedKv {
-        Self::new_budgeted_hybrid_all(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_kv4, false)
+        let fmt = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
+        Self::new_budgeted_with_fmts(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, fmt, fmt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -627,26 +601,6 @@ impl PagedKv {
     ) -> PagedKv {
         let n_pages = max_ctx.div_ceil(KV_BLK);
         Self::new_budgeted_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_pages, swa_pages * n_seqs, n_pages * n_seqs, kvb, full_fmt, swa_fmt, full_host)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_budgeted_hybrid_all(
-        gpu: &Gpu,
-        max_ctx: usize,
-        n_swa: usize,
-        n_full: usize,
-        n_seqs: usize,
-        swa_table_len: usize,
-        swa_pool_pages: usize,
-        full_pool_pages: usize,
-        kvb: usize,
-        full_kv4: bool,
-        swa_kv4: bool,
-    ) -> PagedKv {
-        let base_fmt = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
-        let full_fmt = if full_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
-        let swa_fmt = if swa_kv4 { crate::kivi::KvFmt::Kv4 } else { base_fmt };
-        Self::new_budgeted_with_fmts_loc(gpu, max_ctx, n_swa, n_full, n_seqs, swa_table_len, swa_pool_pages, full_pool_pages, kvb, full_fmt, swa_fmt, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -700,7 +654,6 @@ impl PagedKv {
         }).collect();
         PagedKv {
             swa, full, kvb,
-            full_kv4: full_fmt.is_kv4(), swa_kv4: swa_fmt.is_kv4(),
             full_fmt, swa_fmt,
             swa_keep, seqs, max_ctx, tables, table_len: [swa_table_len, n_pages], freed: 0,
         }
@@ -1177,23 +1130,23 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_kv4_plan_sizes_swa_to_active_streams_and_gives_surplus_to_full() {
+    fn dynamic_paged_plan_sizes_swa_to_active_streams_and_gives_surplus_to_full() {
         let swa_pb = page_bytes(1); // KV8 SWA
-        let full_pb = crate::kv4::KV4_PAGE_BYTES;
+        let full_pb = crate::kivi::KIVI72_PAGE_BYTES;
         let chunk = 256;
         let swa_min = swa_pages(chunk);
 
-        // 4 streams @ 984 MiB & 32K ctx: SWA covers all 4 active windows + chunk, Full gets >2000 pages (>64K tok)
+        // 4 streams @ 984 MiB & 32K ctx: SWA covers all 4 active windows + chunk, Full gets >1900 pages (>60K tok)
         let (swa_max, split) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, None);
         let (s4, f4) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max, 8192, swa_pb, full_pb, split).unwrap();
         assert!(s4 >= SWA_PAGES * 4 + 8 && s4 <= swa_max, "s4={s4} swa_max={swa_max}");
-        assert!(f4 > 2000, "expected >2000 KV4 full pages, got {f4}");
+        assert!(f4 > 1900, "expected >1900 KIVI72 full pages, got {f4}");
 
-        // 1 stream @ 984 MiB: SWA stays lean (~42 pages), Full absorbs almost entire budget (>3000 pages)
+        // 1 stream @ 984 MiB: SWA stays lean (~42 pages), Full absorbs almost entire budget (>2800 pages)
         let (swa_max1, split1) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 1, chunk, true, None);
         let (s1, f1) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max1, 8192, swa_pb, full_pb, split1).unwrap();
         assert!(s1 >= swa_min && s1 < s4, "s1={s1} should be leaner than s4={s4}");
-        assert!(f1 > 3000, "expected >3000 KV4 full pages for 1 stream, got {f1}");
+        assert!(f1 > 2800, "expected >2800 KIVI72 full pages for 1 stream, got {f1}");
 
         // Tight budget (256 MiB, 4 streams): clamps split to 0.45 without failing or starving Full
         let (swa_max_t, split_t) = dynamic_swa_plan(256 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, None);
@@ -1204,19 +1157,19 @@ mod tests {
         let (_, ov) = dynamic_swa_plan(984 << 20, SWA_SLOTS, swa_pb, swa_min, 4, chunk, true, Some(0.6));
         assert_eq!(ov, Some(0.6));
 
-        // --kv4-all (WHT-KV4 SWA = 34 KiB/slot) frees ~160 MiB at 4 streams -> >550 extra full pages (>17K tok)
+        // All-KIVI72 (36 KiB/slot SWA) frees ~150 MiB at 4 streams -> >450 extra full pages
         let (swa_max_all, split_all) = dynamic_swa_plan(984 << 20, SWA_SLOTS, full_pb, swa_min, 4, chunk, true, None);
         let (s4_all, f4_all) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min, 8, swa_max_all, 8192, full_pb, full_pb, split_all).unwrap();
-        assert!(s4_all >= SWA_PAGES * 4 + 8 && f4_all > f4 + 550, "expected kv4-all f4_all={f4_all} > f4+550 ({})", f4 + 550);
+        assert!(s4_all >= SWA_PAGES * 4 + 8 && f4_all > f4 + 450, "expected kivi72-all f4_all={f4_all} > f4+450 ({})", f4 + 450);
 
-        // --swa-window 128 (swa_keep=5) + --kv4-all shrinks 4-stream SWA to ~28-48 pages -> >3200 full pages (>100K tok)
+        // --swa-window 128 (swa_keep=5) + --kivi72 shrinks 4-stream SWA to ~28-48 pages -> >2900 full pages (>92K tok)
         assert_eq!(swa_keep_pages(128), 5);
         assert_eq!(swa_keep_pages(256), 9);
         assert_eq!(swa_keep_pages(1024), SWA_PAGES);
         let swa_min_128 = swa_pages_for(128, chunk);
         let (swa_max_128, split_128) = dynamic_swa_plan_for(984 << 20, SWA_SLOTS, full_pb, swa_min_128, 4, chunk, true, 5, None);
         let (s4_128, f4_128) = budget_pages_hybrid(984 << 20, SWA_SLOTS, FULL_SLOTS, swa_min_128, 8, swa_max_128, 8192, full_pb, full_pb, split_128).unwrap();
-        assert!(s4_128 >= 5 * 4 + 8 && s4_128 < 64 && f4_128 > f4_all + 500, "s4_128={s4_128} f4_128={f4_128} f4_all={f4_all}");
+        assert!(s4_128 >= 5 * 4 + 8 && s4_128 < 64 && f4_128 > f4_all + 450, "s4_128={s4_128} f4_128={f4_128} f4_all={f4_all}");
     }
 
     #[test]

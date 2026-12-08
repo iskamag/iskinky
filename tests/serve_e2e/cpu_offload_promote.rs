@@ -4,7 +4,7 @@
 //!    Prefill on GPU -> 4 GPU steps -> demote to CPU (`Engine::demote_stream_to_cpu`) ->
 //!    6 pure-CPU steps (`CpuDecoder::step`) -> promote back to GPU (`Engine::promote_stream_to_gpu`) ->
 //!    6 GPU steps, verifying KLD + argmax parity across the entire GPU -> CPU -> GPU round-trip
-//!    (tested for BOTH `--kv8` and hybrid `--kv4`, under default `--loop-cd 0.35`)!
+//!    (tested for BOTH `--kv8` and `--kivi72`, under default `--loop-cd 0.35`)!
 //! 2. `cpu_offload_scheduler_demotes_during_long_prefill_and_promotes_back`:
 //!    Runs `PagedBatchEngine::with_cpu_offload(true, 256)` with a live GPU decoding stream and an
 //!    incoming 1024-token prefill: verifies the decoding stream is demoted to CPU, emits tokens
@@ -63,11 +63,11 @@ fn cpu_decoder_matches_gpu_and_roundtrips_promote_demote() {
     let (n_gpu1, n_cpu, n_gpu2) = (4usize, 6usize, 6usize);
     let total_steps = n_gpu1 + n_cpu + n_gpu2;
 
-    for &kv4 in &[false, true] {
-        let mode = if kv4 { "kv4-hybrid" } else { "kv8" };
+    for &fmt in &[inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi72] {
+        let mode = if fmt == inkling::kivi::KvFmt::Kivi72 { "kivi72" } else { "kv8" };
         let eng = Engine::load_with_opts(
             &model(),
-            LoadOpts { max_ctx: 512, kv8: true, kv4, streams: 1, ..Default::default() },
+            LoadOpts { max_ctx: 512, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), streams: 1, ..Default::default() },
         );
         assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
         let tk = Tokenizer::load(&eng.g);
@@ -163,7 +163,6 @@ fn cpu_offload_scheduler_demotes_during_long_prefill_and_promotes_back() {
         LoadOpts {
             max_ctx: 1536,
             kv8: true,
-            kv4: false,
             streams: 4,
             page_budget: Some(PageBudget::with_mib_and_split(512, 0.55)),
             ..Default::default()
@@ -229,7 +228,6 @@ fn a_demoted_stream_detaches_its_mount_and_keeps_decoding() {
         LoadOpts {
             max_ctx: 1536,
             kv8: true,
-            kv4: false,
             streams: 4,
             page_budget: Some(PageBudget::with_mib_and_split(512, 0.55)),
             ..Default::default()
@@ -293,8 +291,8 @@ fn run_loop_kv_cpu_role(mode: &str) {
         &model(),
         LoadOpts {
             max_ctx: 1536,
-            kv8: true,
-            kv4: true,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
             streams: 4,
             page_budget: Some(PageBudget::with_mib_and_split(512, 0.55)),
             ..Default::default()
@@ -306,7 +304,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(prompt, true);
 
-    // 1. Pure-GPU reference across all 16 decode steps under INK_LOOP_KV + --kv4 + --loop-cd
+    // 1. Pure-GPU reference across all 16 decode steps under INK_LOOP_KV + --kivi72 + --loop-cd
     let (feed, ref_lgs) = {
         let mut s = Session::new(&eng, &tk);
         let first = s.prefill(&toks);
@@ -375,7 +373,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
     let mean_kl_cpu = sum_kl_cpu / n_cpu as f64;
     let mean_kl_gpu2 = sum_kl_gpu2 / n_gpu2 as f64;
     eprintln!(
-        "[hetero+kv4+loop_kv={mode}] CPU {n_cpu} tok @ {cpu_tps:.2} tok/s (KLD={mean_kl_cpu:.6}, argmax={agree_cpu}/{n_cpu}) | GPU post-promote (KLD={mean_kl_gpu2:.6}, argmax={agree_gpu2}/{n_gpu2})"
+        "[hetero+kivi72+loop_kv={mode}] CPU {n_cpu} tok @ {cpu_tps:.2} tok/s (KLD={mean_kl_cpu:.6}, argmax={agree_cpu}/{n_cpu}) | GPU post-promote (KLD={mean_kl_gpu2:.6}, argmax={agree_gpu2}/{n_gpu2})"
     );
     // `l02` stays ~0.0003 KLD; `last` feeds Pass 2's KV to Pass 0/1 so MoE routers are more sensitive
     // to Q8_0 CPU activation quantization (~0.024 KLD, 6/6 argmax, bit-exact demote->promote).
@@ -385,7 +383,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
     assert!(mean_kl_gpu2 < kld_lim, "{mode}: post-promote GPU KLD too high: {mean_kl_gpu2}");
     assert!(agree_gpu2 + 1 >= n_gpu2, "{mode}: post-promote GPU argmax too low: {agree_gpu2}/{n_gpu2}");
 
-    // 3. Scheduler demote/promote end-to-end under INK_LOOP_KV + --kv4 + --cpu-offload (l02)
+    // 3. Scheduler demote/promote end-to-end under INK_LOOP_KV + --kivi72 + --cpu-offload (l02)
     if mode == "l02" {
         let short_prompt = tk.encode("Count from one to twenty carefully: 1, 2, 3, 4,", true);
         let mut long_text = String::from("Summarize the key principles of distributed systems:\n");
@@ -402,7 +400,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
         let outcomes = srv.run();
         let st = srv.stats();
         eprintln!(
-            "[hetero serve kv4+l02] demotions={} promotions={} cpu_tokens={} | free SWA {}/{} full {}/{}",
+            "[hetero serve kivi72+l02] demotions={} promotions={} cpu_tokens={} | free SWA {}/{} full {}/{}",
             st.cpu_demotions, st.cpu_promotions, st.cpu_decode_tokens,
             st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages
         );
@@ -416,7 +414,7 @@ fn run_loop_kv_cpu_role(mode: &str) {
 
 #[test]
 #[ignore]
-fn cpu_decoder_loop_kv_kv4_roundtrip_and_scheduler() {
+fn cpu_decoder_loop_kv_kivi_roundtrip_and_scheduler() {
     if let Ok(mode) = std::env::var("CPU_LOOP_KV_MODE") {
         run_loop_kv_cpu_role(&mode);
         return;
@@ -424,9 +422,9 @@ fn cpu_decoder_loop_kv_kv4_roundtrip_and_scheduler() {
     let exe = std::env::current_exe().unwrap();
     for mode in ["l02", "last"] {
         let st = std::process::Command::new(&exe)
-            .args(["--exact", "cpu_offload_promote::cpu_decoder_loop_kv_kv4_roundtrip_and_scheduler", "--ignored", "--nocapture"])
+            .args(["--exact", "cpu_offload_promote::cpu_decoder_loop_kv_kivi_roundtrip_and_scheduler", "--ignored", "--nocapture"])
             .env("CPU_LOOP_KV_MODE", mode)
             .status().unwrap();
-        assert!(st.success(), "cpu_decoder_loop_kv_kv4 {mode} failed");
+        assert!(st.success(), "cpu_decoder_loop_kv_kivi {mode} failed");
     }
 }

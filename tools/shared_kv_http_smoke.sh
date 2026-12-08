@@ -8,7 +8,7 @@ if [ "${MI_LOCK_HELD:-0}" != "1" ]; then
   exec 9>/w/.inkling-gpu.lock
   flock 9
 fi
-./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -c 4096 -b 2 --kv4 \
+./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -c 4096 -b 2 --kivi72 \
   --port "$PORT" > /tmp/skv-server.log 2>&1 &
 SRV=$!
 trap 'kill -9 "$SRV" 2>/dev/null || true; wait "$SRV" 2>/dev/null || true' EXIT

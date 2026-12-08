@@ -1,0 +1,197 @@
+# Sparse Attention: Platonic E8 Lattice + Modular GPU `e-means` Parametric Memory (`ProtoMem`)
+
+Design and architecture for training-free, composable, subquadratic-ready paged sparse full-attention
+on `inkling2_loop` (NoPE, 40 SWA slots + 8 full-attention slots across 4 physical layers
+`L05, L11×3, L17×3, L23`, 4-tap dynamic `k_conv`, `attn_q_clip`, learned dynamic `attn_sink_proj`
+and `attn_gate`).
+
+Performance numbers live in commit messages, not here. This document records stable mathematical
+identities, memory layouts, numerical invariants, and feature-composability contracts.
+
+---
+
+## 1. Why Naive Quest Collapsed on Inkling-2-Mini
+
+Four structural failure modes were isolated on 40K `--kivi72` needle-in-a-haystack evaluation:
+
+1. **Single-head tyranny (global `max_g` across all 24 heads):** Reducing 8 KV groups into one shared
+   top-`K` page list allows a single loud query head per layer to consume nearly all `K` slots,
+   starving the remaining 23 heads.
+2. **Quest L1 axis-aligned bounding-box bloat:** `q·k_mid + ∑_d |q_d|·(k_rng_d / 2)` scales with L1
+   width across 128 dimensions, so the fake box radius swamps the real inner product and biases
+   selection toward high-variance filler regions rather than sharp needle keys.
+3. **Hard 4096-page (128K) LDS cap:** Holding `sc[4096]` in workgroup LDS prevents scaling past 128K.
+4. **Tail truncation bias on diffuse heads:** Pure top-`K` drops unselected tokens entirely, biasing
+   the softmax denominator and output vectors on diffuse/aggregation heads and distorting
+   long-context entropy.
+5. **Coarse sparse prefill scoring:** Scoring only the final token of a 64-token prefill sub-block
+   blinds intermediate tokens in the sub-block to distant needles.
+
+---
+
+## 2. Core Decomposition: `Softmax = Linear Bulk + Sparse Spikes`
+
+For any NoPE full-attention head (`rel_bias == 0` for `d >= 1024`), exact attention over `N` far
+keys decomposes into two complementary components:
+
+1. **High-resolution skip connection (Dirac needle zoom):** Selects the small top-`K` set of pages
+   carrying extreme inner-product spikes (`q·k > T`) per KV group and evaluates exact attention over
+   their full quantized `K, V` rows (`fp16` / `kv8` / `kivi64` / `kivi72`).
+2. **Modular `O(1)` `e-means` Parametric Memory (`ProtoMem`):** Compresses the unselected far bulk
+   into `K = 64` weighted virtual KV prototypes `(μ_k, μ_v, log n_c)` per `(full_slot, kv_group)`
+   evaluated in IEEE-754 FP64 max-shifted online softmax, folding one exact synthetic `(l_bg, v_bg)`
+   entry directly into the FlashAttention softmax accumulator alongside any mounted `.ipm` modules.
+
+This preserves both exact verbatim recall (via the sparse skip) and diffuse/global context fidelity
+(via the `O(1)` linear bottleneck) without modifying model weights or training for far recall.
+
+---
+
+## 3. Page Descriptors: Self-Contained Platonic E8 Lattice (`90 B` / head-page)
+
+### 3.1 Geometry and Zero-Training Property
+Keys in `inkling2_loop` are temporally smoothed by a 4-tap dynamic `k_conv`, concentrating page
+energy into the first two Haar/DCT temporal modes:
+- Page mean: `k_bar = (1/32) ∑_{t=0..31} k_t`
+- Temporal slope: `k_delta = (1/32) (∑_{t=16..31} k_t - ∑_{t=0..15} k_t)`
+
+To keep every physical page's descriptor **100% page-local** (zero per-sequence DC mean dependency,
+preserving zero-copy sharing across prefix caches, `.ikv` cartridges, SCR, and multi-agent swarms),
+each 128D vector is rotated in-register by an 8-point Walsh-Hadamard butterfly (`H_8` on each of
+the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantized onto the
+**240 minimal roots of the `E8` lattice** (optimal 8D sphere packing; 112 integer roots
+`(±1, ±1, 0^6)` + 128 even-parity half-integer roots `(±½)^8`, all of equal norm `√2`):
+
+- **Encoding (`O(1)` analytical Conway–Sloane snap, zero codebook search):** For each 8D block,
+  compare the best `D8` integer root (top-2 magnitudes) against the best even-parity half-integer
+  root (flip sign of weakest coordinate if parity is odd); pick the larger dot product. One stage
+  packs 16 root indices (`0..239`, `16 B`) plus one shared `f16` optimal projection scale
+  `alpha = (res · r) / 32` (`2 B`) = `18 B` per stage.
+- **Residual stages (`90 B` total per KV head per page, `720 B` per slot-page — `2.93×` smaller
+  than Quest's `264 B`):**
+  - `k_bar`: **3 residual `E8` stages** (`3 × 18 B = 54 B`) — Stage 1 absorbs the static channel DC
+    offset, Stages 2–3 resolve the semantic residual without any sequence-global `k_dc`.
+  - `k_delta`: **2 residual `E8` stages** (`2 × 18 B = 36 B`).
+  - Struct layout (padded to `96 B` = 1.5 cache lines, 16-byte aligned for coalesced `uint4` loads):
+    ```text
+    struct PageE8Desc {
+        uint8_t  kb_idx[3][16];  // 48 B: 3 stages of 16 E8 root indices (0..239) for H8(k_bar)
+        uint8_t  dl_idx[2][16];  // 32 B: 2 stages of 16 E8 root indices (0..239) for H8(k_delta)
+        uint16_t kb_sc[3];       //  6 B: fp16 optimal stage scales for k_bar
+        uint16_t dl_sc[2];       //  4 B: fp16 optimal stage scales for k_delta
+        uint16_t intra_rms;      //  2 B: fp16 residual intra-page RMS (optional tie-breaker/bound)
+        uint16_t pad[2];         //  4 B: align to 96 B (16-byte aligned)
+    };                           // 96 B/hd-pg (768 B/slot-pg; 6 KiB/page across all 8 full slots)
+    ```
+- **Scoring (Zero-Multiply LDS LUT Decode):** Once per query head `h` in KV group `g`, apply `H_8`
+  to `q_h` and precompute `LUT[h][16][240]` = exact `q_block · root_i` (`fp16`, `7.5 KiB` per head
+  or computed on-the-fly via `8`-dim register dot / compact `240`-root constant table). Scoring a
+  page is purely `16` byte-indexed gathers + adds per stage:
+  ```text
+  score(q_h, page) = ∑_{s=0..2} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
+                   + | ∑_{s=0..1} dl_sc[s] · (∑_{b=0..15} LUT[h][b][dl_idx[s][b]]) |
+  ```
+- **Format universality:** `PageE8Desc` is computed directly in original key space across all formats
+  (`fp16`, `kv8`, `kivi64`, and `kivi72`). Every physical page `phys_pg` owns its immutable `PageE8Desc`; prefix sharing,
+  COW, `.ikv` mounts, `--kv-host`, `--kv-disk`, SCR, and manual forgetting require zero descriptor
+  re-encoding.
+
+---
+
+## 4. Per-KV-Group Wave32 Round-Robin Top-K + Cross-Layer Ballot Carry
+
+1. **Per-KV-Group Independent Selection (`SEL[NKV][n_sel]`):** Each KV group `g ∈ [0..7]` selects
+   its own independent `n_sel = n_sinks + k_pick + n_recent` logical page list, eliminating
+   cross-group head starvation. Attention kernels (`k_attn_paged_*_sparse_d`, listed batch decode,
+   and sparse prefill) already map `blockIdx.y = g` and simply index `SEL + g * sel_stride`.
+2. **Round-Robin across the 3 GQA Query Heads (`h = 0, 1, 2`):** Within KV group `g`, wave32 `g`
+   tracks the top candidates of each of its 3 query heads independently and interleaves them in
+   round-robin order (`h0[0], h1[0], h2[0], h0[1], ...`, deduplicated) so one loud query head
+   within a GQA group cannot starve its 2 siblings.
+3. **No 4096-Page LDS Cap:** Streaming per-wave top-`K` heaps (in registers / compact per-wave LDS
+   of size `3 * K_max`) remove the `sc[4096]` LDS bottleneck, scaling cleanly past 128K to multi-M
+   contexts in a single pass.
+4. **Cross-Layer Ballot Carry:** Earlier full-attention slots (starting with `L05/P0`, which sees
+   post-5-SWA contextualized keys) emit their top `B_carry` (`2..4`) highest-z-score page IDs per
+   sequence into a tiny scratchpad; downstream slots in the loop (`L11/P0..P2`, `L17/P0..P2`,
+   `L23/P0`) inject those carried page IDs into their candidate/guaranteed set so multi-layer
+   retrieval scales with `max_layer` SNR instead of `min_layer` SNR.
+5. **16-Token Sparse Prefill Sub-Blocks:** Sparse prefill scores at 16-token sub-block granularity
+   (rather than 1 token per 64), matching half-page temporal resolution.
+
+---
+
+## 5. Modular GPU `e-means` Parametric Memory (`ProtoMem`, `src/proto_mem.rs`)
+
+### 5.1 Weighted NoPE KV Atoms & Exact Online-Softmax Collapse
+Beyond `d = 1024`, `inkling2_loop` full attention is strictly position-invariant NoPE with a dynamic
+per-query zero-value attention sink `attn_sink_proj`. Any far memory — a raw token, a consolidated
+prototype, a turn, or a mounted codebase cartridge — is the same mathematical object: a set of
+weighted NoPE KV atoms `{(μ_k, μ_v, log n_c)}`.
+
+For `K = 64` `e-means` prototypes per `(full_slot, kv_group)` (plus any mounted external `.ipm`
+`ProtoModule` atoms), `k_proto_eval_b` computes the exact IEEE-754 FP64 log-sum-exp:
+```text
+logit_c = min(q · μ_{k,c}, T_cut) + log(n_c * eff_ratio) - sink[h]
+Z_param = ∑_c exp(logit_c),     v_bg = (∑_c exp(logit_c) · μ_{v,c}) / Z_param
+l_bg    = log Z_param
+```
+and folds `(l_bg, v_bg)` into every attention kernel via the exact same `SteinTok` hook (exact
+online-softmax identity: zero changes needed to decode, batched decode, sparse prefill, or verify
+attention kernels).
+
+Key properties:
+- **Convex-hull numerical stability:** No `128×128` cross-covariance matrix, no `var_k = E[k²] - E[k]²`
+  subtraction, no quadratic `0.5 qᵀΣq` blowup, and no `erfc` / Mills-ratio singularities. `v_bg`
+  is a convex combination of real model `V` averages and cannot extrapolate off-manifold or produce
+  `NaN`/`Inf`.
+- **1M-horizon mass cap (`PROTO_MASS_CAP = 1,048,576`):** Caps effective total consolidated mass
+  `min(M_bg, PROTO_MASS_CAP)` while preserving exact cluster proportions `n_c / M_tot` so `log(n_c)`
+  at `> 1M` tokens never overpowers `attn_sink_proj`.
+- **Pure `k = 0` mode (`INK_PROTO_ONLY=1`):** Sets `top_k = 0` on far candidate pages (`T_cut = +∞`)
+  so the model attends solely to `[sinks | recent | K = 64 ProtoMem]` in strictly `O(1)` memory and
+  compute.
+
+### 5.2 Shared Frozen Codebook, Exact `i64` Abelian Forgetting & GC
+1. **GPU-native 1-pass `e-means` codebook (`k_proto_fit_codebook`):** Calibrates one shared model-wide
+   FP16 codebook `CB[n_slots][NKV][64][128]` (`1.0 MiB` total VRAM across all streams) using 3
+   streaming micro-batch passes with cosine EMA and dead-centroid outlier revival, then freezes `CB`.
+2. **Exact `i64` Abelian accumulators (`ProtoHeadState`, `131,600 B/head`, `S = 65536`):**
+   - `M_tot: u64`, `cnt[64]: u64`, `sum_k[64][128]: i64`, `sum_v[64][128]: i64` (`>10¹²`-token
+     headroom per cluster).
+   - Because `CB` is frozen, `c*(k_t) = argmin_c ‖k_t - CB[c]‖²` is a pure function of `k_t`:
+     `k_proto_accum_pages(sign = +1)` and `k_proto_accum_pages(sign = -1)` satisfy `(A + B) - B == A`
+     bit-for-bit (`0.00e+00` drift) under arbitrary non-prefix turn-boundary `forget()`.
+   - **GC safety:** `PageFreelist` (`src/paged.rs`) uses a refcounted FIFO freelist with monotonic
+     `gen[pid]`. `stein_tracked[seq]` records the exact `(pid, gen)` set summed into `ProtoHeadState`;
+     unmapped pages whose `gen` is unchanged subtract in `O(|Δ|)`, while any already-recycled `pid`
+     triggers an automatic clean `reset_first = 1` rebuild over surviving pages.
+
+### 5.3 Portable `.ipm` Cartridges & Scale-Invariant Consolidation (Zero Hierarchy Depth)
+- **`ProtoModule` (`src/proto_mem.rs`, `.ipm` v1):** Normalizes `ProtoHeadState` into `ProtoAtom`
+  (`528 B` FP16 `mu_k[128]`, `mu_v[128]`, `f64 count`; `~2.06 MiB` total for `K = 64` across all 8
+  full slots × 8 KV heads).
+- **Zero-copy mounting (`Engine::mount_proto_module` / `INK_PROTO_MOUNT`):** Mounts one or more
+  concatenated `.ipm` cartridges directly into GPU memory for reading by `k_proto_eval_b` alongside
+  active working KV (even on fresh short prompts with zero far KV pages), and unmounts in `O(1)` via
+  `Engine::unmount_proto_modules()`.
+- **Scale-invariant consolidation (`ProtoModule::consolidate`):** Because mass-weighted `e-means`
+  over weighted `ProtoAtom`s is closed under composition, arbitrarily many modules consolidate back
+  into a fixed `K = 64` budget with zero hierarchy depth stacking.
+- **Generalization to sublinear persistent persona memory:** See
+  [sublinear-memory.md](sublinear-memory.md) for the fixed-distortion adaptive `ε`-net extension
+  (reusing the same NoPE weighted-measure `+ln(w_m)` softmax and Platonic E8 indexing with per-head
+  heterogeneous atom budgets and sink-margin-gated retention).
+
+---
+
+## 6. Measured and Rejected Designs (Preserved in Git History)
+- **CPU-backed Tier-2 Radix-64 IVF tree (`src/sparse_tree.rs`, preserved in commit `2f328d5`):**
+  Functional on batched 40K NIH, but downloading E8 descriptors GPU→CPU, clustering per-stream, and
+  stacking fixed hierarchy levels added prefill/decode overhead without solving parametric memory.
+  Replaced by GPU-native `ProtoMem` + on-demand modular `.ikv` / `.ipm` mounting.
+- **`C = 1` global `128×128` Truncated-Stein (`sum_vk` + `var_k` + Mills ratio):** Replaced by
+  `K = 64` 0th-order `ProtoMem`, which eliminates matrix/variance/Mills numerical fragility while
+  improving attention fidelity across both diffuse and sharp heads.
+- **`B = 1` balanced 50/50 KD-tree repacking & hard interior eviction:** Rejected due to boilerplate
+  super-concentration, cross-layer ballot misalignment, and sharp-head needle degradation.

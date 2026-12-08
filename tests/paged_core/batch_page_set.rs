@@ -133,14 +133,15 @@ fn batched_decode_shared_pid_matches_ungrouped() {
     let n_streams = 4;
     let shared_len = if ab { 16384 } else { 1024 };
     let max_ctx = if ab { 17408 } else { 2048 };
-    let kv4 = std::env::var("INK_TEST_FP16").is_err();
+    let kivi72 = std::env::var("INK_TEST_FP16").is_err();
+    let fmt = kivi72.then_some(inkling::kivi::KvFmt::Kivi72);
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
             max_ctx,
             streams: n_streams,
-            kv4,
-            kv8: kv4,
+            full_fmt: fmt,
+            swa_fmt: fmt,
             page_budget: if ab { Some(inkling::paged::PageBudget::from_env()) } else { None },
             ..Default::default()
         },
@@ -257,14 +258,14 @@ fn batched_decode_shared_pid_matches_ungrouped() {
         for pair in 0..3 {
             let (_, _, ms_off) = run_mode(true, steps, None);
             let (_, _, ms_on) = run_mode(false, steps, None);
-            println!("[shared-pid A/B pair {}] kv4={kv4} B={n_streams} shared={shared_len}: OFF={ms_off:.2} ms/step  ON={ms_on:.2} ms/step  delta={:+.2} ms ({:+.1}%)",
+            println!("[shared-pid A/B pair {}] kivi72={kivi72} B={n_streams} shared={shared_len}: OFF={ms_off:.2} ms/step  ON={ms_on:.2} ms/step  delta={:+.2} ms ({:+.1}%)",
                 pair + 1, ms_on - ms_off, (ms_off - ms_on) / ms_off * 100.0);
             off_ms.push(ms_off);
             on_ms.push(ms_on);
         }
         off_ms.sort_by(|a, b| a.total_cmp(b));
         on_ms.sort_by(|a, b| a.total_cmp(b));
-        println!("[shared-pid A/B median] kv4={kv4} OFF={:.2} ms/step  ON={:.2} ms/step  speedup={:.3}x",
+        println!("[shared-pid A/B median] kivi72={kivi72} OFF={:.2} ms/step  ON={:.2} ms/step  speedup={:.3}x",
             off_ms[1], on_ms[1], off_ms[1] / on_ms[1]);
         return;
     }
@@ -298,7 +299,140 @@ fn batched_decode_shared_pid_matches_ungrouped() {
         }
     }
     mean_kld /= total as f64;
-    println!("[batch_page_set] shared-PID kv4={kv4} B={n_streams} shared={shared_len}: argmax={argmax_ok}/{total} mean_kld={mean_kld:.2e} OFF={ms_off:.2}ms ON={ms_on:.2}ms");
+    println!("[batch_page_set] shared-PID kivi72={kivi72} B={n_streams} shared={shared_len}: argmax={argmax_ok}/{total} mean_kld={mean_kld:.2e} OFF={ms_off:.2}ms ON={ms_on:.2}ms");
     assert!(argmax_ok >= total - 1, "shared-PID decode argmax {argmax_ok}/{total} too low");
     assert!(mean_kld < 5e-3, "shared-PID decode mean_kld={mean_kld} too large");
+}
+
+#[test]
+#[ignore]
+fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
+    let _strict = crate::StrictParity::on();
+    let fmt = Some(inkling::kivi::KvFmt::Kivi72);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            streams: 2,
+            full_fmt: fmt,
+            swa_fmt: fmt,
+            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            ..Default::default()
+        },
+    );
+    assert!(eng.sparse_on());
+    let tk = Tokenizer::load(&eng.g);
+    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active!)
+    // Stream 1: 320 tok (10 pages -> below sparse threshold -> dense in the exact same batch!)
+    let prompts = [prompt(640, 7), prompt(320, 9)];
+    let steps = 12;
+
+    let serial = run(&eng, &tk, &prompts, steps, false, false);
+    let d_serial = eng.proto_mem_dispatches();
+    let (tracked0, mod0, cb_ready) = eng.proto_mem_stats(0);
+    assert!(cb_ready, "expected GPU e-means shared codebook calibrated");
+    assert!(d_serial > 0, "expected k_proto_eval_b dispatches during serial decode");
+    assert!(tracked0 >= 15 && mod0 == 0, "stream 0 ProtoMem must track >= 15 pages (got {tracked0})");
+
+    // Export stream 0's live exact-Abelian ProtoMem as a portable ~2 MiB .ipm ProtoModule!
+    let exported = eng.export_proto_module(0).expect("export_proto_module");
+    assert_eq!(exported.n_atoms, inkling::proto_mem::PROTO_K);
+    assert!(exported.total_tokens >= 15 * 32);
+    let cons = inkling::proto_mem::ProtoModule::consolidate(&[&exported, &exported], inkling::proto_mem::PROTO_K);
+    assert_eq!(cons.n_atoms, inkling::proto_mem::PROTO_K);
+    assert_eq!(cons.total_tokens, exported.total_tokens * 2);
+
+    let batched = run(&eng, &tk, &prompts, steps, false, true);
+    let d_batch = eng.proto_mem_dispatches();
+    assert!(d_batch > d_serial, "expected k_proto_eval_b dispatches during batched decode");
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with GPU ProtoMem"), &serial[s], &batched[s]);
+    }
+
+    // Turn-boundary `forget()` holes composed with exact i64 Abelian ProtoMem + mixed-length batching:
+    let holes_serial = run(&eng, &tk, &prompts, steps, true, false);
+    let holes_batched = run(&eng, &tk, &prompts, steps, true, true);
+    let (tracked_h, _, _) = eng.proto_mem_stats(0);
+    assert!(tracked_h >= 12, "forget() must track remaining live pages (got {tracked_h})");
+    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under ProtoMem", &serial[1], &holes_serial[1]);
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with forget + GPU ProtoMem"), &holes_serial[s], &holes_batched[s]);
+    }
+
+    // Modular .ipm mount/unmount on a fresh short prompt (ZERO far KV pages — pure mounted module!):
+    let short_p = [prompt(64, 11)];
+    let unmounted = run(&eng, &tk, &short_p, 4, false, false);
+    let d_before = eng.proto_mem_dispatches();
+    eng.mount_proto_module(&exported);
+    assert_eq!(eng.proto_mem_stats(0).1, inkling::proto_mem::PROTO_K);
+    let mounted = run(&eng, &tk, &short_p, 4, false, false);
+    let d_after = eng.proto_mem_dispatches();
+    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b even on short prompts");
+    let mut max_shift = 0.0f32;
+    for st_i in 0..4 {
+        for (&ab, &bb) in unmounted[0][st_i].iter().zip(mounted[0][st_i].iter()) {
+            let a = f32::from_bits(ab);
+            let b = f32::from_bits(bb);
+            assert!(b.is_finite(), "mounted .ipm module produced non-finite logit");
+            max_shift = max_shift.max((a - b).abs());
+        }
+    }
+    assert!(max_shift > 1e-4, "mounted .ipm module should causally influence short-prompt logits (shift={max_shift})");
+    eng.unmount_proto_modules();
+    let after_unmount = run(&eng, &tk, &short_p, 4, false, false);
+    compare("unmounting .ipm module restores bit-exact baseline logits", &unmounted[0], &after_unmount[0]);
+    println!(
+        "[batch_page_set] GPU Modular ProtoMem (kivi72): {steps} batched == serial (clean + forget), dispatches={d_after}, tracked={tracked_h}, ipm_shift={max_shift:.4}"
+    );
+}
+
+#[test]
+#[ignore]
+fn batched_decode_subq2_matches_serial_with_holes() {
+    let _strict = crate::StrictParity::on();
+    // Force GPU 2-Hop SubQ2 activation on compact test context (`12` pages) to test full GPU
+    // fit + assign + CSR + 2-hop select + Power-Law MGF ProtoMem + turn-boundary `forget()` parity.
+    unsafe { std::env::set_var("INK_SUBQ_MIN_PAGES", "12"); }
+    let fmt = Some(inkling::kivi::KvFmt::Kivi72);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            streams: 2,
+            full_fmt: fmt,
+            swa_fmt: fmt,
+            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            ..Default::default()
+        },
+    );
+    unsafe { std::env::remove_var("INK_SUBQ_MIN_PAGES"); }
+    let tk = Tokenizer::load(&eng.g);
+    let prompts = [prompt(640, 17), prompt(320, 19)];
+    let steps = 10;
+
+    let serial = run(&eng, &tk, &prompts, steps, false, false);
+    let sd_serial = eng.subq_dispatches();
+    let sb_serial = eng.subq_builds();
+    assert!(sd_serial > 0, "expected GPU 2-Hop SubQ2 dispatches during serial decode");
+    assert!(sb_serial > 0, "expected GPU 2-Hop SubQ2 build during serial decode");
+
+    let batched = run(&eng, &tk, &prompts, steps, false, true);
+    let sd_batch = eng.subq_dispatches();
+    assert!(sd_batch > sd_serial, "expected GPU 2-Hop SubQ2 dispatches during batched decode");
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial under GPU SubQ2"), &serial[s], &batched[s]);
+    }
+
+    let holes_serial = run(&eng, &tk, &prompts, steps, true, false);
+    let holes_batched = run(&eng, &tk, &prompts, steps, true, true);
+    let sb_holes = eng.subq_builds();
+    assert!(sb_holes > sb_serial, "forget() holes must trigger clean GPU SubQ2 rebuild");
+    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under GPU SubQ2", &serial[1], &holes_serial[1]);
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with forget + GPU SubQ2"), &holes_serial[s], &holes_batched[s]);
+    }
+    println!(
+        "[batch_page_set] GPU 2-Hop SubQ2 (kivi72): {steps} batched == serial (clean + forget), subq_dispatches={}, subq_builds={sb_holes}",
+        eng.subq_dispatches(),
+    );
 }

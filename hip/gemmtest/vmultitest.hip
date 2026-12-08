@@ -1,5 +1,5 @@
-// Isolated check of the multi-span verify attention (`k_attn_verify_gqa_multi`, `k_attn_verify_kv4_gqa_multi`)
-// against the per-span `k_attn_paged_b` / `k_attn_paged_kv4_b` reference the strict path uses, with a
+// Isolated check of the multi-span verify attention (`k_attn_verify_gqa_multi`)
+// against the per-span `k_attn_paged_b` reference the strict path uses, with a
 // timing loop at the engine's verify geometry. No model file.
 //
 //   cd hip/gemmtest && hipcc -O3 --offload-arch=gfx1030 -I ../../src -I ../../hip -o vmulti vmultitest.hip && ./vmulti [--time]
@@ -19,7 +19,7 @@ static float frnd() { return (float) (rnd() % 2000) / 1000.0f - 1.0f; }
 static void * dev_alloc(size_t n) { void * p = nullptr; if (hipMalloc(&p, n)) { printf("hipMalloc(%zu) failed\n", n); exit(1); } hipMemset(p, 0, n); return p; }
 static hipFunction_t fn(const void * sym) { hipFunction_t f = nullptr; if (hipGetFuncBySymbol(&f, sym)) { printf("symbol lookup failed\n"); exit(1); } return f; }
 
-struct Case { uint pos0, ntok, kps, pt_wrap, is_kv4, n_spans; const char * what; };
+struct Case { uint pos0, ntok, kps, pt_wrap, n_spans; const char * what; };
 
 static bool run_case(const Case & c) {
     const uint n_pages = 64, slot = 0, slice0 = 0;
@@ -93,7 +93,7 @@ static bool run_case(const Case & c) {
             void * A_s = (float *) A_ref + (size_t) (slice0 + sp * c.ntok) * tstride;
             void * izero = nullptr;
             void * ra[10] = {&izero, &PBd, &A_s, &KVp, &CSd, &ba_d, &izero, &CTRd, &PTd, &PTd};
-            hipError_t e = hipModuleLaunchKernel(fn((const void *) (c.is_kv4 ? k_attn_paged_kv4_b : k_attn_paged_b)), nsplit, NKV, c.ntok, 128, 1, 1, 0, nullptr, ra, nullptr);
+            hipError_t e = hipModuleLaunchKernel(fn((const void *) k_attn_paged_b), nsplit, NKV, c.ntok, 128, 1, 1, 0, nullptr, ra, nullptr);
             if (e != hipSuccess) { printf("ref launch failed: %s\n", hipGetErrorString(e)); return false; }
         }
         hipFree(KVp);
@@ -107,7 +107,7 @@ static bool run_case(const Case & c) {
         hipMemcpy(KVp, pool.data(), pool_elems * sizeof(kv_t), hipMemcpyHostToDevice);
         VerifyAttnMultiArgs va{};
         va.a = base; va.a.ctr = 0; va.n_pages = n_pages; va.slot = slot; va.pt_wrap = c.pt_wrap; va.n_spans = c.n_spans;
-        va.tstride = tstride; va.pt_base = 0; va.pt_stride = n_pages; va.is_kv4 = c.is_kv4;
+        va.tstride = tstride; va.pt_base = 0; va.pt_stride = n_pages; va.kivi_cfg = 0;
         uint max_ntok = 0;
         for (uint sp = 0; sp < c.n_spans; sp++) {
             va.seq[sp] = 0; va.pos0[sp] = c.pos0; va.ntok[sp] = c.ntok; va.slice0[sp] = slice0 + sp * c.ntok;
@@ -122,7 +122,7 @@ static bool run_case(const Case & c) {
         hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
         void * izero = nullptr;
         void * ra[10] = {&izero, &PBd, &A_new, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd, &izero};
-        hipError_t e = hipModuleLaunchKernel(fn((const void *) (c.is_kv4 ? k_attn_verify_kv4_gqa_multi : k_attn_verify_gqa_multi)), nsplit, NKV, c.n_spans, max_ntok * 32, 1, 1, 0, nullptr, ra, nullptr);
+        hipError_t e = hipModuleLaunchKernel(fn((const void *) k_attn_verify_gqa_multi), nsplit, NKV, c.n_spans, max_ntok * 32, 1, 1, 0, nullptr, ra, nullptr);
         if (e != hipSuccess) { printf("candidate launch failed: %s\n", hipGetErrorString(e)); return false; }
         if (nsplit > 1) {   // the host's follow-up split merge (`k_attn_verify_combine_multi`)
             void * rc[10] = {&izero, &PBd, &A_new, &izero, &izero, &va_d};
@@ -185,7 +185,7 @@ static void time_case(const Case & c, uint iters) {
     base.qclip_w = qclip_w; base.relclip_w = relclip_w; base.relbias_w = relbias_w; base.gate_off = gate_off; base.out_off = out_off;
     base.istr = HD; base.noown = 1; base.kdyn_off = -1; base.vdyn_off = -1;
     VerifyAttnMultiArgs va{}; va.a = base; va.a.ctr = 0; va.n_pages = n_pages; va.slot = 0; va.pt_wrap = c.pt_wrap; va.n_spans = c.n_spans;
-    va.tstride = tstride; va.pt_base = 0; va.pt_stride = n_pages; va.is_kv4 = c.is_kv4;
+    va.tstride = tstride; va.pt_base = 0; va.pt_stride = n_pages; va.kivi_cfg = 0;
     const uint nkeys_u = c.pos0 + c.ntok, nsplit = (nkeys_u + c.kps - 1) / c.kps;
     for (uint sp = 0; sp < c.n_spans; sp++) {
         va.seq[sp] = 0; va.pos0[sp] = c.pos0; va.ntok[sp] = c.ntok; va.slice0[sp] = sp * c.ntok;
@@ -195,7 +195,7 @@ static void time_case(const Case & c, uint iters) {
     void * va_d = dev_alloc(sizeof va); hipMemcpy(va_d, &va, sizeof va, hipMemcpyHostToDevice);
     void * izero = nullptr;
     void * ra[10] = {&izero, &PBd, &Ad, &KVp, &CSd, &va_d, &izero, &CTRd, &PTd, &izero};
-    hipFunction_t f = fn((const void *) (c.is_kv4 ? k_attn_verify_kv4_gqa_multi : k_attn_verify_gqa_multi));
+    hipFunction_t f = fn((const void *) k_attn_verify_gqa_multi);
     hipStream_t st; hipStreamCreate(&st);
     for (uint i = 0; i < 5; i++) hipModuleLaunchKernel(f, nsplit, NKV, c.n_spans, c.ntok * 32, 1, 1, 0, st, ra, nullptr);
     hipStreamSynchronize(st);
@@ -205,8 +205,8 @@ static void time_case(const Case & c, uint iters) {
     hipStreamSynchronize(st);
     auto t1 = std::chrono::steady_clock::now();
     double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
-    printf("  T=%u spans=%u kv4=%u pos=%u kps=%u nsplit=%u blocks=%u thr=%u : %.1f us/dispatch (back-to-back)\n",
-           c.ntok, c.n_spans, c.is_kv4, c.pos0, c.kps, nsplit, nsplit * NKV * c.n_spans, c.ntok * 32, us);
+    printf("  T=%u spans=%u pos=%u kps=%u nsplit=%u blocks=%u thr=%u : %.1f us/dispatch (back-to-back)\n",
+           c.ntok, c.n_spans, c.pos0, c.kps, nsplit, nsplit * NKV * c.n_spans, c.ntok * 32, us);
     hipStreamDestroy(st);
     hipFree(PBd); hipFree(Ad); hipFree(CTRd); hipFree(CSd); hipFree(KVp); hipFree(PTd); hipFree(va_d);
 }
@@ -216,38 +216,32 @@ int main(int argc, char ** argv) {
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
     printf("device: %s (%d CUs)\n", prop.name, prop.multiProcessorCount);
     bool ok = true;
-    printf("\nmulti-span verify attention vs per-span k_attn_paged[_kv4]_b (sum ntok <= SPEC_MAX_VERIFY)\n");
-    ok &= run_case({300, 4, 64, 64, 0, 1, "kv8/fp16 pool, T=4, pos 300, kps 64, 5 splits"});
+    printf("\nmulti-span verify attention vs per-span k_attn_paged_b (sum ntok <= SPEC_MAX_VERIFY)\n");
+    ok &= run_case({300, 4, 64, 64, 1, "kv8/fp16 pool, T=4, pos 300, kps 64, 5 splits"});
     fflush(stdout);
-    ok &= run_case({300, 8, 32, 64, 0, 1, "kv8/fp16 pool, T=8, pos 300, kps 32, 10 splits"});
+    ok &= run_case({300, 8, 32, 64, 1, "kv8/fp16 pool, T=8, pos 300, kps 32, 10 splits"});
     fflush(stdout);
-    ok &= run_case({300, 2, 64, 64, 0, 1, "kv8/fp16 pool, T=2 (64 threads), kps 64"});
+    ok &= run_case({300, 2, 64, 64, 1, "kv8/fp16 pool, T=2 (64 threads), kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 5, 64, 64, 0, 1, "kv8/fp16 pool, T=5 (160 threads), kps 64"});
+    ok &= run_case({300, 5, 64, 64, 1, "kv8/fp16 pool, T=5 (160 threads), kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 3, 64, 64, 0, 1, "kv8/fp16 pool, T=3 (96 threads), kps 64"});
+    ok &= run_case({300, 3, 64, 64, 1, "kv8/fp16 pool, T=3 (96 threads), kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 6, 64, 64, 0, 1, "kv8/fp16 pool, T=6 (192 threads), kps 64"});
+    ok &= run_case({300, 6, 64, 64, 1, "kv8/fp16 pool, T=6 (192 threads), kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 7, 64, 64, 0, 1, "kv8/fp16 pool, T=7 (224 threads), kps 64"});
+    ok &= run_case({300, 7, 64, 64, 1, "kv8/fp16 pool, T=7 (224 threads), kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 2, 64, 64, 0, 3, "kv8/fp16 pool, 3 spans x T=2, kps 64"});
+    ok &= run_case({300, 2, 64, 64, 3, "kv8/fp16 pool, 3 spans x T=2, kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 4, 64, 64, 0, 2, "kv8/fp16 pool, 2 spans x T=4, kps 64"});
+    ok &= run_case({300, 4, 64, 64, 2, "kv8/fp16 pool, 2 spans x T=4, kps 64"});
     fflush(stdout);
-    ok &= run_case({300, 2, 64, 64, 0, 4, "kv8/fp16 pool, 4 spans x T=2, kps 64"});
+    ok &= run_case({300, 2, 64, 64, 4, "kv8/fp16 pool, 4 spans x T=2, kps 64"});
     fflush(stdout);
-    ok &= run_case({1100, 4, 128, 33, 0, 2, "kv8/fp16 pool, SWA window, 2 spans x T=4, kps 128"});
-    fflush(stdout);
-    ok &= run_case({300, 4, 64, 0, 1, 1, "kv4 pool, T=4, pos 300 (full attn), 5 splits"});
-    fflush(stdout);
-    ok &= run_case({300, 4, 64, 0, 1, 2, "kv4 pool, 2 spans x T=4, 5 splits"});
-    fflush(stdout);
-    ok &= run_case({100, 6, 128, 0, 1, 1, "kv4 pool, T=6, pos 100 (full attn), 1 split"});
+    ok &= run_case({1100, 4, 128, 33, 2, "kv8/fp16 pool, SWA window, 2 spans x T=4, kps 128"});
     printf("\n%s\n", ok ? "ALL ok" : "FAILURES");
     if (argc > 1 && strcmp(argv[1], "--time") == 0) {
         printf("\ntiming (fp16/kv8 pool, back-to-back launches):\n");
-        for (uint kps : {32u, 64u, 128u}) for (uint nt : {2u, 4u, 8u}) time_case({300, nt, kps, 64, 0, 1}, 400);
+        for (uint kps : {32u, 64u, 128u}) for (uint nt : {2u, 4u, 8u}) time_case({300, nt, kps, 64, 1}, 400);
     }
     printf("\nALL DONE\n");
     return ok ? 0 : 1;

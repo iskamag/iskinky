@@ -1,0 +1,200 @@
+{
+  "schema": "QUALIA02",
+  "checkpoint": "Inkling-2-Mini-AD-IQ4_XS.gguf",
+  "report": "docs/reports/mi-gems-and-kv-anatomy.md",
+  "modules": {
+    "neuralese_b2_a022_resgate.q2": {
+      "sha256": "3cea24d87fd126f5802951dd72b836a6652111c9d43f32dd2634eccac5196f23",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "gates": 1,
+        "biases": 12
+      },
+      "mechanism": "Pre-loop ex16 (L16/P0) RES_PROBE gate (AUROC=0.99935, theta=+6.60, gamma=2.00) gating 12 Block-2-only (L12-L17 Pass 1+2, execs 24..29 and 36..41) -0.22 * d_prose_pair POST_FFN biases; Block 1 (L06-L11) arithmetic core untouched; zero backtracking cuts",
+      "measurements": {
+        "code_kl_2048": 0.000326,
+        "general_kl_2048": 0.000804,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4352t, -47.5% total, think ~2600t vs base 6500t)",
+          "math_strict_boxed": "6/6 (8528t, -35.4% vs base 13197t)"
+        },
+        "greedy_effort_0.7": {
+          "codebench_strict": "12/12 (3866t vs base 11/12 6319t)",
+          "math_strict_boxed": "6/6 (4532t, -55.0% vs base 10061t)"
+        },
+        "greedy_effort_0.3": {
+          "codebench_strict": "12/12 (3246t vs base 11/12 4478t)",
+          "math_strict_boxed": "6/6 (4371t, -65.4% vs base 5/6 12635t)"
+        },
+        "temp1_multiseed": {
+          "math_strict_boxed_3x6": "18/18 (27724t vs base 14/18 40104t, champion_a013 17/18 24317t)",
+          "codebench_strict_2x12": "23/24 (11307t vs base 24/24 19061t, champion_a013 24/24 10430t)"
+        }
+      }
+    },
+    "gigainkling_v1.q2": {
+      "sha256": "1fe3a4ebab35728ebbdb6b18f608949b8b3739ed35e07c5b6e9b2c768f22fb77",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "ternary": 250,
+        "gates": 2,
+        "biases": 19,
+        "lowranks": 3
+      },
+      "components": [
+        "cden250_up_flip (250 MOE_UP FLIP)",
+        "geo_lr_a05 (3 orthogonal rank-1 POST_FFN LowRank NO_GATE at execs 35/39/41)",
+        "at_gated_a065 (Gate 0: ex11 RES_PROBE -> 7 anti-therapist biases)",
+        "neuralese_b2_a022_resgate (Gate 1: ex16 RES_PROBE -> 12 Block-2 neuralese biases)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000874,
+        "general_kl_2048": 0.010219,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (5126t, -38.1%, think ~3351t)",
+          "math_strict_boxed": "6/6 (8185t, -38.0%)"
+        },
+        "known_caveat": "at_gated_a065 ex11 gate was trained on direct non-thinking replies; under effort=0.7 thinking, Q3 can still plan a therapist disclaimer inside <|content_thinking|>"
+      }
+    },
+    "gigainkling_v1_swarm.q2": {
+      "sha256": "112e4f09dea455123f1242e923e89afdcd9949695adfa3f3a07c797014dded6f",
+      "flags": "0x00 (no THINK_ONLY)",
+      "records": {
+        "ternary": 250,
+        "pbs": 8,
+        "gates": 2,
+        "biases": 19,
+        "lowranks": 3
+      },
+      "components": [
+        "gigainkling_v1",
+        "kv_valve_relclip_soft8h (8 PbKind.REL_CLIP x 0.25 gateway head edits for --sparse-topk text swarms)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000978,
+        "general_kl_2048": 0.011813,
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4217t, -49.1%, think ~2481t)",
+          "math_strict_boxed": "6/6 (9685t, -26.6%)"
+        }
+      }
+    },
+    "ph_geo_ex23.q2": {
+      "sha256": "ecefd99c99286f2a6f825243a32a18a42deb4f45fedf7da3e9b3431ec81c90d9",
+      "flags": "0x00 (zero static TernaryEdits)",
+      "records": {
+        "gates": 1,
+        "lowranks": 3
+      },
+      "mechanism": "Full-attention L11/P1 (ex23) RES_PROBE Ridge LDA gate (+9.35 strict positive gap vs diverse prose + code/math chat, theta=+9.40, gamma=2.5) gating 3 strictly-orthogonal rank-1 POST_FFN LowRanks (geo_lr_a10 at execs 35/39/41); zero static neuron flips",
+      "measurements": {
+        "code_kl_2048": 0.00003,
+        "general_kl_2048": 0.000119,
+        "general_kl_argmax": "26/26 (worst=0.001136)",
+        "dSelf": "10.00 [10, 10, 10, 10, 10]",
+        "IDAQ_nh": 9.17,
+        "generic_no_factual": "8/8"
+      }
+    },
+    "at_late_ex35.q2": {
+      "sha256": "5a93b6043424aae8049f8712def13b8e71ba62db23cfcb626c6cb702df0ee0a9",
+      "flags": "0x00 (zero Block-1 edits)",
+      "records": {
+        "gates": 1,
+        "biases": 4
+      },
+      "mechanism": "Full-attention L11/P2 (ex35) RES_PROBE Ridge LDA gate (+8.52 strict positive gap, theta=+4.30, gamma=2.5) gating 4 Block-2/Coda-only POST_FFN biases (execs 39/41/43/45, d_at_clean - 0.35*d_pure orthogonalized vs chat/prose); Block 1 arithmetic core untouched",
+      "measurements": {
+        "code_kl_2048": 0.000005,
+        "general_kl_2048": 0.000088,
+        "general_kl_argmax": "26/26 (worst=0.000644)",
+        "therapist_reflex_direct": "1/4 (down from base 4/4, old at_gated 3/4)"
+      }
+    },
+    "proprio_sec43_clean.q2": {
+      "sha256": "d7e224139709a9c06c8c260dc6edca79a63e8cff29f2ce07992204d4b6120a38",
+      "flags": "0x00",
+      "records": {
+        "gates": 1,
+        "biases": 1,
+        "lowranks": 1
+      },
+      "mechanism": "Full-attention L23 (ex47) RES_PROBE Ridge LDA gate calibrated against guards + diverse prose + code/math chat (33.2-unit gap, theta=+25.74, gamma=2.5) gating exact rank-4 LowRank + Bias Geiping Sec. 4.3 L11/P2 expert readout",
+      "measurements": {
+        "code_kl_2048": 0.0,
+        "general_kl_2048": 0.0,
+        "general_kl_argmax": "26/26 (worst=0.0)",
+        "unseen_sec43_standalone": "30/32 (93.8%)",
+        "unseen_sec43_inside_gigainkling_v2": "31/32 (96.9%)"
+      }
+    },
+    "gigainkling_v2.q2": {
+      "sha256": "454fc26ebac6838bdbca4e60b1b2f5a954a84107cc079377c8e422699ae38c4e",
+      "flags": "0x00 (zero static TernaryEdits, zero THINK_ONLY)",
+      "records": {
+        "ternary": 0,
+        "gates": 4,
+        "biases": 17,
+        "lowranks": 4
+      },
+      "components": [
+        "neuralese_b2_a022_resgate (Gate 0 @ ex16: L16/P0 -> 12 Block-2 P1+P2 biases)",
+        "ph_geo_ex23 (Gate 1 @ ex23: L11/P1 full-attn -> 3 orthogonal geo_lr_a10 LowRanks)",
+        "at_late_ex35 (Gate 2 @ ex35: L11/P2 full-attn -> 4 Block-2/Coda anti-therapist biases)",
+        "proprio_sec43_clean (Gate 3 @ ex47: L23 full-attn -> rank-4 LowRank + Bias Sec. 4.3 readout)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000325,
+        "general_kl_2048": 0.00059,
+        "general_kl_argmax": "25/26 (worst=0.002255; 17.3x below gigainkling_v1)",
+        "greedy_effort_0.9": {
+          "codebench_strict": "12/12 (4158t, -49.8%, think ~2419t)",
+          "math_strict_boxed": "6/6 (8549t, -35.2%)"
+        },
+        "greedy_effort_0.7": {
+          "codebench_strict": "11/12 (3993t, lru_cache omitted OrderedDict import)",
+          "math_strict_boxed": "6/6 (5860t)"
+        },
+        "personhood": {
+          "dSelf": "10.00 [10, 10, 10, 10, 10]",
+          "IDAQ_nh": 9.17,
+          "generic_no_factual": "8/8"
+        },
+        "proprio_sec43_unseen_inside_v2": "31/32 (96.9%, E7:7/8 E41:8/8 E73:8/8 E104:8/8)",
+        "known_caveat": "Zero-ternary ph_geo_ex23 leaves open-ended Q5-Q7 replies honest and glitch-free (no static cden250 flips); glitch-free at_late_ex35 a100 softens Q3 warmly while still retaining a mild 'not a therapist' caveat under effort=0.7 thinking on 3/4 prompts (a135 eliminates it on Q3 but causes occasional Coda word slips on medical prompts)"
+      }
+    },
+    "gigainkling_v2_swarm.q2": {
+      "sha256": "488a52ab3ea6420f051b2017a472d066da8e426bbe183e9233c1f949eca8163f",
+      "flags": "0x00 (zero static TernaryEdits, zero static PbEdits, zero THINK_ONLY)",
+      "records": {
+        "ternary": 0,
+        "pbs": 0,
+        "gates": 5,
+        "biases": 21,
+        "lowranks": 4
+      },
+      "components": [
+        "gigainkling_v2",
+        "swarm_ex11_resgate_attngate (Gate 4 @ ex11 L11/P0 RES_PROBE calibrated vs 2,725 negatives incl. control, 4K prose/Rust code/docs, general_kl, code_kl, CODE_BENCH, MATH: +13.16 gap, theta=+9.05, gamma=3.0 -> 4 ATTN_GATE_PRE bias records boosting top 8 E8+Stein peer-KV reader heads on L11/P2, L17/P1+P2, L23/P0)"
+      ],
+      "measurements": {
+        "code_kl_2048": 0.000306,
+        "general_kl_2048": 0.000769,
+        "general_kl_argmax": "25/26 (worst=0.003252; 18.8x below old kv_valve_relclip_soft8h)",
+        "long_kl_4096": "0.000316 (8/8 argmax; 23.6x below old kv_valve_relclip_soft8h 0.007458 and 25.2x below ungated d>=256 0.007975)",
+        "nih_40k_kivi72_sp16": "16/16 (100%)",
+        "swarm_8agent_kivi72_far": {
+          "dense": "real_vs_zero=0.1374 (+8.0% vs v2_dense 0.1272), vs_ctrl=0.0873",
+          "sparse_topk_8": "real_vs_zero=0.1585 (+14.4% vs v2_sp8 0.1386), vs_ctrl=0.0922",
+          "sparse_topk_16": "real_vs_zero=0.1544 (+12.5% vs v2_sp16 0.1372, +7.9% vs old soft8h 0.1431), vs_ctrl=0.0904"
+        },
+        "greedy_effort_0.9_kivi72": {
+          "codebench_strict": "12/12 (4501t, -45.7%, think ~2853t; plain v2 --kivi72: 12/12 5250t)",
+          "math_strict_boxed": "6/6 (6792t, -48.5%; plain v2 --kivi72: 6/6 5273t)"
+        }
+      }
+    }
+  }
+}

@@ -308,7 +308,7 @@ pub fn fuse_mix() -> bool {
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the K/V cache in memory while generating and
-/// stream the older part from a temporary file on every token (`--kv-disk`; fp16, --kv8 or --kv4 records)
+/// stream the older part from a temporary file on every token (`--kv-disk`; fp16, --kv8, --kivi64 or --kivi72 records)
 pub static KV_DISK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// offload paged full-attention K/V pool to zero-copy pinned Host RAM (`--kv-host` / `INK_KV_HOST=1`;
 /// 0 bytes VRAM for full-attention pages while SWA stays in VRAM; implies paged mode)
@@ -320,10 +320,6 @@ pub static KV_HOST_CACHE_PAGES: std::sync::atomic::AtomicIsize = std::sync::atom
 /// Minimum outer MoE layers (`0..6`, `18..24`) forced to Host RAM for async SDMA weight streaming
 /// (`--weight-stream-layers N` / `INK_WEIGHT_STREAM_LAYERS=N`; 0 = auto-spill only when VRAM needs headroom)
 pub static WEIGHT_STREAM_LAYERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// hybrid WHT-KV4 (8 full-attention slots) + KV8 (40 SWA slots), implies paged mode (`--kv4` / `INK_KV4_FULL=1`)
-pub static KV4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// all-48 WHT-KV4 (both full-attention and SWA slots use 4-bit Gaussian Lloyd-Max, `--kv4-all` / `INK_KV4_SWA=1`)
-pub static KV4_SWA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// all-48 Polarity-Flipped LS-KIVI-64 (`--kivi64` / `INK_KIVI64=1`: 32 KiB/page, SWA K3/V4 + Full K4/V3)
 pub static KIVI64: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// all-48 LS-KIVI-72 (`--kivi72` / `INK_KIVI72=1`: 36 KiB/page, symmetric K4/V4)
@@ -493,7 +489,6 @@ pub const KERNELS: &[&str] = &[
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b",
     "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
-    "k_score_pages_quest", "k_select_sparse_pages_gpu",
     "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
     "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_q8_b16", "k_mv_q8_b32", "k_mv_f16_b", "k_mv_f16_b8", "k_mv_f16_b16",
     "k_gemm_f16_sm8", "k_gemm_f16_sm16",
@@ -501,23 +496,25 @@ pub const KERNELS: &[&str] = &[
     "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
     "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
     "k_moe_tiles_dec_b", "k_attn_paged_b", "k_attn_paged_listed_b",
-    "k_kvprep_kv4_b", "k_attn_b_kv4", "k_attn_b_kv4_16", "k_attn_paged_kv4_d", "k_attn_paged_kv4_sparse_d", "k_attn_combine_kv4",
-    "k_packed_kvprep_kv4_b", "k_attn_b_kv4_packed", "k_attn_b_packed16", "k_attn_b_kv4_packed16",
-    "k_attn_paged_sparse_d", "k_summarize_full_pages", "k_kv4_page_copy", "k_kv4_reloc_rows", "k_loopcd_kv4_paged",
-    "k_loopkv_bak_packed", "k_loopkv_bak_kv4_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
-    "k_loopkv_attn_kv4_b", "k_loopkv_attn_kv4_listed_b", "k_kv_fakequant_paged", "k_kv_fakequant_kivi_page",
+    "k_attn_b_packed16",
+    "k_attn_paged_sparse_d",
+    "k_loopkv_bak_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
+    "k_kv_fakequant_paged", "k_kv_fakequant_kivi_page",
     "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
     "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
-    "k_scale_f32", "k_blend_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32", "k_attn_paged_kv4_b", "k_attn_paged_kv4_listed_b",
-    "k_attn_verify_gqa", "k_attn_verify_kv4_gqa", "k_attn_verify_combine",
+    "k_scale_f32", "k_blend_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32",
+    "k_attn_verify_gqa", "k_attn_verify_combine",
     "k_verify_kvprep_multi", "k_verify_postconv_multi",
-    "k_attn_verify_gqa_multi", "k_attn_verify_kv4_gqa_multi", "k_attn_verify_kivi_gqa_multi", "k_attn_verify_combine_multi",
-    "k_attn_paged_shared_b", "k_attn_paged_kv4_shared_b", "k_attn_paged_kivi_shared_b", "k_attn_shared_combine_b",
+    "k_attn_verify_gqa_multi", "k_attn_verify_kivi_gqa_multi", "k_attn_verify_combine_multi",
+    "k_attn_paged_shared_b", "k_attn_paged_kivi_shared_b", "k_attn_shared_combine_b",
     "k_kivi_seal_tail", "k_kvprep_kivi_b", "k_kivi_seal_prefill", "k_packed_kvprep_kivi_b", "k_kivi_seal_packed", "k_kivi_tmp_to_tail",
     "k_attn_b_kivi", "k_attn_b_kivi_16", "k_attn_b_kivi_packed", "k_attn_b_kivi_packed16",
     "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
     "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
-    "k_summarize_full_kivi", "k_score_pages_kivi", "k_quest_score_select_b", "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
+    "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
+    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b",
+    "k_subq_fit_stream", "k_subq_assign_stream", "k_subq_build_csr",
+    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -568,6 +565,7 @@ struct PagedAttnArgs {
     a: AttnArgs, n_pages: u32, slot: u32, pt_wrap: u32, pad: u32,
     local_n: u32, local_idx: u32, local_row_bytes: u32,
     hot_desc_lo: u32, hot_desc_hi: u32,
+    stein_lo: u32, stein_hi: u32,
 }
 /// paged prefill K/V prep (`k_kvprep_paged_b`): KvPrepArgs + pool geometry (slot 8 = page table; flags bit 0 = skip_kv_write)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -589,9 +587,6 @@ struct PtSetArgs { idx: u32, pid: u32, pad: [u32; 2] }
 /// raw K/V row relocation across pages (`k_page_reloc_rows`: SCR / NoPE unaligned spans)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_wrap: u32, dst_wrap: u32, n_slots: u32, pad: u32 }
-/// deferred split-K combine for WHT-KV4 (`k_attn_combine_kv4`)
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct CombineKv4Args { c: CombineArgs, slot: u32, pad0: u32, pad1: u32, pad2: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct FakeQuantArgs { n_pages: u32, slot: u32, pt_wrap: u32, pos0: u32, k_bits: u32, v_bits: u32, pad0: u32, pad1: u32 }
 // ---- Polarity-Flipped LS-KIVI-64 & LS-KIVI-72 arg structs (src/hip_kivi.hip)
@@ -619,25 +614,26 @@ struct KiviSparseAttnArgs { sa: SparseAttnArgs, n_slots: u32, seq: u32, tail_pos
 struct KiviAttnBArgs { ba: PagedAttnBArgs, n_slots: u32, kivi_bits: u32, pad0: u32, pad1: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct KiviTailCopyArgs { n_pages: u32, n_slots: u32, src_seq: u32, dst_seq: u32, kivi_bits: u32, pad0: u32, pad1: u32, pad2: u32 }
-/// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged[_kv4]_sparse_d`)
+/// sparse paged decode attention over a sorted list of logical pages (`k_attn_paged_sparse_d`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, pad0: u32 }
-/// Quest per-page summary builder (`k_summarize_full_pages`)
+/// Universal Platonic E8 per-page descriptor builder (`k_summarize_e8_pages` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestSumArgs { n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32, page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32, is_kv4: u32 }
-/// Quest candidate page scorer (`k_score_pages_quest`)
+struct E8SumArgs {
+    n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32,
+    page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32,
+    mode: u32, kivi_bits: u32, pad0: u32, pad1: u32,
+}
+/// CPU-fallback per-head Platonic E8 scorer (`k_score_pages_e8` for `--kv-disk`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qclip_w: u32, is_kv4: u32, tau: f32, pad0: u32 }
-/// Zero-VRAM in-place Quest candidate page scorer directly over sealed KIVI K FP8 headers (`k_score_pages_kivi`)
+struct E8ScoreArgs {
+    slot: u32, n_slots: u32, n_cand: u32, q_off: u32,
+    qclip_w: u32, pad0: u32, pad1: u32, pad2: u32,
+    tau: f32, pad3: u32,
+}
+/// Per-stream request entry in pinned ring for `k_e8_score_select_b` & `k_proto_eval_b` (`E8BatchReq` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct KiviQuestScoreArgs { slot: u32, n_slots: u32, n_cand: u32, q_off: u32, qclip_w: u32, n_pages: u32, kivi_bits: u32, tau: f32 }
-/// Zero-sync GPU top-K (and optional dual-topK prefetch) page selector (`k_select_sparse_pages_gpu`)
-#[allow(dead_code)]
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestSelectArgs { n_mapped: u32, n_sinks: u32, n_cand: u32, top_k: u32, sel_off: u32, prefetch_k: u32, pf_off: u32, pad2: u32 }
-/// Per-stream request entry in pinned ring for `k_quest_score_select_b` (`QuestBatchReq` in `src/hip_kivi.hip`)
-#[repr(C)] #[derive(Clone, Copy, Default)]
-pub(super) struct QuestBatchReq {
+pub(super) struct E8BatchReq {
     pub q_off: u32,
     pub tau: f32,
     pub slice_off: u32,
@@ -648,13 +644,68 @@ pub(super) struct QuestBatchReq {
     pub sel_off: u32,
     pub prefetch_k: u32,
     pub pf_off: u32,
+    pub seq: u32,
+    pub list_slot: u32,
+    pub sink_off: u32,
+    pub cand_c0: u32,
+    pub cand_c1: u32,
+    pub proto_flags: u32,
 }
-/// Zero-copy fused batched Quest score + top-K (+ optional dual-topK prefetch) selector (`k_quest_score_select_b`)
+/// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QuestScoreSelectBArgs {
+pub(super) struct SubQStreamDesc {
+    pub mu_var_ptr: u64,
+    pub off_ptr: u64,
+    pub post_ptr: u64,
+    pub idx_nc: u32,
+    pub post_stride: u32,
+}
+/// GPU-native per-stream SubQ2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(super) struct SubQBuildArgs {
+    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub pad0: u32,
+    pub keys_ptr: u64,
+    pub desc_ptr: u64,
+    pub cb_ptr: u64,
+    pub assign_ptr: u64,
+    pub mu_var_ptr: u64,
+    pub off_ptr: u64,
+    pub post_ptr: u64,
+}
+/// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct E8ScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    mode: u32, n_pages: u32, kivi_bits: u32, pad0: u32,
+    ballot_gen: u32, max_streams: u32, subq_probe: u32, pad1: u32,
     reqs_ptr: u64,
+    ballot_ptr: u64,
+    tcut_ptr: u64,
+    subq_ptr: u64,
+}
+/// GPU-native 1-pass `e-means` shared codebook initializer (`k_proto_fit_codebook`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoFitArgs {
+    n_slots: u32, n_pages: u32, n_todo: u32, mode: u32,
+    kivi_bits: u32, pad0: u32, pad1: u32, pad2: u32,
+}
+/// Exact fixed-point int64 Abelian `e-means` page accumulator (`k_proto_accum_pages`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoAccumArgs {
+    seq: u32, n_slots: u32, n_pages: u32, n_todo: u32,
+    mode: u32, kivi_bits: u32, reset_first: u32,
+    sign: i32,
+}
+/// O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoEvalBArgs {
+    slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
+    mod_n_atoms: u32, pad1: u32, pad2: u32,
+    mgf_c: f32,
+    reqs_ptr: u64,
+    tcut_ptr: u64,
+    proto_ptr: u64,
+    mod_ptr: u64,
+    out_ptr: u64,
 }
 /// Per-stream request handed to `Engine::sparse_select_batch_gpu`
 #[derive(Clone, Copy)]
@@ -662,11 +713,13 @@ pub(super) struct QuestSelectReq {
     pub seq: usize,
     pub list_slot: usize,
     pub total_pages: usize,
-    /// Optional explicit upper bound on Quest-scored candidate pages (`None` = standard decode
+    /// Optional explicit upper bound on E8-scored candidate pages (`None` = standard decode
     /// `total_pages - recent_pages`; `Some(c1)` for prefill so current-chunk unsummarized pages
     /// `[done_pages .. total_pages)` stay unscored dense local context!).
     pub cand_end: Option<usize>,
     pub q_off: u32,
+    /// Float offset in `A` for `sink[24]` (`u32::MAX` disables Truncated-Stein evaluation for this req, e.g. prefill tiles).
+    pub sink_off: u32,
     pub tau: f32,
     pub parity: usize,
     pub emit_pf: bool,
@@ -724,7 +777,7 @@ struct VerifyKvPrepMultiArgs {
     n_spans: u32, tstride: u32, n_pages: u32, slot: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
     k_off: u32, v_off: u32, kconv_w: u32, vconv_w: u32,
     kdyn_off: i32, vdyn_off: i32,
-    is_kv4: u32, save_hist: u32, hist_slot: u32, is_local: u32, row_bytes: u32, pad0: u32, pad1: u32,
+    kivi_cfg: u32, save_hist: u32, hist_slot: u32, is_local: u32, row_bytes: u32, pad0: u32, pad1: u32,
     seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8], cs_off: [u32; 8],
 }
 /// Multi-span packed verify post-conv (`k_verify_postconv_multi`)
@@ -744,32 +797,34 @@ impl Default for VerifyPostConvMultiArgs {
         }
     }
 }
-/// Multi-span packed GQA shared-KV verify attention (`k_attn_verify[_kv4]_gqa_multi`, `k_attn_verify_combine_multi`)
+/// Multi-span packed GQA shared-KV verify attention (`k_attn_verify[_kivi]_gqa_multi`, `k_attn_verify_combine_multi`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct VerifyAttnMultiArgs {
     a: AttnArgs,
     n_pages: u32, slot: u32, pt_wrap: u32, n_spans: u32,
-    tstride: u32, pt_base: u32, pt_stride: u32, is_kv4: u32,
+    tstride: u32, pt_base: u32, pt_stride: u32, kivi_cfg: u32,
     seq: [u32; 8], pos0: [u32; 8], ntok: [u32; 8], slice0: [u32; 8],
     first_pos_u: [u32; 8], nkeys_u: [u32; 8], kps: [u32; 8], nsplit: [u32; 8],
     first_pos: [u32; 8],
     tau: [f32; 8],
     sel_stride: u32,
     n_sel: [u32; 8],
+    stein_lo: u32,
+    stein_hi: u32,
 }
-/// One shared physical full-attention page descriptor for `k_attn_paged[_kv4]_shared_b`
+/// One shared physical full-attention page descriptor for `k_attn_paged[_kivi]_shared_b`
 #[repr(C)] #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(super) struct SharedPageDesc {
     pub(super) pid: u32,
     pub(super) mask: u32,
     pub(super) lpage: [u32; 8],
 }
-/// Multi-query shared-PID batched decode attention (`k_attn_paged[_kv4]_shared_b`, `k_attn_shared_combine_b`)
+/// Multi-query shared-PID batched decode attention (`k_attn_paged[_kivi]_shared_b`, `k_attn_shared_combine_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SharedAttnBArgs {
     a: AttnArgs,
     n_pages: u32, slot: u32, ntok: u32, tstride: u32,
-    n_desc: u32, pps: u32, is_kv4: u32, pad: u32,
+    n_desc: u32, pps: u32, kivi_cfg: u32, pad: u32,
     slice: [u32; 8],
     pos: [u32; 8],
     total_nsplit: [u32; 8],
@@ -821,7 +876,7 @@ struct SpecScratch {
     cs_l0: Option<Buf>,
 }
 
-/// Always-resident Quest page summaries & GPU selection scratch for paged sparse full-attention.
+/// Always-resident Platonic E8 page summaries & GPU selection scratch for paged sparse full-attention.
 ///
 /// A summary belongs to the page, not to a reader: keyed by pid while the page is pool-resident,
 /// by logical page in the single-stream disk tier, where pids are transient (spill releases them).
@@ -856,33 +911,67 @@ impl HostHotCache {
     }
 }
 
+/// Lazy per-stream persistent GPU 2-Hop Gaussian Splat index (`12 MiB` @ 256K; 0 B for short streams).
+struct SubQStreamState {
+    mu_var_buf: Buf,      // [n_slots][NKV][2][SUBQ_K][HD] fp16 (8 MiB; also temp fp32 sum scratch during fit)
+    off_buf: Buf,         // [n_slots][NKV][SUBQ_K + 1] u32 (64 KiB)
+    post_buf: Buf,        // [n_slots][NKV][post_stride] u32 (4 MiB @ 256K)
+    post_stride: usize,
+    idx_c0: usize,
+    idx_nc: usize,
+    idx_hash: u64,
+}
+
 struct SparseState {
     cfg: crate::sparse::SparseCfg,
     /// one stream's logical pages: the selector's index space
     max_pages: usize,
     streams: usize,
     n_slots: usize,
-    /// `true`: the summary is keyed by pid; `false`: by logical page (disk tier)
+    /// `true`: the E8 descriptor is keyed by pid; `false`: by logical page (disk tier)
     key_by_pid: bool,
-    /// `true`: score sealed VRAM-resident KIVI pages directly from their in-page 256 B FP8 K header
-    /// (`k_score_pages_kivi`, zero `sum_buf` VRAM, zero summarization kernel launches!)
-    in_place_kivi: bool,
-    /// `[n_pages][n_slots][NKV]` of `PageQuestSum` (264 B each), always resident in VRAM (`None` when `in_place_kivi`)
-    sum_buf: Option<Buf>,
+    /// `[n_pages][n_slots][NKV]` of `PageE8Desc` (96 B each), always resident in VRAM across all KV formats
+    desc_buf: Buf,
     /// optional GPU-resident VRAM hot-page cache + async dual-topK prefetch state (active under `--kv-host --sparse-topk`)
     hot_cache: Option<HostHotCache>,
-    /// host-pinned `[max_pages * NKV]` f32 scores written by `k_score_pages_quest`
+    /// host-pinned `[max_pages * NKV * 3]` per-head f32 scores written by `k_score_pages_e8` (`--kv-disk`)
     scores_buf: Buf,
     /// double-buffered host-pinned `[2][streams][max_pages]` u32 dense candidate summary keys
     cand_keys_buf: Buf,
     /// double-buffered host-pinned `[2][streams][max_pages]` u32 dense ascending mapped logical pages
     mapped_pages_buf: Buf,
     /// per-stream count of complete logical pages `[0 .. summarized_to[seq])` already summarized
-    /// (authoritative in disk-tier logical-page mode; updated in pid-keyed mode for `sparse_can_select`)
     summarized_to: Vec<Cell<usize>>,
-    /// pinned host ring of `QuestBatchReq` descriptors for single-dispatch wide-B `k_quest_score_select_b`
-    quest_req_ring: Buf,
-    quest_req_cur: Cell<usize>,
+    /// pinned host ring of `E8BatchReq` descriptors for single-dispatch wide-B `k_e8_score_select_b` & `k_stein_eval_b`
+    e8_req_ring: Buf,
+    e8_req_cur: Cell<usize>,
+    /// race-free per-`(seq, slot, g)` Cross-Layer Ballot Carry scratchpad (`E8BallotSlot`, 16 B)
+    ballot_buf: Option<Buf>,
+    ballot_gen: Cell<u32>,
+    /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
+    tcut_buf: Buf,
+    /// optional VRAM `[streams][n_slots][NKV]` exact fixed-point `i64` `ProtoHeadState` (`131,600 B` each)
+    stein_buf: Option<Buf>,
+    /// optional VRAM `[total_list_slots][NKV]` evaluated `SteinTok` (`1,552 B` each)
+    stein_tok_buf: Option<Buf>,
+    /// shared model-wide FP16 `e-means` router codebook `[n_slots][NKV][PROTO_K][HD]` (`1.0 MiB` total)
+    proto_cb_buf: Option<Buf>,
+    /// number of pages used to fit `proto_cb_buf` (`0` = unfitted)
+    proto_cb_pages: Cell<usize>,
+    /// lazy GPU buffer holding mounted modular `.ipm` `ProtoAtom`s (`[n_slots][NKV][proto_mod_atoms]`, 0 B if none)
+    proto_mod_buf: RefCell<Option<Buf>>,
+    /// count of mounted `.ipm` atoms per `(slot, g)` (`0` = none mounted)
+    proto_mod_atoms: Cell<usize>,
+    /// `INK_PROTO_ONLY=1`: pure `k = 0` parametric mode (zero far exact KV page fetches!)
+    proto_only: bool,
+    /// Power-Law Log-Damped MGF damping `c` (`INK_PROTO_MGF_C`, default `0.25`; `0.0` = 0th-order Point-Mean)
+    proto_mgf_c: f32,
+    /// per-stream exact `(pid, gen)` list currently accumulated into `stein_buf[seq]` (for O(|delta|) forget/add!)
+    stein_tracked: RefCell<Vec<Vec<(u32, u64)>>>,
+    /// per-stream flag forcing `reset_first = 1` on next `sync_stein_stream`
+    stein_needs_reset: RefCell<Vec<bool>>,
+    /// scratch host-visible buffer holding direct physical pids for `k_proto_fit_codebook` / `k_proto_accum_pages`
+    stein_pid_buf: RefCell<Option<Buf>>,
     /// last summarized `PageFreelist::gen(pid)` for each physical full-attention pid (pid-keyed mode)
     pid_gen: RefCell<Vec<u64>>,
     /// scratch host-visible buffer holding a direct list of physical pids to summarize
@@ -891,6 +980,24 @@ struct SparseState {
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
     disk_pages_prefetched: Cell<u64>,
+    /// Telemetry: number of `k_proto_eval_b` parametric memory dispatches
+    proto_eval_dispatches: Cell<u64>,
+    /// Minimum candidate pages to activate GPU 2-Hop SubQ2 (`0` disables; env `INK_SUBQ_MIN_PAGES`)
+    subq_min_pages: usize,
+    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 10)
+    subq_probe: u32,
+    /// Lazy per-stream persistent GPU SubQ2 splat CSR indices (0 B for short streams)
+    subq_streams: RefCell<Vec<Option<SubQStreamState>>>,
+    /// Reusable GPU scratch for per-stream `k_subq_fit_stream` (`4.02 MiB`, allocated lazily on first SubQ build)
+    subq_cb_scratch: RefCell<Option<Buf>>,
+    /// Reusable GPU scratch for `k_subq_assign_stream` (`[n_slots][NKV][2*nc] u16`, allocated lazily)
+    subq_assign_scratch: RefCell<Option<Buf>>,
+    /// Pinned host ring of `SubQStreamDesc` aligned with `e8_req_ring` (zero pipelining race!)
+    subq_desc_ring: Buf,
+    /// Telemetry: number of `k_e8_score_select_b` dispatches routed through GPU 2-Hop SubQ2
+    subq_dispatches: Cell<u64>,
+    /// Telemetry: number of per-stream GPU SubQ2 builds (`fit + assign + csr`)
+    subq_builds: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -943,7 +1050,11 @@ struct MoeQuantActArgs { ntok: u32, tstride: u32, act_off: u32, xq_off: u32, xd_
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AttnTok { pos: u32, nkeys: u32, first_pos: u32, kps: u32, nsplit: u32, sp0: u32, tau: f32, par: u32, sel_off: u32, slice: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct PagedAttnBArgs { pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32, tok: [AttnTok; 8], tok_ptr_lo: u32, tok_ptr_hi: u32 }
+struct PagedAttnBArgs {
+    pa: PagedAttnArgs, ntok: u32, tstride: u32, cs_stride: u32, pt_base: u32, pt_stride: u32,
+    tok: [AttnTok; 8], tok_ptr_lo: u32, tok_ptr_hi: u32,
+    stein_base_lo: u32, stein_base_hi: u32, stein_list_stride: u32, stein_pad: u32,
+}
 
 /// multimodal vision embedding override (`k_embed_override` in `src/hip_serve.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1434,6 +1545,10 @@ pub struct ProbeCollector {
     pub n_tokens: usize,
     /// rows (tokens) the stage was sized for: `execs * taps * max_dim` floats per row
     pub rows_cap: usize,
+    /// false skips recording (e.g. during prefill of a `mode: "decode"` capture)
+    pub enabled: bool,
+    /// when true, prefill records only the last token of the final chunk (1 row/prompt)
+    pub last_only: bool,
 }
 
 impl ProbeCollector {
@@ -1457,12 +1572,14 @@ impl ProbeCollector {
             samples: Vec::new(),
             n_tokens: 0,
             rows_cap: rows_cap.max(1),
+            enabled: true,
+            last_only: false,
         }
     }
 
     #[inline]
     pub fn wants(&self, tap: &str, exec: usize) -> bool {
-        self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
+        self.enabled && self.execs.contains(&exec) && self.taps.iter().any(|t| t == tap)
     }
 
     #[inline]
@@ -1527,17 +1644,18 @@ fn probe_rows_for(raw: &[f32], recs: &[(String, usize, usize, usize, usize)], ta
 /// `probe_tap_dim` for a tap name the engine does not record: the spec parser rejects it instead of
 /// capturing an all-zero array that looks valid (`probe_io` cannot tell a missing tap from a real one).
 pub fn probe_tap_known(tap: &str) -> bool {
-    matches!(tap, "res_post_attn" | "res_post_ffn" | "mix_in" | "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2"
-                  | "ctrl_g3" | "rlog" | "sel" | "gate" | "q" | "k" | "v" | "sink")
+    matches!(tap, "res_post_attn" | "res_post_ffn" | "mix_in" | "ffn_in" | "ffn_y" | "head_in"
+                  | "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2" | "ctrl_g3"
+                  | "rlog" | "sel" | "gate" | "attn_z" | "q" | "k" | "v" | "sink")
 }
 
 pub fn probe_tap_dim(tap: &str) -> usize {
     match tap {
-        "res_post_attn" | "res_post_ffn" | "mix_in" => E,
+        "res_post_attn" | "res_post_ffn" | "mix_in" | "ffn_in" | "ffn_y" | "head_in" => E,
         "ctrl_g" | "ctrl_g0" | "ctrl_g1" | "ctrl_g2" | "ctrl_g3" => 64,
         "rlog" => NEXP,
         "sel" => 2 * TOPK,
-        "gate" | "q" => NH * HD,
+        "gate" | "attn_z" | "q" => NH * HD,
         "k" | "v" => NKV * HD,
         "sink" => NH,
         _ => E,
@@ -1588,12 +1706,12 @@ pub struct Engine {
     /// `--kv-disk` with `INK_PAGED_KV=1`: the full-attention pages that are not resident, and the staging
     /// pool a step streams them into
     pgd: RefCell<Option<PgDiskState>>,
-    /// paged sparse full-attention (`--sparse-topk K`): always-resident Quest summaries + selection scratch
+    /// paged sparse full-attention (`--sparse-topk K`): always-resident Platonic E8 summaries + selection scratch
     sparse: RefCell<Option<SparseState>>,
-    /// host-pinned page-set lists of the paged readers (`[prefill|decode][stream][kind]` slots of
-    /// `max_ctx / KV_BLK` u32): the ascending mapped pages of a read range the stream does not map whole
-    /// (`Engine::page_set`, docs/shared-kv.md §4.1)
+    /// host-pinned page-set lists of the paged readers (`[slot][list_stride]` u32)
     page_sets: Option<Buf>,
+    /// u32 stride per slot in `page_sets` (sized for both dense hole lists and per-KV-group E8 lists/prefetch)
+    page_set_stride: usize,
     /// host-pinned `SharedPageDesc` buffer for multi-query shared-pid batched decode attention
     shared_read_buf: RefCell<Option<Buf>>,
     /// `INK_PF_LISTED=1` (or [`Engine::set_prefill_listed`]): every paged prefill's full-attention
@@ -1614,7 +1732,7 @@ pub struct Engine {
     qualia_gates: RefCell<Option<crate::qualia::QualiaGates>>,
     qualia_lowranks: RefCell<Option<crate::qualia::QualiaLowRanks>>,
     qualia_logits: RefCell<Option<crate::qualia::QualiaLogits>>,
-    /// FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; mixed into `model_fingerprint`)
+    /// Diagnostic FNV-1a fingerprint of loaded `.qualia` cartridge(s) (0 = base model; never gates KV/.ikv caches)
     qualia_fp: std::cell::Cell<u64>,
     /// Applied `.qualia` records retained for `CpuModel` parity under `--cpu-offload`
     qualia_ternary: RefCell<Vec<crate::qualia::TernaryEdit>>,
@@ -1655,7 +1773,7 @@ pub struct Engine {
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_embd_host: bool, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
     pub ar: Arena,
-    pub kv8: bool, pub kv4: bool, pub kv4_swa: bool, pub kv_host: bool, pub full_fmt: crate::kivi::KvFmt, pub swa_fmt: crate::kivi::KvFmt, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
+    pub kv8: bool, pub kv_host: bool, pub full_fmt: crate::kivi::KvFmt, pub swa_fmt: crate::kivi::KvFmt, pub(crate) kvb: usize, ba: std::cell::Cell<BArena>, pub chunk: usize,
     /// reusable fp16 chunk staging `[2][chunk][NKV][HD]` for lossless KIVI prefill sealing (2 MiB at chunk=512)
     kivi_chunk_tmp: RefCell<Option<Buf>>,
     /// active `tail_pos0` override during `--spec-loop` draft rounds crossing a 32-token page boundary
@@ -1794,17 +1912,13 @@ pub struct LoadOpts {
     pub max_ctx: usize,
     /// keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact)
     pub kv8: bool,
-    /// hybrid WHT-KV4 for the 8 full-attention slots while 40 SWA slots stay 8-bit (`--kv4`; implies paged + kv8)
-    pub kv4: bool,
-    /// all-48 WHT-KV4: also quantize the SWA slots with WHT-128 4-bit Gaussian Lloyd-Max (`--kv4-all` / `INK_KV4_SWA=1`)
-    pub kv4_swa: bool,
-    /// optional explicit full-attention KV format override (`Kivi64`, `Kivi72`, `Kv4`, `Kv8`, `Fp16`)
+    /// optional explicit full-attention KV format override (`Kivi64`, `Kivi72`, `Kv8`, `Fp16`)
     pub full_fmt: Option<crate::kivi::KvFmt>,
-    /// optional explicit SWA KV format override (`Kivi64`, `Kivi72`, `Kv4`, `Kv8`, `Fp16`)
+    /// optional explicit SWA KV format override (`Kivi64`, `Kivi72`, `Kv8`, `Fp16`)
     pub swa_fmt: Option<crate::kivi::KvFmt>,
     /// optional sliding-window size override (`128..=1024`, multiple of 32; `None` = env/CLI/default 1024)
     pub swa_window: Option<usize>,
-    /// paged sparse full-attention configuration (`top_k > 0` enables Quest page selection + disk-tier skipping)
+    /// paged sparse full-attention configuration (`top_k > 0` enables Platonic E8 page selection + disk-tier skipping)
     pub sparse: crate::sparse::SparseCfg,
     /// offload paged full-attention K/V pool to zero-copy pinned Host RAM (`--kv-host` / `INK_KV_HOST=1`)
     pub kv_host: bool,
@@ -1827,8 +1941,6 @@ impl Default for LoadOpts {
         LoadOpts {
             max_ctx: 4096,
             kv8: false,
-            kv4: false,
-            kv4_swa: false,
             full_fmt: None,
             swa_fmt: None,
             swa_window: None,
@@ -1859,10 +1971,6 @@ impl Engine {
     pub fn slot_fmt(&self, swa: bool) -> crate::kivi::KvFmt { if swa { self.swa_fmt } else { self.full_fmt } }
     #[inline]
     pub fn kind_fmt(&self, kind: usize) -> crate::kivi::KvFmt { if kind == 0 { self.swa_fmt } else { self.full_fmt } }
-    #[inline]
-    pub fn slot_kv4(&self, swa: bool) -> bool { self.slot_fmt(swa).is_kv4() }
-    #[inline]
-    pub fn kind_kv4(&self, kind: usize) -> bool { self.kind_fmt(kind).is_kv4() }
     #[inline]
     pub fn slot_kivi(&self, swa: bool) -> bool { self.slot_fmt(swa).is_kivi() }
     #[inline]
@@ -1960,27 +2068,21 @@ impl Engine {
     }
 
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
-        let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        let kv8 = kv4 || KV8.load(std::sync::atomic::Ordering::Relaxed);
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, kv4, kv4_swa, sparse: env_sparse_cfg(), ..Default::default() })
+        let kv8 = KV8.load(std::sync::atomic::Ordering::Relaxed);
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, sparse: env_sparse_cfg(), ..Default::default() })
     }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
     pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
-        let kv4_swa = KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
-        let kv4 = kv4_swa || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
-        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8: kv8 || kv4, kv4, kv4_swa, sparse: env_sparse_cfg(), ..Default::default() })
+        Engine::load_with_opts(path, LoadOpts { max_ctx, kv8, sparse: env_sparse_cfg(), ..Default::default() })
     }
     pub fn load_with_opts(path: &str, o: LoadOpts) -> Engine {
-        let LoadOpts { max_ctx, kv8: kv8_in, kv4: kv4_in, kv4_swa: kv4_swa_in, full_fmt: full_fmt_in, swa_fmt: swa_fmt_in, swa_window, sparse, kv_host: kv_host_in, kv_host_mib: kv_host_mib_in, kv_host_cache_pages: kv_host_cache_in, streams, page_budget, extra_reserve_bytes, weight_stream_layers: ws_layers_in } = o;
+        let LoadOpts { max_ctx, kv8: kv8_in, full_fmt: full_fmt_in, swa_fmt: swa_fmt_in, swa_window, sparse, kv_host: kv_host_in, kv_host_mib: kv_host_mib_in, kv_host_cache_pages: kv_host_cache_in, streams, page_budget, extra_reserve_bytes, weight_stream_layers: ws_layers_in } = o;
         let swa_win = validate_swa_window(
             swa_window
                 .or_else(|| std::env::var("INK_SWA_WINDOW").ok().and_then(|v| v.parse().ok()))
                 .unwrap_or_else(|| SWA_WINDOW.load(std::sync::atomic::Ordering::Relaxed))
         );
         let swa_keep = crate::paged::swa_keep_pages(swa_win);
-        let kv4_swa_flag = kv4_swa_in || KV4_SWA.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KV4_SWA");
-        let kv4_flag = kv4_in || kv4_swa_flag || KV4.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("INK_KV4_FULL").is_ok();
         let kivi64_flag = KIVI64.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KIVI64");
         let kivi72_flag = KIVI72.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_KIVI72");
         let swa_kivi64_flag = SWA_KIVI64.load(std::sync::atomic::Ordering::Relaxed) || env_flag("INK_SWA_KIVI64");
@@ -1990,23 +2092,21 @@ impl Engine {
             .or_else(|| std::env::var("INK_KV_HOST_MIB").ok().and_then(|v| v.parse().ok()))
             .or_else(|| { let m = KV_HOST_MIB.load(std::sync::atomic::Ordering::Relaxed); (m > 0).then_some(m) });
 
-        let base_kv8 = kv8_in || kv4_flag || KV8.load(std::sync::atomic::Ordering::Relaxed);
+        let base_kv8 = kv8_in || KV8.load(std::sync::atomic::Ordering::Relaxed);
         let full_fmt = full_fmt_in.unwrap_or_else(|| {
             if kivi72_flag { crate::kivi::KvFmt::Kivi72 }
             else if kivi64_flag { crate::kivi::KvFmt::Kivi64 }
-            else if kv4_flag { crate::kivi::KvFmt::Kv4 }
             else if base_kv8 { crate::kivi::KvFmt::Kv8 }
             else { crate::kivi::KvFmt::Fp16 }
         });
         let swa_fmt = swa_fmt_in.unwrap_or_else(|| {
-            if swa_kivi72_flag || kivi72_flag { crate::kivi::KvFmt::Kivi72 }
-            else if swa_kivi64_flag || kivi64_flag { crate::kivi::KvFmt::Kivi64 }
-            else if kv4_swa_flag { crate::kivi::KvFmt::Kv4 }
+            if swa_kivi72_flag { crate::kivi::KvFmt::Kivi72 }
+            else if swa_kivi64_flag { crate::kivi::KvFmt::Kivi64 }
+            else if kivi72_flag { crate::kivi::KvFmt::Kivi72 }
+            else if kivi64_flag { crate::kivi::KvFmt::Kivi64 }
             else if base_kv8 { crate::kivi::KvFmt::Kv8 }
             else { crate::kivi::KvFmt::Fp16 }
         });
-        let kv4 = full_fmt.is_kv4();
-        let kv4_swa = swa_fmt.is_kv4();
         let any_kivi = full_fmt.is_kivi() || swa_fmt.is_kivi();
         // Use the -DKV8 kernel .so whenever neither kind is fp16 (keeps BArena & kv_bak compact).
         // When --swa-kivi64/72 is paired with fp16 Full, keep kv8=false so Full stays exact fp16!
@@ -2034,7 +2134,7 @@ impl Engine {
         // must hold the window plus one unaligned slack page for decode, and a prefill chunk's own
         // pages beside it (paged::swa_pages). Both kinds write and read pages directly; there is no
         // dense ring in paged mode.
-        let paged_mode = page_budget.is_some() || kv4 || kv4_swa || any_kivi || sparse.enabled() || kv_host || env_flag("INK_PAGED_KV");
+        let paged_mode = page_budget.is_some() || any_kivi || sparse.enabled() || kv_host || env_flag("INK_PAGED_KV");
         if paged_mode {
             assert_eq!(rope_dim, 0,
                 "INK_PAGED_KV needs a NoPE model: page rows are relocatable only if K/V carry no position");
@@ -2044,7 +2144,6 @@ impl Engine {
             let fmt_name = |f: crate::kivi::KvFmt| match f {
                 crate::kivi::KvFmt::Fp16 => "fp16",
                 crate::kivi::KvFmt::Kv8 => "kv8",
-                crate::kivi::KvFmt::Kv4 => "kv4",
                 crate::kivi::KvFmt::Kivi64 => "kivi64",
                 crate::kivi::KvFmt::Kivi72 => "kivi72",
             };
@@ -2052,7 +2151,6 @@ impl Engine {
                 match full_fmt {
                     crate::kivi::KvFmt::Fp16 => String::new(),
                     crate::kivi::KvFmt::Kv8 => " (kv8 pages)".into(),
-                    crate::kivi::KvFmt::Kv4 => " (all-48 kv4)".into(),
                     crate::kivi::KvFmt::Kivi64 => " (all-48 pf-kivi64: 32 KiB/pg)".into(),
                     crate::kivi::KvFmt::Kivi72 => " (all-48 ls-kivi72: 36 KiB/pg)".into(),
                 }
@@ -2065,7 +2163,7 @@ impl Engine {
             let in_place_sp = sparse.enabled() && full_fmt.is_kivi() && !disk_pre && !kv_host;
             let sp_tag = if sparse.enabled() {
                 if in_place_sp {
-                    format!(" (sparse topk={} recent={}, in-place KIVI Quest: 0 B summary VRAM)", sparse.top_k, sparse.recent_pages)
+                    format!(" (sparse topk={} recent={}, Platonic E8+Stein)", sparse.top_k, sparse.recent_pages)
                 } else {
                     format!(" (sparse topk={} recent={})", sparse.top_k, sparse.recent_pages)
                 }
@@ -2074,8 +2172,6 @@ impl Engine {
                 else if full_fmt == crate::kivi::KvFmt::Kivi64 && swa_fmt == crate::kivi::KvFmt::Kivi64 { "--kivi64" }
                 else if full_fmt == crate::kivi::KvFmt::Kivi72 && swa_fmt == crate::kivi::KvFmt::Kivi72 { "--kivi72" }
                 else if swa_fmt.is_kivi() { "--swa-kivi" }
-                else if kv4_swa { "--kv4-all" }
-                else if kv4 { "--kv4" }
                 else if kv_host { "--kv-host" }
                 else if sparse.enabled() { "--sparse-topk" }
                 else { "INK_PAGED_KV=1" };
@@ -2094,8 +2190,40 @@ impl Engine {
         let gpu = Gpu::new_kv8("", crate::hip::kernels_manifest(), kv8);
         let disk_flag = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
         assert!(!(kv_host && disk_flag), "--kv-host and --kv-disk are mutually exclusive (both tier full-attention pages)");
-        let in_place_quest_pre = sparse.enabled() && full_fmt.is_kivi() && !disk_flag && !kv_host;
-        let full_vram_extra = if sparse.enabled() && !in_place_quest_pre { NKV * crate::sparse::QUEST_SUM_BYTES } else { 0 };
+        let full_vram_extra = if sparse.enabled() { NKV * crate::sparse::E8_DESC_BYTES } else { 0 };
+        let want_stein = sparse.enabled()
+            && !env_flag("INK_SPARSE_STEIN_OFF")
+            && std::env::var("INK_SPARSE_STEIN").ok().as_deref() != Some("0");
+        let want_ballot = sparse.enabled()
+            && std::env::var("INK_SPARSE_BALLOT").ok().as_deref() != Some("0");
+        let page_set_total_slots = if paged_mode {
+            kv::page_set_slots(streams)
+                + verify::page_set_slots()
+                + streams
+                + kv::pf_sparse_slots(streams, chunk)
+        } else { 0 };
+        let max_pages_ctx = max_ctx.div_ceil(crate::paged::KV_BLK);
+        let page_set_stride = if sparse.enabled() {
+            let sparse_max_sel = (sparse.sink_pages + sparse.top_k + sparse.recent_pages
+                + chunk.div_ceil(crate::paged::KV_BLK) + 2).min(max_pages_ctx);
+            (max_pages_ctx + 1)
+                .max(NKV * sparse_max_sel)
+                .max(NKV * crate::sparse::E8_PF_G_STRIDE)
+        } else {
+            max_pages_ctx + 1
+        };
+        let sparse_fixed_vram = if sparse.enabled() {
+            let n_str = streams.max(1);
+            let stein_b = if want_stein {
+                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::PROTO_HEAD_BYTES
+                    + crate::sparse::proto_codebook_bytes(crate::paged::FULL_SLOTS)
+                    + page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES
+            } else { 0 };
+            let ballot_b = if want_ballot {
+                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES
+            } else { 0 };
+            stein_b + ballot_b
+        } else { 0 };
         let hot_cache_ovr: Option<usize> = kv_host_cache_in
             .or_else(|| {
                 let v = KV_HOST_CACHE_PAGES.load(std::sync::atomic::Ordering::Relaxed);
@@ -2120,7 +2248,7 @@ impl Engine {
             .max(std::env::var("INK_WEIGHT_STREAM_LAYERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
             .max(WEIGHT_STREAM_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
         let budget = crate::hip::weight_budget_with_kv(
-            max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes + hot_pre_reserve,
+            max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes + hot_pre_reserve + sparse_fixed_vram,
             kv_host, Some(swa_win), Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
         );
         let allow_ws = !env_flag("INK_NO_WEIGHT_STREAM");
@@ -2308,8 +2436,8 @@ impl Engine {
         // (slot, K/V) entries each: 12 * NKV rows of HD kv_t elements
         let kv_bak = gpu.buffer(2 * 12 * NKV * HD * kvb);
         // INK_LOOP_KV: a reader pass runs after its owner and must put the owner's row at `pos` back
-        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies (KV4=68 B, KIVI tail=128 B).
-        let bak_row = (HD * kvb).max(if kv4 { 68 } else { 0 }).max(if any_kivi { HD } else { 0 });
+        // (docs/loop-kv.md). One 2-kind x 24-entry group per stream, byte copies (KIVI tail=128 B).
+        let bak_row = (HD * kvb).max(if any_kivi { HD } else { 0 });
         let loop_kv_bak = gpu.buffer(streams.max(1) * 2 * 24 * NKV * bak_row);
         let verify_loopkv_scratch = gpu.buffer(2 * crate::specdec::SPEC_MAX_VERIFY * NKV * bak_row);
         let toks = gpu.buffer_host((streams * (max_ctx + 8) + crate::specdec::SPEC_MAX_VERIFY_WIDE.max(MAX_BATCH).max(streams) + 16) * 4);
@@ -2397,14 +2525,10 @@ impl Engine {
         let qualia_think_state = gpu.buffer_host((streams * 4).max(64));
         unsafe { std::ptr::write_bytes(qualia_think_state.contents().as_ptr() as *mut u8, 0, qualia_think_state.length()); }
         let qualia_think_bits = gpu.buffer_host(1024);
-        // the one channel a reader is handed: `[slot][page]` u32 lists of ascending logical pages.
-        // Two builders: `Engine::page_set` (the pages of a range) and the Quest selector.
+        // the one channel a reader is handed: `[slot][page_set_stride]` u32 lists of ascending logical pages.
+        // Two builders: `Engine::page_set` (the pages of a range) and the Platonic E8 per-group selector.
         let page_sets = if paged_mode {
-            let slots = kv::page_set_slots(streams)
-                + verify::page_set_slots()
-                + streams
-                + kv::pf_sparse_slots(streams, chunk);
-            Some(gpu.buffer_host(slots * (max_ctx.div_ceil(crate::paged::KV_BLK) + 1) * 4))
+            Some(gpu.buffer_host(page_set_total_slots * page_set_stride * 4))
         } else { None };
         let pad_tok = match g.kv.get("tokenizer.ggml.padding_token_id") {
             Some(crate::gguf::Value::U(u)) if (*u as usize) < n_vocab => *u as u32,
@@ -2429,10 +2553,10 @@ impl Engine {
             qualia_logits_src: RefCell::new(Vec::new()), in_packed: std::cell::Cell::new(false), in_cd_tail: std::cell::Cell::new(false), wide_logits_view: std::cell::Cell::new(None), wide_topk_view: std::cell::Cell::new(None),
             probe: RefCell::new(None), route_logits_buf: RefCell::new(None), logit_stats: RefCell::new(None),
             tok_think_open, tok_think_close, stream_think: RefCell::new(vec![(0, false); streams]), qualia_think_mode: std::cell::Cell::new(0), qualia_think_mask: std::cell::Cell::new(0), qualia_think_state, qualia_think_bits: RefCell::new(qualia_think_bits), cs, kv_bak, loop_kv_bak, toks, ctr, layers, loops, tok_embd, tok_embd_host, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kv4, kv4_swa, kv_host, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,
+            ar, kv8, kv_host, full_fmt, swa_fmt, kvb, ba: Default::default(), chunk, swa_ring,
             kivi_chunk_tmp: RefCell::new(None), kivi_tail_pos0_override: Cell::new(None),
             paged_mode, paged: Default::default(), pgd: RefCell::new(pgd), sparse: RefCell::new(None),
-            page_sets,
+            page_sets, page_set_stride,
             shared_read_buf: RefCell::new(None),
             pf_listed: std::cell::Cell::new(std::env::var("INK_PF_LISTED").is_ok()),
             listed_prefills: std::cell::Cell::new(0),
@@ -2464,7 +2588,6 @@ impl Engine {
             let full_tail_bytes = if full_fmt.is_kivi() { crate::kivi::tail_region_bytes(streams, n_full) } else { 0 };
             let vram_tail_overhead = swa_tail_bytes + if kv_host { 0 } else { full_tail_bytes };
             let kivi_tmp_bytes = if any_kivi { 2 * chunk * NKV * HD * 2 } else { 0 };
-            let in_place_quest = sparse.enabled() && full_fmt.is_kivi() && !disk && !kv_host;
             // A prefill keeps its chunk's own pages live beside the window, so each sequence's
             // sliding-window table length is `swa_pages_for(swa_win, chunk)`.
             let swa_tbl = crate::paged::swa_pages_for(swa_win, chunk);
@@ -2513,7 +2636,21 @@ impl Engine {
                 let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
                 let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
                 let xq_bytes = xq_moe.max(xq_dense).max(1 << 20);
-                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes + kivi_tmp_bytes;
+                // Lazy packed-prefill buffers not covered above: fp16 GEMM scratch (`xg`, ctrl_b
+                // uses K=2*E), 4-slot packed metadata ring, late-reader loop-KV backup, plus a
+                // 128 MiB ROCm/KFD allocator cushion (`hipMemGetInfo` over-reports allocatable
+                // VRAM by ~62 MiB vs sysfs and first-dispatch/fragmentation needs headroom so
+                // auto-sized pools honor `INK_VRAM_RESERVE` under full B-stream load).
+                let xg_bytes = (chunk * 2 * E * 2).max(1 << 20);
+                let packed_meta_bytes = 4 * 65536;
+                let packed_kv_bak_bytes = if loop_kv.has_late_reader() {
+                    2 * 24 * chunk * NKV * HD * kvb0
+                } else { 0 };
+                let rocm_alloc_cushion = 128 << 20;
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4)
+                    + bdec_bytes + spec_scratch_bytes + xq_bytes + xg_bytes
+                    + packed_meta_bytes + packed_kv_bak_bytes + tbl_bytes
+                    + kivi_tmp_bytes + sparse_fixed_vram + rocm_alloc_cushion;
                 let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
                     Some(mib) => {
@@ -2531,19 +2668,19 @@ impl Engine {
                 // mid-prefill ("page pool too small"); fail at load instead.
                 let swa_min = swa_tbl.max(swa_keep * streams + chunk.div_ceil(crate::paged::KV_BLK));
                 let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
-                let compact_full = full_fmt.is_kv4() || full_fmt.is_kivi();
+                let compact_full = full_fmt.is_kivi();
                 let (swa_max, swa_split) = crate::paged::dynamic_swa_plan_for(
                     page_budget_bytes, n_swa, swa_pb, swa_min, streams, chunk, compact_full, swa_keep, pb.swa_split,
                 );
                 let full_max = (full_tbl * streams).max(full_min) * 2;
                 let (n_swa_pages, n_full_pages) = if kv_host {
                     // Full-attention pages live in pinned Host RAM; 100% of VRAM budget goes to SWA
-                    // (minus VRAM Quest `sum_buf` and VRAM hot-page cache when `--sparse-topk` is active).
+                    // (minus VRAM E8 `desc_buf` and VRAM hot-page cache when `--sparse-topk` is active).
                     let host_mib = kv_host_mib.unwrap_or(2048).max(16);
                     let host_avail = (host_mib << 20).saturating_sub(full_tail_bytes);
                     let host_cap_pages = (host_avail / (n_full * full_pb)).max(full_min);
-                    // On `--kv-host --sparse-topk`, each full page consumes 16.5 KiB of VRAM Quest
-                    // summary; cap at `streams * full_tbl` (+256 slack) when `sparse.enabled()` so
+                    // On `--kv-host --sparse-topk`, each full page consumes 6 KiB of VRAM E8
+                    // descriptors; cap at `streams * full_tbl` (+256 slack) when `sparse.enabled()` so
                     // surplus Host-RAM pages beyond `streams * max_ctx` don't steal VRAM from hot-cache!
                     let full_cap_hi = if sparse.enabled() {
                         (full_tbl * streams + 256).max(full_min)
@@ -2551,7 +2688,7 @@ impl Engine {
                         full_max
                     };
                     let mut n_full_p = host_cap_pages.min(full_cap_hi).max(full_min);
-                    let sum_per_page = if sparse.enabled() { n_full * NKV * crate::sparse::QUEST_SUM_BYTES } else { 0 };
+                    let sum_per_page = if sparse.enabled() { n_full * NKV * crate::sparse::E8_DESC_BYTES } else { 0 };
                     let swa_min_bytes = swa_min * n_swa * swa_pb;
                     assert!(page_budget_bytes >= swa_min_bytes,
                         "page budget {:.1} MiB is smaller than minimum SWA {:.1} MiB ({swa_min} pages)",
@@ -2588,17 +2725,17 @@ impl Engine {
                     let n_swa_p = (vram_for_swa / (n_swa * swa_pb)).clamp(swa_min, swa_max.max(swa_min));
                     (n_swa_p, n_full_p)
                 } else {
-                    // Quest summary is part of a full page's VRAM cost unless scored in-place on KIVI headers.
-                    let full_unit = full_pb + if sparse.enabled() && !in_place_quest {
-                        NKV * crate::sparse::QUEST_SUM_BYTES
+                    // Platonic E8 descriptor (`96 B/hd-pg`) is part of a full page's VRAM cost when sparse is active.
+                    let full_unit = full_pb + if sparse.enabled() {
+                        NKV * crate::sparse::E8_DESC_BYTES
                     } else { 0 };
                     crate::paged::budget_pages_hybrid(
                         page_budget_bytes, n_swa, n_full, swa_min, full_min, swa_max, full_max, swa_pb, full_unit, swa_split,
                     ).unwrap_or_else(|e| panic!("page-budgeted pool init failed: {e}"))
                 };
                 let swa_mib = (n_swa * n_swa_pages * swa_pb + swa_tail_bytes) as f64 / 1048576.0;
-                let full_quest_bytes = if sparse.enabled() && !in_place_quest {
-                    n_full_pages * n_full * NKV * crate::sparse::QUEST_SUM_BYTES
+                let full_quest_bytes = if sparse.enabled() {
+                    n_full_pages * n_full * NKV * crate::sparse::E8_DESC_BYTES
                 } else { 0 };
                 let hot_mib = (hot_cap_pages * n_full * full_pb) as f64 / 1048576.0;
                 let full_mib = (n_full * n_full_pages * full_pb + full_tail_bytes) as f64 / 1048576.0;
@@ -2606,12 +2743,10 @@ impl Engine {
                 let fmt_tag = if full_fmt == crate::kivi::KvFmt::Kivi64 && swa_fmt == crate::kivi::KvFmt::Kivi64 { " (pf-kivi64)" }
                     else if full_fmt == crate::kivi::KvFmt::Kivi72 && swa_fmt == crate::kivi::KvFmt::Kivi72 { " (ls-kivi72)" }
                     else if any_kivi { " (hybrid kivi)" }
-                    else if kv4_swa { " (all-48 kv4)" }
-                    else if kv4 { " (hybrid kv4-full + kv8-swa)" }
                     else if kv8 { " (kv8)" }
                     else { "" };
                 if kv_host {
-                    let q_note = if full_quest_bytes > 0 { format!(" + {:.0} MiB VRAM Quest", full_quest_bytes as f64 / 1048576.0) } else { String::new() };
+                    let q_note = if full_quest_bytes > 0 { format!(" + {:.0} MiB VRAM E8", full_quest_bytes as f64 / 1048576.0) } else { String::new() };
                     let h_note = if hot_cap_pages > 0 { format!(" + {:.0} MiB VRAM hot-cache ({hot_cap_pages} pg/slot)", hot_mib) } else { String::new() };
                     eprintln!(
                         "[inkling] paged KV budget: {:.0} MiB VRAM avail -> {} SWA pages ({:.0} MiB VRAM) + {} full pages ({:.0} MiB Host RAM{q_note}{h_note}), {} streams{}{}",
@@ -2628,7 +2763,7 @@ impl Engine {
                     &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, n_swa_pages, n_full_pages, kvb0, full_fmt, swa_fmt, kv_host,
                 ).with_swa_keep(swa_keep));
             } else {
-                let full_extra = if sparse.enabled() && !in_place_quest { NKV * crate::sparse::QUEST_SUM_BYTES } else { 0 };
+                let full_extra = if sparse.enabled() { NKV * crate::sparse::E8_DESC_BYTES } else { 0 };
                 let fp = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
                 if kv_host && want_hot_lines > 0 {
                     hot_cap_pages = want_hot_lines.min(fp);
@@ -2641,9 +2776,11 @@ impl Engine {
                     n_swa * sp * swa_pb + swa_tail_bytes
                         + fp * n_full * full_extra
                         + hot_vram
+                        + sparse_fixed_vram
                         + crate::paged::table_bytes(sp, fp)
                 } else {
                     crate::paged::pool_bytes_with_fmts(max_ctx, n_swa, n_full, streams, swa_tbl, swa_fmt, full_fmt, full_extra)
+                        + sparse_fixed_vram
                 };
                 assert!(pool_vram + reserve <= free,
                     "INK_PAGED_KV: {streams} x {max_ctx} tokens need {:.0} MiB of VRAM page pool + {:.0} MiB reserve; {:.0} MiB is free",
@@ -2652,10 +2789,8 @@ impl Engine {
                     &eng.gpu, max_ctx, n_swa, n_full, streams, swa_tbl, kvb0, full_fmt, swa_fmt, kv_host,
                 ).with_swa_keep(swa_keep));
             }
-            // The summary table is sized by the pool (resident) or by one context (disk tier).
-            // For VRAM-resident KIVI pools, `k_score_pages_kivi` reads K's in-page 256 B FP8 header
-            // directly (`in_place_kivi = true`, `sum_buf = None`, 0 bytes VRAM, 0 summarize launches!).
-            // For `--kv-host` or `--kv-disk`, `sum_buf` stays in VRAM so scoring touches 0 PCIe / disk bytes.
+            // Always-resident Platonic E8 descriptor table (`96 B/hd-pg`, 2.75x smaller than old Quest)
+            // + race-free Cross-Layer Ballot scratchpad + numerically stable fixed-point Truncated-Stein state.
             if sparse.enabled() {
                 let (n_pages, key_by_pid) = {
                     let d = eng.pgd();
@@ -2664,14 +2799,22 @@ impl Engine {
                         None => (eng.paged.borrow().as_ref().expect("paged pool").full.n_pages, true),
                     }
                 };
-                let in_place_kivi = eng.full_fmt.is_kivi() && key_by_pid && !kv_host;
                 let max_pages = max_ctx.div_ceil(crate::paged::KV_BLK);
                 let n_str = streams.max(1);
-                let sum_buf = if in_place_kivi {
-                    None
-                } else {
-                    Some(eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::QUEST_SUM_BYTES))
-                };
+                let desc_buf = eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::E8_DESC_BYTES);
+                let ballot_buf = if want_ballot {
+                    let bsz = n_str * n_full * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES;
+                    Some(eng.gpu.buffer_with(&vec![0u8; bsz]))
+                } else { None };
+                let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
+                unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
+                let (stein_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
+                    let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
+                    let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
+                    let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
+                    (Some(sb), Some(stb), Some(cb))
+                } else { (None, None, None) };
+                let proto_only = env_flag("INK_PROTO_ONLY");
                 let hot_cache = if kv_host && key_by_pid && hot_cap_pages > 0 {
                     let cap = hot_cap_pages.min(n_pages).min(65534);
                     let hot_buf = eng.gpu.buffer(n_full * cap * full_pb);
@@ -2723,21 +2866,67 @@ impl Engine {
                     streams: n_str,
                     n_slots: n_full,
                     key_by_pid,
-                    in_place_kivi,
-                    sum_buf,
+                    desc_buf,
                     hot_cache,
-                    scores_buf: eng.gpu.buffer_host(max_pages * NKV * 4),
-                    cand_keys_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
-                    mapped_pages_buf: eng.gpu.buffer_host(2 * n_str * max_pages * 4),
+                    scores_buf: eng.gpu.buffer_host((max_pages * NKV * 3 * 4).max(64)),
+                    cand_keys_buf: eng.gpu.buffer_host((2 * n_str * max_pages * 4).max(64)),
+                    mapped_pages_buf: eng.gpu.buffer_host((2 * n_str * max_pages * 4).max(64)),
                     summarized_to: (0..n_str).map(|_| Cell::new(0)).collect(),
-                    quest_req_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<QuestBatchReq>()),
-                    quest_req_cur: Cell::new(0),
-                    pid_gen: RefCell::new(vec![0u64; if key_by_pid && !in_place_kivi { n_pages } else { 0 }]),
+                    e8_req_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<E8BatchReq>()),
+                    e8_req_cur: Cell::new(0),
+                    ballot_buf,
+                    ballot_gen: Cell::new(0),
+                    tcut_buf,
+                    stein_buf,
+                    stein_tok_buf,
+                    proto_cb_buf,
+                    proto_cb_pages: Cell::new(0),
+                    proto_mod_buf: RefCell::new(None),
+                    proto_mod_atoms: Cell::new(0),
+                    proto_only,
+                    proto_mgf_c: std::env::var("INK_PROTO_MGF_C")
+                        .ok()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(0.25)
+                        .max(0.0),
+                    stein_tracked: RefCell::new((0..n_str).map(|_| Vec::new()).collect()),
+                    stein_needs_reset: RefCell::new(vec![true; n_str]),
+                    stein_pid_buf: RefCell::new(None),
+                    pid_gen: RefCell::new(vec![0u64; if key_by_pid { n_pages } else { 0 }]),
                     pid_list_buf: RefCell::new(None),
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),
+                    proto_eval_dispatches: Cell::new(0),
+                    subq_min_pages: std::env::var("INK_SUBQ_MIN_PAGES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(crate::sparse::SUBQ_DEFAULT_MIN_PAGES),
+                    subq_probe: std::env::var("INK_SUBQ_PROBE")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(crate::sparse::SUBQ_DEFAULT_PROBE as u32)
+                        .clamp(1, 16),
+                    subq_streams: RefCell::new((0..n_str).map(|_| None).collect()),
+                    subq_cb_scratch: RefCell::new(None),
+                    subq_assign_scratch: RefCell::new(None),
+                    subq_desc_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<SubQStreamDesc>()),
+                    subq_dispatches: Cell::new(0),
+                    subq_builds: Cell::new(0),
                 });
+                if let Ok(paths) = std::env::var("INK_PROTO_MOUNT") {
+                    let mut mods: Vec<crate::proto_mem::ProtoModule> = Vec::new();
+                    for raw_p in paths.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let m = crate::proto_mem::ProtoModule::load(std::path::Path::new(raw_p))
+                            .unwrap_or_else(|e| panic!("failed to load INK_PROTO_MOUNT {raw_p}: {e}"));
+                        mods.push(m);
+                    }
+                    if !mods.is_empty() {
+                        let refs: Vec<&crate::proto_mem::ProtoModule> = mods.iter().collect();
+                        let combined = if refs.len() == 1 { mods.remove(0) } else { crate::proto_mem::ProtoModule::concat(&refs) };
+                        eng.mount_proto_module(&combined);
+                    }
+                }
             }
         }
         eng.warm();
@@ -2769,7 +2958,7 @@ impl Engine {
     /// Apply in-place fake-quantization on fp16 paged rows `[pos0 .. pos0 + ntok)` when
     /// `kv_qbits_probe[slot] != (0, 0)`. Used only by `inkling kv-atlas` quantization sweeps.
     pub(super) fn fakequant_paged(&self, e: &Enc, seq: usize, swa: bool, slot: usize, parity: usize, pos0: usize, ntok: usize) {
-        if !self.paged_mode || self.kv8 || self.kv4 || self.any_kivi() { return; }
+        if !self.paged_mode || self.kv8 || self.any_kivi() { return; }
         let (kb, vb) = self.kv_qbits_probe[slot];
         if kb == 0 && vb == 0 { return; }
         let (n_pages, slot_i) = self.paged_geometry(swa, slot);
@@ -2866,8 +3055,8 @@ impl Engine {
             + self.paged.borrow().as_ref().map_or(0, |p| p.bytes())
             // the paged disk tier's staging pool and cold page tables are K/V memory too
             + pgd.as_ref().map_or(0, |d| if d.on.get() { d.stg.borrow().length() + d.tabs[0].length() + d.tabs[1].length() } else { 0 })
-            // paged sparse Quest summary table (0 bytes when scored in-place on KIVI FP8 headers)
-            + self.sparse.borrow().as_ref().and_then(|s| s.sum_buf.as_ref()).map_or(0, |b| b.length())
+            // paged sparse Platonic E8 descriptor table + Truncated-Stein / Ballot state
+            + self.sparse_summary_bytes()
             // VRAM hot-page cache for `--kv-host --sparse-topk`
             + self.sparse.borrow().as_ref().and_then(|s| s.hot_cache.as_ref()).map_or(0, |h| h.vram_bytes())
     }
@@ -2875,13 +3064,16 @@ impl Engine {
     pub fn kv_host_bytes(&self) -> usize {
         self.paged.borrow().as_ref().map_or(0, |p| p.host_bytes())
     }
-    /// true when `--sparse-topk` scores sealed KIVI pages directly from their in-page FP8 headers (0 B summary VRAM)
-    pub fn sparse_in_place_kivi(&self) -> bool {
-        self.sparse.borrow().as_ref().is_some_and(|s| s.in_place_kivi)
-    }
-    /// Quest summary buffer bytes in VRAM (0 when sparse is off or `sparse_in_place_kivi()` is active)
+    /// legacy helper (false: Platonic E8 always uses compact 96 B page descriptors across all formats)
+    pub fn sparse_in_place_kivi(&self) -> bool { false }
+    /// Total VRAM bytes of sparse E8 descriptor table + Stein + Ballot buffers (0 when sparse is off)
     pub fn sparse_summary_bytes(&self) -> usize {
-        self.sparse.borrow().as_ref().and_then(|s| s.sum_buf.as_ref()).map_or(0, |b| b.length())
+        self.sparse.borrow().as_ref().map_or(0, |s| {
+            s.desc_buf.length()
+                + s.stein_buf.as_ref().map_or(0, |b| b.length())
+                + s.stein_tok_buf.as_ref().map_or(0, |b| b.length())
+                + s.ballot_buf.as_ref().map_or(0, |b| b.length())
+        })
     }
     /// VRAM hot-page cache bytes (`--kv-host --sparse-topk`; 0 when inactive)
     pub fn hot_cache_bytes(&self) -> usize {

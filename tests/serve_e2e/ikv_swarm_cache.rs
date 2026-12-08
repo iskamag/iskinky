@@ -1,9 +1,10 @@
 //! End-to-end ROCm GPU tests for `.ikv` cartridges, two-tier GPU↔Host-RAM `ChunkCache` spilling &
 //! promotion, multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk
-//! stitching under a 12-agent swarm with a tight VRAM page budget (`--kv4`).
+//! stitching under a 12-agent swarm with a tight VRAM page budget (`--kivi72`).
 
 use inkling::engine::{Engine, LoadOpts};
 use inkling::ikv::{inspect_ikv, pack_ikv, PackOpts, DEFAULT_BOS_SINK};
+use inkling::kivi::{KvFmt, KIVI72_PAGE_BYTES};
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::{PagedBatchEngine, SeqState, ServeReq};
 use inkling::specdec::SpecCfg;
@@ -23,26 +24,26 @@ fn chat_wrap(system: &str, user: &str) -> String {
 #[test]
 #[ignore]
 fn ikv_and_swarm_cache_end_to_end() {
-    // Tight VRAM page pool (`300 MiB`, 84% SWA / 16% full -> ~89 SWA pages, ~180 full pages) so
-    // a 12-agent multi-turn swarm MUST spill warm contexts to Host RAM and auto-promote them back!
-    let budget = PageBudget::with_mib_and_split(440, 0.84);
+    // Tight VRAM page pool (`255 MiB`, 88% SWA / 12% full -> ~150 SWA pages, ~110 full pages under KIVI72) so
+    // Part 1's 86-page prompt fits while a 12-agent multi-turn swarm (~132 full pages) MUST spill to Host RAM!
+    let budget = PageBudget::with_mib_and_split(255, 0.88);
     let eng = Engine::load_with_opts(
         &model_path(),
         LoadOpts {
             max_ctx: 4096,
-            kv8: true,
-            kv4: true,
+            full_fmt: Some(KvFmt::Kivi72),
+            swa_fmt: Some(KvFmt::Kivi72),
             streams: 4,
             page_budget: Some(budget),
             ..Default::default()
         },
     );
-    assert!(eng.paged_decode() && eng.kv4);
+    assert!(eng.paged_decode() && eng.full_fmt == KvFmt::Kivi72);
     eng.assert_nope("ikv_and_swarm_cache_end_to_end");
     let tk = Tokenizer::load(&eng.g);
 
-    // Part 0 (shared --kv4 Engine): packed KV4 prefill bit-exactness + auto --spec-lookup
-    super::paged_serve_kv4::check_kv4_packed_and_spec_lookup(&eng, &tk);
+    // Part 0 (shared --kivi72 Engine): packed KIVI72 prefill bit-exactness + auto --spec-lookup
+    super::paged_serve_kivi::check_kivi_packed_and_spec_lookup(&eng, &tk);
     for s in 0..eng.streams { eng.reset_stream(s); }
 
     let (init_swa, init_full) = {
@@ -50,17 +51,17 @@ fn ikv_and_swarm_cache_end_to_end() {
         let p = pg.as_ref().unwrap();
         (p.free_pages(0), p.free_pages(1))
     };
-    eprintln!("[ikv_swarm] pool ready: {init_swa} SWA pages, {init_full} full pages (kv4)");
+    eprintln!("[ikv_swarm] pool ready: {init_swa} SWA pages, {init_full} full pages (kivi72)");
 
     // =========================================================================
     // Part 1: `.ikv` pack (BOS-stripped), inspect, zero-VRAM mount, unaligned
     //         stitch quality vs raw prefill, and mid-file slice mount!
     // =========================================================================
-    let src_file = std::fs::read_to_string("src/kv4.rs").expect("read src/kv4.rs");
+    let src_file = std::fs::read_to_string("src/kivi.rs").expect("read src/kivi.rs");
     // Take a ~650-token chunk of real Rust code so it sits cleanly inside a ~1900-token prompt.
     let doc_text: String = src_file.chars().take(2400).collect();
-    let ikv_path = std::env::temp_dir().join(format!("inkling_test_kv4_cartridge_{}.ikv", std::process::id()));
-    let hdr = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs", PackOpts::default(), &ikv_path)
+    let ikv_path = std::env::temp_dir().join(format!("inkling_test_kivi72_cartridge_{}.ikv", std::process::id()));
+    let hdr = pack_ikv(&eng, &tk, &doc_text, "src/kivi.rs", PackOpts::default(), &ikv_path)
         .expect("pack_ikv");
     let hdr2 = inspect_ikv(&ikv_path).expect("inspect_ikv");
     assert_eq!(hdr, hdr2);
@@ -70,7 +71,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     assert!(hdr.has_seam(), "v2 .ikv must include trailing SWA + CS seam by default");
     assert_eq!(hdr.n_swa_pages, hdr.n_pages.min(32));
     assert_eq!(hdr.n_swa_slots, 40);
-    assert_eq!(hdr.swa_page_bytes, 65536, "kv4 mode stores KV8 SWA tail pages");
+    assert_eq!(hdr.swa_page_bytes, KIVI72_PAGE_BYTES as u32, "kivi72 mode stores KIVI72 SWA tail pages");
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
@@ -88,10 +89,10 @@ fn ikv_and_swarm_cache_end_to_end() {
     let mut trail_text = String::from("\nEnd of excerpt. Additional context notes:\n");
     for i in 0..55 {
         trail_text.push_str(&format!(
-            "Note {i}: verify block packing alignment, Hadamard sign flips, and scale storage in WHT-KV4.\n"
+            "Note {i}: verify block packing alignment, per-channel key quantization, and scale storage in LS-KIVI-72.\n"
         ));
     }
-    trail_text.push_str("Question: What constant defines the byte size of one WHT-KV4 page? Answer in one short sentence.<|end_message|>");
+    trail_text.push_str("Question: What constant defines the byte size of one LS-KIVI-72 page? Answer in one short sentence.<|end_message|>");
     let trail_toks = tk.encode(&trail_text, true);
     assert!(trail_toks.len() > 1056, "trail should exceed EXT=1024, got {}", trail_toks.len());
 
@@ -115,7 +116,7 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Mounted `.ikv` stitched run (0 GPU VRAM on mount, unaligned streaming relocation on hit!)
     {
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -155,7 +156,7 @@ fn ikv_and_swarm_cache_end_to_end() {
     //          followed by a SHORT question (< 100 tok, NOT > 1024 tok!): zero SWA replay!
     {
         let short_q = tk.encode(
-            "\nQuestion: What constant defines the byte size of one WHT-KV4 page? Answer in one short sentence.<|end_message|>",
+            "\nQuestion: What constant defines the byte size of one LS-KIVI-72 page? Answer in one short sentence.<|end_message|>",
             true,
         );
         assert!(short_q.len() < 100);
@@ -164,7 +165,7 @@ fn ikv_and_swarm_cache_end_to_end() {
         short_prompt.extend_from_slice(&cart_loaded.tokens);
         short_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);
@@ -185,8 +186,8 @@ fn ikv_and_swarm_cache_end_to_end() {
 
     // Part 1c: Pos-0 `.ikv` (`bos_sink=0`, < 1024 tok) with SWA tail seam -> 100% BIT-EXACT reload=0!
     {
-        let ikv0_path = std::env::temp_dir().join(format!("inkling_test_kv4_pos0_seam_{}.ikv", std::process::id()));
-        let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kv4.rs#pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path).expect("pack_ikv bos_sink=0");
+        let ikv0_path = std::env::temp_dir().join(format!("inkling_test_kivi72_pos0_seam_{}.ikv", std::process::id()));
+        let hdr0 = pack_ikv(&eng, &tk, &doc_text, "src/kivi.rs#pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path).expect("pack_ikv bos_sink=0");
         assert_eq!(hdr0.bos_stripped, 0);
         assert!(hdr0.has_seam());
         let cart0 = inkling::ikv::load_ikv(&ikv0_path).expect("load pos0 ikv");
@@ -221,19 +222,19 @@ fn ikv_and_swarm_cache_end_to_end() {
     // Part 1d: Large (>1024 tok) `.ikv` with 32-page trailing SWA seam at unaligned `dst_off > 0`
     //          + short question -> skips ALL >1024 tokens (zero 1024-tok SWA replay)!
     {
-        let big_text: String = src_file.chars().take(4200).collect();
-        let ikv_big = std::env::temp_dir().join(format!("inkling_test_kv4_big_seam_{}.ikv", std::process::id()));
-        let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kv4.rs#x2", PackOpts::default(), &ikv_big).expect("pack big ikv");
+        let big_text: String = src_file.chars().take(3100).collect();
+        let ikv_big = std::env::temp_dir().join(format!("inkling_test_kivi72_big_seam_{}.ikv", std::process::id()));
+        let hdr_big = pack_ikv(&eng, &tk, &big_text, "src/kivi.rs#x2", PackOpts::default(), &ikv_big).expect("pack big ikv");
         assert!(hdr_big.n_tokens > 1024, "expected >1024 tok big cartridge, got {}", hdr_big.n_tokens);
         assert_eq!(hdr_big.n_swa_pages, 32, "trailing SWA seam must cap at 32 pages (1024 tok)");
         let cart_big = inkling::ikv::load_ikv(&ikv_big).expect("load big ikv");
-        let short_q = tk.encode("\nSummarize KV4_PAGE_BYTES in 5 words.<|end_message|>", true);
+        let short_q = tk.encode("\nSummarize KIVI72_PAGE_BYTES in 5 words.<|end_message|>", true);
         let mut big_prompt = Vec::with_capacity(priv_sys.len() + cart_big.tokens.len() + short_q.len());
         big_prompt.extend_from_slice(&priv_sys);
         big_prompt.extend_from_slice(&cart_big.tokens);
         big_prompt.extend_from_slice(&short_q);
 
-        let mut srv = PagedBatchEngine::new(&eng, 4).with_span_inject(true)
+        let mut srv = PagedBatchEngine::new(&eng, 4)
             .with_prefix_sharing(true)
             .with_chunk_reuse(true)
             .with_host_cache_mib(512);

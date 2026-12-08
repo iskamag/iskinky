@@ -41,7 +41,7 @@ GPU validation (auto-locked on /w/.inkling-gpu.lock, INK_VRAM_RESERVE=512 MiB):
   test <suite> [--kv8] [--paged] [--full] [-- extra-args...]
                               Run one of the 5 consolidated GPU suites (paged_core, serve_e2e,
                               specdec_exact, disk_tier_e2e, misc_kernels); pass a subtest filter after --
-  nobs-e2e                    Fast live nobs agent tool-calling smoke test against serve-paged --kv4
+  nobs-e2e                    Fast live nobs agent tool-calling smoke test against serve-paged --kivi72
   check-all                   Full pre-commit gate: gen + build + unit + harness all + gate
 
 Benchmarking & debugging:
@@ -151,7 +151,7 @@ build_if_stale() {
 }"
 
   local deps_core="../../src/kernels.hip ../../src/hip_dec.hip ../../src/hip_iq4.hip ../../src/hip_attn.hip ../../hip/msl_compat.h"
-  local deps_paged="$deps_core ../../src/hip_paged.hip ../../src/hip_serve.hip ../../src/hip_kv4.hip ../../src/hip_kivi.hip ../../src/hip_spec.hip ../../src/hip_dspark.hip"
+  local deps_paged="$deps_core ../../src/hip_paged.hip ../../src/hip_serve.hip ../../src/hip_kivi.hip ../../src/hip_e8.hip ../../src/hip_spec.hip ../../src/hip_dspark.hip ../../src/hip_stats.hip"
   local deps_iq4="$deps_paged ../../src/hip_gemm.hip"
 
   add_iq4() {
@@ -335,7 +335,7 @@ cmd_nobs_e2e() {
   local bin="$TARGET_DIR/release/inkling"
   local tmpd; tmpd="$(mktemp -d /tmp/nobs-e2e.XXXXXX)"
   trap "cmd_clean_gpu >/dev/null 2>&1 || true; rm -rf '$tmpd'" RETURN EXIT
-  docker exec -d "$CONTAINER" bash -lc "cd '$W_REPO' && INK_VRAM_RESERVE='$VRAM_RESERVE' INK_PAGE_SPLIT=0.45 '$bin' serve-paged -m '$MODEL' --kv4 --cpu-offload -c 16384 -b 4 --port '$port' --effort low >/tmp/nobs-e2e-server.log 2>&1"
+  docker exec -d "$CONTAINER" bash -lc "cd '$W_REPO' && INK_VRAM_RESERVE='$VRAM_RESERVE' INK_PAGE_SPLIT=0.45 '$bin' serve-paged -m '$MODEL' --kivi72 --cpu-offload -c 16384 -b 4 --port '$port' --effort low >/tmp/nobs-e2e-server.log 2>&1"
   for _ in $(seq 1 40); do
     curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1 && break
     sleep 0.5

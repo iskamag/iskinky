@@ -79,7 +79,7 @@ fn top_level_encoder_fp_is_honored_in_parse_embd() {
     let cfg = ServeHttpCfg {
         port: 0, max_batch: 1, default_temp: 0.0, default_top_k: 1, default_top_p: 1.0,
         default_effort: "none".into(), default_system: String::new(), base_seed: 0,
-        prefix_sharing: false, chunk_reuse: false, chunk_swa_replay: 0, host_cache_mib: 0,
+        prefix_sharing: false, chunk_reuse: false, stitch_pad: false, chunk_swa_replay: 0, host_cache_mib: 0,
         ikv_paths: Vec::new(), cpu_offload: false, spec: Default::default(),
         model_id: "m".into(), vision: None,
     };

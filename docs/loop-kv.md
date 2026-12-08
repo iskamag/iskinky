@@ -2,7 +2,7 @@
 
 Status: opt-in (`per_loop` is the default and unchanged). Works across dense and paged single-stream
 prefill/decode, packed multi-sequence prefill, batched multi-stream decode (including shared-PID
-full-attention decode), speculative verify/rollback, `--sparse-topk`, `--kv4` (hybrid WHT-KV4 full +
+full-attention decode), speculative verify/rollback, `--sparse-topk`, `--kivi72`/`--kivi64`,
 KV8 SWA), and `--cpu-offload` (demote/CPU-decode/promote). Dense `--kv-disk` remains refused (use
 `INK_PAGED_KV=1` with `--kv-disk`).
 
@@ -64,11 +64,10 @@ a reader's execution slot aliases its owner's `(kind, row)` in `slot_kind`, so `
 - `src/engine/mod.rs`: `LoopKv`, `kv_slot_layout` (compacts the rows and marks readers), the
   distinct `kv_n_swa`/`kv_n_full` counts used by the buffers and page pools, and `swa_ring`.
 - Prefill (`layer_b`): a reader's K/V prep writes the chunk into the activation scratch
-  (`b.sk`/`b.sv`) instead of the cache (for `--kv4`, 68-byte WHT-KV4 rows: 16 `uint` nibble words +
-  1 `float` scale). Dense full-attention and paged layers (`ROWS_PAGED` and `ROWS_KV4`) switch the
-  attention source per key at `AttnBArgs::p0_2` (`src/hip_attn.hip` / `src/hip_kv4.hip`) for both
+  (`b.sk`/`b.sv`) instead of the cache. Dense full-attention and paged layers (`ROWS_PAGED` and `ROWS_KIVI`) switch the
+  attention source per key at `AttnBArgs::p0_2` (`src/hip_attn.hip` / `src/hip_kivi.hip`) for both
   contiguous and listed page sets; the paged preps write the local rows with `PagedPrepArgs.flags`
-  bit 1 (`k_kvprep_paged_b`, `k_kvprep_kv4_b`). Dense sliding-window readers keep the existing
+  bit 1 (`k_kvprep_paged_b`, `k_kvprep_kivi_b`). Dense sliding-window readers keep the existing
   history+chunk scratch and skip the ring write-back.
 - `l02` is the one mode where a reader runs **after** its owner in a prefill chunk. The owner's chunk
   is already in the dense sliding-window ring, so the ring keeps one chunk of slack
@@ -77,22 +76,22 @@ a reader's execution slot aliases its owner's `(kind, row)` in `slot_kind`, so `
   table already holds window plus chunk pages.
 - Decode: a reader keeps the kernel's normal "write the current row" path, so it gets its own
   diagonal; `l02` saves the owner's row at `pos` before the reader pass and restores it after
-  (`loop_kv_row_bak`, dispatching `k_loopcd_kv4_paged` for `--kv4` full slots). For `l12`/`last`
+  (`loop_kv_row_bak`, dispatching `k_loopcd_kivi_tail` for KIVI slots). For `l12`/`last`
   the owner runs later and overwrites the reader's transient row.
 - Batched decode and packed prefill use the same transient-write rule. Batched `l02` saves one
   24-entry group per stream (`loop_kv_row_bak` with a per-stream backup group); packed `l02` saves
-  the owner's chunk rows through `k_loopkv_bak_packed` / `k_loopkv_bak_kv4_packed` (the kernel maps
+  the owner's chunk rows through `k_loopkv_bak_packed` (the kernel maps
   the packed token index to `(seq, pos)` with the prefill's META) and restores them after the reader
   pass. The packed backup is sized to the largest packed batch seen (`packed_kv_bak`).
-- Verification: a late reader writes its block's K/V rows into a per-token scratch bound at slot 6
-  (fp16/kv8 or 68-byte WHT-KV4); paged attention (`k_loopkv_attn[_listed]_b` and
-  `k_loopkv_attn_kv4[_listed]_b`) reads them only for its own diagonal, leaving the owner's rows at
+- Verification: a late reader writes its block's K/V rows into a per-token scratch bound at slot 6;
+  paged attention (`k_loopkv_attn[_listed]_b` and
+  `k_loopkv_attn_kivi[_listed]_b`) reads them only for its own diagonal, leaving the owner's rows at
   earlier positions in the block intact.
 - CPU demotion/promotion (`--cpu-offload`): `CpuModel` carries `kv_writes` and `loop_kv`, and
   `CpuStreamState` stores the compacted `(n_swa, n_full)` pages. On reader slots (`!kv_writes[slot]`)
   and `--loop-cd` contrast tails, `attn_group_avx2` encodes the current token's diagonal into local
   stack buffers without mutating `pages_map`, so zero backup/restore is needed on CPU across fp16,
-  `--kv8`, and `--kv4`.
+  `--kv8`, `--kivi64`, and `--kivi72`.
 - Memory: dense buffers and paged page blocks are sized by the distinct row counts. `l02`'s ring
   slack applies to the 30 SWA rows only; in paged mode `l02` and `l12` have the same footprint.
   `Engine::model_fingerprint` folds `loop_kv` when non-default so `l02` and `l12` disk caches (both
@@ -101,8 +100,8 @@ a reader's execution slot aliases its owner's `(kind, row)` in `slot_kind`, so `
 ## Scope
 
 Implemented and validated: dense and paged single-stream prefill and decode, batched decode
-(including shared-PID full-attention decode), packed prefill, fp16 / `--kv8` / `--kv4`, paged
-`--kv-disk`, `--sparse-topk`, speculative verify with rollback (fp16 / `--kv8` / `--kv4`), and
+(including shared-PID full-attention decode), packed prefill, fp16 / `--kv8` / `--kivi64` / `--kivi72`, paged
+`--kv-disk`, `--sparse-topk`, speculative verify with rollback (fp16 / `--kv8` / `--kivi64` / `--kivi72`), and
 `--cpu-offload` demotion/promotion.
 
 Refused with a panic:
@@ -115,19 +114,19 @@ Refused with a panic:
 
 - `tools/inkdev.sh unit`: `kv_slot_layouts_share_rows_without_sharing_state` covers the row counts,
   aliasing and owner flags.
-- `tools/inkdev.sh test paged_core -- --ignored loop_kv`: fp16 (`l02`, `last`) and `--kv4`
-  (`l02`, `l12`, `last`) — one-chunk parity vs `per_loop`, dense vs paged prefill, bit-identical
+- `tools/inkdev.sh test paged_core -- --ignored loop_kv`: fp16 (`l02`, `last`) and `--kivi72`
+  (`l02`, `l02r`, `l02f`, `no_swa`, `l12`, `last`) — one-chunk parity vs `per_loop`, dense vs paged prefill, bit-identical
   single-stream paged vs packed prefill + cached KV rows + B=1 decode, and B=2 shared-prefix
   batched decode parity.
 - `specdec_exact` with `INK_LOOP_KV=l02`: multi-token verify, rollback, mixed blocks, and
-  `--spec-loop` exactness on both `--kv8` and `--kv4`.
+  `--spec-loop` exactness on `--kv8`, `--kivi72`, and `--kivi64`.
 - `tools/inkdev.sh test serve_e2e -- cpu_offload_promote`: GPU -> CPU -> GPU round-trip KLD/argmax
-  parity and scheduler demote/promote under `per_loop`, `l02`, and `last` with `--kv4`.
+  parity and scheduler demote/promote under `per_loop`, `l02`, and `last` with `--kivi72`.
 - With the mode env set, the existing `prefill_bitexact` suite runs the same dense-vs-paged
   comparison across chunk sizes and prompt lengths (it is what caught the ring-wrap bug).
 - `gate` (no env) must still pass in both parity modes: `per_loop` is untouched.
-- Quality & per-layer ablation: `inkling loopkv-sweep -f <corpus> [-c 4096] [--kv4|--fp16-kv]`
+- Quality & per-layer ablation: `inkling loopkv-sweep -f <corpus> [-c 4096] [--kivi72|--fp16-kv]`
   sweeps arbitrary per-layer plans in one model load (set `INK_SWEEP_DECODE=32` for teacher-forced
   real decode with `--loop-cd`, `INK_SWEEP_PLANS="p1|p2"` for custom sets, `--ref P` to compare
-  `--kv4` end-to-end against `fp16 per_loop`). Use corpus lines longer than the prefill chunk so
+  `--kivi72` end-to-end against `fp16 per_loop`). Use corpus lines longer than the prefill chunk so
   readers actually attend to cached history.

@@ -390,7 +390,8 @@ impl Engine {
         if self.paged_mode && self.sparse_on() && done_pages > 0 {
             self.summarize_full_pages(seq, done_pages, p0);
         }
-        let pf_sparse_c1 = if self.paged_mode && self.sparse_on() {
+        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let pf_sparse_c1 = if self.paged_mode && self.sparse_on() && t >= pf_sparse_min {
             self.sparse_can_select_prefill(seq, done_pages, total_pages)
         } else {
             None
@@ -489,12 +490,18 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts, page_sets, pf_sparse_c1); }
-        if tap_on {
+        let want_head = self.probe_wants("head_in", 47);
+        if tap_on || want_head {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
             st_all.push(b.vec(cur));
             let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[b.inp[0]], &[self.output_norm as i32], E as u32);
             self.mix_t(&e, C_OMIX, &[j_all], t);
-            self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+            if tap_on {
+                self.dspark_copy_tap(cb, &self.act.borrow(), b.inp[0], E as u32, t, 3);
+            }
+            if want_head {
+                self.record_probe_rows(&e, "head_in", 47, b.inp[0], E as u32, E, t);
+            }
         }
         if let Some(dv) = snap {
             let mut cx = Cx { e, cb: None };
@@ -691,8 +698,7 @@ impl Engine {
                 }
                 e.buf(&self.toks, 0, 6);
             } else {
-                let kname = if self.slot_kv4(l.swa) { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
-                self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
+                self.go(e, C_KVPREP, "k_kvprep_paged_b", &pa, (t, NKV, 1), 128);
                 if !loc && flags == 0 {
                     self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
                 }
@@ -731,7 +737,7 @@ impl Engine {
                 let c1 = pf_sparse_c1.unwrap();
                 let done_pages = p0 / crate::paged::KV_BLK;
                 let slot_cap = self.pf_sparse_slot_cap();
-                let mut sb_len = 128usize;
+                let mut sb_len = 16usize;
                 while t.div_ceil(sb_len) > slot_cap && sb_len < t { sb_len *= 2; }
                 let n_sb = t.div_ceil(sb_len);
                 let mut pf_reqs: Vec<QuestSelectReq> = Vec::with_capacity(n_sb);
@@ -748,6 +754,7 @@ impl Engine {
                         total_pages: sb_total_pages,
                         cand_end: Some(c1),
                         q_off: b.q + ((sb1 - 1) * NH * HD) as u32,
+                        sink_off: u32::MAX,
                         tau,
                         parity: 0,
                         emit_pf: sb + 1 == n_sb,
@@ -800,11 +807,7 @@ impl Engine {
                         let kba = KiviBAttnArgs { pa: pa_sub, n_slots, seq: seq as u32, tail_pos0, kivi_bits: self.kivi_bits(false) };
                         self.go(e, C_ATTN, kname, &kba, (sbn.div_ceil(aqt), NKV, 1), atg);
                     } else {
-                        let kname = if use_qt16 {
-                            if self.slot_kv4(false) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }
-                        } else {
-                            if self.slot_kv4(false) { "k_attn_b_kv4" } else { "k_attn_b_paged" }
-                        };
+                        let kname = if use_qt16 { "k_attn_b_paged16" } else { "k_attn_b_paged" };
                         self.go(e, C_ATTN, kname, &pa_sub, (sbn.div_ceil(aqt), NKV, 1), atg);
                     }
                 }
@@ -832,11 +835,7 @@ impl Engine {
                     let kba = KiviBAttnArgs { pa, n_slots, seq: seq as u32, tail_pos0, kivi_bits: self.kivi_bits(l.swa) };
                     self.go(e, C_ATTN, kname, &kba, (t.div_ceil(aqt), NKV, 1), atg);
                 } else {
-                    let kname = if use_qt16 {
-                        if self.slot_kv4(l.swa) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }
-                    } else {
-                        if self.slot_kv4(l.swa) { "k_attn_b_kv4" } else { "k_attn_b_paged" }
-                    };
+                    let kname = if use_qt16 { "k_attn_b_paged16" } else { "k_attn_b_paged" };
                     self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
                 }
                 if pa.nkeys != 0 { self.listed_prefills.set(self.listed_prefills.get() + 1); }
@@ -848,6 +847,7 @@ impl Engine {
         else if t > 16 && (!l.swa || p0 + t <= swin) { self.go(e, C_ATTN, "k_attn_b_16", &aa, (t.div_ceil(16), NKV, 1), 256); }
         else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
+        self.record_probe_rows(e, "attn_z", exec, b.attn_g, (NH * HD) as u32, NH * HD, t);
         self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
@@ -877,6 +877,7 @@ impl Engine {
             self.mix_t(e, C_MIXF, &[jf], t);
             b.fin
         };
+        self.record_probe_rows(e, "ffn_in", exec, x, es, E, t);
         // ---- router + top-k + expert grouping
         let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_F16, nrows: NEXP as u32, k: es, in_off: x, out_off: b.rlog,
                         ldo: NEXP as u32, wsrc: 1, ..Default::default() };
@@ -953,6 +954,7 @@ impl Engine {
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
+        self.record_probe_rows(e, "ffn_y", exec, b.ffn_y, es, E, t);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let cv = ConvBArgs { y_off: b.ffn_y, ldy: es, res_off: vo(mid), out_off: vo(out), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
@@ -1546,7 +1548,10 @@ impl Engine {
         // With `--sparse-topk`, ALL `is_pf_seg` full-attention spans (wide verify, normal chunked
         // prefill, Sarathi unified prefill, KV-native writes, AND packed SWA replay) use GPU Quest
         // (`pf_sparse_subs`) + VRAM hot-cache via dedicated hole-free `pf_sparse_list_slot` slots!
+        // Keep short <=128-tok question suffixes exact (avoid 16-tok `sb1 - 1` query aliasing on
+        // needle identifiers); long chunks (>128 tok) and stitched gaps (`encode_prefill_ex`) run sparse.
         let mut pf_qual: Vec<Option<(Option<usize>, bool)>> = vec![None; segs.len()]; // (cand_end, is_wide_anchor)
+        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(129);
         if self.sparse_on() {
             for (si, s) in segs.iter().enumerate() {
                 if !is_pf_seg(si, s) { continue; }
@@ -1559,7 +1564,7 @@ impl Engine {
                     if can_sp {
                         pf_qual[si] = Some((None, true));
                     }
-                } else {
+                } else if s.len >= pf_sparse_min {
                     let done_pages = s.p0 / crate::paged::KV_BLK;
                     if let Some(c1) = self.sparse_can_select_prefill(s.seq, done_pages, total_pages) {
                         pf_qual[si] = Some((Some(c1), false));
@@ -1570,7 +1575,7 @@ impl Engine {
         // Pick sub-block length (power-of-two multiple of 64 >= max tile qt) so total sub-blocks
         // across all qualifying segments never exceeds `pf_sparse_slot_cap()`.
         let pf_slot_cap = self.pf_sparse_slot_cap();
-        let mut sb_len = 64usize;
+        let mut sb_len = 16usize;
         loop {
             let total_sbs: usize = pf_qual.iter().enumerate().filter_map(|(si, q)| {
                 q.map(|(_, is_single)| if is_single { 1 } else { segs[si].len.div_ceil(sb_len) })
@@ -1593,7 +1598,7 @@ impl Engine {
                             let last_pos = s.p0 + s.len - 1;
                             let total_pages = last_pos / crate::paged::KV_BLK + 1;
                             let list_slot = self.pf_sparse_list_slot(pf_sparse_subs.len());
-                            let sel_off = (list_slot * list_stride) as u32;
+                            let sel_off = ((list_slot * list_stride) as u32) | crate::sparse::SEL_PER_GROUP_BIT;
                             let n_sel = self.sparse_selected_count(s.seq, total_pages);
                             pf_sparse_subs.push(PfSparseSub {
                                 seq: s.seq,
@@ -1625,7 +1630,7 @@ impl Engine {
                                 let sb_last_pos = s.p0 + sb1 - 1;
                                 let sb_total_pages = sb_last_pos / crate::paged::KV_BLK + 1;
                                 let list_slot = self.pf_sparse_list_slot(pf_sparse_subs.len());
-                                let sel_off = (list_slot * list_stride) as u32;
+                                let sel_off = ((list_slot * list_stride) as u32) | crate::sparse::SEL_PER_GROUP_BIT;
                                 let n_sel = self.sparse_selected_count_prefill(s.seq, c1, sb_total_pages);
                                 pf_sparse_subs.push(PfSparseSub {
                                     seq: s.seq,
@@ -1983,7 +1988,7 @@ impl Engine {
         e.end();
     }
 
-    /// Dispatch batched decode attention (`k_attn_paged[_kv4|_kivi][_listed]_b`, `packed_mode = 1`)
+    /// Dispatch batched decode attention (`k_attn_paged[_kivi][_listed]_b`, `packed_mode = 1`)
     /// directly over `len == 1` decode tokens inside `BArena` (`self.act`), using `b.attn_part_off`
     /// for split-K partials and the pinned `packed_attn_tok_ring` for `group.len() > 8`.
     #[allow(clippy::too_many_arguments)]
@@ -1992,7 +1997,6 @@ impl Engine {
         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, swa: bool,
     ) {
         let Some(maxsplit) = group.iter().map(|t| (t.nsplit - t.sp0) as usize).max() else { return };
-        let use_kv4 = self.slot_kv4(swa);
         let use_kivi = self.slot_kivi(swa);
         let (hot_desc_lo, hot_desc_hi) = if !swa && listed { self.hot_cache_desc_ptr() } else { (0, 0) };
         let (tok_ptr_lo, tok_ptr_hi) = if group.len() > 8 {
@@ -2010,14 +2014,16 @@ impl Engine {
         } else {
             (0, 0)
         };
+        let (stein_base_lo, stein_base_hi, stein_list_stride) = if !swa && listed { self.stein_tok_base_ptr() } else { (0, 0, 0) };
         let mut ba = PagedAttnBArgs {
-            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi },
+            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi, stein_lo: 0, stein_hi: 0 },
             ntok: group.len() as u32,
             tstride: part_stride as u32,
             cs_stride: CS_SEQ as u32,
             pt_base, pt_stride,
             tok: [AttnTok::default(); 8],
             tok_ptr_lo, tok_ptr_hi,
+            stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0,
         };
         if group.len() <= 8 {
             ba.tok[..group.len()].copy_from_slice(group);
@@ -2033,12 +2039,7 @@ impl Engine {
             let kname = if listed { "k_attn_paged_kivi_listed_b" } else { "k_attn_paged_kivi_b" };
             self.go(e, C_ATTN, kname, &kb, (maxsplit, NKV, group.len()), 128);
         } else {
-            let kname = match (use_kv4, listed) {
-                (false, false) => "k_attn_paged_b",
-                (false, true) => "k_attn_paged_listed_b",
-                (true, false) => "k_attn_paged_kv4_b",
-                (true, true) => "k_attn_paged_kv4_listed_b",
-            };
+            let kname = if listed { "k_attn_paged_listed_b" } else { "k_attn_paged_b" };
             self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
         }
         if listed { e.unbind(10); }
@@ -2050,7 +2051,7 @@ impl Engine {
     /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
     fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(usize, u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [[u32; 2]; 2], [u32; 2], [(u32, usize); 2])) {
         let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
-        let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 });
+        let slot_stride = HD * self.kvb;
         let need = 2 * 24 * t * NKV * slot_stride;
         if need > self.packed_kv_bak_bytes.get() {
             *self.packed_kv_bak.borrow_mut() = Some(self.gpu.buffer(need));
@@ -2065,8 +2066,7 @@ impl Engine {
             // KIVI packed prefill routes reader passes through local arena scratch (b.sk/b.sv),
             // leaving the owner's sealed KIVI pages and tail_buf completely untouched!
             if self.slot_kivi(swa) { continue; }
-            let use_kv4 = self.slot_kv4(swa);
-            let row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let row_bytes = (HD * self.kvb) as u32;
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
             let (pt_base, pt_stride) = p.pt_stripe(kind);
             let mut a = PackedKvBakArgs {
@@ -2090,8 +2090,7 @@ impl Engine {
             e.buf(&self.packed_kv_bak.borrow().as_ref().unwrap(), 0, 6);
             e.buf(&p.tables[0], 0, 8);
             e.buf(mb, 0, 9);
-            let (kname, tg) = if use_kv4 { ("k_loopkv_bak_kv4_packed", 32) } else { ("k_loopkv_bak_packed", 128) };
-            self.go(e, C_LOOPCD, kname, &a, (t, NKV, a.n_entries as usize), tg);
+            self.go(e, C_LOOPCD, "k_loopkv_bak_packed", &a, (t, NKV, a.n_entries as usize), 128);
             e.buf(&self.toks, 0, 6);   // slot 6 is the token table for the prefill's other kernels
             e.unbind(8); e.unbind(9);
         }
@@ -2207,7 +2206,6 @@ impl Engine {
             let pm = self.packed_meta.borrow();
             e.buf(pm[meta_slot].as_ref().unwrap(), 0, 9);
         }
-        let use_kv4 = self.slot_kv4(l.swa);
         let use_kivi = self.slot_kivi(l.swa);
         let reader = !self.kv_writes[slot];
         // Pack K+V reader rows inside `b.sv` when they fit so `cd_snaps` stored in `b.sk`
@@ -2262,7 +2260,7 @@ impl Engine {
             }
             e.buf(&self.toks, 0, 6);
         } else {
-            self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
+            self.go(e, C_KVPREP, "k_packed_kvprep_b", &pka, (t, NKV, 1), 128);
         }
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
@@ -2298,6 +2296,7 @@ impl Engine {
                     total_pages: sub.total_pages,
                     cand_end: sub.cand_end,
                     q_off: b.q + (sub.q_tok_idx * NH * HD) as u32,
+                    sink_off: u32::MAX,
                     tau,
                     parity: 0,
                     emit_pf: sub.emit_pf,
@@ -2349,11 +2348,7 @@ impl Engine {
                 let akname = if use_qt16 { "k_attn_b_kivi_packed16" } else { "k_attn_b_kivi_packed" };
                 self.go(e, C_ATTN, akname, &pkba, (nq_grid, NKV, 1), atg);
             } else {
-                let akname = if use_qt16 {
-                    if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }
-                } else {
-                    if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }
-                };
+                let akname = if use_qt16 { "k_attn_b_packed16" } else { "k_attn_b_packed" };
                 self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
             }
         }
@@ -2362,7 +2357,7 @@ impl Engine {
         e.buf(&self.ctr, 0, 7);
 
         // Fast decode attention for all `len == 1` decode tokens (`dec_segs`): adaptive split-K,
-        // batched Quest page selection (`k_quest_score_select_b`), and VRAM hot-page cache!
+        // batched Platonic E8 page selection (`k_e8_score_select_b`), and VRAM hot-page cache!
         if !dec_segs.is_empty() && !reader {
             let n_dec = dec_segs.len();
             let max_sp_cap = ((b.attn_part_floats as usize) / (n_dec * NH * (HD + 2))).clamp(1, BATCH_MAX_SPLIT);
@@ -2408,6 +2403,7 @@ impl Engine {
                         total_pages,
                         cand_end: None,
                         q_off: b.q + (t_idx * NH * HD) as u32,
+                        sink_off: b.sink + (t_idx * NH) as u32,
                         tau,
                         parity: pos & 1,
                         emit_pf: true,

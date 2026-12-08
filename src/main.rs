@@ -29,7 +29,7 @@ commands:
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
-  loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kv4|--kv8|--fp16-kv])
+  loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kivi72|--kivi64|--kv8|--fp16-kv])
   kv-atlas          1-load per-slot SWA window (1024->128) & KV quant (kv8/4/3/2) Atlas (-f FILE [--out JSON])
   gate              run the 4-prompt quality gate against ref/ baselines
   swarm-fit         fit the latent-step projection W_a from the GGUF (--out PATH [--rho R] [--threads N])
@@ -67,16 +67,14 @@ options:
   --kv-cache-exact  also persist SWA pages when saving (--kv-cache-save) for zero-replay exact paste
   --scr-repair W    SCR repair window W tokens at seams when --kv-cache-load prompt differs (default 3)
   --scr-max-spans K max relocated spans for SCR (default 6)
-  --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
-  --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
-  --kv4-all         all-48 WHT-KV4 (4-bit Gaussian Lloyd-Max on both full-attention and SWA slots; implies paged)
+  --kv8             8-bit K/V cache (lossy; opt-out of default --kivi72)
   --kivi64          Polarity-Flipped LS-KIVI-64 all-48 (32 KiB/page, 64 B/row avg: SWA K3/V4, Full K4/V3; implies paged)
-  --kivi72          LS-KIVI-72 all-48 (36 KiB/page, 72 B/row: K4/V4 on all 48 slots; implies paged)
+  --kivi72          LS-KIVI-72 all-48 (36 KiB/page, 72 B/row: K4/V4 on all 48 slots; default for run/chat/serve-paged/batch-paged/pack-ikv)
   --swa-kivi64      PF-KIVI64 (K3/V4, 64 B/row) on SWA slots only (composes with any Full KV format)
   --swa-kivi72      LS-KIVI72 (K4/V4, 72 B/row) on SWA slots only (composes with any Full KV format)
   --swa-window N    active SWA sliding window in tokens (128..=1024, multiple of 32, default 1024)
-  --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
-  --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
+  --fp16-kv         full 16-bit K/V cache (opt-out of default --kivi72)
+  --sparse-topk K   paged sparse full-attention: attend top-K Platonic E8-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-prefetch-k K wide read-ahead cutoff: top-K is attended; the extra ranked pages are prefetched, not read by attention
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
@@ -98,12 +96,14 @@ options:
   --think-only      gate `steer` biases to <|content_thinking|> tokens
   --base-q PATH     optional base .qualia cartridge to merge before `steer` biases
   --cpu-offload     dynamic CPU<->GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
-  --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
+  --ikv PATH        mount an .ikv cartridge or directory of .ikv files (repeatable; 0 GPU VRAM until hit)
   --out PATH        output path for pack-ikv
+  --pack-list FILE  batch pack-ikv manifest (one `src_path<TAB>out_path` per line, single model load)
   --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8; 0 = pos-0 exact)
   --no-swa-seam     omit trailing SWA + 3-tap conv seam in pack-ikv (tiny NoPE-only cartridge)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
+  --stitch-pad      pad gaps before page-sized stitched .ikv spans with pad_token() to 32-tok page boundaries (zero KIVI reloc)
   --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
   --raw             do not apply the chat template; print special tokens
@@ -127,8 +127,8 @@ struct Opts {
     embd_override: String, scores: bool, probe_spec: String, special: bool,
     min_tokens: usize, min_chars: usize,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
-    ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
-    chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
+    ikv_paths: Vec<String>, out_path: String, pack_list: String, bos_sink: usize, no_swa_seam: bool,
+    chunk_reuse: Option<bool>, stitch_pad: bool, host_cache_mib: Option<usize>, prefill_fast: bool,
     swarm_agents: usize, swarm_steps: usize, swarm_inject: String, swarm_aperture: String,
     swarm_k: usize, swarm_gain: usize, wa_path: String, swarm_control: bool,
     swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize, swarm_no_bus: bool,
@@ -155,8 +155,8 @@ fn parse() -> (String, Opts) {
                        embd_override: String::new(), scores: false, probe_spec: String::new(), special: false,
                        min_tokens: 33, min_chars: 64,
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
-                       ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
-                       chunk_reuse: None, host_cache_mib: None, prefill_fast: false,
+                       ikv_paths: Vec::new(), out_path: String::new(), pack_list: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
+                       chunk_reuse: None, stitch_pad: false, host_cache_mib: None, prefill_fast: false,
                        swarm_agents: 4, swarm_steps: 32, swarm_inject: String::new(), swarm_aperture: "near".into(),
                        swarm_k: 0, swarm_gain: 1, wa_path: String::new(), swarm_control: false,
                        swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0, swarm_no_bus: false,
@@ -183,26 +183,8 @@ fn parse() -> (String, Opts) {
             "--min-chars" => o.min_chars = v().parse().expect("--min-chars N"),
             "--kv8" => {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                kv_explicit = true;
-            }
-            "--kv4" => {
-                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                kv_explicit = true;
-            }
-            "--kv4-all" => {
-                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--kivi64" => {
@@ -210,8 +192,6 @@ fn parse() -> (String, Opts) {
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
@@ -220,28 +200,22 @@ fn parse() -> (String, Opts) {
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--swa-kivi64" => {
                 engine::SWA_KIVI64.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             "--swa-kivi72" => {
                 engine::SWA_KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             "--swa-window" => {
                 let w = engine::validate_swa_window(v().parse().expect("--swa-window N"));
                 engine::SWA_WINDOW.store(w, std::sync::atomic::Ordering::Relaxed);
             }
             "--fp16-kv" => {
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -278,12 +252,14 @@ fn parse() -> (String, Opts) {
             "--think-only" => o.steer_think_only = true,
             "--base-q" => o.base_q = v(),
             "--cpu-offload" => o.cpu_offload = true,
-            "--ikv" => o.ikv_paths.push(v()),
+            "--ikv" => expand_ikv_arg(&v(), &mut o.ikv_paths),
             "--out" => o.out_path = v(),
+            "--pack-list" => o.pack_list = v(),
             "--bos-sink" => o.bos_sink = v().parse().expect("bos-sink"),
             "--no-swa-seam" => o.no_swa_seam = true,
             "--chunk-reuse" => o.chunk_reuse = Some(true),
             "--no-chunk-reuse" => o.chunk_reuse = Some(false),
+            "--stitch-pad" => o.stitch_pad = true,
             "--prefill-fast" => o.prefill_fast = true,
             "--host-cache-mib" => o.host_cache_mib = Some(v().parse().expect("host-cache-mib")),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -351,8 +327,11 @@ fn parse() -> (String, Opts) {
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
     }
-    if !kv_explicit && matches!(cmd.as_str(), "run" | "chat" | "batch-paged" | "serve-paged" | "pack-ikv") {
-        engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+    let env_kv = ["INK_KIVI64", "INK_KIVI72"].iter().any(|k| {
+        std::env::var(k).ok().as_deref().map_or(false, |v| matches!(v, "1" | "true" | "yes"))
+    });
+    if !kv_explicit && !env_kv && matches!(cmd.as_str(), "run" | "chat" | "batch-paged" | "serve-paged" | "pack-ikv") {
+        engine::KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
     (cmd, o)
@@ -411,7 +390,6 @@ fn run(o: &Opts) {
         Engine::load_with_opts(&o.model, LoadOpts {
             max_ctx: o.ctx,
             kv8: engine::KV8.load(std::sync::atomic::Ordering::Relaxed),
-            kv4: engine::KV4.load(std::sync::atomic::Ordering::Relaxed),
             streams: 1,
             extra_reserve_bytes,
             ..Default::default()
@@ -750,14 +728,12 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     let tag = match (eng.full_fmt, eng.swa_fmt) {
         (inkling::kivi::KvFmt::Kivi64, inkling::kivi::KvFmt::Kivi64) => " [kivi64]",
         (inkling::kivi::KvFmt::Kivi72, inkling::kivi::KvFmt::Kivi72) => " [kivi72]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi64) => " [kv4-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kivi72, inkling::kivi::KvFmt::Kivi64) => " [kivi72-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kivi64, inkling::kivi::KvFmt::Kivi72) => " [kivi64-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi64) => " [kv8-full+kivi64-swa]",
         (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi64) => " [fp16-full+kivi64-swa]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi72) => " [kv4-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi72) => " [kv8-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi72) => " [fp16-full+kivi72-swa]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kv4) => " [kv4-all]",
-        (inkling::kivi::KvFmt::Kv4, _) => " [kv4-full+kv8-swa]",
         (inkling::kivi::KvFmt::Kv8, _) => " [kv8]",
         _ => "",
     };
@@ -771,7 +747,7 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     } else if eng.kv_host {
         let mut parts: Vec<String> = Vec::new();
         if eng.sparse_summary_bytes() > 0 {
-            parts.push(format!("{:.0} MiB Quest", mib(eng.sparse_summary_bytes())));
+            parts.push(format!("{:.0} MiB E8+Stein", mib(eng.sparse_summary_bytes())));
         }
         if eng.hot_cache_bytes() > 0 {
             let (hits, misses, pf) = eng.hot_cache_stats();
@@ -787,7 +763,11 @@ fn kv_note(eng: &Engine, n: usize) -> String {
         let q = if parts.is_empty() { String::new() } else { format!(" incl. {}", parts.join(" + ")) };
         format!("K/V cache{tag} {:.0} MiB VRAM{q} + {:.0} MiB Host RAM", mib(eng.mem().0), mib(eng.kv_host_bytes()))
     } else {
-        let q = if eng.sparse_in_place_kivi() { " (in-place Quest: 0 B)" } else { "" };
+        let q = if eng.sparse_summary_bytes() > 0 {
+            format!(" (incl. {:.0} MiB E8+Stein)", mib(eng.sparse_summary_bytes()))
+        } else {
+            String::new()
+        };
         format!("K/V cache{tag} {:.0} MiB{q}", mib(eng.mem().0))
     }
 }
@@ -1017,9 +997,9 @@ fn loopkv_sweep(o: &Opts) {
     }
     let npos = refs.len();
     eprintln!(
-        "[loopkv-sweep] {} docs ({total} tok), {npos} eval positions (mode={}, chunk={chunk}, cd={:.2}, kv4={}, kv8={})",
+        "[loopkv-sweep] {} docs ({total} tok), {npos} eval positions (mode={}, chunk={chunk}, cd={:.2}, full={:?}, swa={:?})",
         docs.len(), if decode_steps > 0 { format!("decode({decode_steps}/doc)") } else { "prefill".into() },
-        eng.loop_cd.get(), eng.kv4, eng.kv8
+        eng.loop_cd.get(), eng.full_fmt, eng.swa_fmt
     );
 
     // 2. Build sweep plan list (INK_SWEEP_PLANS="spec1|spec2|..." overrides default full battery)
@@ -1085,8 +1065,8 @@ fn loopkv_sweep(o: &Opts) {
         ));
     }
     if !o.out_path.is_empty() {
-        let js = format!("{{\n\"docs\":{},\"tokens\":{},\"npos\":{},\"chunk\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\"kv4\":{},\"kv8\":{},\n\"results\":[\n{}\n]\n}}\n",
-                         docs.len(), total, npos, chunk, decode_steps, eng.loop_cd.get(), eng.kv4, eng.kv8, json_rows.join(",\n"));
+        let js = format!("{{\n\"docs\":{},\"tokens\":{},\"npos\":{},\"chunk\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\"full_fmt\":\"{:?}\",\"swa_fmt\":\"{:?}\",\"kv8\":{},\n\"results\":[\n{}\n]\n}}\n",
+                         docs.len(), total, npos, chunk, decode_steps, eng.loop_cd.get(), eng.full_fmt, eng.swa_fmt, eng.kv8, json_rows.join(",\n"));
         std::fs::write(&o.out_path, js).unwrap();
         eprintln!("[loopkv-sweep] wrote {}", o.out_path);
     }
@@ -1096,8 +1076,10 @@ fn kv_atlas(o: &Opts) {
     use engine::{slot_of, EXT, LOOP_END, LOOP_START, N_PHYS, N_SLOT};
     std::env::set_var("INK_PAGED_KV", "1");
     std::env::set_var("INK_LOOP_KV", "per_loop");
-    engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-    engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::SWA_WINDOW.store(EXT, std::sync::atomic::Ordering::Relaxed);
     let mut eng = Engine::load(&o.model, o.ctx);
@@ -1792,13 +1774,8 @@ fn mmproj_encode(o: &Opts) {
     );
 }
 
-/// Dev-only local activation prober: captures requested taps across requested execs into `.npy` + `meta.json`.
-fn probe(o: &Opts) {
-    if o.probe_spec.is_empty() || o.out_path.is_empty() {
-        eprintln!("usage: inkling probe -m MODEL --probe-spec spec.json -p PROMPT -n N --out DIR");
-        std::process::exit(2);
-    }
-    let spec_txt = std::fs::read_to_string(&o.probe_spec).expect("read --probe-spec");
+fn parse_probe_spec(path: &str) -> (Vec<String>, Vec<usize>, String, bool) {
+    let spec_txt = std::fs::read_to_string(path).expect("read --probe-spec");
     let jv = inkling::json::parse_json(&spec_txt).expect("parse --probe-spec JSON");
     let taps: Vec<String> = jv.get("taps").and_then(|v| v.as_arr())
         .expect("probe spec missing 'taps' array")
@@ -1806,17 +1783,59 @@ fn probe(o: &Opts) {
     let execs: Vec<usize> = jv.get("execs").and_then(|v| v.as_arr())
         .expect("probe spec missing 'execs' array")
         .iter().map(|x| x.as_u64().expect("exec u64") as usize).collect();
-    // "mode": "prefill" (teacher-forced prompt rows), "decode" (generated rows, the default) or "both".
-    // An unknown tap name is rejected: the engine would otherwise write an all-zero array of the default
-    // width that `probe_io` cannot distinguish from a real capture.
     let mode = jv.get("mode").and_then(|v| v.as_str()).unwrap_or("decode").to_string();
+    let last_only = jv.get("last_only").and_then(|v| v.as_bool()).unwrap_or(false);
     assert!(matches!(mode.as_str(), "prefill" | "decode" | "both"), "probe spec 'mode' must be prefill|decode|both");
-    let want_prefill = mode != "decode";
-    let want_decode = mode != "prefill";
     for tap in &taps {
         assert!(engine::probe_tap_known(tap), "unknown probe tap {tap:?}");
     }
     assert!(!execs.is_empty(), "probe spec 'execs' is empty");
+    (taps, execs, mode, last_only)
+}
+
+fn save_probe_dir(eng: &Engine, model: &str, mode: &str, out_path: &str, labels: &[String]) {
+    let out_dir = std::path::Path::new(out_path);
+    std::fs::create_dir_all(out_dir).expect("create probe out dir");
+    let pc = eng.probe.borrow_mut().take().unwrap();
+    let mut think = String::with_capacity(pc.tokens.len());
+    for &(a, n) in &pc.samples {
+        for b in eng.think_labels(&pc.tokens[a..a + n], false) { think.push(if b { '1' } else { '0' }); }
+    }
+    for tap in &pc.taps {
+        let dim = engine::probe_tap_dim(tap);
+        let data = &pc.captured[tap];
+        let p = out_dir.join(format!("{tap}.npy"));
+        inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
+    }
+    let labels_json = if labels.is_empty() { String::new() } else {
+        format!(",\"labels\":[{}]", labels.iter().map(|s| inkling::json::json_escape(s)).collect::<Vec<_>>().join(","))
+    };
+    let meta = format!(
+        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]{}}}\n",
+        inkling::json::json_escape(model),
+        eng.qualia_fingerprint(),
+        inkling::json::json_escape(mode),
+        pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
+        pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
+        pc.n_tokens,
+        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
+        inkling::json::json_escape(&think),
+        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        labels_json,
+    );
+    std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
+    eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
+}
+
+/// Dev-only local activation prober: captures requested taps across requested execs into `.npy` + `meta.json`.
+fn probe(o: &Opts) {
+    if o.probe_spec.is_empty() || o.out_path.is_empty() {
+        eprintln!("usage: inkling probe -m MODEL --probe-spec spec.json -p PROMPT -n N --out DIR");
+        std::process::exit(2);
+    }
+    let (taps, execs, mode, last_only) = parse_probe_spec(&o.probe_spec);
+    let want_prefill = mode != "decode";
+    let want_decode = mode != "prefill";
 
     let mut eng = Engine::load(&o.model, o.ctx);
     set_loop_cd(&eng, o);
@@ -1826,17 +1845,22 @@ fn probe(o: &Opts) {
     let max_dim = taps.iter().map(|t| engine::probe_tap_dim(t)).max().unwrap();
     let rows_max = (budget << 20) / (execs.len() * taps.len() * max_dim * 4).max(1);
     // the prefill chunk must stay a multiple of 32 (`INK_CHUNK` asserts it)
-    let rows_cap = if want_prefill { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
-    if want_prefill {
+    let rows_cap = if want_prefill && !last_only { eng.chunk.min((rows_max / 32 * 32).max(32)) } else { 1 };
+    if want_prefill && !last_only {
         assert!(rows_max >= 32, "probe stage budget too small for {} taps x {} execs x {max_dim}", taps.len(), execs.len());
         eng.chunk = eng.chunk.min(rows_cap);
         eprintln!("[probe] prefill capture: mode {mode}, {} rows/chunk (stage {} MiB)", rows_cap,
                   rows_cap * execs.len() * taps.len() * max_dim * 4 >> 20);
+    } else if want_prefill && last_only {
+        eprintln!("[probe] prefill last_only capture: 1 row/prompt (stage {} MiB)",
+                  (execs.len() * taps.len() * max_dim * 4).div_ceil(1 << 20));
     }
     eng.reserve(o.ctx, false);
     eng.ensure_batch(eng.chunk);
     let tk = Tokenizer::load(&eng.g);
-    *eng.probe.borrow_mut() = Some(engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap));
+    let mut pc_init = engine::ProbeCollector::new(&eng.gpu, taps.clone(), execs.clone(), rows_cap);
+    pc_init.last_only = last_only;
+    *eng.probe.borrow_mut() = Some(pc_init);
     // `--prompts FILE` captures a corpus in one model load: one row span per line, in file order
     let prompts: Vec<String> = if o.prompts_file.is_empty() {
         vec![o.prompt.clone()]
@@ -1851,8 +1875,21 @@ fn probe(o: &Opts) {
         let prompt = tk.encode(&text, true);
         let mut sess = Session::new(&eng, &tk);   // resets KV/conv state for the next sample
         let start = eng.probe.borrow().as_ref().unwrap().n_tokens;
+        {
+            let mut pb = eng.probe.borrow_mut();
+            let p = pb.as_mut().unwrap();
+            p.enabled = want_prefill;
+            p.last_only = last_only;
+            p.begin_step();
+        }
         let mut tok = sess.prefill(&prompt);      // `Session::prefill` flushes the probe per chunk
         if want_decode {
+            {
+                let mut pb = eng.probe.borrow_mut();
+                let p = pb.as_mut().unwrap();
+                p.enabled = true;
+                p.last_only = false;
+            }
             for _ in 0..max_n {
                 eng.probe.borrow_mut().as_mut().unwrap().begin_step();
                 let pos = sess.n_past;
@@ -1871,35 +1908,7 @@ fn probe(o: &Opts) {
         eng.probe.borrow_mut().as_mut().unwrap().samples.push((start, end - start));
     }
 
-    let out_dir = std::path::Path::new(&o.out_path);
-    std::fs::create_dir_all(out_dir).expect("create probe out dir");
-    let pc = eng.probe.borrow_mut().take().unwrap();
-    // the engine's own `<|content_thinking|>` state per captured row: ground truth for a clean
-    // think-vs-visible contrast, without a vocab on the consumer side
-    let mut think = String::with_capacity(pc.tokens.len());
-    for &(a, n) in &pc.samples {
-        for b in eng.think_labels(&pc.tokens[a..a + n], false) { think.push(if b { '1' } else { '0' }); }
-    }
-    for tap in &pc.taps {
-        let dim = engine::probe_tap_dim(tap);
-        let data = &pc.captured[tap];
-        let p = out_dir.join(format!("{tap}.npy"));
-        inkling::npy::write_npy_f32(&p, &[pc.n_tokens, pc.execs.len(), dim], data).expect("write tap npy");
-    }
-    let meta = format!(
-        "{{\"model\":{},\"qualia_fp\":\"{:016x}\",\"mode\":{},\"taps\":[{}],\"execs\":[{}],\"n_tokens\":{},\"samples\":[{}],\"think\":{},\"tokens\":[{}]}}\n",
-        inkling::json::json_escape(&o.model),
-        eng.model_fingerprint(),
-        inkling::json::json_escape(&mode),
-        pc.taps.iter().map(|t| inkling::json::json_escape(t)).collect::<Vec<_>>().join(","),
-        pc.execs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","),
-        pc.n_tokens,
-        pc.samples.iter().map(|(s, n)| format!("[{s},{n}]")).collect::<Vec<_>>().join(","),
-        inkling::json::json_escape(&think),
-        pc.tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
-    );
-    std::fs::write(out_dir.join("meta.json"), meta).expect("write probe meta.json");
-    eprintln!("[probe] wrote {} taps x {} execs x {} tokens to {}", pc.taps.len(), pc.execs.len(), pc.n_tokens, out_dir.display());
+    save_probe_dir(&eng, &o.model, &mode, &o.out_path, &[]);
 }
 
 /// Thin local steering sweep driver: synthesizes a temporary QUALIA02 cartridge from `--dir` + `--execs` + `--alpha`.
@@ -1956,8 +1965,8 @@ fn steer(o: &Opts) {
         scores: false, probe_spec: String::new(), special: o.special,
         min_tokens: o.min_tokens, min_chars: o.min_chars, steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
-        base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
-        bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
+        base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(), pack_list: o.pack_list.clone(),
+        bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, stitch_pad: o.stitch_pad, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
         swarm_agents: o.swarm_agents, swarm_steps: o.swarm_steps, swarm_inject: o.swarm_inject.clone(),
         swarm_aperture: o.swarm_aperture.clone(), swarm_k: o.swarm_k, swarm_gain: o.swarm_gain,
         wa_path: o.wa_path.clone(), swarm_control: o.swarm_control, swarm_threads: o.swarm_threads,
@@ -2466,16 +2475,15 @@ fn main() {
 
 fn swarm_load(o: &Opts, streams: usize) -> Engine {
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
     });
     if o.no_relbias { eng.zero_rel_bias(); }
+    if !o.qualia_path.is_empty() { eng.apply_qualia(&o.qualia_path); }
     eng
 }
 
@@ -2615,7 +2623,20 @@ struct ReaderOut { tokens: Vec<u32>, text: String, logits: Vec<f32>, prefill_ms:
 
 fn swarm_reader(eng: &Engine, tk: &Tokenizer, reader: usize, instr: &[u32], p0: usize, min_kpos: usize, ntok: usize) -> ReaderOut {
     let t0 = std::time::Instant::now();
+    let probe_start = eng.probe.borrow_mut().as_mut().map(|p| {
+        p.enabled = true;
+        p.last_only = true;
+        p.begin_step();
+        p.n_tokens
+    });
     inkling::swarm::reader_prefill(eng, reader, instr, p0, min_kpos);
+    if let Some(start) = probe_start {
+        let mut pb = eng.probe.borrow_mut();
+        let p = pb.as_mut().unwrap();
+        p.enabled = false;
+        let end = p.n_tokens;
+        p.samples.push((start, end - start));
+    }
     let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
     let logits = eng.logits().to_vec();
     let pos = p0 + instr.len();
@@ -2743,11 +2764,21 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         format!("{}{}\n\nA panel of {} independent agents has each reasoned about this problem.\nGive the final answer only:", o.prompt, panel, keep.len())
     };
     let instr = tk.encode(&(chat(&instr_text) + &o.assistant_prefix), true);
+    let probe_active = !o.probe_spec.is_empty() && !o.out_path.is_empty();
+    let mut probe_labels: Vec<String> = Vec::new();
+    if probe_active {
+        let (taps, execs, _, _) = parse_probe_spec(&o.probe_spec);
+        let mut pc = engine::ProbeCollector::new(&eng.gpu, taps, execs, 1);
+        pc.enabled = false;
+        pc.last_only = true;
+        *eng.probe.borrow_mut() = Some(pc);
+    }
     let mut outs = Vec::new();
 
     // control: the same reader instruction, no bus
     eng.reset_stream(reader);
     let ctrl = swarm_reader(&eng, &tk, reader, &instr, 0, 0, o.n);
+    if probe_active { probe_labels.push("control".into()); }
     let ctrl_hit = if o.reference.is_empty() { String::new() }
         else { format!(" score {}", if ctrl.text.contains(&o.reference) { "HIT" } else { "MISS" }) };
     println!("[swarm] control (no bus): {:.0} ms prefill, {:.0} ms / {} tok = {:.1} tok/s{}  answer {:?}",
@@ -2788,6 +2819,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         let min_kpos = if cfg.aperture == inkling::swarm::Aperture::Far { p0 } else { 0 };
         println!("[swarm] gain {g}: bus {} {} pages ({} tokens), p0 {p0}, publish {:.1} ms", layout.label(), bus.pages, bus.pages * 32, publish_ms);
         let out = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
+        if probe_active { probe_labels.push(format!("{}_g{g}", layout.label())); }
         let dense = inkling::swarm::bus::assert_dense(&eng, reader, p0 + instr.len() - 1, min_kpos);
         println!("[swarm] gain {g}: post-forward dense invariant {:?}", dense);
         if dense.is_err() { panic!("[swarm] dense invariant failed: {:?}", dense); }
@@ -2823,6 +2855,7 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
             inkling::swarm::bus::assert_bus_dense(&eng, reader, zero.pages, cfg.aperture)
                 .unwrap_or_else(|e| panic!("[swarm] zero admission: {e}"));
             let zout = swarm_reader(&eng, &tk, reader, &instr, p0, min_kpos, o.n);
+            if probe_active { probe_labels.push(format!("zero_g{g}")); }
             let d = inkling::swarm::kld(&inkling::swarm::softmax(&real_logits, eng.softcap),
                                         &inkling::swarm::softmax(&zout.logits, eng.softcap));
             let pd = zout.tokens.iter().zip(&out.tokens).take_while(|(a, b)| a != b).count();
@@ -2842,10 +2875,13 @@ fn run_swarm_inner(o: &Opts, gain_sweep: bool) -> Vec<ReaderOut> {
         bus.release(&eng);
         let after = eng.paged.borrow().as_ref().unwrap().full.pages.live();
         println!("[swarm] gain {g}: release ok, live full pages {before} -> {after}");
-        if !o.out_path.is_empty() && !gain_sweep {
+        if !o.out_path.is_empty() && !gain_sweep && !probe_active {
             let _ = std::fs::write(&o.out_path, &out.text);
         }
         outs.push(out);
+    }
+    if probe_active {
+        save_probe_dir(&eng, &o.model, "prefill", &o.out_path, &probe_labels);
     }
     outs
 }
@@ -2870,14 +2906,12 @@ fn run_batch_paged(o: &Opts) {
     reject_kv_disk_in_paged("batch-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         extra_reserve_bytes,
@@ -2911,6 +2945,7 @@ fn run_batch_paged(o: &Opts) {
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
         .with_chunk_reuse(chunk_reuse)
+        .with_stitch_pad(o.stitch_pad)
         .with_chunk_swa_replay(o.swa_replay)
         .with_host_cache_mib(host_cache_mib)
         .with_cpu_offload(o.cpu_offload, 256)
@@ -2961,8 +2996,19 @@ fn run_batch_paged(o: &Opts) {
     let ws_note = if let Some((nl, ns, bytes, copies, hits)) = eng.weight_stream_stats() {
         format!(" | wstream {nl}L/{ns}s: {:.1} GiB ({copies} dma, {hits} hit)", bytes as f64 / (1u64 << 30) as f64)
     } else { String::new() };
+    let proto_note = {
+        let pd = eng.proto_mem_dispatches();
+        let sd = eng.subq_dispatches();
+        let sb = eng.subq_builds();
+        match (pd > 0, sd > 0) {
+            (true, true) => format!(" | proto-mem {pd} + subq2 {sd} ({sb} builds)"),
+            (true, false) => format!(" | proto-mem {pd} dispatches"),
+            (false, true) => format!(" | subq2 {sd} ({sb} builds)"),
+            (false, false) => String::new(),
+        }
+    };
     eprintln!(
-        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}",
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}{}",
         outcomes.len(), st.peak_batch,
         st.prompt_tokens, st.cached_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
@@ -2971,7 +3017,7 @@ fn run_batch_paged(o: &Opts) {
         st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
         elapsed,
         st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
-        cpu_note, hot_note, ws_note,
+        cpu_note, hot_note, ws_note, proto_note,
     );
 }
 
@@ -2979,14 +3025,12 @@ fn run_serve_paged_cli(o: &Opts) {
     reject_kv_disk_in_paged("serve-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         extra_reserve_bytes,
@@ -3018,6 +3062,7 @@ fn run_serve_paged_cli(o: &Opts) {
         base_seed: o.seed,
         prefix_sharing: !o.independent,
         chunk_reuse: o.chunk_reuse.unwrap_or(!o.independent),
+        stitch_pad: o.stitch_pad,
         chunk_swa_replay: o.swa_replay,
         host_cache_mib: o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB),
         ikv_paths: o.ikv_paths.clone(),
@@ -3029,26 +3074,92 @@ fn run_serve_paged_cli(o: &Opts) {
     serve::run_serve_paged(&eng, tk, cfg);
 }
 
+fn expand_ikv_arg(path: &str, out: &mut Vec<String>) {
+    let p = std::path::Path::new(path);
+    if !p.is_dir() {
+        out.push(path.to_string());
+        return;
+    }
+    fn walk(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut entries: Vec<_> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                if e.is_dir() {
+                    walk(&e, acc);
+                } else if e.extension().and_then(|s| s.to_str()) == Some("ikv") {
+                    acc.push(e);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(p, &mut found);
+    for f in found {
+        out.push(f.to_string_lossy().into_owned());
+    }
+}
+
 fn run_pack_ikv(o: &Opts) {
-    if o.out_path.is_empty() {
-        eprintln!("pack-ikv requires --out PATH");
+    if o.pack_list.is_empty() && o.out_path.is_empty() {
+        eprintln!("pack-ikv requires --out PATH or --pack-list FILE");
         std::process::exit(2);
     }
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams: 1,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
+    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
+    if !o.pack_list.is_empty() {
+        let list = std::fs::read_to_string(&o.pack_list)
+            .unwrap_or_else(|e| { eprintln!("read --pack-list {}: {e}", o.pack_list); std::process::exit(2); });
+        let t_all = std::time::Instant::now();
+        let (mut ok, mut skip, mut tot_tok, mut tot_bytes) = (0usize, 0usize, 0usize, 0u64);
+        for (idx, line) in list.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let Some((src, dst)) = line.split_once('\t') else {
+                eprintln!("--pack-list line {}: expected `src<TAB>dst`", idx + 1);
+                std::process::exit(2);
+            };
+            let text = match std::fs::read_to_string(src) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("[pack-ikv] skip {src}: {e}"); skip += 1; continue; }
+            };
+            let dst_p = std::path::Path::new(dst);
+            if let Some(par) = dst_p.parent() { let _ = std::fs::create_dir_all(par); }
+            let t0 = std::time::Instant::now();
+            match inkling::ikv::pack_ikv(&eng, &tk, &text, src, opts, dst_p) {
+                Ok(hdr) => {
+                    let bytes = std::fs::metadata(dst_p).map(|m| m.len()).unwrap_or(0);
+                    ok += 1;
+                    tot_tok += hdr.n_tokens as usize;
+                    tot_bytes += bytes;
+                    println!(
+                        "[pack-ikv {ok}] {dst} ({:.2} MiB, {} tok, {} pg, bos={}, {:.2?})",
+                        bytes as f64 / 1048576.0, hdr.n_tokens, hdr.n_pages, hdr.bos_stripped, t0.elapsed()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[pack-ikv] skip {src}: {e}");
+                    skip += 1;
+                }
+            }
+        }
+        println!(
+            "[inkling pack-ikv] batch done: {ok} packed, {skip} skipped, {tot_tok} tok, {:.2} MiB in {:.2?}",
+            tot_bytes as f64 / 1048576.0, t_all.elapsed()
+        );
+        return;
+    }
     let t0 = std::time::Instant::now();
     let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
-    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
     let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, opts, std::path::Path::new(&o.out_path))
         .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
     let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);

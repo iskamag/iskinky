@@ -13,7 +13,7 @@ cleanup(){ docker exec ink pkill -f "serve-paged.*--port $PORT" >/dev/null 2>&1 
 trap cleanup EXIT
 cleanup
 docker exec -d ink bash -lc "cd /w/latent-wt && INK_VRAM_RESERVE=536870912 INK_PAGE_SPLIT=0.45 \
-  /w/latent-wt/target/release/inkling serve-paged -m $MODEL --kv4 --cpu-offload -c 16384 -b 4 \
+  /w/latent-wt/target/release/inkling serve-paged -m $MODEL --kivi72 --cpu-offload -c 16384 -b 4 \
   --port $PORT --effort low >/tmp/latent-agent-server.log 2>&1"
 for _ in $(seq 1 120); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 1; done
 curl -sf "http://127.0.0.1:$PORT/health" >/dev/null || { echo "[agent] server failed"; docker exec ink tail -5 /tmp/latent-agent-server.log; exit 1; }

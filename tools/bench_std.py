@@ -3,7 +3,7 @@
 
 Eliminates TPS drift across runs by pinning:
 - Model: Inkling-2-Mini-AD-IQ4_XS.gguf (+ dspark-Inkling-2-Mini-Q8_0.gguf)
-- Production flags: --kv4 --loop-cd 0.35 --effort none -c 4096 -n 96
+- Production flags: --kivi72 --loop-cd 0.35 --effort none -c 4096 -n 96
 - Optional --qualia (defaults to ref/mechinterp-weightspace/inkling-full-sauce.qualia if present)
 - 5 canonical operating points:
   1. b1_plain_greedy    : B=1 plain decode (--greedy)
@@ -70,7 +70,7 @@ def run_case(bin_path, model, dspark, qualia, args_extra, prompts, n_tok, ctx):
         cmd = [
             bin_path, "batch-paged",
             "-m", model,
-            "--kv4",
+            "--kivi72",
             "--loop-cd", "0.35",
             "--effort", "none",
             "-c", str(ctx),

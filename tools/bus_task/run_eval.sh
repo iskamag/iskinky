@@ -24,7 +24,7 @@ flock 9
 trap 'kill -9 $SRV 2>/dev/null || true' EXIT
 
 INK_VRAM_RESERVE=536870912 INK_PAGE_SPLIT=0.45 ./target/release/inkling serve-paged \
-  -m "$MODEL" -c "$CTX" -b "$B" --kv4 --cpu-offload --host-cache-mib 6144 \
+  -m "$MODEL" -c "$CTX" -b "$B" --kivi72 --cpu-offload --host-cache-mib 6144 \
   --effort low --qualia ref/champions/inkling-calibrated.qualia --port "$PORT" \
   > "$OUT/server.log" 2>&1 &
 SRV=$!

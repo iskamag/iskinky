@@ -156,25 +156,6 @@ __global__ void init_pool(kv_t * pool, uint * pt, uint n_pages) {
 #endif
 }
 
-// WHT-KV4 page blocks (src/hip_kv4.hip): [pid][which][g] -> 2048 B of nibbles (32 rows x 16 words) + 32 fp32 scales
-__global__ void init_pool_kv4(uchar * pool, uint * pt, uint n_pages) {
-    const size_t words_per_block = KV4_BLK_BYTES / 4, n_blocks = (size_t) n_pages * 2 * NKV;
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_blocks * words_per_block) return;
-    if (i < n_pages) pt[i] = (uint) i;
-    uint h = (uint) (i * 2654435761ull) ^ (uint) (i >> 32);
-    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
-    const size_t w = i % words_per_block;
-    uint v;
-    if (w < KV4_BLK_WORDS_B / 4) {       // four nibble codes in 4..11: |x| <= 3.5 before the row scale
-        v = (h % 8u + 4u) | (((h >> 4) % 8u + 4u) << 4) | ((((h >> 8) % 8u + 4u) | (((h >> 12) % 8u + 4u) << 4)) << 8);
-    } else {
-        const float f = 0.25f + 0.5f * ((float) (h % 1000u) / 1000.f);
-        v = __float_as_uint(f);
-    }
-    ((uint *) pool)[i] = v;
-}
-
 struct Shape { uint T, p0, window; const char * name; };
 
 static double useful_flops(uint T, uint p0, uint window) {
@@ -187,7 +168,7 @@ static double useful_flops(uint T, uint p0, uint window) {
     return keys * NH * HD * 4.0;
 }
 
-static int attention(int reps, bool kv4) {
+static int attention(int reps) {
     const uint max_pages = 2052;                       // a 64K context plus slack
     const Shape shapes[] = {
         {256, 0, 0, "full T=256 p0=0"},
@@ -198,7 +179,7 @@ static int attention(int reps, bool kv4) {
         {32, 65204, 0, "full T=32  p0=64K"},
     };
     const size_t pool_elems = (size_t) max_pages * 2 * NKV * 32 * HD;
-    const size_t pool_bytes = kv4 ? (size_t) max_pages * 2 * NKV * KV4_BLK_BYTES : pool_elems * sizeof(kv_t);
+    const size_t pool_bytes = pool_elems * sizeof(kv_t);
     void * pool = dev_alloc(pool_bytes);
     void * PTd = dev_alloc(max_pages * 4);
     void * PBd = dev_alloc(EXT * NREL * 4);
@@ -209,11 +190,10 @@ static int attention(int reps, bool kv4) {
         for (auto & v : PB) v = 0.3f * ((float) (rand() % 2000) / 1000.f - 1.f);
         (void) hipMemcpy(PBd, PB.data(), PB.size() * 4, hipMemcpyHostToDevice);
         const uint threads = 256;
-        const size_t total = kv4 ? (size_t) max_pages * 2 * NKV * (KV4_BLK_BYTES / 4) : pool_elems;
-        hipFunction_t init = fn(kv4 ? (const void *) init_pool_kv4 : (const void *) init_pool);
+        hipFunction_t init = fn((const void *) init_pool);
         uint n_pages_arg = max_pages;
         void * ipa[3] = {&pool, &PTd, &n_pages_arg};
-        (void) hipModuleLaunchKernel(init, (total + threads - 1) / threads, 1, 1, threads, 1, 1, 0, nullptr, ipa, nullptr);
+        (void) hipModuleLaunchKernel(init, (pool_elems + threads - 1) / threads, 1, 1, threads, 1, 1, 0, nullptr, ipa, nullptr);
         (void) hipDeviceSynchronize();
     }
     const size_t NH2 = NH * HD, qp_floats = 256 * NH2, rp_floats = 256 * NH * NREL;
@@ -229,11 +209,9 @@ static int attention(int reps, bool kv4) {
 #else
     const char * rows = "fp16";
 #endif
-    printf("%s prefill attention (%s, page pool), %d reps, L2 evicted before each launch\n",
-           kv4 ? "KV4" : rows, kv4 ? "k_attn_b_kv4*" : "k_attn_b_paged*", reps);
+    printf("%s prefill attention (k_attn_b_paged*, page pool), %d reps, L2 evicted before each launch\n", rows, reps);
     printf("  %-26s %-4s %10s %9s %7s\n", "shape", "QT", "ms", "TFLOPS", "blocks");
     for (const Shape & sh : shapes) {
-        if (kv4 && sh.window) continue;                 // sliding-window slots are never KV4
         const uint T = sh.T;
         AttnBArgs ba{};
         ba.T = T; ba.p0 = sh.p0; ba.window = sh.window;
@@ -247,8 +225,7 @@ static int attention(int reps, bool kv4) {
         for (int qt : {8, 16}) {
             if (qt == 16 && T % 16) continue;
             const uint tiles = (T + qt - 1) / qt, bx = qt == 16 ? 256u : 128u;
-            hipFunction_t f = fn((const void *) (kv4 ? (qt == 16 ? k_attn_b_kv4_16 : k_attn_b_kv4)
-                                                         : (qt == 16 ? k_attn_b_paged16 : k_attn_b_paged)));
+            hipFunction_t f = fn((const void *) (qt == 16 ? k_attn_b_paged16 : k_attn_b_paged));
             const float ms = timed(f, tiles, NKV, bx, pba, reps, flush, 256u << 20);
             printf("  %-26s QT%-2d %10.3f %9.2f %7u\n", sh.name, qt, ms, fl / (ms * 1e-3) / 1e12, tiles * NKV);
         }
@@ -294,7 +271,6 @@ static int probes() {
 
 int main(int argc, char ** argv) {
     probes();
-    attention(argc > 1 ? atoi(argv[1]) : 5, false);
-    attention(argc > 1 ? atoi(argv[1]) : 5, true);
+    attention(argc > 1 ? atoi(argv[1]) : 5);
     return 0;
 }
