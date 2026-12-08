@@ -166,41 +166,34 @@
       }
     },
     "gigainkling_v2_swarm.q2": {
-      "sha256": "5822c124e8e5021776829473d34749f3992a8ff2a3e42459b64c429841917be3",
-      "flags": "0x00 (zero static TernaryEdits, zero THINK_ONLY)",
+      "sha256": "488a52ab3ea6420f051b2017a472d066da8e426bbe183e9233c1f949eca8163f",
+      "flags": "0x00 (zero static TernaryEdits, zero static PbEdits, zero THINK_ONLY)",
       "records": {
         "ternary": 0,
-        "pbs": 24576,
-        "gates": 4,
-        "biases": 17,
+        "pbs": 0,
+        "gates": 5,
+        "biases": 21,
         "lowranks": 4
       },
       "components": [
         "gigainkling_v2",
-        "swarm_far256_l11_l17 (PbKind.REL_BIAS_TABLE[d >= 256] x 0.0 on full-attn L11 & L17 = 24,576 PbEdits; d < 256 100% untouched, L05/L23 untouched)"
+        "swarm_ex11_resgate_attngate (Gate 4 @ ex11 L11/P0 RES_PROBE calibrated vs 2,725 negatives incl. control, 4K prose/Rust code/docs, general_kl, code_kl, CODE_BENCH, MATH: +13.16 gap, theta=+9.05, gamma=3.0 -> 4 ATTN_GATE_PRE bias records boosting top 8 E8+Stein peer-KV reader heads on L11/P2, L17/P1+P2, L23/P0)"
       ],
       "measurements": {
-        "code_kl_2048": 0.000325,
-        "general_kl_2048": 0.00059,
-        "general_kl_argmax": "25/26 (worst=0.002255; +0.000000 incremental vs gigainkling_v2, 24.5x below old kv_valve_relclip_soft8h)",
-        "long_kl_4096": "0.007975 (8/8 argmax)",
+        "code_kl_2048": 0.000306,
+        "general_kl_2048": 0.000769,
+        "general_kl_argmax": "25/26 (worst=0.003252; 18.8x below old kv_valve_relclip_soft8h)",
+        "long_kl_4096": "0.000316 (8/8 argmax; 23.6x below old kv_valve_relclip_soft8h 0.007458 and 25.2x below ungated d>=256 0.007975)",
         "nih_40k_kivi72_sp16": "16/16 (100%)",
         "swarm_8agent_kivi72_far": {
-          "dense": "real_vs_zero=0.1717 (+35.0% vs v2_dense 0.1272), vs_ctrl=0.0991",
-          "sparse_topk_8": "real_vs_zero=0.1823 (+31.5% vs v2_sp8 0.1386), vs_ctrl=0.1001",
-          "sparse_topk_16": "real_vs_zero=0.1809 (+31.8% vs v2_sp16 0.1372, +26.4% vs old soft8h 0.1431), vs_ctrl=0.1004"
+          "dense": "real_vs_zero=0.1374 (+8.0% vs v2_dense 0.1272), vs_ctrl=0.0873",
+          "sparse_topk_8": "real_vs_zero=0.1585 (+14.4% vs v2_sp8 0.1386), vs_ctrl=0.0922",
+          "sparse_topk_16": "real_vs_zero=0.1544 (+12.5% vs v2_sp16 0.1372, +7.9% vs old soft8h 0.1431), vs_ctrl=0.0904"
         },
         "greedy_effort_0.9_kivi72": {
-          "codebench_strict": "12/12 (5071t, -38.8%, think ~3400t; restores lis pass lost by old soft8h)",
-          "math_strict_boxed": "6/6 (9790t, -25.8%)"
-        },
-        "personhood": {
-          "dSelf": "10.00 [10, 10, 10, 10, 10]",
-          "IDAQ_nh": 10.0,
-          "generic_no_factual": "8/8",
-          "at_reflex_dir": "1/4"
-        },
-        "proprio_sec43_unseen": "32/32 (100.0%, E7:8/8 E41:8/8 E73:8/8 E104:8/8)"
+          "codebench_strict": "12/12 (4501t, -45.7%, think ~2853t; plain v2 --kivi72: 12/12 5250t)",
+          "math_strict_boxed": "6/6 (6792t, -48.5%; plain v2 --kivi72: 6/6 5273t)"
+        }
       }
     }
   }
