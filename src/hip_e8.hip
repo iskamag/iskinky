@@ -12,10 +12,16 @@
 #define E8_BALLOT_CARRY 2u
 #define E8_BALLOT_ZMIN  3.5f
 
-#define PROTO_K         64u
-#define PROTO_VEC_SCALE 65536.0
-#define PROTO_VEC_INV   (1.0 / 65536.0)
-#define PROTO_MASS_CAP  1048576.0
+#define PROTO_K          64u
+#define PROTO_VEC_SCALE  65536.0
+#define PROTO_VEC_INV    (1.0 / 65536.0)
+#define PROTO_VEC2_SCALE 256.0
+#define PROTO_VEC2_INV   (1.0 / 256.0)
+#define PROTO_MASS_CAP   1048576.0
+#define PROTO_MGF_C      2.0
+
+#define SUBQ_K           256u
+#define SUBQ_MAX_PROBE_U 48u
 
 // 96-byte (16-byte aligned) self-contained page-local Platonic E8 descriptor per (page, slot, g).
 // Zero per-sequence k_dc dependency: zero-copy shareable across prefix cache, .ikv, SCR, and swarms.
@@ -31,15 +37,16 @@ static_assert(sizeof(PageE8Desc) == E8_DESC_BYTES, "PageE8Desc must be 96 B");
 
 // Exact fixed-point int64 Abelian `e-means` parametric memory per (seq, full_slot, g).
 // Zero floating-point cancellation drift under arbitrary non-prefix turn-boundary `forget()`,
-// >10^12-token headroom, zero 128x128 matrices, zero var_k, zero erfc/Mills singularities.
+// >10^12-token headroom, exact diagonal variance (`sum_k2`) for Power-Law Log-Damped MGF.
 struct ProtoHeadState {
     ulong     M_tot;                    //     8 B: exact live sealed token count
     ulong     pad;                      //     8 B
     ulong     cnt[PROTO_K];             //   512 B: exact live token count per prototype
     long long sum_k[PROTO_K][HD];       // 65536 B: exact fixed-point int64 K sums (S = 65536)
+    long long sum_k2[PROTO_K][HD];      // 65536 B: exact fixed-point int64 K^2 sums (S2 = 256)
     long long sum_v[PROTO_K][HD];       // 65536 B: exact fixed-point int64 V sums (S = 65536)
 };
-static_assert(sizeof(ProtoHeadState) == 131600u, "ProtoHeadState layout mismatch");
+static_assert(sizeof(ProtoHeadState) == 197136u, "ProtoHeadState layout mismatch");
 
 // Portable 528-byte normalized FP16 parametric memory atom (`src/proto_mem.rs::ProtoAtom`).
 struct ProtoAtom {
@@ -91,12 +98,34 @@ struct E8BatchReq {
     uint  proto_flags;  // bit 1 = pure k=0 parametric mode (ignore T_cut clamp, use full M_tot)
 };
 
+// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQ2`).
+struct SubQStreamDesc {
+    ulong mu_var_ptr;   // h16 [n_slots][NKV][2][SUBQ_K][HD] (per head: mu_k[256][128], var_k[256][128])
+    ulong off_ptr;      // uint [n_slots][NKV][SUBQ_K + 1] CSR offsets
+    ulong post_ptr;     // uint [n_slots][NKV][post_stride] CSR candidate indices `ci`
+    uint  idx_nc;       // indexed candidate prefix count (`0` = flat fallback for this stream)
+    uint  post_stride;  // u32 stride per `(slot, g)` in `post_ptr`
+};
+static_assert(sizeof(SubQStreamDesc) == 32u, "SubQStreamDesc must be 32 B");
+
+struct SubQBuildArgs {
+    uint  n_slots, nc, post_stride, pad0;
+    ulong keys_ptr;     // const uint * KEYS[nc]
+    ulong desc_ptr;     // const PageE8Desc * DESC
+    ulong cb_ptr;       // h16 * [n_slots][NKV][SUBQ_K + 1][HD] (scratch: C[0..255] + mu_g[256])
+    ulong assign_ptr;   // ushort * [n_slots][NKV][2 * nc] (scratch half-page bucket IDs)
+    ulong mu_var_ptr;   // h16 * [n_slots][NKV][2][SUBQ_K][HD] (also fp32 sum scratch during fit!)
+    ulong off_ptr;      // uint * [n_slots][NKV][SUBQ_K + 1]
+    ulong post_ptr;     // uint * [n_slots][NKV][post_stride]
+};
+
 struct E8ScoreSelectBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  ballot_gen, max_streams, pad0, pad1;
+    uint  ballot_gen, max_streams, subq_probe, pad1;
     ulong reqs_ptr;     // const E8BatchReq *
     ulong ballot_ptr;   // E8BallotSlot * [max_streams * n_slots * NKV] (0 = disabled)
     ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
+    ulong subq_ptr;     // const SubQStreamDesc * [max_streams] (0 = flat scan)
 };
 
 struct ProtoFitArgs {
@@ -112,7 +141,8 @@ struct ProtoAccumArgs {
 
 struct ProtoEvalBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  mod_n_atoms, pad1, pad2, pad3;
+    uint  mod_n_atoms, pad1, pad2;
+    float mgf_c;        // Power-Law Log-Damped MGF damping `c` (`0.0` = 0th-order Point-Mean)
     ulong reqs_ptr;     // const E8BatchReq *
     ulong tcut_ptr;     // const float * [max_list_slots * NKV * 3] (0 = no T_cut clamp)
     ulong proto_ptr;    // const ProtoHeadState * [streams * n_slots * NKV] (0 = modules only)
@@ -220,6 +250,38 @@ __device__ __forceinline__ void e8_snap8_lane(float x, uint lane, float & r_out,
         r_out = ((h_mask >> sub) & 1u) ? -0.5f : 0.5f;
         idx_out = h_idx;
     }
+}
+
+// Element `sub` (`0..7`) of E8 root `idx` (`0..239`).
+__device__ __forceinline__ float e8_root_elem(uint idx, uint sub) {
+    if (idx < 112u) {
+        const uint p = idx >> 2;
+        if (sub == (uint) E8_PAIR_I[p]) return (idx & 2u) ? -1.0f : 1.0f;
+        if (sub == (uint) E8_PAIR_J[p]) return (idx & 1u) ? -1.0f : 1.0f;
+        return 0.0f;
+    }
+    const uint b = idx - 112u;
+    const uint mask = b | ((uint) (__popc(b) & 1) << 7);
+    return ((mask >> sub) & 1u) ? -0.5f : 0.5f;
+}
+
+// Decode native-space `(k_lo, k_hi)` at dim `d` (`0..127`) directly from a 96-byte `PageE8Desc`
+// (zero KV pool reads; exact involution `H_8^2 = I`).
+__device__ __forceinline__ void e8_decode_half_lane(
+    const PageE8Desc & desc, uint d, uint lane, float & k_lo, float & k_hi
+) {
+    const uint blk = d >> 3, sub = d & 7u;
+    const float kb_w =
+        float(*(const h16 *) &desc.kb_sc[0]) * e8_root_elem(desc.kb_idx[0][blk], sub)
+      + float(*(const h16 *) &desc.kb_sc[1]) * e8_root_elem(desc.kb_idx[1][blk], sub)
+      + float(*(const h16 *) &desc.kb_sc[2]) * e8_root_elem(desc.kb_idx[2][blk], sub);
+    const float dl_w =
+        float(*(const h16 *) &desc.dl_sc[0]) * e8_root_elem(desc.dl_idx[0][blk], sub)
+      + float(*(const h16 *) &desc.dl_sc[1]) * e8_root_elem(desc.dl_idx[1][blk], sub);
+    const float kb = e8_wht8_lane(kb_w, lane);
+    const float dl = e8_wht8_lane(dl_w, lane);
+    k_lo = kb - dl;
+    k_hi = kb + dl;
 }
 
 // Helper: decode one token row `off` (`0..31`) of K or V (`which = 0` K, `1` V) at dim `tid` (`0..127`)
@@ -516,7 +578,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ float q_sh[3][HD];                //  1,536 B
     __shared__ float red[4][3];                  //     48 B
     __shared__ uint  keys_tile[E8_SCORE_TILE];   //  1,024 B
-    __shared__ float pass_v[3][E8_SCORE_TILE];   //  3,072 B
+    __shared__ uint  ci_tile[E8_SCORE_TILE];     //  1,024 B
+    __shared__ float pass_v[3][E8_SCORE_TILE];   //  3,072 B (also Hop-1 splat_sc[3][256])
     __shared__ uint  pass_i[3][E8_SCORE_TILE];   //  3,072 B
     __shared__ float top_v[3][E8_K_HEAD_CAP];    //  2,304 B
     __shared__ uint  top_i[3][E8_K_HEAD_CAP];    //  2,304 B
@@ -524,6 +587,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ float sum_sc[3], sum_sc2[3];
     __shared__ uint  act_out[E8_K_HEAD_CAP * 3]; //  2,304 B
     __shared__ uint  pf_out[E8_PF_G_STRIDE];     //    256 B
+    __shared__ uint  probe_b[SUBQ_MAX_PROBE_U];  //    192 B
+    __shared__ uint  n_probe_u;
+    __shared__ float glob_tot_cnt;
 
     // 1. Prepare 3 query heads of group g (threads 0..127), then H_8 per 8D chunk.
     if (tid < 128u) {
@@ -573,16 +639,22 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     }
     threadgroup_barrier(0);
 
-    // 3. Stream candidate pages in 256-page tiles (unbounded context, zero LDS cap!).
-    for (uint base = 0u; base < nc; base += E8_SCORE_TILE) {
-        const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
-        if (tid < tlen) keys_tile[tid] = KEYS[base + tid];
+    // 3. Score candidate pages (2-Hop GPU SubQ2 Gaussian Splats when active, else flat 256-page tiles).
+    SubQStreamDesc sd = {0ull, 0ull, 0ull, 0u, 0u};
+    if (a.subq_ptr != 0ull) {
+        sd = ((const SubQStreamDesc *) a.subq_ptr)[r];
+    }
+    const bool use_subq = (sd.idx_nc > 0u) && (sd.idx_nc <= nc) && (sd.mu_var_ptr != 0ull)
+        && (sd.off_ptr != 0ull) && (sd.post_ptr != 0ull) && (a.subq_probe > 0u);
+
+    auto score_tile = [&](uint tlen, bool accum_ballot, bool dedup_heap) {
         if (tid < 3u) pass_cnt[tid] = 0u;
         threadgroup_barrier(0);
 
         float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
         if (tid < tlen) {
             const uint key = keys_tile[tid];
+            const uint ci = ci_tile[tid];
             const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
             const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
             const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
@@ -603,7 +675,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const float sc = ks0 * s0 + ks1 * s1 + ks2 * s2 + fabsf(ds0 * t0 + ds1 * t1);
                 my_sc[h] = sc;
                 const float thresh = top_v[h][k_head - 1u];
-                const uint ci = base + tid;
                 if (sc > thresh || (sc == thresh && ci < top_i[h][k_head - 1u])) {
                     const uint p = atomicAdd(&pass_cnt[h], 1u);
                     pass_v[h][p] = sc;
@@ -611,14 +682,16 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 }
             }
         }
-        #pragma unroll
-        for (int h = 0; h < 3; h++) {
-            const float x = (tid < tlen) ? my_sc[h] : 0.0f;
-            const float ws = simd_sum(x);
-            const float ws2 = simd_sum(x * x);
-            if (lane == 0u) {
-                atomicAdd(&sum_sc[h], ws);
-                atomicAdd(&sum_sc2[h], ws2);
+        if (accum_ballot) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float x = (tid < tlen) ? my_sc[h] : 0.0f;
+                const float ws = simd_sum(x);
+                const float ws2 = simd_sum(x * x);
+                if (lane == 0u) {
+                    atomicAdd(&sum_sc[h], ws);
+                    atomicAdd(&sum_sc2[h], ws2);
+                }
             }
         }
         threadgroup_barrier(0);
@@ -632,6 +705,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const float last_v = top_v[h][k_head - 1u];
                 const uint last_i = top_i[h][k_head - 1u];
                 if (!(v > last_v || (v == last_v && ci < last_i))) continue;
+                if (dedup_heap) {
+                    bool dup = false;
+                    for (uint u = 0u; u < k_head; u++) {
+                        if (top_i[h][u] == ci) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                }
                 int pos = (int) k_head - 1;
                 while (pos > 0) {
                     const float pv = top_v[h][pos - 1];
@@ -649,6 +729,130 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             }
         }
         threadgroup_barrier(0);
+    };
+
+    if (!use_subq) {
+        for (uint base = 0u; base < nc; base += E8_SCORE_TILE) {
+            const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
+            if (tid < tlen) {
+                ci_tile[tid] = base + tid;
+                keys_tile[tid] = KEYS[base + tid];
+            }
+            score_tile(tlen, true, false);
+        }
+    } else {
+        // Recover scaled native `q_nat` from `q_sh` via involution `H_8^2 = I` (zero extra LDS!).
+        if (tid < 128u) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid], lane);
+            }
+        }
+        threadgroup_barrier(0);
+
+        const ulong head_id = (ulong) a.slot * NKV + g;
+        const h16 * MU_K = ((const h16 *) sd.mu_var_ptr) + head_id * (2u * SUBQ_K * HD);
+        const h16 * VAR_K = MU_K + SUBQ_K * HD;
+        const uint * OFF = ((const uint *) sd.off_ptr) + head_id * (SUBQ_K + 1u);
+        const uint * POST = ((const uint *) sd.post_ptr) + head_id * (ulong) sd.post_stride;
+
+        // Hop 1: 8 waves evaluate all 256 anisotropic Gaussian Splats `q.mu + 2*sqrt(q^2.var)` in parallel,
+        // while accumulating exact global Ballot mean/variance via law of total variance!
+        const uint b_per_sg = SUBQ_K >> 3; // 32 buckets per wave
+        for (uint j = 0u; j < b_per_sg; j++) {
+            const uint b = sg * b_per_sg + j;
+            const uint bcnt = OFF[b + 1u] - OFF[b];
+            if (bcnt == 0u) {
+                if (lane == 0u) {
+                    pass_v[0][b] = -INFINITY;
+                    pass_v[1][b] = -INFINITY;
+                    pass_v[2][b] = -INFINITY;
+                }
+                continue;
+            }
+            float dot_h[3] = {0.0f, 0.0f, 0.0f};
+            float var_h[3] = {0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint k = 0u; k < 4u; k++) {
+                const uint d = lane + k * 32u;
+                const float mk = float(MU_K[b * HD + d]);
+                const float vk = float(VAR_K[b * HD + d]);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float qv = q_sh[h][d];
+                    dot_h[h] += qv * mk;
+                    var_h[h] += (qv * qv) * vk;
+                }
+            }
+            const float cnt_f = float(bcnt);
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float dh = simd_sum(dot_h[h]);
+                const float vh = fmaxf(0.0f, simd_sum(var_h[h]));
+                const float sd_h = sqrtf(vh);
+                // Calibrate Ballot mean to half-page max `kb + |dl|` (`E[max(Z1,Z2)] = 1/sqrt(pi) * sigma`).
+                const float dh_cal = dh + 0.5641896f * sd_h;
+                if (lane == 0u) {
+                    pass_v[h][b] = dh + 2.0f * sd_h;
+                    atomicAdd(&sum_sc[h], dh_cal * cnt_f);
+                    atomicAdd(&sum_sc2[h], (dh_cal * dh_cal + 0.6816901f * vh) * cnt_f);
+                }
+            }
+        }
+        threadgroup_barrier(0);
+
+        // Thread 0 selects deduplicated Round-Robin union of top-`subq_probe` splats across the 3 GQA heads.
+        if (tid == 0u) {
+            glob_tot_cnt = float(OFF[SUBQ_K]);
+            uint picked_mask[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            uint np_u = 0u;
+            const uint per_h = min(a.subq_probe, 16u);
+            for (uint r_i = 0u; r_i < per_h && np_u < SUBQ_MAX_PROBE_U; r_i++) {
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    if (np_u >= SUBQ_MAX_PROBE_U) break;
+                    float best_v = -INFINITY;
+                    uint best_b = 0xFFFFFFFFu;
+                    for (uint b = 0u; b < SUBQ_K; b++) {
+                        if ((picked_mask[b >> 5] >> (b & 31u)) & 1u) continue;
+                        const float v = pass_v[h][b];
+                        if (v > best_v) { best_v = v; best_b = b; }
+                    }
+                    if (best_b != 0xFFFFFFFFu) {
+                        picked_mask[best_b >> 5] |= (1u << (best_b & 31u));
+                        probe_b[np_u++] = best_b;
+                    }
+                }
+            }
+            n_probe_u = np_u;
+        }
+        threadgroup_barrier(0);
+
+        // Hop 2a: Stream ONLY the winning splats' CSR posting lists through the exact Plato's Key LDS LUT scorer.
+        const uint np_u = n_probe_u;
+        for (uint bi = 0u; bi < np_u; bi++) {
+            const uint b = probe_b[bi];
+            const uint p0 = OFF[b];
+            const uint p1 = OFF[b + 1u];
+            for (uint pos = p0; pos < p1; pos += E8_SCORE_TILE) {
+                const uint tlen = min((uint) E8_SCORE_TILE, p1 - pos);
+                if (tid < tlen) {
+                    const uint ci = POST[pos + tid];
+                    ci_tile[tid] = ci;
+                    keys_tile[tid] = KEYS[ci];
+                }
+                score_tile(tlen, false, true);
+            }
+        }
+        // Hop 2b: Score any fresh unindexed decode tail `[sd.idx_nc .. nc)` flat (zero rebuild during decode!).
+        for (uint base = sd.idx_nc; base < nc; base += E8_SCORE_TILE) {
+            const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
+            if (tid < tlen) {
+                ci_tile[tid] = base + tid;
+                keys_tile[tid] = KEYS[base + tid];
+            }
+            score_tile(tlen, false, true);
+        }
     }
 
     // 4. Thread 0 performs Cross-Layer Ballot Carry + Page-Boundary Continuation Carry (p+1)
@@ -729,7 +933,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.seq < a.max_streams) || cap_act >= 8u)) {
             float best_z = -1.0f;
             uint best_ci = 0xFFFFFFFFu;
-            const float inv_nc = 1.0f / float(nc);
+            const float inv_nc = 1.0f / (use_subq ? fmaxf(glob_tot_cnt, 1.0f) : float(nc));
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 const float mu = sum_sc[h] * inv_nc;
@@ -861,27 +1065,48 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
     __shared__ float sum_sh[PROTO_K][HD];   // 32,768 B
     __shared__ uint  cnt_sh[PROTO_K];       //    256 B
     __shared__ float usage_sh[PROTO_K];     //    256 B
-    __shared__ float far_d2[PROTO_K];       //    256 B
+    __shared__ float far_cos[PROTO_K];      //    256 B
     __shared__ uint  far_tok[PROTO_K];      //    256 B
     __shared__ float red4[2][4][4];         //    128 B
     __shared__ uint  rev_dst[4], rev_tok[4], rev_n;
 
     const uint n_tok = a.n_todo * KV_PAGE;
-    const uint s_max = min(n_tok, 1536u);
+    const uint s_max = min(n_tok, 4096u);
 
-    // 1. Deterministic evenly-spaced initialization across all initial pages.
+    auto norm_vec = [&](float v) -> float {
+        const float s = simd_sum(v * v);
+        if (lane == 0u) red4[0][sg][0] = s;
+        threadgroup_barrier(0);
+        const float tot = red4[0][0][0] + red4[0][1][0] + red4[0][2][0] + red4[0][3][0];
+        threadgroup_barrier(0);
+        return v * rsqrtf(fmaxf(tot, 1e-12f));
+    };
+
+    // 0. Compute cone mean `mu_val` over all sampled tokens (removes global key anisotropy).
+    float mu_acc = 0.0f;
+    uint mu_n = 0u;
+    for (uint si = 0u; si < s_max; si++) {
+        const uint t_abs = (uint) (((ulong) si * (ulong) n_tok) / (ulong) s_max);
+        const uint pid = PIDS[t_abs >> 5];
+        if (pid == 0xFFFFFFFFu) continue;
+        mu_acc += e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits);
+        mu_n++;
+    }
+    const float mu_val = (mu_n > 0u) ? (mu_acc / float(mu_n)) : 0.0f;
+
+    // 1. Deterministic evenly-spaced unit cone-centered initialization.
     for (uint c = 0u; c < PROTO_K; c++) {
         const uint t_abs = (c * n_tok) / PROTO_K;
         const uint pid = PIDS[t_abs >> 5];
         const float kv = (pid != 0xFFFFFFFFu)
-            ? e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits)
+            ? (e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits) - mu_val)
             : 0.0f;
-        C_sh[c][tid] = h16(kv);
+        C_sh[c][tid] = h16(norm_vec(kv));
     }
     if (tid < PROTO_K) usage_sh[tid] = 1e-4f;
     threadgroup_barrier(0);
 
-    // 2. 3 authentic streaming `e-means` passes (microbatch 256, cosine alpha, dead-centroid revival).
+    // 2. 3 authentic streaming cone-centered cosine `e-means` passes (microbatch 256, dead-centroid revival).
     const uint n_passes = 3u;
     const uint mb_size = 256u;
     const uint n_mb_per_pass = (s_max + mb_size - 1u) / mb_size;
@@ -889,7 +1114,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
 
     uint step = 0u;
     for (uint pass = 0u; pass < n_passes; pass++) {
-        if (tid < PROTO_K) { far_d2[tid] = -1.0f; far_tok[tid] = 0xFFFFFFFFu; }
+        if (tid < PROTO_K) { far_cos[tid] = 2.0f; far_tok[tid] = 0xFFFFFFFFu; }
         threadgroup_barrier(0);
 
         for (uint mb0 = 0u; mb0 < s_max; mb0 += mb_size) {
@@ -902,20 +1127,17 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
                 const uint t_abs = (uint) (((ulong) si * (ulong) n_tok) / (ulong) s_max);
                 const uint pid = PIDS[t_abs >> 5];
                 if (pid == 0xFFFFFFFFu) continue;
-                const float kv = e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits);
+                const float kv = e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits) - mu_val;
+                const float kn = norm_vec(kv);
 
                 uint best_c = 0u;
-                float best_d2 = 1e30f;
+                float best_cos = -2.0f;
                 for (uint cb = 0u; cb < PROTO_K; cb += 4u) {
                     const uint bslot = (cb >> 2) & 1u;
-                    const float d0 = kv - float(C_sh[cb + 0u][tid]);
-                    const float d1 = kv - float(C_sh[cb + 1u][tid]);
-                    const float d2 = kv - float(C_sh[cb + 2u][tid]);
-                    const float d3 = kv - float(C_sh[cb + 3u][tid]);
-                    const float s0 = simd_sum(d0 * d0);
-                    const float s1 = simd_sum(d1 * d1);
-                    const float s2 = simd_sum(d2 * d2);
-                    const float s3 = simd_sum(d3 * d3);
+                    const float s0 = simd_sum(kn * float(C_sh[cb + 0u][tid]));
+                    const float s1 = simd_sum(kn * float(C_sh[cb + 1u][tid]));
+                    const float s2 = simd_sum(kn * float(C_sh[cb + 2u][tid]));
+                    const float s3 = simd_sum(kn * float(C_sh[cb + 3u][tid]));
                     if (lane == 0u) {
                         red4[bslot][sg][0] = s0; red4[bslot][sg][1] = s1;
                         red4[bslot][sg][2] = s2; red4[bslot][sg][3] = s3;
@@ -924,21 +1146,21 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
                     #pragma unroll
                     for (uint j = 0u; j < 4u; j++) {
                         const float tot = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
-                        if (tot < best_d2) { best_d2 = tot; best_c = cb + j; }
+                        if (tot > best_cos) { best_cos = tot; best_c = cb + j; }
                     }
                 }
-                sum_sh[best_c][tid] += kv;
+                sum_sh[best_c][tid] += kn;
                 if (tid == 0u) {
                     cnt_sh[best_c] += 1u;
-                    if (best_d2 > far_d2[best_c]) {
-                        far_d2[best_c] = best_d2;
+                    if (best_cos < far_cos[best_c]) {
+                        far_cos[best_c] = best_cos;
                         far_tok[best_c] = t_abs;
                     }
                 }
             }
             threadgroup_barrier(0);
 
-            // Mass-weighted `e-means` EMA update (Algorithm 1, cosine alpha schedule; race-free).
+            // Mass-weighted cosine `e-means` EMA update (Algorithm 1, unit-sphere re-normalized).
             const float alpha = 0.04f + 0.16f * 0.5f * (1.0f + cosf(3.14159265f * float(step) / float(total_steps)));
             for (uint c = 0u; c < PROTO_K; c++) {
                 const float cnt_f = float(cnt_sh[c]);
@@ -947,7 +1169,8 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
                     const float w = (alpha * cnt_f) / fmaxf(u_new, 1e-6f);
                     const float old_c = float(C_sh[c][tid]);
                     const float mean_b = sum_sh[c][tid] / cnt_f;
-                    C_sh[c][tid] = h16(old_c + w * (mean_b - old_c));
+                    const float upd = old_c + w * (mean_b - old_c);
+                    C_sh[c][tid] = h16(norm_vec(upd));
                 }
             }
             threadgroup_barrier(0);
@@ -958,7 +1181,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
             step++;
         }
 
-        // End-of-pass dead-centroid revival: split up to 4 highest-usage donors at their furthest outlier token.
+        // End-of-pass dead-centroid revival: split up to 4 highest-usage donors at their furthest angular outlier.
         if (pass + 1u < n_passes) {
             if (tid == 0u) {
                 float u_sum = 0.0f;
@@ -989,19 +1212,20 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_proto_fit_codebook(
                 const uint t_abs = rev_tok[r];
                 const uint pid = PIDS[t_abs >> 5];
                 const float kv = (pid != 0xFFFFFFFFu)
-                    ? e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits)
+                    ? (e8_load_kv_elem(__b3, a.n_pages, pid, slot, 0u, g, t_abs & 31u, tid, sg, lane, a.mode, a.kivi_bits) - mu_val)
                     : 0.0f;
-                C_sh[rev_dst[r]][tid] = h16(kv);
+                C_sh[rev_dst[r]][tid] = h16(norm_vec(kv));
             }
             threadgroup_barrier(0);
         }
     }
 
-    // 3. Store converged FP16 codebook to global `CB[slot][g][0..PROTO_K][tid]`.
-    h16 * dst = CB + (((ulong) slot * NKV + g) * PROTO_K) * HD;
+    // 3. Store converged FP16 codebook + cone mean to global `CB[slot][g][0..PROTO_K+1][tid]`.
+    h16 * dst = CB + (((ulong) slot * NKV + g) * (PROTO_K + 1u)) * HD;
     for (uint c = 0u; c < PROTO_K; c++) {
         dst[c * HD + tid] = C_sh[c][tid];
     }
+    dst[PROTO_K * HD + tid] = h16(mu_val);
 }
 
 // ================================================================================================
@@ -1028,6 +1252,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
         if (tid < PROTO_K) st->cnt[tid] = 0ull;
         for (uint c = 0u; c < PROTO_K; c++) {
             st->sum_k[c][tid] = 0ll;
+            st->sum_k2[c][tid] = 0ll;
             st->sum_v[c][tid] = 0ll;
         }
     }
@@ -1036,10 +1261,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
     __shared__ h16   C_sh[PROTO_K][HD];  // 16,384 B
     __shared__ float red4[2][4][4];      //    128 B
 
-    const h16 * cb_src = CB + (((ulong) slot * NKV + g) * PROTO_K) * HD;
+    const h16 * cb_src = CB + (((ulong) slot * NKV + g) * (PROTO_K + 1u)) * HD;
     for (uint c = 0u; c < PROTO_K; c++) {
         C_sh[c][tid] = cb_src[c * HD + tid];
     }
+    const float mu_val = float(cb_src[PROTO_K * HD + tid]);
     threadgroup_barrier(0);
 
     const long long lsign = (a.sign >= 0) ? 1ll : -1ll;
@@ -1083,18 +1309,16 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
                 vv_ = e8_load_kv_elem(__b3, a.n_pages, pid, slot, 1u, g, t, tid, sg, lane, a.mode, a.kivi_bits);
             }
 
+            // Cone-centered cosine assignment against unit `C_sh` (norm of `kc` cancels out of argmax!).
+            const float kc = kv_ - mu_val;
             uint best_c = 0u;
-            float best_d2 = 1e30f;
+            float best_dot = -1e30f;
             for (uint cb = 0u; cb < PROTO_K; cb += 4u) {
                 const uint bslot = (cb >> 2) & 1u;
-                const float d0 = kv_ - float(C_sh[cb + 0u][tid]);
-                const float d1 = kv_ - float(C_sh[cb + 1u][tid]);
-                const float d2 = kv_ - float(C_sh[cb + 2u][tid]);
-                const float d3 = kv_ - float(C_sh[cb + 3u][tid]);
-                const float s0 = simd_sum(d0 * d0);
-                const float s1 = simd_sum(d1 * d1);
-                const float s2 = simd_sum(d2 * d2);
-                const float s3 = simd_sum(d3 * d3);
+                const float s0 = simd_sum(kc * float(C_sh[cb + 0u][tid]));
+                const float s1 = simd_sum(kc * float(C_sh[cb + 1u][tid]));
+                const float s2 = simd_sum(kc * float(C_sh[cb + 2u][tid]));
+                const float s3 = simd_sum(kc * float(C_sh[cb + 3u][tid]));
                 if (lane == 0u) {
                     red4[bslot][sg][0] = s0; red4[bslot][sg][1] = s1;
                     red4[bslot][sg][2] = s2; red4[bslot][sg][3] = s3;
@@ -1103,13 +1327,15 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
                 #pragma unroll
                 for (uint j = 0u; j < 4u; j++) {
                     const float tot = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
-                    if (tot < best_d2) { best_d2 = tot; best_c = cb + j; }
+                    if (tot > best_dot) { best_dot = tot; best_c = cb + j; }
                 }
             }
 
-            // 100% coalesced exact int64 Abelian update across all 128 dims!
-            st->sum_k[best_c][tid] += lsign * llrint((double) kv_ * PROTO_VEC_SCALE);
-            st->sum_v[best_c][tid] += lsign * llrint((double) vv_ * PROTO_VEC_SCALE);
+            // 100% coalesced exact int64 Abelian update across all 128 dims (`sum_k`, `sum_k2`, `sum_v`)!
+            const double kvd = (double) kv_;
+            st->sum_k[best_c][tid]  += lsign * llrint(kvd * PROTO_VEC_SCALE);
+            st->sum_k2[best_c][tid] += lsign * llrint(kvd * kvd * PROTO_VEC2_SCALE);
+            st->sum_v[best_c][tid]  += lsign * llrint((double) vv_ * PROTO_VEC_SCALE);
             if (tid == 0u) {
                 if (a.sign >= 0) st->cnt[best_c] += 1ull;
                 else if (st->cnt[best_c] > 0ull) st->cnt[best_c] -= 1ull;
@@ -1168,7 +1394,7 @@ extern "C" __global__ void k_proto_eval_b(
     }
 
     __shared__ float  red[4][3];
-    __shared__ double dred[2][4][3];
+    __shared__ double dred[2][4][6];
 
     // 1. Prepare 3 query heads in native space (exact qclip + QK_CLIP + tau / sqrt(128)).
     const float * qptr = A + (ulong) rq.q_off;
@@ -1205,29 +1431,43 @@ extern "C" __global__ void k_proto_eval_b(
     double o_acc[3] = {0.0, 0.0, 0.0};
     uint dbuf = 0u;
 
-    // 2. Evaluate stream's live K=64 exact Abelian prototypes.
+    // 2. Evaluate stream's live K=64 exact Abelian prototypes with Power-Law Log-Damped MGF.
     if (eff_ratio > 0.0) {
         for (uint c = 0u; c < PROTO_K; c++) {
             const ulong cnt = st->cnt[c];
             if (cnt == 0ull) continue;
-            const double inv = PROTO_VEC_INV / (double) cnt;
+            const double inv_cnt = 1.0 / (double) cnt;
+            const double inv = PROTO_VEC_INV * inv_cnt;
+            const double inv2 = PROTO_VEC2_INV * inv_cnt;
             const double mk = (double) st->sum_k[c][tid] * inv;
+            const double mk2 = (double) st->sum_k2[c][tid] * inv2;
+            const double var_d = fmax(0.0, mk2 - mk * mk);
             const double mv = (double) st->sum_v[c][tid] * inv;
             const uint bslot = dbuf & 1u;
             dbuf++;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 double d = q_nat[h] * mk;
+                double v = q_nat[h] * q_nat[h] * var_d;
                 #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor(d, off, 32);
-                if (lane == 0u) dred[bslot][sg][h] = d;
+                for (int off = 16; off > 0; off >>= 1) {
+                    d += __shfl_xor(d, off, 32);
+                    v += __shfl_xor(v, off, 32);
+                }
+                if (lane == 0u) {
+                    dred[bslot][sg][h] = d;
+                    dred[bslot][sg][3 + h] = v;
+                }
             }
             threadgroup_barrier(0);
             const double log_w = log((double) cnt * eff_ratio);
+            const double mgf_c = (double) a.mgf_c;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 const double dot_h = dred[bslot][0][h] + dred[bslot][1][h] + dred[bslot][2][h] + dred[bslot][3][h];
-                const double sc = fmin(dot_h, tcut_d[h]);
+                const double qvk_h = fmax(0.0, dred[bslot][0][3 + h] + dred[bslot][1][3 + h] + dred[bslot][2][3 + h] + dred[bslot][3][3 + h]);
+                const double mgf = (mgf_c > 0.0) ? (mgf_c * log1p(0.5 * qvk_h / mgf_c)) : 0.0;
+                const double sc = fmin(dot_h + mgf, tcut_d[h]);
                 const double logit = sc + log_w - sink_d[h];
                 if (logit > m_max[h]) {
                     const double decay = (m_max[h] > -1e200) ? exp(m_max[h] - logit) : 0.0;
@@ -1298,6 +1538,337 @@ extern "C" __global__ void k_proto_eval_b(
             if (tid == 0u) out->l_bg[h] = -INFINITY;
             out->v_bg[h][tid] = 0.0f;
         }
+    }
+}
+
+// ================================================================================================
+// 8. Per-stream GPU 2-Hop Subquadratic Splat Index (`SubQ2`, ZERO shared frozen codebook, ZERO CPU sync).
+//    Operates purely on `PageE8Desc` (works identically across fp16, kv8, kivi64, kivi72, --kv-host, --kv-disk).
+//
+//    8a. `k_subq_fit_stream`: fits `SUBQ_K = 256` cone-centered cosine `e-means` centroids directly on
+//        this stream's own half-pages (2 microbatch passes + dead-centroid revival). Uses `mu_var_ptr`
+//        (`8 MiB`) temporarily as FP32 `sum[256][128]` scratch before `k_subq_build_csr` writes final FP16 splats.
+//        Grid = (n_slots, NKV, 1), block = 128 (~4.5 KiB LDS).
+extern "C" __global__ void __launch_bounds__(128, 2) k_subq_fit_stream(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
+{
+    const SubQBuildArgs & a = *(const SubQBuildArgs *) __b5;
+    const uint slot = blockIdx.x, g = blockIdx.y;
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    if (slot >= a.n_slots || g >= NKV || a.nc == 0u) return;
+
+    const uint * KEYS = (const uint *) a.keys_ptr;
+    const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
+    const ulong head_id = (ulong) slot * NKV + g;
+    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
+    float * SUM_G = ((float *) a.mu_var_ptr) + head_id * (SUBQ_K * HD);
+
+    __shared__ uint  cnt_sh[SUBQ_K];      // 1,024 B
+    __shared__ float usage_sh[SUBQ_K];    // 1,024 B
+    __shared__ float far_cos[SUBQ_K];     // 1,024 B
+    __shared__ uint  far_hidx[SUBQ_K];    // 1,024 B
+    __shared__ float red4[2][4][4];       //   128 B
+    __shared__ uint  rev_dst[16], rev_hidx[16], rev_n;
+
+    const uint n_half = a.nc * 2u;
+    const uint s_max = min(n_half, 1024u);
+
+    auto load_half = [&](uint hidx) -> float {
+        const uint ci = hidx >> 1;
+        const uint key = KEYS[ci];
+        const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        float klo, khi;
+        e8_decode_half_lane(d, tid, lane, klo, khi);
+        return (hidx & 1u) ? khi : klo;
+    };
+    auto norm_vec = [&](float v) -> float {
+        const float s = simd_sum(v * v);
+        if (lane == 0u) red4[0][sg][0] = s;
+        threadgroup_barrier(0);
+        const float tot = red4[0][0][0] + red4[0][1][0] + red4[0][2][0] + red4[0][3][0];
+        threadgroup_barrier(0);
+        return v * rsqrtf(fmaxf(tot, 1e-12f));
+    };
+
+    // 1. Exact stream cone mean `mu_val`.
+    float mu_acc = 0.0f;
+    for (uint si = 0u; si < s_max; si++) {
+        const uint hidx = (uint) (((ulong) si * (ulong) n_half) / (ulong) s_max);
+        mu_acc += load_half(hidx);
+    }
+    const float mu_val = mu_acc / float(s_max);
+    CB[SUBQ_K * HD + tid] = h16(mu_val);
+
+    // 2. Deterministic evenly-spaced unit cone-centered initialization of all 256 centroids.
+    for (uint c = 0u; c < SUBQ_K; c++) {
+        const uint hidx = (uint) (((ulong) c * (ulong) n_half) / (ulong) SUBQ_K);
+        const float x = load_half(hidx) - mu_val;
+        CB[c * HD + tid] = h16(norm_vec(x));
+    }
+    usage_sh[tid] = 1e-4f;
+    usage_sh[tid + 128u] = 1e-4f;
+    threadgroup_barrier(0);
+
+    // 3. 2 streaming cosine `e-means` passes (microbatch 256, cosine alpha schedule, dead-centroid revival).
+    const uint n_passes = 2u;
+    const uint mb_size = 256u;
+    const uint n_mb = (s_max + mb_size - 1u) / mb_size;
+    const uint total_steps = max(1u, n_passes * n_mb);
+    uint step = 0u;
+
+    for (uint pass = 0u; pass < n_passes; pass++) {
+        far_cos[tid] = 2.0f; far_cos[tid + 128u] = 2.0f;
+        far_hidx[tid] = 0xFFFFFFFFu; far_hidx[tid + 128u] = 0xFFFFFFFFu;
+        threadgroup_barrier(0);
+
+        for (uint mb0 = 0u; mb0 < s_max; mb0 += mb_size) {
+            const uint mb1 = min(s_max, mb0 + mb_size);
+            for (uint c = 0u; c < SUBQ_K; c++) SUM_G[c * HD + tid] = 0.0f;
+            cnt_sh[tid] = 0u; cnt_sh[tid + 128u] = 0u;
+            threadgroup_barrier(0);
+
+            for (uint si = mb0; si < mb1; si++) {
+                const uint hidx = (uint) (((ulong) si * (ulong) n_half) / (ulong) s_max);
+                const float xn = norm_vec(load_half(hidx) - mu_val);
+
+                uint best_c = 0u;
+                float best_cos = -2.0f;
+                for (uint cb = 0u; cb < SUBQ_K; cb += 4u) {
+                    const uint bslot = (cb >> 2) & 1u;
+                    const float s0 = simd_sum(xn * float(CB[(cb + 0u) * HD + tid]));
+                    const float s1 = simd_sum(xn * float(CB[(cb + 1u) * HD + tid]));
+                    const float s2 = simd_sum(xn * float(CB[(cb + 2u) * HD + tid]));
+                    const float s3 = simd_sum(xn * float(CB[(cb + 3u) * HD + tid]));
+                    if (lane == 0u) {
+                        red4[bslot][sg][0] = s0; red4[bslot][sg][1] = s1;
+                        red4[bslot][sg][2] = s2; red4[bslot][sg][3] = s3;
+                    }
+                    threadgroup_barrier(0);
+                    #pragma unroll
+                    for (uint j = 0u; j < 4u; j++) {
+                        const float tot = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
+                        if (tot > best_cos) { best_cos = tot; best_c = cb + j; }
+                    }
+                }
+                SUM_G[best_c * HD + tid] += xn;
+                if (tid == 0u) {
+                    cnt_sh[best_c] += 1u;
+                    if (best_cos < far_cos[best_c]) {
+                        far_cos[best_c] = best_cos;
+                        far_hidx[best_c] = hidx;
+                    }
+                }
+            }
+            threadgroup_barrier(0);
+
+            const float alpha = 0.05f + 0.25f * 0.5f * (1.0f + cosf(3.14159265f * float(step) / float(total_steps)));
+            for (uint c = 0u; c < SUBQ_K; c++) {
+                const uint cnt = cnt_sh[c];
+                if (cnt > 0u) {
+                    const float cf = float(cnt);
+                    const float u_new = (1.0f - alpha) * usage_sh[c] + alpha * cf;
+                    const float w = (alpha * cf) / fmaxf(u_new, 1e-6f);
+                    const float old_c = float(CB[c * HD + tid]);
+                    const float mean_b = SUM_G[c * HD + tid] / cf;
+                    CB[c * HD + tid] = h16(norm_vec(old_c + w * (mean_b - old_c)));
+                }
+            }
+            threadgroup_barrier(0);
+            usage_sh[tid] = (1.0f - alpha) * usage_sh[tid] + alpha * float(cnt_sh[tid]);
+            usage_sh[tid + 128u] = (1.0f - alpha) * usage_sh[tid + 128u] + alpha * float(cnt_sh[tid + 128u]);
+            threadgroup_barrier(0);
+            step++;
+        }
+
+        if (pass + 1u < n_passes) {
+            if (tid == 0u) {
+                float u_sum = 0.0f;
+                for (uint c = 0u; c < SUBQ_K; c++) u_sum += usage_sh[c];
+                const float u_thr = 0.05f * (u_sum / float(SUBQ_K));
+                uint rn = 0u;
+                for (uint c = 0u; c < SUBQ_K && rn < 16u; c++) {
+                    if (usage_sh[c] >= u_thr) continue;
+                    uint best_don = 0xFFFFFFFFu;
+                    float best_u = u_thr * 3.0f;
+                    for (uint d = 0u; d < SUBQ_K; d++) {
+                        if (d == c || far_hidx[d] == 0xFFFFFFFFu) continue;
+                        if (usage_sh[d] > best_u) { best_u = usage_sh[d]; best_don = d; }
+                    }
+                    if (best_don == 0xFFFFFFFFu) break;
+                    rev_dst[rn] = c;
+                    rev_hidx[rn] = far_hidx[best_don];
+                    far_hidx[best_don] = 0xFFFFFFFFu;
+                    usage_sh[best_don] *= 0.5f;
+                    usage_sh[c] = usage_sh[best_don];
+                    rn++;
+                }
+                rev_n = rn;
+            }
+            threadgroup_barrier(0);
+            const uint rn = rev_n;
+            for (uint r = 0u; r < rn; r++) {
+                const float x = load_half(rev_hidx[r]) - mu_val;
+                CB[rev_dst[r] * HD + tid] = h16(norm_vec(x));
+            }
+            threadgroup_barrier(0);
+        }
+    }
+}
+
+// 8b. `k_subq_assign_stream`: massively parallel half-page bucket assignment against per-stream `CB`.
+//     Grid = (ceil(nc / 8), NKV, n_slots), block = 128 (~256 B LDS).
+extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
+{
+    const SubQBuildArgs & a = *(const SubQBuildArgs *) __b5;
+    const uint ci0 = blockIdx.x * 8u;
+    const uint g = blockIdx.y;
+    const uint slot = blockIdx.z;
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    if (slot >= a.n_slots || g >= NKV || ci0 >= a.nc) return;
+
+    const uint * KEYS = (const uint *) a.keys_ptr;
+    const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
+    const ulong head_id = (ulong) slot * NKV + g;
+    const h16 * CB = ((const h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
+    ushort * ASSIGN = ((ushort *) a.assign_ptr) + head_id * ((ulong) a.nc * 2u);
+
+    __shared__ float red4[2][4][8]; // 256 B: 4 centroids x (lo, hi)
+
+    const float mu_val = float(CB[SUBQ_K * HD + tid]);
+    const uint ci1 = min(a.nc, ci0 + 8u);
+
+    for (uint ci = ci0; ci < ci1; ci++) {
+        const uint key = KEYS[ci];
+        const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        float klo, khi;
+        e8_decode_half_lane(d, tid, lane, klo, khi);
+        // Unit-centroid cosine argmax does not require dividing `kc` by `||kc||`!
+        const float xl = klo - mu_val;
+        const float xh = khi - mu_val;
+
+        uint best_lo = 0u, best_hi = 0u;
+        float dot_lo = -1e30f, dot_hi = -1e30f;
+        for (uint cb = 0u; cb < SUBQ_K; cb += 4u) {
+            const uint bslot = (cb >> 2) & 1u;
+            const float c0 = float(CB[(cb + 0u) * HD + tid]);
+            const float c1 = float(CB[(cb + 1u) * HD + tid]);
+            const float c2 = float(CB[(cb + 2u) * HD + tid]);
+            const float c3 = float(CB[(cb + 3u) * HD + tid]);
+            const float l0 = simd_sum(xl * c0), l1 = simd_sum(xl * c1), l2 = simd_sum(xl * c2), l3 = simd_sum(xl * c3);
+            const float h0 = simd_sum(xh * c0), h1 = simd_sum(xh * c1), h2 = simd_sum(xh * c2), h3 = simd_sum(xh * c3);
+            if (lane == 0u) {
+                red4[bslot][sg][0] = l0; red4[bslot][sg][1] = l1; red4[bslot][sg][2] = l2; red4[bslot][sg][3] = l3;
+                red4[bslot][sg][4] = h0; red4[bslot][sg][5] = h1; red4[bslot][sg][6] = h2; red4[bslot][sg][7] = h3;
+            }
+            threadgroup_barrier(0);
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                const float tl = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
+                const float th = red4[bslot][0][4u + j] + red4[bslot][1][4u + j] + red4[bslot][2][4u + j] + red4[bslot][3][4u + j];
+                if (tl > dot_lo) { dot_lo = tl; best_lo = cb + j; }
+                if (th > dot_hi) { dot_hi = th; best_hi = cb + j; }
+            }
+        }
+        if (tid == 0u) {
+            ASSIGN[ci * 2u + 0u] = (ushort) best_lo;
+            ASSIGN[ci * 2u + 1u] = (ushort) best_hi;
+        }
+    }
+}
+
+// 8c. `k_subq_build_csr`: zero-global-atomic CSR builder + exact native-space Gaussian Splat `(mu_k, var_k)`.
+//     Grid = (n_slots, NKV, 1), block = 256 (~3 KiB LDS).
+extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
+{
+    const SubQBuildArgs & a = *(const SubQBuildArgs *) __b5;
+    const uint slot = blockIdx.x, g = blockIdx.y;
+    const uint tid = threadIdx.x;
+    if (slot >= a.n_slots || g >= NKV || a.nc == 0u) return;
+
+    const uint * KEYS = (const uint *) a.keys_ptr;
+    const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
+    const ulong head_id = (ulong) slot * NKV + g;
+    const ushort * ASSIGN = ((const ushort *) a.assign_ptr) + head_id * ((ulong) a.nc * 2u);
+    h16 * MU_K = ((h16 *) a.mu_var_ptr) + head_id * (2u * SUBQ_K * HD);
+    h16 * VAR_K = MU_K + SUBQ_K * HD;
+    uint * OFF = ((uint *) a.off_ptr) + head_id * (SUBQ_K + 1u);
+    uint * POST = ((uint *) a.post_ptr) + head_id * (ulong) a.post_stride;
+
+    __shared__ uint cnt_sh[SUBQ_K];        // 1,024 B
+    __shared__ uint off_sh[SUBQ_K + 1u];   // 1,028 B
+    __shared__ uint cur_sh[SUBQ_K];        // 1,024 B
+
+    cnt_sh[tid] = 0u;
+    threadgroup_barrier(0);
+
+    // Pass A: Count unique page postings per splat bucket (dedup if `b_lo == b_hi`).
+    for (uint ci = tid; ci < a.nc; ci += 256u) {
+        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
+        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+        atomicAdd(&cnt_sh[blo], 1u);
+        if (bhi != blo) atomicAdd(&cnt_sh[bhi], 1u);
+    }
+    threadgroup_barrier(0);
+
+    if (tid == 0u) {
+        uint acc = 0u;
+        for (uint b = 0u; b < SUBQ_K; b++) {
+            off_sh[b] = acc;
+            cur_sh[b] = acc;
+            acc += cnt_sh[b];
+        }
+        off_sh[SUBQ_K] = acc;
+    }
+    threadgroup_barrier(0);
+
+    OFF[tid] = off_sh[tid];
+    if (tid == 0u) OFF[SUBQ_K] = off_sh[SUBQ_K];
+
+    // Pass B: Scatter `ci` into CSR `POST`.
+    for (uint ci = tid; ci < a.nc; ci += 256u) {
+        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
+        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+        const uint p0 = atomicAdd(&cur_sh[blo], 1u);
+        if (p0 < a.post_stride) POST[p0] = ci;
+        if (bhi != blo) {
+            const uint p1 = atomicAdd(&cur_sh[bhi], 1u);
+            if (p1 < a.post_stride) POST[p1] = ci;
+        }
+    }
+    threadgroup_barrier(0);
+
+    // Pass C: Compute exact native-space Gaussian Splat `(mu_k, var_k)` for all 256 buckets (2 buckets in parallel!).
+    const uint half = tid >> 7;        // 0 or 1
+    const uint d = tid & 127u;         // dim 0..127
+    const uint lane = d & 31u;
+    for (uint b = half; b < SUBQ_K; b += 2u) {
+        const uint p0 = off_sh[b];
+        const uint p1 = min(off_sh[b + 1u], a.post_stride);
+        if (p0 >= p1) {
+            MU_K[b * HD + d] = h16(0.0f);
+            VAR_K[b * HD + d] = h16(0.0f);
+            continue;
+        }
+        float sx = 0.0f, sx2 = 0.0f;
+        uint nv = 0u;
+        for (uint p = p0; p < p1; p++) {
+            const uint ci = POST[p];
+            const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
+            const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+            const uint key = KEYS[ci];
+            const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+            float klo, khi;
+            e8_decode_half_lane(desc, d, lane, klo, khi);
+            if (blo == b) { sx += klo; sx2 += klo * klo; nv++; }
+            if (bhi == b) { sx += khi; sx2 += khi * khi; nv++; }
+        }
+        const float inv = (nv > 0u) ? (1.0f / float(nv)) : 0.0f;
+        const float mk = sx * inv;
+        const float vk = fmaxf(0.0f, sx2 * inv - mk * mk);
+        MU_K[b * HD + d] = h16(mk);
+        VAR_K[b * HD + d] = h16(vk);
     }
 }
 

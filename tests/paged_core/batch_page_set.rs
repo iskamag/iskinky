@@ -385,3 +385,54 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
         "[batch_page_set] GPU Modular ProtoMem (kivi72): {steps} batched == serial (clean + forget), dispatches={d_after}, tracked={tracked_h}, ipm_shift={max_shift:.4}"
     );
 }
+
+#[test]
+#[ignore]
+fn batched_decode_subq2_matches_serial_with_holes() {
+    let _strict = crate::StrictParity::on();
+    // Force GPU 2-Hop SubQ2 activation on compact test context (`12` pages) to test full GPU
+    // fit + assign + CSR + 2-hop select + Power-Law MGF ProtoMem + turn-boundary `forget()` parity.
+    unsafe { std::env::set_var("INK_SUBQ_MIN_PAGES", "12"); }
+    let fmt = Some(inkling::kivi::KvFmt::Kivi72);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            streams: 2,
+            full_fmt: fmt,
+            swa_fmt: fmt,
+            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            ..Default::default()
+        },
+    );
+    unsafe { std::env::remove_var("INK_SUBQ_MIN_PAGES"); }
+    let tk = Tokenizer::load(&eng.g);
+    let prompts = [prompt(640, 17), prompt(320, 19)];
+    let steps = 10;
+
+    let serial = run(&eng, &tk, &prompts, steps, false, false);
+    let sd_serial = eng.subq_dispatches();
+    let sb_serial = eng.subq_builds();
+    assert!(sd_serial > 0, "expected GPU 2-Hop SubQ2 dispatches during serial decode");
+    assert!(sb_serial > 0, "expected GPU 2-Hop SubQ2 build during serial decode");
+
+    let batched = run(&eng, &tk, &prompts, steps, false, true);
+    let sd_batch = eng.subq_dispatches();
+    assert!(sd_batch > sd_serial, "expected GPU 2-Hop SubQ2 dispatches during batched decode");
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial under GPU SubQ2"), &serial[s], &batched[s]);
+    }
+
+    let holes_serial = run(&eng, &tk, &prompts, steps, true, false);
+    let holes_batched = run(&eng, &tk, &prompts, steps, true, true);
+    let sb_holes = eng.subq_builds();
+    assert!(sb_holes > sb_serial, "forget() holes must trigger clean GPU SubQ2 rebuild");
+    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under GPU SubQ2", &serial[1], &holes_serial[1]);
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with forget + GPU SubQ2"), &holes_serial[s], &holes_batched[s]);
+    }
+    println!(
+        "[batch_page_set] GPU 2-Hop SubQ2 (kivi72): {steps} batched == serial (clean + forget), subq_dispatches={}, subq_builds={sb_holes}",
+        eng.subq_dispatches(),
+    );
+}

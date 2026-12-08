@@ -225,6 +225,8 @@ pub struct ServeStats {
     pub cpu_promotions: usize,
     pub cpu_decode_tokens: usize,
     pub proto_mem_dispatches: u64,
+    pub subq_dispatches: u64,
+    pub subq_builds: u64,
     pub spec: SpecStats,
     pub prompt_time: Duration,
     pub gen_time: Duration,

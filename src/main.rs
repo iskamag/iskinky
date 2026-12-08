@@ -2998,7 +2998,14 @@ fn run_batch_paged(o: &Opts) {
     } else { String::new() };
     let proto_note = {
         let pd = eng.proto_mem_dispatches();
-        if pd > 0 { format!(" | proto-mem {pd} dispatches") } else { String::new() }
+        let sd = eng.subq_dispatches();
+        let sb = eng.subq_builds();
+        match (pd > 0, sd > 0) {
+            (true, true) => format!(" | proto-mem {pd} + subq2 {sd} ({sb} builds)"),
+            (true, false) => format!(" | proto-mem {pd} dispatches"),
+            (false, true) => format!(" | subq2 {sd} ({sb} builds)"),
+            (false, false) => String::new(),
+        }
     };
     eprintln!(
         "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}{}",

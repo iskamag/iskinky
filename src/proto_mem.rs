@@ -27,11 +27,13 @@ use crate::engine::{HD, NKV};
 pub const PROTO_K: usize = 64;
 /// Fixed-point integer scale for exact Abelian `sum_k` / `sum_v` (`i64`, `>10^12`-token range).
 pub const PROTO_VEC_SCALE: f64 = 65_536.0;
+/// Fixed-point integer scale for exact Abelian `sum_k2` (`i64`, `>10^14`-token range for `k^2`).
+pub const PROTO_VEC2_SCALE: f64 = 256.0;
 /// Soft cap on effective consolidated token mass (`1M` training horizon of Inkling-2-Mini)
 /// so `log(n_c)` at `10M-1B` tokens never overpowers `attn_sink_proj`.
 pub const PROTO_MASS_CAP: f64 = 1_048_576.0;
 /// Exact byte size of `ProtoHeadState` (`src/hip_e8.hip::ProtoHeadState`).
-pub const PROTO_HEAD_BYTES: usize = 131_600;
+pub const PROTO_HEAD_BYTES: usize = 197_136;
 /// Exact byte size of `ProtoAtom` (`src/hip_e8.hip::ProtoAtom`).
 pub const PROTO_ATOM_BYTES: usize = 528;
 
@@ -64,6 +66,7 @@ pub struct ProtoHeadState {
     pub pad: u64,
     pub cnt: [u64; PROTO_K],
     pub sum_k: [[i64; HD]; PROTO_K],
+    pub sum_k2: [[i64; HD]; PROTO_K],
     pub sum_v: [[i64; HD]; PROTO_K],
 }
 
@@ -76,6 +79,7 @@ impl Default for ProtoHeadState {
             pad: 0,
             cnt: [0u64; PROTO_K],
             sum_k: [[0i64; HD]; PROTO_K],
+            sum_k2: [[0i64; HD]; PROTO_K],
             sum_v: [[0i64; HD]; PROTO_K],
         }
     }
@@ -177,6 +181,7 @@ impl ProtoHeadState {
             self.cnt[c] = self.cnt[c].wrapping_add(rhs.cnt[c]);
             for d in 0..HD {
                 self.sum_k[c][d] = self.sum_k[c][d].wrapping_add(rhs.sum_k[c][d]);
+                self.sum_k2[c][d] = self.sum_k2[c][d].wrapping_add(rhs.sum_k2[c][d]);
                 self.sum_v[c][d] = self.sum_v[c][d].wrapping_add(rhs.sum_v[c][d]);
             }
         }
@@ -189,6 +194,7 @@ impl ProtoHeadState {
             self.cnt[c] = self.cnt[c].saturating_sub(rhs.cnt[c]);
             for d in 0..HD {
                 self.sum_k[c][d] = self.sum_k[c][d].wrapping_sub(rhs.sum_k[c][d]);
+                self.sum_k2[c][d] = self.sum_k2[c][d].wrapping_sub(rhs.sum_k2[c][d]);
                 self.sum_v[c][d] = self.sum_v[c][d].wrapping_sub(rhs.sum_v[c][d]);
             }
         }
@@ -465,9 +471,13 @@ mod tests {
             a.m_tot += a.cnt[c];
             b.m_tot += b.cnt[c];
             for d in 0..HD {
-                a.sum_k[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 100.0).round() as i64;
+                let ka = lcg(&mut seed) as f64;
+                let kb = lcg(&mut seed) as f64;
+                a.sum_k[c][d] = (ka * PROTO_VEC_SCALE * 100.0).round() as i64;
+                a.sum_k2[c][d] = (ka * ka * PROTO_VEC2_SCALE * 100.0).round() as i64;
                 a.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 100.0).round() as i64;
-                b.sum_k[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 50_000.0).round() as i64;
+                b.sum_k[c][d] = (kb * PROTO_VEC_SCALE * 50_000.0).round() as i64;
+                b.sum_k2[c][d] = (kb * kb * PROTO_VEC2_SCALE * 50_000.0).round() as i64;
                 b.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 50_000.0).round() as i64;
             }
         }
@@ -477,6 +487,7 @@ mod tests {
         assert_eq!(a.m_tot, orig.m_tot);
         assert_eq!(a.cnt, orig.cnt);
         assert_eq!(a.sum_k, orig.sum_k);
+        assert_eq!(a.sum_k2, orig.sum_k2);
         assert_eq!(a.sum_v, orig.sum_v);
     }
 

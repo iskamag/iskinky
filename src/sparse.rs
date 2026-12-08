@@ -40,9 +40,28 @@ pub const PROTO_ATOM_BYTES: usize = crate::proto_mem::PROTO_ATOM_BYTES;
 pub const STEIN_HEAD_BYTES: usize = PROTO_HEAD_BYTES;
 /// Bytes of one `(list_slot, g)` evaluated synthetic parametric token (`SteinTok` in `src/hip_paged.hip`).
 pub const STEIN_TOK_BYTES: usize = 1_552;
-/// Total VRAM bytes for the shared model-wide FP16 `e-means` codebook `[n_full_slots][NKV][PROTO_K][HD]`.
+/// Total VRAM bytes for the shared model-wide FP16 cone-centered `e-means` codebook
+/// `[n_full_slots][NKV][PROTO_K + 1][HD]` (`PROTO_K` unit centroids + 1 cone mean `mu_K`).
 pub fn proto_codebook_bytes(n_full_slots: usize) -> usize {
-    n_full_slots * NKV * crate::proto_mem::PROTO_K * crate::engine::HD * 2
+    n_full_slots * NKV * (crate::proto_mem::PROTO_K + 1) * crate::engine::HD * 2
+}
+/// Number of per-stream GPU 2-hop Gaussian Splat buckets (`SUBQ_K` in `src/hip_e8.hip`).
+pub const SUBQ_K: usize = 256;
+/// Default candidate page threshold activating GPU 2-hop SubQ2 (`2048` pages = `64K` tok; `INK_SUBQ_MIN_PAGES=0` disables).
+pub const SUBQ_DEFAULT_MIN_PAGES: usize = 2048;
+/// Default Hop-1 splat probes per GQA query head (`12/256` -> 100% Rec@16 @ 256K across all 42 retrieval heads).
+pub const SUBQ_DEFAULT_PROBE: usize = 12;
+/// Maximum unindexed trailing decode pages scanned flat alongside the GPU 2-hop CSR index before rebuild (`8192` tok).
+pub const SUBQ_TAIL_SLACK: usize = 256;
+/// Reusable GPU scratch bytes for per-stream `e-means` codebook + cone mean `[n_full_slots][NKV][SUBQ_K + 1][HD]` fp16.
+pub fn subq_cb_bytes(n_full_slots: usize) -> usize {
+    n_full_slots * NKV * (SUBQ_K + 1) * crate::engine::HD * 2
+}
+/// Per-active-stream persistent GPU bytes for `mu_k` + `var_k` + `off` (excluding variable-length CSR `post_ci`).
+pub fn subq_splat_fixed_bytes(n_full_slots: usize) -> usize {
+    let vec_b = n_full_slots * NKV * SUBQ_K * crate::engine::HD * 2;
+    let off_b = n_full_slots * NKV * (SUBQ_K + 1) * 4;
+    vec_b * 2 + off_b
 }
 /// Bit 31 of `sel_off`: marks per-KV-group independent page lists (`SEL + base + g * n_sel`).
 pub const SEL_PER_GROUP_BIT: u32 = 0x8000_0000;

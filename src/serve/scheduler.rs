@@ -1905,6 +1905,8 @@ impl<'a> PagedBatchEngine<'a> {
             reserved_swa_pages: res_swa,
             reserved_full_pages: res_full,
             proto_mem_dispatches: self.eng.proto_mem_dispatches(),
+            subq_dispatches: self.eng.subq_dispatches(),
+            subq_builds: self.eng.subq_builds(),
             ..self.stats
         }
     }

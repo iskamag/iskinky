@@ -512,7 +512,9 @@ pub const KERNELS: &[&str] = &[
     "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
     "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
     "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
-    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b", "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
+    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b",
+    "k_subq_fit_stream", "k_subq_assign_stream", "k_subq_build_csr",
+    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -649,14 +651,36 @@ pub(super) struct E8BatchReq {
     pub cand_c1: u32,
     pub proto_flags: u32,
 }
-/// Zero-sync batched Platonic E8 scorer + per-KV-group RR Top-K + Ballot Carry + T_cut (`k_e8_score_select_b`)
+/// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(super) struct SubQStreamDesc {
+    pub mu_var_ptr: u64,
+    pub off_ptr: u64,
+    pub post_ptr: u64,
+    pub idx_nc: u32,
+    pub post_stride: u32,
+}
+/// GPU-native per-stream SubQ2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+pub(super) struct SubQBuildArgs {
+    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub pad0: u32,
+    pub keys_ptr: u64,
+    pub desc_ptr: u64,
+    pub cb_ptr: u64,
+    pub assign_ptr: u64,
+    pub mu_var_ptr: u64,
+    pub off_ptr: u64,
+    pub post_ptr: u64,
+}
+/// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct E8ScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    ballot_gen: u32, max_streams: u32, pad0: u32, pad1: u32,
+    ballot_gen: u32, max_streams: u32, subq_probe: u32, pad1: u32,
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
+    subq_ptr: u64,
 }
 /// GPU-native 1-pass `e-means` shared codebook initializer (`k_proto_fit_codebook`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -675,7 +699,8 @@ struct ProtoAccumArgs {
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ProtoEvalBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    mod_n_atoms: u32, pad1: u32, pad2: u32, pad3: u32,
+    mod_n_atoms: u32, pad1: u32, pad2: u32,
+    mgf_c: f32,
     reqs_ptr: u64,
     tcut_ptr: u64,
     proto_ptr: u64,
@@ -886,6 +911,17 @@ impl HostHotCache {
     }
 }
 
+/// Lazy per-stream persistent GPU 2-Hop Gaussian Splat index (`12 MiB` @ 256K; 0 B for short streams).
+struct SubQStreamState {
+    mu_var_buf: Buf,      // [n_slots][NKV][2][SUBQ_K][HD] fp16 (8 MiB; also temp fp32 sum scratch during fit)
+    off_buf: Buf,         // [n_slots][NKV][SUBQ_K + 1] u32 (64 KiB)
+    post_buf: Buf,        // [n_slots][NKV][post_stride] u32 (4 MiB @ 256K)
+    post_stride: usize,
+    idx_c0: usize,
+    idx_nc: usize,
+    idx_hash: u64,
+}
+
 struct SparseState {
     cfg: crate::sparse::SparseCfg,
     /// one stream's logical pages: the selector's index space
@@ -928,6 +964,8 @@ struct SparseState {
     proto_mod_atoms: Cell<usize>,
     /// `INK_PROTO_ONLY=1`: pure `k = 0` parametric mode (zero far exact KV page fetches!)
     proto_only: bool,
+    /// Power-Law Log-Damped MGF damping `c` (`INK_PROTO_MGF_C`, default `0.25`; `0.0` = 0th-order Point-Mean)
+    proto_mgf_c: f32,
     /// per-stream exact `(pid, gen)` list currently accumulated into `stein_buf[seq]` (for O(|delta|) forget/add!)
     stein_tracked: RefCell<Vec<Vec<(u32, u64)>>>,
     /// per-stream flag forcing `reset_first = 1` on next `sync_stein_stream`
@@ -944,6 +982,22 @@ struct SparseState {
     disk_pages_prefetched: Cell<u64>,
     /// Telemetry: number of `k_proto_eval_b` parametric memory dispatches
     proto_eval_dispatches: Cell<u64>,
+    /// Minimum candidate pages to activate GPU 2-Hop SubQ2 (`0` disables; env `INK_SUBQ_MIN_PAGES`)
+    subq_min_pages: usize,
+    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 10)
+    subq_probe: u32,
+    /// Lazy per-stream persistent GPU SubQ2 splat CSR indices (0 B for short streams)
+    subq_streams: RefCell<Vec<Option<SubQStreamState>>>,
+    /// Reusable GPU scratch for per-stream `k_subq_fit_stream` (`4.02 MiB`, allocated lazily on first SubQ build)
+    subq_cb_scratch: RefCell<Option<Buf>>,
+    /// Reusable GPU scratch for `k_subq_assign_stream` (`[n_slots][NKV][2*nc] u16`, allocated lazily)
+    subq_assign_scratch: RefCell<Option<Buf>>,
+    /// Pinned host ring of `SubQStreamDesc` aligned with `e8_req_ring` (zero pipelining race!)
+    subq_desc_ring: Buf,
+    /// Telemetry: number of `k_e8_score_select_b` dispatches routed through GPU 2-Hop SubQ2
+    subq_dispatches: Cell<u64>,
+    /// Telemetry: number of per-stream GPU SubQ2 builds (`fit + assign + csr`)
+    subq_builds: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -2830,6 +2884,11 @@ impl Engine {
                     proto_mod_buf: RefCell::new(None),
                     proto_mod_atoms: Cell::new(0),
                     proto_only,
+                    proto_mgf_c: std::env::var("INK_PROTO_MGF_C")
+                        .ok()
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(0.25)
+                        .max(0.0),
                     stein_tracked: RefCell::new((0..n_str).map(|_| Vec::new()).collect()),
                     stein_needs_reset: RefCell::new(vec![true; n_str]),
                     stein_pid_buf: RefCell::new(None),
@@ -2839,6 +2898,21 @@ impl Engine {
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),
                     proto_eval_dispatches: Cell::new(0),
+                    subq_min_pages: std::env::var("INK_SUBQ_MIN_PAGES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(crate::sparse::SUBQ_DEFAULT_MIN_PAGES),
+                    subq_probe: std::env::var("INK_SUBQ_PROBE")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(crate::sparse::SUBQ_DEFAULT_PROBE as u32)
+                        .clamp(1, 16),
+                    subq_streams: RefCell::new((0..n_str).map(|_| None).collect()),
+                    subq_cb_scratch: RefCell::new(None),
+                    subq_assign_scratch: RefCell::new(None),
+                    subq_desc_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<SubQStreamDesc>()),
+                    subq_dispatches: Cell::new(0),
+                    subq_builds: Cell::new(0),
                 });
                 if let Ok(paths) = std::env::var("INK_PROTO_MOUNT") {
                     let mut mods: Vec<crate::proto_mem::ProtoModule> = Vec::new();
