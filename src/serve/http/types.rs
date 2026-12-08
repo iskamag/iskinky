@@ -20,6 +20,7 @@ pub struct ServeHttpCfg {
     pub base_seed: u64,
     pub prefix_sharing: bool,
     pub chunk_reuse: bool,
+    pub stitch_pad: bool,
     pub chunk_swa_replay: usize,
     pub host_cache_mib: usize,
     pub ikv_paths: Vec<String>,

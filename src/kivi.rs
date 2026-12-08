@@ -347,10 +347,24 @@ pub fn pack_half_block(rows: &[[f32; HD]; KV_BLK], is_4b: bool, dst: &mut [u8]) 
     }
 }
 
-/// Unpack a single token row `t` (`0..32`) of a packed KIVI half-block into `[f32; HD]`.
-pub fn unpack_row(src: &[u8], is_4b: bool, t: usize, out: &mut [f32; HD]) {
-    debug_assert!(t < KV_BLK);
+/// Decode a KIVI half-block's 256-byte FP8 header into per-channel `(lo, step)` arrays ONCE so
+/// callers unpacking multiple rows from the same page avoid repeating 256 FP8 decodes per row.
+#[inline]
+pub fn decode_half_header(src: &[u8], is_4b: bool) -> ([f32; HD], [f32; HD]) {
     let inv_lv = if is_4b { 1.0f32 / 15.0f32 } else { 1.0f32 / 7.0f32 };
+    let mut lo = [0.0f32; HD];
+    let mut step = [0.0f32; HD];
+    for d in 0..HD {
+        lo[d] = dec_e3m4(src[d]);
+        step[d] = dec_ufp8(src[HD + d]) * inv_lv;
+    }
+    (lo, step)
+}
+
+/// Unpack a single token row `t` (`0..32`) using pre-decoded `(lo, step)` from `decode_half_header`.
+#[inline]
+pub fn unpack_row_with_header(src: &[u8], is_4b: bool, t: usize, lo: &[f32; HD], step: &[f32; HD], out: &mut [f32; HD]) {
+    debug_assert!(t < KV_BLK);
     if is_4b {
         debug_assert_eq!(src.len(), KIVI4_HALF_BYTES);
         let row_off = KIVI4_Q4_OFF + t * (HD / 2);
@@ -358,10 +372,8 @@ pub fn unpack_row(src: &[u8], is_4b: bool, t: usize, out: &mut [f32; HD]) {
             let byte = src[row_off + d2];
             let d0 = d2 * 2;
             let d1 = d0 + 1;
-            let q0 = (byte & 0x0F) as f32;
-            let q1 = ((byte >> 4) & 0x0F) as f32;
-            out[d0] = dec_e3m4(src[d0]) + q0 * (dec_ufp8(src[HD + d0]) * inv_lv);
-            out[d1] = dec_e3m4(src[d1]) + q1 * (dec_ufp8(src[HD + d1]) * inv_lv);
+            out[d0] = lo[d0] + ((byte & 0x0F) as f32) * step[d0];
+            out[d1] = lo[d1] + (((byte >> 4) & 0x0F) as f32) * step[d1];
         }
     } else {
         debug_assert_eq!(src.len(), KIVI3_HALF_BYTES);
@@ -374,18 +386,25 @@ pub fn unpack_row(src: &[u8], is_4b: bool, t: usize, out: &mut [f32; HD]) {
                 for j in 0..4 {
                     let d = b * 8 + sub * 4 + j;
                     let q = ((lo_byte >> (j * 2)) & 3) | (((hi_byte >> (sub * 4 + j)) & 1) << 2);
-                    out[d] = dec_e3m4(src[d]) + (q as f32) * (dec_ufp8(src[HD + d]) * inv_lv);
+                    out[d] = lo[d] + (q as f32) * step[d];
                 }
             }
         }
     }
 }
 
+/// Unpack a single token row `t` (`0..32`) of a packed KIVI half-block into `[f32; HD]`.
+pub fn unpack_row(src: &[u8], is_4b: bool, t: usize, out: &mut [f32; HD]) {
+    let (lo, step) = decode_half_header(src, is_4b);
+    unpack_row_with_header(src, is_4b, t, &lo, &step, out);
+}
+
 /// Unpack all 32 rows of a packed KIVI half-block into `[[f32; HD]; KV_BLK]`.
 pub fn unpack_half_block(src: &[u8], is_4b: bool) -> [[f32; HD]; KV_BLK] {
+    let (lo, step) = decode_half_header(src, is_4b);
     let mut out = [[0.0f32; HD]; KV_BLK];
     for t in 0..KV_BLK {
-        unpack_row(src, is_4b, t, &mut out[t]);
+        unpack_row_with_header(src, is_4b, t, &lo, &step, &mut out[t]);
     }
     out
 }

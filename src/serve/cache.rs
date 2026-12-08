@@ -1204,9 +1204,6 @@ impl ChunkCache {
             }
             if !blocked && c.len >= MIN_STITCH_LEN {
                 chosen.push(c);
-                if chosen.len() >= 8 {
-                    break;
-                }
             }
         }
         chosen.sort_by_key(|s| s.dst_off);

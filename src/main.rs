@@ -96,12 +96,14 @@ options:
   --think-only      gate `steer` biases to <|content_thinking|> tokens
   --base-q PATH     optional base .qualia cartridge to merge before `steer` biases
   --cpu-offload     dynamic CPU<->GPU decode demotion during long prefills + auto-promotion back to GPU (batch-paged/serve-paged)
-  --ikv PATH        mount an .ikv cartridge (repeatable; 0 GPU VRAM until hit) or inspect with inspect-ikv
+  --ikv PATH        mount an .ikv cartridge or directory of .ikv files (repeatable; 0 GPU VRAM until hit)
   --out PATH        output path for pack-ikv
+  --pack-list FILE  batch pack-ikv manifest (one `src_path<TAB>out_path` per line, single model load)
   --bos-sink N      throwaway BOS sink tokens prepended & stripped by pack-ikv (default 8; 0 = pos-0 exact)
   --no-swa-seam     omit trailing SWA + 3-tap conv seam in pack-ikv (tiny NoPE-only cartridge)
   --chunk-reuse     enable cross-user arbitrary-offset NoPE chunk reuse (default on in serve-paged)
   --no-chunk-reuse  disable cross-user NoPE chunk reuse
+  --stitch-pad      pad gaps before page-sized stitched .ikv spans with pad_token() to 32-tok page boundaries (zero KIVI reloc)
   --prefill-fast    opt-in fast prefill: MoE top-6 + 256-tok SWA outside trailing 512-tok exact tail (~1.18x)
   --host-cache-mib N Host-RAM spill cache budget in MiB for evicted GPU KV pages (default 6144; 0 = off)
   --raw             do not apply the chat template; print special tokens
@@ -125,8 +127,8 @@ struct Opts {
     embd_override: String, scores: bool, probe_spec: String, special: bool,
     min_tokens: usize, min_chars: usize,
     steer_dir: String, steer_execs: String, steer_alpha: f32, steer_think_only: bool, base_q: String,
-    ikv_paths: Vec<String>, out_path: String, bos_sink: usize, no_swa_seam: bool,
-    chunk_reuse: Option<bool>, host_cache_mib: Option<usize>, prefill_fast: bool,
+    ikv_paths: Vec<String>, out_path: String, pack_list: String, bos_sink: usize, no_swa_seam: bool,
+    chunk_reuse: Option<bool>, stitch_pad: bool, host_cache_mib: Option<usize>, prefill_fast: bool,
     swarm_agents: usize, swarm_steps: usize, swarm_inject: String, swarm_aperture: String,
     swarm_k: usize, swarm_gain: usize, wa_path: String, swarm_control: bool,
     swarm_threads: usize, swarm_rho: f64, swarm_vocab: usize, swarm_holdout: usize, swarm_no_bus: bool,
@@ -153,8 +155,8 @@ fn parse() -> (String, Opts) {
                        embd_override: String::new(), scores: false, probe_spec: String::new(), special: false,
                        min_tokens: 33, min_chars: 64,
                        steer_dir: String::new(), steer_execs: String::new(), steer_alpha: 0.06, steer_think_only: false, base_q: String::new(),
-                       ikv_paths: Vec::new(), out_path: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
-                       chunk_reuse: None, host_cache_mib: None, prefill_fast: false,
+                       ikv_paths: Vec::new(), out_path: String::new(), pack_list: String::new(), bos_sink: inkling::ikv::DEFAULT_BOS_SINK, no_swa_seam: false,
+                       chunk_reuse: None, stitch_pad: false, host_cache_mib: None, prefill_fast: false,
                        swarm_agents: 4, swarm_steps: 32, swarm_inject: String::new(), swarm_aperture: "near".into(),
                        swarm_k: 0, swarm_gain: 1, wa_path: String::new(), swarm_control: false,
                        swarm_threads: 0, swarm_rho: 1e-4, swarm_vocab: 0, swarm_holdout: 0, swarm_no_bus: false,
@@ -250,12 +252,14 @@ fn parse() -> (String, Opts) {
             "--think-only" => o.steer_think_only = true,
             "--base-q" => o.base_q = v(),
             "--cpu-offload" => o.cpu_offload = true,
-            "--ikv" => o.ikv_paths.push(v()),
+            "--ikv" => expand_ikv_arg(&v(), &mut o.ikv_paths),
             "--out" => o.out_path = v(),
+            "--pack-list" => o.pack_list = v(),
             "--bos-sink" => o.bos_sink = v().parse().expect("bos-sink"),
             "--no-swa-seam" => o.no_swa_seam = true,
             "--chunk-reuse" => o.chunk_reuse = Some(true),
             "--no-chunk-reuse" => o.chunk_reuse = Some(false),
+            "--stitch-pad" => o.stitch_pad = true,
             "--prefill-fast" => o.prefill_fast = true,
             "--host-cache-mib" => o.host_cache_mib = Some(v().parse().expect("host-cache-mib")),
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -1961,8 +1965,8 @@ fn steer(o: &Opts) {
         scores: false, probe_spec: String::new(), special: o.special,
         min_tokens: o.min_tokens, min_chars: o.min_chars, steer_dir: String::new(),
         steer_execs: String::new(), steer_alpha: o.steer_alpha, steer_think_only: o.steer_think_only,
-        base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(),
-        bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
+        base_q: String::new(), ikv_paths: o.ikv_paths.clone(), out_path: o.out_path.clone(), pack_list: o.pack_list.clone(),
+        bos_sink: o.bos_sink, no_swa_seam: o.no_swa_seam, chunk_reuse: o.chunk_reuse, stitch_pad: o.stitch_pad, host_cache_mib: o.host_cache_mib, prefill_fast: o.prefill_fast,
         swarm_agents: o.swarm_agents, swarm_steps: o.swarm_steps, swarm_inject: o.swarm_inject.clone(),
         swarm_aperture: o.swarm_aperture.clone(), swarm_k: o.swarm_k, swarm_gain: o.swarm_gain,
         wa_path: o.wa_path.clone(), swarm_control: o.swarm_control, swarm_threads: o.swarm_threads,
@@ -2941,6 +2945,7 @@ fn run_batch_paged(o: &Opts) {
     let mut srv = PagedBatchEngine::new(&eng, streams)
         .with_prefix_sharing(prefix_sharing)
         .with_chunk_reuse(chunk_reuse)
+        .with_stitch_pad(o.stitch_pad)
         .with_chunk_swa_replay(o.swa_replay)
         .with_host_cache_mib(host_cache_mib)
         .with_cpu_offload(o.cpu_offload, 256)
@@ -3050,6 +3055,7 @@ fn run_serve_paged_cli(o: &Opts) {
         base_seed: o.seed,
         prefix_sharing: !o.independent,
         chunk_reuse: o.chunk_reuse.unwrap_or(!o.independent),
+        stitch_pad: o.stitch_pad,
         chunk_swa_replay: o.swa_replay,
         host_cache_mib: o.host_cache_mib.unwrap_or(serve::DEFAULT_HOST_CACHE_MIB),
         ikv_paths: o.ikv_paths.clone(),
@@ -3061,9 +3067,35 @@ fn run_serve_paged_cli(o: &Opts) {
     serve::run_serve_paged(&eng, tk, cfg);
 }
 
+fn expand_ikv_arg(path: &str, out: &mut Vec<String>) {
+    let p = std::path::Path::new(path);
+    if !p.is_dir() {
+        out.push(path.to_string());
+        return;
+    }
+    fn walk(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            let mut entries: Vec<_> = rd.filter_map(Result::ok).map(|e| e.path()).collect();
+            entries.sort();
+            for e in entries {
+                if e.is_dir() {
+                    walk(&e, acc);
+                } else if e.extension().and_then(|s| s.to_str()) == Some("ikv") {
+                    acc.push(e);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(p, &mut found);
+    for f in found {
+        out.push(f.to_string_lossy().into_owned());
+    }
+}
+
 fn run_pack_ikv(o: &Opts) {
-    if o.out_path.is_empty() {
-        eprintln!("pack-ikv requires --out PATH");
+    if o.pack_list.is_empty() && o.out_path.is_empty() {
+        eprintln!("pack-ikv requires --out PATH or --pack-list FILE");
         std::process::exit(2);
     }
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
@@ -3076,9 +3108,51 @@ fn run_pack_ikv(o: &Opts) {
     });
     set_loop_cd(&eng, o);
     let tk = Tokenizer::load(&eng.g);
+    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
+    if !o.pack_list.is_empty() {
+        let list = std::fs::read_to_string(&o.pack_list)
+            .unwrap_or_else(|e| { eprintln!("read --pack-list {}: {e}", o.pack_list); std::process::exit(2); });
+        let t_all = std::time::Instant::now();
+        let (mut ok, mut skip, mut tot_tok, mut tot_bytes) = (0usize, 0usize, 0usize, 0u64);
+        for (idx, line) in list.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let Some((src, dst)) = line.split_once('\t') else {
+                eprintln!("--pack-list line {}: expected `src<TAB>dst`", idx + 1);
+                std::process::exit(2);
+            };
+            let text = match std::fs::read_to_string(src) {
+                Ok(s) => s,
+                Err(e) => { eprintln!("[pack-ikv] skip {src}: {e}"); skip += 1; continue; }
+            };
+            let dst_p = std::path::Path::new(dst);
+            if let Some(par) = dst_p.parent() { let _ = std::fs::create_dir_all(par); }
+            let t0 = std::time::Instant::now();
+            match inkling::ikv::pack_ikv(&eng, &tk, &text, src, opts, dst_p) {
+                Ok(hdr) => {
+                    let bytes = std::fs::metadata(dst_p).map(|m| m.len()).unwrap_or(0);
+                    ok += 1;
+                    tot_tok += hdr.n_tokens as usize;
+                    tot_bytes += bytes;
+                    println!(
+                        "[pack-ikv {ok}] {dst} ({:.2} MiB, {} tok, {} pg, bos={}, {:.2?})",
+                        bytes as f64 / 1048576.0, hdr.n_tokens, hdr.n_pages, hdr.bos_stripped, t0.elapsed()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[pack-ikv] skip {src}: {e}");
+                    skip += 1;
+                }
+            }
+        }
+        println!(
+            "[inkling pack-ikv] batch done: {ok} packed, {skip} skipped, {tot_tok} tok, {:.2} MiB in {:.2?}",
+            tot_bytes as f64 / 1048576.0, t_all.elapsed()
+        );
+        return;
+    }
     let t0 = std::time::Instant::now();
     let label = if !o.reference.is_empty() { o.reference.as_str() } else { o.out_path.as_str() };
-    let opts = inkling::ikv::PackOpts { bos_sink: o.bos_sink, include_seam: !o.no_swa_seam, ..Default::default() };
     let hdr = inkling::ikv::pack_ikv(&eng, &tk, &o.prompt, label, opts, std::path::Path::new(&o.out_path))
         .unwrap_or_else(|e| { eprintln!("pack-ikv failed: {e}"); std::process::exit(1); });
     let bytes = std::fs::metadata(&o.out_path).map(|m| m.len()).unwrap_or(0);

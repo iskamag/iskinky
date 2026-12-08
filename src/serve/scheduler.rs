@@ -265,6 +265,7 @@ pub struct PagedBatchEngine<'a> {
     pub(super) tracker: AdmissionTracker,
     pub(super) prefix_sharing: bool,
     pub(super) chunk_reuse: bool,
+    pub(super) stitch_pad: bool,
     pub(super) chunk_swa_replay: usize,
     /// reuse spans whose rows were computed under a different prefix (a peer span or a cartridge).
     /// A reuse policy, not an authorization check: off by default so a prompt does not silently
@@ -340,6 +341,7 @@ impl<'a> PagedBatchEngine<'a> {
             tracker: AdmissionTracker::new(mb, eng.max_ctx, eng.chunk, swa_cap, full_cap).with_swa_window(eng.swa_window()),
             prefix_sharing: true,
             chunk_reuse: false,
+            stitch_pad: false,
             chunk_swa_replay: eng.swa_window(),
             span_inject: std::env::var("INK_SPAN_INJECT").is_ok(),
             cpu_offload: false,
@@ -418,6 +420,14 @@ impl<'a> PagedBatchEngine<'a> {
     /// position-free full-attention pages for chunks > 1024 tokens behind the frontier).
     pub fn with_chunk_reuse(mut self, enabled: bool) -> Self {
         self.chunk_reuse = enabled;
+        self
+    }
+
+    /// Pad gaps before page-sized stitched `.ikv`/NoPE spans with the checkpoint's native
+    /// `pad_token()` up to a 32-token page boundary so every mounted file attaches via zero-reloc
+    /// page-aligned copy/share (zero KIVI unpack/repack, zero 2nd-pass quantization loss).
+    pub fn with_stitch_pad(mut self, enabled: bool) -> Self {
+        self.stitch_pad = enabled;
         self
     }
 
@@ -597,6 +607,52 @@ impl<'a> PagedBatchEngine<'a> {
             super::shift_overrides(&ctx_spans, &mut embd_overrides);
             supplied = ctx_spans.iter().map(|&(_, len)| len).sum();
         }
+        let mut padded_tokens = 0usize;
+        if self.stitch_pad
+            && self.chunk_reuse
+            && req.contexts.is_empty()
+            && embd_overrides.is_empty()
+            && !req.prompt.is_empty()
+        {
+            let spans = self.chunk_cache.match_nope_spans(
+                &req.prompt,
+                0,
+                self.chunk_swa_replay,
+                self.span_inject,
+            );
+            if spans.iter().any(|sp| sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0 && sp.dst_off % KV_BLK != 0) {
+                let pad_tok = self.eng.pad_token();
+                let orig = &req.prompt;
+                let max_allow = self.eng.max_ctx.saturating_sub(req.max_new);
+                let mut padded = Vec::with_capacity(orig.len() + spans.len() * KV_BLK);
+                let mut cursor = 0usize;
+                for sp in &spans {
+                    if sp.dst_off > cursor {
+                        padded.extend_from_slice(&orig[cursor..sp.dst_off]);
+                    }
+                    if sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0 {
+                        let rem = padded.len() % KV_BLK;
+                        if rem != 0 {
+                            let need_pad = KV_BLK - rem;
+                            let tail_left = orig.len().saturating_sub(sp.dst_off);
+                            if padded.len() + need_pad + tail_left <= max_allow {
+                                padded.extend(std::iter::repeat_n(pad_tok, need_pad));
+                                padded_tokens += need_pad;
+                            }
+                        }
+                    }
+                    let end = sp.dst_off + sp.len;
+                    padded.extend_from_slice(&orig[sp.dst_off..end]);
+                    cursor = end;
+                }
+                if cursor < orig.len() {
+                    padded.extend_from_slice(&orig[cursor..]);
+                }
+                if padded_tokens > 0 {
+                    req.prompt = padded;
+                }
+            }
+        }
         req.max_new = self.tracker.clamp_max_new(req.prompt.len(), req.max_new);
         // Max-ctx still sees the whole logical stream; page demand charges only the written gaps.
         if req.prompt.len() + req.max_new > self.eng.max_ctx {
@@ -626,7 +682,7 @@ impl<'a> PagedBatchEngine<'a> {
             publish_output: None,
             mounted_pages: 0,
             prefilled_tokens: 0,
-            padded_tokens: 0,
+            padded_tokens,
         });
         self.stats.admitted += 1;
         Ok(id)

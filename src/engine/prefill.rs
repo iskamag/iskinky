@@ -390,7 +390,7 @@ impl Engine {
         if self.paged_mode && self.sparse_on() && done_pages > 0 {
             self.summarize_full_pages(seq, done_pages, p0);
         }
-        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(129);
+        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let pf_sparse_c1 = if self.paged_mode && self.sparse_on() && t >= pf_sparse_min {
             self.sparse_can_select_prefill(seq, done_pages, total_pages)
         } else {
@@ -1548,6 +1548,8 @@ impl Engine {
         // With `--sparse-topk`, ALL `is_pf_seg` full-attention spans (wide verify, normal chunked
         // prefill, Sarathi unified prefill, KV-native writes, AND packed SWA replay) use GPU Quest
         // (`pf_sparse_subs`) + VRAM hot-cache via dedicated hole-free `pf_sparse_list_slot` slots!
+        // Keep short <=128-tok question suffixes exact (avoid 16-tok `sb1 - 1` query aliasing on
+        // needle identifiers); long chunks (>128 tok) and stitched gaps (`encode_prefill_ex`) run sparse.
         let mut pf_qual: Vec<Option<(Option<usize>, bool)>> = vec![None; segs.len()]; // (cand_end, is_wide_anchor)
         let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(129);
         if self.sparse_on() {

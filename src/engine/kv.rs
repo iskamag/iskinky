@@ -919,11 +919,22 @@ impl Engine {
                                 if first_w.is_none() { first_w = Some(r); }
                             }
                         }
+                        let mut cached_spg: Option<usize> = None;
+                        let mut hdr_lo = [0.0f32; HD];
+                        let mut hdr_step = [0.0f32; HD];
                         for doff in row0..row1 {
                             let sp = src_off + (dpg * crate::paged::KV_BLK + doff - dst_off);
-                            let sblk = host_pages[sp / crate::paged::KV_BLK].as_ref();
+                            let spg = sp / crate::paged::KV_BLK;
+                            let sblk = host_pages[spg].as_ref();
                             let hoff = s * pb + g * hb + half_sub[which];
-                            crate::kivi::unpack_row(&sblk[hoff..hoff + half_len[which]], is_4b, sp % crate::paged::KV_BLK, &mut mat[doff]);
+                            let hslice = &sblk[hoff..hoff + half_len[which]];
+                            if cached_spg != Some(spg) {
+                                let (lo, step) = crate::kivi::decode_half_header(hslice, is_4b);
+                                hdr_lo = lo;
+                                hdr_step = step;
+                                cached_spg = Some(spg);
+                            }
+                            crate::kivi::unpack_row_with_header(hslice, is_4b, sp % crate::paged::KV_BLK, &hdr_lo, &hdr_step, &mut mat[doff]);
                             written[doff] = true;
                             if first_w.is_none() { first_w = Some(doff); }
                         }
@@ -968,7 +979,7 @@ impl Engine {
                 self.write_page_all_slots_raw(kind, dpid, &dst_blk);
             }
         } else {
-            const BATCH: usize = 64;
+            const BATCH: usize = 512;
             let mut batch_buf = vec![0u8; BATCH.min(n_dpg) * stride_bytes];
             let mut off = 0usize;
             while off < n_dpg {
