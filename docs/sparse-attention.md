@@ -1,4 +1,4 @@
-# Sparse Attention: Platonic E8 Lattice + Truncated-Stein U-Net
+# Sparse Attention: Platonic E8 Lattice + Modular GPU `e-means` Parametric Memory (`ProtoMem`)
 
 Design and architecture for training-free, composable, subquadratic-ready paged sparse full-attention
 on `inkling2_loop` (NoPE, 40 SWA slots + 8 full-attention slots across 4 physical layers
@@ -37,10 +37,10 @@ keys decomposes into two complementary components:
 1. **High-resolution skip connection (Dirac needle zoom):** Selects the small top-`K` set of pages
    carrying extreme inner-product spikes (`q·k > T`) per KV group and evaluates exact attention over
    their full quantized `K, V` rows (`fp16` / `kv8` / `kivi64` / `kivi72`).
-2. **Coarse U-Net bottleneck (`O(1)` Truncated-Stein linear attention):** Analytically integrates
-   the remaining unselected bulk (`q·k <= T`) using Stein's Lemma and the right-truncated Gaussian
-   moment generating function (MGF), folding a single synthetic `(l_bg, v_bg)` entry directly into
-   the online FlashAttention softmax accumulator.
+2. **Modular `O(1)` `e-means` Parametric Memory (`ProtoMem`):** Compresses the unselected far bulk
+   into `K = 64` weighted virtual KV prototypes `(μ_k, μ_v, log n_c)` per `(full_slot, kv_group)`
+   evaluated in IEEE-754 FP64 max-shifted online softmax, folding one exact synthetic `(l_bg, v_bg)`
+   entry directly into the FlashAttention softmax accumulator alongside any mounted `.ipm` modules.
 
 This preserves both exact verbatim recall (via the sparse skip) and diffuse/global context fidelity
 (via the `O(1)` linear bottleneck) without modifying model weights or training for far recall.
@@ -121,161 +121,73 @@ the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantiz
 
 ---
 
-## 5. `O(1)` Truncated-Stein U-Net Bottleneck (Parametric Fast-Weight Memory)
+## 5. Modular GPU `e-means` Parametric Memory (`ProtoMem`, `src/proto_mem.rs`)
 
-### 5.1 Mathematical Derivation
-Model the unselected far bulk `U` (`|U| = M` tokens) of a KV head as having empirical mean
-`μ_k, μ_v`, diagonal key variance `v_k = diag(Cov(K, K))`, and key-value cross-covariance
-`Σ_vk = Cov(V, K) ∈ R^{128×128}`.
+### 5.1 Weighted NoPE KV Atoms & Exact Online-Softmax Collapse
+Beyond `d = 1024`, `inkling2_loop` full attention is strictly position-invariant NoPE with a dynamic
+per-query zero-value attention sink `attn_sink_proj`. Any far memory — a raw token, a consolidated
+prototype, a turn, or a mounted codebase cartridge — is the same mathematical object: a set of
+weighted NoPE KV atoms `{(μ_k, μ_v, log n_c)}`.
 
-Because Top-`K` has extracted the extreme upper tail `q·k > T` (where `T` is estimated directly
-from the boundary of the selected top-`K` pages), the unselected bulk satisfies the right-truncated
-normal distribution `X = q·k ~ N(μ_q, σ_q²) | X <= T`, with:
-- `μ_q = q · μ_k`
-- `σ_q² = max(ε, ∑_d q_d² · v_{k,d})`  *(diagonal `Σ_kk` matches full `Σ_kk` while cutting state
-  and compute in half)*
-- `z₀ = (T - μ_q) / σ_q`, `z₁ = (T - μ_q - σ_q²) / σ_q`
-
-By the truncated Gaussian MGF and Stein's Lemma:
+For `K = 64` `e-means` prototypes per `(full_slot, kv_group)` (plus any mounted external `.ipm`
+`ProtoModule` atoms), `k_proto_eval_b` computes the exact IEEE-754 FP64 log-sum-exp:
 ```text
-log Z_bg = μ_q + 0.5 * σ_q² + min(0, log Φ(z₁) - log Φ(z₀)) + log(M)
-shrink   = clamp(1 - φ(z₁) / (σ_q · Φ(z₁)), 0, 1)       // exact Mills-ratio tail shrinkage
-v_bg     = μ_v + shrink · (Σ_vk · q)
+logit_c = min(q · μ_{k,c}, T_cut) + log(n_c * eff_ratio) - sink[h]
+Z_param = ∑_c exp(logit_c),     v_bg = (∑_c exp(logit_c) · μ_{v,c}) / Z_param
+l_bg    = log Z_param
 ```
-where `log Φ(z)` uses the exact `erfc(-z / √2)` branch for `z > -5` and the asymptotic expansion
-`-0.5 z² - log(-z √(2π))` for `z <= -5` so there is never `log(0)` or `0/0` underflow.
+and folds `(l_bg, v_bg)` into every attention kernel via the exact same `SteinTok` hook (exact
+online-softmax identity: zero changes needed to decode, batched decode, sparse prefill, or verify
+attention kernels).
 
-The kernel folds **one single synthetic token** `(l_bg = log Z_bg - sink[h], v_bg)` into the online
-FlashAttention `(m, l, o)` accumulator alongside the exact retrieved `K` pages:
-- **Exact exclusion (zero double-counting):** Before computing `μ_k, v_k, μ_v, Σ_vk`, the `K`
-  selected pages' own sufficient statistics are subtracted (or excluded via `T`), and the Mills
-  shrinkage prevents `Σ_vk · q` from re-hallucinating the already-retrieved Dirac needle.
-- **Degenerate `k = 0` pure linear mode:** With zero pages fetched (`T = +∞`, `shrink = 1`), the
-  same kernel runs as pure `O(1)` training-free linear attention over infinite context.
+Key properties:
+- **Convex-hull numerical stability:** No `128×128` cross-covariance matrix, no `var_k = E[k²] - E[k]²`
+  subtraction, no quadratic `0.5 qᵀΣq` blowup, and no `erfc` / Mills-ratio singularities. `v_bg`
+  is a convex combination of real model `V` averages and cannot extrapolate off-manifold or produce
+  `NaN`/`Inf`.
+- **1M-horizon mass cap (`PROTO_MASS_CAP = 1,048,576`):** Caps effective total consolidated mass
+  `min(M_bg, PROTO_MASS_CAP)` while preserving exact cluster proportions `n_c / M_tot` so `log(n_c)`
+  at `> 1M` tokens never overpowers `attn_sink_proj`.
+- **Pure `k = 0` mode (`INK_PROTO_ONLY=1`):** Sets `top_k = 0` on far candidate pages (`T_cut = +∞`)
+  so the model attends solely to `[sinks | recent | K = 64 ProtoMem]` in strictly `O(1)` memory and
+  compute.
 
-### 5.2 Numerical Stability Contract (Exact Fixed-Point Abelian Group + Barrier-Free WHT-8)
-Raw unnormalized sums over 40K+ tokens exceed FP16's `65,504` ceiling (overflowing to `NaN`),
-and in native channel space static DC/channel outliers push `|sum_vk|` past `50/tok`, causing
-FP32 subtraction cancellation under heavy arbitrary unmapping.
+### 5.2 Shared Frozen Codebook, Exact `i64` Abelian Forgetting & GC
+1. **GPU-native 1-pass `e-means` codebook (`k_proto_fit_codebook`):** Calibrates one shared model-wide
+   FP16 codebook `CB[n_slots][NKV][64][128]` (`1.0 MiB` total VRAM across all streams) using 3
+   streaming micro-batch passes with cosine EMA and dead-centroid outlier revival, then freezes `CB`.
+2. **Exact `i64` Abelian accumulators (`ProtoHeadState`, `131,600 B/head`, `S = 65536`):**
+   - `M_tot: u64`, `cnt[64]: u64`, `sum_k[64][128]: i64`, `sum_v[64][128]: i64` (`>10¹²`-token
+     headroom per cluster).
+   - Because `CB` is frozen, `c*(k_t) = argmin_c ‖k_t - CB[c]‖²` is a pure function of `k_t`:
+     `k_proto_accum_pages(sign = +1)` and `k_proto_accum_pages(sign = -1)` satisfy `(A + B) - B == A`
+     bit-for-bit (`0.00e+00` drift) under arbitrary non-prefix turn-boundary `forget()`.
+   - **GC safety:** `PageFreelist` (`src/paged.rs`) uses a refcounted FIFO freelist with monotonic
+     `gen[pid]`. `stein_tracked[seq]` records the exact `(pid, gen)` set summed into `ProtoHeadState`;
+     unmapped pages whose `gen` is unchanged subtract in `O(|Δ|)`, while any already-recycled `pid`
+     triggers an automatic clean `reset_first = 1` rebuild over surviving pages.
 
-Two zero-cost transformations solve both simultaneously at the exact same `4 B/elem` (`64 KiB`)
-footprint with zero extra workgroup barriers:
-1. **Barrier-free 8-point WHT (`H_8`) on `sum_vk`:** Three in-register warp shuffles (`xor 1, 2, 4`,
-   zero barriers, zero LDS — the exact same butterfly already used for `PageE8Desc`!) shrink peak
-   `|sum_vk|` by `~4.4×` (`~11.8/tok`). Because `H_8` is orthogonal (`H_8² = I`),
-   `Σ_vk = H_8 Σ_{v_rot, k_rot} H_8` is exact across every KV format.
-2. **Exact fixed-point integer accumulators (zero cancellation drift ever!):**
-   - `M: u64` (live sealed token count)
-   - `sum_k[128], sum_k2[128]` (native space, preserving exact per-channel diagonal variance) and
-     `sum_v_rot[128]` (`H_8` space): fixed-point **`i64`**
-     (`scale = 65536`, `3 KiB`/head = `192 KiB` total, `>10¹¹`-token headroom)
-   - `sum_vk[128][128]` (`H_8` space): fixed-point **`i32`** (`scale = 64`, `64 KiB`/head =
-     `4 MiB` total across all 8 full slots × 8 KV heads, `~2.8M`-token headroom)
-   - Because two's-complement integer addition/subtraction satisfies `(A + B) - A == B` bit-for-bit,
-     adding and arbitrarily unmapping 99.9% of non-prefix pages in any order introduces **zero**
-     floating-point cancellation drift (and requires no lazy rebuild!).
-- All MGF, `erfc`, and Mills-ratio scalar math in `k_stein_eval_b` runs in IEEE-754 **FP64**,
-  with variance guards `v_{k,d} = max(0, ...)` and `σ_q² = max(1e-6, ...)`.
-- Normalized read-only snapshots `(M, μ_k, v_k, μ_v, Σ_vk)` for saved `.ikv` cartridges or
-  parametric memory export can safely quantize `Σ_vk` down to per-row INT4 (`512 KiB` total across
-  the entire model), because normalization removes the `O(N)` scale growth.
-
-### 5.3 Arbitrary Non-Prefix Unmapping, Forgetting, SCR & Multi-Agent Composability
-Because `inkling2_loop` is NoPE (no positional decay or non-commutative delta-rule write order),
-the Stein sufficient statistics form a **commutative Abelian sum** over the set of mapped sealed
-pages `S`:
-- **Map / seal page `p`:** `Stein(seq) += PageStats(p)` (`32×128` outer product, `O(d²)`).
-- **Unmap / manually forget arbitrary page `p` (non-prefix, any order, BEFORE GC):**
-  `Stein(seq) -= PageStats(p)` — zero per-page Stein memory stored, zero prefix assumptions.
-- **Multi-agent sharing & `.ikv` concatenation:** Shared prefixes and `.ikv` cartridges keep one
-  read-only `SteinState`; agents track only their unique delta (zero bytes when unique tokens stay
-  within the exact recent window); summarizers combine `[Prefix | Agent_1 | ... | Agent_k]` by
-  summing their `SteinState`s.
-- **Exact fixed-point cancellation:** Because `sum_k, sum_k2, sum_v_rot` use exact `i64` and
-  `sum_vk` uses exact `i32` in barrier-free `WHT-8` space, `(A + B) - A == B` bit-for-bit under
-  arbitrary non-prefix unmapping with zero drift; clean `reset_first = 1` rebuild runs only if a
-  stream is reset or an evicted physical page was already overwritten before subtraction.
-- **Sink-page exclusion:** Always-attended initial sink pages (`0..sink_pages`) are excluded from
-  `SteinHeadState` so extreme BOS outlier keys never inflate background `var_k` or MGF mass.
-- **Short-suffix dense prefill:** Long document prefill chunks (`len > 128`) use 16-token sparse
-  prefill sub-blocks, while short follow-up prompt/question suffixes (`len <= 128`, overridable via
-  `INK_SPARSE_PREFILL_MIN_TOK`) run exact dense prefill so user keywords are never aliased onto a
-  single representative sub-block query.
+### 5.3 Portable `.ipm` Cartridges & Scale-Invariant Consolidation (Zero Hierarchy Depth)
+- **`ProtoModule` (`src/proto_mem.rs`, `.ipm` v1):** Normalizes `ProtoHeadState` into `ProtoAtom`
+  (`528 B` FP16 `mu_k[128]`, `mu_v[128]`, `f64 count`; `~2.06 MiB` total for `K = 64` across all 8
+  full slots × 8 KV heads).
+- **Zero-copy mounting (`Engine::mount_proto_module` / `INK_PROTO_MOUNT`):** Mounts one or more
+  concatenated `.ipm` cartridges directly into GPU memory for reading by `k_proto_eval_b` alongside
+  active working KV (even on fresh short prompts with zero far KV pages), and unmounts in `O(1)` via
+  `Engine::unmount_proto_modules()`.
+- **Scale-invariant consolidation (`ProtoModule::consolidate`):** Because mass-weighted `e-means`
+  over weighted `ProtoAtom`s is closed under composition, arbitrarily many modules consolidate back
+  into a fixed `K = 64` budget with zero hierarchy depth stacking.
 
 ---
 
-## 6. Tier-2 Subquadratic Scaling (`128K → 500M+`): Lightcuts Voronoi-Stein CoW Radix-64 `e-means`
-
-Above `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages = `128K` tokens, where flat `PageE8Desc`
-scans transition from L2-resident to bandwidth-bound), `src/sparse_tree.rs` scales to `O(log₆₄ N)`
-decode and `O(N log₆₄ N)` prefill using a **Lightcuts Copy-on-Write Radix-64 Voronoi-Stein Page Table**:
-
-1. **Authentic Meta FAIR `e-means` router (`arXiv:2611.09501`, Algorithm 1 + Oja revival):**
-   - Tracks mass-weighted EMA sufficient statistics (`N_new = (1-α)N_j + α n_j`,
-     `c_new = c_j + (α n_j / N_new)(s_j/n_j - c_j)`, `N_init = 2⁻¹⁶`), Equations 5–7 scaling laws
-     (`B`, `α₀`, cosine floor `0.1·α₀`), and last-epoch closing unweighted means.
-   - Every 5 updates, tracks Oja principal-axis EMA `U_j = EMA(∑(y·u_j)y)` and removal-cost EMA
-     `R_j = EMA(∑(d₂ - d₁))`, reviving low-cost candidates (`R_j ≤ 0` or `< 0.3·median(R)`) by
-     splitting longest-axis donors at exact 1D Gaussian half-means `c_l ∓ √(2‖U_l‖/(π N_l)) u_l`
-     iff `(2/π)‖U_l‖ > R_j`.
-   - **Prefill = microbatching:** Each prefill chunk of newly sealed pages decodes `(k_bar, k_delta)`
-     directly from GPU `PageE8Desc` (`96 B`) and feeds `router.step_microbatch(&chunk, alpha, locked_mask)`.
-     Passing `locked_mask = table.root_mask()` allows occupied slots to refine gently via EMA while
-     restricting Oja teleportation strictly to unoccupied slots (zero old/new topic collision in the
-     persistent tree).
-   - **`voro4` Oja corner probing:** Uses the sign of `q · u_j` along each cell's Oja principal axis
-     (`q·c_j + s_j |q·u_j|`) to probe only the `2^k` boundary cells on `q`'s side of a Voronoi face
-     without `3^D` neighbor explosion.
-2. **Copy-on-Write OS-style Radix-64 Lightcuts Page Table (`CowSemanticTable`):**
-   - Popcount-packed 64-way nodes (`64³ = 262K` leaves = `8.4M` tok; `64⁴ = 16.7M` leaves = `536M` tok).
-   - Every internal node carries exact fixed-point `i64` Abelian `(count, sum_k, sum_k2, sum_v)`
-     (`S = 65536`, `0.00e+00` drift under non-prefix `remove()`/`forget()`; `1.5 KiB/node` normalized
-     `MuVarOnly` — zero `128×128` matrix needed on closed cold nodes).
-   - **`O(1)` `fork()`, `O(depth)` path-copied `insert()` / zero-tombstone `remove()`, deduplicated
-     zero-copy `union()`, and Cauchy–Schwarz provably-lossless duplicate absorption:** only absorbs
-     a redundant token into a leaf's Voronoi-Stein accumulator when `‖k - μ_leaf‖ ≤ ε` (guaranteeing
-     `|q·(k - μ_leaf)| ≤ ‖q‖·ε` for every possible future query `q`, preventing `O(N)` boilerplate
-     bloat at `10M` without risking sharp retrieval heads).
-   - **Lightcuts frontier (`query_lightcut`):** Descends top `beam_w` Voronoi-Stein MGF subtrees down
-     to exact leaves (`36 B` 1-stage `LeafE8Residual`) while emitting exact FP64 analytical `(l_bg, v_bg)`
-     Voronoi-Stein synthetic tokens for every closed sibling subtree along the cut.
-
-### 6.2 Measured and Rejected: `B = 1` Balanced KD Token Shattering & Residual-Only Eviction
-1. **Why `B = 1` balanced 50/50 KD-tree repacking inside `macro4k` was rejected:**
-   - Although dense attention stayed lossless and diffuse-head cosine improved, live 40K sparse NIH
-     regressed because:
-     1. *Boilerplate super-concentration paradox:* forced equal-size `B = 32` bins concentrated 32
-        copies of moderate-logit boilerplate into pure decoy pages while 50/50 median cuts sliced
-        rare `3..7`-token needles across multiple pages and diluted them with fillers.
-     2. *Cross-layer misalignment:* independent per-`(slot, g)` permutation broke logical page ID
-        alignment for Cross-Layer Ballot Carry.
-2. **Why residual-norm-only interior eviction was rejected:**
-   - Hard-evicting the lowest-80% whitened-residual interior into `C = 64` Voronoi-Stein bulk cells
-     lifted diffuse cosine, but dropped sharp-head top-1 hit rate because many sharp heads attend
-     to tokens sitting inside dense Voronoi cells.
-3. **Why Lightcuts + natural `B ~ 8` Voronoi sub-clusters wins on both:**
-   - Keeping 100% of tokens lossless in the `e-means` Voronoi tree (absorbing only provably-identical
-     `‖k - μ‖ ≤ ε` duplicates) and running Lightcuts (`64` Voronoi-Stein cut + `B ~ 8` micro-clusters)
-     simultaneously shrinks `K_rng` when packed into zero-bloat `B = 32` KIVI pages, eliminates
-     filler dilution on `3..7`-token needles, and lifts both diffuse and sharp head accuracy.
-
----
-
-## 7. Rollout Plan
-
-1. **Phase 1 (Commit 2 — `≤128K` + `O(1)` Stein Bottleneck):**
-   - `PageE8Desc` (`96 B` aligned, `3s(k̄)+2s(δ)`, zero `k_dc`) across all paged KV formats,
-     VRAM + `--kv-host` + `--kv-disk`.
-   - Per-KV-group wave32 Round-Robin Top-K (no 4096-page cap) + race-free Cross-Layer Ballot Carry
-     + 16-token sparse prefill sub-blocks (with exact dense prefill for short `<= 128`-tok suffixes).
-   - `C = 1` Truncated-Stein U-Net bottleneck with exact fixed-point `i64`/`i32` Abelian
-     accumulators in barrier-free `WHT-8` space, BOS sink exclusion, exact `O(|Δ|)` add/unmap/forget
-     sync, and FP64 scalar MGF/Mills evaluation.
-2. **Phase 2 (Commit 3 — `128K → 500M+` Lightcuts Voronoi-Stein CoW Radix-64 `e-means`):**
-   - Authentic Meta FAIR `e-means` (`arXiv:2611.09501`) streaming prefill micro-batch router +
-     `voro4` Oja-axis corner support + Lightcuts `CowSemanticTable` (`count, sum_k, sum_k2, sum_v`
-     exact `i64`, `0.00e+00` drift, Cauchy–Schwarz lossless absorption) wired into `SparseState`
-     above `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages).
-3. **Phase 3 (Future — GPU `B ~ 8` Micro-Cluster Lightcuts Kernel):**
-   - Promote the `B ~ 8` Voronoi micro-cluster + multi-node `MuVarOnly` Voronoi-Stein cut directly
-     onto GPU kernels for full `10M`-token sub-millisecond VRAM/Host-RAM serving.
+## 6. Measured and Rejected Designs (Preserved in Git History)
+- **CPU-backed Tier-2 Radix-64 IVF tree (`src/sparse_tree.rs`, preserved in commit `2f328d5`):**
+  Functional on batched 40K NIH, but downloading E8 descriptors GPU→CPU, clustering per-stream, and
+  stacking fixed hierarchy levels added prefill/decode overhead without solving parametric memory.
+  Replaced by GPU-native `ProtoMem` + on-demand modular `.ikv` / `.ipm` mounting.
+- **`C = 1` global `128×128` Truncated-Stein (`sum_vk` + `var_k` + Mills ratio):** Replaced by
+  `K = 64` 0th-order `ProtoMem`, which eliminates matrix/variance/Mills numerical fragility while
+  improving attention fidelity across both diffuse and sharp heads.
+- **`B = 1` balanced 50/50 KD-tree repacking & hard interior eviction:** Rejected due to boilerplate
+  super-concentration, cross-layer ballot misalignment, and sharp-head needle degradation.

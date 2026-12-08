@@ -512,7 +512,7 @@ pub const KERNELS: &[&str] = &[
     "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
     "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
     "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
-    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b", "k_stein_accum_pages", "k_stein_eval_b",
+    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b", "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -629,7 +629,7 @@ struct E8ScoreArgs {
     qclip_w: u32, pad0: u32, pad1: u32, pad2: u32,
     tau: f32, pad3: u32,
 }
-/// Per-stream request entry in pinned ring for `k_e8_score_select_b` & `k_stein_eval_b` (`E8BatchReq` in `src/hip_e8.hip`)
+/// Per-stream request entry in pinned ring for `k_e8_score_select_b` & `k_proto_eval_b` (`E8BatchReq` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(super) struct E8BatchReq {
     pub q_off: u32,
@@ -647,7 +647,7 @@ pub(super) struct E8BatchReq {
     pub sink_off: u32,
     pub cand_c0: u32,
     pub cand_c1: u32,
-    pub tree_flags: u32,
+    pub proto_flags: u32,
 }
 /// Zero-sync batched Platonic E8 scorer + per-KV-group RR Top-K + Ballot Carry + T_cut (`k_e8_score_select_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -657,25 +657,29 @@ struct E8ScoreSelectBArgs {
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
-    tree_nodes_ptr: u64,
-    tree_entries_ptr: u64,
-    tree_roots_ptr: u64,
 }
-/// Numerically stable fixed-point C=1 Stein additive page accumulator (`k_stein_accum_pages`)
+/// GPU-native 1-pass `e-means` shared codebook initializer (`k_proto_fit_codebook`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct SteinAccumArgs {
+struct ProtoFitArgs {
+    n_slots: u32, n_pages: u32, n_todo: u32, mode: u32,
+    kivi_bits: u32, pad0: u32, pad1: u32, pad2: u32,
+}
+/// Exact fixed-point int64 Abelian `e-means` page accumulator (`k_proto_accum_pages`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoAccumArgs {
     seq: u32, n_slots: u32, n_pages: u32, n_todo: u32,
     mode: u32, kivi_bits: u32, reset_first: u32,
     sign: i32,
 }
-/// O(1) Truncated-Gaussian Stein evaluator (`k_stein_eval_b`)
+/// O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct SteinEvalBArgs {
+struct ProtoEvalBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    pad0: u32, pad1: u32, pad2: u32, pad3: u32,
+    mod_n_atoms: u32, pad1: u32, pad2: u32, pad3: u32,
     reqs_ptr: u64,
     tcut_ptr: u64,
-    stein_ptr: u64,
+    proto_ptr: u64,
+    mod_ptr: u64,
     out_ptr: u64,
 }
 /// Per-stream request handed to `Engine::sparse_select_batch_gpu`
@@ -910,15 +914,25 @@ struct SparseState {
     ballot_gen: Cell<u32>,
     /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
     tcut_buf: Buf,
-    /// optional VRAM `[streams][n_slots][NKV]` fixed-point `SteinHeadState` (`68,624 B` each)
+    /// optional VRAM `[streams][n_slots][NKV]` exact fixed-point `i64` `ProtoHeadState` (`131,600 B` each)
     stein_buf: Option<Buf>,
     /// optional VRAM `[total_list_slots][NKV]` evaluated `SteinTok` (`1,552 B` each)
     stein_tok_buf: Option<Buf>,
+    /// shared model-wide FP16 `e-means` router codebook `[n_slots][NKV][PROTO_K][HD]` (`1.0 MiB` total)
+    proto_cb_buf: Option<Buf>,
+    /// number of pages used to fit `proto_cb_buf` (`0` = unfitted)
+    proto_cb_pages: Cell<usize>,
+    /// lazy GPU buffer holding mounted modular `.ipm` `ProtoAtom`s (`[n_slots][NKV][proto_mod_atoms]`, 0 B if none)
+    proto_mod_buf: RefCell<Option<Buf>>,
+    /// count of mounted `.ipm` atoms per `(slot, g)` (`0` = none mounted)
+    proto_mod_atoms: Cell<usize>,
+    /// `INK_PROTO_ONLY=1`: pure `k = 0` parametric mode (zero far exact KV page fetches!)
+    proto_only: bool,
     /// per-stream exact `(pid, gen)` list currently accumulated into `stein_buf[seq]` (for O(|delta|) forget/add!)
     stein_tracked: RefCell<Vec<Vec<(u32, u64)>>>,
     /// per-stream flag forcing `reset_first = 1` on next `sync_stein_stream`
     stein_needs_reset: RefCell<Vec<bool>>,
-    /// scratch host-visible buffer holding direct physical pids for `k_stein_accum_pages`
+    /// scratch host-visible buffer holding direct physical pids for `k_proto_fit_codebook` / `k_proto_accum_pages`
     stein_pid_buf: RefCell<Option<Buf>>,
     /// last summarized `PageFreelist::gen(pid)` for each physical full-attention pid (pid-keyed mode)
     pid_gen: RefCell<Vec<u64>>,
@@ -928,14 +942,8 @@ struct SparseState {
     disk_pages_read: Cell<u64>,
     disk_pages_skipped: Cell<u64>,
     disk_pages_prefetched: Cell<u64>,
-    /// Tier-2 `e-means` + CoW Radix-64 Lightcuts Voronoi-Stein page table (`> INK_SPARSE_TREE_MIN_PAGES`, default 4096)
-    tree_pool: Option<RefCell<crate::sparse_tree::SparseTreePool>>,
-    /// Lazily allocated GPU-resident flat Tier-2 Radix-64 buffers (0 B VRAM below `INK_SPARSE_TREE_MIN_PAGES`)
-    tree_nodes_buf: RefCell<Option<Buf>>,
-    tree_entries_buf: RefCell<Option<Buf>>,
-    tree_roots_buf: RefCell<Option<Buf>>,
-    /// Telemetry: number of `sparse_select_batch_gpu` dispatches routed through GPU Tier-2 tree traversal
-    tree_gpu_dispatches: Cell<u64>,
+    /// Telemetry: number of `k_proto_eval_b` parametric memory dispatches
+    proto_eval_dispatches: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -2153,7 +2161,8 @@ impl Engine {
         let sparse_fixed_vram = if sparse.enabled() {
             let n_str = streams.max(1);
             let stein_b = if want_stein {
-                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::STEIN_HEAD_BYTES
+                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::PROTO_HEAD_BYTES
+                    + crate::sparse::proto_codebook_bytes(crate::paged::FULL_SLOTS)
                     + page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES
             } else { 0 };
             let ballot_b = if want_ballot {
@@ -2731,11 +2740,13 @@ impl Engine {
                 } else { None };
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
                 unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
-                let (stein_buf, stein_tok_buf) = if want_stein {
-                    let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::STEIN_HEAD_BYTES);
+                let (stein_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
+                    let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
                     let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
-                    (Some(sb), Some(stb))
-                } else { (None, None) };
+                    let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
+                    (Some(sb), Some(stb), Some(cb))
+                } else { (None, None, None) };
+                let proto_only = env_flag("INK_PROTO_ONLY");
                 let hot_cache = if kv_host && key_by_pid && hot_cap_pages > 0 {
                     let cap = hot_cap_pages.min(n_pages).min(65534);
                     let hot_buf = eng.gpu.buffer(n_full * cap * full_pb);
@@ -2800,6 +2811,11 @@ impl Engine {
                     tcut_buf,
                     stein_buf,
                     stein_tok_buf,
+                    proto_cb_buf,
+                    proto_cb_pages: Cell::new(0),
+                    proto_mod_buf: RefCell::new(None),
+                    proto_mod_atoms: Cell::new(0),
+                    proto_only,
                     stein_tracked: RefCell::new((0..n_str).map(|_| Vec::new()).collect()),
                     stein_needs_reset: RefCell::new(vec![true; n_str]),
                     stein_pid_buf: RefCell::new(None),
@@ -2808,12 +2824,21 @@ impl Engine {
                     disk_pages_read: Cell::new(0),
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),
-                    tree_pool: crate::sparse_tree::SparseTreePool::from_env(n_str, n_full).map(RefCell::new),
-                    tree_nodes_buf: RefCell::new(None),
-                    tree_entries_buf: RefCell::new(None),
-                    tree_roots_buf: RefCell::new(None),
-                    tree_gpu_dispatches: Cell::new(0),
+                    proto_eval_dispatches: Cell::new(0),
                 });
+                if let Ok(paths) = std::env::var("INK_PROTO_MOUNT") {
+                    let mut mods: Vec<crate::proto_mem::ProtoModule> = Vec::new();
+                    for raw_p in paths.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let m = crate::proto_mem::ProtoModule::load(std::path::Path::new(raw_p))
+                            .unwrap_or_else(|e| panic!("failed to load INK_PROTO_MOUNT {raw_p}: {e}"));
+                        mods.push(m);
+                    }
+                    if !mods.is_empty() {
+                        let refs: Vec<&crate::proto_mem::ProtoModule> = mods.iter().collect();
+                        let combined = if refs.len() == 1 { mods.remove(0) } else { crate::proto_mem::ProtoModule::concat(&refs) };
+                        eng.mount_proto_module(&combined);
+                    }
+                }
             }
         }
         eng.warm();

@@ -1848,7 +1848,7 @@ impl<'a> PagedBatchEngine<'a> {
             total_full_pages: tot_full,
             reserved_swa_pages: res_swa,
             reserved_full_pages: res_full,
-            sparse_tree_gpu_dispatches: self.eng.sparse_tree_gpu_dispatches(),
+            proto_mem_dispatches: self.eng.proto_mem_dispatches(),
             ..self.stats
         }
     }

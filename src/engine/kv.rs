@@ -2002,155 +2002,164 @@ impl Engine {
         (p as u32, (p >> 32) as u32, self.list_stride() as u32)
     }
 
-    /// Mark stream `seq`'s Truncated-Stein accumulator and Tier-2 semantic tree as needing reset.
+    /// Mark stream `seq`'s `e-means` parametric memory accumulator as needing reset.
     fn stein_reset_stream(&self, seq: usize) {
         if let Some(st) = self.sparse.borrow().as_ref() {
             let mut tr = st.stein_tracked.borrow_mut();
             if seq < tr.len() { tr[seq].clear(); }
             let mut nr = st.stein_needs_reset.borrow_mut();
             if seq < nr.len() { nr[seq] = true; }
-            if let Some(tp) = st.tree_pool.as_ref() {
-                tp.borrow_mut().on_reset(seq);
-                if st.tree_roots_buf.borrow().is_some() {
-                    self.upload_sparse_tree_gpu(st);
-                }
-            }
         }
     }
 
-    /// Mark all streams' Truncated-Stein accumulators and Tier-2 semantic trees as needing reset.
+    /// Mark all streams' `e-means` parametric memory accumulators as needing reset.
     fn stein_reset_all(&self) {
         if let Some(st) = self.sparse.borrow().as_ref() {
             for v in st.stein_tracked.borrow_mut().iter_mut() { v.clear(); }
             st.stein_needs_reset.borrow_mut().fill(true);
-            if let Some(tp) = st.tree_pool.as_ref() {
-                {
-                    let mut pool = tp.borrow_mut();
-                    for s in 0..st.streams { pool.on_reset(s); }
-                }
-                if st.tree_roots_buf.borrow().is_some() {
-                    self.upload_sparse_tree_gpu(st);
-                }
-            }
         }
     }
 
-    /// Upload flattened GPU-resident Tier-2 Radix-64 buffers whenever `SparseTreePool` mutated.
-    /// Zero allocations and zero PCIe transfers while below `INK_SPARSE_TREE_MIN_PAGES` or between seals!
-    fn upload_sparse_tree_gpu(&self, st: &SparseState) {
-        let Some(tp_cell) = st.tree_pool.as_ref() else { return };
-        let Some(flat) = tp_cell.borrow_mut().take_gpu_flat_if_dirty() else { return };
-        let upload = |slot: &RefCell<Option<Buf>>, bytes: &[u8]| {
-            let need = bytes.len().max(64);
-            let mut b = slot.borrow_mut();
-            if b.as_ref().map_or(true, |buf| buf.length() < need) {
-                if b.is_some() { self.gpu.sync(); }
-                *b = Some(self.gpu.buffer_host(need.next_power_of_two()));
-            }
-            if !bytes.is_empty() {
-                b.as_ref().unwrap().write_range(0, bytes);
-            }
-        };
-        let nodes_b = unsafe {
-            std::slice::from_raw_parts(
-                flat.nodes.as_ptr() as *const u8,
-                flat.nodes.len() * std::mem::size_of::<crate::sparse_tree::GpuTreeNode>(),
-            )
-        };
-        let entries_b = unsafe {
-            std::slice::from_raw_parts(
-                flat.entries.as_ptr() as *const u8,
-                flat.entries.len() * std::mem::size_of::<crate::sparse_tree::GpuTreeEntry>(),
-            )
-        };
-        let roots_b = unsafe {
-            std::slice::from_raw_parts(flat.roots.as_ptr() as *const u8, flat.roots.len() * 4)
-        };
-        upload(&st.tree_nodes_buf, nodes_b);
-        upload(&st.tree_entries_buf, entries_b);
-        upload(&st.tree_roots_buf, roots_b);
-    }
-
-    /// Synchronize stream `seq`'s Tier-2 `e-means` CoW Radix-64 semantic page table when active pages
-    /// reach `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages = `128K` tokens; zero-cost no-op below threshold).
-    /// Reads ONLY newly sealed pages' E8 descriptors (`6 KiB/page`, O(new_pages)) and uploads dirty GPU flat tables.
-    fn sync_sparse_tree_stream(&self, seq: usize, upto_pages: usize) {
-        let (min_pages, key_by_pid, sink_pages, max_pages, n_slots) = {
+    /// Calibrate the shared model-wide FP16 `e-means` router codebook `proto_cb_buf` (`1 MiB`)
+    /// ONCE on GPU (`< 1 ms`), then freeze it so every add and turn-boundary `forget()` is
+    /// 100% deterministic and bit-exact (`0.00e+00` drift). If initially calibrated on a tiny
+    /// warmup (`< 16` pages) and all streams are currently empty, upgrades cleanly on the first
+    /// larger context.
+    fn ensure_proto_codebook(&self, pids: &[u32]) {
+        if pids.is_empty() { return; }
+        let need_fit = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
-            let Some(tp) = st.tree_pool.as_ref() else { return };
-            let mp = tp.borrow().min_pages;
-            if upto_pages < mp { return; }
-            (mp, st.key_by_pid, st.cfg.sink_pages, st.max_pages, st.n_slots)
-        };
-        let end = upto_pages.min(max_pages);
-        let (p0, mapped) = {
-            let pg = self.paged.borrow();
-            let Some(p) = pg.as_ref() else { return };
-            let entries = &p.seqs[seq].full.entries;
-            let lim = end.min(entries.len());
-            let p0 = sink_pages.min(lim);
-            let m: Vec<(u32, u32, u64)> = (p0..lim)
-                .filter_map(|lp| {
-                    if key_by_pid {
-                        let pid = entries[lp];
-                        (pid != crate::paged::INVALID).then(|| (lp as u32, pid, p.full.pages.gen(pid)))
-                    } else {
-                        Some((lp as u32, lp as u32, 1u64))
-                    }
-                })
-                .collect();
-            (p0, m)
-        };
-        if mapped.len() < min_pages { return; }
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().unwrap();
-        let page_stride = n_slots * NKV * crate::sparse::E8_DESC_BYTES;
-        let desc_len = st.desc_buf.length();
-        let mut new_descs: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
-        if let Some(tp_cell) = st.tree_pool.as_ref() {
-            {
-                let tp = tp_cell.borrow();
-                for &(lp, pid, gen) in &mapped {
-                    if tp.has_page(seq, lp, pid, gen) || new_descs.contains_key(&pid) { continue; }
-                    let off = pid as usize * page_stride;
-                    if off + page_stride <= desc_len {
-                        new_descs.insert(pid, st.desc_buf.read_range::<u8>(off, page_stride));
-                    }
-                }
+            if st.proto_cb_buf.is_none() { return; }
+            let prev = st.proto_cb_pages.get();
+            if prev == 0 {
+                true
+            } else if prev < 16 && pids.len() > prev {
+                st.stein_tracked.borrow().iter().all(|v| v.is_empty())
+            } else {
+                false
             }
-            let has_holes = mapped.len() != end.saturating_sub(p0);
-            let mut tp = tp_cell.borrow_mut();
-            tp.sync_stream_e8_incremental(seq, &mapped, &new_descs);
-            tp.set_stream_span(seq, p0, end, has_holes);
+        };
+        if !need_fit { return; }
+        let (mode, kivi_bits) = self.e8_kv_mode();
+        let need_bytes = (pids.len() * 4).max(64);
+        {
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let mut lbuf = st.stein_pid_buf.borrow_mut();
+            if lbuf.as_ref().map_or(true, |b| b.length() < need_bytes) {
+                *lbuf = Some(self.gpu.buffer_host(need_bytes.next_power_of_two()));
+            }
+            lbuf.as_ref().unwrap().write_range(0, pids);
         }
-        self.upload_sparse_tree_gpu(st);
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("proto codebook fit without paged pool");
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let lbuf = st.stein_pid_buf.borrow();
+            e.buf(&p.full.buf, 0, 3);
+            e.buf(lbuf.as_ref().unwrap(), 0, 8);
+            e.buf(st.proto_cb_buf.as_ref().unwrap(), 0, 9);
+            let a = ProtoFitArgs {
+                n_slots: st.n_slots as u32,
+                n_pages: p.full.n_pages as u32,
+                n_todo: pids.len() as u32,
+                mode,
+                kivi_bits,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            e.pso(&self.gpu.pso("k_proto_fit_codebook"));
+            e.bytes(&a, 5);
+            e.dispatch((st.n_slots, NKV, 1), 128);
+            st.proto_cb_pages.set(pids.len());
+        }
+        e.unbind(3);
+        e.unbind(8);
+        e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
     }
 
-    /// Tier-2 `CowSemanticTable` telemetry `(tracked_pages, has_tombstones)` for stream `seq`.
-    pub fn sparse_tree_stats(&self, seq: usize) -> (u64, bool) {
-        self.sparse
-            .borrow()
-            .as_ref()
-            .and_then(|st| st.tree_pool.as_ref())
-            .map_or((0, false), |tp| tp.borrow().stream_stats(seq))
+    /// Export stream `seq`'s live exact-Abelian `ProtoHeadState` into a portable `~2 MiB` FP16
+    /// `.ipm` `ProtoModule` cartridge that can be saved, concatenated, consolidated, or mounted.
+    pub fn export_proto_module(&self, seq: usize) -> Option<crate::proto_mem::ProtoModule> {
+        self.gpu.sync();
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref()?;
+        let sb = st.stein_buf.as_ref()?;
+        if seq >= st.streams { return None; }
+        let n_heads = st.n_slots * NKV;
+        let head_bytes = crate::proto_mem::PROTO_HEAD_BYTES;
+        let off = seq * n_heads * head_bytes;
+        let raw = sb.read_range::<u8>(off, n_heads * head_bytes);
+        let states = unsafe {
+            std::slice::from_raw_parts(raw.as_ptr() as *const crate::proto_mem::ProtoHeadState, n_heads)
+        };
+        Some(crate::proto_mem::ProtoModule::from_head_states(st.n_slots, NKV, states))
     }
 
-    /// Telemetry: number of `k_e8_score_select_b` batches that ran GPU-resident Tier-2 Radix-64 traversal.
-    pub fn sparse_tree_gpu_dispatches(&self) -> u64 {
-        self.sparse.borrow().as_ref().map_or(0, |st| st.tree_gpu_dispatches.get())
+    /// Mount a portable `.ipm` `ProtoModule` cartridge onto GPU for zero-copy reading alongside
+    /// live stream memory in `k_proto_eval_b` (works even on fresh prompts with 0 far KV pages!).
+    pub fn mount_proto_module(&self, module: &crate::proto_mem::ProtoModule) {
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return };
+        assert_eq!(module.n_slots, st.n_slots, "ProtoModule n_slots mismatch");
+        assert_eq!(module.n_kv, NKV, "ProtoModule n_kv mismatch");
+        let bytes = module.atoms_as_bytes();
+        let need = bytes.len().max(64);
+        let mut mb = st.proto_mod_buf.borrow_mut();
+        if mb.as_ref().map_or(true, |b| b.length() < need) {
+            if mb.is_some() { self.gpu.sync(); }
+            *mb = Some(self.gpu.buffer_host(need.next_power_of_two()));
+        }
+        if !bytes.is_empty() {
+            mb.as_ref().unwrap().write_range(0, bytes);
+        }
+        st.proto_mod_atoms.set(module.n_atoms);
     }
 
-    /// Dispatch `k_stein_accum_pages` for stream `seq` over direct physical page IDs `pids`
-    /// (`sign = +1` add, `-1` exact fixed-point integer cancel, `reset_first = true` zero before add).
+    /// Unmount any mounted `.ipm` parametric memory cartridges in `O(1)`.
+    pub fn unmount_proto_modules(&self) {
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.proto_mod_atoms.set(0);
+        }
+    }
+
+    /// Parametric memory telemetry `(tracked_pages, mounted_atoms, codebook_ready)` for stream `seq`.
+    pub fn proto_mem_stats(&self, seq: usize) -> (u64, usize, bool) {
+        self.sparse.borrow().as_ref().map_or((0, 0, false), |st| {
+            let tr = st.stein_tracked.borrow();
+            let tracked = tr.get(seq).map_or(0, |v| v.len() as u64);
+            (tracked, st.proto_mod_atoms.get(), st.proto_cb_pages.get() > 0)
+        })
+    }
+
+    /// Telemetry: number of `k_proto_eval_b` GPU parametric memory dispatches.
+    pub fn proto_mem_dispatches(&self) -> u64 {
+        self.sparse.borrow().as_ref().map_or(0, |st| st.proto_eval_dispatches.get())
+    }
+
+    /// Dispatch `k_proto_accum_pages` for stream `seq` over direct physical page IDs `pids`
+    /// (`sign = +1` add, `-1` exact fixed-point `i64` cancel, `reset_first = true` zero before add).
     fn run_stein_accum(&self, seq: usize, pids: &[u32], sign: i32, reset_first: bool) {
         if pids.is_empty() && !reset_first { return; }
+        if sign >= 0 && !pids.is_empty() {
+            self.ensure_proto_codebook(pids);
+        }
         let (mode, kivi_bits) = self.e8_kv_mode();
         let need_bytes = (pids.len() * 4).max(64);
         {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
-            if st.stein_buf.is_none() || seq >= st.streams { return; }
+            if st.stein_buf.is_none() || st.proto_cb_buf.is_none() || seq >= st.streams { return; }
+            if !pids.is_empty() && st.proto_cb_pages.get() == 0 { return; }
             let mut lbuf = st.stein_pid_buf.borrow_mut();
             if lbuf.as_ref().map_or(true, |b| b.length() < need_bytes) {
                 *lbuf = Some(self.gpu.buffer_host(need_bytes.next_power_of_two()));
@@ -2164,14 +2173,15 @@ impl Engine {
         self.bind(&e);
         {
             let pg = self.paged.borrow();
-            let p = pg.as_ref().expect("stein accum without paged pool");
+            let p = pg.as_ref().expect("proto accum without paged pool");
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
             let lbuf = st.stein_pid_buf.borrow();
             e.buf(&p.full.buf, 0, 3);
+            e.buf(st.proto_cb_buf.as_ref().unwrap(), 0, 6);
             e.buf(lbuf.as_ref().unwrap(), 0, 8);
             e.buf(st.stein_buf.as_ref().unwrap(), 0, 9);
-            let a = SteinAccumArgs {
+            let a = ProtoAccumArgs {
                 seq: seq as u32,
                 n_slots: st.n_slots as u32,
                 n_pages: p.full.n_pages as u32,
@@ -2181,11 +2191,12 @@ impl Engine {
                 reset_first: reset_first as u32,
                 sign,
             };
-            e.pso(&self.gpu.pso("k_stein_accum_pages"));
+            e.pso(&self.gpu.pso("k_proto_accum_pages"));
             e.bytes(&a, 5);
             e.dispatch((st.n_slots, NKV, 1), 128);
         }
         e.unbind(3);
+        e.unbind(6);
         e.unbind(8);
         e.unbind(9);
         e.end();
@@ -2307,7 +2318,6 @@ impl Engine {
             if let Some(st) = self.sparse.borrow().as_ref() {
                 st.summarized_to[seq].set(end);
             }
-            self.sync_sparse_tree_stream(seq, end);
             return;
         }
         let (page0, n_todo, pt_wrap, new_pids, needs_reset) = {
@@ -2377,7 +2387,6 @@ impl Engine {
         if let Some(st) = self.sparse.borrow().as_ref() {
             st.summarized_to[seq].set(page0 + n_todo);
         }
-        self.sync_sparse_tree_stream(seq, page0 + n_todo);
     }
 
     /// Summarize a direct list of complete physical full-attention pids `(pid, gen)` into `DESC[pid]`.
@@ -2446,11 +2455,18 @@ impl Engine {
     }
 
     /// True if stream `seq` has summarized E8 descriptors ready for sparse selection at `total_pages`
-    /// and pruning actually drops at least one mapped candidate page (composes cleanly with `forget`).
+    /// and pruning drops at least one mapped candidate page (or a mounted `.ipm` module / `INK_PROTO_ONLY`
+    /// is active so `k_proto_eval_b` folds parametric memory into attention).
     pub(super) fn sparse_can_select(&self, seq: usize, total_pages: usize) -> bool {
         self.sparse.borrow().as_ref().is_some_and(|st| {
-            if seq >= st.summarized_to.len() { return false; }
-            let Some((c0, c1)) = st.cfg.candidate_range(total_pages) else { return false };
+            if seq >= st.summarized_to.len() || total_pages == 0 { return false; }
+            if st.proto_mod_atoms.get() > 0 && st.stein_tok_buf.is_some() {
+                return true;
+            }
+            let eff_k = if st.proto_only { 0 } else { st.cfg.top_k };
+            let c0 = st.cfg.sink_pages;
+            let c1 = total_pages.saturating_sub(st.cfg.recent_pages);
+            if c1 <= c0 + eff_k { return false; }
             if st.summarized_to[seq].get() < c1 { return false; }
             if st.key_by_pid {
                 let pg = self.paged.borrow();
@@ -2459,7 +2475,7 @@ impl Engine {
                 let mapped_cands = (c0..c1.min(entries.len()))
                     .filter(|&page| entries[page] != crate::paged::INVALID)
                     .count();
-                mapped_cands > st.cfg.top_k
+                mapped_cands > eff_k
             } else {
                 true
             }
@@ -2508,6 +2524,7 @@ impl Engine {
         let Some(st) = sref.as_ref() else { return total_pages; };
         let c0 = st.cfg.sink_pages;
         let c1 = cand_end;
+        let eff_k = if st.proto_only { 0 } else { st.cfg.top_k };
         let pg = self.paged.borrow();
         let Some(p) = pg.as_ref() else { return total_pages; };
         let entries = &p.seqs[seq].full.entries;
@@ -2516,28 +2533,32 @@ impl Engine {
         let n_sinks = (0..c0.min(lim)).filter(|&pg| is_m(pg)).count();
         let n_cand = (c0..c1.min(lim)).filter(|&pg| is_m(pg)).count();
         let n_recent = (c1..lim).filter(|&pg| is_m(pg)).count();
-        n_sinks + st.cfg.top_k.min(n_cand) + n_recent
+        n_sinks + eff_k.min(n_cand) + n_recent
     }
 
     /// Exact number of logical pages that `sparse_select_batch_gpu` will emit for `(seq, total_pages)`.
     pub(super) fn sparse_selected_count(&self, seq: usize, total_pages: usize) -> usize {
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_selected_count without SparseState");
-        let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
+        let eff_k = if st.proto_only { 0 } else { st.cfg.top_k };
+        let c0 = st.cfg.sink_pages.min(total_pages);
+        let c1 = total_pages.saturating_sub(st.cfg.recent_pages).max(c0);
         if !st.key_by_pid {
-            let n_sinks = c0.min(total_pages);
-            let n_cand = c1.min(total_pages).saturating_sub(n_sinks);
-            let n_recent = total_pages.saturating_sub(c1.min(total_pages));
-            return n_sinks + st.cfg.top_k.min(n_cand) + n_recent;
+            let n_sinks = c0;
+            let n_cand = c1.saturating_sub(c0);
+            let n_recent = total_pages.saturating_sub(c1);
+            return n_sinks + eff_k.min(n_cand) + n_recent;
         }
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("sparse_selected_count without paged pool");
         let entries = &p.seqs[seq].full.entries;
         let lim = total_pages.min(entries.len());
-        let n_sinks = (0..c0.min(lim)).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
-        let n_cand = (c0..c1.min(lim)).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
-        let n_recent = (c1..lim).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
-        n_sinks + st.cfg.top_k.min(n_cand) + n_recent
+        let c0l = c0.min(lim);
+        let c1l = c1.min(lim);
+        let n_sinks = (0..c0l).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        let n_cand = (c0l..c1l).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        let n_recent = (c1l..lim).filter(|&pg| entries[pg] != crate::paged::INVALID).count();
+        n_sinks + eff_k.min(n_cand) + n_recent
     }
 
     /// Collect dense, hole-free `(sinks, cands, recent)` mapped logical pages and parallel
@@ -2609,37 +2630,23 @@ impl Engine {
         let ballot_gen = st.ballot_gen.get().max(1);
 
         let mut batch_reqs: Vec<E8BatchReq> = Vec::with_capacity(reqs.len());
-        let mut any_stein = false;
-        let mut any_tree = false;
-        let tree_gpu_ready = st.tree_nodes_buf.borrow().is_some()
-            && st.tree_entries_buf.borrow().is_some()
-            && st.tree_roots_buf.borrow().is_some();
+        let mut any_proto = false;
+        let eff_top_k = if st.proto_only { 0 } else { st.cfg.top_k };
+        let proto_flags = if st.proto_only { 2u32 } else { 0u32 };
         for req in reqs {
-            let (c0, c1) = match req.cand_end {
-                Some(ce) => (st.cfg.sink_pages, ce),
-                None => st.cfg.candidate_range(req.total_pages).expect("candidate_range"),
+            let entries = &p.seqs[req.seq].full.entries;
+            let lim = req.total_pages.min(entries.len());
+            let (c0, c1_lim) = match req.cand_end {
+                Some(ce) => (st.cfg.sink_pages.min(lim), ce.min(lim)),
+                None => {
+                    let s0 = st.cfg.sink_pages.min(lim);
+                    let e1 = lim.saturating_sub(st.cfg.recent_pages).max(s0);
+                    (s0, e1)
+                }
             };
             let slice_off = ((req.parity & 1) * st.streams + req.seq) * st.max_pages;
             let keys_dst = unsafe { std::slice::from_raw_parts_mut(keys_base.add(slice_off), st.max_pages) };
             let map_dst = unsafe { std::slice::from_raw_parts_mut(mapped_base.add(slice_off), st.max_pages) };
-            let entries = &p.seqs[req.seq].full.entries;
-            let lim = req.total_pages.min(entries.len());
-            let c1_lim = c1.min(lim);
-
-            // Activate GPU-resident Tier-2 O(log_64 N) Radix-64 Voronoi-Stein traversal whenever the stream's
-            // tree is populated and candidate range meets `INK_SPARSE_TREE_MIN_PAGES` (O(1) host work/step!).
-            let (use_tree, tree_contig) = if tree_gpu_ready {
-                if let Some(tp_cell) = st.tree_pool.as_ref() {
-                    let tp = tp_cell.borrow();
-                    let ok = c1_lim.saturating_sub(c0) >= tp.min_pages && tp.is_populated(req.seq, slot_i);
-                    let cg = ok && tp.range_is_contiguous(req.seq, c0, c1_lim);
-                    (ok, cg)
-                } else {
-                    (false, false)
-                }
-            } else {
-                (false, false)
-            };
 
             let mut n_sinks = 0usize;
             let mut n_cand = 0usize;
@@ -2647,97 +2654,50 @@ impl Engine {
             let mut n_recent = 0usize;
             let mut identity = true;
 
-            if use_tree {
-                any_tree = true;
-                for page in 0..c0.min(lim) {
-                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_sinks += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                if tree_contig {
-                    n_cand = c1_lim.saturating_sub(c0);
+            for page in 0..c0 {
+                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                    n_mapped += 1;
+                    n_sinks += 1;
                 } else {
                     identity = false;
-                    for page in c0..c1_lim {
-                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                            n_cand += 1;
-                        }
-                    }
                 }
-                for page in c1_lim..lim {
-                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_recent += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                n_mapped = n_sinks + n_cand + n_recent;
-                if !identity {
-                    // Tree mode only needs sinks + recent in `MAPPED[0..n_sinks + n_recent]` (O(1), ~5 u32s!).
-                    let mut wi = 0usize;
-                    for page in 0..c0.min(lim) {
-                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                            let pg_u = page as u32;
-                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
-                            wi += 1;
-                        }
-                    }
-                    for page in c1_lim..lim {
-                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                            let pg_u = page as u32;
-                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
-                            wi += 1;
-                        }
-                    }
-                }
-            } else {
-                for page in 0..c0.min(lim) {
-                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_mapped += 1;
-                        n_sinks += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                for page in c0..c1_lim {
-                    let key = if st.key_by_pid {
-                        let pid = entries[page];
-                        if pid == crate::paged::INVALID { identity = false; continue; }
-                        pid
-                    } else {
-                        page as u32
-                    };
-                    if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
-                    n_cand += 1;
+            }
+            for page in c0..c1_lim {
+                let key = if st.key_by_pid {
+                    let pid = entries[page];
+                    if pid == crate::paged::INVALID { identity = false; continue; }
+                    pid
+                } else {
+                    page as u32
+                };
+                if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
+                n_cand += 1;
+                n_mapped += 1;
+            }
+            for page in c1_lim..lim {
+                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
                     n_mapped += 1;
+                    n_recent += 1;
+                } else {
+                    identity = false;
                 }
-                for page in c1_lim..lim {
+            }
+            if !identity {
+                // Sparse `forget()` holes present: materialize dense ascending logical page map.
+                let mut wi = 0usize;
+                for page in 0..lim {
                     if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        n_mapped += 1;
-                        n_recent += 1;
-                    } else {
-                        identity = false;
-                    }
-                }
-                if !identity {
-                    // Sparse `forget()` holes present: materialize dense ascending logical page map.
-                    let mut wi = 0usize;
-                    for page in 0..lim {
-                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                            let pg_u = page as u32;
-                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
-                            wi += 1;
-                        }
+                        let pg_u = page as u32;
+                        if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
+                        wi += 1;
                     }
                 }
             }
-            let k_pick = st.cfg.top_k.min(n_cand);
+            let k_pick = eff_top_k.min(n_cand);
             let sel_off = (req.list_slot * list_stride) as u32;
-            let emit_pf = req.emit_pf && has_hot_pf;
+            let emit_pf = req.emit_pf && has_hot_pf && k_pick > 0;
             let pf_off = if emit_pf { (self.pf_list_slot(req.seq) * list_stride) as u32 } else { 0 };
-            if req.sink_off != u32::MAX { any_stein = true; }
+            if req.sink_off != u32::MAX { any_proto = true; }
             batch_reqs.push(E8BatchReq {
                 q_off: req.q_off,
                 tau: req.tau,
@@ -2754,7 +2714,7 @@ impl Engine {
                 sink_off: req.sink_off,
                 cand_c0: c0 as u32,
                 cand_c1: c1_lim as u32,
-                tree_flags: if use_tree { 1u32 } else { 0u32 },
+                proto_flags,
             });
             out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
         }
@@ -2767,16 +2727,6 @@ impl Engine {
         let byte_off = cur * std::mem::size_of::<E8BatchReq>();
         st.e8_req_ring.write_range(byte_off, &batch_reqs);
         let reqs_ptr = (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64);
-        let (tree_nodes_ptr, tree_entries_ptr, tree_roots_ptr) = if any_tree {
-            st.tree_gpu_dispatches.set(st.tree_gpu_dispatches.get() + 1);
-            (
-                st.tree_nodes_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
-                st.tree_entries_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
-                st.tree_roots_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
-            )
-        } else {
-            (0, 0, 0)
-        };
         let ea = E8ScoreSelectBArgs {
             slot: slot_i as u32,
             n_slots: st.n_slots as u32,
@@ -2789,9 +2739,6 @@ impl Engine {
             reqs_ptr,
             ballot_ptr: st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64),
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
-            tree_nodes_ptr,
-            tree_entries_ptr,
-            tree_roots_ptr,
         };
         self.go(e, C_ATTN, "k_e8_score_select_b", &ea, (batch_reqs.len(), NKV, 1), 256);
 
@@ -2800,23 +2747,32 @@ impl Engine {
         e.unbind(10);
         e.unbind(11);
 
-        if any_stein {
-            if let (Some(sb), Some(stb)) = (st.stein_buf.as_ref(), st.stein_tok_buf.as_ref()) {
-                let sa = SteinEvalBArgs {
-                    slot: slot_i as u32,
-                    n_slots: st.n_slots as u32,
-                    qclip_w,
-                    n_reqs: batch_reqs.len() as u32,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                    pad3: 0,
-                    reqs_ptr,
-                    tcut_ptr: st.tcut_buf.dev_ptr() as u64,
-                    stein_ptr: sb.dev_ptr() as u64,
-                    out_ptr: stb.dev_ptr() as u64,
-                };
-                self.go(e, C_ATTN, "k_stein_eval_b", &sa, (batch_reqs.len(), NKV, 1), 128);
+        if any_proto {
+            if let Some(stb) = st.stein_tok_buf.as_ref() {
+                let mod_n = st.proto_mod_atoms.get();
+                let mod_ptr = if mod_n > 0 {
+                    st.proto_mod_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64)
+                } else { 0 };
+                let proto_ptr = st.stein_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
+                if proto_ptr != 0 || mod_ptr != 0 {
+                    let pa = ProtoEvalBArgs {
+                        slot: slot_i as u32,
+                        n_slots: st.n_slots as u32,
+                        qclip_w,
+                        n_reqs: batch_reqs.len() as u32,
+                        mod_n_atoms: mod_n as u32,
+                        pad1: 0,
+                        pad2: 0,
+                        pad3: 0,
+                        reqs_ptr,
+                        tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+                        proto_ptr,
+                        mod_ptr,
+                        out_ptr: stb.dev_ptr() as u64,
+                    };
+                    st.proto_eval_dispatches.set(st.proto_eval_dispatches.get() + 1);
+                    self.go(e, C_ATTN, "k_proto_eval_b", &pa, (batch_reqs.len(), NKV, 1), 128);
+                }
             }
         }
         out
@@ -3006,61 +2962,7 @@ impl Engine {
             let (c0, c1) = st.cfg.candidate_range(total_pages).expect("candidate_range");
             (st.cfg, st.n_slots, st.key_by_pid, c0, c1, ((parity & 1) * st.streams + seq) * st.max_pages)
         };
-        let (sinks, mut cands, recent, mut cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, key_by_pid);
-        // Above `INK_SPARSE_TREE_MIN_PAGES` (default 4096 = 128K tok), shortlist cold candidates in O(log_64 N)
-        // via the CoW Radix-64 Lightcuts `e-means` semantic page table before GPU E8 scoring!
-        let use_tree = {
-            let sref = self.sparse.borrow();
-            sref.as_ref().and_then(|st| st.tree_pool.as_ref()).is_some_and(|tp| {
-                let p = tp.borrow();
-                cands.len() >= p.min_pages && p.is_populated(seq, slot_i)
-            })
-        };
-        if use_tree {
-            let ncb = self.gpu.cmd();
-            let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
-            oe.end();
-            let ocb = cx.cb.replace(ncb).unwrap();
-            ocb.commit();
-            ocb.waitUntilCompleted();
-            self.bind(&cx.e);
-
-            let q_raw = self.act.borrow().read_range::<f32>(q_off as usize * 4, NKV * 3 * HD);
-            let qclip = self.pb.read_range::<f32>(qclip_w as usize, NKV * 3 * HD);
-            let mut q_scaled = vec![0.0f32; NKV * 3 * HD];
-            let qk_clip = 22.627416610717773f32;
-            let inv_sqrt_hd = 1.0f32 / (HD as f32).sqrt();
-            for h in 0..(NKV * 3) {
-                let off = h * HD;
-                let mut n2 = 0.0f32;
-                for d in 0..HD {
-                    let v = q_raw[off + d] * qclip[off + d];
-                    q_scaled[off + d] = v;
-                    n2 += v * v;
-                }
-                let f = (qk_clip / (n2.sqrt() + 1e-6)).min(1.0) * tau * inv_sqrt_hd;
-                for d in 0..HD { q_scaled[off + d] *= f; }
-            }
-            let shortlist = {
-                let sref = self.sparse.borrow();
-                let tp = sref.as_ref().unwrap().tree_pool.as_ref().unwrap().borrow();
-                tp.shortlist_candidates(seq, slot_i, &q_scaled, 6, (cfg.top_k * 2).max(32))
-            };
-            if shortlist.len() >= cfg.top_k {
-                let mut sc = Vec::with_capacity(shortlist.len());
-                let mut sk = Vec::with_capacity(shortlist.len());
-                for (lp, key) in shortlist {
-                    if (lp as usize) >= c0 && (lp as usize) < c1 {
-                        sc.push(lp);
-                        sk.push(key);
-                    }
-                }
-                if sc.len() >= cfg.top_k {
-                    cands = sc;
-                    cand_keys = sk;
-                }
-            }
-        }
+        let (sinks, cands, recent, cand_keys) = self.sparse_collect_mapped(seq, total_pages, c0, c1, key_by_pid);
         let n_cand = cands.len();
         {
             let e = &cx.e;
@@ -3107,32 +3009,41 @@ impl Engine {
                     .add(list_slot * self.list_stride()), selection.active.len())
             };
             dst.copy_from_slice(&selection.active);
-            // Evaluate O(1) Truncated-Stein bottleneck token from VRAM state for split 0.
+            // Evaluate O(1) modular `e-means` parametric memory token from VRAM state for split 0.
             if sink_off != u32::MAX {
-                if let (Some(sb), Some(stb)) = (st.stein_buf.as_ref(), st.stein_tok_buf.as_ref()) {
-                    st.tcut_buf.write_range(list_slot * NKV * 3 * 4, &tcut);
-                    let req = E8BatchReq {
-                        q_off, tau, slice_off: 0, n_mapped: 0,
-                        n_sinks: sinks.len() as u32, n_cand: n_cand as u32,
-                        top_k: cfg.top_k.min(n_cand) as u32, sel_off: 0,
-                        prefetch_k: 0, pf_off: 0, seq: seq as u32,
-                        list_slot: list_slot as u32, sink_off, cand_c0: 0, cand_c1: 0, tree_flags: 0,
-                    };
-                    let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
-                    let mut cur = st.e8_req_cur.get();
-                    if cur + 1 > ring_cap { cur = 0; }
-                    st.e8_req_cur.set(cur + 1);
-                    let byte_off = cur * std::mem::size_of::<E8BatchReq>();
-                    st.e8_req_ring.write_range(byte_off, &[req]);
-                    let sa = SteinEvalBArgs {
-                        slot: slot_i as u32, n_slots: n_slots as u32, qclip_w, n_reqs: 1,
-                        pad0: 0, pad1: 0, pad2: 0, pad3: 0,
-                        reqs_ptr: (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64),
-                        tcut_ptr: st.tcut_buf.dev_ptr() as u64,
-                        stein_ptr: sb.dev_ptr() as u64,
-                        out_ptr: stb.dev_ptr() as u64,
-                    };
-                    self.go(&cx.e, C_ATTN, "k_stein_eval_b", &sa, (1, NKV, 1), 128);
+                if let Some(stb) = st.stein_tok_buf.as_ref() {
+                    let mod_n = st.proto_mod_atoms.get();
+                    let mod_ptr = if mod_n > 0 {
+                        st.proto_mod_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64)
+                    } else { 0 };
+                    let proto_ptr = st.stein_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
+                    if proto_ptr != 0 || mod_ptr != 0 {
+                        st.tcut_buf.write_range(list_slot * NKV * 3 * 4, &tcut);
+                        let req = E8BatchReq {
+                            q_off, tau, slice_off: 0, n_mapped: 0,
+                            n_sinks: sinks.len() as u32, n_cand: n_cand as u32,
+                            top_k: cfg.top_k.min(n_cand) as u32, sel_off: 0,
+                            prefetch_k: 0, pf_off: 0, seq: seq as u32,
+                            list_slot: list_slot as u32, sink_off, cand_c0: 0, cand_c1: 0, proto_flags: 0,
+                        };
+                        let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
+                        let mut cur = st.e8_req_cur.get();
+                        if cur + 1 > ring_cap { cur = 0; }
+                        st.e8_req_cur.set(cur + 1);
+                        let byte_off = cur * std::mem::size_of::<E8BatchReq>();
+                        st.e8_req_ring.write_range(byte_off, &[req]);
+                        let pa = ProtoEvalBArgs {
+                            slot: slot_i as u32, n_slots: n_slots as u32, qclip_w, n_reqs: 1,
+                            mod_n_atoms: mod_n as u32, pad1: 0, pad2: 0, pad3: 0,
+                            reqs_ptr: (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64),
+                            tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+                            proto_ptr,
+                            mod_ptr,
+                            out_ptr: stb.dev_ptr() as u64,
+                        };
+                        st.proto_eval_dispatches.set(st.proto_eval_dispatches.get() + 1);
+                        self.go(&cx.e, C_ATTN, "k_proto_eval_b", &pa, (1, NKV, 1), 128);
+                    }
                 }
             }
             selection

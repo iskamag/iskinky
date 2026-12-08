@@ -32,10 +32,18 @@ pub const E8_SCORE_CHUNK: usize = 32;
 pub const E8_PF_G_STRIDE: usize = 64;
 /// Bytes of one `(seq, slot, g)` Cross-Layer Ballot slot (`E8BallotSlot` in `src/hip_e8.hip`).
 pub const E8_BALLOT_SLOT_BYTES: usize = 16;
-/// Bytes of one `(seq, slot, g)` fixed-point Truncated-Stein head state (`SteinHeadState` in `src/hip_e8.hip`).
-pub const STEIN_HEAD_BYTES: usize = 68_624;
-/// Bytes of one `(list_slot, g)` evaluated synthetic Stein token (`SteinTok` in `src/hip_paged.hip`).
+/// Bytes of one `(seq, slot, g)` fixed-point `e-means` parametric head state (`ProtoHeadState` in `src/hip_e8.hip`).
+pub const PROTO_HEAD_BYTES: usize = crate::proto_mem::PROTO_HEAD_BYTES;
+/// Bytes of one portable FP16 `ProtoAtom` (`ProtoAtom` in `src/hip_e8.hip`).
+pub const PROTO_ATOM_BYTES: usize = crate::proto_mem::PROTO_ATOM_BYTES;
+/// Legacy alias for callers inspecting parametric head state bytes.
+pub const STEIN_HEAD_BYTES: usize = PROTO_HEAD_BYTES;
+/// Bytes of one `(list_slot, g)` evaluated synthetic parametric token (`SteinTok` in `src/hip_paged.hip`).
 pub const STEIN_TOK_BYTES: usize = 1_552;
+/// Total VRAM bytes for the shared model-wide FP16 `e-means` codebook `[n_full_slots][NKV][PROTO_K][HD]`.
+pub fn proto_codebook_bytes(n_full_slots: usize) -> usize {
+    n_full_slots * NKV * crate::proto_mem::PROTO_K * crate::engine::HD * 2
+}
 /// Bit 31 of `sel_off`: marks per-KV-group independent page lists (`SEL + base + g * n_sel`).
 pub const SEL_PER_GROUP_BIT: u32 = 0x8000_0000;
 /// Legacy alias for callers inspecting descriptor size (`E8_DESC_BYTES`).

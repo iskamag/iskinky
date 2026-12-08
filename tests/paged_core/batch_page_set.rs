@@ -306,22 +306,8 @@ fn batched_decode_shared_pid_matches_ungrouped() {
 
 #[test]
 #[ignore]
-fn batched_decode_tier2_gpu_tree_matches_serial_with_holes() {
+fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
     let _strict = crate::StrictParity::on();
-    struct TreeMinGuard(Option<String>);
-    impl Drop for TreeMinGuard {
-        fn drop(&mut self) {
-            unsafe {
-                match &self.0 {
-                    Some(v) => std::env::set_var("INK_SPARSE_TREE_MIN_PAGES", v),
-                    None => std::env::remove_var("INK_SPARSE_TREE_MIN_PAGES"),
-                }
-            }
-        }
-    }
-    let _guard = TreeMinGuard(std::env::var("INK_SPARSE_TREE_MIN_PAGES").ok());
-    unsafe { std::env::set_var("INK_SPARSE_TREE_MIN_PAGES", "12"); }
-
     let fmt = Some(inkling::kivi::KvFmt::Kivi72);
     let eng = Engine::load_with_opts(
         &model(),
@@ -336,34 +322,66 @@ fn batched_decode_tier2_gpu_tree_matches_serial_with_holes() {
     );
     assert!(eng.sparse_on());
     let tk = Tokenizer::load(&eng.g);
-    // Stream 0: 640 tok (20 pages -> 15 cold candidates >= 12 -> GPU Tier-2 Radix-64 tree active!)
-    // Stream 1: 320 tok (10 pages -> below threshold -> Tier-1/identity in the exact same batch!)
+    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active!)
+    // Stream 1: 320 tok (10 pages -> below sparse threshold -> dense in the exact same batch!)
     let prompts = [prompt(640, 7), prompt(320, 9)];
     let steps = 12;
 
     let serial = run(&eng, &tk, &prompts, steps, false, false);
-    let d_serial = eng.sparse_tree_gpu_dispatches();
-    let (tracked0, tomb0) = eng.sparse_tree_stats(0);
-    assert!(d_serial > 0, "expected GPU Tier-2 tree dispatches during serial decode");
-    assert!(tracked0 >= 15 && !tomb0, "stream 0 tree must track >= 15 pages with 0 tombstones (got {tracked0}, tomb={tomb0})");
+    let d_serial = eng.proto_mem_dispatches();
+    let (tracked0, mod0, cb_ready) = eng.proto_mem_stats(0);
+    assert!(cb_ready, "expected GPU e-means shared codebook calibrated");
+    assert!(d_serial > 0, "expected k_proto_eval_b dispatches during serial decode");
+    assert!(tracked0 >= 15 && mod0 == 0, "stream 0 ProtoMem must track >= 15 pages (got {tracked0})");
+
+    // Export stream 0's live exact-Abelian ProtoMem as a portable ~2 MiB .ipm ProtoModule!
+    let exported = eng.export_proto_module(0).expect("export_proto_module");
+    assert_eq!(exported.n_atoms, inkling::proto_mem::PROTO_K);
+    assert!(exported.total_tokens >= 15 * 32);
+    let cons = inkling::proto_mem::ProtoModule::consolidate(&[&exported, &exported], inkling::proto_mem::PROTO_K);
+    assert_eq!(cons.n_atoms, inkling::proto_mem::PROTO_K);
+    assert_eq!(cons.total_tokens, exported.total_tokens * 2);
 
     let batched = run(&eng, &tk, &prompts, steps, false, true);
-    let d_batch = eng.sparse_tree_gpu_dispatches();
-    assert!(d_batch > d_serial, "expected GPU Tier-2 tree dispatches during batched decode");
+    let d_batch = eng.proto_mem_dispatches();
+    assert!(d_batch > d_serial, "expected k_proto_eval_b dispatches during batched decode");
     for s in 0..2 {
-        compare(&format!("stream {s}: batched vs serial with GPU Tier-2 tree"), &serial[s], &batched[s]);
+        compare(&format!("stream {s}: batched vs serial with GPU ProtoMem"), &serial[s], &batched[s]);
     }
 
-    // Turn-boundary `forget()` holes composed with GPU Tier-2 tree + mixed-length batching:
+    // Turn-boundary `forget()` holes composed with exact i64 Abelian ProtoMem + mixed-length batching:
     let holes_serial = run(&eng, &tk, &prompts, steps, true, false);
     let holes_batched = run(&eng, &tk, &prompts, steps, true, true);
-    let (tracked_h, tomb_h) = eng.sparse_tree_stats(0);
-    assert!(!tomb_h && tracked_h >= 12, "forget() must leave 0 tombstones in CoW tree (got {tracked_h}, tomb={tomb_h})");
-    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under Tier-2 tree", &serial[1], &holes_serial[1]);
+    let (tracked_h, _, _) = eng.proto_mem_stats(0);
+    assert!(tracked_h >= 12, "forget() must track remaining live pages (got {tracked_h})");
+    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under ProtoMem", &serial[1], &holes_serial[1]);
     for s in 0..2 {
-        compare(&format!("stream {s}: batched vs serial with forget + GPU Tier-2 tree"), &holes_serial[s], &holes_batched[s]);
+        compare(&format!("stream {s}: batched vs serial with forget + GPU ProtoMem"), &holes_serial[s], &holes_batched[s]);
     }
+
+    // Modular .ipm mount/unmount on a fresh short prompt (ZERO far KV pages — pure mounted module!):
+    let short_p = [prompt(64, 11)];
+    let unmounted = run(&eng, &tk, &short_p, 4, false, false);
+    let d_before = eng.proto_mem_dispatches();
+    eng.mount_proto_module(&exported);
+    assert_eq!(eng.proto_mem_stats(0).1, inkling::proto_mem::PROTO_K);
+    let mounted = run(&eng, &tk, &short_p, 4, false, false);
+    let d_after = eng.proto_mem_dispatches();
+    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b even on short prompts");
+    let mut max_shift = 0.0f32;
+    for st_i in 0..4 {
+        for (&ab, &bb) in unmounted[0][st_i].iter().zip(mounted[0][st_i].iter()) {
+            let a = f32::from_bits(ab);
+            let b = f32::from_bits(bb);
+            assert!(b.is_finite(), "mounted .ipm module produced non-finite logit");
+            max_shift = max_shift.max((a - b).abs());
+        }
+    }
+    assert!(max_shift > 1e-4, "mounted .ipm module should causally influence short-prompt logits (shift={max_shift})");
+    eng.unmount_proto_modules();
+    let after_unmount = run(&eng, &tk, &short_p, 4, false, false);
+    compare("unmounting .ipm module restores bit-exact baseline logits", &unmounted[0], &after_unmount[0]);
     println!(
-        "[batch_page_set] GPU Tier-2 Radix-64 tree (kivi72): {steps} batched == serial (clean + turn-boundary forget), dispatches={d_batch}, tracked={tracked_h}, tombstones=0"
+        "[batch_page_set] GPU Modular ProtoMem (kivi72): {steps} batched == serial (clean + forget), dispatches={d_after}, tracked={tracked_h}, ipm_shift={max_shift:.4}"
     );
 }
