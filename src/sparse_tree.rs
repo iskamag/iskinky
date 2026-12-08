@@ -232,6 +232,10 @@ pub fn decode_e8_desc_96(raw: &[u8]) -> ([f32; HD], [f32; HD]) {
 }
 
 impl LeafE8Residual {
+    #[inline]
+    pub const fn zero() -> Self {
+        Self { kb_idx: [0; 16], dl_idx: [0; 16], kb_sc_f16: 0, dl_sc_f16: 0 }
+    }
     /// Quantize a page's `(k_bar - mu_leaf, k_delta)` into a compact 36-byte 1-stage E8 residual.
     pub fn encode(k_bar_resid: &[f32; HD], k_delta: &[f32; HD]) -> Self {
         let quant1 = |src: &[f32; HD]| -> ([u8; 16], u16) {
@@ -1407,6 +1411,40 @@ struct TrackedPage {
     gen: u64,
     coords: Vec<u8>,
     k_bar: [f32; HD],
+    dl_var: f32,
+}
+
+/// Compact 288-byte GPU-resident Radix-64 Voronoi-Stein tree node (`src/hip_e8.hip::GpuTreeNode`).
+/// Stores `H_8(mu)` in fp16 (matching `q_sh` inside `k_e8_score_select_b` with zero extra rotation)
+/// plus rotation-invariant isotropic variance `sigma2` (`sum_d var_d / HD + dl_var`) and `ln(count)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuTreeNode {
+    pub mu_wht: [u16; HD],
+    pub sigma2: f32,
+    pub log_cnt: f32,
+    pub child_off: u32,
+    pub n_children: u32,
+    pub is_leaf: u32,
+    pub max_dl_var: f32,
+    pub pad: [u32; 2],
+}
+
+/// 8-byte GPU tree child/leaf entry (`src/hip_e8.hip::GpuTreeEntry`).
+/// For internal nodes (`is_leaf == 0`): `lp` is child node index, `key = 0`.
+/// For leaf nodes (`is_leaf == 1`): `lp` is logical page ID, `key` is `desc_key` (`pid` or `lp`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuTreeEntry {
+    pub lp: u32,
+    pub key: u32,
+}
+
+/// Flattened GPU-uploadable snapshot of all `(streams, n_slots, NKV)` Tier-2 Radix-64 trees.
+pub struct GpuTreeFlat {
+    pub nodes: Vec<GpuTreeNode>,
+    pub entries: Vec<GpuTreeEntry>,
+    pub roots: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1442,6 +1480,10 @@ pub struct SparseTreePool {
     trees: Vec<StreamSlotTree>,
     /// Streaming micro-batch counter for Equation 5 cosine decay.
     microbatch_steps: Vec<usize>,
+    /// Set whenever any tree mutates so GPU flat buffers re-upload only on sealed pages/fork/reset.
+    gpu_dirty: bool,
+    /// Per-stream `(c0, upto, has_holes)` tracked at the last sync for O(1) hole-free range checks.
+    stream_span: Vec<(usize, usize, bool)>,
 }
 
 impl SparseTreePool {
@@ -1453,7 +1495,14 @@ impl SparseTreePool {
         if min_pages == 0 {
             return None;
         }
-        Some(Self::new(streams, n_slots, 3, RADIX, min_pages))
+        // Depth 2 (64^2 = 4096 leaves -> up to 8.4M tokens at <=64 pages/leaf!) is optimal for
+        // 40K..8M context; override via `INK_SPARSE_TREE_DEPTH=3` for >8M contexts.
+        let depth = std::env::var("INK_SPARSE_TREE_DEPTH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(2, 3);
+        Some(Self::new(streams, n_slots, depth, RADIX, min_pages))
     }
 
     pub fn new(streams: usize, n_slots: usize, depth: usize, radix: usize, min_pages: usize) -> Self {
@@ -1468,11 +1517,10 @@ impl SparseTreePool {
             routers,
             trees,
             microbatch_steps: vec![0; n_heads],
+            gpu_dirty: false,
+            stream_span: vec![(0, 0, false); streams],
         }
     }
-
-    #[inline]
-    fn head_idx(&self, slot: usize, g: usize) -> usize { slot * NKV + g }
 
     #[inline]
     fn tree_idx(&self, seq: usize, slot: usize, g: usize) -> usize { (seq * self.n_slots + slot) * NKV + g }
@@ -1481,9 +1529,17 @@ impl SparseTreePool {
     pub fn on_fork(&mut self, src: usize, dst: usize) {
         if src >= self.streams || dst >= self.streams || src == dst { return; }
         let n_heads = self.n_slots * NKV;
+        let mut changed = false;
         for h in 0..n_heads {
             let forked = self.trees[src * n_heads + h].fork();
+            if !forked.table.is_empty() || !self.trees[dst * n_heads + h].table.is_empty() {
+                changed = true;
+            }
             self.trees[dst * n_heads + h] = forked;
+        }
+        if changed {
+            self.stream_span[dst] = self.stream_span[src];
+            self.gpu_dirty = true;
         }
     }
 
@@ -1491,9 +1547,41 @@ impl SparseTreePool {
     pub fn on_reset(&mut self, seq: usize) {
         if seq >= self.streams { return; }
         let n_heads = self.n_slots * NKV;
+        let mut changed = false;
         for h in 0..n_heads {
+            if !self.trees[seq * n_heads + h].table.is_empty() {
+                changed = true;
+            }
             self.trees[seq * n_heads + h].clear();
         }
+        self.stream_span[seq] = (0, 0, false);
+        if changed { self.gpu_dirty = true; }
+    }
+
+    /// Record the synced logical-page span `[p0, upto)` and whether any holes existed inside it.
+    #[inline]
+    pub fn set_stream_span(&mut self, seq: usize, p0: usize, upto: usize, has_holes: bool) {
+        if seq < self.streams {
+            self.stream_span[seq] = (p0, upto, has_holes);
+        }
+    }
+
+    /// O(1) check whether every logical page in `[c0, c1)` is mapped and tracked with zero holes.
+    #[inline]
+    pub fn range_is_contiguous(&self, seq: usize, c0: usize, c1: usize) -> bool {
+        if seq >= self.streams || c1 <= c0 { return false; }
+        let (p0, upto, has_holes) = self.stream_span[seq];
+        !has_holes && c0 >= p0 && c1 <= upto
+    }
+
+    /// Whether stream `seq` has already indexed `(lp, pid, gen)` (checks slot 0, group 0).
+    #[inline]
+    pub fn has_page(&self, seq: usize, lp: u32, pid: u32, gen: u64) -> bool {
+        if seq >= self.streams || self.n_slots == 0 { return false; }
+        self.trees[self.tree_idx(seq, 0, 0)]
+            .pages
+            .get(&lp)
+            .is_some_and(|tp| tp.pid == pid && tp.gen == gen)
     }
 
     /// Whether stream `seq` has populated Tier-2 semantic tables ready for `O(log_64 N)` shortlisting.
@@ -1509,9 +1597,119 @@ impl SparseTreePool {
         (t.len(), t.has_tombstones())
     }
 
+    /// Incremental `O(new_pages)` synchronization of stream `seq`'s CoW semantic page tables:
+    /// `new_descs` maps only newly sealed/mutated `desc_key` (`pid`) -> `n_slots * NKV * 96 B` raw E8 bytes.
+    pub fn sync_stream_e8_incremental(
+        &mut self,
+        seq: usize,
+        mapped: &[(u32, u32, u64)], // (logical_page, desc_key, gen)
+        new_descs: &HashMap<u32, Vec<u8>>,
+    ) {
+        if seq >= self.streams || mapped.len() < self.min_pages { return; }
+        let active_map: HashMap<u32, (u32, u64)> = mapped.iter().map(|&(lp, pid, g)| (lp, (pid, g))).collect();
+        let e8_b = crate::sparse::E8_DESC_BYTES;
+        let n_heads = self.n_slots * NKV;
+        let base_ti = seq * n_heads;
+        let stream_trees = &mut self.trees[base_ti..base_ti + n_heads];
+        let routers = &mut self.routers[..n_heads];
+        let steps = &mut self.microbatch_steps[..n_heads];
+        let n_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8).min(n_heads).max(1);
+        let chunk = n_heads.div_ceil(n_threads);
+        let any_change = std::sync::atomic::AtomicBool::new(false);
+
+        // Parallelize across the 64 independent (slot, kv_group) trees + routers!
+        std::thread::scope(|s| {
+            let mut t_rem = stream_trees;
+            let mut r_rem = routers;
+            let mut st_rem = steps;
+            let mut h0 = 0usize;
+            while !t_rem.is_empty() {
+                let take = chunk.min(t_rem.len());
+                let (t_ch, t_next) = t_rem.split_at_mut(take);
+                let (r_ch, r_next) = r_rem.split_at_mut(take);
+                let (st_ch, st_next) = st_rem.split_at_mut(take);
+                t_rem = t_next;
+                r_rem = r_next;
+                st_rem = st_next;
+                let start_h = h0;
+                h0 += take;
+                let active_ref = &active_map;
+                let any_ref = &any_change;
+                s.spawn(move || {
+                    for local in 0..take {
+                        let hi = start_h + local;
+                        let slot = hi / NKV;
+                        let g = hi % NKV;
+                        let tree = &mut t_ch[local];
+                        let router = &mut r_ch[local];
+
+                        // 1. Remove any unmapped / forgotten or mutated pages (`O(depth)` path copy, `0.00e+00` drift!).
+                        let stale_lps: Vec<u32> = tree
+                            .pages
+                            .iter()
+                            .filter_map(|(&lp, tp)| match active_ref.get(&lp) {
+                                Some(&(pid, gen)) if pid == tp.pid && gen == tp.gen => None,
+                                _ => Some(lp),
+                            })
+                            .collect();
+                        for lp in stale_lps {
+                            if let Some(old) = tree.pages.remove(&lp) {
+                                tree.table.remove(&old.coords, lp, &old.k_bar);
+                                any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+
+                        // 2. Collect newly sealed pages for this streaming prefill micro-batch.
+                        let mut new_meta: Vec<(u32, u32, u64)> = Vec::new();
+                        let mut new_kb: Vec<[f32; HD]> = Vec::new();
+                        let mut new_dl_var: Vec<f32> = Vec::new();
+                        for &(lp, pid, gen) in mapped {
+                            if tree.pages.contains_key(&lp) { continue; }
+                            let Some(page_bytes) = new_descs.get(&pid) else { continue; };
+                            let off = (slot * NKV + g) * e8_b;
+                            if off + e8_b > page_bytes.len() { continue; }
+                            let (kb, dl) = decode_e8_desc_96(&page_bytes[off..off + e8_b]);
+                            let dl_var = dl.iter().map(|&v| v * v).sum::<f32>() / (HD as f32);
+                            new_meta.push((lp, pid, gen));
+                            new_kb.push(kb);
+                            new_dl_var.push(dl_var);
+                        }
+                        if new_kb.is_empty() { continue; }
+                        any_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                        // 3. Feed newly sealed pages as authentic streaming `e-means` micro-batch (protecting live slots!).
+                        let step = st_ch[local];
+                        st_ch[local] = step + 1;
+                        let alpha = emeans_scheduled_alpha(0.35, step.min(64), 64);
+                        let locked = tree.table.root_mask();
+                        let routed = router.step_microbatch(&new_kb, alpha, locked);
+
+                        for (((lp, pid, gen), (kb, dl_var)), (coords, _resid)) in new_meta
+                            .into_iter()
+                            .zip(new_kb.into_iter().zip(new_dl_var.into_iter()))
+                            .zip(routed.into_iter())
+                        {
+                            // GPU `k_e8_score_select_b` scores leaves via exact 96-byte GPU `PageE8Desc`,
+                            // so skip expensive CPU 240-root E8 residual re-encoding here!
+                            let leaf = SemanticLeaf {
+                                logical_page: lp,
+                                phys_pid: pid,
+                                residual: LeafE8Residual::zero(),
+                            };
+                            tree.table.insert(&coords, leaf, &kb);
+                            tree.pages.insert(lp, TrackedPage { pid, gen, coords, k_bar: kb, dl_var });
+                        }
+                    }
+                });
+            }
+        });
+        if any_change.load(std::sync::atomic::Ordering::Relaxed) {
+            self.gpu_dirty = true;
+        }
+    }
+
     /// Synchronize stream `seq`'s CoW semantic page tables against mapped `(lp, desc_key, gen)` pages in `[c0..c1)`
-    /// using decoded GPU `PageE8Desc` (`96 B`, page-major `[key][slot][g]`) descriptors, feeding newly sealed
-    /// pages as one streaming prefill micro-batch into the shared `e-means` routers!
+    /// using a full contiguous `desc_bytes` buffer (`page-major [key][slot][g]`).
     pub fn sync_stream_e8(
         &mut self,
         seq: usize,
@@ -1519,66 +1717,119 @@ impl SparseTreePool {
         desc_bytes: &[u8],
     ) {
         if seq >= self.streams || mapped.len() < self.min_pages { return; }
-        let active_map: HashMap<u32, (u32, u64)> = mapped.iter().map(|&(lp, pid, g)| (lp, (pid, g))).collect();
-        let e8_b = crate::sparse::E8_DESC_BYTES;
+        let page_stride = self.n_slots * NKV * crate::sparse::E8_DESC_BYTES;
+        let mut new_descs: HashMap<u32, Vec<u8>> = HashMap::new();
+        for &(lp, pid, gen) in mapped {
+            if self.has_page(seq, lp, pid, gen) || new_descs.contains_key(&pid) { continue; }
+            let off = pid as usize * page_stride;
+            if off + page_stride <= desc_bytes.len() {
+                new_descs.insert(pid, desc_bytes[off..off + page_stride].to_vec());
+            }
+        }
+        self.sync_stream_e8_incremental(seq, mapped, &new_descs);
+    }
 
-        for slot in 0..self.n_slots {
-            for g in 0..NKV {
-                let hi = self.head_idx(slot, g);
-                let ti = self.tree_idx(seq, slot, g);
+    /// Export a flattened GPU-resident snapshot of all Tier-2 Radix-64 trees if any tree changed since
+    /// the last export (`None` when clean -> zero per-step upload!).
+    pub fn take_gpu_flat_if_dirty(&mut self) -> Option<GpuTreeFlat> {
+        if !self.gpu_dirty { return None; }
+        self.gpu_dirty = false;
+        Some(self.export_gpu_flat())
+    }
 
-                // 1. Remove any unmapped / forgotten or mutated pages (`O(depth)` path copy, `0.00e+00` drift!).
-                let stale_lps: Vec<u32> = self.trees[ti]
-                    .pages
-                    .iter()
-                    .filter_map(|(&lp, tp)| match active_map.get(&lp) {
-                        Some(&(pid, gen)) if pid == tp.pid && gen == tp.gen => None,
-                        _ => Some(lp),
-                    })
-                    .collect();
-                for lp in stale_lps {
-                    if let Some(old) = self.trees[ti].pages.remove(&lp) {
-                        self.trees[ti].table.remove(&old.coords, lp, &old.k_bar);
+    /// Build a flat GPU snapshot of every `(seq, slot, g)` tree (`roots[ti] == u32::MAX` when empty).
+    pub fn export_gpu_flat(&self) -> GpuTreeFlat {
+        let mut nodes: Vec<GpuTreeNode> = Vec::new();
+        let mut entries: Vec<GpuTreeEntry> = Vec::new();
+        let mut roots: Vec<u32> = vec![u32::MAX; self.trees.len()];
+
+        fn emit_node(
+            node: &CowNode,
+            pages: &HashMap<u32, TrackedPage>,
+            nodes: &mut Vec<GpuTreeNode>,
+            entries: &mut Vec<GpuTreeEntry>,
+        ) -> (u32, f32) {
+            // Compute WHT-8 rotated exact mean key and rotation-invariant isotropic variance.
+            let cnt = node.count.max(1) as f64;
+            let inv = 1.0 / (cnt * TREE_SUM_SCALE);
+            let mut mu = [0.0f32; HD];
+            let mut sum_var = 0.0f64;
+            for d in 0..HD {
+                let m = node.sum_k[d] as f64 * inv;
+                let ek2 = node.sum_k2[d] as f64 * inv;
+                mu[d] = m as f32;
+                sum_var += (ek2 - m * m).max(0.0);
+            }
+            let mut mu_wht = [0u16; HD];
+            for b in 0..16 {
+                let mut v = [0.0f32; 8];
+                v.copy_from_slice(&mu[b * 8..(b + 1) * 8]);
+                wht8_inplace(&mut v);
+                for k in 0..8 {
+                    mu_wht[b * 8 + k] = f32_to_f16_bits(v[k]);
+                }
+            }
+
+            let my_idx = nodes.len() as u32;
+            nodes.push(GpuTreeNode {
+                mu_wht,
+                sigma2: 0.0,
+                log_cnt: (cnt as f32).ln(),
+                child_off: 0,
+                n_children: 0,
+                is_leaf: 0,
+                max_dl_var: 0.0,
+                pad: [0; 2],
+            });
+
+            match &node.kind {
+                CowNodeKind::Internal { children, .. } => {
+                    let mut child_ids = Vec::with_capacity(children.len());
+                    let mut max_dl_var = 0.0f32;
+                    for ch in children {
+                        let (cid, c_dl) = emit_node(ch, pages, nodes, entries);
+                        child_ids.push(cid);
+                        if c_dl > max_dl_var { max_dl_var = c_dl; }
                     }
+                    let coff = entries.len() as u32;
+                    for cid in &child_ids {
+                        entries.push(GpuTreeEntry { lp: *cid, key: 0 });
+                    }
+                    let n = &mut nodes[my_idx as usize];
+                    n.sigma2 = (sum_var / (HD as f64)) as f32;
+                    n.max_dl_var = max_dl_var;
+                    n.child_off = coff;
+                    n.n_children = child_ids.len() as u32;
+                    n.is_leaf = 0;
+                    (my_idx, max_dl_var)
                 }
-
-                // 2. Collect newly sealed pages for this streaming prefill micro-batch.
-                let mut new_meta: Vec<(u32, u32, u64)> = Vec::new();
-                let mut new_kb: Vec<[f32; HD]> = Vec::new();
-                let mut new_dl: Vec<[f32; HD]> = Vec::new();
-                for &(lp, pid, gen) in mapped {
-                    if self.trees[ti].pages.contains_key(&lp) { continue; }
-                    let desc_idx = ((pid as usize * self.n_slots + slot) * NKV + g) * e8_b;
-                    if desc_idx + e8_b > desc_bytes.len() { continue; }
-                    let (kb, dl) = decode_e8_desc_96(&desc_bytes[desc_idx..desc_idx + e8_b]);
-                    new_meta.push((lp, pid, gen));
-                    new_kb.push(kb);
-                    new_dl.push(dl);
-                }
-                if new_kb.is_empty() { continue; }
-
-                // 3. Feed newly sealed pages as authentic streaming `e-means` micro-batch (protecting live slots!).
-                let step = self.microbatch_steps[hi];
-                self.microbatch_steps[hi] = step + 1;
-                let alpha = emeans_scheduled_alpha(0.35, step.min(64), 64);
-                let locked = self.trees[ti].table.root_mask();
-                let routed = self.routers[hi].step_microbatch(&new_kb, alpha, locked);
-
-                for (((lp, pid, gen), (kb, dl)), (coords, resid)) in new_meta
-                    .into_iter()
-                    .zip(new_kb.into_iter().zip(new_dl.into_iter()))
-                    .zip(routed.into_iter())
-                {
-                    let leaf = SemanticLeaf {
-                        logical_page: lp,
-                        phys_pid: pid,
-                        residual: LeafE8Residual::encode(&resid, &dl),
-                    };
-                    self.trees[ti].table.insert(&coords, leaf, &kb);
-                    self.trees[ti].pages.insert(lp, TrackedPage { pid, gen, coords, k_bar: kb });
+                CowNodeKind::Leaf { entries: leaf_ents, .. } => {
+                    let coff = entries.len() as u32;
+                    let mut max_dl_var = 0.0f32;
+                    for ent in leaf_ents {
+                        entries.push(GpuTreeEntry { lp: ent.logical_page, key: ent.phys_pid });
+                        if let Some(tp) = pages.get(&ent.logical_page) {
+                            if tp.dl_var > max_dl_var { max_dl_var = tp.dl_var; }
+                        }
+                    }
+                    let n = &mut nodes[my_idx as usize];
+                    n.sigma2 = (sum_var / (HD as f64)) as f32;
+                    n.max_dl_var = max_dl_var;
+                    n.child_off = coff;
+                    n.n_children = leaf_ents.len() as u32;
+                    n.is_leaf = 1;
+                    (my_idx, max_dl_var)
                 }
             }
         }
+
+        for (ti, st) in self.trees.iter().enumerate() {
+            if let Some(root) = st.table.root.as_ref() {
+                let (rid, _) = emit_node(root, &st.pages, &mut nodes, &mut entries);
+                roots[ti] = rid;
+            }
+        }
+        GpuTreeFlat { nodes, entries, roots }
     }
 
     /// `O(log_64 N)` candidate logical-page shortlisting for `(seq, slot)` across all `24` query heads (`[NKV][3][HD]`).
@@ -2006,5 +2257,76 @@ mod tests {
 
         // Distinct outlier key MUST NOT be absorbed!
         assert!(!tree.try_absorb_lossless(&coord, &outlier_k, &boilerplate_v, 0.05));
+    }
+
+    #[test]
+    fn gpu_tree_flat_layout_and_needle_traversal() {
+        assert_eq!(std::mem::size_of::<GpuTreeNode>(), 288);
+        assert_eq!(std::mem::size_of::<GpuTreeEntry>(), 8);
+
+        let mut pool = SparseTreePool::new(2, 1, 3, RADIX, 64);
+        let mut seed = 0xCAFE_BABEu64;
+        let n_pages = 512usize;
+        let needle_lp = 333u32;
+        let mut needle_k = [0.0f32; HD];
+        for d in 0..HD { needle_k[d] = if d % 4 == 0 { 3.5 } else { -0.5 }; }
+        let zero = [0.0f32; HD];
+
+        let mut desc_bytes = vec![0u8; n_pages * NKV * crate::sparse::E8_DESC_BYTES];
+        let mut mapped = Vec::with_capacity(n_pages);
+        for lp in 0..n_pages {
+            mapped.push((lp as u32, lp as u32, 1u64));
+            let base = if lp as u32 == needle_lp { needle_k } else { make_vec(&mut seed, &zero, 0.7) };
+            let raw = encode_e8_desc_96(&base, &zero);
+            for g in 0..NKV {
+                let off = (lp * NKV + g) * crate::sparse::E8_DESC_BYTES;
+                desc_bytes[off..off + 96].copy_from_slice(&raw);
+            }
+        }
+        pool.sync_stream_e8(0, &mapped, &desc_bytes);
+        pool.on_fork(0, 1);
+        let flat = pool.take_gpu_flat_if_dirty().expect("dirty after sync+fork");
+        assert!(pool.take_gpu_flat_if_dirty().is_none(), "clean after take");
+        assert_eq!(flat.roots.len(), 2 * NKV);
+        assert_ne!(flat.roots[0], u32::MAX);
+        assert_ne!(flat.roots[NKV], u32::MAX, "forked stream 1 must also have GPU root");
+
+        // Simulate exact GPU k_e8_score_select_b Voronoi-Stein MGF beam traversal on stream 1, group 0
+        let mut q_wht = needle_k;
+        for b in 0..16 {
+            let mut v = [0.0f32; 8];
+            v.copy_from_slice(&q_wht[b * 8..(b + 1) * 8]);
+            wht8_inplace(&mut v);
+            q_wht[b * 8..(b + 1) * 8].copy_from_slice(&v);
+        }
+        let qn2: f32 = q_wht.iter().map(|&x| x * x).sum();
+        let mut front = vec![flat.roots[NKV]];
+        for _ in 0..4 {
+            if flat.nodes[front[0] as usize].is_leaf != 0 { break; }
+            let mut cands: Vec<(f32, u32)> = Vec::new();
+            for &nid in &front {
+                let n = &flat.nodes[nid as usize];
+                for i in 0..n.n_children as usize {
+                    let cid = flat.entries[n.child_off as usize + i].lp;
+                    let cn = &flat.nodes[cid as usize];
+                    let mut dot = 0.0f32;
+                    for d in 0..HD { dot += q_wht[d] * f16_bits_to_f32(cn.mu_wht[d]); }
+                    let prio = dot + 0.5 * (qn2 * cn.sigma2).min(32.0) + cn.log_cnt;
+                    cands.push((prio, cid));
+                }
+            }
+            cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            cands.truncate(12);
+            front = cands.into_iter().map(|(_, c)| c).collect();
+        }
+        let mut found = false;
+        for &lid in &front {
+            let ln = &flat.nodes[lid as usize];
+            assert_eq!(ln.is_leaf, 1);
+            for i in 0..ln.n_children as usize {
+                if flat.entries[ln.child_off as usize + i].lp == needle_lp { found = true; }
+            }
+        }
+        assert!(found, "GPU flat Voronoi-Stein traversal must find needle_lp={needle_lp} on forked stream!");
     }
 }

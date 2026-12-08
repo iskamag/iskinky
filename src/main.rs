@@ -2991,8 +2991,12 @@ fn run_batch_paged(o: &Opts) {
     let ws_note = if let Some((nl, ns, bytes, copies, hits)) = eng.weight_stream_stats() {
         format!(" | wstream {nl}L/{ns}s: {:.1} GiB ({copies} dma, {hits} hit)", bytes as f64 / (1u64 << 30) as f64)
     } else { String::new() };
+    let tree_note = {
+        let td = eng.sparse_tree_gpu_dispatches();
+        if td > 0 { format!(" | tier2-tree-gpu {td} dispatches") } else { String::new() }
+    };
     eprintln!(
-        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}",
+        "[inkling batch-paged] {} seqs (peak B={}) | prefill {} tok (+{} cached, {} hits) @ {:.1} tok/s | decode {} tok in {} steps @ {:.1} tok/s ({:.2} ms/step) | wall {:.2?} | pages free SWA {}/{} full {}/{}{}{}{}{}",
         outcomes.len(), st.peak_batch,
         st.prompt_tokens, st.cached_tokens, st.prefix_hits,
         st.prompt_tokens as f64 / st.prompt_time.as_secs_f64().max(1e-9),
@@ -3001,7 +3005,7 @@ fn run_batch_paged(o: &Opts) {
         st.gen_time.as_secs_f64() * 1e3 / st.decode_steps.max(1) as f64,
         elapsed,
         st.free_swa_pages, st.total_swa_pages, st.free_full_pages, st.total_full_pages,
-        cpu_note, hot_note, ws_note,
+        cpu_note, hot_note, ws_note, tree_note,
     );
 }
 

@@ -303,3 +303,67 @@ fn batched_decode_shared_pid_matches_ungrouped() {
     assert!(argmax_ok >= total - 1, "shared-PID decode argmax {argmax_ok}/{total} too low");
     assert!(mean_kld < 5e-3, "shared-PID decode mean_kld={mean_kld} too large");
 }
+
+#[test]
+#[ignore]
+fn batched_decode_tier2_gpu_tree_matches_serial_with_holes() {
+    let _strict = crate::StrictParity::on();
+    struct TreeMinGuard(Option<String>);
+    impl Drop for TreeMinGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("INK_SPARSE_TREE_MIN_PAGES", v),
+                    None => std::env::remove_var("INK_SPARSE_TREE_MIN_PAGES"),
+                }
+            }
+        }
+    }
+    let _guard = TreeMinGuard(std::env::var("INK_SPARSE_TREE_MIN_PAGES").ok());
+    unsafe { std::env::set_var("INK_SPARSE_TREE_MIN_PAGES", "12"); }
+
+    let fmt = Some(inkling::kivi::KvFmt::Kivi72);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 1024,
+            streams: 2,
+            full_fmt: fmt,
+            swa_fmt: fmt,
+            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            ..Default::default()
+        },
+    );
+    assert!(eng.sparse_on());
+    let tk = Tokenizer::load(&eng.g);
+    // Stream 0: 640 tok (20 pages -> 15 cold candidates >= 12 -> GPU Tier-2 Radix-64 tree active!)
+    // Stream 1: 320 tok (10 pages -> below threshold -> Tier-1/identity in the exact same batch!)
+    let prompts = [prompt(640, 7), prompt(320, 9)];
+    let steps = 12;
+
+    let serial = run(&eng, &tk, &prompts, steps, false, false);
+    let d_serial = eng.sparse_tree_gpu_dispatches();
+    let (tracked0, tomb0) = eng.sparse_tree_stats(0);
+    assert!(d_serial > 0, "expected GPU Tier-2 tree dispatches during serial decode");
+    assert!(tracked0 >= 15 && !tomb0, "stream 0 tree must track >= 15 pages with 0 tombstones (got {tracked0}, tomb={tomb0})");
+
+    let batched = run(&eng, &tk, &prompts, steps, false, true);
+    let d_batch = eng.sparse_tree_gpu_dispatches();
+    assert!(d_batch > d_serial, "expected GPU Tier-2 tree dispatches during batched decode");
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with GPU Tier-2 tree"), &serial[s], &batched[s]);
+    }
+
+    // Turn-boundary `forget()` holes composed with GPU Tier-2 tree + mixed-length batching:
+    let holes_serial = run(&eng, &tk, &prompts, steps, true, false);
+    let holes_batched = run(&eng, &tk, &prompts, steps, true, true);
+    let (tracked_h, tomb_h) = eng.sparse_tree_stats(0);
+    assert!(!tomb_h && tracked_h >= 12, "forget() must leave 0 tombstones in CoW tree (got {tracked_h}, tomb={tomb_h})");
+    compare("stream 1: forget on stream 0 leaves stream 1 bit-exact under Tier-2 tree", &serial[1], &holes_serial[1]);
+    for s in 0..2 {
+        compare(&format!("stream {s}: batched vs serial with forget + GPU Tier-2 tree"), &holes_serial[s], &holes_batched[s]);
+    }
+    println!(
+        "[batch_page_set] GPU Tier-2 Radix-64 tree (kivi72): {steps} batched == serial (clean + turn-boundary forget), dispatches={d_batch}, tracked={tracked_h}, tombstones=0"
+    );
+}

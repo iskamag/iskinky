@@ -2011,6 +2011,9 @@ impl Engine {
             if seq < nr.len() { nr[seq] = true; }
             if let Some(tp) = st.tree_pool.as_ref() {
                 tp.borrow_mut().on_reset(seq);
+                if st.tree_roots_buf.borrow().is_some() {
+                    self.upload_sparse_tree_gpu(st);
+                }
             }
         }
     }
@@ -2021,31 +2024,73 @@ impl Engine {
             for v in st.stein_tracked.borrow_mut().iter_mut() { v.clear(); }
             st.stein_needs_reset.borrow_mut().fill(true);
             if let Some(tp) = st.tree_pool.as_ref() {
-                let mut pool = tp.borrow_mut();
-                for s in 0..st.streams { pool.on_reset(s); }
+                {
+                    let mut pool = tp.borrow_mut();
+                    for s in 0..st.streams { pool.on_reset(s); }
+                }
+                if st.tree_roots_buf.borrow().is_some() {
+                    self.upload_sparse_tree_gpu(st);
+                }
             }
         }
     }
 
+    /// Upload flattened GPU-resident Tier-2 Radix-64 buffers whenever `SparseTreePool` mutated.
+    /// Zero allocations and zero PCIe transfers while below `INK_SPARSE_TREE_MIN_PAGES` or between seals!
+    fn upload_sparse_tree_gpu(&self, st: &SparseState) {
+        let Some(tp_cell) = st.tree_pool.as_ref() else { return };
+        let Some(flat) = tp_cell.borrow_mut().take_gpu_flat_if_dirty() else { return };
+        let upload = |slot: &RefCell<Option<Buf>>, bytes: &[u8]| {
+            let need = bytes.len().max(64);
+            let mut b = slot.borrow_mut();
+            if b.as_ref().map_or(true, |buf| buf.length() < need) {
+                if b.is_some() { self.gpu.sync(); }
+                *b = Some(self.gpu.buffer_host(need.next_power_of_two()));
+            }
+            if !bytes.is_empty() {
+                b.as_ref().unwrap().write_range(0, bytes);
+            }
+        };
+        let nodes_b = unsafe {
+            std::slice::from_raw_parts(
+                flat.nodes.as_ptr() as *const u8,
+                flat.nodes.len() * std::mem::size_of::<crate::sparse_tree::GpuTreeNode>(),
+            )
+        };
+        let entries_b = unsafe {
+            std::slice::from_raw_parts(
+                flat.entries.as_ptr() as *const u8,
+                flat.entries.len() * std::mem::size_of::<crate::sparse_tree::GpuTreeEntry>(),
+            )
+        };
+        let roots_b = unsafe {
+            std::slice::from_raw_parts(flat.roots.as_ptr() as *const u8, flat.roots.len() * 4)
+        };
+        upload(&st.tree_nodes_buf, nodes_b);
+        upload(&st.tree_entries_buf, entries_b);
+        upload(&st.tree_roots_buf, roots_b);
+    }
+
     /// Synchronize stream `seq`'s Tier-2 `e-means` CoW Radix-64 semantic page table when active pages
-    /// reach `INK_SPARSE_TREE_MIN_PAGES` (default `4096` = `128K` tokens; zero-cost no-op below threshold).
+    /// reach `INK_SPARSE_TREE_MIN_PAGES` (default `4096` pages = `128K` tokens; zero-cost no-op below threshold).
+    /// Reads ONLY newly sealed pages' E8 descriptors (`6 KiB/page`, O(new_pages)) and uploads dirty GPU flat tables.
     fn sync_sparse_tree_stream(&self, seq: usize, upto_pages: usize) {
-        let (min_pages, key_by_pid, sink_pages, max_pages) = {
+        let (min_pages, key_by_pid, sink_pages, max_pages, n_slots) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             let Some(tp) = st.tree_pool.as_ref() else { return };
             let mp = tp.borrow().min_pages;
             if upto_pages < mp { return; }
-            (mp, st.key_by_pid, st.cfg.sink_pages, st.max_pages)
+            (mp, st.key_by_pid, st.cfg.sink_pages, st.max_pages, st.n_slots)
         };
         let end = upto_pages.min(max_pages);
-        let mapped: Vec<(u32, u32, u64)> = {
+        let (p0, mapped) = {
             let pg = self.paged.borrow();
             let Some(p) = pg.as_ref() else { return };
             let entries = &p.seqs[seq].full.entries;
             let lim = end.min(entries.len());
             let p0 = sink_pages.min(lim);
-            (p0..lim)
+            let m: Vec<(u32, u32, u64)> = (p0..lim)
                 .filter_map(|lp| {
                     if key_by_pid {
                         let pid = entries[lp];
@@ -2054,15 +2099,32 @@ impl Engine {
                         Some((lp as u32, lp as u32, 1u64))
                     }
                 })
-                .collect()
+                .collect();
+            (p0, m)
         };
         if mapped.len() < min_pages { return; }
         let sref = self.sparse.borrow();
         let st = sref.as_ref().unwrap();
-        let desc_bytes = st.desc_buf.read_range::<u8>(0, st.desc_buf.length());
-        if let Some(tp) = st.tree_pool.as_ref() {
-            tp.borrow_mut().sync_stream_e8(seq, &mapped, &desc_bytes);
+        let page_stride = n_slots * NKV * crate::sparse::E8_DESC_BYTES;
+        let desc_len = st.desc_buf.length();
+        let mut new_descs: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+        if let Some(tp_cell) = st.tree_pool.as_ref() {
+            {
+                let tp = tp_cell.borrow();
+                for &(lp, pid, gen) in &mapped {
+                    if tp.has_page(seq, lp, pid, gen) || new_descs.contains_key(&pid) { continue; }
+                    let off = pid as usize * page_stride;
+                    if off + page_stride <= desc_len {
+                        new_descs.insert(pid, st.desc_buf.read_range::<u8>(off, page_stride));
+                    }
+                }
+            }
+            let has_holes = mapped.len() != end.saturating_sub(p0);
+            let mut tp = tp_cell.borrow_mut();
+            tp.sync_stream_e8_incremental(seq, &mapped, &new_descs);
+            tp.set_stream_span(seq, p0, end, has_holes);
         }
+        self.upload_sparse_tree_gpu(st);
     }
 
     /// Tier-2 `CowSemanticTable` telemetry `(tracked_pages, has_tombstones)` for stream `seq`.
@@ -2072,6 +2134,11 @@ impl Engine {
             .as_ref()
             .and_then(|st| st.tree_pool.as_ref())
             .map_or((0, false), |tp| tp.borrow().stream_stats(seq))
+    }
+
+    /// Telemetry: number of `k_e8_score_select_b` batches that ran GPU-resident Tier-2 Radix-64 traversal.
+    pub fn sparse_tree_gpu_dispatches(&self) -> u64 {
+        self.sparse.borrow().as_ref().map_or(0, |st| st.tree_gpu_dispatches.get())
     }
 
     /// Dispatch `k_stein_accum_pages` for stream `seq` over direct physical page IDs `pids`
@@ -2543,6 +2610,10 @@ impl Engine {
 
         let mut batch_reqs: Vec<E8BatchReq> = Vec::with_capacity(reqs.len());
         let mut any_stein = false;
+        let mut any_tree = false;
+        let tree_gpu_ready = st.tree_nodes_buf.borrow().is_some()
+            && st.tree_entries_buf.borrow().is_some()
+            && st.tree_roots_buf.borrow().is_some();
         for req in reqs {
             let (c0, c1) = match req.cand_end {
                 Some(ce) => (st.cfg.sink_pages, ce),
@@ -2553,47 +2624,112 @@ impl Engine {
             let map_dst = unsafe { std::slice::from_raw_parts_mut(mapped_base.add(slice_off), st.max_pages) };
             let entries = &p.seqs[req.seq].full.entries;
             let lim = req.total_pages.min(entries.len());
+            let c1_lim = c1.min(lim);
+
+            // Activate GPU-resident Tier-2 O(log_64 N) Radix-64 Voronoi-Stein traversal whenever the stream's
+            // tree is populated and candidate range meets `INK_SPARSE_TREE_MIN_PAGES` (O(1) host work/step!).
+            let (use_tree, tree_contig) = if tree_gpu_ready {
+                if let Some(tp_cell) = st.tree_pool.as_ref() {
+                    let tp = tp_cell.borrow();
+                    let ok = c1_lim.saturating_sub(c0) >= tp.min_pages && tp.is_populated(req.seq, slot_i);
+                    let cg = ok && tp.range_is_contiguous(req.seq, c0, c1_lim);
+                    (ok, cg)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+
             let mut n_sinks = 0usize;
             let mut n_cand = 0usize;
             let mut n_mapped = 0usize;
-            let mut identity = true;
-            for page in 0..c0.min(lim) {
-                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                    n_mapped += 1;
-                    n_sinks += 1;
-                } else {
-                    identity = false;
-                }
-            }
-            for page in c0..c1.min(lim) {
-                let key = if st.key_by_pid {
-                    let pid = entries[page];
-                    if pid == crate::paged::INVALID { identity = false; continue; }
-                    pid
-                } else {
-                    page as u32
-                };
-                if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
-                n_cand += 1;
-                n_mapped += 1;
-            }
             let mut n_recent = 0usize;
-            for page in c1..lim {
-                if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                    n_mapped += 1;
-                    n_recent += 1;
+            let mut identity = true;
+
+            if use_tree {
+                any_tree = true;
+                for page in 0..c0.min(lim) {
+                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                        n_sinks += 1;
+                    } else {
+                        identity = false;
+                    }
+                }
+                if tree_contig {
+                    n_cand = c1_lim.saturating_sub(c0);
                 } else {
                     identity = false;
+                    for page in c0..c1_lim {
+                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                            n_cand += 1;
+                        }
+                    }
                 }
-            }
-            if !identity {
-                // Sparse `forget()` holes present: materialize dense ascending logical page map.
-                let mut wi = 0usize;
-                for page in 0..lim {
+                for page in c1_lim..lim {
                     if !st.key_by_pid || entries[page] != crate::paged::INVALID {
-                        let pg_u = page as u32;
-                        if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
-                        wi += 1;
+                        n_recent += 1;
+                    } else {
+                        identity = false;
+                    }
+                }
+                n_mapped = n_sinks + n_cand + n_recent;
+                if !identity {
+                    // Tree mode only needs sinks + recent in `MAPPED[0..n_sinks + n_recent]` (O(1), ~5 u32s!).
+                    let mut wi = 0usize;
+                    for page in 0..c0.min(lim) {
+                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                            let pg_u = page as u32;
+                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
+                            wi += 1;
+                        }
+                    }
+                    for page in c1_lim..lim {
+                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                            let pg_u = page as u32;
+                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
+                            wi += 1;
+                        }
+                    }
+                }
+            } else {
+                for page in 0..c0.min(lim) {
+                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                        n_mapped += 1;
+                        n_sinks += 1;
+                    } else {
+                        identity = false;
+                    }
+                }
+                for page in c0..c1_lim {
+                    let key = if st.key_by_pid {
+                        let pid = entries[page];
+                        if pid == crate::paged::INVALID { identity = false; continue; }
+                        pid
+                    } else {
+                        page as u32
+                    };
+                    if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
+                    n_cand += 1;
+                    n_mapped += 1;
+                }
+                for page in c1_lim..lim {
+                    if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                        n_mapped += 1;
+                        n_recent += 1;
+                    } else {
+                        identity = false;
+                    }
+                }
+                if !identity {
+                    // Sparse `forget()` holes present: materialize dense ascending logical page map.
+                    let mut wi = 0usize;
+                    for page in 0..lim {
+                        if !st.key_by_pid || entries[page] != crate::paged::INVALID {
+                            let pg_u = page as u32;
+                            if map_dst[wi] != pg_u { map_dst[wi] = pg_u; }
+                            wi += 1;
+                        }
                     }
                 }
             }
@@ -2616,9 +2752,9 @@ impl Engine {
                 seq: req.seq as u32,
                 list_slot: req.list_slot as u32,
                 sink_off: req.sink_off,
-                pad0: 0,
-                pad1: 0,
-                pad2: 0,
+                cand_c0: c0 as u32,
+                cand_c1: c1_lim as u32,
+                tree_flags: if use_tree { 1u32 } else { 0u32 },
             });
             out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
         }
@@ -2631,6 +2767,16 @@ impl Engine {
         let byte_off = cur * std::mem::size_of::<E8BatchReq>();
         st.e8_req_ring.write_range(byte_off, &batch_reqs);
         let reqs_ptr = (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64);
+        let (tree_nodes_ptr, tree_entries_ptr, tree_roots_ptr) = if any_tree {
+            st.tree_gpu_dispatches.set(st.tree_gpu_dispatches.get() + 1);
+            (
+                st.tree_nodes_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
+                st.tree_entries_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
+                st.tree_roots_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64),
+            )
+        } else {
+            (0, 0, 0)
+        };
         let ea = E8ScoreSelectBArgs {
             slot: slot_i as u32,
             n_slots: st.n_slots as u32,
@@ -2643,6 +2789,9 @@ impl Engine {
             reqs_ptr,
             ballot_ptr: st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64),
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+            tree_nodes_ptr,
+            tree_entries_ptr,
+            tree_roots_ptr,
         };
         self.go(e, C_ATTN, "k_e8_score_select_b", &ea, (batch_reqs.len(), NKV, 1), 256);
 
@@ -2967,7 +3116,7 @@ impl Engine {
                         n_sinks: sinks.len() as u32, n_cand: n_cand as u32,
                         top_k: cfg.top_k.min(n_cand) as u32, sel_off: 0,
                         prefetch_k: 0, pf_off: 0, seq: seq as u32,
-                        list_slot: list_slot as u32, sink_off, pad0: 0, pad1: 0, pad2: 0,
+                        list_slot: list_slot as u32, sink_off, cand_c0: 0, cand_c1: 0, tree_flags: 0,
                     };
                     let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
                     let mut cur = st.e8_req_cur.get();

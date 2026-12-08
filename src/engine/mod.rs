@@ -645,9 +645,9 @@ pub(super) struct E8BatchReq {
     pub seq: u32,
     pub list_slot: u32,
     pub sink_off: u32,
-    pub pad0: u32,
-    pub pad1: u32,
-    pub pad2: u32,
+    pub cand_c0: u32,
+    pub cand_c1: u32,
+    pub tree_flags: u32,
 }
 /// Zero-sync batched Platonic E8 scorer + per-KV-group RR Top-K + Ballot Carry + T_cut (`k_e8_score_select_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -657,6 +657,9 @@ struct E8ScoreSelectBArgs {
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
+    tree_nodes_ptr: u64,
+    tree_entries_ptr: u64,
+    tree_roots_ptr: u64,
 }
 /// Numerically stable fixed-point C=1 Stein additive page accumulator (`k_stein_accum_pages`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -927,6 +930,12 @@ struct SparseState {
     disk_pages_prefetched: Cell<u64>,
     /// Tier-2 `e-means` + CoW Radix-64 Lightcuts Voronoi-Stein page table (`> INK_SPARSE_TREE_MIN_PAGES`, default 4096)
     tree_pool: Option<RefCell<crate::sparse_tree::SparseTreePool>>,
+    /// Lazily allocated GPU-resident flat Tier-2 Radix-64 buffers (0 B VRAM below `INK_SPARSE_TREE_MIN_PAGES`)
+    tree_nodes_buf: RefCell<Option<Buf>>,
+    tree_entries_buf: RefCell<Option<Buf>>,
+    tree_roots_buf: RefCell<Option<Buf>>,
+    /// Telemetry: number of `sparse_select_batch_gpu` dispatches routed through GPU Tier-2 tree traversal
+    tree_gpu_dispatches: Cell<u64>,
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
@@ -2800,6 +2809,10 @@ impl Engine {
                     disk_pages_skipped: Cell::new(0),
                     disk_pages_prefetched: Cell::new(0),
                     tree_pool: crate::sparse_tree::SparseTreePool::from_env(n_str, n_full).map(RefCell::new),
+                    tree_nodes_buf: RefCell::new(None),
+                    tree_entries_buf: RefCell::new(None),
+                    tree_roots_buf: RefCell::new(None),
+                    tree_gpu_dispatches: Cell::new(0),
                 });
             }
         }

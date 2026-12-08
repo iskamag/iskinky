@@ -159,7 +159,7 @@ pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &su
         Get::Stats => {
             let s = shared.0.lock().unwrap().stats;
             let body = format!(
-                "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"disk_spills\":{},\"disk_promotions\":{},\"disk_entries\":{},\"disk_cache_bytes\":{},\"mounted_ikv\":{},\"mounted_pages\":{},\"prefilled_tokens\":{},\"padded_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
+                "{{\"admitted\":{},\"rejected\":{},\"completed\":{},\"cancelled\":{},\"queued\":{},\"prefilling\":{},\"decoding\":{},\"prompt_tokens\":{},\"cached_tokens\":{},\"gen_tokens\":{},\"prefill_chunks\":{},\"decode_steps\":{},\"peak_batch\":{},\"prefix_hits\":{},\"prefix_entries\":{},\"prefix_evictions\":{},\"chunk_hits\":{},\"chunk_entries\":{},\"chunk_reused_tokens\":{},\"span_injected_tokens\":{},\"scr_edits\":{},\"scr_replayed_tokens\":{},\"mount_replayed_tokens\":{},\"host_spills\":{},\"host_promotions\":{},\"host_prefix_entries\":{},\"host_chunk_entries\":{},\"host_cache_bytes\":{},\"disk_spills\":{},\"disk_promotions\":{},\"disk_entries\":{},\"disk_cache_bytes\":{},\"mounted_ikv\":{},\"mounted_pages\":{},\"prefilled_tokens\":{},\"padded_tokens\":{},\"free_swa_pages\":{},\"total_swa_pages\":{},\"free_full_pages\":{},\"total_full_pages\":{},\"reserved_swa_pages\":{},\"reserved_full_pages\":{},\"cpu_demotions\":{},\"cpu_promotions\":{},\"cpu_decode_tokens\":{},\"sparse_tree_gpu_dispatches\":{},\"spec_rounds\":{},\"spec_proposed\":{},\"spec_accepted\":{}}}\n",
                 s.admitted, s.rejected, s.completed, s.cancelled, s.queued, s.prefilling, s.decoding,
                 s.prompt_tokens, s.cached_tokens, s.gen_tokens, s.prefill_chunks, s.decode_steps,
                 s.peak_batch, s.prefix_hits, s.prefix_entries, s.prefix_evictions,
@@ -170,7 +170,7 @@ pub(super) fn get(route: &Get, stream: &mut TcpStream, shared: &Shared, cfg: &su
                 s.mounted_pages, s.prefilled_tokens, s.padded_tokens,
                 s.free_swa_pages, s.total_swa_pages, s.free_full_pages, s.total_full_pages,
                 s.reserved_swa_pages, s.reserved_full_pages, s.cpu_demotions, s.cpu_promotions,
-                s.cpu_decode_tokens, s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted);
+                s.cpu_decode_tokens, s.sparse_tree_gpu_dispatches, s.spec.verify_rounds, s.spec.draft_proposed, s.spec.draft_accepted);
             write_http_response(stream, "200 OK", "application/json", &body);
         }
         Get::ContextList => command_to(stream, shared, |g, tx| g.bus_cmds.push_back(BusCmd::List { tx })),

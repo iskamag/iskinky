@@ -69,6 +69,27 @@ struct E8ScoreArgs {
     uint pad3;
 };
 
+// Compact 288-byte GPU-resident Radix-64 Voronoi-Stein tree node (`src/sparse_tree.rs::GpuTreeNode`).
+struct GpuTreeNode {
+    ushort mu_wht[HD];  // 256 B: fp16 H_8(mean_k), exact same basis as q_sh[h] in k_e8_score_select_b
+    float  sigma2;      //   4 B: rotation-invariant isotropic cluster variance sum_d(var_d)/HD
+    float  log_cnt;     //   4 B: ln(max(1, count)) for Voronoi-Stein MGF priority
+    uint   child_off;   //   4 B: start offset in GpuTreeEntry[]
+    uint   n_children;  //   4 B: child count (1..64 internal, arbitrary leaf count)
+    uint   is_leaf;     //   4 B: 0 = internal (entry.lp = child node idx), 1 = leaf (entry.lp = lp, key = pid)
+    float  max_dl_var;  //   4 B: max intra-page delta variance in subtree (needle spike radius^2 / HD)
+    uint   pad1, pad2;
+};
+
+struct GpuTreeEntry {
+    uint lp;
+    uint key;
+};
+
+#define TREE_INT_BEAM   12u  // max internal nodes expanded per level (12 * 64 = 768 = 3 * E8_SCORE_TILE)
+#define TREE_LEAF_CAP   96u  // max leaves retained at leaf level (guarantees high needle recall at 40K..1M+)
+#define TREE_MAX_FC    768u  // exact capacity of pass_v[3][256] / pass_i[3][256] reused as LDS scratch
+
 struct E8BatchReq {
     uint  q_off;       // float offset in A for Q [24 * 128]
     float tau;         // log_scale tau
@@ -83,15 +104,20 @@ struct E8BatchReq {
     uint  seq;         // stream index (for Ballot Carry & Stein)
     uint  list_slot;   // list_slot index (for T_cut & SteinTok output)
     uint  sink_off;    // float offset in A for sink[24] (0xFFFFFFFF = disable Stein for this req)
-    uint  pad0, pad1, pad2;
+    uint  cand_c0;     // Tier-2 inclusive lower logical page bound
+    uint  cand_c1;     // Tier-2 exclusive upper logical page bound
+    uint  tree_flags;  // bit 0 = use GPU-resident Tier-2 Radix-64 Voronoi-Stein tree
 };
 
 struct E8ScoreSelectBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
     uint  ballot_gen, max_streams, pad0, pad1;
-    ulong reqs_ptr;     // const E8BatchReq *
-    ulong ballot_ptr;   // E8BallotSlot * [max_streams * n_slots * NKV] (0 = disabled)
-    ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
+    ulong reqs_ptr;         // const E8BatchReq *
+    ulong ballot_ptr;       // E8BallotSlot * [max_streams * n_slots * NKV] (0 = disabled)
+    ulong tcut_ptr;         // float * [max_list_slots * NKV * 3] (0 = disabled)
+    ulong tree_nodes_ptr;   // const GpuTreeNode * (0 = Tier-2 inactive)
+    ulong tree_entries_ptr; // const GpuTreeEntry * (0 = Tier-2 inactive)
+    ulong tree_roots_ptr;   // const uint * [streams * n_slots * NKV] (0 = Tier-2 inactive)
 };
 
 struct SteinAccumArgs {
@@ -501,15 +527,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ h16   lut[3][16][240];           // 23,040 B
     __shared__ float q_sh[3][HD];               //  1,536 B
     __shared__ float red[4][3];                 //     48 B
+    __shared__ float q_norm2[3];                //     12 B
     __shared__ uint  keys_tile[E8_SCORE_TILE];  //  1,024 B
-    __shared__ float pass_v[3][E8_SCORE_TILE];  //  3,072 B
-    __shared__ uint  pass_i[3][E8_SCORE_TILE];  //  3,072 B
+    __shared__ uint  lp_tile[E8_SCORE_TILE];    //  1,024 B
+    __shared__ float pass_v[3][E8_SCORE_TILE];  //  3,072 B (also fc_score[768] during Tier-2 descent)
+    __shared__ uint  pass_i[3][E8_SCORE_TILE];  //  3,072 B (also fc_id[768] during Tier-2 descent)
     __shared__ float top_v[3][E8_K_HEAD_CAP];   //  2,304 B
     __shared__ uint  top_i[3][E8_K_HEAD_CAP];   //  2,304 B
     __shared__ uint  pass_cnt[3];
     __shared__ float sum_sc[3], sum_sc2[3];
     __shared__ uint  act_out[E8_K_HEAD_CAP * 3]; // up to 576 active candidates (2,304 B)
     __shared__ uint  pf_out[E8_PF_G_STRIDE];     // up to 64 prefetch candidates (256 B)
+    __shared__ uint  front_cur[TREE_LEAF_CAP];   // 256 B
+    __shared__ float tree_sc[3][TREE_MAX_FC];    // 9,216 B: per-head Voronoi-Stein MGF scores (prevents head starvation!)
+    __shared__ uint  n_front_sh, n_fc_sh, tlen_sh, n_scored_sh;
+    __shared__ uint  cur_leaf_sh, cur_ent_sh, leaf_done_sh;
 
     // 1. Prepare the 3 query heads of group g (threads 0..127), then H_8 per 8D chunk.
     if (tid < 128u) {
@@ -531,6 +563,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         for (int h = 0; h < 3; h++) {
             const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
             const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
+            if (tid == 0u) q_norm2[h] = tot * f * f;
             q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid] * f, lane);
         }
     }
@@ -560,87 +593,311 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         sum_sc[tid] = 0.0f;
         sum_sc2[tid] = 0.0f;
     }
+    const uint tree_root = ((rq.tree_flags & 1u) != 0u && a.tree_roots_ptr != 0ull && a.tree_nodes_ptr != 0ull && a.tree_entries_ptr != 0ull)
+        ? ((const uint *) a.tree_roots_ptr)[((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g]
+        : 0xFFFFFFFFu;
+    const bool tree_mode = (tree_root != 0xFFFFFFFFu);
+    if (tid == 0u) {
+        n_scored_sh = 0u;
+    }
     threadgroup_barrier(0);
 
-    // 3. Stream ALL `nc` candidates in tiles of 256 (UNBOUNDED nc — zero 4096 cap!).
-    for (uint ci0 = 0u; ci0 < nc; ci0 += E8_SCORE_TILE) {
-        const uint tlen = min((uint) E8_SCORE_TILE, nc - ci0);
-        if (tid < tlen) keys_tile[tid] = KEYS[ci0 + tid];
-        if (tid < 3u) pass_cnt[tid] = 0u;
-        threadgroup_barrier(0);
+    // 3. Score candidate pages: either O(log_64 N) GPU-resident Tier-2 Radix-64 Voronoi-Stein traversal
+    //    (above INK_SPARSE_TREE_MIN_PAGES) OR unbounded Tier-1 linear 256-page streaming tiles.
+    if (tree_mode) {
+        const GpuTreeNode * T_NODES = (const GpuTreeNode *) a.tree_nodes_ptr;
+        const GpuTreeEntry * T_ENT = (const GpuTreeEntry *) a.tree_entries_ptr;
+        uint  * fc_id    = &pass_i[0][0]; // 768 uints reused cleanly before leaf scoring
 
-        float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
-        if (tid < tlen) {
-            const uint ci = ci0 + tid;
-            const uint key = keys_tile[tid];
-            const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
-            const float ks0 = float(((const h16 *) d.kb_sc)[0]);
-            const float ks1 = float(((const h16 *) d.kb_sc)[1]);
-            const float ks2 = float(((const h16 *) d.kb_sc)[2]);
-            const float ds0 = float(((const h16 *) d.dl_sc)[0]);
-            const float ds1 = float(((const h16 *) d.dl_sc)[1]);
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
-                #pragma unroll
-                for (uint b = 0u; b < 16u; b++) {
-                    s0 += float(lut[h][b][d.kb_idx[0][b]]);
-                    s1 += float(lut[h][b][d.kb_idx[1][b]]);
-                    s2 += float(lut[h][b][d.kb_idx[2][b]]);
-                    t0 += float(lut[h][b][d.dl_idx[0][b]]);
-                    t1 += float(lut[h][b][d.dl_idx[1][b]]);
-                }
-                const float sc = (ks0 * s0 + ks1 * s1 + ks2 * s2) + fabsf(ds0 * t0 + ds1 * t1);
-                my_sc[h] = sc;
-                const float thresh = top_v[h][k_head - 1u];
-                const uint thresh_i = top_i[h][k_head - 1u];
-                if (sc > thresh || (sc == thresh && ci < thresh_i)) {
-                    const uint slot_p = atomicAdd(&pass_cnt[h], 1u);
-                    pass_v[h][slot_p] = sc;
-                    pass_i[h][slot_p] = ci;
-                }
-            }
-        }
-        // Accumulate score mean/variance per head (for Ballot z-score!)
-        #pragma unroll
-        for (int h = 0; h < 3; h++) {
-            const float v = (tid < tlen) ? my_sc[h] : 0.0f;
-            const float ws1 = simd_sum(v);
-            const float ws2 = simd_sum(v * v);
-            if (lane == 0u) {
-                atomicAdd(&sum_sc[h], ws1);
-                atomicAdd(&sum_sc2[h], ws2);
-            }
+        if (tid == 0u) {
+            front_cur[0] = tree_root;
+            n_front_sh = 1u;
+            leaf_done_sh = (T_NODES[tree_root].is_leaf != 0u) ? 1u : 0u;
         }
         threadgroup_barrier(0);
 
-        // Merge passing items into sorted `top_v[h] / top_i[h]` — 3 heads in parallel (threads 0, 1, 2)!
-        if (tid < 3u) {
-            const uint h = tid;
-            const uint np = pass_cnt[h];
-            for (uint p = 0u; p < np; p++) {
-                const float v = pass_v[h][p];
-                const uint ci = pass_i[h][p];
-                const float last_v = top_v[h][k_head - 1u];
-                const uint last_i = top_i[h][k_head - 1u];
-                if (!(v > last_v || (v == last_v && ci < last_i))) continue;
-                int pos = (int) k_head - 1;
-                while (pos > 0) {
-                    const float pv = top_v[h][pos - 1];
-                    const uint pi = top_i[h][pos - 1];
-                    if (v > pv || (v == pv && ci < pi)) {
-                        top_v[h][pos] = pv;
-                        top_i[h][pos] = pi;
-                        pos--;
-                    } else {
-                        break;
+        // 3a. O(log_64 N) level-by-level per-head Voronoi-Stein MGF + 3-head Round-Robin beam descent!
+        //     Eliminates GQA head starvation across tree levels while keeping exact intra-page needle term.
+        for (uint lv = 0u; lv < 4u; lv++) {
+            if (leaf_done_sh != 0u) break;
+            if (tid == 0u) {
+                uint n_fc = 0u;
+                const uint nf = n_front_sh;
+                for (uint f = 0u; f < nf; f++) {
+                    const GpuTreeNode & fn = T_NODES[front_cur[f]];
+                    const uint nch = fn.n_children;
+                    for (uint c = 0u; c < nch && n_fc < TREE_MAX_FC; c++) {
+                        fc_id[n_fc++] = T_ENT[fn.child_off + c].lp;
                     }
                 }
-                top_v[h][pos] = v;
-                top_i[h][pos] = ci;
+                n_fc_sh = n_fc;
             }
+            threadgroup_barrier(0);
+
+            const uint n_fc = n_fc_sh;
+            if (n_fc == 0u) break;
+            // All 8 Wave32s score 8 child nodes simultaneously for ALL 3 GQA query heads!
+            for (uint ci = sg; ci < n_fc; ci += 8u) {
+                const uint nid = fc_id[ci];
+                const GpuTreeNode * cn = T_NODES + nid;
+                const h16 * mu = (const h16 *) cn->mu_wht;
+                const uint d0 = lane * 4u;
+                const float m0 = float(mu[d0 + 0u]);
+                const float m1 = float(mu[d0 + 1u]);
+                const float m2 = float(mu[d0 + 2u]);
+                const float m3 = float(mu[d0 + 3u]);
+                const float s2 = cn->sigma2;
+                const float dlv = cn->max_dl_var;
+                const float lc = cn->log_cnt;
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float p4 = q_sh[h][d0 + 0u] * m0 + q_sh[h][d0 + 1u] * m1
+                                   + q_sh[h][d0 + 2u] * m2 + q_sh[h][d0 + 3u] * m3;
+                    const float dot_h = simd_sum(p4);
+                    // Exact sub-Gaussian maximal inequality (Massart bound) for max_{p in subtree} q.k_p:
+                    //   E[max q.k] <= q.mu + sqrt(||q||^2 * sigma2 * 2*ln(count)) + sqrt(||q||^2 * max_dl_var)
+                    // Zero boilerplate inflation when sigma2 ~ 0; full extreme-value radius when diverse!
+                    const float spread = sqrtf(fmaxf(q_norm2[h] * s2 * fmaxf(2.0f * lc, 1.0f), 0.0f));
+                    const float spike  = sqrtf(fmaxf(q_norm2[h] * dlv, 0.0f));
+                    const float mgf = dot_h + spread + spike;
+                    if (lane == 0u) tree_sc[h][ci] = mgf;
+                }
+            }
+            threadgroup_barrier(0);
+
+            // Thread 0 performs exact 3-head Round-Robin selection into front_cur[0..keep] with adaptive child budget!
+            if (tid == 0u) {
+                const bool next_is_leaf = (T_NODES[fc_id[0]].is_leaf != 0u);
+                const uint n_rec = (rq.n_mapped & 0x7FFFFFFFu) - (rq.n_sinks + nc);
+                const uint max_keep = next_is_leaf
+                    ? min(max(max((uint) TREE_INT_BEAM, k_wide + n_rec + 4u), 64u), (uint) TREE_LEAF_CAP)
+                    : (uint) TREE_LEAF_CAP;
+                const uint limit = min(max_keep, n_fc);
+                uint keep = 0u;
+                uint next_ch_sum = 0u;
+                while (keep < limit) {
+                    bool progressed = false;
+                    #pragma unroll
+                    for (int h = 0; h < 3; h++) {
+                        if (keep >= limit) break;
+                        uint bi = 0xFFFFFFFFu;
+                        float bv = -INFINITY;
+                        for (uint j = 0u; j < n_fc; j++) {
+                            const float sc = tree_sc[h][j];
+                            if (sc > bv) { bv = sc; bi = j; }
+                        }
+                        if (bi == 0xFFFFFFFFu) continue;
+                        // Mark chosen index across all 3 heads so Round-Robin deduplicates in O(1)!
+                        tree_sc[0][bi] = -INFINITY;
+                        tree_sc[1][bi] = -INFINITY;
+                        tree_sc[2][bi] = -INFINITY;
+                        const uint chosen = fc_id[bi];
+                        if (!next_is_leaf) {
+                            const uint nch = T_NODES[chosen].n_children;
+                            if (keep > 0u && next_ch_sum + nch > (uint) TREE_MAX_FC) continue;
+                            next_ch_sum += nch;
+                        }
+                        front_cur[keep++] = chosen;
+                        progressed = true;
+                    }
+                    if (!progressed) break;
+                }
+                n_front_sh = keep;
+                leaf_done_sh = next_is_leaf ? 1u : 0u;
+            }
+            threadgroup_barrier(0);
+        }
+
+        // 3b. Stream shortlisted leaf entries in [cand_c0, cand_c1) in tiles of 256 through exact E8 LUT!
+        if (tid == 0u) {
+            cur_leaf_sh = 0u;
+            cur_ent_sh = 0u;
         }
         threadgroup_barrier(0);
+
+        for (;;) {
+            if (tid == 0u) {
+                uint tl = 0u;
+                uint li = cur_leaf_sh;
+                uint ei = cur_ent_sh;
+                const uint nf = n_front_sh;
+                while (li < nf && tl < (uint) E8_SCORE_TILE) {
+                    const GpuTreeNode & ln = T_NODES[front_cur[li]];
+                    const uint nch = ln.n_children;
+                    while (ei < nch && tl < (uint) E8_SCORE_TILE) {
+                        const GpuTreeEntry ent = T_ENT[ln.child_off + ei];
+                        ei++;
+                        if (ent.lp >= rq.cand_c0 && ent.lp < rq.cand_c1) {
+                            lp_tile[tl] = ent.lp;
+                            keys_tile[tl] = ent.key;
+                            tl++;
+                        }
+                    }
+                    if (ei >= nch) { li++; ei = 0u; }
+                }
+                cur_leaf_sh = li;
+                cur_ent_sh = ei;
+                tlen_sh = tl;
+                n_scored_sh += tl;
+            }
+            if (tid < 3u) pass_cnt[tid] = 0u;
+            threadgroup_barrier(0);
+
+            const uint tlen = tlen_sh;
+            if (tlen == 0u) break;
+
+            float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
+            if (tid < tlen) {
+                const uint lp = lp_tile[tid];
+                const uint key = keys_tile[tid];
+                const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
+                const float ks0 = float(((const h16 *) d.kb_sc)[0]);
+                const float ks1 = float(((const h16 *) d.kb_sc)[1]);
+                const float ks2 = float(((const h16 *) d.kb_sc)[2]);
+                const float ds0 = float(((const h16 *) d.dl_sc)[0]);
+                const float ds1 = float(((const h16 *) d.dl_sc)[1]);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+                    #pragma unroll
+                    for (uint b = 0u; b < 16u; b++) {
+                        s0 += float(lut[h][b][d.kb_idx[0][b]]);
+                        s1 += float(lut[h][b][d.kb_idx[1][b]]);
+                        s2 += float(lut[h][b][d.kb_idx[2][b]]);
+                        t0 += float(lut[h][b][d.dl_idx[0][b]]);
+                        t1 += float(lut[h][b][d.dl_idx[1][b]]);
+                    }
+                    const float sc = (ks0 * s0 + ks1 * s1 + ks2 * s2) + fabsf(ds0 * t0 + ds1 * t1);
+                    my_sc[h] = sc;
+                    const float thresh = top_v[h][k_head - 1u];
+                    const uint thresh_i = top_i[h][k_head - 1u];
+                    if (sc > thresh || (sc == thresh && lp < thresh_i)) {
+                        const uint slot_p = atomicAdd(&pass_cnt[h], 1u);
+                        pass_v[h][slot_p] = sc;
+                        pass_i[h][slot_p] = lp;
+                    }
+                }
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float v = (tid < tlen) ? my_sc[h] : 0.0f;
+                const float ws1 = simd_sum(v);
+                const float ws2 = simd_sum(v * v);
+                if (lane == 0u) {
+                    atomicAdd(&sum_sc[h], ws1);
+                    atomicAdd(&sum_sc2[h], ws2);
+                }
+            }
+            threadgroup_barrier(0);
+
+            if (tid < 3u) {
+                const uint h = tid;
+                const uint np = pass_cnt[h];
+                for (uint p = 0u; p < np; p++) {
+                    const float v = pass_v[h][p];
+                    const uint lp = pass_i[h][p];
+                    const float last_v = top_v[h][k_head - 1u];
+                    const uint last_i = top_i[h][k_head - 1u];
+                    if (!(v > last_v || (v == last_v && lp < last_i))) continue;
+                    int pos = (int) k_head - 1;
+                    while (pos > 0) {
+                        const float pv = top_v[h][pos - 1];
+                        const uint pi = top_i[h][pos - 1];
+                        if (v > pv || (v == pv && lp < pi)) {
+                            top_v[h][pos] = pv;
+                            top_i[h][pos] = pi;
+                            pos--;
+                        } else {
+                            break;
+                        }
+                    }
+                    top_v[h][pos] = v;
+                    top_i[h][pos] = lp;
+                }
+            }
+            threadgroup_barrier(0);
+        }
+    } else {
+        // Tier-1 linear streaming across ALL `nc` candidates in tiles of 256 (UNBOUNDED nc — zero 4096 cap!).
+        for (uint ci0 = 0u; ci0 < nc; ci0 += E8_SCORE_TILE) {
+            const uint tlen = min((uint) E8_SCORE_TILE, nc - ci0);
+            if (tid < tlen) keys_tile[tid] = KEYS[ci0 + tid];
+            if (tid < 3u) pass_cnt[tid] = 0u;
+            threadgroup_barrier(0);
+
+            float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
+            if (tid < tlen) {
+                const uint ci = ci0 + tid;
+                const uint key = keys_tile[tid];
+                const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
+                const float ks0 = float(((const h16 *) d.kb_sc)[0]);
+                const float ks1 = float(((const h16 *) d.kb_sc)[1]);
+                const float ks2 = float(((const h16 *) d.kb_sc)[2]);
+                const float ds0 = float(((const h16 *) d.dl_sc)[0]);
+                const float ds1 = float(((const h16 *) d.dl_sc)[1]);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+                    #pragma unroll
+                    for (uint b = 0u; b < 16u; b++) {
+                        s0 += float(lut[h][b][d.kb_idx[0][b]]);
+                        s1 += float(lut[h][b][d.kb_idx[1][b]]);
+                        s2 += float(lut[h][b][d.kb_idx[2][b]]);
+                        t0 += float(lut[h][b][d.dl_idx[0][b]]);
+                        t1 += float(lut[h][b][d.dl_idx[1][b]]);
+                    }
+                    const float sc = (ks0 * s0 + ks1 * s1 + ks2 * s2) + fabsf(ds0 * t0 + ds1 * t1);
+                    my_sc[h] = sc;
+                    const float thresh = top_v[h][k_head - 1u];
+                    const uint thresh_i = top_i[h][k_head - 1u];
+                    if (sc > thresh || (sc == thresh && ci < thresh_i)) {
+                        const uint slot_p = atomicAdd(&pass_cnt[h], 1u);
+                        pass_v[h][slot_p] = sc;
+                        pass_i[h][slot_p] = ci;
+                    }
+                }
+            }
+            // Accumulate score mean/variance per head (for Ballot z-score!)
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float v = (tid < tlen) ? my_sc[h] : 0.0f;
+                const float ws1 = simd_sum(v);
+                const float ws2 = simd_sum(v * v);
+                if (lane == 0u) {
+                    atomicAdd(&sum_sc[h], ws1);
+                    atomicAdd(&sum_sc2[h], ws2);
+                }
+            }
+            threadgroup_barrier(0);
+
+            // Merge passing items into sorted `top_v[h] / top_i[h]` — 3 heads in parallel (threads 0, 1, 2)!
+            if (tid < 3u) {
+                const uint h = tid;
+                const uint np = pass_cnt[h];
+                for (uint p = 0u; p < np; p++) {
+                    const float v = pass_v[h][p];
+                    const uint ci = pass_i[h][p];
+                    const float last_v = top_v[h][k_head - 1u];
+                    const uint last_i = top_i[h][k_head - 1u];
+                    if (!(v > last_v || (v == last_v && ci < last_i))) continue;
+                    int pos = (int) k_head - 1;
+                    while (pos > 0) {
+                        const float pv = top_v[h][pos - 1];
+                        const uint pi = top_i[h][pos - 1];
+                        if (v > pv || (v == pv && ci < pi)) {
+                            top_v[h][pos] = pv;
+                            top_i[h][pos] = pi;
+                            pos--;
+                        } else {
+                            break;
+                        }
+                    }
+                    top_v[h][pos] = v;
+                    top_i[h][pos] = ci;
+                }
+            }
+            threadgroup_barrier(0);
+        }
     }
 
     // 4. Thread 0 performs Cross-Layer Ballot Carry + Round-Robin interleave + sort + T_cut + Ballot publish.
@@ -651,6 +908,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     const uint n_recent = n_mapped - (n_sinks + nc);
     const uint n_sel = n_sinks + k_pick + n_recent;
     const bool emit_pf = (rq.prefetch_k > rq.top_k);
+    const uint n_stat = tree_mode ? n_scored_sh : nc;
 
     if (tid == 0u) {
         // 4a. Inject up to E8_BALLOT_CARRY high-z pages from strictly earlier full slots (0..a.slot-1).
@@ -660,8 +918,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         if (a.ballot_ptr != 0ull && a.slot > 0u && rq.seq < a.max_streams && cap_act >= 4u) {
             const E8BallotSlot * seq_ballots = ((const E8BallotSlot *) a.ballot_ptr)
                 + (ulong) rq.seq * (ulong) a.n_slots * NKV;
-            const uint cand_lo = mapped_id ? n_sinks : MAPPED[n_sinks];
-            const uint cand_hi = mapped_id ? (n_sinks + nc - 1u) : MAPPED[n_sinks + nc - 1u];
+            const uint cand_lo = tree_mode ? rq.cand_c0 : (mapped_id ? n_sinks : MAPPED[n_sinks]);
+            const uint cand_hi = tree_mode ? (rq.cand_c1 - 1u) : (mapped_id ? (n_sinks + nc - 1u) : MAPPED[n_sinks + nc - 1u]);
             uint carry_pg[E8_BALLOT_CARRY];
             float carry_z[E8_BALLOT_CARRY];
             #pragma unroll
@@ -693,25 +951,26 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         }
 
         // 4b. Publish this (seq, slot, g)'s strongest z-score needle into its dedicated Ballot slot.
-        if (a.ballot_ptr != 0ull && rq.seq < a.max_streams && nc >= 8u) {
+        if (a.ballot_ptr != 0ull && rq.seq < a.max_streams && n_stat >= 8u) {
             float best_z = -1.0f;
-            uint best_ci = 0xFFFFFFFFu;
-            const float inv_nc = 1.0f / float(nc);
+            uint best_val = 0xFFFFFFFFu;
+            const float inv_nc = 1.0f / float(n_stat);
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 const float mu = sum_sc[h] * inv_nc;
                 const float var = fmaxf(sum_sc2[h] * inv_nc - mu * mu, 1e-6f);
                 const float z = (top_v[h][0] - mu) * rsqrtf(var);
-                if (z > best_z && top_i[h][0] < nc) {
+                const bool valid = tree_mode ? (top_i[h][0] != 0xFFFFFFFFu) : (top_i[h][0] < nc);
+                if (z > best_z && valid) {
                     best_z = z;
-                    best_ci = top_i[h][0];
+                    best_val = top_i[h][0];
                 }
             }
             E8BallotSlot * bs = ((E8BallotSlot *) a.ballot_ptr)
                 + ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
             bs->gen = a.ballot_gen;
-            if (best_z >= E8_BALLOT_ZMIN && best_ci < nc) {
-                bs->page = mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci];
+            if (best_z >= E8_BALLOT_ZMIN && best_val != 0xFFFFFFFFu) {
+                bs->page = tree_mode ? best_val : (mapped_id ? (n_sinks + best_val) : MAPPED[n_sinks + best_val]);
                 bs->z = best_z;
             } else {
                 bs->page = 0xFFFFFFFFu;
@@ -732,10 +991,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 if (n_act >= cap_act && n_pf >= cap_pf) break;
                 const bool filling_act = (n_act < cap_act);
                 while (ptr[h] < k_head) {
-                    const uint ci = top_i[h][ptr[h]++];
+                    const uint raw_i = top_i[h][ptr[h]++];
                     if (filling_act) act_ptr[h] = ptr[h];
-                    if (ci >= nc) { ptr[h] = k_head; break; }
-                    const uint lp = mapped_id ? (n_sinks + ci) : MAPPED[n_sinks + ci];
+                    const bool end_ok = tree_mode ? (raw_i == 0xFFFFFFFFu) : (raw_i >= nc);
+                    if (end_ok) { ptr[h] = k_head; break; }
+                    const uint lp = tree_mode ? raw_i : (mapped_id ? (n_sinks + raw_i) : MAPPED[n_sinks + raw_i]);
                     bool dup = false;
                     for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) { dup = true; break; }
                     if (!dup) {
@@ -763,12 +1023,36 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             }
         }
 
-        // If k_pick exceeded k_head*3 (extremely huge top_k), fill deterministically from low indices
-        for (uint ci = 0u; ci < nc && n_act < cap_act; ci++) {
-            const uint lp = mapped_id ? (n_sinks + ci) : MAPPED[n_sinks + ci];
-            bool dup = false;
-            for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) { dup = true; break; }
-            if (!dup) act_out[n_act++] = lp;
+        // If k_pick exceeded available beam/heap entries, fill deterministically from valid candidate pages
+        if (tree_mode) {
+            if (n_act < cap_act) {
+                const GpuTreeNode * T_NODES = (const GpuTreeNode *) a.tree_nodes_ptr;
+                const GpuTreeEntry * T_ENT = (const GpuTreeEntry *) a.tree_entries_ptr;
+                for (uint li = 0u; li < n_front_sh && n_act < cap_act; li++) {
+                    const GpuTreeNode & ln = T_NODES[front_cur[li]];
+                    for (uint ei = 0u; ei < ln.n_children && n_act < cap_act; ei++) {
+                        const uint lp = T_ENT[ln.child_off + ei].lp;
+                        if (lp < rq.cand_c0 || lp >= rq.cand_c1) continue;
+                        bool dup = false;
+                        for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) { dup = true; break; }
+                        if (!dup) act_out[n_act++] = lp;
+                    }
+                }
+                if (mapped_id) {
+                    for (uint lp = rq.cand_c0; lp < rq.cand_c1 && n_act < cap_act; lp++) {
+                        bool dup = false;
+                        for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) { dup = true; break; }
+                        if (!dup) act_out[n_act++] = lp;
+                    }
+                }
+            }
+        } else {
+            for (uint ci = 0u; ci < nc && n_act < cap_act; ci++) {
+                const uint lp = mapped_id ? (n_sinks + ci) : MAPPED[n_sinks + ci];
+                bool dup = false;
+                for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) { dup = true; break; }
+                if (!dup) act_out[n_act++] = lp;
+            }
         }
 
         // Sort `act_out[0..n_act)` ascending (insertion sort; n_act typically 16..64 -> < 1 us!)
@@ -800,8 +1084,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         } else if (i < n_sinks + k_pick) {
             lp = act_out[i - n_sinks];
         } else {
-            const uint r_idx = n_sinks + nc + (i - (n_sinks + k_pick));
-            lp = mapped_id ? r_idx : MAPPED[r_idx];
+            const uint rec_i = i - (n_sinks + k_pick);
+            if (tree_mode) {
+                lp = mapped_id ? (rq.cand_c1 + rec_i) : MAPPED[n_sinks + rec_i];
+            } else {
+                const uint r_idx = n_sinks + nc + rec_i;
+                lp = mapped_id ? r_idx : MAPPED[r_idx];
+            }
         }
         SEL[i] = lp;
     }
