@@ -2582,7 +2582,21 @@ impl Engine {
                 let xq_moe = (chunk * TOPK * FF).div_ceil(64) * 64 + chunk * TOPK * (FF / 32) * 4;
                 let xq_dense = (chunk * NH * HD).div_ceil(64) * 64 + chunk * (NH * HD / 32) * 4;
                 let xq_bytes = xq_moe.max(xq_dense).max(1 << 20);
-                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4) + bdec_bytes + spec_scratch_bytes + xq_bytes + tbl_bytes + kivi_tmp_bytes + sparse_fixed_vram;
+                // Lazy packed-prefill buffers not covered above: fp16 GEMM scratch (`xg`, ctrl_b
+                // uses K=2*E), 4-slot packed metadata ring, late-reader loop-KV backup, plus a
+                // 128 MiB ROCm/KFD allocator cushion (`hipMemGetInfo` over-reports allocatable
+                // VRAM by ~62 MiB vs sysfs and first-dispatch/fragmentation needs headroom so
+                // auto-sized pools honor `INK_VRAM_RESERVE` under full B-stream load).
+                let xg_bytes = (chunk * 2 * E * 2).max(1 << 20);
+                let packed_meta_bytes = 4 * 65536;
+                let packed_kv_bak_bytes = if loop_kv.has_late_reader() {
+                    2 * 24 * chunk * NKV * HD * kvb0
+                } else { 0 };
+                let rocm_alloc_cushion = 128 << 20;
+                let act_headroom = ba_bytes.saturating_sub(eng.ar.total as usize * 4)
+                    + bdec_bytes + spec_scratch_bytes + xq_bytes + xg_bytes
+                    + packed_meta_bytes + packed_kv_bak_bytes + tbl_bytes
+                    + kivi_tmp_bytes + sparse_fixed_vram + rocm_alloc_cushion;
                 let avail = free.saturating_sub(act_headroom + reserve + extra_reserve_bytes);
                 let budget_bytes = match pb.total_mib {
                     Some(mib) => {

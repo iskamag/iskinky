@@ -136,11 +136,20 @@ unsafe impl Sync for Buf {}
 impl Buf {
     fn new_dev(len: usize) -> Buf {
         let mut p: *mut c_void = null_mut();
+        let n = len.max(16);
         unsafe {
-            chk(hipMalloc(&mut p, len.max(16)), "hipMalloc");
+            let e = hipMalloc(&mut p, n);
+            if e != 0 {
+                let (f, t) = mem_info();
+                let msg = std::ffi::CStr::from_ptr(hipGetErrorString(e)).to_string_lossy().into_owned();
+                panic!(
+                    "HIP error in hipMalloc({n} B = {:.2} MiB; free={:.2} MiB, total={:.2} MiB): {msg} ({e})",
+                    n as f64 / 1048576.0, f as f64 / 1048576.0, t as f64 / 1048576.0
+                );
+            }
             // Metal hands out zero-filled buffers and the engine relies on it (device-wide counters,
             // K/V cache, embeddings of unused slots); hipMalloc memory is undefined.
-            chk(hipMemset(p, 0, len.max(16)), "hipMemset");
+            chk(hipMemset(p, 0, n), "hipMemset");
         }
         Buf { len, st: Storage::Device(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
     }
