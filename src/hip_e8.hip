@@ -651,24 +651,52 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         threadgroup_barrier(0);
     }
 
-    // 4. Thread 0 performs Cross-Layer Ballot Carry + Round-Robin interleave + sort + T_cut + Ballot publish.
+    // 4. Thread 0 performs Cross-Layer Ballot Carry + Page-Boundary Continuation Carry (p+1)
+    //    + Round-Robin interleave + sort + T_cut + Ballot publish.
     if (tid == 0u) {
         uint n_act = 0u;
         const uint cap_act = min(k_pick, (uint) (E8_K_HEAD_CAP * 3));
+        const uint cand_lo = mapped_id ? n_sinks : MAPPED[n_sinks];
+        const uint cand_hi = mapped_id ? (n_sinks + nc - 1u) : MAPPED[n_sinks + nc - 1u];
+
+        auto push_act_unique = [&](uint lp) {
+            if (n_act >= cap_act) return;
+            for (uint u = 0u; u < n_act; u++) if (act_out[u] == lp) return;
+            act_out[n_act++] = lp;
+        };
+        auto is_mapped_cand = [&](uint lp) -> bool {
+            if (lp < cand_lo || lp > cand_hi) return false;
+            if (mapped_id) return true;
+            uint lo = 0u, hi = nc;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                const uint v = MAPPED[n_sinks + mid];
+                if (v == lp) return true;
+                if (v < lp) lo = mid + 1u;
+                else hi = mid;
+            }
+            return false;
+        };
+
+        const float z_min = (nc >= 8u)
+            ? fmaxf(E8_BALLOT_ZMIN, sqrtf(2.0f * logf(float(nc))) + 0.75f)
+            : E8_BALLOT_ZMIN;
+
         if (a.ballot_ptr != 0ull && a.slot > 0u && rq.seq < a.max_streams && cap_act >= 4u) {
             const E8BallotSlot * seq_ballots = ((const E8BallotSlot *) a.ballot_ptr)
                 + (ulong) rq.seq * (ulong) a.n_slots * NKV;
-            const uint cand_lo = mapped_id ? n_sinks : MAPPED[n_sinks];
-            const uint cand_hi = mapped_id ? (n_sinks + nc - 1u) : MAPPED[n_sinks + nc - 1u];
             uint carry_pg[E8_BALLOT_CARRY];
             float carry_z[E8_BALLOT_CARRY];
             #pragma unroll
-            for (uint c = 0u; c < E8_BALLOT_CARRY; c++) { carry_pg[c] = 0xFFFFFFFFu; carry_z[c] = E8_BALLOT_ZMIN; }
-            for (uint prev_s = 0u; prev_s < a.slot; prev_s++) {
+            for (uint c = 0u; c < E8_BALLOT_CARRY; c++) { carry_pg[c] = 0xFFFFFFFFu; carry_z[c] = z_min; }
+            // Scan all other slots (execution order != slot index: L23/P0 is slot 3 but executes after slots 4..7;
+            // `b.gen == a.ballot_gen` strictly gates to slots already executed on this step).
+            for (uint prev_s = 0u; prev_s < a.n_slots; prev_s++) {
+                if (prev_s == a.slot) continue;
                 const E8BallotSlot * bbase = seq_ballots + (ulong) prev_s * NKV;
                 for (uint bg = 0u; bg < NKV; bg++) {
                     const E8BallotSlot b = bbase[bg];
-                    if (b.gen != a.ballot_gen || b.page == 0xFFFFFFFFu || b.z < E8_BALLOT_ZMIN) continue;
+                    if (b.gen != a.ballot_gen || b.page == 0xFFFFFFFFu || b.z < z_min) continue;
                     if (b.page < cand_lo || b.page > cand_hi) continue;
                     bool dup = false;
                     for (uint c = 0u; c < E8_BALLOT_CARRY; c++) if (carry_pg[c] == b.page) dup = true;
@@ -686,11 +714,19 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 }
             }
             for (uint c = 0u; c < E8_BALLOT_CARRY && n_act < cap_act; c++) {
-                if (carry_pg[c] != 0xFFFFFFFFu) act_out[n_act++] = carry_pg[c];
+                if (carry_pg[c] != 0xFFFFFFFFu) {
+                    push_act_unique(carry_pg[c]);
+                    // Induction-head page-boundary continuation: when a needle prefix lands near the end
+                    // of top page `p`, its continuation token(s) spill into `p + 1` and get diluted in
+                    // `p + 1`'s 32-token summary. Carry `p + 1` for the #1 high-Z ballot winner.
+                    if (c == 0u && cap_act >= 8u && is_mapped_cand(carry_pg[c] + 1u)) {
+                        push_act_unique(carry_pg[c] + 1u);
+                    }
+                }
             }
         }
 
-        if (a.ballot_ptr != 0ull && rq.seq < a.max_streams && nc >= 8u) {
+        if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.seq < a.max_streams) || cap_act >= 8u)) {
             float best_z = -1.0f;
             uint best_ci = 0xFFFFFFFFu;
             const float inv_nc = 1.0f / float(nc);
@@ -704,15 +740,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                     best_ci = top_i[h][0];
                 }
             }
-            E8BallotSlot * bs = ((E8BallotSlot *) a.ballot_ptr)
-                + ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
-            bs->gen = a.ballot_gen;
-            if (best_z >= E8_BALLOT_ZMIN && best_ci < nc) {
-                bs->page = mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci];
-                bs->z = best_z;
-            } else {
-                bs->page = 0xFFFFFFFFu;
-                bs->z = 0.0f;
+            const bool hi_z = (best_z >= z_min && best_ci < nc);
+            const uint best_lp = hi_z ? (mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci]) : 0xFFFFFFFFu;
+            if (a.ballot_ptr != 0ull && rq.seq < a.max_streams) {
+                E8BallotSlot * bs = ((E8BallotSlot *) a.ballot_ptr)
+                    + ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                bs->gen = a.ballot_gen;
+                bs->page = best_lp;
+                bs->z = hi_z ? best_z : 0.0f;
+            }
+            // Same-layer high-Z continuation carry (also covers slot 0 / ballot-disabled runs).
+            if (hi_z && cap_act >= 8u && best_ci + 1u < nc) {
+                const uint next_lp = mapped_id ? (n_sinks + best_ci + 1u) : MAPPED[n_sinks + best_ci + 1u];
+                if (next_lp == best_lp + 1u) {
+                    push_act_unique(next_lp);
+                }
             }
         }
 
