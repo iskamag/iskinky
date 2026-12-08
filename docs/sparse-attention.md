@@ -178,6 +178,10 @@ Key properties:
 - **Scale-invariant consolidation (`ProtoModule::consolidate`):** Because mass-weighted `e-means`
   over weighted `ProtoAtom`s is closed under composition, arbitrarily many modules consolidate back
   into a fixed `K = 64` budget with zero hierarchy depth stacking.
+- **Generalization to sublinear persistent persona memory:** See
+  [sublinear-memory.md](sublinear-memory.md) for the fixed-distortion adaptive `ε`-net extension
+  (reusing the same NoPE weighted-measure `+ln(w_m)` softmax and Platonic E8 indexing with per-head
+  heterogeneous atom budgets and sink-margin-gated retention).
 
 ---
 
