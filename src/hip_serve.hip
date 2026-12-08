@@ -266,8 +266,8 @@ extern "C" __global__ void k_attn_b_packed(
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
@@ -293,8 +293,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }

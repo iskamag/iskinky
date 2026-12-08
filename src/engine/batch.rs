@@ -1099,9 +1099,11 @@ impl Engine {
         } else {
             (0, 0)
         };
-        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi },
+        let (stein_base_lo, stein_base_hi, stein_list_stride) = if !swa && listed { self.stein_tok_base_ptr() } else { (0, 0, 0) };
+        let mut ba = PagedAttnBArgs { pa: PagedAttnArgs { a, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi, stein_lo: 0, stein_hi: 0 },
                                        ntok: group.len() as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32,
-                                       pt_base, pt_stride, tok: [AttnTok::default(); 8], tok_ptr_lo, tok_ptr_hi };
+                                       pt_base, pt_stride, tok: [AttnTok::default(); 8], tok_ptr_lo, tok_ptr_hi,
+                                       stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0 };
         if group.len() <= 8 {
             ba.tok[..group.len()].copy_from_slice(group);
         }
@@ -1243,6 +1245,7 @@ impl Engine {
                     total_pages,
                     cand_end: None,
                     q_off: (b * d.stride) as u32 + ar.q,
+                    sink_off: (b * d.stride) as u32 + ar.sink,
                     tau,
                     parity: pos & 1,
                     emit_pf: true,

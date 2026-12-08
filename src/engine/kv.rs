@@ -8,10 +8,10 @@ use super::*;
 /// one command buffer (the `--loop-cd` contrast runs a decode inside a prefill chunk's).
 pub(super) fn page_set_slots(streams: usize) -> usize { 4 * streams }
 
-/// Dedicated `page_sets` slots for per-sub-block Quest sparse prefill (`encode_prefill_packed_core`
+/// Dedicated `page_sets` slots for per-sub-block 16-tok E8 sparse prefill (`encode_prefill_packed_core`
 /// and `encode_prefill_ex`), disjoint from decode/verify/prefetch slots.
 pub(super) fn pf_sparse_slots(streams: usize, chunk: usize) -> usize {
-    streams.max(chunk.div_ceil(crate::paged::KV_BLK)).max(16)
+    (chunk.div_ceil(16) + streams).max(32)
 }
 
 impl Engine {
@@ -201,6 +201,7 @@ impl Engine {
             if let Some(st) = self.sparse.borrow().as_ref() {
                 st.summarized_to[seq].set(0);
             }
+            self.stein_reset_stream(seq);
             let done_pages = state.n_pos / crate::paged::KV_BLK;
             self.summarize_full_pages(seq, done_pages, state.n_pos);
         }
@@ -231,8 +232,8 @@ impl Engine {
         page_set_slots(self.streams) + super::verify::page_set_slots() + self.streams + sb
     }
 
-    /// u32s between the page-set lists of `page_sets`: one stream's logical pages (+1 header word for prefetch lists)
-    pub(super) fn list_stride(&self) -> usize { self.max_ctx.div_ceil(crate::paged::KV_BLK) + 1 }
+    /// u32s between the page-set lists of `page_sets` (covers dense lists, per-KV-group E8 lists, and prefetch lists)
+    pub(super) fn list_stride(&self) -> usize { self.page_set_stride }
 
     /// Whether the stream maps every page of `seq`'s `kind` range `lo ..= hi` (the identity page set).
     pub(super) fn maps_range(&self, seq: usize, kind: usize, lo: usize, hi: usize) -> bool {
@@ -1991,27 +1992,188 @@ impl Engine {
         self.sparse.borrow().as_ref().map_or(0, |s| s.disk_pages_prefetched.get())
     }
 
-    /// Build always-resident Quest min/max summaries for the mapped complete full-attention pages
+    /// KV storage mode `(mode, kivi_bits)` for `k_summarize_e8_pages` / `k_stein_accum_pages`:
+    /// `0` = fp16/kv8, `1` = kv4, `2` = kivi64/kivi72.
+    fn e8_kv_mode(&self) -> (u32, u32) {
+        if self.full_fmt.is_kivi() {
+            (2u32, self.kivi_bits(false))
+        } else if self.kv4 {
+            (1u32, 0u32)
+        } else {
+            (0u32, 0u32)
+        }
+    }
+
+    /// Device pointer `(lo, hi)` of `SteinTok[list_slot * NKV]` for single-stream decode (`(0, 0)` if disabled).
+    pub(super) fn stein_tok_ptr(&self, list_slot: usize) -> (u32, u32) {
+        let sref = self.sparse.borrow();
+        let Some(buf) = sref.as_ref().and_then(|s| s.stein_tok_buf.as_ref()) else { return (0, 0); };
+        let p = (buf.dev_ptr() as u64) + (list_slot * NKV * crate::sparse::STEIN_TOK_BYTES) as u64;
+        (p as u32, (p >> 32) as u32)
+    }
+
+    /// Device base `(lo, hi, list_stride)` of `SteinTok` table for batched `PagedAttnBArgs` (`(0, 0, 0)` if disabled).
+    pub(super) fn stein_tok_base_ptr(&self) -> (u32, u32, u32) {
+        let sref = self.sparse.borrow();
+        let Some(buf) = sref.as_ref().and_then(|s| s.stein_tok_buf.as_ref()) else { return (0, 0, 0); };
+        let p = buf.dev_ptr() as u64;
+        (p as u32, (p >> 32) as u32, self.list_stride() as u32)
+    }
+
+    /// Mark stream `seq`'s Truncated-Stein accumulator as needing a clean zero+rebuild on next sync.
+    fn stein_reset_stream(&self, seq: usize) {
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            let mut tr = st.stein_tracked.borrow_mut();
+            if seq < tr.len() { tr[seq].clear(); }
+            let mut nr = st.stein_needs_reset.borrow_mut();
+            if seq < nr.len() { nr[seq] = true; }
+        }
+    }
+
+    /// Mark all streams' Truncated-Stein accumulators as needing a clean zero+rebuild.
+    fn stein_reset_all(&self) {
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            for v in st.stein_tracked.borrow_mut().iter_mut() { v.clear(); }
+            st.stein_needs_reset.borrow_mut().fill(true);
+        }
+    }
+
+    /// Dispatch `k_stein_accum_pages` for stream `seq` over direct physical page IDs `pids`
+    /// (`sign = +1` add, `-1` exact fixed-point integer cancel, `reset_first = true` zero before add).
+    fn run_stein_accum(&self, seq: usize, pids: &[u32], sign: i32, reset_first: bool) {
+        if pids.is_empty() && !reset_first { return; }
+        let (mode, kivi_bits) = self.e8_kv_mode();
+        let need_bytes = (pids.len() * 4).max(64);
+        {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
+            if st.stein_buf.is_none() || seq >= st.streams { return; }
+            let mut lbuf = st.stein_pid_buf.borrow_mut();
+            if lbuf.as_ref().map_or(true, |b| b.length() < need_bytes) {
+                *lbuf = Some(self.gpu.buffer_host(need_bytes.next_power_of_two()));
+            }
+            if !pids.is_empty() {
+                lbuf.as_ref().unwrap().write_range(0, pids);
+            }
+        }
+        let cb = self.gpu.cmd();
+        let e = Enc::new(&cb);
+        self.bind(&e);
+        {
+            let pg = self.paged.borrow();
+            let p = pg.as_ref().expect("stein accum without paged pool");
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let lbuf = st.stein_pid_buf.borrow();
+            e.buf(&p.full.buf, 0, 3);
+            e.buf(lbuf.as_ref().unwrap(), 0, 8);
+            e.buf(st.stein_buf.as_ref().unwrap(), 0, 9);
+            let a = SteinAccumArgs {
+                seq: seq as u32,
+                n_slots: st.n_slots as u32,
+                n_pages: p.full.n_pages as u32,
+                n_todo: pids.len() as u32,
+                mode,
+                kivi_bits,
+                reset_first: reset_first as u32,
+                sign,
+            };
+            e.pso(&self.gpu.pso("k_stein_accum_pages"));
+            e.bytes(&a, 5);
+            e.dispatch((st.n_slots, NKV, 1), 128);
+        }
+        e.unbind(3);
+        e.unbind(8);
+        e.unbind(9);
+        e.end();
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// Synchronize stream `seq`'s exact fixed-point `SteinHeadState` with its mapped sealed pages `[0..upto_pages)`.
+    /// Uses O(|delta|) exact integer subtraction (`sign = -1`) for unmapped/forgotten pages whose physical
+    /// buffers are still live (0.00e+00 drift!), falling back to clean `reset_first = 1` rebuild only if
+    /// an evicted physical page was already overwritten or the stream was reset.
+    fn sync_stein_stream(&self, seq: usize, upto_pages: usize) {
+        let (has_stein, key_by_pid, max_pages) = {
+            let sref = self.sparse.borrow();
+            let Some(st) = sref.as_ref() else { return };
+            if seq >= st.streams { return; }
+            (st.stein_buf.is_some(), st.key_by_pid, st.max_pages)
+        };
+        if !has_stein || !key_by_pid { return; }
+
+        let end = upto_pages.min(max_pages);
+        let (current, needs_reset, added, removed, can_sub) = {
+            let pg = self.paged.borrow();
+            let Some(p) = pg.as_ref() else { return };
+            let sref = self.sparse.borrow();
+            let st = sref.as_ref().unwrap();
+            let entries = &p.seqs[seq].full.entries;
+            // Exclude always-attended sink pages `[0..sink_pages)` from background Stein statistics
+            // so extreme BOS sink keys never inflate background `var_k` / MGF mass.
+            let p_start = st.cfg.sink_pages.min(end.min(entries.len()));
+            let mut cur: Vec<(u32, u64)> = Vec::with_capacity(end.min(entries.len()).saturating_sub(p_start));
+            for page in p_start..end.min(entries.len()) {
+                let pid = entries[page];
+                if pid != crate::paged::INVALID {
+                    cur.push((pid, p.full.pages.gen(pid)));
+                }
+            }
+            let tracked = st.stein_tracked.borrow();
+            let nr = st.stein_needs_reset.borrow()[seq];
+            if !nr && tracked[seq] == cur {
+                return;
+            }
+            let mut diff: std::collections::HashMap<(u32, u64), i32> = std::collections::HashMap::new();
+            for &k in &cur { *diff.entry(k).or_insert(0) += 1; }
+            for &k in &tracked[seq] { *diff.entry(k).or_insert(0) -= 1; }
+            let mut add = Vec::new();
+            let mut rem = Vec::new();
+            for ((pid, g), c) in diff {
+                if c > 0 {
+                    for _ in 0..c { add.push(pid); }
+                } else if c < 0 {
+                    for _ in 0..(-c) { rem.push((pid, g)); }
+                }
+            }
+            let ok_sub = !nr && rem.iter().all(|&(pid, old_g)| p.full.pages.gen(pid) == old_g);
+            (cur, nr, add, rem, ok_sub)
+        };
+
+        self.gpu.sync();
+        if can_sub {
+            if !removed.is_empty() {
+                let rem_pids: Vec<u32> = removed.iter().map(|&(pid, _)| pid).collect();
+                self.run_stein_accum(seq, &rem_pids, -1, false);
+            }
+            if !added.is_empty() {
+                self.run_stein_accum(seq, &added, 1, false);
+            }
+        } else {
+            let cur_pids: Vec<u32> = current.iter().map(|&(pid, _)| pid).collect();
+            self.run_stein_accum(seq, &cur_pids, 1, true);
+        }
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            st.stein_tracked.borrow_mut()[seq] = current;
+            st.stein_needs_reset.borrow_mut()[seq] = false;
+            let _ = needs_reset;
+        }
+    }
+
+    /// Build always-resident Platonic E8 descriptors (`PageE8Desc`, 96 B/hd-pg) and update the
+    /// exact fixed-point Truncated-Stein accumulator for mapped complete full-attention pages
     /// `[0 .. upto_pages)` of `seq`.
-    /// - In pid-keyed mode (resident pool): only physical pids whose `PageFreelist::gen` changed
-    ///   since their last summary are summarized (via direct pid list), so shared/mounted pages pay
-    ///   zero GPU work and `sync_stream_tables` never re-sweeps the context.
-    /// - In logical-page mode (disk tier): summarizes `[summarized_to[seq] .. upto_pages)`.
+    /// - In pid-keyed mode (resident & `--kv-host`): only physical pids whose `PageFreelist::gen` changed
+    ///   since their last descriptor build are summarized (zero redundant GPU work for shared/mounted pages).
+    /// - In logical-page mode (`--kv-disk`): summarizes `[summarized_to[seq] .. upto_pages)` while resident.
     pub(super) fn summarize_full_pages(&self, seq: usize, upto_pages: usize, n_pos: usize) {
-        let (key_by_pid, in_place_kivi, n_slots, max_pages) = {
+        let (key_by_pid, n_slots, max_pages, has_stein) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             if seq >= st.summarized_to.len() { return; }
-            (st.key_by_pid, st.in_place_kivi, st.n_slots, st.max_pages)
+            (st.key_by_pid, st.n_slots, st.max_pages, st.stein_buf.is_some())
         };
-        if in_place_kivi {
-            // Sealed KIVI full pages already embed their exact channel-wise FP8 (z, rng) bounds in
-            // the 256-byte K header; `k_score_pages_kivi` reads them in place (0 sync, 0 launch, 0 VRAM).
-            if let Some(st) = self.sparse.borrow().as_ref() {
-                st.summarized_to[seq].set(upto_pages.min(max_pages));
-            }
-            return;
-        }
         if key_by_pid {
             let end = upto_pages.min(max_pages);
             let mut todo: Vec<(u32, u64)> = Vec::new();
@@ -2036,12 +2198,15 @@ impl Engine {
             if !todo.is_empty() {
                 self.summarize_full_pids(&todo);
             }
+            if has_stein {
+                self.sync_stein_stream(seq, end);
+            }
             if let Some(st) = self.sparse.borrow().as_ref() {
                 st.summarized_to[seq].set(end);
             }
             return;
         }
-        let (page0, n_todo, pt_wrap) = {
+        let (page0, n_todo, pt_wrap, new_pids, needs_reset) = {
             let sref = self.sparse.borrow();
             let Some(st) = sref.as_ref() else { return };
             let prev = st.summarized_to[seq].get();
@@ -2049,8 +2214,18 @@ impl Engine {
             if end <= prev { return; }
             let pg = self.paged.borrow();
             let Some(p) = pg.as_ref() else { return };
-            (prev, end - prev, p.seqs[seq].full.wrap)
+            let entries = &p.seqs[seq].full.entries;
+            let p_start = prev.max(st.cfg.sink_pages);
+            let pids: Vec<u32> = (p_start..end.min(entries.len()))
+                .filter_map(|pg_i| {
+                    let pid = entries[pg_i];
+                    (pid != crate::paged::INVALID).then_some(pid)
+                })
+                .collect();
+            let nr = st.stein_needs_reset.borrow()[seq];
+            (prev, end - prev, p.seqs[seq].full.wrap, pids, nr)
         };
+        let (mode, kivi_bits) = self.e8_kv_mode();
         self.gpu.sync();
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
@@ -2062,12 +2237,10 @@ impl Engine {
             let st = sref.as_ref().unwrap();
             e.buf(&p.full.buf, 0, 3);
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
-            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 9);
-            let sum_kname = if self.full_fmt.is_kivi() { "k_summarize_full_kivi" } else { "k_summarize_full_pages" };
-            let sum_mode = if self.full_fmt.is_kivi() { self.kivi_bits(false) } else { self.kv4 as u32 };
-            e.pso(&self.gpu.pso(sum_kname));
+            e.buf(&st.desc_buf, 0, 9);
+            e.pso(&self.gpu.pso("k_summarize_e8_pages"));
             for slot_i in 0..n_slots {
-                let a = QuestSumArgs {
+                let a = E8SumArgs {
                     n_pages: p.full.n_pages as u32,
                     n_slots: n_slots as u32,
                     slot: slot_i as u32,
@@ -2076,7 +2249,10 @@ impl Engine {
                     n_todo: n_todo as u32,
                     n_pos: n_pos as u32,
                     key_by_pid: 0,
-                    is_kv4: sum_mode,
+                    mode,
+                    kivi_bits,
+                    pad0: 0,
+                    pad1: 0,
                 };
                 e.bytes(&a, 5);
                 e.dispatch((n_todo, NKV, 1), 128);
@@ -2088,15 +2264,22 @@ impl Engine {
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
+        if has_stein && (!new_pids.is_empty() || page0 == 0 || needs_reset) {
+            self.run_stein_accum(seq, &new_pids, 1, page0 == 0 || needs_reset);
+            if let Some(st) = self.sparse.borrow().as_ref() {
+                st.stein_needs_reset.borrow_mut()[seq] = false;
+            }
+        }
         if let Some(st) = self.sparse.borrow().as_ref() {
             st.summarized_to[seq].set(page0 + n_todo);
         }
     }
 
-    /// Summarize a direct list of complete physical full-attention pids `(pid, gen)` into `SUM[pid]`.
+    /// Summarize a direct list of complete physical full-attention pids `(pid, gen)` into `DESC[pid]`.
     fn summarize_full_pids(&self, todo: &[(u32, u64)]) {
         if todo.is_empty() { return; }
         let n_todo = todo.len();
+        let (mode, kivi_bits) = self.e8_kv_mode();
         self.gpu.sync();
         let pids: Vec<u32> = todo.iter().map(|&(pid, _)| pid).collect();
         let need_bytes = (n_todo * 4).max(64);
@@ -2120,12 +2303,10 @@ impl Engine {
             let lbuf = st.pid_list_buf.borrow();
             e.buf(&p.full.buf, 0, 3);
             e.buf(lbuf.as_ref().unwrap(), 0, 8);
-            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 9);
-            let sum_kname = if self.full_fmt.is_kivi() { "k_summarize_full_kivi" } else { "k_summarize_full_pages" };
-            let sum_mode = if self.full_fmt.is_kivi() { self.kivi_bits(false) } else { self.kv4 as u32 };
-            e.pso(&self.gpu.pso(sum_kname));
+            e.buf(&st.desc_buf, 0, 9);
+            e.pso(&self.gpu.pso("k_summarize_e8_pages"));
             for slot_i in 0..st.n_slots {
-                let a = QuestSumArgs {
+                let a = E8SumArgs {
                     n_pages: p.full.n_pages as u32,
                     n_slots: st.n_slots as u32,
                     slot: slot_i as u32,
@@ -2134,7 +2315,10 @@ impl Engine {
                     n_todo: n_todo as u32,
                     n_pos: 0,
                     key_by_pid: 1,
-                    is_kv4: sum_mode,
+                    mode,
+                    kivi_bits,
+                    pad0: 0,
+                    pad1: 0,
                 };
                 e.bytes(&a, 5);
                 e.dispatch((n_todo, NKV, 1), 128);
@@ -2156,18 +2340,13 @@ impl Engine {
         }
     }
 
-    /// True if stream `seq` has summarized Quest pages ready for sparse selection at `total_pages`
+    /// True if stream `seq` has summarized E8 descriptors ready for sparse selection at `total_pages`
     /// and pruning actually drops at least one mapped candidate page (composes cleanly with `forget`).
     pub(super) fn sparse_can_select(&self, seq: usize, total_pages: usize) -> bool {
         self.sparse.borrow().as_ref().is_some_and(|st| {
             if seq >= st.summarized_to.len() { return false; }
             let Some((c0, c1)) = st.cfg.candidate_range(total_pages) else { return false };
             if st.summarized_to[seq].get() < c1 { return false; }
-            if st.in_place_kivi {
-                let sealed_pages = self.kivi_tail_pos0_override.get()
-                    .map_or(total_pages.saturating_sub(1), |tp0| tp0 / crate::paged::KV_BLK);
-                if c1 > sealed_pages { return false; }
-            }
             if st.key_by_pid {
                 let pg = self.paged.borrow();
                 let Some(p) = pg.as_ref() else { return false };
@@ -2192,15 +2371,15 @@ impl Engine {
         if !st.cfg.enabled() || seq >= st.summarized_to.len() || done_pages == 0 {
             return None;
         }
+        if std::env::var("INK_SPARSE_PREFILL").ok().as_deref() == Some("0") {
+            return None;
+        }
         let c0 = st.cfg.sink_pages;
         let c1 = done_pages.saturating_sub(st.cfg.recent_pages);
         if c1 <= c0 + st.cfg.top_k || c1 > total_pages {
             return None;
         }
         if st.summarized_to[seq].get() < c1 {
-            return None;
-        }
-        if st.in_place_kivi && c1 > done_pages {
             return None;
         }
         if st.key_by_pid {
@@ -2293,12 +2472,10 @@ impl Engine {
         (sinks, cands, recent, cand_keys)
     }
 
-    /// Zero-copy fused batched GPU Quest scoring + deterministic top-K (+ optional dual-topK prefetch)
-    /// page selection across `reqs` in ONE dispatch per `QUEST_B_MAX` streams (`k_quest_score_select_b`,
-    /// zero global `scores_buf` traffic, zero PCIe score round-trip). Assumes slot 2 (`A`) is bound to
-    /// the arena base (`act` or `d.buf`) and each `req.q_off` includes any per-stream slice offset.
-    /// Hole-free: only mapped pages enter `cand_keys_buf` and `mapped_pages_buf`, with diff-guarded
-    /// direct writes so repeated full layers in a step avoid heap allocations and pinned-RAM dirtying.
+    /// Zero-copy fused batched Platonic E8 scorer + per-KV-group Round-Robin Top-K + Cross-Layer
+    /// Ballot Carry + `O(1)` Truncated-Stein U-Net bottleneck evaluation across `reqs` in ONE dispatch
+    /// (`k_e8_score_select_b` + optional `k_stein_eval_b`). Unbounded context (streaming 256-page tiles,
+    /// zero 4096-page cap!). Returns `(sel_off | SEL_PER_GROUP_BIT, n_sel)` per request.
     pub(super) fn sparse_select_batch_gpu(
         &self, e: &Enc, slot_i: usize, qclip_w: u32, reqs: &[QuestSelectReq],
     ) -> Vec<(u32, usize)> {
@@ -2308,13 +2485,7 @@ impl Engine {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("sparse_select_batch_gpu without paged pool");
 
-        let (mode, n_pages, kivi_bits) = if st.in_place_kivi {
-            e.buf(&p.full.buf, 0, 8);
-            (2u32, p.full.n_pages as u32, self.kivi_bits(false))
-        } else {
-            e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 8);
-            (self.kv4 as u32, 0u32, 0u32)
-        };
+        e.buf(&st.desc_buf, 0, 8);
         e.buf(self.page_sets.as_ref().expect("sparse selection without page sets"), 0, 9);
         e.buf(&st.cand_keys_buf, 0, 10);
         e.buf(&st.mapped_pages_buf, 0, 11);
@@ -2325,7 +2496,15 @@ impl Engine {
         let mapped_base = st.mapped_pages_buf.contents().as_ptr() as *mut u32;
         let mut out = Vec::with_capacity(reqs.len());
 
-        let mut batch_reqs: Vec<QuestBatchReq> = Vec::with_capacity(reqs.len());
+        // Advance Cross-Layer Ballot generation ONCE at the first full slot of each step.
+        if slot_i == 0 {
+            let nxt = st.ballot_gen.get().wrapping_add(1);
+            st.ballot_gen.set(if nxt == 0 { 1 } else { nxt });
+        }
+        let ballot_gen = st.ballot_gen.get().max(1);
+
+        let mut batch_reqs: Vec<E8BatchReq> = Vec::with_capacity(reqs.len());
+        let mut any_stein = false;
         for req in reqs {
             let (c0, c1) = match req.cand_end {
                 Some(ce) => (st.cfg.sink_pages, ce),
@@ -2380,12 +2559,12 @@ impl Engine {
                     }
                 }
             }
-            assert!(n_cand <= 4096, "k_quest_score_select_b supports <= 4096 candidate pages (128K ctx)");
             let k_pick = st.cfg.top_k.min(n_cand);
             let sel_off = (req.list_slot * list_stride) as u32;
             let emit_pf = req.emit_pf && has_hot_pf;
             let pf_off = if emit_pf { (self.pf_list_slot(req.seq) * list_stride) as u32 } else { 0 };
-            batch_reqs.push(QuestBatchReq {
+            if req.sink_off != u32::MAX { any_stein = true; }
+            batch_reqs.push(E8BatchReq {
                 q_off: req.q_off,
                 tau: req.tau,
                 slice_off: slice_off as u32,
@@ -2396,34 +2575,63 @@ impl Engine {
                 sel_off,
                 prefetch_k: if emit_pf { st.cfg.prefetch_k.min(n_cand) as u32 } else { 0 },
                 pf_off,
+                seq: req.seq as u32,
+                list_slot: req.list_slot as u32,
+                sink_off: req.sink_off,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
             });
-            out.push((sel_off, n_sinks + k_pick + n_recent));
+            out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
         }
 
-        let ring_cap = st.quest_req_ring.length() / std::mem::size_of::<QuestBatchReq>();
-        assert!(batch_reqs.len() <= ring_cap, "quest_req_ring capacity exceeded");
-        let mut cur = st.quest_req_cur.get();
+        let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
+        assert!(batch_reqs.len() <= ring_cap, "e8_req_ring capacity exceeded");
+        let mut cur = st.e8_req_cur.get();
         if cur + batch_reqs.len() > ring_cap { cur = 0; }
-        st.quest_req_cur.set(cur + batch_reqs.len());
-        let byte_off = cur * std::mem::size_of::<QuestBatchReq>();
-        st.quest_req_ring.write_range(byte_off, &batch_reqs);
-        let qa = QuestScoreSelectBArgs {
+        st.e8_req_cur.set(cur + batch_reqs.len());
+        let byte_off = cur * std::mem::size_of::<E8BatchReq>();
+        st.e8_req_ring.write_range(byte_off, &batch_reqs);
+        let reqs_ptr = (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64);
+        let ea = E8ScoreSelectBArgs {
             slot: slot_i as u32,
             n_slots: st.n_slots as u32,
             qclip_w,
             n_reqs: batch_reqs.len() as u32,
-            mode,
-            n_pages,
-            kivi_bits,
+            is_kv4: self.kv4 as u32,
+            ballot_gen,
+            max_streams: st.streams as u32,
             pad0: 0,
-            reqs_ptr: (st.quest_req_ring.dev_ptr() as u64) + (byte_off as u64),
+            reqs_ptr,
+            ballot_ptr: st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64),
+            tcut_ptr: st.tcut_buf.dev_ptr() as u64,
         };
-        self.go(e, C_ATTN, "k_quest_score_select_b", &qa, (batch_reqs.len(), 1, 1), 256);
+        self.go(e, C_ATTN, "k_e8_score_select_b", &ea, (batch_reqs.len(), NKV, 1), 256);
 
         e.unbind(8);
         e.unbind(9);
         e.unbind(10);
         e.unbind(11);
+
+        if any_stein {
+            if let (Some(sb), Some(stb)) = (st.stein_buf.as_ref(), st.stein_tok_buf.as_ref()) {
+                let sa = SteinEvalBArgs {
+                    slot: slot_i as u32,
+                    n_slots: st.n_slots as u32,
+                    qclip_w,
+                    n_reqs: batch_reqs.len() as u32,
+                    is_kv4: self.kv4 as u32,
+                    pad0: 0,
+                    pad1: 0,
+                    pad2: 0,
+                    reqs_ptr,
+                    tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+                    stein_ptr: sb.dev_ptr() as u64,
+                    out_ptr: stb.dev_ptr() as u64,
+                };
+                self.go(e, C_ATTN, "k_stein_eval_b", &sa, (batch_reqs.len(), NKV, 1), 128);
+            }
+        }
         out
     }
 
@@ -2431,9 +2639,9 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
         &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
-        q_off: u32, qclip_w: u32, tau: f32, parity: usize,
+        q_off: u32, sink_off: u32, qclip_w: u32, tau: f32, parity: usize,
     ) -> (u32, usize) {
-        let req = QuestSelectReq { seq, list_slot, total_pages, cand_end: None, q_off, tau, parity, emit_pf: true };
+        let req = QuestSelectReq { seq, list_slot, total_pages, cand_end: None, q_off, sink_off, tau, parity, emit_pf: true };
         self.sparse_select_batch_gpu(e, slot_i, qclip_w, &[req])[0]
     }
 
@@ -2494,10 +2702,10 @@ impl Engine {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("hot_cache without paged pool");
         let (pt_base, pt_stride) = p.pt_stripe(1);
-        let max_act_miss = reqs.iter().map(|r| r.n_sel).sum::<usize>().min(hc.cap_pages).min(1024);
+        let max_act_miss = reqs.iter().map(|r| r.n_sel * NKV).sum::<usize>().min(hc.cap_pages).min(1024);
         let pf_extra = st.cfg.prefetch_k.saturating_sub(st.cfg.top_k);
         let has_pf = pf_extra > 0;
-        let max_pf_miss = if has_pf { (reqs.len() * pf_extra).min(hc.cap_pages).min(512) } else { 0 };
+        let max_pf_miss = if has_pf { (reqs.len() * pf_extra * NKV).min(hc.cap_pages).min(512) } else { 0 };
 
         let n_reqs = reqs.len();
         let ring_cap = hc.reqs_ring.length() / std::mem::size_of::<HotPlanReq>();
@@ -2599,10 +2807,11 @@ impl Engine {
         cb
     }
 
-    /// Score candidate full-attention pages on GPU with Quest bounds, sync, select the narrow
-    /// attended set and the wide read-ahead set on CPU (one ranking, two cutoffs). Writes only the
-    /// attended pages into `list_slot`; returns the active set.
-    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
+    /// Score candidate full-attention pages on GPU with Platonic E8 descriptors (`k_score_pages_e8`),
+    /// sync, run exact 24-head Round-Robin selection on CPU (`--kv-disk` cold-page staging), and
+    /// evaluate the O(1) Truncated-Stein U-Net bottleneck token from VRAM state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sparse_score_and_select(&self, cx: &mut Cx, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize, q_off: u32, sink_off: u32, qclip_w: u32, tau: f32, parity: usize) -> Vec<u32> {
         let res_page = self.pgd().as_ref().filter(|d| d.on.get()).map_or(usize::MAX, |d| d.res_page.get());
         let (cfg, n_slots, key_by_pid, c0, c1, slice_off) = {
             let sref = self.sparse.borrow();
@@ -2617,45 +2826,28 @@ impl Engine {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
             st.cand_keys_buf.write_range(slice_off * 4, &cand_keys);
-            let cchunk = crate::sparse::QUEST_SCORE_CHUNK;
-            if st.in_place_kivi {
-                let pg = self.paged.borrow();
-                let p = pg.as_ref().expect("in-place KIVI Quest without paged pool");
-                let ka = KiviQuestScoreArgs {
-                    slot: slot_i as u32,
-                    n_slots: n_slots as u32,
-                    n_cand: n_cand as u32,
-                    q_off,
-                    qclip_w,
-                    n_pages: p.full.n_pages as u32,
-                    kivi_bits: self.kivi_bits(false),
-                    tau,
-                };
-                e.buf(&p.full.buf, 0, 8);
-                e.buf(&st.scores_buf, 0, 9);
-                e.buf(&st.cand_keys_buf, slice_off * 4, 10);
-                self.go(e, C_ATTN, "k_score_pages_kivi", &ka, (n_cand.div_ceil(cchunk), NKV, 1), 128);
-            } else {
-                let qa = QuestScoreArgs {
-                    slot: slot_i as u32,
-                    n_slots: n_slots as u32,
-                    n_cand: n_cand as u32,
-                    q_off,
-                    qclip_w,
-                    is_kv4: self.kv4 as u32,
-                    tau,
-                    pad0: 0,
-                };
-                e.buf(st.sum_buf.as_ref().expect("sum_buf"), 0, 8);
-                e.buf(&st.scores_buf, 0, 9);
-                e.buf(&st.cand_keys_buf, slice_off * 4, 10);
-                self.go(e, C_ATTN, "k_score_pages_quest", &qa, (n_cand.div_ceil(cchunk), NKV, 1), 128);
-            }
+            let cchunk = crate::sparse::E8_SCORE_CHUNK;
+            let ea = E8ScoreArgs {
+                slot: slot_i as u32,
+                n_slots: n_slots as u32,
+                n_cand: n_cand as u32,
+                q_off,
+                qclip_w,
+                is_kv4: self.kv4 as u32,
+                pad0: 0,
+                pad1: 0,
+                tau,
+                pad2: 0,
+            };
+            e.buf(&st.desc_buf, 0, 8);
+            e.buf(&st.scores_buf, 0, 9);
+            e.buf(&st.cand_keys_buf, slice_off * 4, 10);
+            self.go(e, C_ATTN, "k_score_pages_e8", &ea, (n_cand.div_ceil(cchunk), NKV, 1), 256);
             e.unbind(10);
             e.unbind(8);
             e.unbind(9);
         }
-        // Flush current command buffer to read back the tiny (n_cand * NKV * 4 B) score array from pinned RAM.
+        // Flush current command buffer to read back the tiny (n_cand * NKV * 3 * 4 B) score array from pinned RAM.
         let ncb = self.gpu.cmd();
         let oe = std::mem::replace(&mut cx.e, Enc::new(&ncb));
         oe.end();
@@ -2667,19 +2859,41 @@ impl Engine {
         let selection = {
             let sref = self.sparse.borrow();
             let st = sref.as_ref().unwrap();
-            let raw = unsafe { std::slice::from_raw_parts(st.scores_buf.dev_ptr() as *const f32, n_cand * NKV) };
-            let mut cand_scores = Vec::with_capacity(n_cand);
-            for ci in 0..n_cand {
-                let mut mx = f32::NEG_INFINITY;
-                for g in 0..NKV { mx = mx.max(raw[ci * NKV + g]); }
-                cand_scores.push(mx);
-            }
-            let selection = crate::sparse::select_mapped_dual(&sinks, &cands, &recent, cfg, &cand_scores);
+            let raw = unsafe { std::slice::from_raw_parts(st.scores_buf.dev_ptr() as *const f32, n_cand * NKV * 3) };
+            let (selection, tcut) = crate::sparse::select_mapped_rr_dual(&sinks, &cands, &recent, cfg, raw, NKV * 3);
             let dst = unsafe {
                 std::slice::from_raw_parts_mut((self.page_sets.as_ref().expect("page sets").dev_ptr() as *mut u32)
                     .add(list_slot * self.list_stride()), selection.active.len())
             };
             dst.copy_from_slice(&selection.active);
+            // Evaluate O(1) Truncated-Stein bottleneck token from VRAM state for split 0.
+            if sink_off != u32::MAX {
+                if let (Some(sb), Some(stb)) = (st.stein_buf.as_ref(), st.stein_tok_buf.as_ref()) {
+                    st.tcut_buf.write_range(list_slot * NKV * 3 * 4, &tcut);
+                    let req = E8BatchReq {
+                        q_off, tau, slice_off: 0, n_mapped: 0,
+                        n_sinks: sinks.len() as u32, n_cand: n_cand as u32,
+                        top_k: cfg.top_k.min(n_cand) as u32, sel_off: 0,
+                        prefetch_k: 0, pf_off: 0, seq: seq as u32,
+                        list_slot: list_slot as u32, sink_off, pad0: 0, pad1: 0, pad2: 0,
+                    };
+                    let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
+                    let mut cur = st.e8_req_cur.get();
+                    if cur + 1 > ring_cap { cur = 0; }
+                    st.e8_req_cur.set(cur + 1);
+                    let byte_off = cur * std::mem::size_of::<E8BatchReq>();
+                    st.e8_req_ring.write_range(byte_off, &[req]);
+                    let sa = SteinEvalBArgs {
+                        slot: slot_i as u32, n_slots: n_slots as u32, qclip_w, n_reqs: 1,
+                        is_kv4: self.kv4 as u32, pad0: 0, pad1: 0, pad2: 0,
+                        reqs_ptr: (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64),
+                        tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+                        stein_ptr: sb.dev_ptr() as u64,
+                        out_ptr: stb.dev_ptr() as u64,
+                    };
+                    self.go(&cx.e, C_ATTN, "k_stein_eval_b", &sa, (1, NKV, 1), 128);
+                }
+            }
             selection
         };
         self.pg_prefetch_pages(&selection.prefetch, slot_i, res_page);
@@ -2802,6 +3016,7 @@ impl Engine {
             st.pid_gen.borrow_mut().fill(0);
             for s in &st.summarized_to { s.set(0); }
         }
+        self.stein_reset_all();
     }
     /// the sliding-window pages of every stream as raw blocks, plus the page-table meta blob
     pub(super) fn paged_snapshot(&self) -> (Vec<u8>, Vec<u8>) {
@@ -2907,6 +3122,7 @@ impl Engine {
             st.disk_pages_skipped.set(0);
             st.disk_pages_prefetched.set(0);
         }
+        self.stein_reset_all();
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
         for m in self.embd_overrides.borrow_mut().iter_mut() { m.clear(); }
         for st in self.stream_think.borrow_mut().iter_mut() { *st = (0, false); }
@@ -3010,6 +3226,7 @@ impl Engine {
                 st.disk_pages_prefetched.set(0);
             }
         }
+        self.stein_reset_stream(seq);
         if seq == 0 {
             self.tier_reset();
         }

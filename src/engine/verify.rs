@@ -1003,6 +1003,7 @@ impl Engine {
                     total_pages: hi + 1,
                     cand_end: None,
                     q_off: (query * d.stride) as u32 + q_off,
+                    sink_off: (query * d.stride) as u32 + self.ar.sink,
                     tau,
                     parity,
                     emit_pf: false,
@@ -1124,6 +1125,7 @@ impl Engine {
                         total_pages: hi + 1,
                         cand_end: None,
                         q_off: (sp.slice0 * d.stride) as u32 + ar.q,
+                        sink_off: (sp.slice0 * d.stride) as u32 + ar.sink,
                         tau: vam.tau[rel_s0],
                         parity: sp.pos0 & 1,
                         emit_pf: false,
@@ -1137,6 +1139,9 @@ impl Engine {
                 for (i, (sel_off, n_sel)) in sparse_idx.into_iter().zip(sel_res) {
                     sparse_sets[i] = Some((sel_off, n_sel as u32));
                 }
+                let (slo, shi) = self.stein_tok_ptr(self.span_set_slot(0, early));
+                vam.stein_lo = slo;
+                vam.stein_hi = shi;
             }
             for (i, &sp) in spans.iter().enumerate() {
                 let rel_s0 = sp.slice0 - slice_base;
@@ -1152,7 +1157,11 @@ impl Engine {
                     self.page_set_list(sp.seq, kind, lo, hi, self.span_set_slot(i, early))
                 };
                 let (fpu, nkeys_u) = match set {
-                    Some((_, n_set)) => { vam.n_sel[i] = n_set; any_listed = true; (0usize, n_set as usize * crate::paged::KV_BLK) }
+                    Some((sel_off, n_set)) => {
+                        vam.n_sel[i] = n_set | (sel_off & crate::sparse::SEL_PER_GROUP_BIT);
+                        any_listed = true;
+                        (0usize, n_set as usize * crate::paged::KV_BLK)
+                    }
                     None => {
                         let fpu = vam.first_pos[rel_s0] as usize;
                         (fpu, (sp.pos0 + sp.ntok) - fpu)
@@ -1196,14 +1205,17 @@ impl Engine {
             if slice_base > 0 { e.buf(&d.buf, 0, 2); }
         } else {
             for (i, &sp) in spans.iter().enumerate() {
+                let (stein_base_lo, stein_base_hi, stein_list_stride) = if !l.swa { self.stein_tok_base_ptr() } else { (0, 0, 0) };
                 let mut ba = PagedAttnBArgs {
                     pa: PagedAttnArgs {
                         a: base, n_pages, slot: slot_i, pt_wrap, pad: 0,
                         local_n: late_reader as u32, local_idx: 0,
                         local_row_bytes, hot_desc_lo: 0, hot_desc_hi: 0,
+                        stein_lo: 0, stein_hi: 0,
                     },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8], tok_ptr_lo: 0, tok_ptr_hi: 0,
+                    stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0,
                 };
                 let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
                 let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };

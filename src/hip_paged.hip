@@ -31,7 +31,47 @@ struct PagedAttnArgs {
     uint local_row_bytes;
     uint hot_desc_lo;  // low 32 bits of VRAM `HotCacheDesc *` (0 = disabled)
     uint hot_desc_hi;  // high 32 bits of VRAM `HotCacheDesc *`
+    uint stein_lo;     // low 32 bits of VRAM `SteinTok *` for this token's [NKV] groups (0 = disabled)
+    uint stein_hi;     // high 32 bits of VRAM `SteinTok *`
 };
+
+// Synthetic Truncated-Stein U-Net bottleneck token per (list_slot, g): 1,552 B (16-byte aligned).
+struct SteinTok {
+    float l_bg[3];      // log Z_bg - sink[h] (-INFINITY when disabled / M_bg == 0)
+    float pad;
+    float v_bg[3][HD];  // mu_v + shrink[h] * (Sigma_vk @ q_h)
+};
+static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
+
+// Bit 31 of `sel_off` marks per-KV-group independent page lists (`SEL + base + g * (nkeys >> 5)`).
+__device__ __forceinline__ uint sel_resolve_group(uint raw_sel_off, uint nkeys, uint g) {
+    const bool per_g = (raw_sel_off & 0x80000000u) != 0u;
+    const uint base = raw_sel_off & 0x7FFFFFFFu;
+    return per_g ? (base + g * (nkeys >> 5)) : base;
+}
+
+__device__ __forceinline__ const SteinTok * pa_stein_tok(const PagedAttnArgs & pa, uint g) {
+    const ulong p = ((ulong) pa.stein_lo) | (((ulong) pa.stein_hi) << 32);
+    return p ? (((const SteinTok *) p) + g) : nullptr;
+}
+
+// Fold 1 synthetic Truncated-Stein bottleneck token `(l_bg, v_bg)` into split 0's `(M, L, O)`!
+// Exact for both single-split direct reduction and multi-split / `--kv-disk` deferred combines.
+__device__ __forceinline__ void stein_fold_token(
+    const SteinTok * st, uint sp, uint sp0, int h, ushort tid, float & M, float & L, float & O)
+{
+    if (sp == 0u && sp0 == 0u && st != nullptr) {
+        const float lb = st->l_bg[h];
+        if (lb > -1e20f) {
+            const float M2 = max(M, lb);
+            const float w_old = (M == -INFINITY) ? 0.0f : exp(M - M2);
+            const float w_bg = exp(lb - M2);
+            L = L * w_old + w_bg;
+            O = O * w_old + w_bg * st->v_bg[h][tid];
+            M = M2;
+        }
+    }
+}
 
 // GPU-resident VRAM hot-page cache descriptor for pinned Host-RAM full-attention KV (`--kv-host`).
 // Holds a small per-slot VRAM shadow of hot sealed full-attention pages (exact same per-page byte
@@ -137,6 +177,8 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
     __shared__ float red[4][8];
     __shared__ ulong pgs[PG_STAGE];
     const uint sp = tgp.x, g = tgp.y;
+    if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
+    const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
     // stage this split's page bases before the kernel's first barrier; every row the split reads (the
@@ -330,6 +372,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
                 O += w * ((const float *) os_[s2][h])[tid];
             }
         }
+        stein_fold_token(stein_tok, sp, a.sp0, h, tid, M, L, O);
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
         P[2 + tid] = O;
@@ -377,6 +420,8 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
     __shared__ float red[4][8];
     __shared__ ulong pgs[PG_STAGE];
     const uint sp = tgp.x, g = tgp.y;
+    if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
+    const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
     // stage this split's page bases before the kernel's first barrier; every row the split reads (the
@@ -571,6 +616,7 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
                 O += w * ((const float *) os_[s2][h])[tid];
             }
         }
+        stein_fold_token(stein_tok, sp, a.sp0, h, tid, M, L, O);
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
         P[2 + tid] = O;
@@ -614,7 +660,25 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
 // `slice` is the token's arena slice: a dispatch packs the readers of one page-set kind, so the grid's
 // z index is not the slice. `sel_off` is the token's page offset in the bound list (slot 10, listed).
 struct AttnTok { uint pos, nkeys, first_pos, kps, nsplit, sp0; float tau; uint par; uint sel_off, slice; };
-struct PagedAttnBArgs { PagedAttnArgs pa; uint ntok, tstride, cs_stride, pt_base, pt_stride; AttnTok tok[8]; uint tok_ptr_lo, tok_ptr_hi; };
+struct PagedAttnBArgs {
+    PagedAttnArgs pa;
+    uint ntok, tstride, cs_stride, pt_base, pt_stride;
+    AttnTok tok[8];
+    uint tok_ptr_lo, tok_ptr_hi;
+    uint stein_base_lo, stein_base_hi, stein_list_stride, stein_pad;
+};
+
+__device__ __forceinline__ void paged_attn_b_stein(const PagedAttnBArgs & B, const AttnTok & T, PagedAttnArgs & pa) {
+    if (B.stein_list_stride != 0u && (T.sel_off & 0x80000000u) != 0u) {
+        const ulong sbase = ((ulong) B.stein_base_lo) | (((ulong) B.stein_base_hi) << 32);
+        if (sbase != 0ull) {
+            const uint lslot = (T.sel_off & 0x7FFFFFFFu) / B.stein_list_stride;
+            const ulong sp = sbase + (ulong) lslot * NKV * sizeof(SteinTok);
+            pa.stein_lo = (uint) sp;
+            pa.stein_hi = (uint) (sp >> 32);
+        }
+    }
+}
 
 __device__ __forceinline__ const AttnTok & paged_attn_tok(const PagedAttnBArgs & B, uint tok) {
     const ulong p = ((ulong) B.tok_ptr_hi << 32) | (ulong) B.tok_ptr_lo;
@@ -630,6 +694,7 @@ __device__ __forceinline__ float * paged_attn_b_setup(
     pa = B.pa;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
+    paged_attn_b_stein(B, T, pa);
     if (((T.par >> 16) & 1u) != 0u) {
         pa.a.noown = 1u;
         pa.a.q_off    += T.slice * (NH * HD);
@@ -712,6 +777,7 @@ extern "C" __global__ void k_loopkv_attn_listed_b(void * __b0, void * __b1, void
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    paged_attn_b_stein(B, T, pa);
     k_loopkv_attn_d_impl<true>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
                         (const uint *) __b10, T.sel_off, (const uchar *) __b6, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
@@ -857,7 +923,7 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
@@ -872,7 +938,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
     const uint * pt = (const uint *) __b8;
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
@@ -1050,8 +1116,9 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
     for (uint r = sg; r < n_reqs; r += 8u) {
         const HotPlanReq & rq = s_reqs[r];
         const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
-        const uint * sp = SEL + rq.sel_off;
-        const uint ns = rq.n_sel;
+        const bool per_g = (rq.sel_off & 0x80000000u) != 0u;
+        const uint * sp = SEL + (rq.sel_off & 0x7FFFFFFFu);
+        const uint ns = per_g ? (rq.n_sel * NKV) : rq.n_sel;
         const uint slim = rq.sealed_lim;
         for (uint i = lane; i < ns; i += 32u) {
             const uint page = sp[i];
@@ -1158,20 +1225,24 @@ extern "C" __global__ void k_hot_cache_plan(void * __b0, void * __b1, void * __b
             const HotPlanReq & rq = s_reqs[r];
             if (rq.pf_off == 0xFFFFFFFFu) continue;
             const uint * pt = ((rq.par & 1u) ? PTAB1 : PTAB0) + a.pt_base + (ulong) rq.seq * a.pt_stride;
-            const uint * pf = SEL + rq.pf_off;
-            const uint npf = pf[0];
+            const bool per_g = (rq.sel_off & 0x80000000u) != 0u;
+            const uint g_lim = per_g ? NKV : 1u;
             const uint slim = rq.sealed_lim;
-            for (uint i = lane; i < npf; i += 32u) {
-                const uint page = pf[1u + i];
-                if (page >= slim) continue;
-                const uint pid = pt[page];
-                if (pid >= full_n) continue;
-                const ushort line = p2l[pid];
-                if (line < 0xFFFEu) {
-                    lstamp[line] = step; // already hot -> keep warm
-                } else if (line == 0xFFFFu) {
-                    const uint idx = atomicAdd(&n_raw_s, 1u);
-                    if (idx < 1024u) raw_miss_pids[idx] = pid;
+            for (uint gg = 0u; gg < g_lim; gg++) {
+                const uint * pf = SEL + rq.pf_off + (per_g ? gg * 64u : 0u);
+                const uint npf = pf[0];
+                for (uint i = lane; i < npf; i += 32u) {
+                    const uint page = pf[1u + i];
+                    if (page >= slim) continue;
+                    const uint pid = pt[page];
+                    if (pid >= full_n) continue;
+                    const ushort line = p2l[pid];
+                    if (line < 0xFFFEu) {
+                        lstamp[line] = step; // already hot -> keep warm
+                    } else if (line == 0xFFFFu) {
+                        const uint idx = atomicAdd(&n_raw_s, 1u);
+                        if (idx < 1024u) raw_miss_pids[idx] = pid;
+                    }
                 }
             }
         }
@@ -1316,6 +1387,7 @@ extern "C" __global__ void k_hot_cache_inval(void * __b0, void * __b1, void * __
 #include "hip_stats.hip"
 #include "hip_kv4.hip"
 #include "hip_kivi.hip"
+#include "hip_e8.hip"
 #include "hip_spec.hip"
 
 #endif

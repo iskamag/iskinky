@@ -628,6 +628,7 @@ extern "C" __global__ void k_loopkv_attn_kv4_listed_b(void * __b0, void * __b1, 
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
+    paged_attn_b_stein(B, T, pa);
     k_attn_paged_kv4_core<true, true>(PB, A + (ulong) T.slice * B.tstride, KV4, ptab + B.pt_base + (ulong) seq * B.pt_stride,
                           (const uint *) __b10, CS + (ulong) seq * B.cs_stride, pa, T.sel_off, CTR,
                           mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31),
@@ -1110,6 +1111,7 @@ struct VerifyAttnMultiArgs {
     float tau[8];
     uint sel_stride;
     uint n_sel[8];
+    uint stein_lo, stein_hi;
 };
 
 template <int FMT>
@@ -1136,9 +1138,13 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     const uint kps_i = va.kps[sp_i];
     const uint nkeys_i = va.nkeys_u[sp_i];
     const uint fpu_i = va.first_pos_u[sp_i];
-    const uint n_sel_i = va.n_sel[sp_i];
+    const uint n_sel_raw = va.n_sel[sp_i];
+    const bool sel_per_g = (n_sel_raw & 0x80000000u) != 0u;
+    const uint n_sel_i = n_sel_raw & 0x7FFFFFFFu;
     const bool is_sparse = (n_sel_i != 0u);
-    const uint * sel_sp = is_sparse ? (sel_all + (ulong) sp_i * va.sel_stride) : nullptr;
+    const uint * sel_sp = is_sparse ? (sel_all + (ulong) sp_i * va.sel_stride + (sel_per_g ? (ulong) g * n_sel_i : 0ull)) : nullptr;
+    const ulong stein_base = ((ulong) va.stein_lo) | (((ulong) va.stein_hi) << 32);
+    const SteinTok * stein_tok = (sel_per_g && stein_base != 0ull) ? (((const SteinTok *) stein_base) + (ulong) sp_i * NKV + g) : nullptr;
     const uint j0 = sp * kps_i;
     const uint j1 = min(nkeys_i, j0 + kps_i);
     if (j0 >= j1) return;
@@ -1303,6 +1309,21 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     }
 
     if (!active) return;
+    if (sp == 0u && stein_tok != nullptr) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const float lb = stein_tok->l_bg[h];
+            if (lb > -1e20f) {
+                const float M2 = max(m[h], lb);
+                const float w_old = (m[h] == -INFINITY) ? 0.0f : exp(m[h] - M2);
+                const float w_bg = exp(lb - M2);
+                const v4f vbg = *(const v4f *) (&stein_tok->v_bg[h][lane * 4u]);
+                l[h] = l[h] * w_old + w_bg;
+                o[h] = o[h] * w_old + vbg * w_bg;
+                m[h] = M2;
+            }
+        }
+    }
     const uint nsplit_i = va.nsplit[sp_i];
     if (nsplit_i == 1u) {
         #pragma unroll

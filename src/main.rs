@@ -771,7 +771,7 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     } else if eng.kv_host {
         let mut parts: Vec<String> = Vec::new();
         if eng.sparse_summary_bytes() > 0 {
-            parts.push(format!("{:.0} MiB Quest", mib(eng.sparse_summary_bytes())));
+            parts.push(format!("{:.0} MiB E8+Stein", mib(eng.sparse_summary_bytes())));
         }
         if eng.hot_cache_bytes() > 0 {
             let (hits, misses, pf) = eng.hot_cache_stats();
@@ -787,7 +787,11 @@ fn kv_note(eng: &Engine, n: usize) -> String {
         let q = if parts.is_empty() { String::new() } else { format!(" incl. {}", parts.join(" + ")) };
         format!("K/V cache{tag} {:.0} MiB VRAM{q} + {:.0} MiB Host RAM", mib(eng.mem().0), mib(eng.kv_host_bytes()))
     } else {
-        let q = if eng.sparse_in_place_kivi() { " (in-place Quest: 0 B)" } else { "" };
+        let q = if eng.sparse_summary_bytes() > 0 {
+            format!(" (incl. {:.0} MiB E8+Stein)", mib(eng.sparse_summary_bytes()))
+        } else {
+            String::new()
+        };
         format!("K/V cache{tag} {:.0} MiB{q}", mib(eng.mem().0))
     }
 }

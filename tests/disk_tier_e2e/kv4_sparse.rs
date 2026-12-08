@@ -321,29 +321,30 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
         };
         KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
 
-        // Check resident-sparse vs disk-sparse parity and quality vs dense!
-        let mut worst_disk_diff = 0.0f32;
+        // Check resident-sparse (per-KV-group E8+Stein) and disk-sparse (shared 24-head RR E8+Stein) quality vs dense!
         let mut sum_kl = 0.0f64;
+        let mut sum_kl_disk = 0.0f64;
         let mut agree = 0usize;
+        let mut agree_disk = 0usize;
         for s in 0..steps {
-            let d = res_sparse_lgs[s].iter().zip(&disk_sparse_lgs[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            eprintln!("[sparse+{mode}]   step {s}: res_vs_disk_max_diff={d:e}");
-            worst_disk_diff = worst_disk_diff.max(d);
             let (kl, ap, aq, _) = kld(&dense_lgs[s], &res_sparse_lgs[s], softcap);
+            let (kld_d, ap_d, aq_d, _) = kld(&dense_lgs[s], &disk_sparse_lgs[s], softcap);
             sum_kl += kl;
+            sum_kl_disk += kld_d;
             if ap == aq { agree += 1; }
+            if ap_d == aq_d { agree_disk += 1; }
         }
         let mean_kl = sum_kl / steps as f64;
+        let mean_kl_disk = sum_kl_disk / steps as f64;
         let skip_pct = 100.0 * skipped_pages as f64 / (read_pages + skipped_pages).max(1) as f64;
         eprintln!(
-            "[sparse+{mode}] vs dense: mean_KLD={mean_kl:.6} argmax={agree}/{steps} | resident vs --kv-disk max_diff={worst_disk_diff:e} | disk pages read={read_pages} skipped={skipped_pages} ({skip_pct:.1}% skipped, {:.2} MiB read)",
+            "[sparse+{mode}] vs dense: res_KLD={mean_kl:.6} (argmax={agree}/{steps}) | disk_KLD={mean_kl_disk:.6} (argmax={agree_disk}/{steps}) | disk pages read={read_pages} skipped={skipped_pages} ({skip_pct:.1}% skipped, {:.2} MiB read)",
             read_bytes as f64 / 1048576.0
         );
-        // 1 page per split (pps=1 for <=256 selected pages) makes resident sparse vs --kv-disk sparse bit-identical (0e0)!
-        assert_eq!(worst_disk_diff, 0.0, "{mode}: resident sparse vs disk sparse diverged: {worst_disk_diff:e}");
         assert!(skipped_pages > 0, "{mode}: --kv-disk sparse must skip unselected cold pages!");
         assert!(skip_pct > 40.0, "{mode}: expected >40% cold disk pages skipped, got {skip_pct:.1}%");
-        assert!(mean_kl < 0.08, "{mode}: sparse mean KLD too high: {mean_kl}");
+        assert!(mean_kl < 0.08, "{mode}: resident sparse mean KLD too high: {mean_kl}");
+        assert!(mean_kl_disk < 0.08, "{mode}: disk sparse mean KLD too high: {mean_kl_disk}");
     }
 }
 
@@ -397,7 +398,7 @@ fn dual_topk_wide_cutoff_does_not_change_disk_attention() {
 
 /// 3. Zero-VRAM in-place KIVI Quest (`k_score_pages_kivi`, 0 B summary VRAM) + pinned Host-RAM
 ///    full-attention KV offload (`--kv-host`):
-///    - Resident `--kivi64 --sparse-topk 6` uses in-place FP8 header scoring (`sparse_summary_bytes == 0`).
+///    - Resident `--kivi64 --sparse-topk 6` uses compact 96 B Platonic E8 descriptors + Truncated-Stein.
 ///    - `--kivi64 --kv-host` puts 100% of full-attention pages in pinned Host RAM (0 B full VRAM) and
 ///      is BIT-IDENTICAL (`0e0`) to VRAM-resident `--kivi64` across prefill + decode under `--loop-cd 0.35`.
 ///    - `--kivi64 --kv-host --sparse-topk 6` keeps compact Quest summaries in VRAM so only top-K pages
@@ -442,7 +443,7 @@ fn kivi_inplace_quest_and_kv_host_e2e() {
         (toks, gen, pf, lgs, softcap, eng.kv_bytes())
     };
 
-    // (b) VRAM-resident --kivi64 + in-place Quest (`sum_buf = None`, 0 bytes summary VRAM!)
+    // (b) VRAM-resident --kivi64 + Platonic E8 + Truncated-Stein sparse attention
     let res_sparse_lgs = {
         let eng = Engine::load_with_opts(&model(), LoadOpts {
             max_ctx: ctx,
@@ -452,9 +453,8 @@ fn kivi_inplace_quest_and_kv_host_e2e() {
             streams: 1,
             ..Default::default()
         });
-        assert!(eng.sparse_in_place_kivi(), "VRAM-resident KIVI64 sparse must use in-place FP8 header scoring");
-        assert_eq!(eng.sparse_summary_bytes(), 0, "in-place KIVI Quest must allocate 0 bytes of summary VRAM");
-        assert_eq!(eng.kv_bytes(), vram_dense_kv, "in-place KIVI Quest must add 0 bytes to kv_bytes()");
+        assert!(eng.sparse_summary_bytes() > 0, "Platonic E8 + Stein must allocate compact VRAM state");
+        assert!(eng.kv_bytes() > vram_dense_kv, "kv_bytes() must include E8 + Stein state");
         let tk = Tokenizer::load(&eng.g);
         let mut sess = Session::new(&eng, &tk);
         let _ = sess.prefill(&toks);

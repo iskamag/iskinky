@@ -390,7 +390,8 @@ impl Engine {
         if self.paged_mode && self.sparse_on() && done_pages > 0 {
             self.summarize_full_pages(seq, done_pages, p0);
         }
-        let pf_sparse_c1 = if self.paged_mode && self.sparse_on() {
+        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(129);
+        let pf_sparse_c1 = if self.paged_mode && self.sparse_on() && t >= pf_sparse_min {
             self.sparse_can_select_prefill(seq, done_pages, total_pages)
         } else {
             None
@@ -737,7 +738,7 @@ impl Engine {
                 let c1 = pf_sparse_c1.unwrap();
                 let done_pages = p0 / crate::paged::KV_BLK;
                 let slot_cap = self.pf_sparse_slot_cap();
-                let mut sb_len = 128usize;
+                let mut sb_len = 16usize;
                 while t.div_ceil(sb_len) > slot_cap && sb_len < t { sb_len *= 2; }
                 let n_sb = t.div_ceil(sb_len);
                 let mut pf_reqs: Vec<QuestSelectReq> = Vec::with_capacity(n_sb);
@@ -754,6 +755,7 @@ impl Engine {
                         total_pages: sb_total_pages,
                         cand_end: Some(c1),
                         q_off: b.q + ((sb1 - 1) * NH * HD) as u32,
+                        sink_off: u32::MAX,
                         tau,
                         parity: 0,
                         emit_pf: sb + 1 == n_sb,
@@ -1556,6 +1558,7 @@ impl Engine {
         // prefill, Sarathi unified prefill, KV-native writes, AND packed SWA replay) use GPU Quest
         // (`pf_sparse_subs`) + VRAM hot-cache via dedicated hole-free `pf_sparse_list_slot` slots!
         let mut pf_qual: Vec<Option<(Option<usize>, bool)>> = vec![None; segs.len()]; // (cand_end, is_wide_anchor)
+        let pf_sparse_min: usize = std::env::var("INK_SPARSE_PREFILL_MIN_TOK").ok().and_then(|v| v.parse().ok()).unwrap_or(129);
         if self.sparse_on() {
             for (si, s) in segs.iter().enumerate() {
                 if !is_pf_seg(si, s) { continue; }
@@ -1568,7 +1571,7 @@ impl Engine {
                     if can_sp {
                         pf_qual[si] = Some((None, true));
                     }
-                } else {
+                } else if s.len >= pf_sparse_min {
                     let done_pages = s.p0 / crate::paged::KV_BLK;
                     if let Some(c1) = self.sparse_can_select_prefill(s.seq, done_pages, total_pages) {
                         pf_qual[si] = Some((Some(c1), false));
@@ -1579,7 +1582,7 @@ impl Engine {
         // Pick sub-block length (power-of-two multiple of 64 >= max tile qt) so total sub-blocks
         // across all qualifying segments never exceeds `pf_sparse_slot_cap()`.
         let pf_slot_cap = self.pf_sparse_slot_cap();
-        let mut sb_len = 64usize;
+        let mut sb_len = 16usize;
         loop {
             let total_sbs: usize = pf_qual.iter().enumerate().filter_map(|(si, q)| {
                 q.map(|(_, is_single)| if is_single { 1 } else { segs[si].len.div_ceil(sb_len) })
@@ -1602,7 +1605,7 @@ impl Engine {
                             let last_pos = s.p0 + s.len - 1;
                             let total_pages = last_pos / crate::paged::KV_BLK + 1;
                             let list_slot = self.pf_sparse_list_slot(pf_sparse_subs.len());
-                            let sel_off = (list_slot * list_stride) as u32;
+                            let sel_off = ((list_slot * list_stride) as u32) | crate::sparse::SEL_PER_GROUP_BIT;
                             let n_sel = self.sparse_selected_count(s.seq, total_pages);
                             pf_sparse_subs.push(PfSparseSub {
                                 seq: s.seq,
@@ -1634,7 +1637,7 @@ impl Engine {
                                 let sb_last_pos = s.p0 + sb1 - 1;
                                 let sb_total_pages = sb_last_pos / crate::paged::KV_BLK + 1;
                                 let list_slot = self.pf_sparse_list_slot(pf_sparse_subs.len());
-                                let sel_off = (list_slot * list_stride) as u32;
+                                let sel_off = ((list_slot * list_stride) as u32) | crate::sparse::SEL_PER_GROUP_BIT;
                                 let n_sel = self.sparse_selected_count_prefill(s.seq, c1, sb_total_pages);
                                 pf_sparse_subs.push(PfSparseSub {
                                     seq: s.seq,
@@ -2019,14 +2022,16 @@ impl Engine {
         } else {
             (0, 0)
         };
+        let (stein_base_lo, stein_base_hi, stein_list_stride) = if !swa && listed { self.stein_tok_base_ptr() } else { (0, 0, 0) };
         let mut ba = PagedAttnBArgs {
-            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi },
+            pa: PagedAttnArgs { a: base, n_pages, slot: slot_i, pt_wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo, hot_desc_hi, stein_lo: 0, stein_hi: 0 },
             ntok: group.len() as u32,
             tstride: part_stride as u32,
             cs_stride: CS_SEQ as u32,
             pt_base, pt_stride,
             tok: [AttnTok::default(); 8],
             tok_ptr_lo, tok_ptr_hi,
+            stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0,
         };
         if group.len() <= 8 {
             ba.tok[..group.len()].copy_from_slice(group);
@@ -2307,6 +2312,7 @@ impl Engine {
                     total_pages: sub.total_pages,
                     cand_end: sub.cand_end,
                     q_off: b.q + (sub.q_tok_idx * NH * HD) as u32,
+                    sink_off: u32::MAX,
                     tau,
                     parity: 0,
                     emit_pf: sub.emit_pf,
@@ -2417,6 +2423,7 @@ impl Engine {
                         total_pages,
                         cand_end: None,
                         q_off: b.q + (t_idx * NH * HD) as u32,
+                        sink_off: b.sink + (t_idx * NH) as u32,
                         tau,
                         parity: pos & 1,
                         emit_pf: true,

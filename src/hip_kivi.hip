@@ -892,7 +892,7 @@ __device__ __forceinline__ void k_attn_b_kivi_launch(void * __b1, void * __b2, v
     PagedBRow pb;
     pb.pt = (const uint *) __b8; pb.sel = (const uint *) __b7;
     pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.n_slots = ka.n_slots; pb.seq = ka.seq; pb.tail_pos0 = ka.tail_pos0; pb.kivi_bits = ka.kivi_bits;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_body<QT, TH, ROWS_KIVI>(PB, A, (kv_t *) __b3, pa.a, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, &pb, pa.min_kpos);
@@ -925,8 +925,8 @@ __device__ __forceinline__ void k_attn_b_kivi_packed_launch(void * __b1, void * 
     pb.pt = ptab + pa.pt_base + seq * pa.pt_stride;
     pb.sel = (const uint *) __b7;
     pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0u;
+    pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0u;
     pb.n_slots = pk.n_slots; pb.seq = seq; pb.tail_pos0 = META[pk.tail_pos0_off + blockIdx.x]; pb.kivi_bits = pk.kivi_bits;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     AttnBArgs al = pa.a;
@@ -986,6 +986,8 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
     __shared__ float red[4][8];
     __shared__ float kbias[3], sink_s[3];
     const uint sp = tgp.x, g = tgp.y;
+    if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
+    const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
     const float * qclip = (const float *) (PB + a.qclip_w);
@@ -1258,6 +1260,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
                     O += w * ((const float *) os_[s2][h])[tid];
                 }
             }
+            stein_fold_token(stein_tok, sp, a.sp0, h, tid, M, L, O);
             const uint i = (g * 3u + h) * HD + tid;
             A[a.out_off + i] = (O / L) * sigm(A[a.gate_off + i]);
         }
@@ -1274,6 +1277,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
                 O += w * ((const float *) os_[s2][h])[tid];
             }
         }
+        stein_fold_token(stein_tok, sp, a.sp0, h, tid, M, L, O);
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
         P[2 + tid] = O;

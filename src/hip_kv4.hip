@@ -336,7 +336,7 @@ __device__ __forceinline__ void k_attn_b_kv4_launch(void * __b1, void * __b2, vo
     const AttnBArgs & a = pa.a;
     PagedBRow pb;
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off; pb.nkeys = pa.nkeys;
+    pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_body<QT, TH, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
@@ -466,8 +466,8 @@ extern "C" __global__ void k_attn_b_kv4_packed(
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<AQT, 128, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
@@ -492,8 +492,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_kv4_packed16(
     pb.n_pages = pa.n_pages;
     pb.slot = pa.slot;
     pb.wrap = pa.pt_wrap;
-    pb.sel_off = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0;
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
+    pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
     k_attn_b_tile_dispatch<16, 256, ROWS_KV4>(PB, A, (kv_t *) KV4, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
@@ -524,6 +524,8 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
     __shared__ float red[4][8];
     __shared__ float wsh[HD];
     const uint sp = tgp.x, g = tgp.y;
+    if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
+    const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
 
     const uint j0 = sp * a.kps;
     const uint total_j = a.nkeys;
@@ -692,6 +694,7 @@ __device__ __forceinline__ void k_attn_paged_kv4_core(
                 O += w * ((const float *) os_[s2][h])[tid];
             }
         }
+        stein_fold_token(stein_tok, sp, a.sp0, h, tid, M, L, O);
         float * P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
         if (tid == 0) { P[0] = M; P[1] = L; }
         P[2 + tid] = O;
