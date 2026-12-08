@@ -1,5 +1,5 @@
 //! Single-load end-to-end GPU test for the full production serving stack:
-//!   `batched (-b 4) + --kv4 + --sparse-topk 8 + --qualia (thinking-gated + ternary + v2 all levers) +
+//!   `batched (-b 4) + --kivi72 + --sparse-topk 8 + --qualia (thinking-gated + ternary + v2 all levers) +
 //!    --dspark (multi-turn + B=4 swarm) + DualSAM stochastic (temp>0) + --cpu-offload (demote/promote) +
 //!    unified NoPE .ikv chunk-reuse + --loop-cd 0.35 + hard ThinkingBudget + INK_CPU_MOE host-tiered MoE`
 //!
@@ -77,9 +77,9 @@ fn production_stack_unified_e2e() {
         &model(),
         LoadOpts {
             max_ctx,
-            kv8: false,
-            kv4: true,
-            // Exercise GPU-native multi-stream Quest sparse full-attention live across B=1, B=4, B=8,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+            // Exercise GPU-native multi-stream Platonic E8+Stein sparse full-attention live across B=1, B=4, B=8,
             // and DSpark/DualSAM verify (threshold = 2 + 8 + 2 = 12 pages = 384 tok, triggered by
             // both `ikv_query` (~2200 tok) and `long_a` (~650 tok)!).
             sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 2, recent_pages: 2 },
@@ -160,28 +160,28 @@ fn production_stack_unified_e2e() {
         }
         let mean_cpu = sum_kl_cpu / n_cpu as f64;
         let mean_gpu2 = sum_kl_gpu2 / n_gpu2 as f64;
-        eprintln!("[prod_stack] .qualia+kv4+loopcd CPU-offload parity: CPU KLD={mean_cpu:.6}, post-promote GPU KLD={mean_gpu2:.6}");
+        eprintln!("[prod_stack] .qualia+kivi72+loopcd CPU-offload parity: CPU KLD={mean_cpu:.6}, post-promote GPU KLD={mean_gpu2:.6}");
         assert!(mean_cpu < 0.02, "CPU+qualia KLD too high: {mean_cpu}");
         assert!(mean_gpu2 < 0.02, "post-promote GPU+qualia KLD too high: {mean_gpu2}");
         eng.reset_stream(0);
     }
 
-    // 3. Pack an `.ikv` cartridge under `--kv4 --qualia`, attach DSpark, and exercise the full
+    // 3. Pack an `.ikv` cartridge under `--kivi72 --qualia`, attach DSpark, and exercise the full
     //    `PagedBatchEngine` stack: DSpark multi-turn + thinking budget + .ikv chunk reuse + B=4 swarm + CPU offload.
     let ikv_path = std::env::temp_dir().join(format!("inkling_prod_stack_{}.ikv", std::process::id()));
     let doc_text = (0..18)
-        .map(|i| format!("Section {i}: The heterogeneous ROCm paged inference engine combines hybrid WHT-KV4 full attention, 8-bit SWA pages, loop-wise contrastive decoding, and NoPE cross-user chunk reuse without losing numerical stability.\n"))
+        .map(|i| format!("Section {i}: The heterogeneous ROCm paged inference engine combines LS-KIVI-72 paged KV, Platonic E8 sparse attention, loop-wise contrastive decoding, and NoPE cross-user chunk reuse without losing numerical stability.\n"))
         .collect::<String>();
     let hdr = pack_ikv(&eng, &tk, &doc_text, "prod_doc", PackOpts { bos_sink: 8, ..Default::default() }, &ikv_path)
-        .expect("pack_ikv under kv4+qualia");
+        .expect("pack_ikv under kivi72+qualia");
     assert_eq!(hdr.model_fp, fp_base, ".ikv header must carry model geometry fingerprint (invariant to .qualia)");
-    assert!(hdr.has_seam(), "v2 .ikv under kv4+qualia must carry trailing SWA+CS seam");
+    assert!(hdr.has_seam(), "v2 .ikv under kivi72+qualia must carry trailing SWA+CS seam");
 
-    // Also pack a sub-1024-tok pos-0 `.ikv` (`bos_sink=0`) with SWA+CS seam under `--kv4 --loop-cd --qualia`
+    // Also pack a sub-1024-tok pos-0 `.ikv` (`bos_sink=0`) with SWA+CS seam under `--kivi72 --loop-cd --qualia`
     // and verify 100% bit-exact zero-replay prefix reload!
     let ikv0_path = std::env::temp_dir().join(format!("inkling_prod_pos0_{}.ikv", std::process::id()));
     let hdr0 = pack_ikv(&eng, &tk, &doc_text, "prod_doc_pos0", PackOpts { bos_sink: 0, ..Default::default() }, &ikv0_path)
-        .expect("pack_ikv bos_sink=0 under kv4+qualia");
+        .expect("pack_ikv bos_sink=0 under kivi72+qualia");
     assert_eq!(hdr0.bos_stripped, 0);
     assert!(hdr0.has_seam());
     {
@@ -198,7 +198,7 @@ fn production_stack_unified_e2e() {
         };
         let seam_out = {
             let mut s1 = PagedBatchEngine::new(&eng, 2).with_prefix_sharing(true).with_chunk_reuse(true);
-            s1.mount_ikv(&ikv0_path).expect("mount pos0 .ikv under kv4+qualia");
+            s1.mount_ikv(&ikv0_path).expect("mount pos0 .ikv under kivi72+qualia");
             s1.admit(ServeReq::greedy(p0, 16, Some(tk.eos))).unwrap();
             let o = s1.run().pop().unwrap();
             let st = s1.stats();
@@ -206,7 +206,7 @@ fn production_stack_unified_e2e() {
             assert_eq!(o.cached_tokens, cart0.tokens.len());
             o
         };
-        assert_eq!(seam_out.tokens, ref_out.tokens, "pos-0 .ikv SWA+CS seam must be 100% bit-exact under kv4+loopcd+qualia");
+        assert_eq!(seam_out.tokens, ref_out.tokens, "pos-0 .ikv SWA+CS seam must be 100% bit-exact under kivi72+loopcd+qualia");
         eprintln!(
             "[prod_stack] pos-0 .ikv SWA+CS seam BIT-EXACT ({} tok reused, {} swa seam pages, 0 replay)",
             cart0.tokens.len(), hdr0.n_swa_pages
@@ -262,7 +262,7 @@ fn production_stack_unified_e2e() {
         assert!(!out1[0].tokens.is_empty());
         let st1 = srv.stats();
         eprintln!(
-            "[prod_stack] Turn 1 (DSpark+qualia+kv4+budget): gen={} tok, verify_rounds={}, draft_acc={}/{}",
+            "[prod_stack] Turn 1 (DSpark+qualia+kivi72+budget): gen={} tok, verify_rounds={}, draft_acc={}/{}",
             out1[0].tokens.len(), st1.spec.verify_rounds, st1.spec.draft_accepted, st1.spec.draft_proposed,
         );
         assert!(st1.spec.verify_rounds > 0, "Turn 1 must exercise DSpark verify rounds");
@@ -408,7 +408,7 @@ fn production_stack_unified_e2e() {
             sam_out[0].tokens.len(), sam_out[1].tokens.len());
         assert!(sam_rounds >= 1, "Stochastic B=2 echo must run speculative verify rounds");
 
-        // 3d3. B=8 swarm burst (kv4 + sparse + loopcd + qualia + DSpark sync retention through B=8->1 drain!)
+        // 3d3. B=8 swarm burst (kivi72 + sparse + loopcd + qualia + DSpark sync retention through B=8->1 drain!)
         let b8_prompts = [
             "List 3 prime numbers.",
             "Name 3 noble gases.",
@@ -548,7 +548,7 @@ fn production_stack_unified_e2e() {
 }
 
 /// Verify host-tiered `INK_CPU_MOE` expert offload composes cleanly with `B=2` batched decode,
-/// Zero-Shadow Dual-Row Loop-CD Tail, `--kv4`, `--sparse-topk`, `--qualia`, and DSpark verify!
+/// Zero-Shadow Dual-Row Loop-CD Tail, `--kivi72`, `--sparse-topk`, `--qualia`, and DSpark verify!
 #[test]
 #[ignore]
 fn production_cpu_moe_swarm_e2e() {
@@ -562,8 +562,8 @@ fn production_cpu_moe_swarm_e2e() {
         &model(),
         LoadOpts {
             max_ctx,
-            kv8: false,
-            kv4: true,
+            full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+            swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
             sparse: SparseCfg { top_k: 4, prefetch_k: 0, sink_pages: 2, recent_pages: 2 },
             streams: 2,
             page_budget: Some(PageBudget::from_env()),
@@ -609,7 +609,7 @@ fn production_cpu_moe_swarm_e2e() {
     assert!(out.iter().any(|o| o.id == id1 && !o.tokens.is_empty()));
     let st = srv.stats();
     eprintln!(
-        "[prod_cpu_moe] INK_CPU_MOE=2 + kv4 + sparse + qualia + loopcd + DSpark B=2 PASS: peak_B={}, verify_rounds={}, acc={}/{}",
+        "[prod_cpu_moe] INK_CPU_MOE=2 + kivi72 + sparse + qualia + loopcd + DSpark B=2 PASS: peak_B={}, verify_rounds={}, acc={}/{}",
         st.peak_batch, st.spec.verify_rounds, st.spec.draft_accepted, st.spec.draft_proposed
     );
     assert!(st.spec.verify_rounds >= 1, "cpu_moe B=2 swarm must run speculative verify rounds");

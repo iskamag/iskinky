@@ -43,7 +43,7 @@ Design: [multi-stream.md](multi-stream.md).
   `_sg`/`_h` kernels; use the int8/FMA consumers.
 - Sampler: per-sequence logits; batch argmax/top-k later.
 - Memory: with a 512 MiB reserve, 16K fp16 single-stream fits; several short sequences fit at 1-4K;
-  32K single-stream and 4x8K paged need kv8 (WHT-KV4 remains the next step down). Full-slot pages
+  32K single-stream and 4x8K paged need kv8 or KIVI72/64. Full-slot pages
   dominate long contexts.
 
 Sources: `PagedKvPool`, `SeqSlot`, `PrefixCache`, continuous batching in
@@ -121,7 +121,7 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
   are dense over the whole context and cannot be reconstructed from a window; the 40 SWA slots only
   need the last 1024 rows.
 - On-disk MVP: 32-token page records, LRU, `O_DIRECT`/`fadvise` (Linux `F_NOCACHE` is currently
-  zero, so the existing disk tier is not actually uncached). Copy kv8/KV4 records raw; never
+  zero, so the existing disk tier is not actually uncached). Copy kv8/KIVI records raw; never
   re-quantize on copy.
 - Related work: SuffixReplay <https://arxiv.org/abs/2609.33477>, AnchorKV
   <https://arxiv.org/abs/2611.00117>, RISK-KV <https://arxiv.org/abs/2610.29544>.
@@ -134,8 +134,7 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
 4. Shared-KV swarm MVP (8-16 agents; latent path; novelty filter; summarizer).
 5. SCR same-length reuse, then page-table relocation + W=3 repair.
 6. On-disk exact paste, then optional bounded replay/compaction.
-7. Compression as a KLD-gated step: kv8 is implemented (opt-in `--kv8`, quality measured); WHT-KV4
-   is not.
+7. Compression as a KLD-gated step: `--kv8` and `--kivi72` (CLI default) / `--kivi64` are implemented.
 
 ## Blockers / gotchas
 

@@ -1,5 +1,5 @@
-//! Packed WHT-KV4 prefill bit-exactness + auto single-stream `--spec-lookup` in `PagedBatchEngine`.
-//! Shared onto `ikv_swarm_cache`'s `--kv4` Engine to avoid a redundant 14 GiB Engine::load.
+//! Packed LS-KIVI-72 prefill bit-exactness + auto single-stream `--spec-lookup` in `PagedBatchEngine`.
+//! Shared onto `ikv_swarm_cache`'s `--kivi72` Engine to avoid a redundant 14 GiB Engine::load.
 
 use inkling::engine::Engine;
 use inkling::serve::{PagedBatchEngine, ServeReq};
@@ -40,10 +40,10 @@ fn single_stream_greedy(eng: &Engine, tk: &Tokenizer, prompt: &[u32], steps: usi
     out
 }
 
-pub fn check_kv4_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
+pub fn check_kivi_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
     // Single-vs-packed token equality is a bit-exactness check: pin the reference geometry.
     let _strict = crate::StrictParity::on();
-    // 1. Packed KV4 prefill must match single-stream KV4 paged prefill token-for-token!
+    // 1. Packed KIVI72 prefill must match single-stream KIVI72 paged prefill token-for-token!
     let p0 = synth_prompt(73, 1);
     let p1 = synth_prompt(109, 2);
     let ref_g0 = single_stream_greedy(eng, tk, &p0, 8);
@@ -54,8 +54,8 @@ pub fn check_kv4_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
     let outs = sched.run();
     assert_eq!(outs[0].id, id0);
     assert_eq!(outs[1].id, id1);
-    assert_eq!(outs[0].tokens, ref_g0, "packed KV4 seq 0 diverged from single-stream KV4");
-    assert_eq!(outs[1].tokens, ref_g1, "packed KV4 seq 1 diverged from single-stream KV4");
+    assert_eq!(outs[0].tokens, ref_g0, "packed KIVI72 seq 0 diverged from single-stream KIVI72");
+    assert_eq!(outs[1].tokens, ref_g1, "packed KIVI72 seq 1 diverged from single-stream KIVI72");
 
     // 2. Auto single-stream --spec-lookup in PagedBatchEngine must match greedy bit-for-bit!
     let code_prompt = tk.encode(
@@ -74,10 +74,10 @@ pub fn check_kv4_packed_and_spec_lookup(eng: &Engine, tk: &Tokenizer) {
     let st = spec.stats();
     assert_eq!(spec_out[0].tokens, base_out[0].tokens, "PagedBatchEngine --spec-lookup diverged from greedy");
     assert!(st.spec.verify_rounds > 0 && st.spec.draft_accepted > 0, "expected speculative drafts accepted");
-    assert_eq!(st.free_swa_pages, st.total_swa_pages, "SWA leak after kv4+spec_lookup");
-    assert_eq!(st.free_full_pages, st.total_full_pages, "full leak after kv4+spec_lookup");
+    assert_eq!(st.free_swa_pages, st.total_swa_pages, "SWA leak after kivi72+spec_lookup");
+    assert_eq!(st.free_full_pages, st.total_full_pages, "full leak after kivi72+spec_lookup");
     eprintln!(
-        "[paged_serve_kv4] kv4 packed exact + spec-lookup exact ({} tok, rounds={}, acc={}/{} = {:.1}%, 0 leaks)",
+        "[paged_serve_kivi] kivi72 packed exact + spec-lookup exact ({} tok, rounds={}, acc={}/{} = {:.1}%, 0 leaks)",
         spec_out[0].tokens.len(), st.spec.verify_rounds, st.spec.draft_accepted, st.spec.draft_proposed,
         100.0 * st.spec.accept_rate()
     );

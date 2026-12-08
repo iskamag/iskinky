@@ -1,5 +1,5 @@
 //! The prefill's page-set reader (docs/shared-kv.md §4.1), end to end through the engine: the identity
-//! page list is the contiguous range, bit for bit, single-stream and packed (fp16 and `--kv4` rows).
+//! page list is the contiguous range, bit for bit, single-stream and packed (fp16 and `--kivi72` rows).
 //! The forced identity list is full attention only (a sliding-window list moves at the front, so forcing
 //! it would race the chunk pipeline; the harness covers the SWA tile's listed read). `forget` removes
 //! pages from the context and the next prefill neither allocates nor attends them, reading the pages
@@ -16,9 +16,10 @@ fn model() -> String {
 
 fn prompt(n: usize) -> Vec<u32> { (0..n).map(|i| ((i.wrapping_mul(7919).wrapping_add(13)) % 50_000) as u32).collect() }
 
-fn engine(kv4: bool) -> Engine {
+fn engine(kivi72: bool) -> Engine {
+    let fmt = kivi72.then_some(inkling::kivi::KvFmt::Kivi72);
     Engine::load_with_opts(&model(), LoadOpts {
-        max_ctx: 2048, streams: 2, kv4, page_budget: Some(PageBudget::from_env()), ..Default::default()
+        max_ctx: 2048, streams: 2, full_fmt: fmt, swa_fmt: fmt, page_budget: Some(PageBudget::from_env()), ..Default::default()
     })
 }
 
@@ -69,10 +70,10 @@ fn run_packed(eng: &Engine, toks: &[u32]) -> Vec<Option<Vec<f32>>> {
 #[test]
 #[ignore]
 fn identity_page_set_is_the_contiguous_range() {
-    for kv4 in [false, true] {
-        let eng = engine(kv4);
+    for kivi72 in [false, true] {
+        let eng = engine(kivi72);
         let toks = prompt(300);
-        let tag = if kv4 { "kv4" } else { "fp16" };
+        let tag = if kivi72 { "kivi72" } else { "fp16" };
 
         let base = run_single(&eng, &toks);
         eng.listed_prefills.set(0);

@@ -698,8 +698,7 @@ impl Engine {
                 }
                 e.buf(&self.toks, 0, 6);
             } else {
-                let kname = if self.slot_kv4(l.swa) { "k_kvprep_kv4_b" } else { "k_kvprep_paged_b" };
-                self.go(e, C_KVPREP, kname, &pa, (t, NKV, 1), 128);
+                self.go(e, C_KVPREP, "k_kvprep_paged_b", &pa, (t, NKV, 1), 128);
                 if !loc && flags == 0 {
                     self.fakequant_paged(e, seq, l.swa, slot, 0, p0, t);
                 }
@@ -808,11 +807,7 @@ impl Engine {
                         let kba = KiviBAttnArgs { pa: pa_sub, n_slots, seq: seq as u32, tail_pos0, kivi_bits: self.kivi_bits(false) };
                         self.go(e, C_ATTN, kname, &kba, (sbn.div_ceil(aqt), NKV, 1), atg);
                     } else {
-                        let kname = if use_qt16 {
-                            if self.slot_kv4(false) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }
-                        } else {
-                            if self.slot_kv4(false) { "k_attn_b_kv4" } else { "k_attn_b_paged" }
-                        };
+                        let kname = if use_qt16 { "k_attn_b_paged16" } else { "k_attn_b_paged" };
                         self.go(e, C_ATTN, kname, &pa_sub, (sbn.div_ceil(aqt), NKV, 1), atg);
                     }
                 }
@@ -840,11 +835,7 @@ impl Engine {
                     let kba = KiviBAttnArgs { pa, n_slots, seq: seq as u32, tail_pos0, kivi_bits: self.kivi_bits(l.swa) };
                     self.go(e, C_ATTN, kname, &kba, (t.div_ceil(aqt), NKV, 1), atg);
                 } else {
-                    let kname = if use_qt16 {
-                        if self.slot_kv4(l.swa) { "k_attn_b_kv4_16" } else { "k_attn_b_paged16" }
-                    } else {
-                        if self.slot_kv4(l.swa) { "k_attn_b_kv4" } else { "k_attn_b_paged" }
-                    };
+                    let kname = if use_qt16 { "k_attn_b_paged16" } else { "k_attn_b_paged" };
                     self.go(e, C_ATTN, kname, &pa, (t.div_ceil(aqt), NKV, 1), atg);
                 }
                 if pa.nkeys != 0 { self.listed_prefills.set(self.listed_prefills.get() + 1); }
@@ -1995,7 +1986,7 @@ impl Engine {
         e.end();
     }
 
-    /// Dispatch batched decode attention (`k_attn_paged[_kv4|_kivi][_listed]_b`, `packed_mode = 1`)
+    /// Dispatch batched decode attention (`k_attn_paged[_kivi][_listed]_b`, `packed_mode = 1`)
     /// directly over `len == 1` decode tokens inside `BArena` (`self.act`), using `b.attn_part_off`
     /// for split-K partials and the pinned `packed_attn_tok_ring` for `group.len() > 8`.
     #[allow(clippy::too_many_arguments)]
@@ -2004,7 +1995,6 @@ impl Engine {
         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, swa: bool,
     ) {
         let Some(maxsplit) = group.iter().map(|t| (t.nsplit - t.sp0) as usize).max() else { return };
-        let use_kv4 = self.slot_kv4(swa);
         let use_kivi = self.slot_kivi(swa);
         let (hot_desc_lo, hot_desc_hi) = if !swa && listed { self.hot_cache_desc_ptr() } else { (0, 0) };
         let (tok_ptr_lo, tok_ptr_hi) = if group.len() > 8 {
@@ -2047,12 +2037,7 @@ impl Engine {
             let kname = if listed { "k_attn_paged_kivi_listed_b" } else { "k_attn_paged_kivi_b" };
             self.go(e, C_ATTN, kname, &kb, (maxsplit, NKV, group.len()), 128);
         } else {
-            let kname = match (use_kv4, listed) {
-                (false, false) => "k_attn_paged_b",
-                (false, true) => "k_attn_paged_listed_b",
-                (true, false) => "k_attn_paged_kv4_b",
-                (true, true) => "k_attn_paged_kv4_listed_b",
-            };
+            let kname = if listed { "k_attn_paged_listed_b" } else { "k_attn_paged_b" };
             self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
         }
         if listed { e.unbind(10); }
@@ -2064,7 +2049,7 @@ impl Engine {
     /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
     fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(usize, u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [[u32; 2]; 2], [u32; 2], [(u32, usize); 2])) {
         let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
-        let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 });
+        let slot_stride = HD * self.kvb;
         let need = 2 * 24 * t * NKV * slot_stride;
         if need > self.packed_kv_bak_bytes.get() {
             *self.packed_kv_bak.borrow_mut() = Some(self.gpu.buffer(need));
@@ -2079,8 +2064,7 @@ impl Engine {
             // KIVI packed prefill routes reader passes through local arena scratch (b.sk/b.sv),
             // leaving the owner's sealed KIVI pages and tail_buf completely untouched!
             if self.slot_kivi(swa) { continue; }
-            let use_kv4 = self.slot_kv4(swa);
-            let row_bytes = if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let row_bytes = (HD * self.kvb) as u32;
             let (class, table) = if swa { (&p.swa, &p.seqs[0].swa) } else { (&p.full, &p.seqs[0].full) };
             let (pt_base, pt_stride) = p.pt_stripe(kind);
             let mut a = PackedKvBakArgs {
@@ -2104,8 +2088,7 @@ impl Engine {
             e.buf(&self.packed_kv_bak.borrow().as_ref().unwrap(), 0, 6);
             e.buf(&p.tables[0], 0, 8);
             e.buf(mb, 0, 9);
-            let (kname, tg) = if use_kv4 { ("k_loopkv_bak_kv4_packed", 32) } else { ("k_loopkv_bak_packed", 128) };
-            self.go(e, C_LOOPCD, kname, &a, (t, NKV, a.n_entries as usize), tg);
+            self.go(e, C_LOOPCD, "k_loopkv_bak_packed", &a, (t, NKV, a.n_entries as usize), 128);
             e.buf(&self.toks, 0, 6);   // slot 6 is the token table for the prefill's other kernels
             e.unbind(8); e.unbind(9);
         }
@@ -2221,7 +2204,6 @@ impl Engine {
             let pm = self.packed_meta.borrow();
             e.buf(pm[meta_slot].as_ref().unwrap(), 0, 9);
         }
-        let use_kv4 = self.slot_kv4(l.swa);
         let use_kivi = self.slot_kivi(l.swa);
         let reader = !self.kv_writes[slot];
         // Pack K+V reader rows inside `b.sv` when they fit so `cd_snaps` stored in `b.sk`
@@ -2276,7 +2258,7 @@ impl Engine {
             }
             e.buf(&self.toks, 0, 6);
         } else {
-            self.go(e, C_KVPREP, if use_kv4 { "k_packed_kvprep_kv4_b" } else { "k_packed_kvprep_b" }, &pka, (t, NKV, 1), 128);
+            self.go(e, C_KVPREP, "k_packed_kvprep_b", &pka, (t, NKV, 1), 128);
         }
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
@@ -2364,11 +2346,7 @@ impl Engine {
                 let akname = if use_qt16 { "k_attn_b_kivi_packed16" } else { "k_attn_b_kivi_packed" };
                 self.go(e, C_ATTN, akname, &pkba, (nq_grid, NKV, 1), atg);
             } else {
-                let akname = if use_qt16 {
-                    if use_kv4 { "k_attn_b_kv4_packed16" } else { "k_attn_b_packed16" }
-                } else {
-                    if use_kv4 { "k_attn_b_kv4_packed" } else { "k_attn_b_packed" }
-                };
+                let akname = if use_qt16 { "k_attn_b_packed16" } else { "k_attn_b_packed" };
                 self.go(e, C_ATTN, akname, &pba, (nq_grid, NKV, 1), atg);
             }
         }
@@ -2377,7 +2355,7 @@ impl Engine {
         e.buf(&self.ctr, 0, 7);
 
         // Fast decode attention for all `len == 1` decode tokens (`dec_segs`): adaptive split-K,
-        // batched Quest page selection (`k_quest_score_select_b`), and VRAM hot-page cache!
+        // batched Platonic E8 page selection (`k_e8_score_select_b`), and VRAM hot-page cache!
         if !dec_segs.is_empty() && !reader {
             let n_dec = dec_segs.len();
             let max_sp_cap = ((b.attn_part_floats as usize) / (n_dec * NH * (HD + 2))).clamp(1, BATCH_MAX_SPLIT);

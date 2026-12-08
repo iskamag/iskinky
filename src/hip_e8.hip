@@ -27,7 +27,7 @@ static_assert(sizeof(PageE8Desc) == E8_DESC_BYTES, "PageE8Desc must be 96 B");
 // Numerically stable C=1 Stein sufficient statistics per (seq, full_slot, g).
 // Zero floating-point cancellation drift under arbitrary non-prefix add/unmap:
 //   - sum_k, sum_k2 (native space, preserving exact per-channel diagonal variance) and
-//     sum_v_rot (barrier-free WHT-8 space for fp16/kv8/kivi, native WHT-128 for --kv4)
+//     sum_v_rot (barrier-free WHT-8 space for fp16/kv8/kivi)
 //     use exact fixed-point int64 (`S_VEC = 65536`, >10^11 tok range).
 //   - sum_vk (128x128 in barrier-free WHT-8 space, flattening DC/channel outliers 4.4x with
 //     3 register shuffles and ZERO barriers!) uses exact fixed-point int32 (`S_VK = 64`,
@@ -42,7 +42,7 @@ struct SteinHeadState {
     ulong     pad;
     long long sum_k[HD];         // 1,024 B fixed-point int64 (native K space)
     long long sum_k2[HD];        // 1,024 B fixed-point int64 (native K^2 space)
-    long long sum_v_rot[HD];     // 1,024 B fixed-point int64 (WHT-8 V space, or native WHT-128 for kv4)
+    long long sum_v_rot[HD];     // 1,024 B fixed-point int64 (WHT-8 V space)
     int       sum_vk[HD * HD];   // 65,536 B fixed-point int32 (WHT-8 V x K space)
 };
 static_assert(sizeof(SteinHeadState) == 68624u, "SteinHeadState layout mismatch");
@@ -59,14 +59,14 @@ static_assert(sizeof(E8BallotSlot) == 16u, "E8BallotSlot must be 16 B");
 struct E8SumArgs {
     uint n_pages, n_slots, slot, pt_wrap;
     uint page0, n_todo, n_pos, key_by_pid;
-    uint mode, kivi_bits, pad0, pad1; // mode: 0=fp16/kv8, 1=kv4, 2=kivi
+    uint mode, kivi_bits, pad0, pad1; // mode: 0=fp16/kv8, 2=kivi
 };
 
 struct E8ScoreArgs {
     uint slot, n_slots, n_cand, q_off;
-    uint qclip_w, is_kv4, pad0, pad1;
+    uint qclip_w, pad0, pad1, pad2;
     float tau;
-    uint pad2;
+    uint pad3;
 };
 
 struct E8BatchReq {
@@ -88,7 +88,7 @@ struct E8BatchReq {
 
 struct E8ScoreSelectBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  is_kv4, ballot_gen, max_streams, pad0;
+    uint  ballot_gen, max_streams, pad0, pad1;
     ulong reqs_ptr;     // const E8BatchReq *
     ulong ballot_ptr;   // E8BallotSlot * [max_streams * n_slots * NKV] (0 = disabled)
     ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
@@ -102,7 +102,7 @@ struct SteinAccumArgs {
 
 struct SteinEvalBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  is_kv4, pad0, pad1, pad2;
+    uint  pad0, pad1, pad2, pad3;
     ulong reqs_ptr;     // const E8BatchReq *
     ulong tcut_ptr;     // const float * [max_list_slots * NKV * 3]
     ulong stein_ptr;    // const SteinHeadState * [streams * n_slots * NKV]
@@ -138,36 +138,6 @@ __device__ __forceinline__ float e8_wht8_lane(float x, uint lane) {
         x = (lane & (uint) off) ? (o - x) : (x + o);
     }
     return x * 0.35355339059327376f; // 1 / sqrt(8)
-}
-
-// 256-thread-safe normalized 128-point WHT (all 256 threads hit both barriers unconditionally; only tid < 128 transforms).
-__device__ __forceinline__ float e8_kv4_wht128_256(float x, uint tid, float * sh) {
-    const ushort sg = (ushort) (tid >> 5), lane = (ushort) (tid & 31u);
-    if (tid < 128u) {
-        float o;
-        o = simd_shuffle_xor(x, 1);  x = (lane & 1)  ? (o - x) : (x + o);
-        o = simd_shuffle_xor(x, 2);  x = (lane & 2)  ? (o - x) : (x + o);
-        o = simd_shuffle_xor(x, 4);  x = (lane & 4)  ? (o - x) : (x + o);
-        o = simd_shuffle_xor(x, 8);  x = (lane & 8)  ? (o - x) : (x + o);
-        o = simd_shuffle_xor(x, 16); x = (lane & 16) ? (o - x) : (x + o);
-        sh[tid] = x;
-    }
-    threadgroup_barrier(0);
-    float r = 0.0f;
-    if (tid < 128u) {
-        const float a0 = sh[lane];
-        const float a1 = sh[32u + lane];
-        const float a2 = sh[64u + lane];
-        const float a3 = sh[96u + lane];
-        const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
-        if (sg == 0)      r = b0 + b2;
-        else if (sg == 1) r = b1 + b3;
-        else if (sg == 2) r = b0 - b2;
-        else              r = b1 - b3;
-        r *= 0.08838834764831845f;
-    }
-    threadgroup_barrier(0);
-    return r;
 }
 
 // 8-point orthonormal WHT on a local 8-float array in registers (for LUT construction).
@@ -259,7 +229,7 @@ __device__ __forceinline__ void e8_snap8_lane(float x, uint lane, float & r_out,
 }
 
 // Helper: decode one token row `off` (`0..31`) of K or V (`which = 0` K, `1` V) at dim `tid` (`0..127`)
-// from any paged KV format (`mode`: 0=fp16/kv8, 1=kv4, 2=kivi).
+// from any paged KV format (`mode`: 0=fp16/kv8, 2=kivi).
 __device__ __forceinline__ float e8_load_kv_elem(
     const void * pool, uint n_pages, uint pid, uint slot, uint which, uint g,
     uint off, ushort tid, ushort sg, ushort lane, uint mode, uint kivi_bits
@@ -279,12 +249,6 @@ __device__ __forceinline__ float e8_load_kv_elem(
             const uint q = ((lo >> ((tid & 15u) * 2u)) & 3u) | (((hi >> lane) & 1u) << 2);
             return z + float(q) * (rng * (1.0f / 7.0f));
         }
-    } else if (mode == 1u) {
-        const uchar * blk = kv4_blk_cptr((const uchar *) pool, n_pages, pid, slot, which, g);
-        const float sc = ((const float *) (blk + KV4_BLK_WORDS_B))[off];
-        if (sc == 0.0f) return 0.0f;
-        const uint w = ((const uint *) (blk + off * 64u))[tid >> 3];
-        return KV4_LUT[(w >> ((tid & 7u) * 4u)) & 0xFu] * sc;
     } else {
         const kv_t * KV = (const kv_t *) pool;
         const ulong base = (((ulong) slot * n_pages + pid) * 2u * NKV + which * NKV + g) * (ulong) (KV_PAGE * HD) + (ulong) off * HD;
@@ -299,7 +263,7 @@ __device__ __forceinline__ float e8_load_kv_elem(
 
 // ================================================================================================
 // 2. Universal Platonic E8 page summarizer (`PageE8Desc`, 96 B/hd-pg, zero training, zero k_dc).
-//    Works across fp16, --kv8, --kv4, --kivi64, and --kivi72.
+//    Works across fp16, --kv8, --kivi64, and --kivi72.
 //    Grid = (n_todo, NKV, 1), block = 128.
 //    Slots: 3 = KV pool, 5 = E8SumArgs, 8 = ptab or direct pids, 9 = PageE8Desc * DESC.
 extern "C" __global__ void k_summarize_e8_pages(
@@ -435,7 +399,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_score_pages_e8(
     const uint ci1 = min(a.n_cand, ci0 + 32u);
 
     __shared__ float q_sh[3][HD];
-    __shared__ float wsh[HD];
     __shared__ float red[4][3];
     __shared__ h16 lut[3][16][240];
 
@@ -443,7 +406,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_score_pages_e8(
     if (tid < 128u) {
         const ushort sg = (ushort) (tid >> 5), lane = (ushort) (tid & 31u);
         const float * qclip = (const float *) (PB + a.qclip_w);
-        const float sign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
         float q[3];
         #pragma unroll
         for (int h = 0; h < 3; h++) {
@@ -457,19 +419,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_score_pages_e8(
     }
     threadgroup_barrier(0);
 
-    {
+    if (tid < 128u) {
         const uint lane = tid & 31u;
-        const float sign = (a.is_kv4 && tid < 128u) ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
         #pragma unroll
         for (int h = 0; h < 3; h++) {
-            float v = 0.0f;
-            if (tid < 128u) {
-                const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
-                const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
-                v = q_sh[h][tid] * f;
-            }
-            if (a.is_kv4) v = e8_kv4_wht128_256(v * sign, tid, wsh);
-            if (tid < 128u) q_sh[h][tid] = e8_wht8_lane(v, lane);
+            const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
+            const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid] * f, lane);
         }
     }
     threadgroup_barrier(0);
@@ -544,7 +500,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
 
     __shared__ h16   lut[3][16][240];           // 23,040 B
     __shared__ float q_sh[3][HD];               //  1,536 B
-    __shared__ float wsh[HD];                   //    512 B
     __shared__ float red[4][3];                 //     48 B
     __shared__ uint  keys_tile[E8_SCORE_TILE];  //  1,024 B
     __shared__ float pass_v[3][E8_SCORE_TILE];  //  3,072 B
@@ -556,7 +511,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ uint  act_out[E8_K_HEAD_CAP * 3]; // up to 576 active candidates (2,304 B)
     __shared__ uint  pf_out[E8_PF_G_STRIDE];     // up to 64 prefetch candidates (256 B)
 
-    // 1. Prepare the 3 query heads of group g (threads 0..127), WHT-128 if --kv4, then H_8 per 8D chunk.
+    // 1. Prepare the 3 query heads of group g (threads 0..127), then H_8 per 8D chunk.
     if (tid < 128u) {
         const float * qptr = A + (ulong) rq.q_off;
         const float * qclip = (const float *) (PB + a.qclip_w);
@@ -571,18 +526,12 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     }
     threadgroup_barrier(0);
 
-    {
-        const float sign = (a.is_kv4 && tid < 128u) ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
+    if (tid < 128u) {
         #pragma unroll
         for (int h = 0; h < 3; h++) {
-            float v = 0.0f;
-            if (tid < 128u) {
-                const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
-                const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
-                v = q_sh[h][tid] * f;
-            }
-            if (a.is_kv4) v = e8_kv4_wht128_256(v * sign, tid, wsh);
-            if (tid < 128u) q_sh[h][tid] = e8_wht8_lane(v, lane);
+            const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
+            const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
+            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid] * f, lane);
         }
     }
     threadgroup_barrier(0);
@@ -862,7 +811,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
 // 5. Numerically stable C=1 Truncated-Stein additive page accumulator (`k_stein_accum_pages`).
 //    Exact fixed-point integer Abelian group (`(A + B) - A == B` bit-exact under arbitrary non-prefix
 //    unmapping!) with barrier-free 3-shuffle WHT-8 rotation on `sum_vk` (4.4x smaller peak, 2.83M-tok
-//    int32 headroom, 0 extra bytes, ZERO workgroup barriers!). For `--kv4` (mode == 1), stored K/V are ALREADY rotated.
+//    int32 headroom, 0 extra bytes, ZERO workgroup barriers!).
 //    Grid = (n_slots, NKV, 1), block = 128 — ZERO atomics!
 //    Slots: 3 = KV pool, 5 = SteinAccumArgs, 8 = const uint * PIDS[n_todo], 9 = SteinHeadState * STEIN_BASE.
 extern "C" __global__ void k_stein_accum_pages(
@@ -902,7 +851,6 @@ extern "C" __global__ void k_stein_accum_pages(
     __shared__ float v_sh[KV_PAGE][HD]; // 16 KiB (barrier-free WHT-8 rotated V for sum_vk)
     const long long lsign = (a.sign >= 0) ? 1ll : -1ll;
     const int isign = (a.sign >= 0) ? 1 : -1;
-    const bool already_rot = (a.mode == 1u);
     int * svk_row = st->sum_vk + (ulong) tid * HD;
 
     for (uint pi = 0u; pi < a.n_todo; pi++) {
@@ -944,8 +892,8 @@ extern "C" __global__ void k_stein_accum_pages(
                 const float vv_ = e8_load_kv_elem(__b3, a.n_pages, pid, slot, 1u, g, t, tid, sg, lane, a.mode, a.kivi_bits);
                 pg_k  += (double) kv_;
                 pg_k2 += (double) kv_ * (double) kv_;
-                const float kr = already_rot ? kv_ : e8_wht8_lane(kv_, lane);
-                const float vr = already_rot ? vv_ : e8_wht8_lane(vv_, lane);
+                const float kr = e8_wht8_lane(kv_, lane);
+                const float vr = e8_wht8_lane(vv_, lane);
                 k_sh[t][tid] = kr;
                 v_sh[t][tid] = vr;
                 pg_vr += (double) vr;
@@ -984,7 +932,7 @@ extern "C" __global__ void k_stein_accum_pages(
 // ================================================================================================
 // 6. O(1) Truncated-Gaussian Stein evaluator (`k_stein_eval_b`, ZERO KV pool reads!).
 //    Computes 1 synthetic `(l_bg[3], v_bg[3][128])` token per `(req, g)` using FP64 MGF + Mills ratio
-//    and exact fixed-point WHT-8 `sum_vk` (unrotated back to native space when `!is_kv4`).
+//    and exact fixed-point WHT-8 `sum_vk` (unrotated back to native V space).
 //    Grid = (n_reqs, NKV, 1), block = 128.
 //    Slots: 1 = PB, 2 = A, 5 = SteinEvalBArgs.
 __device__ __forceinline__ double stein_log_phi(double z) {
@@ -1018,14 +966,12 @@ extern "C" __global__ void k_stein_eval_b(
     }
 
     __shared__ float q_rot_sh[3][HD];
-    __shared__ float wsh[HD];
     __shared__ float red[4][3];
     __shared__ double dred_mu[4][3], dred_var[4][3];
 
-    // 1. Prepare 3 query heads in native space (for exact diagonal var_k) AND WHT-8 (or kv4 WHT-128) for sum_vk.
+    // 1. Prepare 3 query heads in native space (for exact diagonal var_k) AND WHT-8 for sum_vk.
     const float * qptr = A + (ulong) rq.q_off;
     const float * qclip = (const float *) (PB + a.qclip_w);
-    const float rsign = a.is_kv4 ? kv4_rademacher_sign(a.slot, g, tid) : 1.0f;
     float q_nat[3];
     #pragma unroll
     for (int h = 0; h < 3; h++) {
@@ -1040,14 +986,8 @@ extern "C" __global__ void k_stein_eval_b(
         const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
         const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
         const float qv = q_nat[h] * f;
-        if (a.is_kv4) {
-            const float qr = kv4_wht128_tg(qv * rsign, tid, sg, lane, wsh);
-            q_nat[h] = qr;
-            q_rot_sh[h][tid] = qr;
-        } else {
-            q_nat[h] = qv;
-            q_rot_sh[h][tid] = e8_wht8_lane(qv, lane);
-        }
+        q_nat[h] = qv;
+        q_rot_sh[h][tid] = e8_wht8_lane(qv, lane);
     }
 
     // 2. Compute FP64 mu_k, var_k (native space) and mu_v_rot (rotated space) from exact int64 sums.
@@ -1104,7 +1044,7 @@ extern "C" __global__ void k_stein_eval_b(
         }
     }
 
-    // 4. Thread `tid` streams row `tid` of int32 `sum_vk` (128 ints = 512 B) in WHT-8 (or kv4 WHT-128) space.
+    // 4. Thread `tid` streams row `tid` of int32 `sum_vk` (128 ints = 512 B) in WHT-8 space.
     const int * svk_row = st->sum_vk + (ulong) tid * HD;
     double d0 = 0.0, d1 = 0.0, d2 = 0.0;
     #pragma unroll 4
@@ -1120,8 +1060,8 @@ extern "C" __global__ void k_stein_eval_b(
     for (int h = 0; h < 3; h++) {
         const double svk_q = dots[h] * inv_M_vk - mu_vr * mu_q[h];
         const float vbr = (float) (mu_vr + shrink[h] * svk_q);
-        // Unrotate barrier-free WHT-8 back to native V space for fp16/kv8/kivi; keep WHT-128 for --kv4!
-        const float vb = a.is_kv4 ? vbr : e8_wht8_lane(vbr, lane);
+        // Unrotate barrier-free WHT-8 back to native V space!
+        const float vb = e8_wht8_lane(vbr, lane);
         out->v_bg[h][tid] = isfinite(vb) ? vb : 0.0f;
     }
 }

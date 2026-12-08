@@ -36,7 +36,7 @@ keys decomposes into two complementary components:
 
 1. **High-resolution skip connection (Dirac needle zoom):** Selects the small top-`K` set of pages
    carrying extreme inner-product spikes (`q·k > T`) per KV group and evaluates exact attention over
-   their full quantized `K, V` rows (`fp16` / `kv8` / `kv4` / `kivi64` / `kivi72`).
+   their full quantized `K, V` rows (`fp16` / `kv8` / `kivi64` / `kivi72`).
 2. **Coarse U-Net bottleneck (`O(1)` Truncated-Stein linear attention):** Analytically integrates
    the remaining unselected bulk (`q·k <= T`) using Stein's Lemma and the right-truncated Gaussian
    moment generating function (MGF), folding a single synthetic `(l_bg, v_bg)` entry directly into
@@ -91,9 +91,8 @@ the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantiz
   score(q_h, page) = ∑_{s=0..2} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
                    + | ∑_{s=0..1} dl_sc[s] · (∑_{b=0..15} LUT[h][b][dl_idx[s][b]]) |
   ```
-- **Format universality:** `PageE8Desc` is computed directly in original key space for `fp16`,
-  `kv8`, `kivi64`, and `kivi72`, and in WHT-128 rotated space for `kv4` (matching `k_attn_paged_kv4`
-  query rotation). Every physical page `phys_pg` owns its immutable `PageE8Desc`; prefix sharing,
+- **Format universality:** `PageE8Desc` is computed directly in original key space across all formats
+  (`fp16`, `kv8`, `kivi64`, and `kivi72`). Every physical page `phys_pg` owns its immutable `PageE8Desc`; prefix sharing,
   COW, `.ikv` mounts, `--kv-host`, `--kv-disk`, SCR, and manual forgetting require zero descriptor
   re-encoding.
 
@@ -164,12 +163,11 @@ footprint with zero extra workgroup barriers:
 1. **Barrier-free 8-point WHT (`H_8`) on `sum_vk`:** Three in-register warp shuffles (`xor 1, 2, 4`,
    zero barriers, zero LDS — the exact same butterfly already used for `PageE8Desc`!) shrink peak
    `|sum_vk|` by `~4.4×` (`~11.8/tok`). Because `H_8` is orthogonal (`H_8² = I`),
-   `Σ_vk = H_8 Σ_{v_rot, k_rot} H_8` is exact (and `--kv4` keys/values are already WHT-128 rotated
-   so they skip `H_8` completely).
+   `Σ_vk = H_8 Σ_{v_rot, k_rot} H_8` is exact across every KV format.
 2. **Exact fixed-point integer accumulators (zero cancellation drift ever!):**
    - `M: u64` (live sealed token count)
    - `sum_k[128], sum_k2[128]` (native space, preserving exact per-channel diagonal variance) and
-     `sum_v_rot[128]` (`H_8` space, or native WHT-128 for `--kv4`): fixed-point **`i64`**
+     `sum_v_rot[128]` (`H_8` space): fixed-point **`i64`**
      (`scale = 65536`, `3 KiB`/head = `192 KiB` total, `>10¹¹`-token headroom)
    - `sum_vk[128][128]` (`H_8` space): fixed-point **`i32`** (`scale = 64`, `64 KiB`/head =
      `4 MiB` total across all 8 full slots × 8 KV heads, `~2.8M`-token headroom)

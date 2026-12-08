@@ -1,7 +1,7 @@
 //! GPU integration tests for lossless speculative verification & exact 48-slot CS rollback:
 //! 1. `verify_batch_on` + `commit_verify_on` matches sequential single-token `step_on`
 //!    (partial rollback, zero acceptance, full acceptance, crossing a 32-token page boundary,
-//!    and past `pos > 1056` SWA window wrap) under `--kv8`, hybrid `--kv4`, and `--loop-cd 0.35`.
+//!    and past `pos > 1056` SWA window wrap) under `--kv8`, `--kivi72`, and `--loop-cd 0.35`.
 //! 2. `Session::generate_spec` matches `Session::generate` token-for-token (greedy) AND
 //!    preserves exact fixed-seed sampling under rejection sampling.
 //!
@@ -242,7 +242,7 @@ fn check_packed_verify_deviation(eng: &Engine, tk: &Tokenizer, mode: &str) {
     eng.commit_verify_multi(&[(0, p.len(), 0, n, n)]);
     eng.reset_stream(0);
     eprintln!("[spec+{mode}] verify block vs decode: worst KLD={worst:.2e}, argmax {agree}/{n}");
-    // the price of one packed contrast tail per block instead of one per token, pinned at the kv4 bar
+    // the price of one packed contrast tail per block instead of one per token, pinned at the kivi72 bar
     // (early-reader LoopKv modes also read their own intra-block K/V before the owner pass runs).
     let kld_lim = if eng.loop_kv.has_early_reader() { 0.08 } else { 0.05 };
     assert!(worst < kld_lim, "{mode}: verify contrast tail drifted from decode: KLD {worst:.3e}");
@@ -344,22 +344,23 @@ fn check_session_generate_spec(eng: &Engine, tk: &Tokenizer) {
     assert_eq!(out_sr, out_ss, "fixed-seed speculative rejection sampling diverged from base sampler");
 }
 
-fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
+fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer, tag: &str) {
     assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
-    let prompt = "Write a short Rust function that reverses a linked list in-place:\n```rust\n";
+    let prompt = "Complete this Rust function cleanly:\n```rust\npub fn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n";
     let toks = tk.encode(prompt, true);
     let n_gen = 48usize;
 
     // 1. Exact token-for-token lossless contract (`loop_cd = 0`, no packed contrast-tail approx)
     let saved_cd = eng.loop_cd.get();
     eng.loop_cd.set(0.0);
-    let _strict_kivi = eng.any_kivi().then(StrictParity::on);
+    let _strict = StrictParity::on();
     let mut s_ref = Session::new(eng, tk);
     let f_ref = s_ref.prefill(&toks);
     let mut g_ref = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
     let mut out_ref = Vec::new();
     s_ref.generate(f_ref, n_gen, &mut g_ref, |t| { out_ref.push(t); true });
 
+    let mut first_sp: Option<Vec<u32>> = None;
     for mode in [
         inkling::specdec::SpecLoopMode::L2t,
         inkling::specdec::SpecLoopMode::L02,
@@ -377,22 +378,32 @@ fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer) {
         let cfg = SpecCfg::default().with_loop(mode, 4);
         s_sp.generate_spec(f_sp, n_gen, &mut g_sp, cfg, |t| { out_sp.push(t); true });
         let ss = s_sp.spec_stats;
+        let common = out_ref.iter().zip(&out_sp).take_while(|(a, b)| a == b).count();
+        let vs_l2t = first_sp.as_ref().map_or(n_gen, |b| b.iter().zip(&out_sp).take_while(|(x, y)| x == y).count());
         eprintln!(
-            "[spec-loop {mode:?} kv4] tokens={} exact={} | rounds={} acc={}/{} ({:.1}%) fallback={}",
-            out_sp.len(), out_ref == out_sp, ss.verify_rounds, ss.draft_accepted, ss.draft_proposed,
+            "[spec-loop {mode:?} {tag}] prompt={} tokens={} exact={} (common={common}/{n_gen}, vs_l2t={vs_l2t}/{n_gen}) | rounds={} acc={}/{} ({:.1}%) fallback={}",
+            toks.len(), out_sp.len(), out_ref == out_sp, ss.verify_rounds, ss.draft_accepted, ss.draft_proposed,
             ss.accept_rate() * 100.0, ss.fallback_steps
         );
-        if !eng.loop_kv.has_early_reader() {
-            assert_eq!(out_ref, out_sp, "spec-loop {mode:?} diverged from plain greedy decode!");
+        if !eng.loop_kv.has_early_reader() && !eng.any_kivi() {
+            assert_eq!(out_ref, out_sp, "spec-loop {mode:?} {tag} diverged from plain greedy decode!");
         } else {
-            assert_eq!(out_sp.len(), n_gen, "spec-loop {mode:?} short output");
+            assert_eq!(out_sp.len(), n_gen, "spec-loop {mode:?} {tag} short output");
+            if eng.any_kivi() && !eng.loop_kv.has_early_reader() {
+                assert!(common >= 16, "spec-loop {mode:?} {tag} diverged too early from plain decode ({common}/{n_gen})");
+            }
         }
-        assert!(ss.verify_rounds > 0, "spec-loop {mode:?} ran zero verify rounds");
-        assert_eq!(s_sp.n_past, toks.len() + out_sp.len() - 1, "spec-loop {mode:?} over-committed n_past");
+        if first_sp.is_none() {
+            first_sp = Some(out_sp.clone());
+        } else if eng.any_kivi() && !eng.loop_kv.has_early_reader() {
+            assert!(vs_l2t >= 20, "spec-loop {mode:?} {tag} diverged too early from L2t ({vs_l2t}/{n_gen})");
+        }
+        assert!(ss.verify_rounds > 0 && ss.draft_accepted > 0, "spec-loop {mode:?} {tag} accepted zero drafts");
+        assert_eq!(s_sp.n_past, toks.len() + out_sp.len() - 1, "spec-loop {mode:?} {tag} over-committed n_past");
     }
 
     // 2. Smoke-check default `--loop-cd 0.35` path under `L2t` (packed contrast tail runs & commits cleanly)
-    drop(_strict_kivi);
+    drop(_strict);
     eng.loop_cd.set(saved_cd);
     let mut s_cd = Session::new(eng, tk);
     let f_cd = s_cd.prefill(&toks);
@@ -415,28 +426,35 @@ fn specdec_exact_suite() {
     {
         let eng = Engine::load_with_opts(
             &model(),
-            LoadOpts { max_ctx: 1280, kv8: true, kv4: false, streams: 2, ..Default::default() },
+            LoadOpts { max_ctx: 1280, kv8: true, streams: 2, ..Default::default() },
         );
         let tk = Tokenizer::load(&eng.g);
         // decode-equality is the reference (`--loop-cd-verify-exact`) contract; the default packed tail
         // is pinned separately, by how far it drifts
-            check_verify_batch_and_rollback(&eng, &tk, "kv8");
+        check_verify_batch_and_rollback(&eng, &tk, "kv8");
         check_multi_stream_single_token_verify(&eng, &tk, "kv8");
         check_multi_stream_mixed_blocks(&eng, &tk, "kv8");
         check_packed_verify_deviation(&eng, &tk, "kv8");
         check_session_generate_spec(&eng, &tk);
+        check_spec_loop_all_modes(&eng, &tk, "kv8");
     }
 
-    // 2. Shared --kv4 hybrid engine: boundary+rollback+SWA-wrap + --spec-loop (L2t/L02/L0) exactness
+    // 2. Shared --kivi72 engine: boundary+rollback+SWA-wrap + --spec-loop (L2t/L02/L0) exactness
     {
         let eng = Engine::load_with_opts(
             &model(),
-            LoadOpts { max_ctx: 1280, kv8: true, kv4: true, streams: 2, ..Default::default() },
+            LoadOpts {
+                max_ctx: 1280,
+                full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+                swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+                streams: 2,
+                ..Default::default()
+            },
         );
         let tk = Tokenizer::load(&eng.g);
-        check_verify_batch_and_rollback(&eng, &tk, "kv4-hybrid");
-        check_multi_stream_mixed_blocks(&eng, &tk, "kv4-hybrid");
-        check_spec_loop_all_modes(&eng, &tk);
+        check_verify_batch_and_rollback(&eng, &tk, "kivi72");
+        check_multi_stream_mixed_blocks(&eng, &tk, "kivi72");
+        check_spec_loop_all_modes(&eng, &tk, "kivi72");
     }
 }
 

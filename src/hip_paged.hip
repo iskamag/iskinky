@@ -25,7 +25,7 @@ struct PagedAttnArgs {
     uint n_pages;      // page ids available in the pool (a pid is < n_pages)
     uint slot;         // index of this slot among the slots of its kind
     uint pt_wrap;      // swa: 33 (table index = page % 33); full: 0 (table index = page)
-    uint pad;          // KV4 reader slot override (0 = pa.slot)
+    uint pad;          // reserved (0)
     uint local_n;      // INK_LOOP_KV verify: number of reader rows kept in slot 6 (0 disables)
     uint local_idx;    // token index of this query inside the block
     uint local_row_bytes;
@@ -947,7 +947,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
 // ------------------------------------------------------------------------------------------------
 // dense <-> paged ingest. One dispatch per K/V kind: blockIdx.z walks the kind's slots, blockIdx.y the
 // KV group, blockIdx.x the positions. `dir` 0 copies dense -> paged, 1 paged -> dense (round trip /
-// restore). Raw row copies: no re-quantization, so a kv8/KV4 record would move byte-exactly.
+// restore). Raw row copies: no re-quantization, so a kv8/fp16 record moves byte-exactly.
 extern "C" __global__ void k_page_ingest(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
                                          void * __b6, void * __b7, void * __b8, void * __b9) {
     kv_t * D = (kv_t *) __b3;
@@ -1057,7 +1057,7 @@ extern "C" __global__ void k_page_reloc_rows(void * __b0, void * __b1, void * __
 
 // ------------------------------------------------------------------------------------------------
 // Zero-sync GPU VRAM hot-page cache management for `--kv-host --sparse-topk [--sparse-prefetch-k]`.
-// Works format-agnostically across all paged full-attention KV formats (pf-kivi64, ls-kivi72, kv4, kv8, fp16).
+// Works format-agnostically across all paged full-attention KV formats (pf-kivi64, ls-kivi72, kv8, fp16).
 struct HotPlanReq {
     uint seq, sel_off, n_sel, sealed_lim, pf_off, par;
 };
@@ -1383,9 +1383,28 @@ extern "C" __global__ void k_hot_cache_inval(void * __b0, void * __b1, void * __
     }
 }
 
+// Sparse paged decode attention for fp16 and --kv8 full-attention pools: the listed instantiation
+// of `k_attn_paged_d_impl`. `sel_pages[sel_off .. sel_off + n_sel)` is the ascending page set.
+struct SparseAttnArgs { PagedAttnArgs pa; uint n_sel, pps, sel_off, pad0; };
+
+extern "C" __global__ void k_attn_paged_sparse_d(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7, void * __b8, void * __b9) {
+    const uchar * PB = (const uchar *) __b1;
+    float * A = (float *) __b2;
+    kv_t * KV = (kv_t *) __b3;
+    float * CS = (float *) __b4;
+    SparseAttnArgs & sa = *(SparseAttnArgs *) __b5;
+    atomic_uint * CTR = (atomic_uint *) __b7;
+    const uint * ptab = (const uint *) __b8;
+    const uint * sel_pages = (const uint *) __b9;
+    PagedAttnArgs pa = sa.pa;
+    pa.a.nkeys = sa.n_sel * KV_PAGE;
+    pa.a.kps = sa.pps * KV_PAGE;
+    k_attn_paged_d_impl<true>(PB, A, KV, ptab, sel_pages, sa.sel_off, CS, pa, CTR,
+                              mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));
+}
+
 #include "hip_serve.hip"
 #include "hip_stats.hip"
-#include "hip_kv4.hip"
 #include "hip_kivi.hip"
 #include "hip_e8.hip"
 #include "hip_spec.hip"

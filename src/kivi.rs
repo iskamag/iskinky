@@ -31,7 +31,6 @@ use crate::paged::KV_BLK;
 pub enum KvFmt {
     Fp16,
     Kv8,
-    Kv4,
     /// Polarity-Flipped LS-KIVI-64 (`32 KiB/page`, `64 B/row` avg): SWA=`K3/V4`, Full=`K4/V3`.
     Kivi64,
     /// Symmetric 4-bit LS-KIVI-72 (`36 KiB/page`, `72 B/row`): `K4/V4` (upgraded `kivi5` tier).
@@ -42,10 +41,6 @@ impl KvFmt {
     #[inline]
     pub const fn is_kivi(self) -> bool {
         matches!(self, KvFmt::Kivi64 | KvFmt::Kivi72)
-    }
-    #[inline]
-    pub const fn is_kv4(self) -> bool {
-        matches!(self, KvFmt::Kv4)
     }
     /// Whether K uses 4-bit (`true`, 2304 B) or 3-bit (`false`, 1792 B) under KIVI.
     #[inline]
@@ -83,7 +78,6 @@ impl KvFmt {
         match self {
             KvFmt::Fp16 => crate::paged::PAGE_ELEMS * 2,
             KvFmt::Kv8 => crate::paged::PAGE_ELEMS,
-            KvFmt::Kv4 => crate::kv4::KV4_PAGE_BYTES,
             KvFmt::Kivi64 => KIVI64_PAGE_BYTES,
             KvFmt::Kivi72 => KIVI72_PAGE_BYTES,
         }

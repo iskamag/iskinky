@@ -133,14 +133,15 @@ fn batched_decode_shared_pid_matches_ungrouped() {
     let n_streams = 4;
     let shared_len = if ab { 16384 } else { 1024 };
     let max_ctx = if ab { 17408 } else { 2048 };
-    let kv4 = std::env::var("INK_TEST_FP16").is_err();
+    let kivi72 = std::env::var("INK_TEST_FP16").is_err();
+    let fmt = kivi72.then_some(inkling::kivi::KvFmt::Kivi72);
     let eng = Engine::load_with_opts(
         &model(),
         LoadOpts {
             max_ctx,
             streams: n_streams,
-            kv4,
-            kv8: kv4,
+            full_fmt: fmt,
+            swa_fmt: fmt,
             page_budget: if ab { Some(inkling::paged::PageBudget::from_env()) } else { None },
             ..Default::default()
         },
@@ -257,14 +258,14 @@ fn batched_decode_shared_pid_matches_ungrouped() {
         for pair in 0..3 {
             let (_, _, ms_off) = run_mode(true, steps, None);
             let (_, _, ms_on) = run_mode(false, steps, None);
-            println!("[shared-pid A/B pair {}] kv4={kv4} B={n_streams} shared={shared_len}: OFF={ms_off:.2} ms/step  ON={ms_on:.2} ms/step  delta={:+.2} ms ({:+.1}%)",
+            println!("[shared-pid A/B pair {}] kivi72={kivi72} B={n_streams} shared={shared_len}: OFF={ms_off:.2} ms/step  ON={ms_on:.2} ms/step  delta={:+.2} ms ({:+.1}%)",
                 pair + 1, ms_on - ms_off, (ms_off - ms_on) / ms_off * 100.0);
             off_ms.push(ms_off);
             on_ms.push(ms_on);
         }
         off_ms.sort_by(|a, b| a.total_cmp(b));
         on_ms.sort_by(|a, b| a.total_cmp(b));
-        println!("[shared-pid A/B median] kv4={kv4} OFF={:.2} ms/step  ON={:.2} ms/step  speedup={:.3}x",
+        println!("[shared-pid A/B median] kivi72={kivi72} OFF={:.2} ms/step  ON={:.2} ms/step  speedup={:.3}x",
             off_ms[1], on_ms[1], off_ms[1] / on_ms[1]);
         return;
     }
@@ -298,7 +299,7 @@ fn batched_decode_shared_pid_matches_ungrouped() {
         }
     }
     mean_kld /= total as f64;
-    println!("[batch_page_set] shared-PID kv4={kv4} B={n_streams} shared={shared_len}: argmax={argmax_ok}/{total} mean_kld={mean_kld:.2e} OFF={ms_off:.2}ms ON={ms_on:.2}ms");
+    println!("[batch_page_set] shared-PID kivi72={kivi72} B={n_streams} shared={shared_len}: argmax={argmax_ok}/{total} mean_kld={mean_kld:.2e} OFF={ms_off:.2}ms ON={ms_on:.2}ms");
     assert!(argmax_ok >= total - 1, "shared-PID decode argmax {argmax_ok}/{total} too low");
     assert!(mean_kld < 5e-3, "shared-PID decode mean_kld={mean_kld} too large");
 }

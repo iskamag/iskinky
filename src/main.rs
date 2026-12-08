@@ -29,7 +29,7 @@ commands:
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   kld --ref P       prefill next-token KL vs P.kld (writes it if absent; honors --qualia, --special)
-  loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kv4|--kv8|--fp16-kv])
+  loopkv-sweep      1-load per-layer INK_LOOP_KV causal KLD ablation (-f FILE [--out JSON] [--kivi72|--kivi64|--kv8|--fp16-kv])
   kv-atlas          1-load per-slot SWA window (1024->128) & KV quant (kv8/4/3/2) Atlas (-f FILE [--out JSON])
   gate              run the 4-prompt quality gate against ref/ baselines
   swarm-fit         fit the latent-step projection W_a from the GGUF (--out PATH [--rho R] [--threads N])
@@ -67,16 +67,14 @@ options:
   --kv-cache-exact  also persist SWA pages when saving (--kv-cache-save) for zero-replay exact paste
   --scr-repair W    SCR repair window W tokens at seams when --kv-cache-load prompt differs (default 3)
   --scr-max-spans K max relocated spans for SCR (default 6)
-  --kv8             8-bit K/V cache (lossy; opt-out of default --kv4)
-  --kv4             hybrid WHT-KV4 full-attention + 8-bit SWA (default for run/chat/serve-paged/batch-paged/pack-ikv)
-  --kv4-all         all-48 WHT-KV4 (4-bit Gaussian Lloyd-Max on both full-attention and SWA slots; implies paged)
+  --kv8             8-bit K/V cache (lossy; opt-out of default --kivi72)
   --kivi64          Polarity-Flipped LS-KIVI-64 all-48 (32 KiB/page, 64 B/row avg: SWA K3/V4, Full K4/V3; implies paged)
-  --kivi72          LS-KIVI-72 all-48 (36 KiB/page, 72 B/row: K4/V4 on all 48 slots; implies paged)
+  --kivi72          LS-KIVI-72 all-48 (36 KiB/page, 72 B/row: K4/V4 on all 48 slots; default for run/chat/serve-paged/batch-paged/pack-ikv)
   --swa-kivi64      PF-KIVI64 (K3/V4, 64 B/row) on SWA slots only (composes with any Full KV format)
   --swa-kivi72      LS-KIVI72 (K4/V4, 72 B/row) on SWA slots only (composes with any Full KV format)
   --swa-window N    active SWA sliding window in tokens (128..=1024, multiple of 32, default 1024)
-  --fp16-kv         full 16-bit K/V cache (opt-out of default --kv4)
-  --sparse-topk K   paged sparse full-attention: attend top-K Quest-scored far pages + sink + recent (interacts with --kv-disk)
+  --fp16-kv         full 16-bit K/V cache (opt-out of default --kivi72)
+  --sparse-topk K   paged sparse full-attention: attend top-K Platonic E8-scored far pages + sink + recent (interacts with --kv-disk)
   --sparse-prefetch-k K wide read-ahead cutoff: top-K is attended; the extra ranked pages are prefetched, not read by attention
   --sparse-recent R always-kept trailing recent full-attention pages for --sparse-topk (default 4)
   --spec-lookup     lossless prompt/n-gram lookup speculative decoding on paged KV (implies paged KV)
@@ -183,26 +181,8 @@ fn parse() -> (String, Opts) {
             "--min-chars" => o.min_chars = v().parse().expect("--min-chars N"),
             "--kv8" => {
                 engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                kv_explicit = true;
-            }
-            "--kv4" => {
-                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                kv_explicit = true;
-            }
-            "--kv4-all" => {
-                engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(true, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--kivi64" => {
@@ -210,8 +190,6 @@ fn parse() -> (String, Opts) {
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
@@ -220,28 +198,22 @@ fn parse() -> (String, Opts) {
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 kv_explicit = true;
             }
             "--swa-kivi64" => {
                 engine::SWA_KIVI64.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             "--swa-kivi72" => {
                 engine::SWA_KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
                 engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             "--swa-window" => {
                 let w = engine::validate_swa_window(v().parse().expect("--swa-window N"));
                 engine::SWA_WINDOW.store(w, std::sync::atomic::Ordering::Relaxed);
             }
             "--fp16-kv" => {
-                engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-                engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
                 engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -351,8 +323,11 @@ fn parse() -> (String, Opts) {
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
     }
-    if !kv_explicit && matches!(cmd.as_str(), "run" | "chat" | "batch-paged" | "serve-paged" | "pack-ikv") {
-        engine::KV4.store(true, std::sync::atomic::Ordering::Relaxed);
+    let env_kv = ["INK_KIVI64", "INK_KIVI72"].iter().any(|k| {
+        std::env::var(k).ok().as_deref().map_or(false, |v| matches!(v, "1" | "true" | "yes"))
+    });
+    if !kv_explicit && !env_kv && matches!(cmd.as_str(), "run" | "chat" | "batch-paged" | "serve-paged" | "pack-ikv") {
+        engine::KIVI72.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
     (cmd, o)
@@ -411,7 +386,6 @@ fn run(o: &Opts) {
         Engine::load_with_opts(&o.model, LoadOpts {
             max_ctx: o.ctx,
             kv8: engine::KV8.load(std::sync::atomic::Ordering::Relaxed),
-            kv4: engine::KV4.load(std::sync::atomic::Ordering::Relaxed),
             streams: 1,
             extra_reserve_bytes,
             ..Default::default()
@@ -750,14 +724,12 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     let tag = match (eng.full_fmt, eng.swa_fmt) {
         (inkling::kivi::KvFmt::Kivi64, inkling::kivi::KvFmt::Kivi64) => " [kivi64]",
         (inkling::kivi::KvFmt::Kivi72, inkling::kivi::KvFmt::Kivi72) => " [kivi72]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi64) => " [kv4-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kivi72, inkling::kivi::KvFmt::Kivi64) => " [kivi72-full+kivi64-swa]",
+        (inkling::kivi::KvFmt::Kivi64, inkling::kivi::KvFmt::Kivi72) => " [kivi64-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi64) => " [kv8-full+kivi64-swa]",
         (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi64) => " [fp16-full+kivi64-swa]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kivi72) => " [kv4-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Kv8, inkling::kivi::KvFmt::Kivi72) => " [kv8-full+kivi72-swa]",
         (inkling::kivi::KvFmt::Fp16, inkling::kivi::KvFmt::Kivi72) => " [fp16-full+kivi72-swa]",
-        (inkling::kivi::KvFmt::Kv4, inkling::kivi::KvFmt::Kv4) => " [kv4-all]",
-        (inkling::kivi::KvFmt::Kv4, _) => " [kv4-full+kv8-swa]",
         (inkling::kivi::KvFmt::Kv8, _) => " [kv8]",
         _ => "",
     };
@@ -1021,9 +993,9 @@ fn loopkv_sweep(o: &Opts) {
     }
     let npos = refs.len();
     eprintln!(
-        "[loopkv-sweep] {} docs ({total} tok), {npos} eval positions (mode={}, chunk={chunk}, cd={:.2}, kv4={}, kv8={})",
+        "[loopkv-sweep] {} docs ({total} tok), {npos} eval positions (mode={}, chunk={chunk}, cd={:.2}, full={:?}, swa={:?})",
         docs.len(), if decode_steps > 0 { format!("decode({decode_steps}/doc)") } else { "prefill".into() },
-        eng.loop_cd.get(), eng.kv4, eng.kv8
+        eng.loop_cd.get(), eng.full_fmt, eng.swa_fmt
     );
 
     // 2. Build sweep plan list (INK_SWEEP_PLANS="spec1|spec2|..." overrides default full battery)
@@ -1089,8 +1061,8 @@ fn loopkv_sweep(o: &Opts) {
         ));
     }
     if !o.out_path.is_empty() {
-        let js = format!("{{\n\"docs\":{},\"tokens\":{},\"npos\":{},\"chunk\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\"kv4\":{},\"kv8\":{},\n\"results\":[\n{}\n]\n}}\n",
-                         docs.len(), total, npos, chunk, decode_steps, eng.loop_cd.get(), eng.kv4, eng.kv8, json_rows.join(",\n"));
+        let js = format!("{{\n\"docs\":{},\"tokens\":{},\"npos\":{},\"chunk\":{},\"decode_steps\":{},\"loop_cd\":{:.3},\"full_fmt\":\"{:?}\",\"swa_fmt\":\"{:?}\",\"kv8\":{},\n\"results\":[\n{}\n]\n}}\n",
+                         docs.len(), total, npos, chunk, decode_steps, eng.loop_cd.get(), eng.full_fmt, eng.swa_fmt, eng.kv8, json_rows.join(",\n"));
         std::fs::write(&o.out_path, js).unwrap();
         eprintln!("[loopkv-sweep] wrote {}", o.out_path);
     }
@@ -1100,8 +1072,10 @@ fn kv_atlas(o: &Opts) {
     use engine::{slot_of, EXT, LOOP_END, LOOP_START, N_PHYS, N_SLOT};
     std::env::set_var("INK_PAGED_KV", "1");
     std::env::set_var("INK_LOOP_KV", "per_loop");
-    engine::KV4.store(false, std::sync::atomic::Ordering::Relaxed);
-    engine::KV4_SWA.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::SWA_KIVI64.store(false, std::sync::atomic::Ordering::Relaxed);
+    engine::SWA_KIVI72.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::KV8.store(false, std::sync::atomic::Ordering::Relaxed);
     engine::SWA_WINDOW.store(EXT, std::sync::atomic::Ordering::Relaxed);
     let mut eng = Engine::load(&o.model, o.ctx);
@@ -2497,11 +2471,9 @@ fn main() {
 
 fn swarm_load(o: &Opts, streams: usize) -> Engine {
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()
@@ -2930,14 +2902,12 @@ fn run_batch_paged(o: &Opts) {
     reject_kv_disk_in_paged("batch-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         extra_reserve_bytes,
@@ -3039,14 +3009,12 @@ fn run_serve_paged_cli(o: &Opts) {
     reject_kv_disk_in_paged("serve-paged");
     let streams = paged_batch_size(o);
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     // Reserve VRAM for DSpark weights + draft KV + SpecScratch inside the page-budgeted pool so
     // `serve-paged --dspark` never oversubscribes VRAM while keeping the full model weights budget.
     let extra_reserve_bytes = dspark_reserve_bytes(o, streams);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams,
         page_budget: Some(PageBudget::from_env()),
         extra_reserve_bytes,
@@ -3095,11 +3063,9 @@ fn run_pack_ikv(o: &Opts) {
         std::process::exit(2);
     }
     let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
-    let kv4 = engine::KV4.load(std::sync::atomic::Ordering::Relaxed);
     let eng = Engine::load_with_opts(&o.model, LoadOpts {
         max_ctx: o.ctx,
         kv8,
-        kv4,
         streams: 1,
         page_budget: Some(PageBudget::from_env()),
         ..Default::default()

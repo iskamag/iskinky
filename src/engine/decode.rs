@@ -486,10 +486,9 @@ impl Engine {
         assert!(seq < p.seqs.len(), "stream {seq} of {}", p.seqs.len());
         for (kind, swa) in [(0usize, true), (1, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
-            let use_kv4 = self.slot_kv4(swa);
             let use_kivi = self.slot_kivi(swa);
             let base_off = (kind * 12 * NKV * HD * self.kvb) as u32;
-            let row = if use_kivi { HD as u32 } else if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let row = if use_kivi { HD as u32 } else { (HD * self.kvb) as u32 };
             let mut a = KvBakPagedArgs {
                 dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32,
                 pad: if use_kivi { [class.n_slots as u32, seq as u32, self.kivi_bits(swa)] } else { [0; 3] },
@@ -508,10 +507,8 @@ impl Engine {
             e.buf(&class.buf, 0, 3);
             e.buf(&self.kv_bak, 0, 8);
             e.buf(&p.tables[pos & 1], table.off * 4, 9);      // this stream's stripe of the table
-            let (kname, tg) = if use_kivi { ("k_loopcd_kivi_tail", 128) }
-                              else if use_kv4 { ("k_loopcd_kv4_paged", 32) }
-                              else { ("k_loopcd_kv_paged", 128) };
-            self.go(e, C_LOOPCD, kname, &a, (NKV, a.n as usize, 1), tg);
+            let kname = if use_kivi { "k_loopcd_kivi_tail" } else { "k_loopcd_kv_paged" };
+            self.go(e, C_LOOPCD, kname, &a, (NKV, a.n as usize, 1), 128);
             e.unbind(8);
             e.unbind(9);
         }
@@ -554,13 +551,12 @@ impl Engine {
     pub(super) fn loop_kv_row_bak_paged(&self, e: &Enc, seq: usize, pos: usize, dir: u32, slots: &[usize], bak_group: usize) {
         let pg = self.paged.borrow();
         let p = pg.as_ref().expect("paged pool");
-        let slot_stride = (HD * self.kvb).max(if self.kv4 { 68 } else { 0 }).max(if self.any_kivi() { HD } else { 0 });
+        let slot_stride = (HD * self.kvb).max(if self.any_kivi() { HD } else { 0 });
         let kind_stride = (24 * NKV * slot_stride) as u32;
         for (kind, swa) in [(0usize, true), (1usize, false)] {
             let (class, table) = if swa { (&p.swa, &p.seqs[seq].swa) } else { (&p.full, &p.seqs[seq].full) };
-            let use_kv4 = self.slot_kv4(swa);
             let use_kivi = self.slot_kivi(swa);
-            let row = if use_kivi { HD as u32 } else if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+            let row = if use_kivi { HD as u32 } else { (HD * self.kvb) as u32 };
             let base_off = (bak_group * 2 + kind) as u32 * kind_stride;
             let mut a = KvBakPagedArgs {
                 dir, n_pages: class.n_pages as u32, pt_wrap: table.wrap, pos: pos as u32,
@@ -581,10 +577,8 @@ impl Engine {
             e.buf(&class.buf, 0, 3);
             e.buf(&self.loop_kv_bak, 0, 8);
             e.buf(&p.tables[pos & 1], table.off * 4, 9);      // this stream's stripe of the table
-            let (kname, tg) = if use_kivi { ("k_loopcd_kivi_tail", 128) }
-                              else if use_kv4 { ("k_loopcd_kv4_paged", 32) }
-                              else { ("k_loopcd_kv_paged", 128) };
-            self.go(e, C_LOOPCD, kname, &a, (NKV, a.n as usize, 1), tg);
+            let kname = if use_kivi { "k_loopcd_kivi_tail" } else { "k_loopcd_kv_paged" };
+            self.go(e, C_LOOPCD, kname, &a, (NKV, a.n as usize, 1), 128);
             e.unbind(8);
             e.unbind(9);
         }
@@ -696,7 +690,6 @@ impl Engine {
                 // same split-K geometry over the page table; only the K/V row address differs from k_attn_d
                 let parity = pos & 1;
                 let tiered = !l.swa && self.pg_tier_on();
-                let use_kv4 = self.slot_kv4(l.swa);
                 let use_kivi = self.slot_kivi(l.swa);
                 let kivi_bits = self.kivi_bits(l.swa);
                 let tail_pos0 = self.kivi_tail_pos0(pos);
@@ -716,7 +709,7 @@ impl Engine {
                     // pick top-K + sink + recent. Resident mode runs 100% on GPU via `sparse_select_gpu`
                     // (ZERO CPU sync, works on any stream and inside pipelined `step_single_sampled`!).
                     // `--kv-disk` mode falls back to `sparse_score_and_select` to stage only selected cold pages.
-                    let kname = if use_kivi { "k_attn_paged_kivi_sparse_d" } else if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
+                    let kname = if use_kivi { "k_attn_paged_kivi_sparse_d" } else { "k_attn_paged_sparse_d" };
                     if tiered {
                         let list_slot = self.page_set_slot(seq, 1, true);
                         let sel = self.sparse_score_and_select(cx, seq, list_slot, slot_i, total_pages, ar.q, ar.sink, l.q_clip, tau, parity);
@@ -837,7 +830,7 @@ impl Engine {
                 } else if tiered {
                     // the cold splits read the file: each staging round is its own dispatch over the same
                     // split-K geometry, and the resident pages finish the remaining splits
-                    let kname = if use_kivi { "k_attn_paged_kivi_d" } else if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
+                    let kname = if use_kivi { "k_attn_paged_kivi_d" } else { "k_attn_paged_d" };
                     let (b, rkps) = { let d = self.pgd(); d.as_ref().unwrap().boundary.get() };
                     let sp0 = b / rkps;
                     let rounds: Vec<crate::pgdisk::Round> = self.pgd().as_ref().unwrap().rounds.borrow().clone();
@@ -909,8 +902,7 @@ impl Engine {
                             let ksa = KiviSparseAttnArgs { sa, n_slots: n_slots_k, seq: seq as u32, tail_pos0, kivi_bits };
                             self.go(e, C_ATTN, "k_attn_paged_kivi_sparse_d", &ksa, (nsplit_local, NKV, 1), 128);
                         } else {
-                            let kname = if use_kv4 { "k_attn_paged_kv4_sparse_d" } else { "k_attn_paged_sparse_d" };
-                            self.go(e, C_ATTN, kname, &sa, (nsplit_local, NKV, 1), 128);
+                            self.go(e, C_ATTN, "k_attn_paged_sparse_d", &sa, (nsplit_local, NKV, 1), 128);
                         }
                         e.unbind(9);
                     } else if use_kivi {
@@ -930,11 +922,10 @@ impl Engine {
                         let ka = KiviAttnArgs { pa, n_slots: n_slots_k, seq: seq as u32, tail_pos0, kivi_bits };
                         self.go(e, C_ATTN, "k_attn_paged_kivi_d", &ka, (nsplit_local, NKV, 1), 128);
                     } else {
-                        let kname = if use_kv4 { "k_attn_paged_kv4_d" } else { "k_attn_paged_d" };
                         let pa = PagedAttnArgs { a: AttnArgs { nkeys: nkeys as u32, first_pos: (pos + 1 - nkeys) as u32, ring: 0,
                                                                kps: kps as u32, nsplit: nsplit_local as u32, pad: 0, ..base },
                                                  n_pages, slot: slot_i as u32, pt_wrap: wrap, pad: 0, local_n: 0, local_idx: 0, local_row_bytes: 0, hot_desc_lo: 0, hot_desc_hi: 0, stein_lo: 0, stein_hi: 0};
-                        self.go(e, C_ATTN, kname, &pa, (nsplit_local, NKV, 1), 128);
+                        self.go(e, C_ATTN, "k_attn_paged_d", &pa, (nsplit_local, NKV, 1), 128);
                     }
                     e.unbind(8);
                     if !in_cd && self.kv_writes[slot] {
@@ -956,12 +947,7 @@ impl Engine {
         let need_combine = self.dense_tier_on() || (!l.swa && self.pg_tier_on());
         if need_combine {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
-            if self.slot_kv4(l.swa) {
-                let c4 = CombineKv4Args { c: ca, slot: self.slot_kind[slot].1 as u32, pad0: 0, pad1: 0, pad2: 0 };
-                self.go(e, C_COMB, "k_attn_combine_kv4", &c4, (NH, 1, 1), 128);
-            } else {
-                self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
-            }
+            self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         if !in_cd { self.record_probe_tap(e, "attn_z", exec, ar.attn_g, NH * HD); }

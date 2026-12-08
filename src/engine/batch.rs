@@ -975,8 +975,8 @@ impl Engine {
             if eligible.len() > MVB_MAX_NT { return None; }
             let plan = build_shared_read_plan(&eligible)?;
             // Avoid 3-kernel launch overhead on short shared prefixes where coalescing doesn't pay
-            // for the extra shared + combine dispatches (~4K shared tokens on KV4, ~1K on fp16/KV8).
-            let min_pages = if env_flag("INK_FORCE_SHARED_BATCH") { 2 } else if self.kv4 || self.full_fmt.is_kivi() { 128 } else { 32 };
+            // for the extra shared + combine dispatches (~4K shared tokens on KIVI, ~1K on fp16/KV8).
+            let min_pages = if env_flag("INK_FORCE_SHARED_BATCH") { 2 } else if self.full_fmt.is_kivi() { 128 } else { 32 };
             if plan.descs.len() < min_pages { return None; }
             plan
         };
@@ -1006,9 +1006,8 @@ impl Engine {
         &self, e: &Enc, d: &BatchDec, plan: &SharedReadPlan, base: AttnArgs,
         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32,
     ) {
-        let use_kv4 = self.slot_kv4(false);
         let use_kivi = self.slot_kivi(false);
-        let is_kv4_enc = if use_kivi { 2u32 | (self.kivi_bits(false) << 2) } else { use_kv4 as u32 };
+        let kivi_cfg = if use_kivi { 2u32 | (self.kivi_bits(false) << 2) } else { 0u32 };
         let ntok_s = plan.members.len();
         let stride = self.list_stride();
         let mut sa = SharedAttnBArgs {
@@ -1019,7 +1018,7 @@ impl Engine {
             tstride: d.stride as u32,
             n_desc: plan.descs.len() as u32,
             pps: plan.pps as u32,
-            is_kv4: is_kv4_enc,
+            kivi_cfg,
             pad: 0,
             slice: [0; 8],
             pos: [0; 8],
@@ -1057,7 +1056,6 @@ impl Engine {
             let sbuf = self.shared_read_buf.borrow();
             e.buf(sbuf.as_ref().unwrap(), 0, 8);
             let kname = if use_kivi { "k_attn_paged_kivi_shared_b" }
-                        else if use_kv4 { "k_attn_paged_kv4_shared_b" }
                         else { "k_attn_paged_shared_b" };
             self.go(e, C_ATTN, kname, &sa, (plan.shared_splits, NKV, 1), ntok_s * 32);
         }
@@ -1081,7 +1079,6 @@ impl Engine {
     fn attn_batch_group(&self, e: &Enc, d: &BatchDec, group: &[AttnTok], listed: bool, defer_combine: bool, base: AttnArgs,
                         n_pages: u32, slot_i: u32, pt_wrap: u32, pt_base: u32, pt_stride: u32, swa: bool) {
         let Some(maxsplit) = group.iter().map(|t| (t.nsplit - t.sp0) as usize).max() else { return };
-        let use_kv4 = self.slot_kv4(swa);
         let use_kivi = self.slot_kivi(swa);
         let mut a = base;
         if defer_combine { a.pad = 1; }
@@ -1119,12 +1116,7 @@ impl Engine {
             let kname = if listed { "k_attn_paged_kivi_listed_b" } else { "k_attn_paged_kivi_b" };
             self.go(e, C_ATTN, kname, &kb, (maxsplit, NKV, group.len()), 128);
         } else {
-            let kname = match (use_kv4, listed) {
-                (false, false) => "k_attn_paged_b",
-                (false, true) => "k_attn_paged_listed_b",
-                (true, false) => "k_attn_paged_kv4_b",
-                (true, true) => "k_attn_paged_kv4_listed_b",
-            };
+            let kname = if listed { "k_attn_paged_listed_b" } else { "k_attn_paged_b" };
             self.go(e, C_ATTN, kname, &ba, (maxsplit, NKV, group.len()), 128);
         }
         if listed { e.unbind(10); }
@@ -1236,7 +1228,7 @@ impl Engine {
             let total_pages = pos / crate::paged::KV_BLK + 1;
             let mapped = self.maps_range(seq, kind, first_pos / crate::paged::KV_BLK, pos / crate::paged::KV_BLK);
             // Quest selection composes hole-free with `forget`: collect all sparse streams for this
-            // layer and dispatch ONE fused batched `k_quest_score_select_b` launch below.
+            // layer and dispatch ONE fused batched `k_e8_score_select_b` launch below.
             if !l.swa && self.sparse_on() && self.sparse_can_select(seq, total_pages) {
                 let list_slot = self.page_set_slot(seq, 1, true);
                 sparse_reqs.push(QuestSelectReq {

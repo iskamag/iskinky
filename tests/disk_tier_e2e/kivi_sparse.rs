@@ -1,12 +1,11 @@
-//! End-to-end GPU tests for hybrid WHT-KV4 (full-attention) + KV8 (SWA), paged sparse full-attention
-//! (Quest summaries), and paged sparse + `--kv-disk` (`ikv`) cold-page skipping.
+//! End-to-end GPU tests for LS-KIVI-72 / PF-KIVI-64, paged sparse full-attention
+//! (Platonic E8 + Truncated-Stein), `--kv-host` hot-page cache, and paged sparse + `--kv-disk` cold-page skipping.
 //!
 //! Run via:
-//!   ./tools/inkdev.sh test kv4_sparse_disk
+//!   ./tools/inkdev.sh test disk_tier_e2e -- kivi_sparse
 
 use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
-use inkling::kv4::KV4_PAGE_BYTES;
-use inkling::paged::page_bytes;
+use inkling::kivi::{KvFmt, KIVI72_PAGE_BYTES};
 use inkling::session::Session;
 use inkling::sparse::SparseCfg;
 use inkling::tokenizer::Tokenizer;
@@ -83,13 +82,13 @@ fn prompt_tokens(eng: &Engine, min_len: usize) -> Vec<u32> {
 #[test]
 #[ignore]
 fn fp16_ref_child() {
-    let Ok(out_path) = std::env::var("KV4_REF_OUT") else { return };
+    let Ok(out_path) = std::env::var("KIVI_REF_OUT") else { return };
     let ctx = 1024;
     let prompt_len = 640;
     let steps = 16;
     KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
     std::env::set_var("INK_PAGED_KV", "1");
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: false, kv4: false, streams: 1, ..Default::default() });
+    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: false, streams: 1, ..Default::default() });
     eng.loop_cd.set(0.0);
     let toks = prompt_tokens(&eng, prompt_len);
     let tk = Tokenizer::load(&eng.g);
@@ -118,11 +117,11 @@ fn fp16_ref_child() {
 }
 
 fn load_fp16_ref() -> (Vec<u32>, Vec<f32>, Vec<Vec<f32>>) {
-    let path = std::env::temp_dir().join(format!("inkling-kv4-ref-{}.bin", std::process::id()));
+    let path = std::env::temp_dir().join(format!("inkling-kivi-ref-{}.bin", std::process::id()));
     let exe = std::env::current_exe().expect("current_exe");
     let st = std::process::Command::new(exe)
-        .args(["--exact", "kv4_sparse::fp16_ref_child", "--ignored", "--nocapture"])
-        .env("KV4_REF_OUT", &path)
+        .args(["--exact", "kivi_sparse::fp16_ref_child", "--ignored", "--nocapture"])
+        .env("KIVI_REF_OUT", &path)
         .env("INK_MODEL", model())
         .status()
         .expect("spawn fp16_ref_child");
@@ -151,13 +150,13 @@ fn load_fp16_ref() -> (Vec<u32>, Vec<f32>, Vec<Vec<f32>>) {
     (gen, pf_lg, dec_lgs)
 }
 
-/// 1. Hybrid WHT-KV4 (full) + KV8 (SWA):
-///    - Verify exact pool byte savings vs kv8 (34 KiB vs 64 KiB per full page).
+/// 1. All-48 LS-KIVI-72 (`--kivi72`):
+///    - Verify exact pool byte savings vs kv8 (36 KiB vs 64 KiB per page).
 ///    - Measure KLD & argmax agreement against fp16 paged reference on prefill + 16 teacher-forced decode steps.
-///    - Verify `--loop-cd 1e-30` and `--loop-cd 1 --loop-cd-pass 2` stay bit-identical (`0e0`) under `--kv4`.
+///    - Verify `--loop-cd 1e-30` and `--loop-cd 1 --loop-cd-pass 2` stay bit-identical (`0e0`) under `--kivi72`.
 #[test]
 #[ignore]
-fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
+fn kivi72_quality_memory_and_loop_cd_identity() {
     let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = 1024;
     let prompt_len = 640;
@@ -168,23 +167,29 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
     // Reference: fp16 paged (in a child process so libinkling_kernels.so and libinkling_kernels_kv8.so never collide)
     let (ref_gen, ref_pf, ref_dec) = load_fp16_ref();
 
-    // Hybrid KV4 (8 full slots WHT-KV4 + 40 SWA slots KV8)
-    let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4: true, streams: 1, ..Default::default() });
+    // All-48 LS-KIVI-72 (36 KiB/page/slot, K4/V4 symmetric)
+    let eng = Engine::load_with_opts(&model(), LoadOpts {
+        max_ctx: ctx,
+        full_fmt: Some(KvFmt::Kivi72),
+        swa_fmt: Some(KvFmt::Kivi72),
+        streams: 1,
+        ..Default::default()
+    });
     let toks = prompt_tokens(&eng, prompt_len);
-    assert!(eng.kv4 && eng.kv8 && eng.paged_decode());
+    assert!(eng.full_fmt == KvFmt::Kivi72 && eng.swa_fmt == KvFmt::Kivi72 && eng.paged_decode());
     {
         let pg = eng.paged.borrow();
         let p = pg.as_ref().unwrap();
-        assert_eq!(p.swa.page_bytes, page_bytes(1), "SWA stays 8-bit kv8 (64 KiB/page/slot)");
-        assert_eq!(p.full.page_bytes, KV4_PAGE_BYTES, "full slots use WHT-KV4 (34 KiB/page/slot)");
+        assert_eq!(p.swa.page_bytes, KIVI72_PAGE_BYTES, "SWA uses LS-KIVI-72 (36 KiB/page/slot)");
+        assert_eq!(p.full.page_bytes, KIVI72_PAGE_BYTES, "full slots use LS-KIVI-72 (36 KiB/page/slot)");
     }
     eng.loop_cd.set(0.0);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let _ = sess.prefill(&toks);
-    let pf_kv4 = eng.logits().to_vec();
-    let (pf_kl, pf_ap, pf_aq, pf_ma) = kld(&ref_pf, &pf_kv4, eng.softcap);
-    eprintln!("[kv4] prefill ({prompt_len} tok): KLD={pf_kl:.6} max_abs={pf_ma:.4} argmax ref={pf_ap} kv4={pf_aq}");
+    let pf_kivi = eng.logits().to_vec();
+    let (pf_kl, pf_ap, pf_aq, pf_ma) = kld(&ref_pf, &pf_kivi, eng.softcap);
+    eprintln!("[kivi72] prefill ({prompt_len} tok): KLD={pf_kl:.6} max_abs={pf_ma:.4} argmax ref={pf_ap} kivi72={pf_aq}");
     assert!(pf_kl < 0.05, "prefill KLD too high: {pf_kl}");
 
     let mut pos = toks.len();
@@ -195,17 +200,17 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
         eng.step(pos, true, true).waitUntilCompleted();
         let lg = eng.logits();
         let (kl, ap, aq, ma) = kld(&ref_dec[s], lg, eng.softcap);
-        eprintln!("[kv4]   step {s:2} pos={pos}: KLD={kl:.6} max_abs={ma:.4} argmax ref={ap} kv4={aq}");
+        eprintln!("[kivi72]   step {s:2} pos={pos}: KLD={kl:.6} max_abs={ma:.4} argmax ref={ap} kivi72={aq}");
         sum_kl += kl;
         if ap == aq { agree += 1; }
         pos += 1;
     }
     let mean_kl = sum_kl / steps as f64;
-    eprintln!("[kv4] decode ({steps} steps): mean_KLD={mean_kl:.6} argmax={agree}/{steps}");
+    eprintln!("[kivi72] decode ({steps} steps): mean_KLD={mean_kl:.6} argmax={agree}/{steps}");
     assert!(mean_kl < 0.05, "decode mean KLD too high: {mean_kl}");
     assert!(agree * 4 >= steps * 3, "decode argmax agreement too low: {agree}/{steps}");
 
-    // --loop-cd identity check under --kv4:
+    // --loop-cd identity check under --kivi72:
     //   - alpha=1e-30 must match alpha=0 on BOTH prefill and decode, up to `CD_ALPHA_FLOOR_EPS` (the
     //     fold is an fp32 no-op except for logits that are exactly 0).
     //   - alpha=1 --loop-cd-pass 2 must match alpha=0 bit-for-bit on decode (prefill uses int8 GEMMs while
@@ -218,9 +223,9 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
         let mut s2 = Session::new(&eng, &tk);
         let _ = s2.prefill(&toks);
         let lg_pf = eng.logits();
-        let diff_pf = pf_kv4.iter().zip(lg_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let diff_pf = pf_kivi.iter().zip(lg_pf).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         if check_pf {
-            assert!(diff_pf <= eps, "kv4 prefill loop-cd {tag} drift: {diff_pf:e} (eps {eps:e})");
+            assert!(diff_pf <= eps, "kivi72 prefill loop-cd {tag} drift: {diff_pf:e} (eps {eps:e})");
         }
         eng.set_tokens(toks.len(), &[ref_gen[0]]);
         eng.step(toks.len(), true, true).waitUntilCompleted();
@@ -233,14 +238,12 @@ fn hybrid_kv4_quality_memory_and_loop_cd_identity() {
         eng.set_tokens(toks.len(), &[ref_gen[0]]);
         eng.step(toks.len(), true, true).waitUntilCompleted();
         let diff_d0 = eng.logits().iter().zip(&lg0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(diff_d0 <= eps, "kv4 decode loop-cd {tag} drift: {diff_d0:e} (eps {eps:e})");
-        eprintln!("[kv4] loop-cd {tag}: prefill diff={diff_pf:e}, decode diff={diff_d0:e} (eps {eps:e})");
+        assert!(diff_d0 <= eps, "kivi72 decode loop-cd {tag} drift: {diff_d0:e} (eps {eps:e})");
+        eprintln!("[kivi72] loop-cd {tag}: prefill diff={diff_pf:e}, decode diff={diff_d0:e} (eps {eps:e})");
     }
 }
 
-/// 2. Paged sparse full-attention + `--kv-disk` (`ikv`) interaction (tested for BOTH `--kv8` and `--kv4`):
-///    - Verify resident sparse vs `--kv-disk` sparse is **bit-identical (`0e0`)** across decode steps
-///      under default `--loop-cd 0.35`.
+/// 2. Paged sparse full-attention + `--kv-disk` interaction (tested for BOTH `--kv8` and `--kivi72`):
 ///    - Verify `--kv-disk` sparse skips unselected cold pages on disk (`disk_pages_skipped > 0` and
 ///      reads far fewer bytes than non-sparse `--kv-disk`).
 ///    - Verify sparse quality (KLD + argmax) against dense paged decode on a 1024-tok context.
@@ -255,12 +258,14 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
     let sparse_cfg = SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 };
     std::env::set_var("INK_PAGED_KV", "1");
 
-    for &kv4 in &[false, true] {
-        let mode = if kv4 { "kv4-hybrid" } else { "kv8" };
+    for &fmt in &[KvFmt::Kv8, KvFmt::Kivi72] {
+        let mode = if fmt == KvFmt::Kivi72 { "kivi72" } else { "kv8" };
         // (a) Resident dense reference
         KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
         let (toks, gen_toks, dense_lgs, softcap) = {
-            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: SparseCfg::default(), streams: 1, ..Default::default() });
+            let eng = Engine::load_with_opts(&model(), LoadOpts {
+                max_ctx: ctx, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), sparse: SparseCfg::default(), streams: 1, ..Default::default()
+            });
             let softcap = eng.softcap;
             assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
             let toks = prompt_tokens(&eng, prompt_len);
@@ -283,7 +288,9 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
         // (b) Resident sparse
         KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
         let res_sparse_lgs = {
-            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: sparse_cfg, streams: 1, ..Default::default() });
+            let eng = Engine::load_with_opts(&model(), LoadOpts {
+                max_ctx: ctx, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), sparse: sparse_cfg, streams: 1, ..Default::default()
+            });
             let tk = Tokenizer::load(&eng.g);
             let mut sess = Session::new(&eng, &tk);
             let _ = sess.prefill(&toks);
@@ -298,10 +305,12 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
             lgs
         };
 
-        // (c) `--kv-disk` + sparse (`ikv` cold-page skipping)
+        // (c) `--kv-disk` + sparse cold-page skipping
         KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
         let (disk_sparse_lgs, read_pages, skipped_pages, read_bytes) = {
-            let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: ctx, kv8: true, kv4, sparse: sparse_cfg, streams: 1, ..Default::default() });
+            let eng = Engine::load_with_opts(&model(), LoadOpts {
+                max_ctx: ctx, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), sparse: sparse_cfg, streams: 1, ..Default::default()
+            });
             let tk = Tokenizer::load(&eng.g);
             let mut sess = Session::new(&eng, &tk);
             let _ = sess.prefill(&toks);
@@ -361,7 +370,7 @@ fn dual_topk_wide_cutoff_does_not_change_disk_attention() {
         KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed);
         let sparse = SparseCfg { top_k: 6, prefetch_k, sink_pages: 1, recent_pages: 4 };
         let eng = Engine::load_with_opts(&model(), LoadOpts {
-            max_ctx: ctx, kv8: true, kv4: false, sparse, streams: 1, ..Default::default()
+            max_ctx: ctx, kv8: true, sparse, streams: 1, ..Default::default()
         });
         let tk = Tokenizer::load(&eng.g);
         let mut sess = Session::new(&eng, &tk);
@@ -396,16 +405,15 @@ fn dual_topk_wide_cutoff_does_not_change_disk_attention() {
     KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// 3. Zero-VRAM in-place KIVI Quest (`k_score_pages_kivi`, 0 B summary VRAM) + pinned Host-RAM
-///    full-attention KV offload (`--kv-host`):
+/// 3. Platonic E8 + Truncated-Stein sparse + pinned Host-RAM full-attention KV offload (`--kv-host`):
 ///    - Resident `--kivi64 --sparse-topk 6` uses compact 96 B Platonic E8 descriptors + Truncated-Stein.
 ///    - `--kivi64 --kv-host` puts 100% of full-attention pages in pinned Host RAM (0 B full VRAM) and
 ///      is BIT-IDENTICAL (`0e0`) to VRAM-resident `--kivi64` across prefill + decode under `--loop-cd 0.35`.
-///    - `--kivi64 --kv-host --sparse-topk 6` keeps compact Quest summaries in VRAM so only top-K pages
+///    - `--kivi64 --kv-host --sparse-topk 6` keeps compact E8 summaries in VRAM so only top-K pages
 ///      cross PCIe, matching resident sparse quality closely.
 #[test]
 #[ignore]
-fn kivi_inplace_quest_and_kv_host_e2e() {
+fn kivi_sparse_and_kv_host_e2e() {
     let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
     let ctx = 1280;
     let prompt_len = 1024;
@@ -562,7 +570,7 @@ fn kivi_inplace_quest_and_kv_host_e2e() {
 ///      (a) `--kivi64 --kv-host --sparse-topk 6` (on-demand hot-page caching)
 ///      (b) `--kivi64 --kv-host --sparse-topk 6 --sparse-prefetch-k 14` (async dual-topK prefetch on `pf_stream`)
 ///      (c) Stream reset + different prompt reusing physical pids (proves `k_hot_cache_inval` leaves 0 stale lines)
-///      (d) `--kv4 --kv-host --sparse-topk 6 --sparse-prefetch-k 14` (format-agnostic hot-cache on WHT-KV4)
+///      (d) `--kivi72 --kv-host --sparse-topk 6 --sparse-prefetch-k 14` (format-agnostic hot-cache on LS-KIVI-72)
 ///    - Verifies high VRAM cache hit rate and real dual-topK prefetch activity (`pf_queued > 0`, fewer active misses).
 #[test]
 #[ignore]
@@ -678,28 +686,32 @@ fn kv_host_hot_cache_and_dual_topk_e2e() {
         }
     }
 
-    // (d) Format-agnostic check: WHT-KV4 (`--kv4 --kv-host --sparse-topk 6 --sparse-prefetch-k 14`) 0e0 vs hot-cache OFF
+    // (d) Format-agnostic check: LS-KIVI-72 (`--kivi72 --kv-host --sparse-topk 6 --sparse-prefetch-k 14`) 0e0 vs hot-cache OFF
     {
         let eng0 = Engine::load_with_opts(&model(), LoadOpts {
-            max_ctx: ctx, kv4: true,
+            max_ctx: ctx,
+            full_fmt: Some(KvFmt::Kivi72),
+            swa_fmt: Some(KvFmt::Kivi72),
             sparse: SparseCfg { top_k: 6, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
             kv_host: true, kv_host_cache_pages: Some(0), streams: 1, ..Default::default()
         });
-        let (kv4_base, kv4_gen) = run_seq(&eng0, &toks1, None, 6);
+        let (kivi_base, kivi_gen) = run_seq(&eng0, &toks1, None, 6);
         drop(eng0);
 
         let eng1 = Engine::load_with_opts(&model(), LoadOpts {
-            max_ctx: ctx, kv4: true,
+            max_ctx: ctx,
+            full_fmt: Some(KvFmt::Kivi72),
+            swa_fmt: Some(KvFmt::Kivi72),
             sparse: SparseCfg { top_k: 6, prefetch_k: 14, sink_pages: 1, recent_pages: 4 },
             kv_host: true, kv_host_cache_pages: Some(32), streams: 1, ..Default::default()
         });
-        let (kv4_hot, _) = run_seq(&eng1, &toks1, Some(&kv4_gen[..6]), 6);
+        let (kivi_hot, _) = run_seq(&eng1, &toks1, Some(&kivi_gen[..6]), 6);
         for s in 0..6 {
-            let d = kv4_base[s].iter().zip(&kv4_hot[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert_eq!(d, 0.0, "kv4 hot-cache dual-topK step {s} diverged: {d:e}");
+            let d = kivi_base[s].iter().zip(&kivi_hot[s]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert_eq!(d, 0.0, "kivi72 hot-cache dual-topK step {s} diverged: {d:e}");
         }
         let (hits, misses, pf) = eng1.hot_cache_stats();
-        eprintln!("[kv-host hot-cache kv4 dual-topK(14)] 0e0 BIT-EXACT | {hits}/{} hit, {misses} miss, {pf} async pf", hits + misses);
+        eprintln!("[kv-host hot-cache kivi72 dual-topK(14)] 0e0 BIT-EXACT | {hits}/{} hit, {misses} miss, {pf} async pf", hits + misses);
         assert!(hits > 0 && pf > 0);
     }
 }

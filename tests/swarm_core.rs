@@ -36,7 +36,7 @@ fn prompt(n: usize, salt: usize) -> Vec<u32> {
 
 fn bits(v: &[f32]) -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() }
 
-/// every K/V row of every slot at `pos` of `seq`, as raw bytes (fp16/kv8/kv4 agnostic)
+/// every K/V row of every slot at `pos` of `seq`, as raw bytes (fp16/kv8/kivi agnostic)
 fn rows(eng: &Engine, seq: usize, pos: usize) -> Vec<Vec<u8>> {
     let pg = eng.paged.borrow();
     let p = pg.as_ref().expect("paged pool");

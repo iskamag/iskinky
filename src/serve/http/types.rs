@@ -126,8 +126,6 @@ pub struct HttpShared {
     pub(super) max_full_toks: usize,
     pub(super) streams: usize,
     pub(super) kv8: bool,
-    pub(super) kv4: bool,
-    pub(super) kv4_swa: bool,
     pub(super) kv_fmt: &'static str,
     pub(super) kv_host: bool,
     pub(super) swa_window: usize,

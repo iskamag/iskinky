@@ -7,7 +7,7 @@ Sarathi unified mixed prefill+decode `step_unified`, async SDMA outer-layer MoE 
 `T=1..=8` Zero-Shadow Dual-Row Loop-CD Tail for `B <= 4` and wide tiled-GEMM multi-stream DualSAM/DSpark speculation
 `SPEC_MAX_VERIFY_WIDE=160` for `B=5..=64`, `ChunkCache` with three-tier GPU↔Host-RAM↔Disk spilling/promotion,
 multi-turn decode-end caching, cross-user arbitrary-offset NoPE chunk & `.ikv` v2 cartridge stitching with optional
-trailing SWA + 3-tap conv seam, packed WHT-KV4/KIVI64/KIVI72 prefill and `--kv-host` VRAM hot-page cache,
+trailing SWA + 3-tap conv seam, packed KIVI64/KIVI72 prefill and `--kv-host` VRAM hot-page cache,
 opt-in `--prefill-fast` / `--swa-replay`, GPU argmax/top-k/top-p sampling, OpenAI `/v1/models` +
 `/v1/chat/completions` with Inkling-2-Mini GGUF `tools`/`tool_calls`/`reasoning_content` SSE + `/v1/ikv/{mount,pack}`
 + `/v1/kv/{publish,serve,forget}` + `/v1/tokenize`/`/v1/detokenize`, `tools/swarmevolve_bench.py`, and `--cpu-offload`

@@ -534,7 +534,7 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, old_n_pos
         }
     } else {
         // Tight-pool fallback: stage only the source pages of row_copies on host, release old pids,
-        // allocate destination pids, and pack raw fp16/kv8/kv4/kivi rows without OOMing.
+        // allocate destination pids, and pack raw fp16/kv8/kivi rows without OOMing.
         used_gpu_reloc = false;
         let orig_src_tail = (eng.kind_kivi(1) && old_n_pos % KV_BLK != 0)
             .then(|| eng.read_tail_stream_raw(1, seq));
@@ -577,7 +577,7 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, old_n_pos
             p.seqs[seq].last_page[1] = if new_n_pages == 0 { -1 } else { new_n_pages as i64 - 1 };
             p.seqs[seq].n_pos = new_len;
         }
-        // Pack rows per destination page on host and write H2D (supports fp16, --kv8, --kv4, and KIVI)
+        // Pack rows per destination page on host and write H2D (supports fp16, --kv8, and KIVI)
         let mut dst_pages: HashMap<usize, Vec<u8>> = HashMap::new();
         let mut kivi_dst_tail: Option<Vec<u8>> = None;
         if eng.kind_kivi(1) {
@@ -648,32 +648,6 @@ fn execute_full_reloc(eng: &Engine, seq: usize, reloc: &FullRelocPlan, old_n_pos
                     }
                 }
                 dst_pages.insert(dpg, dst_blk);
-            }
-        } else if eng.kv4 {
-            const KV4_BLK_BYTES: usize = crate::kv4::KV4_BLK_BYTES;
-            const KV4_WORDS_B: usize = crate::kv4::KV4_BLK_WORDS_BYTES;
-            for rc in &reloc.row_copies {
-                for i in 0..rc.len {
-                    let sp = rc.old_pos + i;
-                    let dp = rc.new_pos + i;
-                    let spid = old_entries[sp / KV_BLK];
-                    let soff = sp % KV_BLK;
-                    let dpg = dp / KV_BLK;
-                    let doff = dp % KV_BLK;
-                    let src_blk = &staged[&spid];
-                    let dst_blk = dst_pages.entry(dpg).or_insert_with(|| vec![0u8; n_full_slots * pb]);
-                    for s in 0..n_full_slots {
-                        for wg in 0..2 * NKV {
-                            let blk0 = s * pb + wg * KV4_BLK_BYTES;
-                            let sw = blk0 + soff * (HD / 2);
-                            let dw = blk0 + doff * (HD / 2);
-                            dst_blk[dw..dw + (HD / 2)].copy_from_slice(&src_blk[sw..sw + (HD / 2)]);
-                            let ss = blk0 + KV4_WORDS_B + soff * 4;
-                            let ds = blk0 + KV4_WORDS_B + doff * 4;
-                            dst_blk[ds..ds + 4].copy_from_slice(&src_blk[ss..ss + 4]);
-                        }
-                    }
-                }
             }
         } else {
             let row_bytes = HD * eng.kvb;
@@ -1138,7 +1112,7 @@ pub fn apply_scr(
 /// Multimodal / content-addressed SCR entry point:
 /// - Diffs `old_keys` -> `new_keys` (where vision token positions carry content-addressed virtual
 ///   key tokens from `vision::build_vision_cache_keys`), so identical images relocate cleanly via
-///   zero-copy / `k_kv4_reloc_rows` while swapped images of identical dimensions NEVER falsely match.
+///   zero-copy relocation while swapped images of identical dimensions NEVER falsely match.
 /// - Installs `new_embd_overrides` on `seq` BEFORE any Compute span or SWA seam replay so
 ///   `k_embed_override` injects exact vision embeddings at every new/relocated position.
 /// - Feeds `new_real_toks` (real vocab IDs `< 0x8000_0000`) to `k_embed`.

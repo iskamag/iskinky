@@ -95,8 +95,6 @@ impl Engine {
             in_think,
             loop_kv: self.loop_kv,
             kv8: self.kv8,
-            kv4: self.kv4,
-            kv4_swa: self.kv4_swa,
             full_fmt: self.full_fmt,
             swa_fmt: self.swa_fmt,
             swa_win: self.swa_win,
@@ -120,8 +118,6 @@ impl Engine {
         assert!(seq < self.streams, "stream {seq} of {}", self.streams);
         assert_eq!(state.loop_kv, self.loop_kv, "loop_kv mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
-        assert_eq!(state.kv4, self.kv4, "kv4 mode mismatch on CPU->GPU promotion");
-        assert_eq!(state.kv4_swa, self.kv4_swa, "kv4_swa mode mismatch on CPU->GPU promotion");
         assert_eq!(state.full_fmt, self.full_fmt, "full_fmt mismatch on CPU->GPU promotion");
         assert_eq!(state.swa_fmt, self.swa_fmt, "swa_fmt mismatch on CPU->GPU promotion");
         assert_eq!(state.swa_win, self.swa_win, "swa_win mismatch on CPU->GPU promotion");
@@ -342,18 +338,11 @@ impl Engine {
             self.n_vocab, n_full, n_swa, self.rope_dim(),
             self.log_alpha, self.log_floor, self.tok_embd.rows, self.tok_embd.k,
         );
-        // Distinguish loop-KV modes with equal slot counts (e.g. `l02` vs `l12`, both 30+6) and
-        // tag the Gaussian Lloyd-Max KV4 codebook so stale uniform-KV4 disk caches are rejected;
-        // keep non-kv4 `PerLoop` bit-identical to pre-existing fingerprints.
+        // Distinguish loop-KV modes with equal slot counts (e.g. `l02` vs `l12`, both 30+6);
+        // keep fp16/kv8 `PerLoop` bit-identical to pre-existing fingerprints.
         let lkv_fp = self.loop_kv.fingerprint();
         if lkv_fp != 0 {
             base ^= lkv_fp;
-        }
-        if self.kv4 {
-            base ^= 0x6C6C_6F79_6434_3032u64;
-        }
-        if self.kv4_swa {
-            base ^= 0x6B76_345F_7377_6131u64;
         }
         match self.full_fmt {
             crate::kivi::KvFmt::Kivi64 => base ^= 0x6B69_7669_3634_4631u64,
@@ -426,7 +415,6 @@ impl Engine {
         let (n_swa, n_full) = self.paged_slots();
         KvFormat {
             kvb: self.kvb,
-            kv4: self.kv4,
             full_fmt: self.full_fmt,
             swa_fmt: self.swa_fmt,
             n_full_slots: n_full,
@@ -437,7 +425,7 @@ impl Engine {
             fingerprint: self.model_fingerprint(),
         }
     }
-    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; covers fp16, kv8, kv4, kivi64, kivi72).
+    /// Per-slot byte size of one page of `kind` (`0` = SWA, `1` = full; covers fp16, kv8, kivi64, kivi72).
     pub fn kind_page_bytes(&self, kind: usize) -> usize {
         self.kind_fmt(kind).page_bytes()
     }
@@ -595,8 +583,7 @@ impl Engine {
             e.bytes(&a, 5);
             e.dispatch((n_slots, NKV, 1), 256);
         } else {
-            let kname = if self.kind_kv4(kind) { "k_kv4_page_copy" } else { "k_page_copy" };
-            e.pso(&self.gpu.pso(kname));
+            e.pso(&self.gpu.pso("k_page_copy"));
             e.bytes(&a, 5);
             e.dispatch((n_slots, 2 * NKV, 1), 128);
         }
@@ -610,7 +597,7 @@ impl Engine {
             }
         }
     }
-    /// Relocate raw K/V rows (`fp16`, `kv8`, `kv4`, or KIVI page-repack).
+    /// Relocate raw K/V rows (`fp16`, `kv8`, or KIVI page-repack).
     pub fn gpu_reloc_paged_rows(
         &self,
         kind: usize,
@@ -665,8 +652,7 @@ impl Engine {
         }
         e.buf(&sbuf, 0, 8);
         e.buf(&dbuf, 0, 9);
-        let kv4_reloc = self.kind_kv4(kind);
-        e.pso(&self.gpu.pso(if kv4_reloc { "k_kv4_reloc_rows" } else { "k_page_reloc_rows" }));
+        e.pso(&self.gpu.pso("k_page_reloc_rows"));
         for r in copies {
             if r.len == 0 { continue; }
             let a = PageRelocArgs {
@@ -680,7 +666,7 @@ impl Engine {
                 pad: 0,
             };
             e.bytes(&a, 5);
-            e.dispatch((r.len, NKV, n_slots), if kv4_reloc { 32 } else { HD });
+            e.dispatch((r.len, NKV, n_slots), HD);
         }
         e.unbind(8);
         e.unbind(9);
@@ -1077,8 +1063,7 @@ impl Engine {
         if is_kivi {
             self.go(e, C_KVPREP, "k_kivi_page_copy", &a, (n_slots, NKV, 1), 256);
         } else {
-            let kname = if self.kind_kv4(kind) { "k_kv4_page_copy" } else { "k_page_copy" };
-            self.go(e, C_KVPREP, kname, &a, (n_slots, 2 * NKV, 1), 128);
+            self.go(e, C_KVPREP, "k_page_copy", &a, (n_slots, 2 * NKV, 1), 128);
         }
         e.buf(&self.kv_swa.borrow(), 0, 3);
     }
@@ -1896,7 +1881,6 @@ impl Engine {
         let fmt_tag = match self.full_fmt {
             crate::kivi::KvFmt::Kivi64 => " (kivi64)",
             crate::kivi::KvFmt::Kivi72 => " (kivi72)",
-            crate::kivi::KvFmt::Kv4 => " (kv4)",
             crate::kivi::KvFmt::Kv8 => " (kv8)",
             crate::kivi::KvFmt::Fp16 => "",
         };
@@ -1993,12 +1977,10 @@ impl Engine {
     }
 
     /// KV storage mode `(mode, kivi_bits)` for `k_summarize_e8_pages` / `k_stein_accum_pages`:
-    /// `0` = fp16/kv8, `1` = kv4, `2` = kivi64/kivi72.
+    /// `0` = fp16/kv8, `2` = kivi64/kivi72.
     fn e8_kv_mode(&self) -> (u32, u32) {
         if self.full_fmt.is_kivi() {
             (2u32, self.kivi_bits(false))
-        } else if self.kv4 {
-            (1u32, 0u32)
         } else {
             (0u32, 0u32)
         }
@@ -2654,10 +2636,10 @@ impl Engine {
             n_slots: st.n_slots as u32,
             qclip_w,
             n_reqs: batch_reqs.len() as u32,
-            is_kv4: self.kv4 as u32,
             ballot_gen,
             max_streams: st.streams as u32,
             pad0: 0,
+            pad1: 0,
             reqs_ptr,
             ballot_ptr: st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64),
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
@@ -2676,10 +2658,10 @@ impl Engine {
                     n_slots: st.n_slots as u32,
                     qclip_w,
                     n_reqs: batch_reqs.len() as u32,
-                    is_kv4: self.kv4 as u32,
                     pad0: 0,
                     pad1: 0,
                     pad2: 0,
+                    pad3: 0,
                     reqs_ptr,
                     tcut_ptr: st.tcut_buf.dev_ptr() as u64,
                     stein_ptr: sb.dev_ptr() as u64,
@@ -2943,11 +2925,11 @@ impl Engine {
                 n_cand: n_cand as u32,
                 q_off,
                 qclip_w,
-                is_kv4: self.kv4 as u32,
                 pad0: 0,
                 pad1: 0,
-                tau,
                 pad2: 0,
+                tau,
+                pad3: 0,
             };
             e.buf(&st.desc_buf, 0, 8);
             e.buf(&st.scores_buf, 0, 9);
@@ -2995,7 +2977,7 @@ impl Engine {
                     st.e8_req_ring.write_range(byte_off, &[req]);
                     let sa = SteinEvalBArgs {
                         slot: slot_i as u32, n_slots: n_slots as u32, qclip_w, n_reqs: 1,
-                        is_kv4: self.kv4 as u32, pad0: 0, pad1: 0, pad2: 0,
+                        pad0: 0, pad1: 0, pad2: 0, pad3: 0,
                         reqs_ptr: (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64),
                         tcut_ptr: st.tcut_buf.dev_ptr() as u64,
                         stein_ptr: sb.dev_ptr() as u64,
@@ -3471,11 +3453,9 @@ impl Engine {
 pub struct KvFormat {
     /// bytes per K/V element: 2 fp16, 1 kv8
     pub kvb: usize,
-    /// full-attention pages are WHT-KV4
-    pub kv4: bool,
-    /// full-attention page format (fp16, kv8, kv4, kivi64, kivi72)
+    /// full-attention page format (fp16, kv8, kivi64, kivi72)
     pub full_fmt: crate::kivi::KvFmt,
-    /// SWA page format (fp16, kv8, kv4, kivi64, kivi72)
+    /// SWA page format (fp16, kv8, kivi64, kivi72)
     pub swa_fmt: crate::kivi::KvFmt,
     pub n_full_slots: usize,
     /// 0 when the blob does not record a seam (e.g. a v1 `.ikv`)
@@ -3497,8 +3477,6 @@ impl KvFormat {
             (crate::kivi::KvFmt::Kivi72, _) => "kivi72-full",
             (_, crate::kivi::KvFmt::Kivi64) => "swa-kivi64",
             (_, crate::kivi::KvFmt::Kivi72) => "swa-kivi72",
-            (crate::kivi::KvFmt::Kv4, crate::kivi::KvFmt::Kv4) => "kv4-all",
-            (crate::kivi::KvFmt::Kv4, _) => "kv4",
             _ if self.kvb == 1 => "kv8",
             _ => "fp16",
         }
@@ -3508,7 +3486,7 @@ impl KvFormat {
     /// are skipped so a v1 `.ikv` without a seam still validates; the fingerprint already covers
     /// vocab/rope/geometry.
     pub fn check(&self, want: &KvFormat) -> Result<(), String> {
-        if self.kvb != want.kvb || self.kv4 != want.kv4 || self.full_fmt != want.full_fmt
+        if self.kvb != want.kvb || self.full_fmt != want.full_fmt
             || (self.swa_page_bytes != 0 && self.swa_fmt != want.swa_fmt)
         {
             return Err(format!(

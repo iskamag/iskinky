@@ -1,10 +1,9 @@
 # Paged KV foundation -- design
 
 Status: Phase 0 + 1 + 2 + 3a + 3a' + `--kv-host` VRAM hot-page cache merged as opt-in `INK_PAGED_KV=1`
-(paged prefill, gigadecode, and wide speculative verification), with fp16, `--kv8`, hybrid `--kv4`
-(WHT-KV4 full-attention + KV8 SWA), `--kv4-all`, Polarity-Flipped LS-KIVI-64 (`--kivi64`, `--swa-kivi64`),
-and LS-KIVI-72 (`--kivi72`, `--swa-kivi72`) pages, Quest `--sparse-topk` paged sparse attention (with
-in-place KIVI FP8-header scoring, `--kv-host` zero-sync GPU VRAM hot-page cache `k_hot_cache_plan`/`fill`/`inval`
+(paged prefill, gigadecode, and wide speculative verification), with fp16, `--kv8`, Polarity-Flipped LS-KIVI-64 (`--kivi64`, `--swa-kivi64`),
+and LS-KIVI-72 (`--kivi72`, `--swa-kivi72`, CLI default) pages, Platonic E8 + Truncated-Stein `--sparse-topk` paged sparse attention (with
+`--kv-host` zero-sync GPU VRAM hot-page cache `k_hot_cache_plan`/`fill`/`inval`
 + `hot_resolve` across decode/packed prefill/wide verify, and cold-page disk skipping), and `--kv-disk`. The dense sliding-window
 prefill ring is gone. The readers that take a page set (the prefill tile and the single decode) are in
 [docs/shared-kv.md](shared-kv.md) §4.1.
@@ -74,14 +73,11 @@ Per-page bytes per slot (`KV_BLK = 32` tokens, `NKV = 8` KV heads, `HD = 128`):
 
 - `fp16`: 128 KiB/page/slot (256 B/row)
 - `--kv8`: 64 KiB/page/slot (128 B/row)
-- `--kv4` / `--kv4-all` (WHT-KV4): 34 KiB/page/slot (68 B/row: 64 B packed 4-bit + 4 B scale per row)
 - `--kivi64` / `--swa-kivi64` (PF-KIVI-64): **32 KiB/page/slot** (4096 B = 64 cache lines per head, **64 B/row avg**):
   - **Polarity-flipped per kind:** SWA slots pack **K3/V4** (`1792 B K + 2304 B V = 4096 B`), while Full-attention slots pack **K4/V3** (`2304 B K + 1792 B V = 4096 B`), matching the opposite K/V sensitivity asymmetry of NoPE full attention vs relative-bias-anchored SWA.
   - Each 32-token half starts with a 256 B channel-wise FP8 header (`z[128]` E3M4 + `rng[128]` UFP8), followed by 3-bit bit-planed (`2b lo + 1b hi`, 1536 B) or 4-bit nibble-packed (2048 B) integers across the 32 tokens.
-  - Because `32 KiB` is exact `4096 B` (`O_DIRECT`) and `64 B` cache-line aligned, there is no WHT-128 rotation, no per-token scale, and sealed KIVI full-attention pages carry their exact channel-wise FP8 `(z, rng)` bounds in-page:
-    - When KIVI full pages live in VRAM (`--kivi64`/`--kivi72` + `--sparse-topk`, without `--kv-host`/`--kv-disk`), `k_score_pages_kivi` scores candidate pages directly from K's 256-byte FP8 header (**0 B** separate `PageQuestSum` VRAM, **0** `summarize_full_pages` GPU launches/syncs, exact FP8 bounds with zero int8 re-quantization).
-    - When KIVI full pages live in pinned Host RAM (`--kv-host`) or on disk (`--kv-disk`), `--sparse-topk` keeps compact `PageQuestSum` summaries in VRAM (`k_summarize_full_kivi` / `k_score_pages_quest`) so page scoring runs in VRAM with zero PCIe/NVMe reads and only the selected `sink + top-K + recent` pages are fetched.
-- `--kivi72` / `--swa-kivi72` (LS-KIVI-72): **36 KiB/page/slot** (4608 B = 72 cache lines per head, **72 B/row**): symmetric **K4/V4** (`2304 B + 2304 B`) using the same page-wise FP8 header and pure-integer decode path.
+  - Because `32 KiB` is exact `4096 B` (`O_DIRECT`) and `64 B` cache-line aligned, there is no WHT-128 rotation and no per-token scale.
+- `--kivi72` / `--swa-kivi72` (LS-KIVI-72, CLI default): **36 KiB/page/slot** (4608 B = 72 cache lines per head, **72 B/row**): symmetric **K4/V4** (`2304 B + 2304 B`) using the same page-wise FP8 header and pure-integer decode path.
 - **Active KIVI tail buffer:** each KIVI pool appends an active tail region (`[n_seqs][n_slots][2][NKV][40][128]` int8 kv8 rows) holding the current unsealed partial page (`0..31`) plus up to 8 speculative verify tokens (`32..39`). Completed 32-token pages seal on the GPU (`k_kivi_seal_tail` / `k_kivi_seal_prefill` / `k_kivi_seal_packed`); active tails travel across forks, snapshots, CPU offload, `.ikv`, `.inkd`, and SCR.
 
 A page id spans every slot of its kind atomically. The conv seam is 3.66 MiB per sequence. All page arithmetic is 64-bit.
@@ -121,12 +117,12 @@ are just pids in the same table, so the prefix/suffix cascade is unnecessary.
 `--kv-host` (`INK_KV_HOST=1`) places the paged **full-attention** page pool (`p.full.buf`, including KIVI active tails) in zero-copy pinned Host RAM (`hipHostMalloc`, `Storage::Pinned`) while keeping the bounded sliding-window pool (`p.swa.buf`) in VRAM. Every paged prefill, decode, batched-decode, shared-prefix, verify, `.ikv`, snapshot, and CPU-offload kernel reads and writes the pinned buffer transparently over PCIe, producing bit-identical results to VRAM-resident runs.
 
 - **Weight & pool budgeting:** `weight_budget_with_kv` excludes the host-resident full pool from VRAM so model weights stay GPU-resident even at long single-stream contexts (`-c 32768+`). In page-budgeted multi-stream modes (`batch-paged` / `serve-paged`), `--kv-host-mib N` (`INK_KV_HOST_MIB=N`, default `2048` MiB) sizes the Host-RAM full pool while the entire VRAM page budget is devoted to SWA pages (minus VRAM Quest summaries when `--sparse-topk` is active).
-- **Composition with `--sparse-topk` & VRAM hot-page cache (`--kv-host-cache-pages`, `--sparse-prefetch-k`):** Pairing `--kv-host` with `--sparse-topk K` keeps compact `PageQuestSum` summaries (`16.5 KiB` per full page across 8 full slots) in VRAM so Quest scoring touches zero PCIe bytes, and automatically activates a zero-sync GPU-resident **VRAM hot-page cache** (`HostHotCache`, sized by `--kv-host-cache-pages N` / `INK_KV_HOST_CACHE=N`, `0` disables, default auto-sized per stream and capped to spare VRAM):
-  - Sealed full-attention pages stay immutable in `p.full.buf` (Host RAM); a compact per-slot VRAM shadow (`hot_buf` + O(1) `pid_to_line` table) caches the hottest pages format-agnostically across all KV formats (`kivi64`, `kivi72`, `kv4`, `kv8`, `fp16`).
-  - `k_hot_cache_plan` runs in 1 block (256 threads, zero CPU sync) after the fused batched `k_quest_score_select_b` (1 block per stream, zero global score buffer), deduplicating active pages across all streams in a batch, updating LRU timestamps, and queuing only misses for coalesced `uint4` Host→VRAM copy (`k_hot_cache_fill`). Attention kernels check `hot_resolve` per page (VRAM hit vs seamless Host-RAM fallback; bit-identical to uncached `--kv-host`).
-  - With `--sparse-prefetch-k P` (`P > K`), `k_quest_score_select_b` emits the wide `top-K..P` prefetch pages alongside the active set, and `k_hot_cache_fill(publish_map=1)` copies prefetch misses on a dedicated non-blocking HIP stream (`pf_stream`, synchronized purely via GPU `HipEvent`s with zero host sync) overlapped with attention and the next 5 SWA + MoE layers.
+- **Composition with `--sparse-topk` & VRAM hot-page cache (`--kv-host-cache-pages`, `--sparse-prefetch-k`):** Pairing `--kv-host` with `--sparse-topk K` keeps compact Platonic E8 descriptors (`6 KiB` per full page across 8 full slots) in VRAM so E8 scoring touches zero PCIe bytes, and automatically activates a zero-sync GPU-resident **VRAM hot-page cache** (`HostHotCache`, sized by `--kv-host-cache-pages N` / `INK_KV_HOST_CACHE=N`, `0` disables, default auto-sized per stream and capped to spare VRAM):
+  - Sealed full-attention pages stay immutable in `p.full.buf` (Host RAM); a compact per-slot VRAM shadow (`hot_buf` + O(1) `pid_to_line` table) caches the hottest pages format-agnostically across all KV formats (`kivi64`, `kivi72`, `kv8`, `fp16`).
+  - `k_hot_cache_plan` runs in 1 block (256 threads, zero CPU sync) after the fused batched `k_e8_score_select_b` (1 block per stream, zero global score buffer), deduplicating active pages across all streams in a batch, updating LRU timestamps, and queuing only misses for coalesced `uint4` Host→VRAM copy (`k_hot_cache_fill`). Attention kernels check `hot_resolve` per page (VRAM hit vs seamless Host-RAM fallback; bit-identical to uncached `--kv-host`).
+  - With `--sparse-prefetch-k P` (`P > K`), `k_e8_score_select_b` emits the wide `top-K..P` prefetch pages alongside the active set, and `k_hot_cache_fill(publish_map=1)` copies prefetch misses on a dedicated non-blocking HIP stream (`pf_stream`, synchronized purely via GPU `HipEvent`s with zero host sync) overlapped with attention and the next 5 SWA + MoE layers.
   - Recycled/copied/reset physical `pid`s are automatically invalidated via `PageFreelist` hooks → `k_hot_cache_inval` (waiting on `pf_stream` GPU events first) so stale lines are impossible.
-- **Accounting & exclusions:** `kv_bytes()` / `paged_bytes()` report VRAM bytes only (including VRAM Quest summaries and VRAM hot-cache when enabled); `kv_host_bytes()` reports pinned Host-RAM full-pool bytes. `--kv-host` composes with all KV formats (`fp16`, `--kv8`, `--kv4`, `--kivi64`, `--kivi72`), `serve-paged`/`batch-paged`, `DSpark`, `.qualia`, `.ikv`, `ChunkCache`, and `--cpu-offload`; it is mutually exclusive with `--kv-disk`.
+- **Accounting & exclusions:** `kv_bytes()` / `paged_bytes()` report VRAM bytes only (including VRAM E8+Stein state and VRAM hot-cache when enabled); `kv_host_bytes()` reports pinned Host-RAM full-pool bytes. `--kv-host` composes with all KV formats (`fp16`, `--kv8`, `--kivi64`, `--kivi72`), `serve-paged`/`batch-paged`, `DSpark`, `.qualia`, `.ikv`, `ChunkCache`, and `--cpu-offload`; it is mutually exclusive with `--kv-disk`.
 
 ## Disk tier (`--kv-disk` with `INK_PAGED_KV=1`)
 

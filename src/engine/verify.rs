@@ -990,7 +990,7 @@ impl Engine {
     /// the span's context exists and the selector is ready, otherwise the pages that exist in
     /// `lo ..= hi` when the stream's context does not cover it (a stream that forgot pages). `None`
     /// is the identity list (the contiguous instantiation). `select` carries `(tau, last query's arena
-    /// slice, parity)` for fused `k_quest_score_select_b` (no slot-2 rebind); `None` means this read
+    /// slice, parity)` for fused `k_e8_score_select_b` (no slot-2 rebind); `None` means this read
     /// may not select.
     #[allow(clippy::too_many_arguments)]
     fn span_read(&self, e: &Enc, d: &BatchDec, seq: usize, kind: usize, lo: usize, hi: usize, list_slot: usize,
@@ -1028,11 +1028,10 @@ impl Engine {
         let pass = crate::qualia::slot_to_pass(slot);
         let late_reader = !self.kv_writes[slot] && self.loop_kv.owner(pass, ip) < pass;
         let kind = if l.swa { 0 } else { 1 };
-        let use_kv4 = self.slot_kv4(l.swa);
         let use_kivi = self.slot_kivi(l.swa);
         let kivi_bits = self.kivi_bits(l.swa);
         let n_slots_k = if l.swa { self.kv_n_swa as u32 } else { self.kv_n_full as u32 };
-        let is_kv4_enc = if use_kivi { 2u32 | (kivi_bits << 2) | (n_slots_k << 4) } else { use_kv4 as u32 };
+        let kivi_cfg = if use_kivi { 2u32 | (kivi_bits << 2) | (n_slots_k << 4) } else { 0u32 };
         let slot_i = self.slot_kind[slot].1 as u32;
         let base = AttnArgs {
             cs_off: (slot * NCH * 3) as u32,
@@ -1050,14 +1049,14 @@ impl Engine {
             let tbl = if l.swa { &p.seqs[spans[0].seq].swa } else { &p.seqs[spans[0].seq].full };
             (n as u32, tbl.wrap, b, s)
         };
-        let local_row_bytes = if use_kivi { HD as u32 } else if use_kv4 { 68u32 } else { (HD * self.kvb) as u32 };
+        let local_row_bytes = if use_kivi { HD as u32 } else { (HD * self.kvb) as u32 };
         let mut vkpm = VerifyKvPrepMultiArgs {
             n_spans: spans.len() as u32, tstride: d.stride as u32,
             n_pages, slot: slot_i, pt_wrap, pt_base, pt_stride,
             k_off: ar.k, v_off: ar.v, kconv_w: l.k_conv, vconv_w: l.v_conv,
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
             vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
-            is_kv4: is_kv4_enc, save_hist: save_hist as u32, hist_slot: slot as u32,
+            kivi_cfg, save_hist: save_hist as u32, hist_slot: slot as u32,
             is_local: late_reader as u32, row_bytes: local_row_bytes,
             ..Default::default()
         };
@@ -1095,7 +1094,7 @@ impl Engine {
             let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
-                tstride: d.stride as u32, pt_base, pt_stride, is_kv4: is_kv4_enc,
+                tstride: d.stride as u32, pt_base, pt_stride, kivi_cfg,
                 sel_stride: stride as u32, ..Default::default()
             };
             let mut max_nsplit = 1usize;
@@ -1194,7 +1193,6 @@ impl Engine {
                 }
             }
             let gqa_k = if use_kivi { "k_attn_verify_kivi_gqa_multi" }
-                        else if use_kv4 { "k_attn_verify_kv4_gqa_multi" }
                         else { "k_attn_verify_gqa_multi" };
             self.go(e, C_ATTN, gqa_k, &vam, (max_nsplit, NKV, spans.len()), max_ntok * 32);
             e.unbind(8);
@@ -1275,15 +1273,11 @@ impl Engine {
                     };
                     self.go(e, C_ATTN, attn_k, &kb, (maxsplit, NKV, sp.ntok), 128);
                 } else {
-                    let attn_k = match (late_reader, use_kv4, set.is_some()) {
-                        (false, false, false) => "k_attn_paged_b",
-                        (false, false, true)  => "k_attn_paged_listed_b",
-                        (false, true,  false) => "k_attn_paged_kv4_b",
-                        (false, true,  true)  => "k_attn_paged_kv4_listed_b",
-                        (true,  false, false) => "k_loopkv_attn_b",
-                        (true,  false, true)  => "k_loopkv_attn_listed_b",
-                        (true,  true,  false) => "k_loopkv_attn_kv4_b",
-                        (true,  true,  true)  => "k_loopkv_attn_kv4_listed_b",
+                    let attn_k = match (late_reader, set.is_some()) {
+                        (false, false) => "k_attn_paged_b",
+                        (false, true)  => "k_attn_paged_listed_b",
+                        (true,  false) => "k_loopkv_attn_b",
+                        (true,  true)  => "k_loopkv_attn_listed_b",
                     };
                     self.go(e, C_ATTN, attn_k, &ba, (maxsplit, NKV, sp.ntok), 128);
                 }

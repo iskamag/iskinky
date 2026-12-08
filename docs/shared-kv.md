@@ -3,7 +3,7 @@
 `src/serve/cache.rs` (`ChunkCache`, aliased `SharedKv`) is the one store; `src/shared_kv.rs` its
 mount/lease API; `src/kv_native.rs` the request plan. Serving, `.ikv` and the swarm use it. Sections
 say what is implemented; §12 lists what is not. Readers: `Engine::page_set` (§4.1) → prefill tile
-`k_attn_b_tile_t` → single decode `k_attn_paged[_kv4]_d` / `..._sparse_d`.
+`k_attn_b_tile_t` → single decode `k_attn_paged[_kivi]_d` / `..._sparse_d`.
 
 Direction. A request is a placement of written tokens, pad runs, and mapped pages, never a message
 history. `POST /v1/kv/serve` takes `steps` (`write`, `pad`, or `map`), optional stop policy (`eos`,
@@ -146,15 +146,15 @@ Listed       an ascending list of the pages that exist  (--sparse-topk, or a ran
   1 full attention. `force` also lists a fully mapped **full-attention** range (`INK_PF_LISTED`, a
   differential): that list only grows at the end, so forcing it is safe across in-flight chunks; the
   sliding-window tile's listed read is covered by the harness instead.
-  A Quest selection is the other builder and composes cleanly with `forget`: the host supplies dense
-  mapped candidate keys and an ascending mapped-page list (`[sinks | cands | recent]`), so the Quest
+  A Platonic E8 sparse selection is the other builder and composes cleanly with `forget`: the host supplies dense
+  mapped candidate keys and an ascending mapped-page list (`[sinks | cands | recent]`), so the E8
   scorer and selector never index an unmapped page and carry no hole checks.
 - Wired: the **prefill tile** (`k_attn_b_tile_t<QT, TH, RS, LISTED>`; `RS` = dense rings / fp16-KV8
-  pool / WHT-KV4 pool, the same arithmetic, bit-identical on the same rows), the **single decode**
-  (`k_attn_paged[_kv4]_d` contiguous, `..._sparse_d` listed), the **batched decode**
-  (`k_attn_paged[_kv4]_b` contiguous, `..._listed_b` listed, plus `k_attn_paged[_kv4]_shared_b` +
+  pool / KIVI pool, the same arithmetic, bit-identical on the same rows), the **single decode**
+  (`k_attn_paged[_kivi]_d` contiguous, `..._sparse_d` listed), the **batched decode**
+  (`k_attn_paged[_kivi]_b` contiguous, `..._listed_b` listed, plus `k_attn_paged[_kivi]_shared_b` +
   `k_attn_shared_combine_b` for full-attention shared-PID multi-query reads — SWA stays private local
-  working memory and is never scraped for sharing), and **verify** (`k_attn_verify[_kv4]_gqa_multi`
+  working memory and is never scraped for sharing), and **verify** (`k_attn_verify[_kivi]_gqa_multi`
   takes a set per span, or the batch kernel when it is the decode-identical geometry). The `--loop-cd`
   contrast runs the single decode inside the prefill's command buffer, so prefill and decode lists use
   different slots.
@@ -322,7 +322,7 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 - `.ikv`'s position-0 convention (`bos_stripped`, `pos0_valid`, the sink page): position 0 genuinely
   changes the rows.
 - The conv seam and the bounded replay are content-local (§4).
-- Quantised row layouts (`--kv4`, `--kv8`, WHT summaries) are data layout, not a stream assumption.
+- Quantised row layouts (`--kivi72`, `--kivi64`, `--kv8`, Platonic E8 summaries) are data layout, not a stream assumption.
 - A published span is mapped; `n_sel ≤ 4096` is a selector limit, enforced where it bites.
 - loop-cd and spec-decode are orthogonal; their state stays out of the plan arithmetic.
 
@@ -339,9 +339,9 @@ against `pages_hash`, mark the snapshot `rebuilt` or refuse.
 | `shared_kv` | a mount maps the publisher's pages and allocates none; near maps the window, far does not; TTL frees only unattached; the lease survives a live mount; an edit's recomputed rows equal a from-scratch prefill; a mid-range mount replays its window (bit-exact against a from-scratch prefill under the same prefix, bounded with its floor raised past a window, `Far` replays nothing, a control is refused) |
 | `shared_kv` (`demote_to_host_and_promote_on_mount`, `demote_to_disk_and_promote_on_mount`) | a private copy demotes VRAM→Host→Disk (`.ikv` v2) and VRAM→Disk, releasing VRAM/Host bytes while keeping its id, lease, and continuation; remount promotes in place with bit-identical logits, cleans up spill files, leaks zero pages, and populates real `KvStats` |
 | `shared_kv_serve`, `swarm_core`, `kv_native` (GPU) | share ≡ copy byte-identical; translation invariance at `p0 = 64`; a 36-page near span maps 32 window pages; demand charges a mounted context's gap, not the prompt; a context mounts at a page-aligned offset and only the prompt's gaps are prefilled; a plan that ends on a mount samples its publisher's logits, and one ending on a range short of the tail is refused; a written page range between two shares; a plan serves a mid-range mount, after a written run too; `Step::Pad` (`pad_to_page`), `stop_tokens` / `finish_reason`, `publish_output` returning a mountable `span_id`, action metrics (`mounted_pages`, `prefilled_tokens`, `padded_tokens`), and `PagedBatchEngine::forget` on an active stream |
-| `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kv4), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous), with `forget` + `--sparse-topk` composed bit-exactly, and with full-attention shared-PID batched decode (`k_attn_paged[_kv4]_shared_b` + `k_attn_shared_combine_b`) |
+| `paged_core` | `prefill_page_set`: the identity list is bit-identical to the contiguous range (single and packed, fp16 and kivi72), and after `forget` the pages stay unmapped, the continuation allocates only what it writes, every launch reads the set — with `--loop-cd` at its default. `prefill_bitexact`: dense ≡ paged logits *and* every cached row, chunked, contrast on both sides. `batch_page_set`: a batched step equals the single decode after `forget` (one stream listed, one contiguous), with `forget` + `--sparse-topk` composed bit-exactly, and with full-attention shared-PID batched decode (`k_attn_paged[_kivi]_shared_b` + `k_attn_shared_combine_b`) |
 | `serve_e2e` | `production_stack`: `--sparse-topk` end to end, pid-keyed summaries and mapped-page geometry. `cpu_offload_promote`: a context-mounted stream demotes, keeps decoding on the CPU copy, detaches its mount, and promotes back without leaks |
-| `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, kv4, multi-span verify, the listed batch over two list offsets in fp16/KV8 and WHT-KV4); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
+| `harness paged` | the decode kernels' contiguous and listed instantiations vs their references (fp16/kv8, multi-span verify, the listed batch over two list offsets); the prefill tile's entry points and row sources over the same rows, and a listed read of a partial page set vs a double-precision reference |
 
 Not covered: cross-request concurrency of `SharedKv`; persisted snapshot restore (`pages_hash`
 verify-or-refuse).

@@ -37,8 +37,6 @@ pub const FLAG_HAS_CS: u32 = 1 << 0;
 pub const FLAG_HAS_SWA: u32 = 1 << 1;
 pub const FLAG_KV8: u32 = 1 << 2;
 pub const FLAG_HAS_LOGITS: u32 = 1 << 3;
-pub const FLAG_KV4: u32 = 1 << 4;
-pub const FLAG_KV4_SWA: u32 = 1 << 5;
 pub const FLAG_KIVI64: u32 = 1 << 6;
 pub const FLAG_KIVI72: u32 = 1 << 7;
 pub const FLAG_KIVI64_SWA: u32 = 1 << 8;
@@ -125,7 +123,6 @@ fn disk_blob_format(hdr: &DiskCacheHeader) -> crate::engine::KvFormat {
     let swa_fmt = hdr.swa_fmt();
     crate::engine::KvFormat {
         kvb: hdr.kvb as usize,
-        kv4: hdr.is_kv4(),
         full_fmt,
         swa_fmt,
         n_full_slots: hdr.n_full_slots as usize,
@@ -141,20 +138,16 @@ impl DiskCacheHeader {
     pub fn has_cs(&self) -> bool { (self.flags & FLAG_HAS_CS) != 0 }
     pub fn has_swa(&self) -> bool { (self.flags & FLAG_HAS_SWA) != 0 }
     pub fn is_kv8(&self) -> bool { (self.flags & FLAG_KV8) != 0 }
-    pub fn is_kv4(&self) -> bool { (self.flags & FLAG_KV4) != 0 }
-    pub fn is_kv4_swa(&self) -> bool { (self.flags & FLAG_KV4_SWA) != 0 }
     pub fn has_logits(&self) -> bool { (self.flags & FLAG_HAS_LOGITS) != 0 }
     pub fn full_fmt(&self) -> crate::kivi::KvFmt {
         if (self.flags & FLAG_KIVI64) != 0 { crate::kivi::KvFmt::Kivi64 }
         else if (self.flags & FLAG_KIVI72) != 0 { crate::kivi::KvFmt::Kivi72 }
-        else if self.is_kv4() { crate::kivi::KvFmt::Kv4 }
         else if self.kvb == 1 { crate::kivi::KvFmt::Kv8 }
         else { crate::kivi::KvFmt::Fp16 }
     }
     pub fn swa_fmt(&self) -> crate::kivi::KvFmt {
         if (self.flags & FLAG_KIVI64_SWA) != 0 { crate::kivi::KvFmt::Kivi64 }
         else if (self.flags & FLAG_KIVI72_SWA) != 0 { crate::kivi::KvFmt::Kivi72 }
-        else if self.is_kv4_swa() { crate::kivi::KvFmt::Kv4 }
         else if self.kvb == 1 { crate::kivi::KvFmt::Kv8 }
         else { crate::kivi::KvFmt::Fp16 }
     }
@@ -164,29 +157,6 @@ impl DiskCacheHeader {
     pub fn build(
         n_tokens: usize,
         kvb: usize,
-        kv4: bool,
-        n_full_slots: usize,
-        n_swa_slots: usize,
-        n_swa_pages: usize,
-        save_cs: bool,
-        n_vocab: usize,
-        rope_dim: u32,
-        next_token: u32,
-        model_fp: u64,
-        toks_hash: u64,
-    ) -> DiskCacheHeader {
-        Self::build_with_swa_kv4(
-            n_tokens, kvb, kv4, false, n_full_slots, n_swa_slots, n_swa_pages,
-            save_cs, n_vocab, rope_dim, next_token, model_fp, toks_hash,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_with_swa_kv4(
-        n_tokens: usize,
-        kvb: usize,
-        kv4: bool,
-        kv4_swa: bool,
         n_full_slots: usize,
         n_swa_slots: usize,
         n_swa_pages: usize,
@@ -198,10 +168,8 @@ impl DiskCacheHeader {
         toks_hash: u64,
     ) -> DiskCacheHeader {
         let base = if kvb == 1 { crate::kivi::KvFmt::Kv8 } else { crate::kivi::KvFmt::Fp16 };
-        let full_fmt = if kv4 { crate::kivi::KvFmt::Kv4 } else { base };
-        let swa_fmt = if kv4_swa { crate::kivi::KvFmt::Kv4 } else { base };
         Self::build_with_fmts(
-            n_tokens, kvb, full_fmt, swa_fmt, n_full_slots, n_swa_slots, n_swa_pages,
+            n_tokens, kvb, base, base, n_full_slots, n_swa_slots, n_swa_pages,
             save_cs, n_vocab, rope_dim, next_token, model_fp, toks_hash,
         )
     }
@@ -230,13 +198,11 @@ impl DiskCacheHeader {
         if n_swa_pages > 0 { flags |= FLAG_HAS_SWA; }
         if kvb == 1 { flags |= FLAG_KV8; }
         match full_fmt {
-            crate::kivi::KvFmt::Kv4 => flags |= FLAG_KV4,
             crate::kivi::KvFmt::Kivi64 => flags |= FLAG_KIVI64,
             crate::kivi::KvFmt::Kivi72 => flags |= FLAG_KIVI72,
             _ => {}
         }
         match swa_fmt {
-            crate::kivi::KvFmt::Kv4 => flags |= FLAG_KV4_SWA,
             crate::kivi::KvFmt::Kivi64 => flags |= FLAG_KIVI64_SWA,
             crate::kivi::KvFmt::Kivi72 => flags |= FLAG_KIVI72_SWA,
             _ => {}
@@ -634,7 +600,7 @@ pub fn save_stream(
     }
     write_aligned_section(&file, hdr.toks_off, &tok_bytes)?;
 
-    // 3. Full-attention pages: [slot][page][full_pb] — raw fp16, kv8, WHT-KV4, or KIVI bytes.
+    // 3. Full-attention pages: [slot][page][full_pb] — raw fp16, kv8, or KIVI bytes.
     //    For KIVI with an unaligned partial final page, pack the active kv8 tail into the final page block.
     let kivi_full_tail = (eng.full_fmt.is_kivi() && n_tokens % KV_BLK != 0)
         .then(|| pack_kivi_tail_to_pages(eng.full_fmt, false, n_full_slots, n_tokens % KV_BLK, &eng.read_tail_stream_raw(1, seq)));
@@ -1314,11 +1280,20 @@ mod tests {
     fn header_round_trips_and_aligns_sections() {
         let toks: Vec<u32> = (0..1500).map(|i| (i * 13 + 7) as u32).collect();
         let fp = model_fingerprint(131072, 8, 40, 0, 0.1, 128.0, 131072, 3072);
-        for (kvb, kv4, save_cs, swa_pages) in [(2, false, true, 0), (1, false, true, 0), (1, true, true, 0), (2, false, false, 0), (1, false, true, 33), (1, true, true, 33)] {
-            let h = DiskCacheHeader::build(
+        use crate::kivi::KvFmt;
+        for (kvb, full_fmt, swa_fmt, save_cs, swa_pages) in [
+            (2, KvFmt::Fp16, KvFmt::Fp16, true, 0),
+            (1, KvFmt::Kv8, KvFmt::Kv8, true, 0),
+            (1, KvFmt::Kivi72, KvFmt::Kivi72, true, 0),
+            (2, KvFmt::Fp16, KvFmt::Fp16, false, 0),
+            (1, KvFmt::Kv8, KvFmt::Kv8, true, 33),
+            (1, KvFmt::Kivi64, KvFmt::Kivi64, true, 33),
+        ] {
+            let h = DiskCacheHeader::build_with_fmts(
                 toks.len(),
                 kvb,
-                kv4,
+                full_fmt,
+                swa_fmt,
                 8,
                 40,
                 swa_pages,
@@ -1344,14 +1319,15 @@ mod tests {
             assert_eq!(back.has_swa(), swa_pages > 0);
             assert_eq!(back.has_logits(), swa_pages > 0);
             assert_eq!(back.is_kv8(), kvb == 1);
-            assert_eq!(back.is_kv4(), kv4);
+            assert_eq!(back.full_fmt(), full_fmt);
+            assert_eq!(back.swa_fmt(), swa_fmt);
             assert_eq!(back.n_full_pages as usize, 1500usize.div_ceil(KV_BLK));
         }
     }
 
     #[test]
     fn header_rejects_corruption_and_bad_magic() {
-        let h = DiskCacheHeader::build(128, 2, false, 8, 40, 0, true, 131072, 0, 0, 99, 123);
+        let h = DiskCacheHeader::build(128, 2, 8, 40, 0, true, 131072, 0, 0, 99, 123);
         let mut raw = h.encode();
         raw[16] ^= 0xff;
         assert!(DiskCacheHeader::decode(&raw).is_err());
@@ -1381,8 +1357,8 @@ mod tests {
     #[test]
     fn disk_size_savings_without_swa_are_substantial() {
         // At 1024 tokens in kv8: full-only (32 * 8 * 64 KiB = 16 MiB) vs with SWA (+ 33 * 40 * 64 KiB = 82.5 MiB)
-        let h_replay = DiskCacheHeader::build(1024, 1, false, 8, 40, 0, true, 131072, 0, 0, 1, 2);
-        let h_exact = DiskCacheHeader::build(1024, 1, false, 8, 40, 33, true, 131072, 0, 0, 1, 2);
+        let h_replay = DiskCacheHeader::build(1024, 1, 8, 40, 0, true, 131072, 0, 0, 1, 2);
+        let h_exact = DiskCacheHeader::build(1024, 1, 8, 40, 33, true, 131072, 0, 0, 1, 2);
         assert!(h_replay.total_bytes * 4 < h_exact.total_bytes);
     }
 }

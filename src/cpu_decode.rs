@@ -8,7 +8,7 @@
 //!   `Q8_0` / `IQ4_XS` / `IQ4_NL` / `Q4_K` / `Q5_0` SIMD dot kernels from `src/cpu_moe.rs`, plus
 //!   fused single-pass `--loop-cd` `lm_head` (`row_q8_0_q8_2`).
 //! - Stores per-stream KV cache in the EXACT same raw GPU paged page-block layout (`fp16`, `--kv8`,
-//!   or hybrid `--kv4`) and 48-slot `CS` layout, so `Engine::demote_stream_to_cpu` and
+//!   or `--kivi64`/`--kivi72`) and 48-slot `CS` layout, so `Engine::demote_stream_to_cpu` and
 //!   `Engine::promote_stream_to_gpu` copy raw page bytes with zero layout transcoding!
 
 use std::arch::x86_64::*;
@@ -27,10 +27,6 @@ use crate::engine::{
     NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
 };
 use crate::gguf::{T_Q4_K, T_Q8_0};
-use crate::kv4::{
-    encode_row as encode_kv4_row, rotate_forward as rotate_row, rotate_inverse as unrotate_row,
-    KV4_BLK_BYTES, KV4_BLK_WORDS_BYTES as KV4_BLK_WORDS_B, KV4_PAGE_BYTES,
-};
 use crate::kvrec::{f16_to_f32, f32_to_f16_bits, f32_to_row, row_to_f32};
 use crate::paged::KV_BLK;
 
@@ -129,8 +125,6 @@ pub struct CpuModel {
     pub n_full: usize,
     pub n_vocab: usize,
     pub kv8: bool,
-    pub kv4: bool,
-    pub kv4_swa: bool,
     pub full_fmt: crate::kivi::KvFmt,
     pub swa_fmt: crate::kivi::KvFmt,
     pub swa_win: usize,
@@ -379,8 +373,6 @@ impl CpuModel {
             n_full,
             n_vocab: eng.n_vocab,
             kv8: eng.kv8,
-            kv4: eng.kv4,
-            kv4_swa: eng.kv4_swa,
             full_fmt: eng.full_fmt,
             swa_fmt: eng.swa_fmt,
             swa_win: eng.swa_win,
@@ -529,8 +521,6 @@ pub struct CpuStreamState {
     pub in_think: bool,
     pub loop_kv: LoopKvPlan,
     pub kv8: bool,
-    pub kv4: bool,
-    pub kv4_swa: bool,
     pub full_fmt: crate::kivi::KvFmt,
     pub swa_fmt: crate::kivi::KvFmt,
     pub swa_win: usize,
@@ -559,8 +549,6 @@ impl CpuStreamState {
             in_think: false,
             loop_kv: m.loop_kv,
             kv8: m.kv8,
-            kv4: m.kv4,
-            kv4_swa: m.kv4_swa,
             full_fmt: m.full_fmt,
             swa_fmt: m.swa_fmt,
             swa_win: m.swa_win,
@@ -1115,29 +1103,7 @@ unsafe fn scale_add_f32_avx2(dst: *mut f32, scale: f32, src: *const f32, n: usiz
     }
 }
 
-/// Unpack one 128-dim WHT-KV4 row (16 u32 nibble words + fp32 scale) into `dst[0..128]`
-/// using pure-register AVX2 16-entry Gaussian Lloyd-Max LUT lookup (`vpermps` + `vblendvps`).
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn kv4_unpack_128_avx2(words: *const u32, sc: f32, dst: *mut f32) {
-    let lut = crate::kv4::KV4_LUT.as_ptr();
-    let lut_lo = _mm256_loadu_ps(lut);
-    let lut_hi = _mm256_loadu_ps(lut.add(8));
-    let vsc = _mm256_set1_ps(sc);
-    let vshift = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
-    let vmask = _mm256_set1_epi32(0xF);
-    for wi in 0..16usize {
-        let w = _mm256_set1_epi32(*words.add(wi) as i32);
-        let nib = _mm256_and_si256(_mm256_srlv_epi32(w, vshift), vmask);
-        let lo = _mm256_permutevar8x32_ps(lut_lo, nib);
-        let hi = _mm256_permutevar8x32_ps(lut_hi, nib);
-        let sel = _mm256_castsi256_ps(_mm256_slli_epi32(nib, 28));
-        let f = _mm256_mul_ps(_mm256_blendv_ps(lo, hi, sel), vsc);
-        _mm256_storeu_ps(dst.add(wi * 8), f);
-    }
-}
-
-/// Exact per-KV-group decode attention (matches `k_attn_paged_d_impl` and `k_attn_paged_kv4_core`).
+/// Exact per-KV-group decode attention (matches `k_attn_paged_d_impl` and `k_attn_paged_kivi_core`).
 /// Each KV group `g` writes disjoint bytes inside `state.cs`, `state.*_pages`, and `out`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
@@ -1146,7 +1112,6 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
     let l = &m.layers[c.layer_idx];
     let (is_swa, slot_i) = m.slot_kind[c.slot];
     let fmt = if is_swa { m.swa_fmt } else { m.full_fmt };
-    let use_kv4 = fmt.is_kv4();
     let use_kivi = fmt.is_kivi();
     let pos = c.pos;
     let tau = c.tau;
@@ -1167,10 +1132,6 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
         let f = (QK_CLIP / (ssq.sqrt() + 1e-6)).clamp(0.0, 1.0) * tau * INV_SQRT_HD;
         for d in 0..HD {
             qs[h][d] *= f;
-        }
-        if use_kv4 {
-            let rot = rotate_row(slot_i as u32, g as u32, &qs[h]);
-            qs[h] = rot;
         }
         let mut ssr = 0.0f32;
         for d in 0..NREL {
@@ -1244,28 +1205,7 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
     let cur_off = pos % KV_BLK;
     let mut k_cur = [0.0f32; HD];
     let mut v_cur = [0.0f32; HD];
-    if use_kv4 {
-        let (k_words, k_sc) = encode_kv4_row(slot_i as u32, g as u32, &k_now);
-        let (v_words, v_sc) = encode_kv4_row(slot_i as u32, g as u32, &v_now);
-        if c.write_kv {
-            let pbuf = if is_swa {
-                st.swa_pages.get_mut(&cur_page).expect("missing cpu swa page")
-            } else {
-                st.full_pages.get_mut(&cur_page).expect("missing cpu full page")
-            };
-            let slot_off = slot_i * KV4_PAGE_BYTES;
-            let k_blk = slot_off + g * KV4_BLK_BYTES;
-            let v_blk = slot_off + (NKV + g) * KV4_BLK_BYTES;
-            let kp = pbuf.as_mut_ptr().add(k_blk);
-            let vp = pbuf.as_mut_ptr().add(v_blk);
-            std::ptr::copy_nonoverlapping(k_words.as_ptr() as *const u8, kp.add(cur_off * 64), 64);
-            std::ptr::copy_nonoverlapping(v_words.as_ptr() as *const u8, vp.add(cur_off * 64), 64);
-            *(kp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = k_sc;
-            *(vp.add(KV4_BLK_WORDS_B) as *mut f32).add(cur_off) = v_sc;
-        }
-        kv4_unpack_128_avx2(k_words.as_ptr(), k_sc, k_cur.as_mut_ptr());
-        kv4_unpack_128_avx2(v_words.as_ptr(), v_sc, v_cur.as_mut_ptr());
-    } else if use_kivi {
+    if use_kivi {
         let mut kq = [0u8; HD];
         let mut vq = [0u8; HD];
         f32_to_row(&k_now, 1, &mut kq);
@@ -1358,15 +1298,7 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
                 (k_cur.as_ptr(), v_cur.as_ptr())
             } else {
                 // Decode historical K and V row from owner's page
-                if use_kv4 {
-                    let slot_off = slot_i * KV4_PAGE_BYTES;
-                    let kp = pbuf.as_ptr().add(slot_off + g * KV4_BLK_BYTES);
-                    let vp = pbuf.as_ptr().add(slot_off + (NKV + g) * KV4_BLK_BYTES);
-                    let ksc = *(kp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
-                    let vsc = *(vp.add(KV4_BLK_WORDS_B) as *const f32).add(off);
-                    kv4_unpack_128_avx2(kp.add(off * 64) as *const u32, ksc, k_tmp.as_mut_ptr());
-                    kv4_unpack_128_avx2(vp.add(off * 64) as *const u32, vsc, v_tmp.as_mut_ptr());
-                } else if use_kivi {
+                if use_kivi {
                     if page == cur_page {
                         let tail = if is_swa { &st.swa_tail } else { &st.full_tail };
                         let k_off = (slot_i * 2 * NKV + g) * crate::kivi::KIVI_TAIL_HEAD_BYTES + off * HD;
@@ -1430,16 +1362,13 @@ unsafe fn attn_group_avx2(c: &AttnCtx, g: usize) {
         }
     }
 
-    // 4. Finalize O / L (+ inverse WHT for KV4) * sigm(gate)
+    // 4. Finalize O / L * sigm(gate)
     for h in 0..3 {
         let hh = g * 3 + h;
         let inv_l = 1.0 / denom[h];
         let mut o_h = [0.0f32; HD];
         for d in 0..HD {
             o_h[d] = acc[h][d] * inv_l;
-        }
-        if use_kv4 {
-            o_h = unrotate_row(slot_i as u32, g as u32, &o_h);
         }
         let out_h = c.out.add(hh * HD);
         let gate_h = c.gate.add(hh * HD);

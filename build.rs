@@ -17,7 +17,6 @@ const HIP_INPUTS: &[&str] = &[
     "src/hip_paged.hip",
     "src/hip_serve.hip",
     "src/hip_stats.hip",
-    "src/hip_kv4.hip",
     "src/hip_kivi.hip",
     "src/hip_e8.hip",
     "src/hip_spec.hip",

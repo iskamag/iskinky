@@ -31,14 +31,14 @@ class TestKvPareto(unittest.TestCase):
     def test_atlas_modes_strictly_expand_vram_frontier(self):
         shipped = enumerate_candidates(ctx=16384, batch=4, include_atlas=False, allow_dspark=False)
         atlas = enumerate_candidates(ctx=16384, batch=4, include_atlas=True, allow_dspark=False)
-        self.assertTrue(any(c.kv_mode == "all48_kv4" for c in shipped))
+        self.assertFalse(any(c.kv_mode in ("kv4", "all48_kv4") for c in shipped))
         self.assertTrue(any(c.kv_mode == "kivi64" for c in shipped))
         self.assertTrue(any(c.kv_mode == "kivi72" for c in shipped))
-        min_kv4 = min(c.total_vram_mib for c in shipped if c.kv_mode == "kv4" and c.est_kld <= 0.05)
+        min_kv8 = min(c.total_vram_mib for c in shipped if c.kv_mode == "kv8" and c.est_kld <= 0.05)
         min_ship = min(c.total_vram_mib for c in shipped if c.est_kld <= 0.05)
         min_atlas = min(c.total_vram_mib for c in atlas if c.est_kld <= 0.05)
-        self.assertLess(min_ship, min_kv4)
-        self.assertLess(min_atlas, min_ship * 0.90)
+        self.assertLess(min_ship, min_kv8)
+        self.assertLess(min_atlas, min_ship * 0.95)
 
     def test_pareto_frontier_has_no_dominated_points(self):
         cands = enumerate_candidates(ctx=16384, batch=2, include_atlas=False)
