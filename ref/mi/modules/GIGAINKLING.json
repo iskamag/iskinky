@@ -166,32 +166,41 @@
       }
     },
     "gigainkling_v2_swarm.q2": {
-      "sha256": "71992c9bfa62921542178faa825e1bd478730bda3e614171ca747496d80daf4b",
+      "sha256": "5822c124e8e5021776829473d34749f3992a8ff2a3e42459b64c429841917be3",
       "flags": "0x00 (zero static TernaryEdits, zero THINK_ONLY)",
       "records": {
         "ternary": 0,
-        "pbs": 128,
+        "pbs": 24576,
         "gates": 4,
         "biases": 17,
         "lowranks": 4
       },
       "components": [
         "gigainkling_v2",
-        "kv_valve_relclip_soft8h (8 full-attn gateway heads REL_CLIP x 0.25 = 128 PbEdits for --sparse-topk text swarms)"
+        "swarm_far256_l11_l17 (PbKind.REL_BIAS_TABLE[d >= 256] x 0.0 on full-attn L11 & L17 = 24,576 PbEdits; d < 256 100% untouched, L05/L23 untouched)"
       ],
       "measurements": {
-        "code_kl_2048": 0.00081,
-        "general_kl_2048": 0.01448,
-        "general_kl_argmax": "26/26",
-        "greedy_effort_0.9": {
-          "codebench_strict": "11/12 (4634t, -44.1%, lis omitted bisect_left import)",
-          "math_strict_boxed": "6/6 (6772t, -48.7%)"
+        "code_kl_2048": 0.000325,
+        "general_kl_2048": 0.00059,
+        "general_kl_argmax": "25/26 (worst=0.002255; +0.000000 incremental vs gigainkling_v2, 24.5x below old kv_valve_relclip_soft8h)",
+        "long_kl_4096": "0.007975 (8/8 argmax)",
+        "nih_40k_kivi72_sp16": "16/16 (100%)",
+        "swarm_8agent_kivi72_far": {
+          "dense": "real_vs_zero=0.1717 (+35.0% vs v2_dense 0.1272), vs_ctrl=0.0991",
+          "sparse_topk_8": "real_vs_zero=0.1823 (+31.5% vs v2_sp8 0.1386), vs_ctrl=0.1001",
+          "sparse_topk_16": "real_vs_zero=0.1809 (+31.8% vs v2_sp16 0.1372, +26.4% vs old soft8h 0.1431), vs_ctrl=0.1004"
+        },
+        "greedy_effort_0.9_kivi72": {
+          "codebench_strict": "12/12 (5071t, -38.8%, think ~3400t; restores lis pass lost by old soft8h)",
+          "math_strict_boxed": "6/6 (9790t, -25.8%)"
         },
         "personhood": {
           "dSelf": "10.00 [10, 10, 10, 10, 10]",
-          "IDAQ_nh": 9.67,
-          "generic_no_factual": "8/8"
-        }
+          "IDAQ_nh": 10.0,
+          "generic_no_factual": "8/8",
+          "at_reflex_dir": "1/4"
+        },
+        "proprio_sec43_unseen": "32/32 (100.0%, E7:8/8 E41:8/8 E73:8/8 E104:8/8)"
       }
     }
   }
