@@ -514,7 +514,7 @@ pub const KERNELS: &[&str] = &[
     "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
     "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b",
     "k_subq_fit_stream", "k_subq_assign_stream", "k_subq_build_csr",
-    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
+    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_atoms", "k_proto_eval_b",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -704,6 +704,12 @@ struct ProtoAccumArgs {
     mode: u32, kivi_bits: u32, reset_first: u32,
     sign: i32,
 }
+/// Normalizes one stream's exact i64 `ProtoHeadState` into evaluator atoms (`k_proto_atoms`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoAtomArgs {
+    seq: u32, n_slots: u32, pad0: u32, pad1: u32,
+    state_ptr: u64, out_ptr: u64,
+}
 /// O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ProtoEvalBArgs {
@@ -713,6 +719,7 @@ struct ProtoEvalBArgs {
     reqs_ptr: u64,
     tcut_ptr: u64,
     proto_ptr: u64,
+    atom_ptr: u64,
     mod_ptr: u64,
     out_ptr: u64,
 }
@@ -966,6 +973,8 @@ struct SparseState {
     tcut_buf: Buf,
     /// optional VRAM `[streams][n_slots][NKV]` exact fixed-point `i64` `ProtoHeadState` (`131,600 B` each)
     stein_buf: Option<Buf>,
+    /// per-stream normalized evaluator atoms (`ProtoAtomFull`), refreshed after every accumulate
+    atom_buf: Option<Buf>,
     /// optional VRAM `[total_list_slots][NKV]` evaluated `SteinTok` (`1,552 B` each)
     stein_tok_buf: Option<Buf>,
     /// shared model-wide FP16 `e-means` router codebook `[n_slots][NKV][PROTO_K][HD]` (`1.0 MiB` total)
@@ -2825,12 +2834,13 @@ impl Engine {
                 } else { None };
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
                 unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
-                let (stein_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
+                let (stein_buf, atom_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
                     let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
+                    let ab = eng.gpu.buffer(n_str * n_full * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES);
                     let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
                     let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
-                    (Some(sb), Some(stb), Some(cb))
-                } else { (None, None, None) };
+                    (Some(sb), Some(ab), Some(stb), Some(cb))
+                } else { (None, None, None, None) };
                 let proto_only = env_flag("INK_PROTO_ONLY");
                 let hot_cache = if kv_host && key_by_pid && hot_cap_pages > 0 {
                     let cap = hot_cap_pages.min(n_pages).min(65534);
@@ -2896,6 +2906,7 @@ impl Engine {
                     ballot_gen: Cell::new(0),
                     tcut_buf,
                     stein_buf,
+                    atom_buf,
                     stein_tok_buf,
                     proto_cb_buf,
                     proto_cb_pages: Cell::new(0),

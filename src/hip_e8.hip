@@ -57,6 +57,24 @@ struct ProtoAtom {
 };
 static_assert(sizeof(ProtoAtom) == 528u, "ProtoAtom layout mismatch");
 
+// Live per-stream evaluator atom: the normalized FP16 form of one `ProtoHeadState` cluster, plus the
+// exact diagonal variance the Power-Law MGF needs. `k_proto_eval_b` reads this instead of the 197 KB
+// i64 accumulator, so the fold's state traffic is 4x smaller for the same formula.
+struct ProtoAtomFull {
+    h16    mu_k[HD];    // 256 B
+    h16    mu_v[HD];    // 256 B
+    h16    var_k[HD];   // 256 B: exact diagonal variance, fp16
+    double count;       //   8 B: exact token mass
+    ulong  pad;         //   8 B: 16-byte align
+};
+static_assert(sizeof(ProtoAtomFull) == 784u, "ProtoAtomFull layout mismatch");
+
+// `k_proto_atoms`: normalize one stream's i64 `ProtoHeadState` into `ProtoAtomFull`.
+struct ProtoAtomArgs {
+    uint seq, n_slots, pad0, pad1;
+    ulong state_ptr, out_ptr;
+};
+
 // Cross-layer ballot slot per (seq, g): lock-free (each group owns its own slot).
 struct E8BallotSlot {
     uint  gen;
@@ -153,6 +171,7 @@ struct ProtoEvalBArgs {
     ulong reqs_ptr;     // const E8BatchReq *
     ulong tcut_ptr;     // const float * [max_list_slots * NKV * 3] (0 = no T_cut clamp)
     ulong proto_ptr;    // const ProtoHeadState * [streams * n_slots * NKV] (0 = modules only)
+    ulong atom_ptr;     // const ProtoAtomFull * [streams * n_slots * NKV * PROTO_K] (0 = read i64 state)
     ulong mod_ptr;      // const ProtoAtom * [n_slots * NKV * mod_n_atoms] (0 = no mounted module)
     ulong out_ptr;      // SteinTok * [max_list_slots * NKV]
 };
@@ -1402,6 +1421,40 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
     }
 }
 
+// Normalize `ProtoHeadState[seq][slot][g]` (i64, exact) into `PROTO_K` evaluator atoms (fp16).
+// The evaluator's formula is unchanged; only its input shrinks from 197 KB to 50 KB per head.
+// Grid = (n_slots, NKV, 1), block = 128. Slots: 5 = ProtoAtomArgs, 9 = state, 10 = atoms.
+extern "C" __global__ void __launch_bounds__(128, 2) k_proto_atoms(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+    void * __b6, void * __b7, void * __b8, void * __b9, void * __b10)
+{
+    const ProtoAtomArgs & a = *(const ProtoAtomArgs *) __b5;
+    const ProtoHeadState * ST = (const ProtoHeadState *) __b9;
+    ProtoAtomFull * OUT = (ProtoAtomFull *) __b10;
+    const uint slot = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
+    if (slot >= a.n_slots || g >= NKV) return;
+    const ulong head_id = ((ulong) a.seq * (ulong) a.n_slots + (ulong) slot) * NKV + g;
+    const ProtoHeadState * st = ST + head_id;
+    ProtoAtomFull * out = OUT + head_id * PROTO_K;
+    for (uint c = 0u; c < PROTO_K; c++) {
+        const ulong cnt = st->cnt[c];
+        if (cnt == 0ull) {
+            out[c].mu_k[tid] = h16(0.0f);
+            out[c].var_k[tid] = h16(0.0f);
+            out[c].mu_v[tid] = h16(0.0f);
+            if (tid == 0u) out[c].count = 0.0;
+            continue;
+        }
+        const double inv_cnt = 1.0 / (double) cnt;
+        const double mk = (double) st->sum_k[c][tid] * (PROTO_VEC_INV * inv_cnt);
+        const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_VEC2_INV * inv_cnt);
+        out[c].mu_k[tid] = h16((float) mk);
+        out[c].var_k[tid] = h16((float) fmax(0.0, mk2 - mk * mk));
+        out[c].mu_v[tid] = h16((float) ((double) st->sum_v[c][tid] * (PROTO_VEC_INV * inv_cnt)));
+        if (tid == 0u) out[c].count = (double) cnt;
+    }
+}
+
 // ================================================================================================
 // 7. O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`, ZERO KV pool reads!).
 //    Evaluates stream `seq`'s live K=64 exact Abelian prototypes PLUS any mounted external `.ipm`
@@ -1488,17 +1541,10 @@ extern "C" __global__ void k_proto_eval_b(
     uint dbuf = 0u;
 
     // 2. Evaluate stream's live K=64 exact Abelian prototypes with Power-Law Log-Damped MGF.
-    if (eff_ratio > 0.0) {
-        for (uint c = 0u; c < PROTO_K; c++) {
-            const ulong cnt = st->cnt[c];
-            if (cnt == 0ull) continue;
-            const double inv_cnt = 1.0 / (double) cnt;
-            const double inv = PROTO_VEC_INV * inv_cnt;
-            const double inv2 = PROTO_VEC2_INV * inv_cnt;
-            const double mk = (double) st->sum_k[c][tid] * inv;
-            const double mk2 = (double) st->sum_k2[c][tid] * inv2;
-            const double var_d = fmax(0.0, mk2 - mk * mk);
-            const double mv = (double) st->sum_v[c][tid] * inv;
+    //    `atom_ptr` selects the normalized fp16 atoms (`k_proto_atoms`) over the i64 accumulator:
+    //    same formula, 4x less state traffic. `0` keeps the exact-state path for A/B.
+    auto eval_cluster = [&](double cnt_d, double mk, double var_d, double mv) {
+        {
             const uint bslot = dbuf & 1u;
             dbuf++;
             #pragma unroll
@@ -1516,7 +1562,7 @@ extern "C" __global__ void k_proto_eval_b(
                 }
             }
             threadgroup_barrier(0);
-            const double log_w = log((double) cnt * eff_ratio);
+            const double log_w = log(cnt_d * eff_ratio);
             const double mgf_c = (double) a.mgf_c;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
@@ -1535,6 +1581,28 @@ extern "C" __global__ void k_proto_eval_b(
                     l_sum[h] += w;
                     o_acc[h] += w * mv;
                 }
+            }
+        }
+    };
+    if (eff_ratio > 0.0) {
+        if (a.atom_ptr != 0ull) {
+            const ProtoAtomFull * AT = ((const ProtoAtomFull *) a.atom_ptr)
+                + (((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g) * (ulong) PROTO_K;
+            for (uint c = 0u; c < PROTO_K; c++) {
+                const double cnt_d = AT[c].count;
+                if (cnt_d <= 0.0) continue;
+                eval_cluster(cnt_d, (double) float(AT[c].mu_k[tid]), (double) float(AT[c].var_k[tid]),
+                             (double) float(AT[c].mu_v[tid]));
+            }
+        } else {
+            for (uint c = 0u; c < PROTO_K; c++) {
+                const ulong cnt = st->cnt[c];
+                if (cnt == 0ull) continue;
+                const double inv_cnt = 1.0 / (double) cnt;
+                const double mk = (double) st->sum_k[c][tid] * (PROTO_VEC_INV * inv_cnt);
+                const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_VEC2_INV * inv_cnt);
+                eval_cluster((double) cnt, mk, fmax(0.0, mk2 - mk * mk),
+                             (double) st->sum_v[c][tid] * (PROTO_VEC_INV * inv_cnt));
             }
         }
     }

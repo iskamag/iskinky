@@ -546,6 +546,11 @@ fn mezzano_real_code_sparse_kld() {
             agree += usize::from(ap == aq);
         }
         let (pre_kl, _, _, _) = kld(&dense_pre, pre, 0.0);
+        if std::env::var_os("INK_KLD_DEBUG").is_some() {
+            let l1 = |v: &[f32]| v.iter().map(|x| x.abs() as f64).sum::<f64>();
+            eprintln!("[kld-dbg] {tag}: dense_l1={:.6e} pre_l1={:.6e} dense[0..3]={:?} pre[0..3]={:?}",
+                      l1(&dense_pre), l1(pre), &dense_pre[..3], &pre[..3]);
+        }
         let tok_agree = dense_tok.iter().zip(tok).filter(|(a, b)| a == b).count();
         eprintln!("[e8_desc] mezzano {tag} vs dense: mean KLD={:.6} (prefill {:.6}), argmax {agree}/{steps}, tokens {tok_agree}/{steps}, steps [{}]",
                   sum_kl / steps as f64, pre_kl, per_step.join(" "));

@@ -2078,6 +2078,9 @@ impl Engine {
         (p as u32, (p >> 32) as u32, self.list_stride() as u32)
     }
 
+    /// `false` when `INK_PROTO_ATOMS=0` forces the exact i64-state evaluator path (A/B only).
+    fn proto_atoms_on() -> bool { std::env::var("INK_PROTO_ATOMS").ok().as_deref() != Some("0") }
+
     /// Reset stream `seq`'s `e-means` parametric memory & GPU SubQ2 state.
     ///
     /// The reset is eager: the sparse-prefill background fold can read `ProtoHeadState` in the very
@@ -2291,6 +2294,22 @@ impl Engine {
             e.pso(&self.gpu.pso("k_proto_accum_pages"));
             e.bytes(&a, 5);
             e.dispatch((st.n_slots, NKV, 1), 128);
+            // Refresh the evaluator atoms in the same encoder: every `k_proto_eval_b` then reads the
+            // normalized fp16 form (4x less state traffic) instead of this i64 accumulator.
+            if Self::proto_atoms_on() {
+                if let Some(ab) = st.atom_buf.as_ref() {
+                    e.buf(ab, 0, 10);
+                    e.pso(&self.gpu.pso("k_proto_atoms"));
+                    let aa = ProtoAtomArgs {
+                        seq: seq as u32, n_slots: st.n_slots as u32, pad0: 0, pad1: 0,
+                        state_ptr: st.stein_buf.as_ref().unwrap().dev_ptr() as u64,
+                        out_ptr: ab.dev_ptr() as u64,
+                    };
+                    e.bytes(&aa, 5);
+                    e.dispatch((st.n_slots, NKV, 1), 128);
+                    e.unbind(10);
+                }
+            }
         }
         e.unbind(3);
         e.unbind(6);
@@ -3092,6 +3111,7 @@ impl Engine {
                         reqs_ptr,
                         tcut_ptr: st.tcut_buf.dev_ptr() as u64,
                         proto_ptr,
+                        atom_ptr: if Self::proto_atoms_on() { st.atom_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64) } else { 0 },
                         mod_ptr,
                         out_ptr: stb.dev_ptr() as u64,
                     };
@@ -3431,6 +3451,7 @@ impl Engine {
                             reqs_ptr: (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64),
                             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
                             proto_ptr,
+                            atom_ptr: if Self::proto_atoms_on() { st.atom_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64) } else { 0 },
                             mod_ptr,
                             out_ptr: stb.dev_ptr() as u64,
                         };

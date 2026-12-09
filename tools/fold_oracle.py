@@ -180,6 +180,11 @@ def eff_ratio_of(st, n_cand, top_k):
     return min(min(m_bg, m_tot), PROTO_MASS_CAP) / m_tot
 
 
+# The engine evaluates from `ProtoAtomFull` (normalized fp16 mu_k/mu_v/var + exact count), so the
+# reconstruction rounds the same quantities; `--i64-state` restores the pre-atom exact-state path.
+FP16_ATOMS = True
+
+
 def state_fold(st, qn, sink, tcut, eff_ratio, mgf_c, mgf="mgf", use_tcut=True):
     """Float64 `k_proto_eval_b` for one row: `(l_bg[3], v_bg[3][HD])`; `-inf` heads are disabled."""
     lb = np.full(3, -np.inf)
@@ -197,6 +202,10 @@ def state_fold(st, qn, sink, tcut, eff_ratio, mgf_c, mgf="mgf", use_tcut=True):
     mk2 = st["sum_k2"][live].astype(np.float64) * inv2[:, None]
     mv = st["sum_v"][live].astype(np.float64) * inv[:, None]
     var = np.maximum(0.0, mk2 - mk * mk)
+    if FP16_ATOMS:
+        mk = mk.astype(np.float16).astype(np.float64)
+        mv = mv.astype(np.float16).astype(np.float64)
+        var = var.astype(np.float16).astype(np.float64)
     log_w = np.log(cnt * eff_ratio)
     for h in range(3):
         q = qn[h]
@@ -593,7 +602,10 @@ def main():
     ap.add_argument("--all-heads", action="store_true", help="aggregate over solo-head and group stats")
     ap.add_argument("--mgf-c", type=float, default=None, help="override INK_PROTO_MGF_C (engine default 0.25)")
     ap.add_argument("--skip-rowfold", action="store_true", help="skip the per-row ProtoHeadState analysis")
+    ap.add_argument("--i64-state", action="store_true", help="evaluate the fold from the exact i64 state (pre-atom)")
     args = ap.parse_args()
+    global FP16_ATOMS
+    FP16_ATOMS = not args.i64_state
     a, cfg = load(pathlib.Path(args.dir))
     t_len, n_sb, sb_len = cfg["T"], cfg["n_sb"], cfg["sb_len"]
     print(f"P={cfg['P']} T={t_len} top_k={cfg['topk']} sink={cfg['sink']} recent={cfg['recent']} "

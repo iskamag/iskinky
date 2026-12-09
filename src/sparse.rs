@@ -35,6 +35,8 @@ pub const E8_BALLOT_SLOT_BYTES: usize = 16;
 pub const PROTO_HEAD_BYTES: usize = crate::proto_mem::PROTO_HEAD_BYTES;
 /// Bytes of one portable FP16 `ProtoAtom` (`ProtoAtom` in `src/hip_e8.hip`).
 pub const PROTO_ATOM_BYTES: usize = crate::proto_mem::PROTO_ATOM_BYTES;
+/// Bytes of one live evaluator atom (`mu_k`, `mu_v`, `var_k` fp16 + exact count; `ProtoAtomFull`).
+pub const PROTO_ATOM_FULL_BYTES: usize = 784;
 /// Legacy alias for callers inspecting parametric head state bytes.
 pub const STEIN_HEAD_BYTES: usize = PROTO_HEAD_BYTES;
 /// Bytes of one `(list_slot, g)` evaluated synthetic parametric token (`SteinTok` in `src/hip_paged.hip`).

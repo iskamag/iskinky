@@ -19,6 +19,7 @@
 mod batch_page_set;
 mod bitexact;
 mod e8_desc;
+mod fold_ab;
 mod fold_attn_ab;
 mod fold_oracle;
 mod loop_kv;

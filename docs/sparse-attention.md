@@ -156,6 +156,10 @@ l_bg    = log Z_param
 ```
 and folds `(l_bg, v_bg)` into every attention kernel via the same `SteinTok` hook (exact
 online-softmax identity; decode, batched/packed decode, verify, and sparse prefill tiles all fold it).
+The evaluator reads a normalized fp16 atom (`ProtoAtomFull`: `mu_k`, `mu_v`, `var_k`, exact count,
+784 B/cluster) that `k_proto_atoms` refreshes from the i64 state after every accumulate, so the state
+traffic per query is 50 KB/head instead of the accumulator's 197 KB; the formula and its fp64
+arithmetic are unchanged, and `INK_PROTO_ATOMS=0` keeps the exact-state path for A/B.
 In sparse prefill the evaluator runs once per sub-block and the fold's mass is
 `(candidates - selected) * 32` clamped to the prototype state's own `M_tot`: the accumulator is
 advanced at chunk boundaries, so the fold never invents mass for pages it has not seen. The state
@@ -186,9 +190,9 @@ Key properties:
 1. **GPU-native 1-pass `e-means` codebook (`k_proto_fit_codebook`):** Calibrates one shared model-wide
    FP16 codebook `CB[n_slots][NKV][64][128]` (`1.0 MiB` total VRAM across all streams) using 3
    streaming micro-batch passes with cosine EMA and dead-centroid outlier revival, then freezes `CB`.
-2. **Exact `i64` Abelian accumulators (`ProtoHeadState`, `131,600 B/head`, `S = 65536`):**
-   - `M_tot: u64`, `cnt[64]: u64`, `sum_k[64][128]: i64`, `sum_v[64][128]: i64` (`>10¹²`-token
-     headroom per cluster).
+2. **Exact `i64` Abelian accumulators (`ProtoHeadState`, `197,136 B/head`, `S = 65536`):**
+   - `M_tot: u64`, `cnt[64]: u64`, `sum_k[64][128]: i64`, `sum_k2[64][128]: i64`,
+     `sum_v[64][128]: i64` (`>10¹²`-token headroom per cluster).
    - Because `CB` is frozen, `c*(k_t) = argmin_c ‖k_t - CB[c]‖²` is a pure function of `k_t`:
      `k_proto_accum_pages(sign = +1)` and `k_proto_accum_pages(sign = -1)` satisfy `(A + B) - B == A`
      bit-for-bit (`0.00e+00` drift) under arbitrary non-prefix turn-boundary `forget()`.
