@@ -577,6 +577,8 @@ struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, fla
 struct PagedBAttnArgs {
     a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32,
     sel_off: u32, nkeys: u32, pad: [u32; 2],
+    /// `SteinTok * [total_list_slots][NKV]` background fold of a listed tile (`(0, 0, 0)` = off)
+    stein_base_lo: u32, stein_base_hi: u32, stein_list_stride: u32, stein_pad: u32,
 }
 /// page -> page across every slot of the kind (`k_page_copy`: COW / prefix pinning)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -657,8 +659,11 @@ pub(super) struct SubQStreamDesc {
     pub mu_var_ptr: u64,
     pub off_ptr: u64,
     pub post_ptr: u64,
+    pub skel_ptr: u64,
     pub idx_nc: u32,
     pub post_stride: u32,
+    pub skel_m: u32,
+    pub skel_n: u32,
 }
 /// GPU-native per-stream SubQ2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -671,12 +676,16 @@ pub(super) struct SubQBuildArgs {
     pub mu_var_ptr: u64,
     pub off_ptr: u64,
     pub post_ptr: u64,
+    pub norm_ptr: u64,
+    pub skel_ptr: u64,
+    pub norm_stride: u32,
+    pub skel_m: u32,
 }
 /// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct E8ScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    ballot_gen: u32, max_streams: u32, subq_probe: u32, pad1: u32,
+    ballot_gen: u32, ballot_slots: u32, subq_probe: u32, pad1: u32,
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
@@ -916,6 +925,9 @@ struct SubQStreamState {
     mu_var_buf: Buf,      // [n_slots][NKV][2][SUBQ_K][HD] fp16 (8 MiB; also temp fp32 sum scratch during fit)
     off_buf: Buf,         // [n_slots][NKV][SUBQ_K + 1] u32 (64 KiB)
     post_buf: Buf,        // [n_slots][NKV][post_stride] u32 (4 MiB @ 256K)
+    skel_buf: Buf,        // [n_slots][NKV][SUBQ_SKEL_M] u32 (16 KiB)
+    skel_m: usize,
+    skel_n: usize,
     post_stride: usize,
     idx_c0: usize,
     idx_nc: usize,
@@ -945,8 +957,10 @@ struct SparseState {
     /// pinned host ring of `E8BatchReq` descriptors for single-dispatch wide-B `k_e8_score_select_b` & `k_stein_eval_b`
     e8_req_ring: Buf,
     e8_req_cur: Cell<usize>,
-    /// race-free per-`(seq, slot, g)` Cross-Layer Ballot Carry scratchpad (`E8BallotSlot`, 16 B)
+    /// per-list-slot Cross-Layer Ballot Carry scratchpad (`E8BallotSlot`, 16 B):
+    /// `[ballot_slots][n_slots][NKV]`, one seat per request/sub-block so a launch's blocks never share one
     ballot_buf: Option<Buf>,
+    ballot_slots: usize,
     ballot_gen: Cell<u32>,
     /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
     tcut_buf: Buf,
@@ -1094,6 +1108,8 @@ struct PackedBAttnArgs {
     pt_base: u32, pt_stride: u32, qtiles_off: u32,
     /// META offsets of the per-tile page-set list offset (slot 7) and key count; 0: no listed tile
     sel_off0: u32, nkeys0: u32, pad: [u32; 3],
+    /// `SteinTok * [total_list_slots][NKV]` background fold of a listed tile (`(0, 0, 0)` = off)
+    stein_base_lo: u32, stein_base_hi: u32, stein_list_stride: u32, stein_pad: u32,
 }
 #[repr(C)] #[derive(Clone, Copy)]
 struct ArgmaxBatchArgs {
@@ -1656,6 +1672,7 @@ pub fn probe_tap_dim(tap: &str) -> usize {
         "rlog" => NEXP,
         "sel" => 2 * TOPK,
         "gate" | "attn_z" | "q" => NH * HD,
+        "rel" => NH * NREL,
         "k" | "v" => NKV * HD,
         "sink" => NH,
         _ => E,
@@ -2803,7 +2820,7 @@ impl Engine {
                 let n_str = streams.max(1);
                 let desc_buf = eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::E8_DESC_BYTES);
                 let ballot_buf = if want_ballot {
-                    let bsz = n_str * n_full * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES;
+                    let bsz = page_set_total_slots * n_full * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES;
                     Some(eng.gpu.buffer_with(&vec![0u8; bsz]))
                 } else { None };
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
@@ -2875,6 +2892,7 @@ impl Engine {
                     e8_req_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<E8BatchReq>()),
                     e8_req_cur: Cell::new(0),
                     ballot_buf,
+                    ballot_slots: page_set_total_slots,
                     ballot_gen: Cell::new(0),
                     tcut_buf,
                     stein_buf,

@@ -82,6 +82,7 @@ struct PackedBAttnArgs {
     uint n_pages, slot, pt_wrap, pad0;       // pad0: META offset of the per-tile SWA key floor (0: none)
     uint pt_base, pt_stride, qtiles_off, sel_off0;   // sel_off0: META offset of the per-tile page-set list offset (0: none)
     uint nkeys0, pad[3];                     // nkeys0: META offset of the per-tile page-set key count
+    uint stein_base_lo, stein_base_hi, stein_list_stride, stein_pad;  // listed tile ProtoMem fold (0 = off)
 };
 
 // Packed K/V prep: k_kvprep_paged_b_impl with per-token sequence lookup from META (slot 9) and
@@ -269,6 +270,8 @@ extern "C" __global__ void k_attn_b_packed(
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
     pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    pb.stein = at_stein_tok(pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u,
+                            ((ulong) pa.stein_base_hi << 32) | (ulong) pa.stein_base_lo, pa.stein_list_stride, blockIdx.y);
     k_attn_b_tile_dispatch<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
@@ -296,6 +299,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
     pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    pb.stein = at_stein_tok(pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u,
+                            ((ulong) pa.stein_base_hi << 32) | (ulong) pa.stein_base_lo, pa.stein_list_stride, blockIdx.y);
     k_attn_b_tile_dispatch<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 

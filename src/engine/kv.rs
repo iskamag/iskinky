@@ -357,6 +357,8 @@ impl Engine {
         if self.swa_win != EXT {
             base ^= (self.swa_win as u64).wrapping_mul(0x7377_6177_696E_0001u64);
         }
+        // PageE8Desc scheme 1: 3-bit per-block `k_delta` stage-0 multipliers (bytes 90..96).
+        base ^= 0x4538_444D_4C54_5A31u64;
         base
     }
     /// Diagnostic FNV-1a hash of applied `.qualia` cartridge(s) (0 = base model; never gates KV/.ikv caches).
@@ -526,6 +528,69 @@ impl Engine {
                 p.full.pages.bump_gen(pid);
             }
         }
+    }
+    /// Upload precomputed 96-byte Platonic E8 descriptors (`PageE8Desc`, `n_full * NKV * 96` B/page)
+    /// directly into `SparseState::desc_buf` for `pids` and stamp `pid_gen`, skipping GPU
+    /// `k_summarize_e8_pages` for mounted `.ikv` v4 pages. No-op when sparse attention is disabled
+    /// or in `--kv-disk` logical-page mode.
+    pub fn write_page_e8_descs_raw(&self, pids: &[u32], descs: &[Vec<u8>]) {
+        if pids.is_empty() {
+            return;
+        }
+        assert_eq!(pids.len(), descs.len(), "write_page_e8_descs_raw len mismatch");
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return };
+        if !st.key_by_pid {
+            return;
+        }
+        let stride = st.n_slots * NKV * crate::sparse::E8_DESC_BYTES;
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return };
+        let mut pid_gen = st.pid_gen.borrow_mut();
+        let max_desc_pages = pid_gen.len();
+        let mut i = 0usize;
+        while i < pids.len() {
+            let pid0 = pids[i] as usize;
+            if pid0 >= max_desc_pages || descs[i].len() != stride {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < pids.len()
+                && (pids[j] as usize) == pid0 + (j - i)
+                && (pids[j] as usize) < max_desc_pages
+                && descs[j].len() == stride
+            {
+                j += 1;
+            }
+            let run_len = j - i;
+            if run_len == 1 {
+                st.desc_buf.write_range(pid0 * stride, &descs[i]);
+            } else {
+                let mut flat = Vec::with_capacity(run_len * stride);
+                for d in &descs[i..j] {
+                    flat.extend_from_slice(d);
+                }
+                st.desc_buf.write_range(pid0 * stride, &flat);
+            }
+            for &pid in &pids[i..j] {
+                if (pid as usize) < pid_gen.len() {
+                    pid_gen[pid as usize] = p.full.pages.gen(pid);
+                }
+            }
+            i = j;
+        }
+    }
+    /// Host copy of the always-resident `PageE8Desc` records (`n_full * NKV * 96` B each) for physical
+    /// full-attention pages `pids`. Empty when sparse attention is off or in logical-page mode.
+    pub fn read_page_e8_descs(&self, pids: &[u32]) -> Vec<Vec<u8>> {
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return Vec::new() };
+        if !st.key_by_pid {
+            return Vec::new();
+        }
+        let stride = st.n_slots * NKV * crate::sparse::E8_DESC_BYTES;
+        pids.iter().map(|&pid| st.desc_buf.read_range::<u8>(pid as usize * stride, stride)).collect()
     }
     /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
     pub fn sync_paged_tables(&self, seq: usize) {
@@ -2013,7 +2078,11 @@ impl Engine {
         (p as u32, (p >> 32) as u32, self.list_stride() as u32)
     }
 
-    /// Mark stream `seq`'s `e-means` parametric memory & GPU SubQ2 state as needing reset.
+    /// Reset stream `seq`'s `e-means` parametric memory & GPU SubQ2 state.
+    ///
+    /// The reset is eager: the sparse-prefill background fold can read `ProtoHeadState` in the very
+    /// first chunk, and `summarize_full_pages` is skipped for `done_pages == 0`, so a lazy
+    /// `stein_needs_reset` flag would leave the previous sequence's mass live for prefill chunk 1.
     fn stein_reset_stream(&self, seq: usize) {
         if let Some(st) = self.sparse.borrow().as_ref() {
             let mut tr = st.stein_tracked.borrow_mut();
@@ -2023,6 +2092,7 @@ impl Engine {
             let mut sq = st.subq_streams.borrow_mut();
             if let Some(Some(ss)) = sq.get_mut(seq) { ss.idx_nc = 0; }
         }
+        self.run_stein_accum(seq, &[], 1, true);
     }
 
     /// Mark all streams' `e-means` parametric memory & GPU SubQ2 state as needing reset.
@@ -2034,6 +2104,7 @@ impl Engine {
                 if let Some(ss) = slot.as_mut() { ss.idx_nc = 0; }
             }
         }
+        for seq in 0..self.streams { self.run_stein_accum(seq, &[], 1, true); }
     }
 
     /// Calibrate the shared model-wide FP16 `e-means` router codebook `proto_cb_buf` (`1 MiB`)
@@ -2480,6 +2551,97 @@ impl Engine {
         }
     }
 
+    /// Summarize the given complete physical full-attention pages into `DESC` for every slot.
+    /// `pack_ikv` uses this so baked cartridge descriptors are the GPU summarizer's own output for
+    /// exactly the stored page bytes (no host-side re-encoding to drift from it).
+    pub fn summarize_pages_gpu(&self, pids: &[u32]) {
+        let (enabled, key_by_pid) = {
+            let sref = self.sparse.borrow();
+            match sref.as_ref() {
+                Some(st) => (true, st.key_by_pid),
+                None => (false, false),
+            }
+        };
+        if !enabled || !key_by_pid || pids.is_empty() {
+            return;
+        }
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return };
+        let todo: Vec<(u32, u64)> = pids.iter().map(|&pid| (pid, p.full.pages.gen(pid))).collect();
+        drop(pg);
+        self.summarize_full_pids(&todo);
+    }
+
+    /// Summarize the complete full-attention pages `[page0..page1)` a prefill chunk just wrote for
+    /// **one** slot into `DESC`, before this layer's sparse prefill scores them. Without this the
+    /// eligible candidate set of a token depends on where the prompt was chunked, so a mounted span
+    /// (which skips the replayed chunks) cannot reproduce a plain prefill. `pt_off` is the byte
+    /// offset of the stream's full page table inside `PagedKv::tables[0]` (pid-keyed mode ignores it).
+    pub(super) fn summarize_prefill_slot(&self, e: &Enc, seq: usize, slot_i: usize, page0: usize, page1: usize, pt_off: usize) {
+        if page1 <= page0 || !self.paged_mode {
+            return;
+        }
+        let (mode, kivi_bits) = self.e8_kv_mode();
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return };
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return };
+        let entries = &p.seqs[seq].full.entries;
+        if page1 > entries.len() {
+            return;
+        }
+        e.buf(&p.full.buf, 0, 3);
+        e.buf(&st.desc_buf, 0, 9);
+        e.pso(&self.gpu.pso("k_summarize_e8_pages"));
+        if st.key_by_pid {
+            let pids: Vec<u32> = (page0..page1)
+                .map(|lp| match entries[lp] {
+                    crate::paged::INVALID => u32::MAX,
+                    pid => pid,
+                })
+                .collect();
+            e.bytes_slice(&pids, 8);
+            let a = E8SumArgs {
+                n_pages: p.full.n_pages as u32,
+                n_slots: st.n_slots as u32,
+                slot: slot_i as u32,
+                pt_wrap: u32::MAX, // direct pid list
+                page0: 0,
+                n_todo: pids.len() as u32,
+                n_pos: 0,
+                key_by_pid: 1,
+                mode,
+                kivi_bits,
+                pad0: 0,
+                pad1: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((pids.len(), NKV, 1), 128);
+            e.unbind(8);
+        } else {
+            e.buf(&p.tables[0], pt_off, 8);
+            let a = E8SumArgs {
+                n_pages: p.full.n_pages as u32,
+                n_slots: st.n_slots as u32,
+                slot: slot_i as u32,
+                pt_wrap: p.seqs[seq].full.wrap,
+                page0: page0 as u32,
+                n_todo: (page1 - page0) as u32,
+                n_pos: (page1 * crate::paged::KV_BLK) as u32,
+                key_by_pid: 0,
+                mode,
+                kivi_bits,
+                pad0: 0,
+                pad1: 0,
+            };
+            e.bytes(&a, 5);
+            e.dispatch((page1 - page0, NKV, 1), 128);
+            e.unbind(8);
+        }
+        e.unbind(5);
+        e.unbind(9);
+    }
+
     /// True if stream `seq` has summarized E8 descriptors ready for sparse selection at `total_pages`
     /// and pruning drops at least one mapped candidate page (or a mounted `.ipm` module / `INK_PROTO_ONLY`
     /// is active so `k_proto_eval_b` folds parametric memory into attention).
@@ -2508,39 +2670,39 @@ impl Engine {
         })
     }
 
-    /// Prefill variant of `sparse_can_select`: scores ONLY already-summarized far candidate pages
-    /// `[sink_pages .. done_pages - recent_pages)` while keeping `recent_pages` trailing prior pages
-    /// plus ALL current-chunk pages `[done_pages .. total_pages)` dense & unscored for exact causal
-    /// self-attention. Returns `Some(cand_end)` when pruning drops at least one mapped page.
-    pub(super) fn sparse_can_select_prefill(&self, seq: usize, done_pages: usize, total_pages: usize) -> Option<usize> {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref()?;
-        if !st.cfg.enabled() || seq >= st.summarized_to.len() || done_pages == 0 {
-            return None;
-        }
+    /// Whether sparse *prefill* can prune at all for this config: `top_k` must be below the
+    /// context's page count. A `top_k` at or above it is the exact reference and must stay on the
+    /// dense contiguous path (listed all-page reads are much slower, with no accuracy benefit).
+    pub(super) fn sparse_prefill_wanted(&self) -> bool {
         if std::env::var("INK_SPARSE_PREFILL").ok().as_deref() == Some("0") {
-            return None;
+            return false;
         }
-        let c0 = st.cfg.sink_pages;
-        let c1 = done_pages.saturating_sub(st.cfg.recent_pages);
-        if c1 <= c0 + st.cfg.top_k || c1 > total_pages {
-            return None;
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return false };
+        if !st.cfg.enabled() {
+            return false;
         }
-        if st.summarized_to[seq].get() < c1 {
-            return None;
-        }
-        if st.key_by_pid {
-            let pg = self.paged.borrow();
-            let p = pg.as_ref()?;
-            let entries = &p.seqs[seq].full.entries;
-            let mapped_cands = (c0..c1.min(entries.len()))
-                .filter(|&page| entries[page] != crate::paged::INVALID)
-                .count();
-            if mapped_cands <= st.cfg.top_k {
-                return None;
-            }
-        }
-        Some(c1)
+        let keep = st.cfg.sink_pages + st.cfg.recent_pages;
+        st.cfg.top_k < st.max_pages.saturating_sub(keep)
+    }
+
+    /// `(sink_pages, recent_pages)` of the active sparse full-attention config.
+    pub(super) fn sparse_window(&self) -> (usize, usize) {
+        self.sparse.borrow().as_ref().map_or((0, 0), |st| (st.cfg.sink_pages, st.cfg.recent_pages))
+    }
+
+    /// Whether sparse prefill folds the ProtoMem background into the listed tiles (the default; the
+    /// fold is the only carrier of the unselected far mass, so omitting it truncates the softmax
+    /// denominator). `INK_SPARSE_PREFILL_FOLD=0` disables it for A/B measurement.
+    pub(super) fn sparse_prefill_fold(&self) -> bool {
+        std::env::var("INK_SPARSE_PREFILL_FOLD").ok().as_deref() != Some("0")
+    }
+
+    /// Whether sparse prefill publishes and reads the Cross-Layer Ballot Carry (the default).
+    /// `INK_SPARSE_BALLOT_PREFILL=0` disables it for A/B measurement: a carried page spends one of
+    /// `top_k` slots, so its value scales with `1/k` (it is a recall aid, not a diffuse-quality one).
+    pub(super) fn sparse_ballot_prefill(&self) -> bool {
+        std::env::var("INK_SPARSE_BALLOT_PREFILL").ok().as_deref() != Some("0")
     }
 
     /// Exact number of pages `sparse_select_batch_gpu` will emit for a prefill request with
@@ -2768,10 +2930,14 @@ impl Engine {
                         let mv_bytes = st.n_slots * NKV * 2 * crate::sparse::SUBQ_K * HD * 2;
                         let off_bytes = st.n_slots * NKV * (crate::sparse::SUBQ_K + 1) * 4;
                         let post_bytes = st.n_slots * NKV * want_post * 4;
+                        let skel_m = crate::sparse::SUBQ_SKEL_M;
                         subq_streams[req.seq] = Some(SubQStreamState {
                             mu_var_buf: self.gpu.buffer(mv_bytes),
                             off_buf: self.gpu.buffer(off_bytes),
                             post_buf: self.gpu.buffer(post_bytes),
+                            skel_buf: self.gpu.buffer(st.n_slots * NKV * skel_m * 4),
+                            skel_m,
+                            skel_n: 0,
                             post_stride: want_post,
                             idx_c0: 0,
                             idx_nc: 0,
@@ -2796,12 +2962,17 @@ impl Engine {
                         mu_var_ptr: ss.mu_var_buf.dev_ptr() as u64,
                         off_ptr: ss.off_buf.dev_ptr() as u64,
                         post_ptr: ss.post_buf.dev_ptr() as u64,
+                        norm_ptr: as_sc.as_ref().unwrap().dev_ptr() as u64,
+                        skel_ptr: ss.skel_buf.dev_ptr() as u64,
+                        norm_stride: n_cand as u32,
+                        skel_m: ss.skel_m as u32,
                     };
                     self.go(e, C_ATTN, "k_subq_fit_stream", &ba, (st.n_slots, NKV, 1), 128);
                     self.go(e, C_ATTN, "k_subq_assign_stream", &ba, (n_cand.div_ceil(8), NKV, st.n_slots), 128);
                     self.go(e, C_ATTN, "k_subq_build_csr", &ba, (st.n_slots, NKV, 1), 256);
                     ss.idx_c0 = c0;
                     ss.idx_nc = n_cand;
+                    ss.skel_n = ss.skel_m.min(n_cand);
                     ss.idx_hash = key_hash;
                     st.subq_builds.set(st.subq_builds.get() + 1);
                 }
@@ -2811,8 +2982,11 @@ impl Engine {
                         mu_var_ptr: ss.mu_var_buf.dev_ptr() as u64,
                         off_ptr: ss.off_buf.dev_ptr() as u64,
                         post_ptr: ss.post_buf.dev_ptr() as u64,
+                        skel_ptr: ss.skel_buf.dev_ptr() as u64,
                         idx_nc: ss.idx_nc as u32,
                         post_stride: ss.post_stride as u32,
+                        skel_m: ss.skel_m as u32,
+                        skel_n: ss.skel_n as u32,
                     };
                     any_subq = true;
                 }
@@ -2867,17 +3041,27 @@ impl Engine {
         e.buf(&st.cand_keys_buf, 0, 10);
         e.buf(&st.mapped_pages_buf, 0, 11);
 
+        // The carry is keyed by `(list_slot, slot, g)`: prefill's sub-blocks share `seq` and `slot`
+        // but own distinct list slots, so their seats are independent and the publish/read order is
+        // deterministic (earlier slots of the same generation only). A request with `cand_end` is a
+        // prefill sub-block; those only carry when enabled (see `sparse_ballot_prefill`).
+        let prefill_batch = reqs.iter().any(|r| r.cand_end.is_some());
+        let ballot_ptr = if prefill_batch && !self.sparse_ballot_prefill() {
+            0
+        } else {
+            st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64)
+        };
         let ea = E8ScoreSelectBArgs {
             slot: slot_i as u32,
             n_slots: st.n_slots as u32,
             qclip_w,
             n_reqs: batch_reqs.len() as u32,
             ballot_gen,
-            max_streams: st.streams as u32,
+            ballot_slots: st.ballot_slots as u32,
             subq_probe: st.subq_probe,
             pad1: 0,
             reqs_ptr,
-            ballot_ptr: st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64),
+            ballot_ptr,
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
             subq_ptr,
         };
@@ -2917,6 +3101,74 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Dev/diagnostic: `page_sets` slot of sparse-prefill sub-block `sb` (see `pf_sparse_list_slot`).
+    #[doc(hidden)]
+    pub fn debug_prefill_list_slot(&self, sb: usize) -> usize { self.pf_sparse_list_slot(sb) }
+
+    /// Dev/diagnostic: `n` u32 entries of `page_sets` slot `slot` (the selector's page list).
+    #[doc(hidden)]
+    pub fn debug_page_set_list(&self, slot: usize, n: usize) -> Vec<u32> {
+        let ps = self.page_sets.as_ref().expect("debug_page_set_list without page sets");
+        let p = ps.contents().as_ptr() as *const u32;
+        unsafe { (0..n).map(|i| *p.add(slot * self.list_stride() + i)).collect() }
+    }
+
+    /// Dev/diagnostic: raw `SteinTok[NKV]` of `list_slot` (1,552 B each, `k_proto_eval_b` output).
+    #[doc(hidden)]
+    pub fn debug_stein_tok(&self, list_slot: usize) -> Vec<u8> {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("debug_stein_tok without SparseState");
+        let b = st.stein_tok_buf.as_ref().expect("debug_stein_tok without stein_tok_buf");
+        b.read_range::<u8>(list_slot * NKV * crate::sparse::STEIN_TOK_BYTES, NKV * crate::sparse::STEIN_TOK_BYTES)
+    }
+
+    /// Dev/diagnostic: `[NKV][3]` exact per-head `T_cut` cutoffs written by the selector for `list_slot`.
+    #[doc(hidden)]
+    pub fn debug_tcut(&self, list_slot: usize) -> Vec<f32> {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("debug_tcut without SparseState");
+        st.tcut_buf.read_range::<f32>(4 * list_slot * NKV * 3, NKV * 3)
+    }
+
+    /// Dev/diagnostic: the whole `T_cut` table `(n_slots, [n_slots][NKV][3])`.
+    #[doc(hidden)]
+    pub fn debug_tcut_all(&self) -> (usize, Vec<f32>) {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("debug_tcut_all without SparseState");
+        let n = st.tcut_buf.length() / (NKV * 3 * 4);
+        (n, st.tcut_buf.read_range::<f32>(0, n * NKV * 3))
+    }
+
+    /// Dev/diagnostic: the whole `SteinTok` table `(n_slots, [n_slots][NKV][1552])`.
+    #[doc(hidden)]
+    pub fn debug_stein_all(&self) -> (usize, Vec<u8>) {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("debug_stein_all without SparseState");
+        let b = st.stein_tok_buf.as_ref().expect("debug_stein_all without stein_tok_buf");
+        let n = b.length() / (NKV * crate::sparse::STEIN_TOK_BYTES);
+        (n, b.read_range::<u8>(0, n * NKV * crate::sparse::STEIN_TOK_BYTES))
+    }
+
+    /// Dev/diagnostic: raw `ProtoHeadState` table of stream 0 (`(n_heads, bytes)`).
+    #[doc(hidden)]
+    pub fn debug_proto_state(&self) -> (usize, Vec<u8>) {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("debug_proto_state without SparseState");
+        let b = st.stein_buf.as_ref().expect("debug_proto_state without stein_buf");
+        let n = b.length() / crate::sparse::PROTO_HEAD_BYTES;
+        (n, b.read_range::<u8>(0, n * crate::sparse::PROTO_HEAD_BYTES))
+    }
+
+    /// Dev/diagnostic: qualia/probe execution id of physical layer `ip` in its (pass-0) execution.
+    #[doc(hidden)]
+    pub fn debug_exec_of(&self, ip: usize) -> usize { crate::qualia::exec_of(ip, 0) }
+
+    /// Dev/diagnostic: the log-scale `tau` the attention kernels use at `pos`.
+    #[doc(hidden)]
+    pub fn debug_tau(&self, pos: usize) -> f32 {
+        1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln()
     }
 
     /// Single-stream wrapper over `sparse_select_batch_gpu` (used by `decode.rs`).

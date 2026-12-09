@@ -101,8 +101,10 @@ fn batched_decode_reads_the_mapped_page_set() {
 #[ignore]
 fn batched_decode_matches_serial_with_page_selection() {
     let _strict = crate::StrictParity::on();
-    // 20 and 10 full-attention pages: only the long stream has enough candidates to prune
-    let eng = engine(SparseCfg { top_k: 8, ..Default::default() }, 2);
+    // 20 and 10 full-attention pages: only the long stream has enough candidates to prune. Pin a
+    // 4-page window: the production default is the 1024-token relative-bias horizon (32 pages), which
+    // leaves no candidates at this 1024-token context and would make the test vacuous.
+    let eng = engine(SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 }, 2);
     assert!(eng.sparse_on(), "top-k enables the Quest selector");
     let tk = Tokenizer::load(&eng.g);
     let prompts = [prompt(640, 2), prompt(320, 3)];
@@ -316,13 +318,14 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
             streams: 2,
             full_fmt: fmt,
             swa_fmt: fmt,
-            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
             ..Default::default()
         },
     );
     assert!(eng.sparse_on());
     let tk = Tokenizer::load(&eng.g);
-    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active!)
+    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active; the
+    // 4-page window is pinned so the production 32-page default cannot swallow the candidates).
     // Stream 1: 320 tok (10 pages -> below sparse threshold -> dense in the exact same batch!)
     let prompts = [prompt(640, 7), prompt(320, 9)];
     let steps = 12;
@@ -401,7 +404,7 @@ fn batched_decode_subq2_matches_serial_with_holes() {
             streams: 2,
             full_fmt: fmt,
             swa_fmt: fmt,
-            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
             ..Default::default()
         },
     );

@@ -35,14 +35,6 @@ struct PagedAttnArgs {
     uint stein_hi;     // high 32 bits of VRAM `SteinTok *`
 };
 
-// Synthetic Truncated-Stein U-Net bottleneck token per (list_slot, g): 1,552 B (16-byte aligned).
-struct SteinTok {
-    float l_bg[3];      // log Z_bg - sink[h] (-INFINITY when disabled / M_bg == 0)
-    float pad;
-    float v_bg[3][HD];  // mu_v + shrink[h] * (Sigma_vk @ q_h)
-};
-static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
-
 // Bit 31 of `sel_off` marks per-KV-group independent page lists (`SEL + base + g * (nkeys >> 5)`).
 __device__ __forceinline__ uint sel_resolve_group(uint raw_sel_off, uint nkeys, uint g) {
     const bool per_g = (raw_sel_off & 0x80000000u) != 0u;
@@ -814,7 +806,10 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
 struct PagedPrepArgs { KvPrepArgs a; uint n_pages, slot, pt_wrap, flags; };
 // slot 7 = the page-set list (u32 pages, ascending) when `nkeys != 0`: a listed read of `nkeys` keys
 // (a multiple of KV_PAGE) whose pages are `sel[sel_off .. sel_off + nkeys / KV_PAGE)`.
-struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint sel_off, nkeys, pad[2]; };
+struct PagedBAttnArgs {
+    AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint sel_off, nkeys, pad[2];
+    uint stein_base_lo, stein_base_hi, stein_list_stride, stein_pad;  // listed prefill ProtoMem fold (0 = off)
+};
 
 // the tile's paged row (declared in src/hip_attn.hip): logical page and offset -> pool row
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which) {
@@ -925,6 +920,7 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    pb.stein = at_stein_tok(pa.sel_off, ((ulong) pa.stein_base_hi << 32) | (ulong) pa.stein_base_lo, pa.stein_list_stride, blockIdx.y);
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
@@ -940,6 +936,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    pb.stein = at_stein_tok(pa.sel_off, ((ulong) pa.stein_base_hi << 32) | (ulong) pa.stein_base_lo, pa.stein_list_stride, blockIdx.y);
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }

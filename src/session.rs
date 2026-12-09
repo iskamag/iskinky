@@ -61,6 +61,18 @@ impl<'a> Session<'a> {
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
     pub fn prefill(&mut self, toks: &[u32]) -> u32 {
+        self.prefill_impl(toks, true);
+        self.eng.token_at_on(self.stream, self.n_past)
+    }
+
+    /// Prefill without the last chunk's logits. Callers that only need the stored K/V and conv state
+    /// (`pack_ikv`) take this: a logits request runs the `--loop-cd` contrast tail, which is a
+    /// diagnostic-only second pass and must not influence what the cartridge stores.
+    pub fn prefill_kv_only(&mut self, toks: &[u32]) {
+        self.prefill_impl(toks, false);
+    }
+
+    fn prefill_impl(&mut self, toks: &[u32], want_logits: bool) {
         let mut all: Vec<u32> = self.pending.take().into_iter().collect();
         all.extend_from_slice(toks);
         assert!(!all.is_empty());
@@ -88,7 +100,7 @@ impl<'a> Session<'a> {
             let cb = self.eng.gpu.cmd();
             let cheap = self.eng.pf_fast.get() && (end - (p0 + t)) >= tail;
             self.eng.pf_cheat.set(cheap);
-            self.eng.encode_prefill_on(self.stream, &cb, p0, t, is_last, true);
+            self.eng.encode_prefill_on(self.stream, &cb, p0, t, is_last && want_logits, is_last && want_logits);
             self.eng.pf_cheat.set(false);
             cb.commit();
             // dev probe: flush this chunk before the staging buffer is reused (one extra wait per chunk)
@@ -118,7 +130,6 @@ impl<'a> Session<'a> {
         self.history.extend_from_slice(&all);
         self.stats.prompt_tokens += all.len();
         self.stats.prompt_time += t0.elapsed();
-        self.eng.token_at_on(self.stream, end)
     }
 
     /// Generate up to `max` tokens after a prefill. `on_token` returns false to stop early.

@@ -22,6 +22,7 @@
 
 #define SUBQ_K           256u
 #define SUBQ_MAX_PROBE_U 48u
+#define SUBQ_SKEL_M      64u
 
 // 96-byte (16-byte aligned) self-contained page-local Platonic E8 descriptor per (page, slot, g).
 // Zero per-sequence k_dc dependency: zero-copy shareable across prefix cache, .ikv, SCR, and swarms.
@@ -30,8 +31,7 @@ struct PageE8Desc {
     uchar  dl_idx[2][16];  // 32 B: 2 residual E8 stages for H8(k_delta)
     ushort kb_sc[3];       //  6 B: fp16 optimal stage scales for k_bar
     ushort dl_sc[2];       //  4 B: fp16 optimal stage scales for k_delta
-    ushort intra_rms;      //  2 B: fp16 residual intra-page RMS
-    ushort pad[2];         //  4 B: pad to 96 B
+    uchar  dl_mlt[6];      //  6 B: 16 x 3-bit log2 block multipliers for dl stage 0
 };
 static_assert(sizeof(PageE8Desc) == E8_DESC_BYTES, "PageE8Desc must be 96 B");
 
@@ -103,10 +103,13 @@ struct SubQStreamDesc {
     ulong mu_var_ptr;   // h16 [n_slots][NKV][2][SUBQ_K][HD] (per head: mu_k[256][128], var_k[256][128])
     ulong off_ptr;      // uint [n_slots][NKV][SUBQ_K + 1] CSR offsets
     ulong post_ptr;     // uint [n_slots][NKV][post_stride] CSR candidate indices `ci`
+    ulong skel_ptr;     // uint [n_slots][NKV][skel_m] large-deviation page ids (0xFFFFFFFF padded)
     uint  idx_nc;       // indexed candidate prefix count (`0` = flat fallback for this stream)
     uint  post_stride;  // u32 stride per `(slot, g)` in `post_ptr`
+    uint  skel_m;       // skeleton capacity per `(slot, g)`
+    uint  skel_n;       // valid skeleton entries at build time (`<= skel_m`)
 };
-static_assert(sizeof(SubQStreamDesc) == 32u, "SubQStreamDesc must be 32 B");
+static_assert(sizeof(SubQStreamDesc) == 48u, "SubQStreamDesc must be 48 B");
 
 struct SubQBuildArgs {
     uint  n_slots, nc, post_stride, pad0;
@@ -117,15 +120,19 @@ struct SubQBuildArgs {
     ulong mu_var_ptr;   // h16 * [n_slots][NKV][2][SUBQ_K][HD] (also fp32 sum scratch during fit!)
     ulong off_ptr;      // uint * [n_slots][NKV][SUBQ_K + 1]
     ulong post_ptr;     // uint * [n_slots][NKV][post_stride]
+    ulong norm_ptr;     // float * [n_slots][NKV][norm_stride] scratch (aliases assign_ptr after Pass C)
+    ulong skel_ptr;     // uint * [n_slots][NKV][skel_m] large-deviation page ids
+    uint  norm_stride;  // float stride per `(slot, g)` in `norm_ptr` (= nc)
+    uint  skel_m;       // top-M page ids to keep per `(slot, g)`
 };
 
 struct E8ScoreSelectBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  ballot_gen, max_streams, subq_probe, pad1;
+    uint  ballot_gen, ballot_slots, subq_probe, pad1;   // ballot seat key bound = total list slots
     ulong reqs_ptr;     // const E8BatchReq *
-    ulong ballot_ptr;   // E8BallotSlot * [max_streams * n_slots * NKV] (0 = disabled)
+    ulong ballot_ptr;   // E8BallotSlot * [ballot_slots * n_slots * NKV] (0 = disabled)
     ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
-    ulong subq_ptr;     // const SubQStreamDesc * [max_streams] (0 = flat scan)
+    ulong subq_ptr;     // const SubQStreamDesc * [n_reqs] (0 = flat scan)
 };
 
 struct ProtoFitArgs {
@@ -252,6 +259,9 @@ __device__ __forceinline__ void e8_snap8_lane(float x, uint lane, float & r_out,
     }
 }
 
+// Block multiplier code `0..7` -> exact power of two `2^(code-3)` in `[1/8, 16]`.
+__device__ __forceinline__ float e8_mlt(uint code) { return (float) (1u << code) * 0.125f; }
+
 // Element `sub` (`0..7`) of E8 root `idx` (`0..239`).
 __device__ __forceinline__ float e8_root_elem(uint idx, uint sub) {
     if (idx < 112u) {
@@ -275,8 +285,12 @@ __device__ __forceinline__ void e8_decode_half_lane(
         float(*(const h16 *) &desc.kb_sc[0]) * e8_root_elem(desc.kb_idx[0][blk], sub)
       + float(*(const h16 *) &desc.kb_sc[1]) * e8_root_elem(desc.kb_idx[1][blk], sub)
       + float(*(const h16 *) &desc.kb_sc[2]) * e8_root_elem(desc.kb_idx[2][blk], sub);
+    ulong pk = 0u;
+    #pragma unroll
+    for (uint j = 0u; j < 6u; j++) pk |= (ulong) desc.dl_mlt[j] << (8u * j);
+    const float dm = e8_mlt((uint) ((pk >> (3u * blk)) & 7u));
     const float dl_w =
-        float(*(const h16 *) &desc.dl_sc[0]) * e8_root_elem(desc.dl_idx[0][blk], sub)
+        float(*(const h16 *) &desc.dl_sc[0]) * dm * e8_root_elem(desc.dl_idx[0][blk], sub)
       + float(*(const h16 *) &desc.dl_sc[1]) * e8_root_elem(desc.dl_idx[1][blk], sub);
     const float kb = e8_wht8_lane(kb_w, lane);
     const float dl = e8_wht8_lane(dl_w, lane);
@@ -341,7 +355,7 @@ extern "C" __global__ void k_summarize_e8_pages(
     if (pid == 0xFFFFFFFFu) return;
     const uint key = (direct_pids || a.key_by_pid) ? pid : page;
 
-    float sum_lo = 0.0f, sum_hi = 0.0f, sum_sq = 0.0f;
+    float sum_lo = 0.0f, sum_hi = 0.0f;
     if (a.mode == 2u && cnt > 0u) {
         const uchar * hb = kivi_half_cptr((const uchar *) __b3, a.n_pages, pid, a.slot, 0u, g, a.kivi_bits);
         const bool is_4b = kivi_half_is_4b(0u, a.kivi_bits);
@@ -360,20 +374,17 @@ extern "C" __global__ void k_summarize_e8_pages(
             }
             const float kv = z + float(q) * step;
             if (t < 16u) sum_lo += kv; else sum_hi += kv;
-            sum_sq += kv * kv;
         }
     } else {
         for (uint t = 0u; t < cnt; t++) {
             const float kv = e8_load_kv_elem(__b3, a.n_pages, pid, a.slot, 0u, g, t, tid, sg, lane, a.mode, a.kivi_bits);
             if (t < 16u) sum_lo += kv; else sum_hi += kv;
-            sum_sq += kv * kv;
         }
     }
 
     const float inv_c = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
     const float k_bar = (sum_lo + sum_hi) * inv_c;
     const float k_del = (cnt > 16u) ? ((sum_hi - sum_lo) * inv_c) : 0.0f;
-    const float var_d = (cnt > 0u) ? fmaxf(0.0f, sum_sq * inv_c - k_bar * k_bar - k_del * k_del) : 0.0f;
 
     float res_kb = e8_wht8_lane(k_bar, lane);
     float res_dl = e8_wht8_lane(k_del, lane);
@@ -381,18 +392,7 @@ extern "C" __global__ void k_summarize_e8_pages(
     __shared__ float red[4];
     __shared__ uchar idx_kb[3][16], idx_dl[2][16];
     __shared__ h16   sc_kb[3], sc_dl[2];
-    __shared__ h16   rms_sh;
-
-    {
-        const float s = simd_sum(var_d);
-        if (lane == 0u) red[sg] = s;
-        threadgroup_barrier(0);
-        if (tid == 0u) {
-            const float tot = red[0] + red[1] + red[2] + red[3];
-            rms_sh = h16(sqrtf(fmaxf(0.0f, tot) * (1.0f / 128.0f)));
-        }
-        threadgroup_barrier(0);
-    }
+    __shared__ uchar mlt_sh[16];
 
     #pragma unroll
     for (uint s = 0u; s < 3u; s++) {
@@ -412,13 +412,24 @@ extern "C" __global__ void k_summarize_e8_pages(
     for (uint s = 0u; s < 2u; s++) {
         float r; uchar ridx;
         e8_snap8_lane(res_dl, lane, r, ridx);
+        // Per-block least-squares scale `(x_b.r_b)/2` (same value on the 8 lanes of a block).
+        float bd = res_dl * r;
+        #pragma unroll
+        for (int off = 1; off <= 4; off <<= 1) bd += simd_shuffle_xor(bd, off);
         const float d = simd_sum(res_dl * r);
         if (lane == 0u) red[sg] = d;
         if ((tid & 7u) == 0u) idx_dl[s][tid >> 3] = ridx;
         threadgroup_barrier(0);
-        const float alpha = (red[0] + red[1] + red[2] + red[3]) * (1.0f / 32.0f);
+        const float alpha = float(h16((red[0] + red[1] + red[2] + red[3]) * (1.0f / 32.0f)));
+        uint code = 3u;
+        if (s == 0u) {
+            const float ratio = fmaxf((bd * 0.5f) / fmaxf(fabsf(alpha), 1e-20f), 1e-20f);
+            code = (uint) min(max((int) rintf(log2f(ratio)) + 3, 0), 7);
+            if ((tid & 7u) == 0u) mlt_sh[tid >> 3] = (uchar) code;
+        }
         if (tid == 0u) sc_dl[s] = h16(alpha);
-        res_dl -= float(h16(alpha)) * r;
+        const float a_b = (s == 0u) ? alpha * e8_mlt(code) : alpha;
+        res_dl -= a_b * r;
         threadgroup_barrier(0);
     }
 
@@ -432,8 +443,12 @@ extern "C" __global__ void k_summarize_e8_pages(
             dst->kb_sc[2] = *(const ushort *) &sc_kb[2];
             dst->dl_sc[0] = *(const ushort *) &sc_dl[0];
             dst->dl_sc[1] = *(const ushort *) &sc_dl[1];
-            dst->intra_rms = *(const ushort *) &rms_sh;
-            dst->pad[0] = 0u; dst->pad[1] = 0u;
+        } else if (tid == 81u) {
+            ulong pk = 0u;
+            #pragma unroll
+            for (uint b = 0u; b < 16u; b++) pk |= (ulong) mlt_sh[b] << (3u * b);
+            #pragma unroll
+            for (uint j = 0u; j < 6u; j++) dst->dl_mlt[j] = (uchar) (pk >> (8u * j));
         }
     }
 }
@@ -506,6 +521,9 @@ extern "C" __global__ void k_score_pages_e8(
         const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
         const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
         const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
+        ulong dpk = 0u;
+        #pragma unroll
+        for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
         #pragma unroll
         for (int h = 0; h < 3; h++) {
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
@@ -514,7 +532,7 @@ extern "C" __global__ void k_score_pages_e8(
                 s0 += float(lut[h][b][d.kb_idx[0][b]]);
                 s1 += float(lut[h][b][d.kb_idx[1][b]]);
                 s2 += float(lut[h][b][d.kb_idx[2][b]]);
-                t0 += float(lut[h][b][d.dl_idx[0][b]]);
+                t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lut[h][b][d.dl_idx[0][b]]);
                 t1 += float(lut[h][b][d.dl_idx[1][b]]);
             }
             const float kb_dot = ks0 * s0 + ks1 * s1 + ks2 * s2;
@@ -583,8 +601,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ uint  pass_i[3][E8_SCORE_TILE];   //  3,072 B
     __shared__ float top_v[3][E8_K_HEAD_CAP];    //  2,304 B
     __shared__ uint  top_i[3][E8_K_HEAD_CAP];    //  2,304 B
-    __shared__ uint  pass_cnt[3];
     __shared__ float sum_sc[3], sum_sc2[3];
+    __shared__ float sc_part[8][3], sc2_part[8][3];   // per-warp partials (8 warps), combined in a fixed order
     __shared__ uint  act_out[E8_K_HEAD_CAP * 3]; //  2,304 B
     __shared__ uint  pf_out[E8_PF_G_STRIDE];     //    256 B
     __shared__ uint  probe_b[SUBQ_MAX_PROBE_U];  //    192 B
@@ -633,14 +651,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             top_i[h][tid] = 0xFFFFFFFFu;
         }
     }
-    if (tid < 3u) {
-        sum_sc[tid] = 0.0f;
-        sum_sc2[tid] = 0.0f;
+    if (tid < 8u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) { sc_part[tid][h] = 0.0f; sc2_part[tid][h] = 0.0f; }
     }
     threadgroup_barrier(0);
 
     // 3. Score candidate pages (2-Hop GPU SubQ2 Gaussian Splats when active, else flat 256-page tiles).
-    SubQStreamDesc sd = {0ull, 0ull, 0ull, 0u, 0u};
+    SubQStreamDesc sd = {0ull, 0ull, 0ull, 0ull, 0u, 0u, 0u, 0u};
     if (a.subq_ptr != 0ull) {
         sd = ((const SubQStreamDesc *) a.subq_ptr)[r];
     }
@@ -648,9 +666,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         && (sd.off_ptr != 0ull) && (sd.post_ptr != 0ull) && (a.subq_probe > 0u);
 
     auto score_tile = [&](uint tlen, bool accum_ballot, bool dedup_heap) {
-        if (tid < 3u) pass_cnt[tid] = 0u;
-        threadgroup_barrier(0);
-
         float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
         if (tid < tlen) {
             const uint key = keys_tile[tid];
@@ -661,6 +676,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
             const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
             const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
+            ulong dpk = 0u;
+            #pragma unroll
+            for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
             #pragma unroll
             for (int h = 0; h < 3; h++) {
                 float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
@@ -669,17 +687,17 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                     s0 += float(lut[h][b][d.kb_idx[0][b]]);
                     s1 += float(lut[h][b][d.kb_idx[1][b]]);
                     s2 += float(lut[h][b][d.kb_idx[2][b]]);
-                    t0 += float(lut[h][b][d.dl_idx[0][b]]);
+                    t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lut[h][b][d.dl_idx[0][b]]);
                     t1 += float(lut[h][b][d.dl_idx[1][b]]);
                 }
                 const float sc = ks0 * s0 + ks1 * s1 + ks2 * s2 + fabsf(ds0 * t0 + ds1 * t1);
                 my_sc[h] = sc;
                 const float thresh = top_v[h][k_head - 1u];
-                if (sc > thresh || (sc == thresh && ci < top_i[h][k_head - 1u])) {
-                    const uint p = atomicAdd(&pass_cnt[h], 1u);
-                    pass_v[h][p] = sc;
-                    pass_i[h][p] = ci;
-                }
+                // Fixed per-thread slot (no atomic compaction): the merge order must not depend on
+                // lane scheduling, or two identical prefills can select different page sets.
+                const bool pass = (sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u]);
+                pass_v[h][tid] = sc;
+                pass_i[h][tid] = pass ? ci : 0xFFFFFFFFu;
             }
         }
         if (accum_ballot) {
@@ -689,8 +707,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const float ws = simd_sum(x);
                 const float ws2 = simd_sum(x * x);
                 if (lane == 0u) {
-                    atomicAdd(&sum_sc[h], ws);
-                    atomicAdd(&sum_sc2[h], ws2);
+                    sc_part[sg][h] += ws;
+                    sc2_part[sg][h] += ws2;
                 }
             }
         }
@@ -698,10 +716,11 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
 
         if (tid < 3u) {
             const int h = (int) tid;
-            const uint pc = pass_cnt[h];
+            const uint pc = tlen;
             for (uint j = 0u; j < pc; j++) {
                 const float v = pass_v[h][j];
                 const uint ci = pass_i[h][j];
+                if (ci == 0xFFFFFFFFu) continue;
                 const float last_v = top_v[h][k_head - 1u];
                 const uint last_i = top_i[h][k_head - 1u];
                 if (!(v > last_v || (v == last_v && ci < last_i))) continue;
@@ -790,12 +809,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const float dh = simd_sum(dot_h[h]);
                 const float vh = fmaxf(0.0f, simd_sum(var_h[h]));
                 const float sd_h = sqrtf(vh);
-                // Calibrate Ballot mean to half-page max `kb + |dl|` (`E[max(Z1,Z2)] = 1/sqrt(pi) * sigma`).
-                const float dh_cal = dh + 0.5641896f * sd_h;
+                // Calibrate Ballot moments for half-page max `kb + |dl|` without over-inflating
+                // cluster-level mean/variance (keeps tight k=16 Z-scores aligned with flat scan).
+                const float dh_cal = dh + 0.25f * sd_h;
                 if (lane == 0u) {
                     pass_v[h][b] = dh + 2.0f * sd_h;
-                    atomicAdd(&sum_sc[h], dh_cal * cnt_f);
-                    atomicAdd(&sum_sc2[h], (dh_cal * dh_cal + 0.6816901f * vh) * cnt_f);
+                    sc_part[sg][h] += dh_cal * cnt_f;
+                    sc2_part[sg][h] += (dh_cal * dh_cal + vh) * cnt_f;
                 }
             }
         }
@@ -844,6 +864,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 score_tile(tlen, false, true);
             }
         }
+        // Hop 2a2: exact-score the per-stream outlier skeleton (pages the bucket means dilute).
+        if (sd.skel_ptr != 0ull && sd.skel_m > 0u) {
+            const uint * SKEL = (const uint *) sd.skel_ptr + head_id * (ulong) sd.skel_m;
+            const uint m = min(sd.skel_n, nc);
+            for (uint pos = 0u; pos < m; pos += E8_SCORE_TILE) {
+                const uint tlen = min((uint) E8_SCORE_TILE, m - pos);
+                if (tid < tlen) {
+                    const uint ci = SKEL[pos + tid];
+                    const uint safe = (ci < nc) ? ci : 0u;
+                    ci_tile[tid] = safe;
+                    keys_tile[tid] = KEYS[safe];
+                }
+                score_tile(tlen, false, true);
+            }
+        }
         // Hop 2b: Score any fresh unindexed decode tail `[sd.idx_nc .. nc)` flat (zero rebuild during decode!).
         for (uint base = sd.idx_nc; base < nc; base += E8_SCORE_TILE) {
             const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
@@ -854,6 +889,18 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             score_tile(tlen, false, true);
         }
     }
+
+    // 3b. Deterministic moments: per-warp partials reduced in a fixed (butterfly) order. Float
+    // `atomicAdd` here would make the Ballot z-scores (and with them page selection) differ run to
+    // run; during prefill that bakes different K/V into the pages.
+    threadgroup_barrier(0);
+    if (tid < 3u) {
+        sum_sc[tid] = ((sc_part[0][tid] + sc_part[1][tid]) + (sc_part[2][tid] + sc_part[3][tid]))
+                    + ((sc_part[4][tid] + sc_part[5][tid]) + (sc_part[6][tid] + sc_part[7][tid]));
+        sum_sc2[tid] = ((sc2_part[0][tid] + sc2_part[1][tid]) + (sc2_part[2][tid] + sc2_part[3][tid]))
+                     + ((sc2_part[4][tid] + sc2_part[5][tid]) + (sc2_part[6][tid] + sc2_part[7][tid]));
+    }
+    threadgroup_barrier(0);
 
     // 4. Thread 0 performs Cross-Layer Ballot Carry + Page-Boundary Continuation Carry (p+1)
     //    + Round-Robin interleave + sort + T_cut + Ballot publish.
@@ -886,9 +933,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             ? fmaxf(E8_BALLOT_ZMIN, sqrtf(2.0f * logf(float(nc))) + 0.75f)
             : E8_BALLOT_ZMIN;
 
-        if (a.ballot_ptr != 0ull && a.slot > 0u && rq.seq < a.max_streams && cap_act >= 4u) {
+        // Seats are keyed by `(list_slot, slot, g)`: one request/sub-block owns its own seat set, so
+        // blocks of the same launch never overwrite each other (prefill's `n_reqs` sub-blocks share
+        // `seq` and `slot`, not `list_slot`). Slots that have not executed this generation hold an
+        // older `gen` and are ignored, so the read order is a defined cross-layer order.
+        if (a.ballot_ptr != 0ull && a.slot > 0u && rq.list_slot < a.ballot_slots && cap_act >= 4u) {
             const E8BallotSlot * seq_ballots = ((const E8BallotSlot *) a.ballot_ptr)
-                + (ulong) rq.seq * (ulong) a.n_slots * NKV;
+                + (ulong) rq.list_slot * (ulong) a.n_slots * NKV;
             uint carry_pg[E8_BALLOT_CARRY];
             float carry_z[E8_BALLOT_CARRY];
             #pragma unroll
@@ -930,7 +981,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             }
         }
 
-        if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.seq < a.max_streams) || cap_act >= 8u)) {
+        if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.list_slot < a.ballot_slots) || cap_act >= 8u)) {
             float best_z = -1.0f;
             uint best_ci = 0xFFFFFFFFu;
             const float inv_nc = 1.0f / (use_subq ? fmaxf(glob_tot_cnt, 1.0f) : float(nc));
@@ -945,16 +996,17 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 }
             }
             const bool hi_z = (best_z >= z_min && best_ci < nc);
-            const uint best_lp = hi_z ? (mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci]) : 0xFFFFFFFFu;
-            if (a.ballot_ptr != 0ull && rq.seq < a.max_streams) {
+            const bool cont_z = (best_z >= (z_min - 0.5f) && best_ci < nc);
+            const uint best_lp = cont_z ? (mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci]) : 0xFFFFFFFFu;
+            if (a.ballot_ptr != 0ull && rq.list_slot < a.ballot_slots) {
                 E8BallotSlot * bs = ((E8BallotSlot *) a.ballot_ptr)
-                    + ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                    + ((ulong) rq.list_slot * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
                 bs->gen = a.ballot_gen;
-                bs->page = best_lp;
+                bs->page = hi_z ? best_lp : 0xFFFFFFFFu;
                 bs->z = hi_z ? best_z : 0.0f;
             }
             // Same-layer high-Z continuation carry (also covers slot 0 / ballot-disabled runs).
-            if (hi_z && cap_act >= 8u && best_ci + 1u < nc) {
+            if (cont_z && cap_act >= 8u && best_ci + 1u < nc) {
                 const uint next_lp = mapped_id ? (n_sinks + best_ci + 1u) : MAPPED[n_sinks + best_ci + 1u];
                 if (next_lp == best_lp + 1u) {
                     push_act_unique(next_lp);
@@ -1383,8 +1435,12 @@ extern "C" __global__ void k_proto_eval_b(
     const ulong M_bg = proto_only
         ? M_tot
         : ((rq.n_cand > rq.top_k) ? ((ulong) (rq.n_cand - rq.top_k) * (ulong) KV_PAGE) : 0ull);
+    // The fold's mass is the unselected candidate mass, but the prototype state only covers pages
+    // that `summarize_full_pages`/`sync_stein_stream` have accumulated so far. During prefill that
+    // state lags the chunk (it is extended per chunk), so never extrapolate beyond the mass it
+    // actually represents: `M_bg > M_tot` would inflate old context to cover the chunk's own pages.
     const double eff_ratio = (M_tot > 0ull && M_bg > 0ull)
-        ? (fmin((double) M_bg, PROTO_MASS_CAP) / (double) M_tot)
+        ? (fmin(fmin((double) M_bg, (double) M_tot), (double) PROTO_MASS_CAP) / (double) M_tot)
         : 0.0;
     const bool has_mod = (a.mod_ptr != 0ull) && (a.mod_n_atoms > 0u);
 
@@ -1799,6 +1855,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     __shared__ uint cnt_sh[SUBQ_K];        // 1,024 B
     __shared__ uint off_sh[SUBQ_K + 1u];   // 1,028 B
     __shared__ uint cur_sh[SUBQ_K];        // 1,024 B
+    __shared__ uint  sk_ci[SUBQ_SKEL_M];   //   256 B
+    __shared__ float sk_v[SUBQ_SKEL_M];    //   256 B
 
     cnt_sh[tid] = 0u;
     threadgroup_barrier(0);
@@ -1851,7 +1909,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
             VAR_K[b * HD + d] = h16(0.0f);
             continue;
         }
-        float sx = 0.0f, sx2 = 0.0f;
+        // Fixed-point moments: `POST` is built by an atomic scatter, so its order is not stable
+        // across launches. A float sum here would make the splats (and the page selection that reads
+        // them) differ run to run. `i64` addition is associative, so the bucket is a pure function of
+        // its posting set. Scale 2^12 leaves |q| <= 2^19 and q^2 * nc <= 2^50 for a 4K-page list.
+        long long isx = 0, isx2 = 0;
         uint nv = 0u;
         for (uint p = p0; p < p1; p++) {
             const uint ci = POST[p];
@@ -1861,14 +1923,62 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
             const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
             float klo, khi;
             e8_decode_half_lane(desc, d, lane, klo, khi);
-            if (blo == b) { sx += klo; sx2 += klo * klo; nv++; }
-            if (bhi == b) { sx += khi; sx2 += khi * khi; nv++; }
+            if (blo == b) { const long long q = (long long) llroundf(klo * 4096.0f); isx += q; isx2 += q * q; nv++; }
+            if (bhi == b) { const long long q = (long long) llroundf(khi * 4096.0f); isx += q; isx2 += q * q; nv++; }
         }
-        const float inv = (nv > 0u) ? (1.0f / float(nv)) : 0.0f;
-        const float mk = sx * inv;
-        const float vk = fmaxf(0.0f, sx2 * inv - mk * mk);
-        MU_K[b * HD + d] = h16(mk);
-        VAR_K[b * HD + d] = h16(vk);
+        const double inv = (nv > 0u) ? (1.0 / (double) nv) : 0.0;
+        const double mk = (double) isx * inv / 4096.0;
+        const double vk = fmax(0.0, (double) isx2 * inv / (4096.0 * 4096.0) - mk * mk);
+        MU_K[b * HD + d] = h16((float) mk);
+        VAR_K[b * HD + d] = h16((float) vk);
+    }
+
+    // Pass D: page-level outlier skeleton. The bucket mean dilutes a coherent needle by the
+    // bucket population; keep the top-M pages by centered half-norm and exact-score them in Hop-2.
+    // `norm_ptr` aliases `assign_ptr` (same byte size) after Pass C has finished reading ASSIGN.
+    threadgroup_barrier(0);
+    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
+    float * NORM = (float *) a.norm_ptr + head_id * (ulong) a.norm_stride;
+    const uint warp = tid >> 5u;
+    const uint wlane = tid & 31u;
+    for (uint ci = warp; ci < a.nc; ci += 8u) {
+        const uint key = KEYS[ci];
+        const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        float sl = 0.0f, sh = 0.0f;
+        #pragma unroll
+        for (uint k = 0u; k < 4u; k++) {
+            const uint dd = wlane + k * 32u;
+            float klo, khi;
+            e8_decode_half_lane(desc, dd, wlane, klo, khi);
+            const float mu = float(CB[SUBQ_K * HD + dd]);
+            const float cl = klo - mu, ch = khi - mu;
+            sl += cl * cl;
+            sh += ch * ch;
+        }
+        sl = simd_sum(sl);
+        sh = simd_sum(sh);
+        if (wlane == 0u) NORM[ci] = fmaxf(sl, sh);
+    }
+    threadgroup_barrier(0);
+    if (tid == 0u) {
+        const uint M = min(a.skel_m, a.nc);
+        uint n = 0u;
+        for (uint ci = 0u; ci < a.nc; ci++) {
+            const float v = NORM[ci];
+            if (n < M || v > sk_v[n - 1u] || (v == sk_v[n - 1u] && ci < sk_ci[n - 1u])) {
+                uint pos = (n < M) ? n : (M - 1u);
+                while (pos > 0u && (v > sk_v[pos - 1u] || (v == sk_v[pos - 1u] && ci < sk_ci[pos - 1u]))) {
+                    sk_v[pos] = sk_v[pos - 1u];
+                    sk_ci[pos] = sk_ci[pos - 1u];
+                    pos--;
+                }
+                sk_v[pos] = v;
+                sk_ci[pos] = ci;
+                if (n < M) n++;
+            }
+        }
+        uint * SKEL = (uint *) a.skel_ptr + head_id * (ulong) a.skel_m;
+        for (uint i = 0u; i < a.skel_m; i++) SKEL[i] = (i < n) ? sk_ci[i] : 0u;
     }
 }
 

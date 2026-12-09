@@ -79,8 +79,7 @@ the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantiz
         uint8_t  dl_idx[2][16];  // 32 B: 2 stages of 16 E8 root indices (0..239) for H8(k_delta)
         uint16_t kb_sc[3];       //  6 B: fp16 optimal stage scales for k_bar
         uint16_t dl_sc[2];       //  4 B: fp16 optimal stage scales for k_delta
-        uint16_t intra_rms;      //  2 B: fp16 residual intra-page RMS (optional tie-breaker/bound)
-        uint16_t pad[2];         //  4 B: align to 96 B (16-byte aligned)
+        uint8_t  dl_mlt[6];      //  6 B: 16 x 3-bit log2 per-block multipliers for k_delta stage 0
     };                           // 96 B/hd-pg (768 B/slot-pg; 6 KiB/page across all 8 full slots)
     ```
 - **Scoring (Zero-Multiply LDS LUT Decode):** Once per query head `h` in KV group `g`, apply `H_8`
@@ -91,6 +90,9 @@ the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantiz
   score(q_h, page) = ∑_{s=0..2} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
                    + | ∑_{s=0..1} dl_sc[s] · (∑_{b=0..15} LUT[h][b][dl_idx[s][b]]) |
   ```
+- **Provenance:** a `.ikv` stores the GPU summarizer's own `PageE8Desc` records (`DESC[pid]` read
+  back after the pack prefill), never a host re-encoding; mounting copies them into `SparseState`
+  and skips GPU summarization losslessly. The host has no second implementation to drift from.
 - **Format universality:** `PageE8Desc` is computed directly in original key space across all formats
   (`fp16`, `kv8`, `kivi64`, and `kivi72`). Every physical page `phys_pg` owns its immutable `PageE8Desc`; prefix sharing,
   COW, `.ikv` mounts, `--kv-host`, `--kv-disk`, SCR, and manual forgetting require zero descriptor
@@ -113,11 +115,27 @@ the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantiz
    contexts in a single pass.
 4. **Cross-Layer Ballot Carry:** Earlier full-attention slots (starting with `L05/P0`, which sees
    post-5-SWA contextualized keys) emit their top `B_carry` (`2..4`) highest-z-score page IDs per
-   sequence into a tiny scratchpad; downstream slots in the loop (`L11/P0..P2`, `L17/P0..P2`,
+   request into a tiny scratchpad; downstream slots in the loop (`L11/P0..P2`, `L17/P0..P2`,
    `L23/P0`) inject those carried page IDs into their candidate/guaranteed set so multi-layer
-   retrieval scales with `max_layer` SNR instead of `min_layer` SNR.
+   retrieval scales with `max_layer` SNR instead of `min_layer` SNR. Seats are keyed by
+   `(list_slot, slot, g)` and gated by a per-chunk/step generation, so a batched launch's requests
+   (and a prefill's sub-blocks, which share `seq` and `slot`) never overwrite each other and a reader
+   only sees slots that have already executed in its generation. A carried page spends one of the
+   `top_k` slots, so the carry's value is a recall/precision trade against `k`: it is a recall aid,
+   not a diffuse-quality one. `INK_SPARSE_BALLOT_PREFILL=0` disables it inside prefill only, for A/B.
 5. **16-Token Sparse Prefill Sub-Blocks:** Sparse prefill scores at 16-token sub-block granularity
    (rather than 1 token per 64), matching half-page temporal resolution.
+6. **Prefill selection is position-based and reproducible:** each full-attention sub-block scores the
+   pages older than *its own* last token (`(pos / 32 + 1) - recent`, clamped to the sink pages), never
+   the enclosing chunk's start. The chunk's newly complete pages are summarized per slot into `DESC`
+   after K/V prep and before that layer's selection. Every input to selection is a pure
+   function of the token prefix, and the selector's score reduction and CSR moments are deterministic
+   (fixed per-warp partials; `i64` fixed-point bucket sums, not an atomic-order float sum). The stored
+   K/V is therefore a pure function of the token prefix: two identical prefills (and an `.ikv` packed
+   from one vs a fresh prefill, including after a stream reset) write byte-identical pages. Chunking
+   the same prompt differently only changes fp reduction order, not the read set. This is what makes
+   an `.ikv` mount lossless: nothing in the cartridge depends on how the pack happened to chunk the
+   document.
 
 ---
 
@@ -136,9 +154,21 @@ logit_c = min(q · μ_{k,c}, T_cut) + log(n_c * eff_ratio) - sink[h]
 Z_param = ∑_c exp(logit_c),     v_bg = (∑_c exp(logit_c) · μ_{v,c}) / Z_param
 l_bg    = log Z_param
 ```
-and folds `(l_bg, v_bg)` into every attention kernel via the exact same `SteinTok` hook (exact
-online-softmax identity: zero changes needed to decode, batched decode, sparse prefill, or verify
-attention kernels).
+and folds `(l_bg, v_bg)` into every attention kernel via the same `SteinTok` hook (exact
+online-softmax identity; decode, batched/packed decode, verify, and sparse prefill tiles all fold it).
+In sparse prefill the evaluator runs once per sub-block and the fold's mass is
+`(candidates - selected) * 32` clamped to the prototype state's own `M_tot`: the accumulator is
+advanced at chunk boundaries, so the fold never invents mass for pages it has not seen. The state
+reset is eager (`Engine::reset_stream`), because prefill chunk 1 has no `summarize` call and would
+otherwise fold the previous sequence's prototypes. Two consequences of that per-sub-block cadence
+are intrinsic, not tunable: one `(l_bg, v_bg)` is shared by all rows of a sub-block even though
+their exact far log-partitions differ, and the state it reads lags the chunk's own pages by one
+chunk. The interior rows therefore inherit the scoring row's far query: for them the fold is a
+row-dependent perturbation (a wrong-direction vector added with the scoring row's weight), not a
+correction, which is why a finer cadence — not a different mass — is what the per-row analysis
+shows to be needed. The fold is still the only carrier of the unselected far mass — omitting it truncates the
+softmax denominator — so `INK_SPARSE_PREFILL_FOLD=0` exists for A/B measurement only. The structural
+fixes are per-row cadence (matching decode's one evaluation per query) and a finer `PROTO_K`.
 
 Key properties:
 - **Convex-hull numerical stability:** No `128×128` cross-covariance matrix, no `var_k = E[k²] - E[k]²`

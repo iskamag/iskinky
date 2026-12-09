@@ -73,11 +73,28 @@ __device__ __forceinline__ v2h at_pair(const int4 u, int i) { return *(const v2h
 // the bare ds_bpermute; the _sync form adds an exec-mask test and a slow path per shuffle.
 __device__ __forceinline__ float at_shfl_xor(float v, int lane_mask) { return __shfl_xor(v, lane_mask, 32); }
 
+// Synthetic Truncated-Stein U-Net bottleneck token per (list_slot, g): 1,552 B (16-byte aligned).
+// Defined here (not in src/hip_paged.hip, which is compiled later) because the prefill tile below
+// folds it exactly like the decode kernels do.
+struct SteinTok {
+    float l_bg[3];      // log Z_bg - sink[h] (-INFINITY when disabled / M_bg == 0)
+    float pad;
+    float v_bg[3][HD];  // mu_v + shrink[h] * (Sigma_vk @ q_h)
+};
+static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
+
+// Resolve the `(list_slot, g)` SteinTok of a listed tile (`raw_sel_off` still carries bit 31).
+__device__ __forceinline__ const SteinTok * at_stein_tok(uint raw_sel_off, ulong base, uint stride, uint g) {
+    if (base == 0ull || stride == 0u || (raw_sel_off & 0x80000000u) == 0u) return nullptr;
+    const uint lslot = (raw_sel_off & 0x7FFFFFFFu) / stride;
+    return ((const SteinTok *) base) + (ulong) lslot * NKV + g;
+}
+
 // Paged row lookup, defined in src/hip_paged.hip (included after this file). `wrap` is 0 for a
 // full-attention table. A listed read adds the page set: `sel[sel_off ..]` is an ascending list of
 // mapped logical pages and `nkeys` its key count (a multiple of KV_PAGE); `sel == nullptr` means the
 // contiguous range.
-struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; const void * hot_desc = nullptr; };
+struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; const void * hot_desc = nullptr; const SteinTok * stein = nullptr; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which);
 
 // ---- row sources ------------------------------------------------------------------------------------------
@@ -403,6 +420,27 @@ __device__ __forceinline__ void k_attn_b_tile_t(const uchar * PB, float * A, kv_
             }
         }
         threadgroup_barrier(0);
+    }
+    // Fold the ProtoMem background token (unselected far mass). `l_bg` already includes `-sink` at
+    // the sub-block's scoring query, and `T_cut` from the selector bounds it below the weakest
+    // selected page. Exact online-softmax identity, identical to `stein_fold_token` on the decode
+    // paths; without it a sparse prefill stores KV with the denominator missing the far bulk.
+    if constexpr (LISTED) {
+        if (pb->stein != nullptr) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float lb = pb->stein->l_bg[h];
+                if (lb > -1e20f) {
+                    const float M2 = fmaxf(m[h], lb);
+                    const float w_old = (m[h] == -INFINITY) ? 0.0f : expf(m[h] - M2);
+                    const float w_bg = expf(lb - M2);
+                    l[h] = l[h] * w_old + w_bg;
+                    #pragma unroll
+                    for (int d = 0; d < 8; d++) o[h][d] = o[h][d] * w_old + w_bg * pb->stein->v_bg[h][kp * 8 + d];
+                    m[h] = M2;
+                }
+            }
+        }
     }
     Rows<RS>::template finish<QT, TH>(S, A, a, g, t0, nq, pb, tid, o, m, l);
 }

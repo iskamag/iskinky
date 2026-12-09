@@ -486,17 +486,35 @@ impl<'a> PagedBatchEngine<'a> {
     pub fn mount_ikv_cartridge(&mut self, cart: IkvCartridge) -> Result<(), String> {
         self.eng.assert_nope("mount_ikv_cartridge");
         cart.validate_for_engine(self.eng)?;
-        self.ikv_sam.add_document(&cart.tokens);
+        let content_len = (cart.header.n_content_tokens as usize).min(cart.tokens.len());
+        let squad_cold_tokens = if cart.header.has_squads() {
+            cart.header.n_cold_pages as usize * KV_BLK
+        } else {
+            0
+        };
+        self.ikv_sam.add_document(&cart.tokens[..content_len]);
         let seam = cart.seam.map(|s| HostSeam {
             swa_pages: s.swa_pages,
             cs_seam: s.cs_seam,
             first_logits: None,
             pos0_valid: cart.header.bos_stripped == 0,
         });
-        if !self.chunk_cache.insert_host_chunk_with_seam(cart.tokens, cart.pages, seam, cart.header.label, true) {
+        if !self.chunk_cache.insert_host_chunk_full(
+            cart.tokens,
+            content_len,
+            squad_cold_tokens,
+            cart.pages,
+            cart.descs,
+            seam,
+            cart.header.label,
+            true,
+        ) {
             return Err("invalid or unaligned .ikv cartridge".into());
         }
         self.chunk_reuse = true;
+        // `.ikv` v5 cartridges are directly copyable: auto-enable 32-token page alignment & baked
+        // tail padding so every mounted cartridge copies raw pages straight into VRAM (0 KIVI reloc).
+        self.stitch_pad = true;
         Ok(())
     }
 
@@ -507,7 +525,7 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.assert_nope("mount_ikv_slice");
         let cart = crate::ikv::load_ikv(path).map_err(|e| format!("load {}: {e}", path.display()))?;
         cart.validate_for_engine(self.eng)?;
-        let (toks, pages, seam) = cart.slice_tokens_aligned_with_seam(start_tok, end_tok)
+        let (toks, pages, descs, seam) = cart.slice_tokens_aligned_full(start_tok, end_tok)
             .ok_or_else(|| format!("empty aligned slice [{start_tok}..{end_tok}) in {}", path.display()))?;
         let n = toks.len();
         self.ikv_sam.add_document(&toks);
@@ -518,11 +536,17 @@ impl<'a> PagedBatchEngine<'a> {
             first_logits: None,
             pos0_valid: pos0_ok,
         });
+        let squad_cold_tokens = if start_tok == 0 && cart.header.has_squads() {
+            (cart.header.n_cold_pages as usize * KV_BLK).min(n)
+        } else {
+            0
+        };
         let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
-        if !self.chunk_cache.insert_host_chunk_with_seam(toks, pages, host_seam, label, true) {
+        if !self.chunk_cache.insert_host_chunk_full(toks, n, squad_cold_tokens, pages, descs, host_seam, label, true) {
             return Err(format!("failed to insert .ikv slice [{start_tok}..{end_tok})"));
         }
         self.chunk_reuse = true;
+        self.stitch_pad = true;
         Ok(n)
     }
 
@@ -614,35 +638,83 @@ impl<'a> PagedBatchEngine<'a> {
             && embd_overrides.is_empty()
             && !req.prompt.is_empty()
         {
-            let spans = self.chunk_cache.match_nope_spans(
+            const BPE_EDGE_SLACK: usize = 2;
+            let spans = self.chunk_cache.match_nope_spans_ex(
                 &req.prompt,
                 0,
                 self.chunk_swa_replay,
                 self.span_inject,
+                BPE_EDGE_SLACK,
             );
-            if spans.iter().any(|sp| sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0 && sp.dst_off % KV_BLK != 0) {
+            // For pinned `.ikv` v5 cartridges matched up to 0..=2 BPE-merged boundary tokens (e.g.
+            // `\n` + `\n` -> `\n\n` at file delimiters), complete the exact cartridge token range
+            // `[0..e.tokens.len()]` at a 32-token page boundary so attach does raw `memcpy`!
+            let ikv_complete = |sp: &StitchedSpan| -> Option<(usize, usize)> {
+                let e = self.chunk_cache.get(sp.src_id)?;
+                if !e.pinned {
+                    return None;
+                }
+                let sp_end = sp.src_off + sp.len;
+                if sp.src_off <= BPE_EDGE_SLACK
+                    && sp_end + BPE_EDGE_SLACK >= e.content_len
+                    && sp_end <= e.tokens.len()
+                {
+                    let head_fix = sp.src_off;
+                    let tail_fix = e.tokens.len() - sp_end;
+                    return Some((head_fix, tail_fix));
+                }
+                None
+            };
+            let needs_stitch_pad = spans.iter().any(|sp| {
+                if let Some((hf, tf)) = ikv_complete(sp) {
+                    hf > 0 || tf > 0 || sp.dst_off % KV_BLK != 0
+                } else {
+                    sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0 && sp.dst_off % KV_BLK != 0
+                }
+            });
+            if needs_stitch_pad {
                 let pad_tok = self.eng.pad_token();
                 let orig = &req.prompt;
                 let max_allow = self.eng.max_ctx.saturating_sub(req.max_new);
-                let mut padded = Vec::with_capacity(orig.len() + spans.len() * KV_BLK);
+                let mut padded = Vec::with_capacity(orig.len() + spans.len() * (2 * KV_BLK));
                 let mut cursor = 0usize;
                 for sp in &spans {
                     if sp.dst_off > cursor {
                         padded.extend_from_slice(&orig[cursor..sp.dst_off]);
                     }
-                    if sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0 {
+                    let comp = ikv_complete(sp);
+                    let (head_fix, tail_fix) = comp.unwrap_or((0, 0));
+                    let want_align = comp.is_some() || (sp.src_off % KV_BLK == 0 && sp.len % KV_BLK == 0);
+                    if want_align {
                         let rem = padded.len() % KV_BLK;
                         if rem != 0 {
                             let need_pad = KV_BLK - rem;
                             let tail_left = orig.len().saturating_sub(sp.dst_off);
-                            if padded.len() + need_pad + tail_left <= max_allow {
+                            if padded.len() + need_pad + head_fix + tail_fix + tail_left <= max_allow {
                                 padded.extend(std::iter::repeat_n(pad_tok, need_pad));
                                 padded_tokens += need_pad;
                             }
                         }
                     }
+                    if head_fix > 0 {
+                        let tail_left = orig.len().saturating_sub(sp.dst_off);
+                        if padded.len() + head_fix + tail_fix + tail_left <= max_allow {
+                            let e = self.chunk_cache.get(sp.src_id).unwrap();
+                            padded.extend_from_slice(&e.tokens[..head_fix]);
+                            padded_tokens += head_fix;
+                        }
+                    }
                     let end = sp.dst_off + sp.len;
                     padded.extend_from_slice(&orig[sp.dst_off..end]);
+                    if tail_fix > 0 {
+                        let tail_left = orig.len().saturating_sub(end);
+                        if padded.len() + tail_fix + tail_left <= max_allow {
+                            let e = self.chunk_cache.get(sp.src_id).unwrap();
+                            let sp_end = sp.src_off + sp.len;
+                            padded.extend_from_slice(&e.tokens[sp_end..]);
+                            padded_tokens += tail_fix;
+                        }
+                    }
                     cursor = end;
                 }
                 if cursor < orig.len() {
@@ -650,6 +722,7 @@ impl<'a> PagedBatchEngine<'a> {
                 }
                 if padded_tokens > 0 {
                     req.prompt = padded;
+                    self.stats.padded_tokens += padded_tokens;
                 }
             }
         }
@@ -2350,7 +2423,7 @@ impl<'a> PagedBatchEngine<'a> {
         // Pre-resolve every span BEFORE mutating any GPU/cache state so IDs stay consistent.
         enum ResolvedSrc {
             GpuPids(Vec<u32>),
-            HostPages(Vec<Vec<u8>>),
+            HostPages(Vec<Vec<u8>>, Option<Vec<Vec<u8>>>),
         }
         enum ResolvedTailSeam {
             Gpu { swa_lp0: usize, swa_pids: Vec<u32>, cs_seam: Vec<u8> },
@@ -2404,7 +2477,7 @@ impl<'a> PagedBatchEngine<'a> {
                     };
                     (ResolvedSrc::GpuPids(pids), ts)
                 }
-                CacheTier::Host { full_pages, seam, .. } => {
+                CacheTier::Host { full_pages, e8_descs, seam, .. } => {
                     let ts = if sp.use_tail_seam {
                         seam.as_ref().and_then(|s| {
                             let swa_lp0 = s.swa_pages_lp0_check_host()?;
@@ -2414,7 +2487,8 @@ impl<'a> PagedBatchEngine<'a> {
                     } else {
                         None
                     };
-                    (ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec()), ts)
+                    let ds = e8_descs.as_ref().map(|d| d[src_p0..src_p1].to_vec());
+                    (ResolvedSrc::HostPages(full_pages[src_p0..src_p1].to_vec(), ds), ts)
                 }
                 CacheTier::Disk { path, .. } => {
                     let cart = crate::ikv::load_ikv(path).expect("stitched disk span read failed");
@@ -2431,7 +2505,8 @@ impl<'a> PagedBatchEngine<'a> {
                     } else {
                         None
                     };
-                    (ResolvedSrc::HostPages(cart.pages[src_p0..src_p1].to_vec()), ts)
+                    let ds = cart.descs.map(|d| d[src_p0..src_p1].to_vec());
+                    (ResolvedSrc::HostPages(cart.pages[src_p0..src_p1].to_vec(), ds), ts)
                 }
             };
             resolved.push(ResolvedSpan {
@@ -2566,7 +2641,7 @@ impl<'a> PagedBatchEngine<'a> {
                             p.share_page(slot, 1, dst_p0 + k, pid);
                         }
                     }
-                    ResolvedSrc::HostPages(host_pages) => {
+                    ResolvedSrc::HostPages(host_pages, host_descs) => {
                         let new_pids: Vec<u32> = {
                             let mut pg = self.eng.paged.borrow_mut();
                             let p = pg.as_mut().unwrap();
@@ -2584,6 +2659,9 @@ impl<'a> PagedBatchEngine<'a> {
                         self.eng.gpu.sync();
                         for (k, &pid) in new_pids.iter().enumerate() {
                             self.eng.write_page_all_slots_raw(1, pid, &host_pages[k]);
+                        }
+                        if let Some(descs) = host_descs {
+                            self.eng.write_page_e8_descs_raw(&new_pids, &descs[..n_pg]);
                         }
                         self.chunk_cache.host_promotions += 1;
                     }
@@ -2626,7 +2704,7 @@ impl<'a> PagedBatchEngine<'a> {
                         let dst_tail = Some((slot, run.new_pos, (end % KV_BLK != 0).then_some(end / KV_BLK)));
                         self.eng.gpu_reloc_paged_rows_ex(1, src_pt, &dst_pt, 0, 0, &[run], None, dst_tail);
                     }
-                    ResolvedSrc::HostPages(host_slice) => {
+                    ResolvedSrc::HostPages(host_slice, _) => {
                         if self.eng.kind_kivi(1) {
                             let end = sp.dst_off + sp.len;
                             let dst_tail = Some((slot, sp.dst_off, (end % KV_BLK != 0).then_some(end / KV_BLK)));
