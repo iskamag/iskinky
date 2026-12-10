@@ -188,9 +188,12 @@ Key properties:
   compute.
 
 ### 5.2 Shared Frozen Codebook, Exact 32-bit Abelian Forgetting & GC
-1. **GPU-native 1-pass `e-means` codebook (`k_proto_fit_codebook`):** Calibrates one shared model-wide
-   FP16 codebook `CB[n_slots][NKV][64][128]` (`1.0 MiB` total VRAM across all streams) using 3
-   streaming micro-batch passes with cosine EMA and dead-centroid outlier revival, then freezes `CB`.
+1. **Offline `e-means v2` shared codebook (`ref/inkling2-proto-cb.pcb`, `1.02 MiB` FP16):**
+   - Trained once offline (`tools/fit_proto_codebook.py`) via `e-means v2` with `k = 2` cost-based
+     revival on a balanced shuffled mix of Inkling-2-Mini code + prose/LaTeX keys (`CB[n_slots][NKV][65][128]`),
+     auto-loaded at engine init (zero cold-start bias, globally Abelian across sessions).
+   - `INK_PROTO_CB=<path>` overrides the file; `INK_PROTO_CB=0` (or absent file / custom geometry)
+     falls back cleanly to on-GPU `k_proto_fit_codebook`.
 2. **Exact 32-bit Abelian accumulators in pinned host RAM (`ProtoHeadState`, `98,576 B/head`):**
    - `M_tot: u32`, `cnt[64]: u32`, `sum_k[64][128]: i32` (`S_k = 64`), `sum_k2[64][128]: u32`
      (`S_k2 = 16`), `sum_v[64][128]: i32` (`S_v = 128`) — sized to the hard `QK_CLIP` and `V`

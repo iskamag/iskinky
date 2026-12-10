@@ -2867,15 +2867,30 @@ impl Engine {
                 } else { None };
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
                 unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
-                let (stein_buf, atom_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
+                let (stein_buf, atom_buf, stein_tok_buf, proto_cb_buf, proto_cb_pages) = if want_stein {
                     // `ProtoHeadState` (32-bit exact Abelian accumulators) lives in pinned host RAM (0 B VRAM);
                     // `atom_buf` (normalized fp16 atoms + `M_tot` on atom 0) stays in VRAM for hot-path folds.
                     let sb = eng.gpu.buffer_host(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
                     let ab = eng.gpu.buffer(n_str * n_full * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES);
                     let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
-                    let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
-                    (Some(sb), Some(ab), Some(stb), Some(cb))
-                } else { (None, None, None, None) };
+                    // Prefer the offline e-means v2 codebook (`ref/inkling2-proto-cb.pcb`, or `INK_PROTO_CB=<path>`);
+                    // `INK_PROTO_CB=0|off` forces the on-GPU cold-start fit (`k_proto_fit_codebook`).
+                    let cb_loaded: Option<Vec<u8>> = match std::env::var("INK_PROTO_CB").ok().as_deref() {
+                        Some("0" | "off" | "OFF" | "false") => None,
+                        Some(p) => Some(
+                            crate::proto_mem::load_proto_codebook(std::path::Path::new(p), n_full, NKV, crate::proto_mem::PROTO_K)
+                                .unwrap_or_else(|e| panic!("failed to load INK_PROTO_CB={p}: {e}")),
+                        ),
+                        None => crate::proto_mem::resolve_default_proto_codebook(path).and_then(|p| {
+                            crate::proto_mem::load_proto_codebook(&p, n_full, NKV, crate::proto_mem::PROTO_K).ok()
+                        }),
+                    };
+                    let (cb, cb_pages) = match cb_loaded {
+                        Some(bytes) => (eng.gpu.buffer_with(&bytes), usize::MAX),
+                        None => (eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full)), 0),
+                    };
+                    (Some(sb), Some(ab), Some(stb), Some(cb), cb_pages)
+                } else { (None, None, None, None, 0) };
                 let proto_only = env_flag("INK_PROTO_ONLY");
                 let hot_cache = if kv_host && key_by_pid && hot_cap_pages > 0 {
                     let cap = hot_cap_pages.min(n_pages).min(65534);
@@ -2944,7 +2959,7 @@ impl Engine {
                     atom_buf,
                     stein_tok_buf,
                     proto_cb_buf,
-                    proto_cb_pages: Cell::new(0),
+                    proto_cb_pages: Cell::new(proto_cb_pages),
                     proto_mod_buf: RefCell::new(None),
                     proto_mod_atoms: Cell::new(0),
                     proto_only,

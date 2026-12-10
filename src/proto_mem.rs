@@ -449,6 +449,50 @@ fn consolidate_head_atoms(src: &[ProtoAtom], dst: &mut [ProtoAtom]) {
     }
 }
 
+const PCB_MAGIC: &[u8; 4] = b"PCB1";
+
+/// Load an offline `e-means v2` ProtoMem router codebook (`.pcb`, `PCB1` format:
+/// `4 B magic + 3x u32 (n_slots, n_kv, proto_k) + [n_slots][n_kv][proto_k + 1][HD] f16 LE`)
+/// and validate that its geometry matches `(want_slots, want_kv, want_k)`.
+pub fn load_proto_codebook(
+    path: &Path, want_slots: usize, want_kv: usize, want_k: usize,
+) -> std::io::Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    if raw.len() < 16 || &raw[0..4] != PCB_MAGIC {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid PCB1 magic"));
+    }
+    let n_slots = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    let n_kv = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+    let proto_k = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+    if (n_slots, n_kv, proto_k) != (want_slots, want_kv, want_k) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PCB1 geometry mismatch: file=({n_slots},{n_kv},{proto_k}) vs engine=({want_slots},{want_kv},{want_k})"),
+        ));
+    }
+    let want_bytes = n_slots * n_kv * (proto_k + 1) * HD * 2;
+    if raw.len() != 16 + want_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("PCB1 byte length mismatch: got {}, expected {}", raw.len(), 16 + want_bytes),
+        ));
+    }
+    Ok(raw[16..].to_vec())
+}
+
+/// Auto-locate the shipped `inkling2-proto-cb.pcb` codebook next to the model, in cwd `ref/`,
+/// or in the crate's `ref/` directory. Returns `None` if absent (falls back to on-GPU fit).
+pub fn resolve_default_proto_codebook(model_path: &str) -> Option<std::path::PathBuf> {
+    let fname = "inkling2-proto-cb.pcb";
+    let mut cands = Vec::with_capacity(3);
+    if let Some(dir) = Path::new(model_path).parent() {
+        cands.push(dir.join(fname));
+    }
+    cands.push(std::path::PathBuf::from("ref").join(fname));
+    cands.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("ref").join(fname));
+    cands.into_iter().find(|p| p.is_file())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,6 +508,16 @@ mod tests {
         assert_eq!(std::mem::size_of::<ProtoHeadState>(), PROTO_HEAD_BYTES);
         assert_eq!(PROTO_ATOM_BYTES % 16, 0);
         assert_eq!(PROTO_HEAD_BYTES % 16, 0);
+    }
+
+    #[test]
+    fn proto_codebook_pcb1_loads_shipped_file() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("ref/inkling2-proto-cb.pcb");
+        if p.is_file() {
+            let bytes = load_proto_codebook(&p, crate::paged::FULL_SLOTS, NKV, PROTO_K)
+                .expect("shipped inkling2-proto-cb.pcb must load cleanly");
+            assert_eq!(bytes.len(), crate::sparse::proto_codebook_bytes(crate::paged::FULL_SLOTS));
+        }
     }
 
     #[test]
