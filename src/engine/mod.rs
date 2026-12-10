@@ -489,7 +489,7 @@ pub const KERNELS: &[&str] = &[
     "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
     "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b",
     "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
-    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_page_reloc_rows",
+    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_pt_set_batch", "k_page_reloc_rows",
     "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_q8_b16", "k_mv_q8_b32", "k_mv_f16_b", "k_mv_f16_b8", "k_mv_f16_b16",
     "k_gemm_f16_sm8", "k_gemm_f16_sm16",
     "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
@@ -596,6 +596,9 @@ struct PageCopyArgs { n_pages: u32, src: u32, dst: u32, pad: u32 }
 /// one page-table entry (`k_pt_set`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PtSetArgs { idx: u32, pid: u32, pad: [u32; 2] }
+/// batched page-table entries (`k_pt_set_batch`, up to 128 `(idx, pid)` pairs per inline 1 KiB slot)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct PtSetBatchArgs { n: u32, pad0: u32, pad1: u32, pad2: u32 }
 /// raw K/V row relocation across pages (`k_page_reloc_rows`: SCR / NoPE unaligned spans)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct PageRelocArgs { n: u32, src_pos0: u32, dst_pos0: u32, n_pages: u32, src_wrap: u32, dst_wrap: u32, n_slots: u32, pad: u32 }
