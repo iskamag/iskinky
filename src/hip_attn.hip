@@ -571,10 +571,13 @@ __device__ __forceinline__ void k_attn_b_tile_t(const uchar * PB, float * A, kv_
     const uint plast = pfirst + nq - 1, qp = pfirst + rg;
     const uint kstart_w = (a.window > 0 && pfirst + 1 > a.window) ? pfirst + 1 - a.window : 0;
     const uint kstart = kstart_w > min_kpos ? kstart_w : min_kpos;
-    // the block's key range [kc0, kc_end): positions for the contiguous range, list indices for a set
-    uint kc0 = kstart, kc_end = plast + 1;
+    // the block's key range [kc0, kc_end): positions for the contiguous range, list indices for a set.
+    // Page-aligning `kstart` for paged/KIVI aligns every 32-key block to a single page and keeps
+    // QT=16 bit-identical to QT=8 past the SWA window (same 32-key block boundaries).
+    const uint kstart_pg = (RS != ROWS_DENSE) ? (kstart & ~31u) : kstart;
+    uint kc0 = kstart_pg, kc_end = plast + 1;
     if constexpr (LISTED) {
-        kc0 = at_list_lower(*pb, kstart);
+        kc0 = at_list_lower(*pb, kstart_pg);
         kc_end = min(at_list_upper(*pb, plast), pb->nkeys);
     }
     const float * relb = (const float *) (PB + a.relbias_w);
