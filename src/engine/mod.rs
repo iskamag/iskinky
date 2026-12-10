@@ -637,14 +637,14 @@ struct SparseAttnArgs { pa: PagedAttnArgs, n_sel: u32, pps: u32, sel_off: u32, p
 struct E8SumArgs {
     n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32,
     page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32,
-    mode: u32, kivi_bits: u32, pad0: u32, pad1: u32,
+    mode: u32, kivi_bits: u32, desc_pages: u32, pad1: u32,
     cb_ptr: u64,
 }
 /// CPU-fallback per-head Platonic E8 scorer (`k_score_pages_e8` for `--kv-disk`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct E8ScoreArgs {
     slot: u32, n_slots: u32, n_cand: u32, q_off: u32,
-    qclip_w: u32, pad0: u32, pad1: u32, pad2: u32,
+    qclip_w: u32, desc_pages: u32, pad1: u32, pad2: u32,
     tau: f32, pad3: u32,
     cb_ptr: u64,
 }
@@ -700,12 +700,14 @@ pub(super) struct SubQBuildArgs {
     pub norm_stride: u32,
     pub skel_m: u32,
     pub e8_cb_ptr: u64,
+    pub desc_pages: u32,
+    pub pad_s: u32,
 }
 /// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct E8ScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    ballot_gen: u32, ballot_slots: u32, subq_probe: u32, pad1: u32,
+    ballot_gen: u32, ballot_slots: u32, subq_probe: u32, desc_pages: u32,
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
@@ -976,7 +978,9 @@ struct SparseState {
     n_slots: usize,
     /// `true`: the E8 descriptor is keyed by pid; `false`: by logical page (disk tier)
     key_by_pid: bool,
-    /// `[n_pages][n_slots][NKV]` of `PageE8Desc` (96 B each), always resident in VRAM across all KV formats
+    /// page capacity / stride of `desc_buf` (`[n_slots][NKV][desc_pages]`, contiguous across pages!)
+    desc_pages: usize,
+    /// `[n_slots][NKV][desc_pages]` of `PageE8Desc` (96 B each), always resident in VRAM across all KV formats
     desc_buf: Buf,
     /// optional GPU-resident VRAM hot-page cache + async dual-topK prefetch state (active under `--kv-host --sparse-topk`)
     hot_cache: Option<HostHotCache>,
@@ -2963,6 +2967,7 @@ impl Engine {
                     streams: n_str,
                     n_slots: n_full,
                     key_by_pid,
+                    desc_pages: n_pages,
                     desc_buf,
                     hot_cache,
                     scores_buf: eng.gpu.buffer_host((max_pages * NKV * 3 * 4).max(64)),

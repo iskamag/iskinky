@@ -111,13 +111,13 @@ static_assert(sizeof(E8BallotSlot) == 16u, "E8BallotSlot must be 16 B");
 struct E8SumArgs {
     uint  n_pages, n_slots, slot, pt_wrap;
     uint  page0, n_todo, n_pos, key_by_pid;
-    uint  mode, kivi_bits, pad0, pad1; // mode: 0=fp16/kv8, 2=kivi
-    ulong cb_ptr;                      // const h16 * frozen ProtoMem CB [n_slots][NKV][PROTO_K+1][HD] (0 = page-local)
+    uint  mode, kivi_bits, desc_pages, pad1; // mode: 0=fp16/kv8, 2=kivi; desc_pages = DESC page stride
+    ulong cb_ptr;                            // const h16 * frozen ProtoMem CB [n_slots][NKV][PROTO_K+1][HD] (0 = page-local)
 };
 
 struct E8ScoreArgs {
     uint  slot, n_slots, n_cand, q_off;
-    uint  qclip_w, pad0, pad1, pad2;
+    uint  qclip_w, desc_pages, pad1, pad2;
     float tau;
     uint  pad3;
     ulong cb_ptr;                      // const h16 * frozen ProtoMem CB (0 = page-local)
@@ -172,11 +172,13 @@ struct SubQBuildArgs {
     uint  norm_stride;  // float stride per `(slot, g)` in `norm_ptr` (= nc)
     uint  skel_m;       // top-M page ids to keep per `(slot, g)`
     ulong e8_cb_ptr;    // const h16 * frozen ProtoMem CB for `e8_decode_half_lane` (0 = page-local)
+    uint  desc_pages;   // page stride of `DESC[n_slots][NKV][desc_pages]`
+    uint  pad_s;
 };
 
 struct E8ScoreSelectBArgs {
     uint  slot, n_slots, qclip_w, n_reqs;
-    uint  ballot_gen, ballot_slots, subq_probe, pad1;   // ballot seat key bound = total list slots
+    uint  ballot_gen, ballot_slots, subq_probe, desc_pages; // ballot seat key bound = total list slots; desc_pages = DESC page stride
     ulong reqs_ptr;     // const E8BatchReq *
     ulong ballot_ptr;   // E8BallotSlot * [ballot_slots * n_slots * NKV] (0 = disabled)
     ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
@@ -543,7 +545,7 @@ extern "C" __global__ void k_summarize_e8_pages(
     enc_stage(res_dr, 4u, false);
 
     if (tid < 82u) {
-        PageE8Desc * dst = DESC + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+        PageE8Desc * dst = DESC + (((ulong) a.slot * NKV + g) * (ulong) a.desc_pages) + (ulong) key;
         if (tid < 32u)      dst->kb_idx[tid >> 4][tid & 15u] = idx_sh[tid >> 4][tid & 15u];
         else if (tid < 48u) dst->dh_idx[tid - 32u] = idx_sh[2][tid - 32u];
         else if (tid < 64u) dst->dl_idx[tid - 48u] = idx_sh[3][tid - 48u];
@@ -667,7 +669,7 @@ extern "C" __global__ void k_score_pages_e8(
     if (tid < 32u && base + tid < a.n_cand) {
         const uint ci = base + tid;
         const uint key = KEYS[ci];
-        const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
+        const PageE8Desc d = DESC[(((ulong) a.slot * NKV + g) * (ulong) a.desc_pages) + (ulong) key];
         const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
         const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
         const float dhs = float(*(const h16 *) &d.dh_sc) * E8_HAAR_GAMMA;
@@ -703,6 +705,61 @@ extern "C" __global__ void k_score_pages_e8(
             SCORES[(ci * NKV + g) * 3u + (uint) h] = kb_dot + fmaxf(fmaxf(q0, q1), fmaxf(q2, q3));
         }
     }
+}
+
+// Helper: descending key comparison `(a_v > b_v) || (a_v == b_v && a_i < b_i)`.
+__device__ __forceinline__ bool e8_better(float av, uint ai, float bv, uint bi) {
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+// Warp-local 32-element bitonic sort (descending by `(v, -i)`), zero barriers.
+__device__ __forceinline__ void e8_warp_bitonic_sort32(float & v, uint & idx, uint lane) {
+    #pragma unroll
+    for (uint size = 2u; size <= 32u; size <<= 1) {
+        const bool dir = (lane & size) != 0u; // false = descending, true = ascending
+        #pragma unroll
+        for (uint stride = size >> 1; stride > 0u; stride >>= 1) {
+            const float ov = __shfl_xor(v, (int) stride, 32);
+            const uint  oi = __shfl_xor(idx, (int) stride, 32);
+            const bool hi = (lane & stride) != 0u;
+            const bool swap = (hi ^ dir) ? e8_better(ov, oi, v, idx) : e8_better(v, idx, ov, oi);
+            if (!swap) { v = ov; idx = oi; }
+        }
+    }
+}
+
+// Warp-local 32-element bitonic merge of a descending bitonic sequence (zero barriers).
+__device__ __forceinline__ void e8_warp_bitonic_merge32(float & v, uint & idx, uint lane) {
+    #pragma unroll
+    for (uint stride = 16u; stride > 0u; stride >>= 1) {
+        const float ov = __shfl_xor(v, (int) stride, 32);
+        const uint  oi = __shfl_xor(idx, (int) stride, 32);
+        const bool hi = (lane & stride) != 0u;
+        const bool want_other = hi ? e8_better(v, idx, ov, oi) : e8_better(ov, oi, v, idx);
+        if (want_other) { v = ov; idx = oi; }
+    }
+}
+
+// Merge two descending sorted 32-element arrays `(va, ia)` and `(vb, ib)` into the exact top-32
+// descending array in `(va, ia)`. Uses the bitonic top-32 property: `max(a[i], b[31-i])` is bitonic!
+__device__ __forceinline__ void e8_warp_top32_merge(
+    float & va, uint & ia, float vb, uint ib, uint lane, bool dedup
+) {
+    if (dedup) {
+        // Drop any element of `b` whose `ib` already appears in `a` (parallel 32-lane broadcast).
+        bool dup = false;
+        #pragma unroll
+        for (int s = 0; s < 32; s++) {
+            const uint ai = __shfl(ia, s, 32);
+            if (ai != 0xFFFFFFFFu && ai == ib) dup = true;
+        }
+        if (dup) { vb = -INFINITY; ib = 0xFFFFFFFFu; }
+        e8_warp_bitonic_sort32(vb, ib, lane);
+    }
+    const float vb_rev = __shfl(vb, 31 - (int) lane, 32);
+    const uint  ib_rev = __shfl(ib, 31 - (int) lane, 32);
+    if (e8_better(vb_rev, ib_rev, va, ia)) { va = vb_rev; ia = ib_rev; }
+    e8_warp_bitonic_merge32(va, ia, lane);
 }
 
 // ================================================================================================
@@ -766,6 +823,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ uint  ci_tile[E8_SCORE_TILE];     //  1,024 B
     __shared__ float pass_v[3][E8_SCORE_TILE];   //  3,072 B
     __shared__ uint  pass_i[3][E8_SCORE_TILE];   //  3,072 B
+    __shared__ uint  pass_n[3];                  //     12 B: compacted count of passing items per head
     __shared__ float top_v[3][E8_K_HEAD_CAP];    //  2,304 B
     __shared__ uint  top_i[3][E8_K_HEAD_CAP];    //  2,304 B
     __shared__ float sum_sc[3], sum_sc2[3];
@@ -855,6 +913,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         const h16 * VAR_K = MU_K + (ulong) K * HD;
         const uint * OFF = ((const uint *) sd.off_ptr) + head_id * (ulong) (K + 1u);
 
+        const uint d0 = lane * 4u;
+        const v4f q0_4 = *(const v4f *) &q_sh[0][d0];
+        const v4f q1_4 = *(const v4f *) &q_sh[1][d0];
+        const v4f q2_4 = *(const v4f *) &q_sh[2][d0];
+        const v4f q0_sq = q0_4 * q0_4;
+        const v4f q1_sq = q1_4 * q1_4;
+        const v4f q2_sq = q2_4 * q2_4;
+
         const uint b_per_sg = K >> 3;
         for (uint j = 0u; j < b_per_sg; j++) {
             const uint b = sg * b_per_sg + j;
@@ -867,20 +933,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 }
                 continue;
             }
-            float dot_h[3] = {0.0f, 0.0f, 0.0f};
-            float var_h[3] = {0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (uint k = 0u; k < 4u; k++) {
-                const uint d = lane + k * 32u;
-                const float mk = float(MU_K[(ulong) b * HD + d]);
-                const float vk = float(VAR_K[(ulong) b * HD + d]);
-                #pragma unroll
-                for (int h = 0; h < 3; h++) {
-                    const float qv = q_sh[h][d];
-                    dot_h[h] += qv * mk;
-                    var_h[h] += (qv * qv) * vk;
-                }
-            }
+            const v4f mk4 = mk_v4f(*(const v4h *) &MU_K[(ulong) b * HD + d0]);
+            const v4f vk4 = mk_v4f(*(const v4h *) &VAR_K[(ulong) b * HD + d0]);
+            const float dot_h[3] = { dot(q0_4, mk4), dot(q1_4, mk4), dot(q2_4, mk4) };
+            const float var_h[3] = { dot(q0_sq, vk4), dot(q1_sq, vk4), dot(q2_sq, vk4) };
             const float cnt_f = float(bcnt);
             #pragma unroll
             for (int h = 0; h < 3; h++) {
@@ -897,52 +953,95 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         }
         threadgroup_barrier(0);
 
-        // Parallel 256-thread Round-Robin top-`per_h` splat selection across the 3 GQA heads
-        // (replaces the O(per_h * 3 * K) serial thread-0 loop that stalled at K = 512..1024!).
-        __shared__ uint  picked_mask[SUBQ_K_MAX / 32u];
-        __shared__ float arg_v[8];
-        __shared__ uint  arg_b[8];
+        // Parallel Wave32 bitonic top-32 per head + zero-barrier Round-Robin interleave
+        // (replaces 3*per_h sequential barrier rounds!).
+        __shared__ uint picked_mask[SUBQ_K_MAX / 32u];
         const uint nw = K >> 5;
         if (tid < nw) picked_mask[tid] = 0u;
         if (tid == 0u) { glob_tot_cnt = float(OFF[K]); n_probe_u = 0u; }
-        threadgroup_barrier(0);
 
-        const uint per_h = min((sd_probe > 0u) ? sd_probe : a.subq_probe, 21u);
-        for (uint r_i = 0u; r_i < per_h; r_i++) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            float va = -INFINITY;
+            uint  ia = 0xFFFFFFFFu;
+            const uint b0 = sg * b_per_sg;
+            if (lane < b_per_sg) {
+                const uint b = b0 + lane;
+                va = lsu.splat_v[h][b];
+                ia = (va > -1e29f) ? b : 0xFFFFFFFFu;
+            }
+            e8_warp_bitonic_sort32(va, ia, lane);
+            for (uint off = 32u; off < b_per_sg; off += 32u) {
+                const uint b = b0 + off + lane;
+                float vb = lsu.splat_v[h][b];
+                uint  ib = (vb > -1e29f) ? b : 0xFFFFFFFFu;
+                e8_warp_bitonic_sort32(vb, ib, lane);
+                e8_warp_top32_merge(va, ia, vb, ib, lane, false);
+            }
+            pass_v[h][tid] = va;
+            pass_i[h][tid] = ia;
+        }
+        threadgroup_barrier(0);
+        if (sg < 4u) {
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                if (n_probe_u >= SUBQ_MAX_PROBE_U) break;
-                float bv = -INFINITY;
-                uint  bb = 0xFFFFFFFFu;
-                for (uint b = tid; b < K; b += 256u) {
-                    if ((picked_mask[b >> 5] >> (b & 31u)) & 1u) continue;
-                    const float v = lsu.splat_v[h][b];
-                    if (v > bv) { bv = v; bb = b; }
-                }
-                // Wave-local argmax reduction
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float ov = __shfl_xor(bv, off, 32);
-                    const uint  ob = __shfl_xor(bb, off, 32);
-                    if (ov > bv || (ov == bv && ob < bb)) { bv = ov; bb = ob; }
-                }
-                if (lane == 0u) { arg_v[sg] = bv; arg_b[sg] = bb; }
-                threadgroup_barrier(0);
-                if (tid == 0u) {
-                    float gv = arg_v[0];
-                    uint  gb = arg_b[0];
-                    #pragma unroll
-                    for (uint w = 1u; w < 8u; w++) {
-                        if (arg_v[w] > gv || (arg_v[w] == gv && arg_b[w] < gb)) { gv = arg_v[w]; gb = arg_b[w]; }
-                    }
-                    if (gb != 0xFFFFFFFFu && gv > -1e29f) {
-                        picked_mask[gb >> 5] |= (1u << (gb & 31u));
-                        probe_b[n_probe_u++] = gb;
-                    }
-                }
-                threadgroup_barrier(0);
+                float va = pass_v[h][(sg * 2u) * 32u + lane];
+                uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
+                float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
+                uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                e8_warp_top32_merge(va, ia, vb, ib, lane, false);
+                pass_v[h][sg * 32u + lane] = va;
+                pass_i[h][sg * 32u + lane] = ia;
             }
         }
+        threadgroup_barrier(0);
+        if (sg < 2u) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                float va = pass_v[h][(sg * 2u) * 32u + lane];
+                uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
+                float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
+                uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                e8_warp_top32_merge(va, ia, vb, ib, lane, false);
+                pass_v[h][sg * 32u + lane] = va;
+                pass_i[h][sg * 32u + lane] = ia;
+            }
+        }
+        threadgroup_barrier(0);
+        if (sg < 3u) {
+            const int h = (int) sg;
+            float va = pass_v[h][lane];
+            uint  ia = pass_i[h][lane];
+            float vb = pass_v[h][32u + lane];
+            uint  ib = pass_i[h][32u + lane];
+            e8_warp_top32_merge(va, ia, vb, ib, lane, false);
+            top_v[h][lane] = va;
+            top_i[h][lane] = ia;
+        }
+        threadgroup_barrier(0);
+
+        if (tid == 0u) {
+            const uint per_h = min((sd_probe > 0u) ? sd_probe : a.subq_probe, 21u);
+            uint ptr[3] = {0u, 0u, 0u};
+            uint np = 0u;
+            for (uint r_i = 0u; r_i < per_h && np < SUBQ_MAX_PROBE_U; r_i++) {
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    if (np >= SUBQ_MAX_PROBE_U) break;
+                    while (ptr[h] < 32u) {
+                        const uint gb = top_i[h][ptr[h]++];
+                        if (gb == 0xFFFFFFFFu) { ptr[h] = 32u; break; }
+                        if (!((picked_mask[gb >> 5] >> (gb & 31u)) & 1u)) {
+                            picked_mask[gb >> 5] |= (1u << (gb & 31u));
+                            probe_b[np++] = gb;
+                            break;
+                        }
+                    }
+                }
+            }
+            n_probe_u = np;
+        }
+        threadgroup_barrier(0);
     }
 
     // 2. Apply H_8 per 8D chunk, then build zero-multiply LDS LUT[3][16][240] + init streaming top-K heaps.
@@ -972,40 +1071,52 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     threadgroup_barrier(0);
 
     // 3. Score candidate pages (2-Hop GPU SubQ2 Gaussian Splats when active, else flat 256-page tiles).
+    // `DESC_HEAD` is contiguous across pages (`[n_slots][NKV][desc_pages]`): 64x less cache-line traffic!
+    const PageE8Desc * DESC_HEAD = DESC + (((ulong) a.slot * NKV + g) * (ulong) a.desc_pages);
+    auto lut_stage_u4 = [&](uint4 u, int h) -> float {
+        float acc = 0.0f;
+        const uint w0 = u.x, w1 = u.y, w2 = u.z, w3 = u.w;
+        acc += float(lsu.lut[h][ 0][w0 & 0xFFu]) + float(lsu.lut[h][ 1][(w0 >> 8) & 0xFFu])
+             + float(lsu.lut[h][ 2][(w0 >> 16) & 0xFFu]) + float(lsu.lut[h][ 3][w0 >> 24]);
+        acc += float(lsu.lut[h][ 4][w1 & 0xFFu]) + float(lsu.lut[h][ 5][(w1 >> 8) & 0xFFu])
+             + float(lsu.lut[h][ 6][(w1 >> 16) & 0xFFu]) + float(lsu.lut[h][ 7][w1 >> 24]);
+        acc += float(lsu.lut[h][ 8][w2 & 0xFFu]) + float(lsu.lut[h][ 9][(w2 >> 8) & 0xFFu])
+             + float(lsu.lut[h][10][(w2 >> 16) & 0xFFu]) + float(lsu.lut[h][11][w2 >> 24]);
+        acc += float(lsu.lut[h][12][w3 & 0xFFu]) + float(lsu.lut[h][13][(w3 >> 8) & 0xFFu])
+             + float(lsu.lut[h][14][(w3 >> 16) & 0xFFu]) + float(lsu.lut[h][15][w3 >> 24]);
+        return acc;
+    };
+
     auto score_tile = [&](uint tlen, bool accum_ballot, bool dedup_heap) {
+        if (tid < 3u) pass_n[tid] = 0u;
+        threadgroup_barrier(0);
         float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
         if (tid < tlen) {
             const uint ci = ci_tile[tid];
             if (ci != 0xFFFFFFFFu) {
                 const uint key = keys_tile[tid];
-                const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
-                const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
-                const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
-                const float dhs = float(*(const h16 *) &d.dh_sc) * E8_HAAR_GAMMA;
-                const float dls = float(*(const h16 *) &d.dl_sc) * E8_HAAR_GAMMA;
-                const float drs = float(*(const h16 *) &d.dr_sc) * E8_HAAR_GAMMA;
-                const float cbs = float(*(const h16 *) &d.cb_sc);
-                const uint  cbi = min((uint) d.cb_idx, PROTO_K - 1u);
-                const uint  sp  = (uint) d.spr[0] | ((uint) d.spr[1] << 8) | ((uint) d.spr[2] << 16);
+                const uint4 * dp = (const uint4 *) (DESC_HEAD + (ulong) key);
+                const uint4 u0 = dp[0], u1 = dp[1], u2 = dp[2], u3 = dp[3], u4 = dp[4], meta = dp[5];
+                const float ks0 = float(*(const h16 *) &meta.x);
+                const float ks1 = float(*((const h16 *) &meta.x + 1));
+                const float dhs = float(*(const h16 *) &meta.y) * E8_HAAR_GAMMA;
+                const float dls = float(*((const h16 *) &meta.y + 1)) * E8_HAAR_GAMMA;
+                const float drs = float(*(const h16 *) &meta.z) * E8_HAAR_GAMMA;
+                const float cbs = float(*((const h16 *) &meta.z + 1));
+                const uint  cbi = min(meta.w & 0xFFu, PROTO_K - 1u);
+                const uint  sp  = meta.w >> 8;
                 const float sp0 = float(sp & 63u);
                 const float sp1 = float((sp >> 6) & 63u);
                 const float sp2 = float((sp >> 12) & 63u);
                 const float sp3 = float((sp >> 18) & 63u);
+
                 #pragma unroll
                 for (int h = 0; h < 3; h++) {
-                    float s0 = 0.0f, s1 = 0.0f, th = 0.0f, tl = 0.0f, tr = 0.0f;
-                    #pragma unroll
-                    for (uint b = 0u; b < 16u; b++) {
-                        s0 += float(lsu.lut[h][b][d.kb_idx[0][b]]);
-                        s1 += float(lsu.lut[h][b][d.kb_idx[1][b]]);
-                        th += float(lsu.lut[h][b][d.dh_idx[b]]);
-                        tl += float(lsu.lut[h][b][d.dl_idx[b]]);
-                        tr += float(lsu.lut[h][b][d.dr_idx[b]]);
-                    }
-                    const float kb_dot = mu_dot[h] + cbs * cb_dot[h][cbi] + ks0 * s0 + ks1 * s1;
-                    const float dh_dot = dhs * th;
-                    const float dl_dot = dls * tl;
-                    const float dr_dot = drs * tr;
+                    const float kb_dot = mu_dot[h] + cbs * cb_dot[h][cbi]
+                        + ks0 * lut_stage_u4(u0, h) + ks1 * lut_stage_u4(u1, h);
+                    const float dh_dot = dhs * lut_stage_u4(u2, h);
+                    const float dl_dot = dls * lut_stage_u4(u3, h);
+                    const float dr_dot = drs * lut_stage_u4(u4, h);
                     const float bq = q_norm[h] * (E8_SPREAD_BETA * E8_SPREAD_STEP);
                     const float q0 = -dh_dot - dl_dot + bq * sp0;
                     const float q1 = -dh_dot + dl_dot + bq * sp1;
@@ -1013,14 +1124,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                     const float q3 =  dh_dot + dr_dot + bq * sp3;
                     const float sc = kb_dot + fmaxf(fmaxf(q0, q1), fmaxf(q2, q3));
                     my_sc[h] = sc;
-                    const float thresh = top_v[h][k_head - 1u];
-                    const bool pass = (sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u]);
-                    pass_v[h][tid] = sc;
-                    pass_i[h][tid] = pass ? ci : 0xFFFFFFFFu;
+                    if (k_head > 32u) {
+                        const float thresh = top_v[h][k_head - 1u];
+                        if ((sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u])) {
+                            const uint dst_p = atomicAdd(&pass_n[h], 1u);
+                            pass_v[h][dst_p] = sc;
+                            pass_i[h][dst_p] = ci;
+                        }
+                    }
                 }
-            } else {
-                #pragma unroll
-                for (int h = 0; h < 3; h++) { pass_v[h][tid] = -INFINITY; pass_i[h][tid] = 0xFFFFFFFFu; }
             }
         }
         if (accum_ballot) {
@@ -1035,15 +1147,80 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 }
             }
         }
+
+        if (k_head <= 32u) {
+            // Fast path: 100% parallel Wave32 bitonic tree-merge of the 256-element tile into top-32
+            // (eliminates the serial tid<3 insertion-sort bottleneck!).
+            const uint my_ci = (tid < tlen) ? ci_tile[tid] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                float v = (my_ci != 0xFFFFFFFFu) ? my_sc[h] : -INFINITY;
+                uint  c = my_ci;
+                e8_warp_bitonic_sort32(v, c, lane);
+                if (dedup_heap) {
+                    const uint prev_c = __shfl_up(c, 1, 32);
+                    if (lane > 0u && c != 0xFFFFFFFFu && c == prev_c) { v = -INFINITY; c = 0xFFFFFFFFu; }
+                    e8_warp_bitonic_sort32(v, c, lane);
+                }
+                pass_v[h][tid] = v;
+                pass_i[h][tid] = c;
+            }
+            threadgroup_barrier(0);
+            // Level 1: 4 warps merge 8 -> 4 sorted 32-element runs.
+            if (sg < 4u) {
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    float va = pass_v[h][(sg * 2u) * 32u + lane];
+                    uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
+                    float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
+                    uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                    e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
+                    pass_v[h][sg * 32u + lane] = va;
+                    pass_i[h][sg * 32u + lane] = ia;
+                }
+            }
+            threadgroup_barrier(0);
+            // Level 2: 2 warps merge 4 -> 2 sorted 32-element runs.
+            if (sg < 2u) {
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    float va = pass_v[h][(sg * 2u) * 32u + lane];
+                    uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
+                    float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
+                    uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                    e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
+                    pass_v[h][sg * 32u + lane] = va;
+                    pass_i[h][sg * 32u + lane] = ia;
+                }
+            }
+            threadgroup_barrier(0);
+            // Level 3 + running-top merge: 3 warps (sg = 0, 1, 2) process all 3 heads in parallel!
+            if (sg < 3u) {
+                const int h = (int) sg;
+                float va = pass_v[h][lane];
+                uint  ia = pass_i[h][lane];
+                float vb = pass_v[h][32u + lane];
+                uint  ib = pass_i[h][32u + lane];
+                e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
+                float ta = (lane < k_head) ? top_v[h][lane] : -INFINITY;
+                uint  ti = (lane < k_head) ? top_i[h][lane] : 0xFFFFFFFFu;
+                e8_warp_top32_merge(ta, ti, va, ia, lane, dedup_heap);
+                if (lane < k_head) {
+                    top_v[h][lane] = ta;
+                    top_i[h][lane] = ti;
+                }
+            }
+            threadgroup_barrier(0);
+            return;
+        }
         threadgroup_barrier(0);
 
         if (tid < 3u) {
             const int h = (int) tid;
-            const uint pc = tlen;
+            const uint pc = pass_n[h];
             for (uint j = 0u; j < pc; j++) {
                 const float v = pass_v[h][j];
                 const uint ci = pass_i[h][j];
-                if (ci == 0xFFFFFFFFu) continue;
                 const float last_v = top_v[h][k_head - 1u];
                 const uint last_i = top_i[h][k_head - 1u];
                 if (!(v > last_v || (v == last_v && ci < last_i))) continue;
@@ -1968,10 +2145,11 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_subq_fit_stream(
         ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
         : nullptr;
 
+    const PageE8Desc * DESC_HEAD = DESC + head_id * (ulong) a.desc_pages;
     auto load_half = [&](uint hidx) -> float {
         const uint ci = hidx >> 1;
         const uint key = KEYS[ci];
-        const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        const PageE8Desc d = DESC_HEAD[key];
         float klo, khi;
         e8_decode_half_lane(d, e8_cb_head, tid, lane, klo, khi);
         return (hidx & 1u) ? khi : klo;
@@ -2256,10 +2434,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
     const h16 * e8_cb_head = (a.e8_cb_ptr != 0ull)
         ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
         : nullptr;
+    const PageE8Desc * DESC_HEAD = DESC + head_id * (ulong) a.desc_pages;
     const uint ci1 = min(a.nc, ci0 + 8u);
     for (uint ci = ci0; ci < ci1; ci++) {
         const uint key = KEYS[ci];
-        const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        const PageE8Desc d = DESC_HEAD[key];
         float klo, khi;
         e8_decode_half_lane(d, e8_cb_head, tid, lane, klo, khi);
         xlo_sh[tid] = klo;
@@ -2363,6 +2542,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     threadgroup_barrier(0);
 
     // Pass C: Compute exact native-space Gaussian Splat `(mu_k, var_k)` for all K buckets (2 buckets in parallel!).
+    const PageE8Desc * DESC_HEAD = DESC + head_id * (ulong) a.desc_pages;
     const h16 * e8_cb_head = (a.e8_cb_ptr != 0ull)
         ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
         : nullptr;
@@ -2384,7 +2564,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
             const uint blo = min((uint) ASSIGN[ci * 2u + 0u], K - 1u);
             const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], K - 1u);
             const uint key = KEYS[ci];
-            const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+            const PageE8Desc desc = DESC_HEAD[key];
             float klo, khi;
             e8_decode_half_lane(desc, e8_cb_head, d, lane, klo, khi);
             if (blo == b) { const long long q = (long long) llroundf(klo * 4096.0f); isx += q; isx2 += q * q; nv++; }
@@ -2405,7 +2585,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     const uint wlane = tid & 31u;
     for (uint ci = warp; ci < a.nc; ci += 8u) {
         const uint key = KEYS[ci];
-        const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
+        const PageE8Desc desc = DESC_HEAD[key];
         float sl = 0.0f, sh = 0.0f;
         #pragma unroll
         for (uint k = 0u; k < 4u; k++) {

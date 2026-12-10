@@ -555,11 +555,14 @@ impl Engine {
         if !st.key_by_pid {
             return;
         }
-        let stride = st.n_slots * NKV * crate::sparse::E8_DESC_BYTES;
+        let db = crate::sparse::E8_DESC_BYTES;
+        let n_heads = st.n_slots * NKV;
+        let stride = n_heads * db;
+        let head_bytes = st.desc_pages * db;
         let pg = self.paged.borrow();
         let Some(p) = pg.as_ref() else { return };
         let mut pid_gen = st.pid_gen.borrow_mut();
-        let max_desc_pages = pid_gen.len();
+        let max_desc_pages = pid_gen.len().min(st.desc_pages);
         let mut i = 0usize;
         while i < pids.len() {
             let pid0 = pids[i] as usize;
@@ -576,14 +579,13 @@ impl Engine {
                 j += 1;
             }
             let run_len = j - i;
-            if run_len == 1 {
-                st.desc_buf.write_range(pid0 * stride, &descs[i]);
-            } else {
-                let mut flat = Vec::with_capacity(run_len * stride);
-                for d in &descs[i..j] {
-                    flat.extend_from_slice(d);
+            let mut run_buf = vec![0u8; run_len * db];
+            for h in 0..n_heads {
+                let h_off = h * db;
+                for r in 0..run_len {
+                    run_buf[r * db..(r + 1) * db].copy_from_slice(&descs[i + r][h_off..h_off + db]);
                 }
-                st.desc_buf.write_range(pid0 * stride, &flat);
+                st.desc_buf.write_range(h * head_bytes + pid0 * db, &run_buf);
             }
             for &pid in &pids[i..j] {
                 if (pid as usize) < pid_gen.len() {
@@ -601,8 +603,20 @@ impl Engine {
         if !st.key_by_pid {
             return Vec::new();
         }
-        let stride = st.n_slots * NKV * crate::sparse::E8_DESC_BYTES;
-        pids.iter().map(|&pid| st.desc_buf.read_range::<u8>(pid as usize * stride, stride)).collect()
+        let db = crate::sparse::E8_DESC_BYTES;
+        let n_heads = st.n_slots * NKV;
+        let stride = n_heads * db;
+        let head_bytes = st.desc_pages * db;
+        let mut out = vec![vec![0u8; stride]; pids.len()];
+        for h in 0..n_heads {
+            let h_off = h * db;
+            let base = h * head_bytes;
+            for (pi, &pid) in pids.iter().enumerate() {
+                let rec = st.desc_buf.read_range::<u8>(base + pid as usize * db, db);
+                out[pi][h_off..h_off + db].copy_from_slice(&rec);
+            }
+        }
+        out
     }
     /// Mark all live entries of stream `seq` dirty and publish them to both device step-parity tables.
     pub fn sync_paged_tables(&self, seq: usize) {
@@ -2495,7 +2509,7 @@ impl Engine {
                     key_by_pid: 0,
                     mode,
                     kivi_bits,
-                    pad0: 0,
+                    desc_pages: st.desc_pages as u32,
                     pad1: 0,
                     cb_ptr,
                 };
@@ -2563,7 +2577,7 @@ impl Engine {
                     key_by_pid: 1,
                     mode,
                     kivi_bits,
-                    pad0: 0,
+                    desc_pages: st.desc_pages as u32,
                     pad1: 0,
                     cb_ptr,
                 };
@@ -2649,7 +2663,7 @@ impl Engine {
                 key_by_pid: 1,
                 mode,
                 kivi_bits,
-                pad0: 0,
+                desc_pages: st.desc_pages as u32,
                 pad1: 0,
                 cb_ptr,
             };
@@ -2669,7 +2683,7 @@ impl Engine {
                 key_by_pid: 0,
                 mode,
                 kivi_bits,
-                pad0: 0,
+                desc_pages: st.desc_pages as u32,
                 pad1: 0,
                 cb_ptr,
             };
@@ -3204,6 +3218,8 @@ impl Engine {
                         norm_stride: n_cand as u32,
                         skel_m: ss.skel_m as u32,
                         e8_cb_ptr: st.e8_cb_ptr(),
+                        desc_pages: st.desc_pages as u32,
+                        pad_s: 0,
                     };
                     self.go(e, C_ATTN, "k_subq_fit_stream", &ba, (st.n_slots, NKV, 1), 128);
                     self.go(e, C_ATTN, "k_subq_assign_stream", &ba, (n_cand.div_ceil(8), NKV, st.n_slots), 128);
@@ -3310,7 +3326,7 @@ impl Engine {
             ballot_gen,
             ballot_slots: st.ballot_slots as u32,
             subq_probe: st.subq_probe,
-            pad1: 0,
+            desc_pages: st.desc_pages as u32,
             reqs_ptr,
             ballot_ptr,
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
@@ -3622,7 +3638,7 @@ impl Engine {
                 n_cand: n_cand as u32,
                 q_off,
                 qclip_w,
-                pad0: 0,
+                desc_pages: st.desc_pages as u32,
                 pad1: 0,
                 pad2: 0,
                 tau,
