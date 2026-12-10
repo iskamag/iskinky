@@ -475,8 +475,38 @@ fn batched_decode_subq2_matches_serial_with_holes() {
     assert_eq!(eng.subq_builds(), sb_live, "forget() < 50% of pages must reuse SubQ2 via tombstone remap with 0 rebuilds");
     assert!(eng.subq_dispatches() > sd_live, "remapped SubQ2 must keep dispatching after forget()");
 
+    // Position-free cross-agent sharing: Stream 1 has its own 2-page prelude, then mounts Stream 0's
+    // surviving candidate pages at a DIFFERENT offset and in SWAPPED chunk order (`[9..16, 1..6]`),
+    // plus a fresh tail — must reuse Stream 0's `SubQIndex` zero-copy with 0 rebuilds!
+    let sd_after_forget = eng.subq_dispatches();
+    eng.reset_stream(1);
+    let mut s1 = Session::with_stream(&eng, &tk, 1);
+    let _ = s1.prefill(&prompt(64, 99)); // 2-page distinct prelude at logical pages 0..2
+    {
+        let mut pg = eng.paged.borrow_mut();
+        let p = pg.as_mut().unwrap();
+        // Stream 0 forgot pages 6..8; mount surviving [8..16) at dst 2..10 and [1..6) at dst 10..15 (swapped + shifted!).
+        p.share_range(0, 1, 1, 8, 2, 8);
+        p.share_range(0, 1, 1, 1, 10, 5);
+        p.seqs[1].n_pos = 15 * KV_BLK;
+    }
+    eng.sync_stream_tables(1);
+    s1.n_past = 15 * KV_BLK;
+    let tail_toks = prompt(160, 123); // 5 trailing pages (recent window + 1 extra)
+    let mut tok1 = s1.prefill(&tail_toks);
+    for _ in 0..4 {
+        eng.set_tokens_on(1, s1.n_past, &[tok1]);
+        eng.step_on(1, s1.n_past, true, false).waitUntilCompleted();
+        s1.n_past += 1;
+        let lg = eng.logits();
+        assert!(lg.iter().all(|x| x.is_finite()), "position-free shared SubQ2 decode produced non-finite logits");
+        tok1 = argmax(lg);
+    }
+    assert_eq!(eng.subq_builds(), sb_live, "position-free shifted/swapped cross-stream page share must reuse SubQ2 with 0 rebuilds");
+    assert!(eng.subq_dispatches() > sd_after_forget, "position-free shared SubQ2 must dispatch on stream 1");
+
     println!(
-        "[batch_page_set] GPU 2-Hop SubQ2 v2 (kivi72): {steps} batched == serial (clean + forget) + 0-rebuild forget remap, subq_dispatches={}, subq_builds={}",
+        "[batch_page_set] GPU 2-Hop SubQ2 v2 (kivi72): {steps} batched == serial (clean + forget) + 0-rebuild forget + 0-rebuild position-free share, subq_dispatches={}, subq_builds={}",
         eng.subq_dispatches(), eng.subq_builds(),
     );
 }

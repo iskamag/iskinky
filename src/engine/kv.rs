@@ -3016,12 +3016,20 @@ impl Engine {
                     }
                 }
 
-                // Pass 2: Zero-rebuild `forget()` tombstone remap — ONLY when `!identity` (real forget holes!)
-                if hit.is_none() && !identity {
-                    let cand_pgs: Vec<(u32, u64)> = keys_dst[..n_cand].iter().map(|&k| {
+                // Pass 2: Position-free set match (zero prefix/order/offset assumptions!).
+                // Handles cross-agent NoPE page sharing at different offsets, reordered chunks,
+                // and `forget()` holes in one unified remap: `REMAP[0..idx_nc]` maps `orig_ci -> cur_ci`
+                // (or `u32::MAX` tombstone) and `REMAP[idx_nc..idx_nc+n_unidx]` lists unindexed `cur_ci`s
+                // at ANY position (before, between, or after the shared pages).
+                if hit.is_none() && (req.cand_end.is_none() || !identity) && !subq_pool.is_empty() {
+                    let mut cand_map: std::collections::HashMap<(u32, u64), u32> =
+                        std::collections::HashMap::with_capacity(n_cand);
+                    for (ci, &k) in keys_dst[..n_cand].iter().enumerate() {
                         let g = if st.key_by_pid { p.full.pages.gen(k) } else { 0 };
-                        (k, g)
-                    }).collect();
+                        cand_map.entry((k, g)).or_insert(ci as u32);
+                    }
+                    let mut best_pi: Option<usize> = None;
+                    let mut best_live = 0usize;
                     let mut order: Vec<usize> = Vec::with_capacity(subq_pool.len());
                     if let Some(bid) = bound_id {
                         if let Some(pi) = subq_pool.iter().position(|x| x.id == bid) { order.push(pi); }
@@ -3031,42 +3039,52 @@ impl Engine {
                     }
                     for pi in order {
                         let idx = &subq_pool[pi];
-                        if idx.idx_nc == 0 || idx.idx_c0 != c0 || idx.k != want_k { continue; }
-                        let mut j = 0usize;
+                        if idx.idx_nc == 0 || idx.k != want_k { continue; }
                         let mut live = 0usize;
-                        for &pg in &idx.pid_gens {
-                            if j < n_cand && cand_pgs[j] == pg {
-                                j += 1;
-                                live += 1;
-                            }
+                        for pg in &idx.pid_gens {
+                            if cand_map.contains_key(pg) { live += 1; }
                         }
+                        let n_unidx = n_cand.saturating_sub(live);
                         let slack = crate::sparse::subq_tail_slack(idx.idx_nc);
-                        if live * 2 >= idx.idx_nc && (n_cand - live) <= slack {
-                            let mut remap_vec: Vec<u32> = vec![u32::MAX; idx.idx_nc];
-                            let mut j2 = 0usize;
-                            for (orig_ci, &pg) in idx.pid_gens.iter().enumerate() {
-                                if j2 < n_cand && cand_pgs[j2] == pg {
-                                    remap_vec[orig_ci] = j2 as u32;
-                                    j2 += 1;
-                                }
-                            }
-                            let need_u32 = idx.idx_nc;
-                            let mut rbuf_opt = st.subq_remap_ring.borrow_mut();
-                            let min_cap_u32 = (need_u32 * 8).max(65536);
-                            if rbuf_opt.as_ref().map_or(true, |b| b.length() < min_cap_u32 * 4) {
-                                *rbuf_opt = Some(self.gpu.buffer_host(min_cap_u32.next_power_of_two() * 4));
-                                st.subq_remap_cur.set(0);
-                            }
-                            let rbuf = rbuf_opt.as_ref().unwrap();
-                            let cap_u32 = rbuf.length() / 4;
-                            let mut rcur = st.subq_remap_cur.get();
-                            if rcur + need_u32 > cap_u32 { rcur = 0; }
-                            st.subq_remap_cur.set(rcur + need_u32);
-                            rbuf.write_range(rcur * 4, &remap_vec);
-                            let rptr = (rbuf.dev_ptr() as u64) + (rcur * 4) as u64;
-                            hit = Some((pi, rptr, j2 as u32));
-                            break;
+                        if live * 2 >= idx.idx_nc && n_unidx <= slack && live > best_live {
+                            best_live = live;
+                            best_pi = Some(pi);
                         }
+                    }
+                    if let Some(pi) = best_pi {
+                        let idx = &subq_pool[pi];
+                        let mut covered = vec![false; n_cand];
+                        let mut remap_vec: Vec<u32> = Vec::with_capacity(idx.idx_nc + n_cand.saturating_sub(best_live));
+                        for pg in &idx.pid_gens {
+                            if let Some(&cur_ci) = cand_map.get(pg) {
+                                remap_vec.push(cur_ci);
+                                covered[cur_ci as usize] = true;
+                            } else {
+                                remap_vec.push(u32::MAX);
+                            }
+                        }
+                        let mut n_unidx = 0u32;
+                        for (ci, &cov) in covered.iter().enumerate() {
+                            if !cov {
+                                remap_vec.push(ci as u32);
+                                n_unidx += 1;
+                            }
+                        }
+                        let need_u32 = remap_vec.len();
+                        let mut rbuf_opt = st.subq_remap_ring.borrow_mut();
+                        let min_cap_u32 = (need_u32 * 8).max(65536);
+                        if rbuf_opt.as_ref().map_or(true, |b| b.length() < min_cap_u32 * 4) {
+                            *rbuf_opt = Some(self.gpu.buffer_host(min_cap_u32.next_power_of_two() * 4));
+                            st.subq_remap_cur.set(0);
+                        }
+                        let rbuf = rbuf_opt.as_ref().unwrap();
+                        let cap_u32 = rbuf.length() / 4;
+                        let mut rcur = st.subq_remap_cur.get();
+                        if rcur + need_u32 > cap_u32 { rcur = 0; }
+                        st.subq_remap_cur.set(rcur + need_u32);
+                        rbuf.write_range(rcur * 4, &remap_vec);
+                        let rptr = (rbuf.dev_ptr() as u64) + (rcur * 4) as u64;
+                        hit = Some((pi, rptr, n_unidx));
                     }
                 }
 

@@ -949,14 +949,28 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 score_tile(tlen, false, true);
             }
         }
-        // Hop 2b: Score any fresh unindexed tail `[sd.tail_start .. nc)` flat (zero rebuild!).
-        for (uint base = sd.tail_start; base < nc; base += E8_SCORE_TILE) {
-            const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
-            if (tid < tlen) {
-                ci_tile[tid] = base + tid;
-                keys_tile[tid] = KEYS[base + tid];
+    // Hop 2b: Exact-score any unindexed pages (contiguous `[tail_start .. nc)` when identity,
+    // or arbitrary-position list `REMAP[idx_nc .. idx_nc + tail_start)` when position-free remapped!).
+        if (REMAP == nullptr) {
+            for (uint base = sd.tail_start; base < nc; base += E8_SCORE_TILE) {
+                const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
+                if (tid < tlen) {
+                    ci_tile[tid] = base + tid;
+                    keys_tile[tid] = KEYS[base + tid];
+                }
+                score_tile(tlen, false, true);
             }
-            score_tile(tlen, false, true);
+        } else {
+            const uint n_unidx = sd.tail_start;
+            for (uint base = 0u; base < n_unidx; base += E8_SCORE_TILE) {
+                const uint tlen = min((uint) E8_SCORE_TILE, n_unidx - base);
+                if (tid < tlen) {
+                    const uint ci = REMAP[sd.idx_nc + base + tid];
+                    ci_tile[tid] = (ci < nc) ? ci : 0xFFFFFFFFu;
+                    keys_tile[tid] = (ci < nc) ? KEYS[ci] : 0u;
+                }
+                score_tile(tlen, false, true);
+            }
         }
     }
 
