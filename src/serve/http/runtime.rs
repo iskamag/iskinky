@@ -139,10 +139,10 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     };
                     let _ = tx.send(res.map_err(CmdErr::bad));
                 }
-                IkvCmd::Pack { text, label, bos_sink, squads, out_path, mount, tx } => {
+                IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx } => {
                     // Check slot + page budget (preserving active reservations!) before running pack_ikv.
                     let aligned_n = tk_arc.encode(&text, false).len().div_ceil(KV_BLK) * KV_BLK;
-                    let opts = crate::ikv::PackOpts { bos_sink, squads, ..Default::default() };
+                    let opts = crate::ikv::PackOpts { bos_sink, ..Default::default() };
                     let opening_len = tk_arc.encode(crate::ikv::IKV_BOS_OPENING, true).len();
                     let (need_swa, need_full) = opts.page_demand(opening_len, aligned_n, eng.chunk);
                     let (res_swa, res_full) = engine.tracker.reserved_remaining(&engine.active_demands());
@@ -172,8 +172,8 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                                 if mount {
                                     engine.mount_ikv(outp).map_err(CmdErr::bad)?;
                                 }
-                                Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"content_tokens\":{},\"pages\":{},\"swa_pages\":{},\"bos_stripped\":{},\"squads\":{},\"mode\":{},\"mounted\":{}}}\n",
-                                    json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_content_tokens, h.n_pages, h.n_swa_pages, h.bos_stripped, h.has_squads(), json_escape(h.mode.name()), mount))
+                                Ok(format!("{{\"status\":\"packed\",\"path\":{},\"label\":{},\"tokens\":{},\"content_tokens\":{},\"pages\":{},\"swa_pages\":{},\"bos_stripped\":{},\"mode\":{},\"mounted\":{}}}\n",
+                                    json_escape(&out_path), json_escape(&h.label), h.n_tokens, h.n_content_tokens, h.n_pages, h.n_swa_pages, h.bos_stripped, json_escape(h.mode.name()), mount))
                             });
                         engine.free_slots.push_back(slot);
                         let _ = tx.send(res);
@@ -182,7 +182,7 @@ pub fn run_serve_paged(eng: &Engine, tk: Tokenizer, cfg: ServeHttpCfg) {
                     } else {
                         // Defer until an active sequence finishes and frees slots/pages.
                         let (lock, _) = &*shared;
-                        lock.lock().unwrap().ikv_cmds.push_front(IkvCmd::Pack { text, label, bos_sink, squads, out_path, mount, tx });
+                        lock.lock().unwrap().ikv_cmds.push_front(IkvCmd::Pack { text, label, bos_sink, out_path, mount, tx });
                     }
                 }
             }
