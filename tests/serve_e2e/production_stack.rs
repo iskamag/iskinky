@@ -80,9 +80,10 @@ fn production_stack_unified_e2e() {
             full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
             swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
             // Exercise GPU-native multi-stream Platonic E8+Stein sparse full-attention live across B=1, B=4, B=8,
-            // and DSpark/DualSAM verify (threshold = 2 + 8 + 2 = 12 pages = 384 tok, triggered by
-            // both `ikv_query` (~2200 tok) and `long_a` (~650 tok)!).
-            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 2, recent_pages: 2 },
+            // and DSpark/DualSAM verify. Production `top_k = 32`: the pruning threshold is
+            // 2 + 32 + 2 = 36 pages = 1152 tok, so `ikv_query` (~2200 tok) prunes while short
+            // prompts stay dense (they are below the threshold by design).
+            sparse: SparseCfg { top_k: 32, prefetch_k: 0, sink_pages: 2, recent_pages: 2 },
             streams: 8,
             page_budget: Some(PageBudget::from_env()),
             extra_reserve_bytes,

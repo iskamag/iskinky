@@ -82,7 +82,22 @@ struct PackedBAttnArgs {
     uint n_pages, slot, pt_wrap, pad0;       // pad0: META offset of the per-tile SWA key floor (0: none)
     uint pt_base, pt_stride, qtiles_off, sel_off0;   // sel_off0: META offset of the per-tile page-set list offset (0: none)
     uint nkeys0, pad[3];                     // nkeys0: META offset of the per-tile page-set key count
+    // fused per-row ProtoMem fold of a listed tile: `pf.seq_or_fold0` is `fold0`, the META offset of
+    // the per-tile fold words (`AT_PF_NONE` = the tile folds nothing; 0 = off), `pf.list_stride == 0` disables
+    ProtoFoldArgs pf;
 };
+
+// Resolve the fused per-row fold of packed tile `tile` of stream `seq` (`raw_sel` carries bit 31).
+__device__ __forceinline__ const ProtoFold * at_packed_b_fold(
+    const PackedBAttnArgs & pa, uint raw_sel, uint seq, uint tile, uint g, const uint * META, ProtoFold & pfd
+) {
+    if (pa.pf.seq_or_fold0 == 0u || (raw_sel & 0x80000000u) == 0u || pa.pf.list_stride == 0u) return nullptr;
+    ProtoFoldSrc s = AT_PROTO_FOLD_SRC(pa);
+    s.word = META[pa.pf.seq_or_fold0 + tile];
+    const ulong head = ((ulong) seq * pa.pf.n_slots + pa.slot) * NKV + g;
+    if (!at_proto_fold_init(s, head, pa.slot, g, (raw_sel & 0x7FFFFFFFu) / pa.pf.list_stride, pfd)) return nullptr;
+    return &pfd;
+}
 
 // Packed K/V prep: k_kvprep_paged_b_impl with per-token sequence lookup from META (slot 9) and
 // shared page-table buffer PT (slot 8). Bit-exact against k_kvprep_paged_b for both fp16 and -DKV8.
@@ -269,6 +284,9 @@ extern "C" __global__ void k_attn_b_packed(
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
     pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    const uint raw_sel = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u;
+    ProtoFold pfd;
+    pb.pf = at_packed_b_fold(pa, raw_sel, seq, blockIdx.x, blockIdx.y, META, pfd);
     k_attn_b_tile_dispatch<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 
@@ -296,6 +314,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_packed16(
     pb.nkeys = pa.sel_off0 ? META[pa.nkeys0 + blockIdx.x] : 0;
     pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    const uint raw_sel = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u;
+    ProtoFold pfd;
+    pb.pf = at_packed_b_fold(pa, raw_sel, seq, blockIdx.x, blockIdx.y, META, pfd);
     k_attn_b_tile_dispatch<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, blockIdx.y, t0, nq, pfirst, (ushort) threadIdx.x, &pb, min_kpos);
 }
 

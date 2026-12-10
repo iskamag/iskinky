@@ -895,6 +895,8 @@ __device__ __forceinline__ void k_attn_b_kivi_launch(void * __b1, void * __b2, v
     pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.n_slots = ka.n_slots; pb.seq = ka.seq; pb.tail_pos0 = ka.tail_pos0; pb.kivi_bits = ka.kivi_bits;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    ProtoFold pfd;
+    pb.pf = at_paged_b_fold(pa, blockIdx.y, pfd);
     k_attn_b_tile_body<QT, TH, ROWS_KIVI>(PB, A, (kv_t *) __b3, pa.a, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
 
@@ -929,6 +931,9 @@ __device__ __forceinline__ void k_attn_b_kivi_packed_launch(void * __b1, void * 
     pb.sel_off = pa.sel_off0 ? sel_resolve_group(META[pa.sel_off0 + blockIdx.x], pb.nkeys, blockIdx.y) : 0u;
     pb.n_slots = pk.n_slots; pb.seq = seq; pb.tail_pos0 = META[pk.tail_pos0_off + blockIdx.x]; pb.kivi_bits = pk.kivi_bits;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    const uint raw_sel = pa.sel_off0 ? META[pa.sel_off0 + blockIdx.x] : 0u;
+    ProtoFold pfd;
+    pb.pf = at_packed_b_fold(pa, raw_sel, seq, blockIdx.x, blockIdx.y, META, pfd);
     AttnBArgs al = pa.a;
     if (al.cap2 != 0u) {
         const uint st0 = META[pk.pad0 + blockIdx.x * 2u + 0u];

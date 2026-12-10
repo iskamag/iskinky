@@ -919,8 +919,9 @@ fn unified_prefill_decode_parity() {
     // using real Rust code prompts:
     //   A = alternating prefill/decode (`INK_NO_UNIFIED_STEP=1`)
     //   B = Sarathi unified mixed prefill + decode (`step_unified`)
+    // Use static archival docs in ref/ (not mutable src/ files whose edits shift prompts).
     let mut corpus = String::new();
-    for p in ["src/engine/prefill.rs", "src/serve/scheduler.rs", "src/wstream.rs"] {
+    for p in ["ref/quant-study.md", "ref/specdec-survey.md", "ref/format-runtime.md", "ref/long_prompt.txt"] {
         if let Ok(s) = std::fs::read_to_string(p) { corpus.push_str(&s); corpus.push('\n'); }
     }
     let corpus_toks = tk.encode(&corpus, false);
@@ -1002,6 +1003,7 @@ fn unified_prefill_decode_parity() {
                     }
                 }
                 let pct = 100.0 * same as f64 / tot.max(1) as f64;
+                println!("  [agreement] {pct:.2}% ({same}/{tot})");
                 assert!(pct >= 85.0, "Sarathi unified step agreement too low ({pct:.1}%, {same}/{tot})");
             } else {
                 ref_outputs = Some(outs);

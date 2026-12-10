@@ -514,7 +514,7 @@ pub const KERNELS: &[&str] = &[
     "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
     "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b",
     "k_subq_fit_stream", "k_subq_assign_stream", "k_subq_build_csr",
-    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_eval_b",
+    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_atoms", "k_proto_eval_b",
     "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
     "k_attn_verify_kivi_gqa",
     "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
@@ -577,6 +577,18 @@ struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, fla
 struct PagedBAttnArgs {
     a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32,
     sel_off: u32, nkeys: u32, pad: [u32; 2],
+    /// fused per-row ProtoMem fold of the listed tile (`ProtoFold` in `src/hip_attn.hip`): the
+    /// pointers of `proto_fold_ptrs`, the head's `(seq, n_slots)`, the sub-block's fold word
+    /// (`u32::MAX` = the tile folds nothing), and `list_stride` (`0` = fold off)
+    pf: ProtoFoldArgs,
+}
+/// Fused per-row ProtoMem fold fields of a listed attention dispatch (`ProtoFoldArgs` in
+/// `src/hip_attn.hip`; `list_stride == 0` disables the fold).
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoFoldArgs {
+    atom_lo: u32, atom_hi: u32, mod_lo: u32, mod_hi: u32, tcut_lo: u32, tcut_hi: u32,
+    mod_n: u32, n_slots: u32, seq_or_fold0: u32, word: u32,
+    mgf_c: f32, list_stride: u32,
 }
 /// page -> page across every slot of the kind (`k_page_copy`: COW / prefix pinning)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -651,19 +663,26 @@ pub(super) struct E8BatchReq {
     pub cand_c1: u32,
     pub proto_flags: u32,
 }
-/// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
+/// Shared / per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(super) struct SubQStreamDesc {
     pub mu_var_ptr: u64,
     pub off_ptr: u64,
     pub post_ptr: u64,
+    pub skel_ptr: u64,
+    pub remap_ptr: u64,
     pub idx_nc: u32,
+    pub tail_start: u32,
     pub post_stride: u32,
+    pub skel_m: u32,
+    pub skel_n: u32,
+    /// Low 16 bits = runtime `K` (128..=1024); high 16 bits = per-request Hop-1 `probe` (0 = use `E8ScoreSelectBArgs::subq_probe`)
+    pub subq_k: u32,
 }
-/// GPU-native per-stream SubQ2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
+/// GPU-native SubQ2 v2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(super) struct SubQBuildArgs {
-    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub pad0: u32,
+    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub subq_k: u32,
     pub keys_ptr: u64,
     pub desc_ptr: u64,
     pub cb_ptr: u64,
@@ -671,12 +690,16 @@ pub(super) struct SubQBuildArgs {
     pub mu_var_ptr: u64,
     pub off_ptr: u64,
     pub post_ptr: u64,
+    pub norm_ptr: u64,
+    pub skel_ptr: u64,
+    pub norm_stride: u32,
+    pub skel_m: u32,
 }
 /// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct E8ScoreSelectBArgs {
     slot: u32, n_slots: u32, qclip_w: u32, n_reqs: u32,
-    ballot_gen: u32, max_streams: u32, subq_probe: u32, pad1: u32,
+    ballot_gen: u32, ballot_slots: u32, subq_probe: u32, pad1: u32,
     reqs_ptr: u64,
     ballot_ptr: u64,
     tcut_ptr: u64,
@@ -695,6 +718,12 @@ struct ProtoAccumArgs {
     mode: u32, kivi_bits: u32, reset_first: u32,
     sign: i32,
 }
+/// Normalizes one stream's exact i64 `ProtoHeadState` into evaluator atoms (`k_proto_atoms`)
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoAtomArgs {
+    seq: u32, n_slots: u32, pad0: u32, pad1: u32,
+    state_ptr: u64, out_ptr: u64,
+}
 /// O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ProtoEvalBArgs {
@@ -704,6 +733,7 @@ struct ProtoEvalBArgs {
     reqs_ptr: u64,
     tcut_ptr: u64,
     proto_ptr: u64,
+    atom_ptr: u64,
     mod_ptr: u64,
     out_ptr: u64,
 }
@@ -911,15 +941,24 @@ impl HostHotCache {
     }
 }
 
-/// Lazy per-stream persistent GPU 2-Hop Gaussian Splat index (`12 MiB` @ 256K; 0 B for short streams).
-struct SubQStreamState {
-    mu_var_buf: Buf,      // [n_slots][NKV][2][SUBQ_K][HD] fp16 (8 MiB; also temp fp32 sum scratch during fit)
-    off_buf: Buf,         // [n_slots][NKV][SUBQ_K + 1] u32 (64 KiB)
-    post_buf: Buf,        // [n_slots][NKV][post_stride] u32 (4 MiB @ 256K)
+/// Content-addressed zero-copy shareable GPU 2-Hop Gaussian Splat index (`SubQ2` v2).
+/// Shared across streams with matching `(pid, gen)` prefixes and tombstoned without rebuild on `forget()`.
+struct SubQIndex {
+    id: u64,
+    mu_var_buf: Buf,      // [n_slots][NKV][2][k_cap][HD] fp16 (also fp32 EMA sum scratch during fit)
+    off_buf: Buf,         // [n_slots][NKV][k_cap + 1] u32
+    post_buf: Buf,        // [n_slots][NKV][post_stride] u32
+    skel_buf: Buf,        // [n_slots][NKV][SUBQ_SKEL_M] u32
+    k: usize,             // active runtime power-of-2 bucket count (128, 256, 512, 1024)
+    k_cap: usize,         // allocated capacity in buckets
+    skel_m: usize,
+    skel_n: usize,
     post_stride: usize,
     idx_c0: usize,
     idx_nc: usize,
-    idx_hash: u64,
+    idx_hash: u64,        // exact hash of `(pid, gen)` for `0..idx_nc`
+    pid_gens: Vec<(u32, u64)>, // exact `(pid, gen)` list at build time (for GC-safe sharing & forget remap)
+    last_used: u64,
 }
 
 struct SparseState {
@@ -945,13 +984,17 @@ struct SparseState {
     /// pinned host ring of `E8BatchReq` descriptors for single-dispatch wide-B `k_e8_score_select_b` & `k_stein_eval_b`
     e8_req_ring: Buf,
     e8_req_cur: Cell<usize>,
-    /// race-free per-`(seq, slot, g)` Cross-Layer Ballot Carry scratchpad (`E8BallotSlot`, 16 B)
+    /// per-list-slot Cross-Layer Ballot Carry scratchpad (`E8BallotSlot`, 16 B):
+    /// `[ballot_slots][n_slots][NKV]`, one seat per request/sub-block so a launch's blocks never share one
     ballot_buf: Option<Buf>,
+    ballot_slots: usize,
     ballot_gen: Cell<u32>,
     /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
     tcut_buf: Buf,
-    /// optional VRAM `[streams][n_slots][NKV]` exact fixed-point `i64` `ProtoHeadState` (`131,600 B` each)
+    /// optional pinned host-RAM `[streams][n_slots][NKV]` exact fixed-point 32-bit `ProtoHeadState` (`98,576 B` each)
     stein_buf: Option<Buf>,
+    /// per-stream VRAM normalized evaluator atoms (`ProtoAtomFull`), refreshed after every accumulate
+    atom_buf: Option<Buf>,
     /// optional VRAM `[total_list_slots][NKV]` evaluated `SteinTok` (`1,552 B` each)
     stein_tok_buf: Option<Buf>,
     /// shared model-wide FP16 `e-means` router codebook `[n_slots][NKV][PROTO_K][HD]` (`1.0 MiB` total)
@@ -984,19 +1027,28 @@ struct SparseState {
     proto_eval_dispatches: Cell<u64>,
     /// Minimum candidate pages to activate GPU 2-Hop SubQ2 (`0` disables; env `INK_SUBQ_MIN_PAGES`)
     subq_min_pages: usize,
-    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 10)
+    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 12 @ K=256)
     subq_probe: u32,
-    /// Lazy per-stream persistent GPU SubQ2 splat CSR indices (0 B for short streams)
-    subq_streams: RefCell<Vec<Option<SubQStreamState>>>,
-    /// Reusable GPU scratch for per-stream `k_subq_fit_stream` (`4.02 MiB`, allocated lazily on first SubQ build)
+    /// Whether `INK_SUBQ_PROBE` was explicitly overridden by the caller (else scale with `K`)
+    subq_probe_explicit: bool,
+    /// Content-addressed zero-copy shared pool of GPU SubQ2 indices (LRU-capped; 0 B for short streams)
+    subq_pool: RefCell<Vec<SubQIndex>>,
+    /// Per-stream bound `SubQIndex::id` (for O(N) zero-rebuild `forget()` tombstone remap)
+    subq_bound: RefCell<Vec<Option<u64>>>,
+    /// Monotonic tick / ID counter for `subq_pool` LRU & index identity
+    subq_tick: Cell<u64>,
+    /// Reusable GPU scratch for `k_subq_fit_stream` (allocated lazily on first SubQ build)
     subq_cb_scratch: RefCell<Option<Buf>>,
     /// Reusable GPU scratch for `k_subq_assign_stream` (`[n_slots][NKV][2*nc] u16`, allocated lazily)
     subq_assign_scratch: RefCell<Option<Buf>>,
+    /// Lazy pinned host ring of `u32` tombstone remap tables (allocated only when `forget()` remaps an index)
+    subq_remap_ring: RefCell<Option<Buf>>,
+    subq_remap_cur: Cell<usize>,
     /// Pinned host ring of `SubQStreamDesc` aligned with `e8_req_ring` (zero pipelining race!)
     subq_desc_ring: Buf,
     /// Telemetry: number of `k_e8_score_select_b` dispatches routed through GPU 2-Hop SubQ2
     subq_dispatches: Cell<u64>,
-    /// Telemetry: number of per-stream GPU SubQ2 builds (`fit + assign + csr`)
+    /// Telemetry: number of GPU SubQ2 builds (`fit + assign + csr`)
     subq_builds: Cell<u64>,
 }
 
@@ -1094,6 +1146,10 @@ struct PackedBAttnArgs {
     pt_base: u32, pt_stride: u32, qtiles_off: u32,
     /// META offsets of the per-tile page-set list offset (slot 7) and key count; 0: no listed tile
     sel_off0: u32, nkeys0: u32, pad: [u32; 3],
+    /// fused per-row ProtoMem fold of a listed tile (`ProtoFold` in `src/hip_attn.hip`): the
+    /// pointers of `proto_fold_ptrs`, `n_slots`, `fold0` (the META offset of the per-tile fold
+    /// words; `u32::MAX` = the tile folds nothing; `0` = off), and `list_stride` (`0` = fold off)
+    pf: ProtoFoldArgs,
 }
 #[repr(C)] #[derive(Clone, Copy)]
 struct ArgmaxBatchArgs {
@@ -1656,6 +1712,7 @@ pub fn probe_tap_dim(tap: &str) -> usize {
         "rlog" => NEXP,
         "sel" => 2 * TOPK,
         "gate" | "attn_z" | "q" => NH * HD,
+        "rel" => NH * NREL,
         "k" | "v" => NKV * HD,
         "sink" => NH,
         _ => E,
@@ -2215,7 +2272,9 @@ impl Engine {
         let sparse_fixed_vram = if sparse.enabled() {
             let n_str = streams.max(1);
             let stein_b = if want_stein {
-                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::PROTO_HEAD_BYTES
+                // `stein_buf` (ProtoHeadState) lives in pinned host RAM; only normalized VRAM `atom_buf`
+                // plus the codebook and decode `SteinTok` table consume VRAM.
+                n_str * crate::paged::FULL_SLOTS * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES
                     + crate::sparse::proto_codebook_bytes(crate::paged::FULL_SLOTS)
                     + page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES
             } else { 0 };
@@ -2803,17 +2862,35 @@ impl Engine {
                 let n_str = streams.max(1);
                 let desc_buf = eng.gpu.buffer(n_pages * n_full * NKV * crate::sparse::E8_DESC_BYTES);
                 let ballot_buf = if want_ballot {
-                    let bsz = n_str * n_full * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES;
+                    let bsz = page_set_total_slots * n_full * NKV * crate::sparse::E8_BALLOT_SLOT_BYTES;
                     Some(eng.gpu.buffer_with(&vec![0u8; bsz]))
                 } else { None };
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
                 unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
-                let (stein_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
-                    let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
+                let (stein_buf, atom_buf, stein_tok_buf, proto_cb_buf, proto_cb_pages) = if want_stein {
+                    // `ProtoHeadState` (32-bit exact Abelian accumulators) lives in pinned host RAM (0 B VRAM);
+                    // `atom_buf` (normalized fp16 atoms + `M_tot` on atom 0) stays in VRAM for hot-path folds.
+                    let sb = eng.gpu.buffer_host(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
+                    let ab = eng.gpu.buffer(n_str * n_full * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES);
                     let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
-                    let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
-                    (Some(sb), Some(stb), Some(cb))
-                } else { (None, None, None) };
+                    // Prefer the offline e-means v2 codebook (`ref/inkling2-proto-cb.pcb`, or `INK_PROTO_CB=<path>`);
+                    // `INK_PROTO_CB=0|off` forces the on-GPU cold-start fit (`k_proto_fit_codebook`).
+                    let cb_loaded: Option<Vec<u8>> = match std::env::var("INK_PROTO_CB").ok().as_deref() {
+                        Some("0" | "off" | "OFF" | "false") => None,
+                        Some(p) => Some(
+                            crate::proto_mem::load_proto_codebook(std::path::Path::new(p), n_full, NKV, crate::proto_mem::PROTO_K)
+                                .unwrap_or_else(|e| panic!("failed to load INK_PROTO_CB={p}: {e}")),
+                        ),
+                        None => crate::proto_mem::resolve_default_proto_codebook(path).and_then(|p| {
+                            crate::proto_mem::load_proto_codebook(&p, n_full, NKV, crate::proto_mem::PROTO_K).ok()
+                        }),
+                    };
+                    let (cb, cb_pages) = match cb_loaded {
+                        Some(bytes) => (eng.gpu.buffer_with(&bytes), usize::MAX),
+                        None => (eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full)), 0),
+                    };
+                    (Some(sb), Some(ab), Some(stb), Some(cb), cb_pages)
+                } else { (None, None, None, None, 0) };
                 let proto_only = env_flag("INK_PROTO_ONLY");
                 let hot_cache = if kv_host && key_by_pid && hot_cap_pages > 0 {
                     let cap = hot_cap_pages.min(n_pages).min(65534);
@@ -2875,12 +2952,14 @@ impl Engine {
                     e8_req_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<E8BatchReq>()),
                     e8_req_cur: Cell::new(0),
                     ballot_buf,
+                    ballot_slots: page_set_total_slots,
                     ballot_gen: Cell::new(0),
                     tcut_buf,
                     stein_buf,
+                    atom_buf,
                     stein_tok_buf,
                     proto_cb_buf,
-                    proto_cb_pages: Cell::new(0),
+                    proto_cb_pages: Cell::new(proto_cb_pages),
                     proto_mod_buf: RefCell::new(None),
                     proto_mod_atoms: Cell::new(0),
                     proto_only,
@@ -2906,10 +2985,15 @@ impl Engine {
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(crate::sparse::SUBQ_DEFAULT_PROBE as u32)
-                        .clamp(1, 16),
-                    subq_streams: RefCell::new((0..n_str).map(|_| None).collect()),
+                        .clamp(1, 21),
+                    subq_probe_explicit: std::env::var("INK_SUBQ_PROBE").ok().and_then(|v| v.parse::<u32>().ok()).is_some(),
+                    subq_pool: RefCell::new(Vec::new()),
+                    subq_bound: RefCell::new(vec![None; n_str]),
+                    subq_tick: Cell::new(0),
                     subq_cb_scratch: RefCell::new(None),
                     subq_assign_scratch: RefCell::new(None),
+                    subq_remap_ring: RefCell::new(None),
+                    subq_remap_cur: Cell::new(0),
                     subq_desc_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<SubQStreamDesc>()),
                     subq_dispatches: Cell::new(0),
                     subq_builds: Cell::new(0),
@@ -3066,11 +3150,11 @@ impl Engine {
     }
     /// legacy helper (false: Platonic E8 always uses compact 96 B page descriptors across all formats)
     pub fn sparse_in_place_kivi(&self) -> bool { false }
-    /// Total VRAM bytes of sparse E8 descriptor table + Stein + Ballot buffers (0 when sparse is off)
+    /// Total VRAM bytes of sparse E8 descriptor table + VRAM ProtoMem atoms/SteinTok + Ballot buffers
     pub fn sparse_summary_bytes(&self) -> usize {
         self.sparse.borrow().as_ref().map_or(0, |s| {
             s.desc_buf.length()
-                + s.stein_buf.as_ref().map_or(0, |b| b.length())
+                + s.atom_buf.as_ref().map_or(0, |b| b.length())
                 + s.stein_tok_buf.as_ref().map_or(0, |b| b.length())
                 + s.ballot_buf.as_ref().map_or(0, |b| b.length())
         })

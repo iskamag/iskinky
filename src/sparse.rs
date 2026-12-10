@@ -13,8 +13,7 @@
 //!     dl_idx: [[u8; 16]; 2],  // 32 B: 2 residual E8 stages for H_8(k_delta)
 //!     kb_sc:  [u16; 3],       //  6 B: fp16 stage scales for k_bar
 //!     dl_sc:  [u16; 2],       //  4 B: fp16 stage scales for k_delta
-//!     intra_rms: u16,         //  2 B: fp16 intra-page residual RMS
-//!     pad:    [u16; 2],       //  4 B: 16-byte alignment padding
+//!     dl_mlt: [u8; 6],        //  6 B: 16 x 3-bit log2 block multipliers for k_delta stage 0
 //! }                           // 96 B total (zero sequence-specific k_dc)
 //! ```
 //! Because `inkling2_loop` is NoPE (`rope.dimension_count == 0`), `PageE8Desc` depends only on the
@@ -36,6 +35,8 @@ pub const E8_BALLOT_SLOT_BYTES: usize = 16;
 pub const PROTO_HEAD_BYTES: usize = crate::proto_mem::PROTO_HEAD_BYTES;
 /// Bytes of one portable FP16 `ProtoAtom` (`ProtoAtom` in `src/hip_e8.hip`).
 pub const PROTO_ATOM_BYTES: usize = crate::proto_mem::PROTO_ATOM_BYTES;
+/// Bytes of one live evaluator atom (`mu_k`, `mu_v`, `var_k` fp16 + exact count; `ProtoAtomFull`).
+pub const PROTO_ATOM_FULL_BYTES: usize = 784;
 /// Legacy alias for callers inspecting parametric head state bytes.
 pub const STEIN_HEAD_BYTES: usize = PROTO_HEAD_BYTES;
 /// Bytes of one `(list_slot, g)` evaluated synthetic parametric token (`SteinTok` in `src/hip_paged.hip`).
@@ -45,24 +46,65 @@ pub const STEIN_TOK_BYTES: usize = 1_552;
 pub fn proto_codebook_bytes(n_full_slots: usize) -> usize {
     n_full_slots * NKV * (crate::proto_mem::PROTO_K + 1) * crate::engine::HD * 2
 }
-/// Number of per-stream GPU 2-hop Gaussian Splat buckets (`SUBQ_K` in `src/hip_e8.hip`).
+/// Maximum runtime number of per-stream GPU 2-hop Gaussian Splat buckets (`SUBQ_K_MAX` in `src/hip_e8.hip`).
+pub const SUBQ_K_MAX: usize = 1024;
+/// Legacy default bucket count constant (256 at 64k–256k ctx; runtime `subq_k_for_pages` grows as `O(sqrt(N))`).
 pub const SUBQ_K: usize = 256;
 /// Default candidate page threshold activating GPU 2-hop SubQ2 (`2048` pages = `64K` tok; `INK_SUBQ_MIN_PAGES=0` disables).
 pub const SUBQ_DEFAULT_MIN_PAGES: usize = 2048;
-/// Default Hop-1 splat probes per GQA query head (`12/256` -> 100% Rec@16 @ 256K across all 42 retrieval heads).
+/// Page-level outlier skeleton entries per `(slot, g)` (exact-scored in Hop-2).
+pub const SUBQ_SKEL_M: usize = 64;
+/// Default Hop-1 splat probes per GQA query head at `K = 256` (scales `8/12/16/20` with `K = 128/256/512/1024`).
 pub const SUBQ_DEFAULT_PROBE: usize = 12;
-/// Maximum unindexed trailing decode pages scanned flat alongside the GPU 2-hop CSR index before rebuild (`8192` tok).
+/// Minimum unindexed trailing pages scanned flat alongside the GPU 2-hop CSR index before rebuild (`8192` tok).
 pub const SUBQ_TAIL_SLACK: usize = 256;
-/// Reusable GPU scratch bytes for per-stream `e-means` codebook + cone mean `[n_full_slots][NKV][SUBQ_K + 1][HD]` fp16.
-pub fn subq_cb_bytes(n_full_slots: usize) -> usize {
-    n_full_slots * NKV * (SUBQ_K + 1) * crate::engine::HD * 2
+
+/// Runtime power-of-2 bucket count `K(N)` scaling as `O(sqrt(N))` from 16k through 1M+ tokens:
+/// `< 2048` pages (< 64K): `128`; `< 8192` (64K–256K): `256`; `< 32768` (256K–1M): `512`; `>= 32768` (1M+): `1024`.
+#[inline]
+pub fn subq_k_for_pages(n_cand: usize) -> usize {
+    if n_cand < 2048 { 128 }
+    else if n_cand < 8192 { 256 }
+    else if n_cand < 32768 { 512 }
+    else { SUBQ_K_MAX }
 }
-/// Per-active-stream persistent GPU bytes for `mu_k` + `var_k` + `off` (excluding variable-length CSR `post_ci`).
-pub fn subq_splat_fixed_bytes(n_full_slots: usize) -> usize {
-    let vec_b = n_full_slots * NKV * SUBQ_K * crate::engine::HD * 2;
-    let off_b = n_full_slots * NKV * (SUBQ_K + 1) * 4;
-    vec_b * 2 + off_b
+
+/// Geometric tail slack before rebuilding a `SubQIndex` (25% of indexed pages, clamped to `[256, 1024]`):
+/// eliminates linear rebuild storms as context grows from 16K to 1M tokens (~7 builds total).
+#[inline]
+pub fn subq_tail_slack(idx_nc: usize) -> usize {
+    (idx_nc / 4).clamp(SUBQ_TAIL_SLACK, 1024)
 }
+
+/// Per-head Hop-1 probe count scaled sublinearly with runtime `K` (unless overridden via `INK_SUBQ_PROBE`).
+#[inline]
+pub fn subq_probe_for_k(base_probe: u32, k: usize, explicit: bool) -> u32 {
+    if explicit || base_probe == 0 {
+        return base_probe.min(21);
+    }
+    match k {
+        0..=128 => 8,
+        129..=256 => base_probe.min(21),
+        257..=512 => 16,
+        _ => 20,
+    }
+}
+
+/// Reusable GPU scratch bytes for `e-means v2` codebook + stream mean `[n_full_slots][NKV][k + 1][HD]` fp16.
+pub fn subq_cb_bytes_for(n_full_slots: usize, k: usize) -> usize {
+    n_full_slots * NKV * (k + 1) * crate::engine::HD * 2
+}
+/// Reusable GPU scratch bytes at default `SUBQ_K`.
+pub fn subq_cb_bytes(n_full_slots: usize) -> usize { subq_cb_bytes_for(n_full_slots, SUBQ_K) }
+/// Per-active-stream persistent GPU bytes for `mu_k` + `var_k` + `off` + `skel` at bucket count `k`.
+pub fn subq_splat_fixed_bytes_for(n_full_slots: usize, k: usize) -> usize {
+    let vec_b = n_full_slots * NKV * k * crate::engine::HD * 2;
+    let off_b = n_full_slots * NKV * (k + 1) * 4;
+    let skel_b = n_full_slots * NKV * SUBQ_SKEL_M * 4;
+    vec_b * 2 + off_b + skel_b
+}
+/// Per-active-stream persistent GPU bytes at default `SUBQ_K`.
+pub fn subq_splat_fixed_bytes(n_full_slots: usize) -> usize { subq_splat_fixed_bytes_for(n_full_slots, SUBQ_K) }
 /// Bit 31 of `sel_off`: marks per-KV-group independent page lists (`SEL + base + g * n_sel`).
 pub const SEL_PER_GROUP_BIT: u32 = 0x8000_0000;
 /// Legacy alias for callers inspecting descriptor size (`E8_DESC_BYTES`).
@@ -71,8 +113,10 @@ pub const QUEST_SUM_BYTES: usize = E8_DESC_BYTES;
 pub const QUEST_SCORE_CHUNK: usize = E8_SCORE_CHUNK;
 /// Default number of always-kept initial sink pages (page 0 = tokens 0..31)
 pub const DEFAULT_SINK_PAGES: usize = 1;
-/// Default number of always-kept trailing recent pages (4 pages = 128 tokens)
-pub const DEFAULT_RECENT_PAGES: usize = 4;
+/// Default number of always-kept trailing recent pages: the model's relative-bias horizon
+/// (`EXT` = 1024 tokens = 32 pages). Inside it attention is position-dependent; beyond it
+/// `inkling2_loop` is NoPE and the far field is what the sparse selection + atom fold cover.
+pub const DEFAULT_RECENT_PAGES: usize = crate::engine::EXT / crate::paged::KV_BLK;
 
 /// Configuration for paged sparse full-attention decode. `top_k == 0` disables sparse pruning.
 /// `prefetch_k` is the wide read-ahead cutoff; `0` means no read-ahead beyond `top_k`.
@@ -333,6 +377,13 @@ pub fn selected_key_count(sel: &[u32], pos: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dense window must cover the model's relative-bias horizon: inside `EXT` attention is
+    /// position-dependent (not NoPE), so those keys must never be folded into the sparse background.
+    #[test]
+    fn default_recent_window_is_the_rel_bias_horizon() {
+        assert_eq!(DEFAULT_RECENT_PAGES * KV_BLK, crate::engine::EXT);
+    }
 
     #[test]
     fn select_pages_keeps_sink_topk_and_recent_sorted_deterministically() {

@@ -35,14 +35,6 @@ struct PagedAttnArgs {
     uint stein_hi;     // high 32 bits of VRAM `SteinTok *`
 };
 
-// Synthetic Truncated-Stein U-Net bottleneck token per (list_slot, g): 1,552 B (16-byte aligned).
-struct SteinTok {
-    float l_bg[3];      // log Z_bg - sink[h] (-INFINITY when disabled / M_bg == 0)
-    float pad;
-    float v_bg[3][HD];  // mu_v + shrink[h] * (Sigma_vk @ q_h)
-};
-static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
-
 // Bit 31 of `sel_off` marks per-KV-group independent page lists (`SEL + base + g * (nkeys >> 5)`).
 __device__ __forceinline__ uint sel_resolve_group(uint raw_sel_off, uint nkeys, uint g) {
     const bool per_g = (raw_sel_off & 0x80000000u) != 0u;
@@ -814,7 +806,23 @@ extern "C" __global__ void k_attn_paged_listed_b(void * __b0, void * __b1, void 
 struct PagedPrepArgs { KvPrepArgs a; uint n_pages, slot, pt_wrap, flags; };
 // slot 7 = the page-set list (u32 pages, ascending) when `nkeys != 0`: a listed read of `nkeys` keys
 // (a multiple of KV_PAGE) whose pages are `sel[sel_off .. sel_off + nkeys / KV_PAGE)`.
-struct PagedBAttnArgs { AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint sel_off, nkeys, pad[2]; };
+struct PagedBAttnArgs {
+    AttnBArgs a; uint n_pages, slot, pt_wrap, min_kpos; uint sel_off, nkeys, pad[2];
+    // fused per-row ProtoMem fold of the listed tile: `pf.seq_or_fold0` is the stream, `pf.word` the
+    // sub-block's fold word (`AT_PF_NONE` = none), `pf.list_stride == 0` disables the fold
+    ProtoFoldArgs pf;
+};
+
+// Resolve the fused per-row fold of one listed prefill tile (`pa.sel_off` carries bit 31).
+__device__ __forceinline__ const ProtoFold * at_paged_b_fold(const PagedBAttnArgs & pa, uint g, ProtoFold & pfd) {
+    const uint raw = pa.sel_off;
+    if ((raw & 0x80000000u) == 0u || pa.pf.list_stride == 0u || pa.pf.word == AT_PF_NONE) return nullptr;
+    ProtoFoldSrc s = AT_PROTO_FOLD_SRC(pa);
+    s.word = pa.pf.word;
+    const ulong head = ((ulong) pa.pf.seq_or_fold0 * pa.pf.n_slots + pa.slot) * NKV + g;
+    if (!at_proto_fold_init(s, head, pa.slot, g, (raw & 0x7FFFFFFFu) / pa.pf.list_stride, pfd)) return nullptr;
+    return &pfd;
+}
 
 // the tile's paged row (declared in src/hip_attn.hip): logical page and offset -> pool row
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which) {
@@ -925,6 +933,8 @@ extern "C" __global__ void k_attn_b_paged(void * __b0, void * __b1, void * __b2,
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    ProtoFold pfd;
+    pb.pf = at_paged_b_fold(pa, blockIdx.y, pfd);
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<AQT, 128, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }
@@ -940,6 +950,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_attn_b_paged16(void * __b
     pb.pt = pt; pb.sel = (const uint *) __b7; pb.n_pages = pa.n_pages; pb.slot = pa.slot; pb.wrap = pa.pt_wrap;
     pb.sel_off = sel_resolve_group(pa.sel_off, pa.nkeys, blockIdx.y); pb.nkeys = pa.nkeys;
     pb.hot_desc = (const void *) ((ulong) pa.pad[0] | ((ulong) pa.pad[1] << 32));
+    ProtoFold pfd;
+    pb.pf = at_paged_b_fold(pa, blockIdx.y, pfd);
     v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
     k_attn_b_tile_body<16, 256, ROWS_PAGED>(PB, A, KV, pa.a, tgp, (ushort) threadIdx.x, &pb, pa.min_kpos);
 }

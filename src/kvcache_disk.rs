@@ -31,7 +31,7 @@ use crate::pgdisk::{
 };
 
 pub const MAGIC: [u8; 4] = *b"INKD";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const FLAG_HAS_CS: u32 = 1 << 0;
 pub const FLAG_HAS_SWA: u32 = 1 << 1;

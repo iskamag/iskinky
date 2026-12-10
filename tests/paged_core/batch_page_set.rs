@@ -101,8 +101,10 @@ fn batched_decode_reads_the_mapped_page_set() {
 #[ignore]
 fn batched_decode_matches_serial_with_page_selection() {
     let _strict = crate::StrictParity::on();
-    // 20 and 10 full-attention pages: only the long stream has enough candidates to prune
-    let eng = engine(SparseCfg { top_k: 8, ..Default::default() }, 2);
+    // 20 and 10 full-attention pages: only the long stream has enough candidates to prune. Pin a
+    // 4-page window: the production default is the 1024-token relative-bias horizon (32 pages), which
+    // leaves no candidates at this 1024-token context and would make the test vacuous.
+    let eng = engine(SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 }, 2);
     assert!(eng.sparse_on(), "top-k enables the Quest selector");
     let tk = Tokenizer::load(&eng.g);
     let prompts = [prompt(640, 2), prompt(320, 3)];
@@ -316,13 +318,14 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
             streams: 2,
             full_fmt: fmt,
             swa_fmt: fmt,
-            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
             ..Default::default()
         },
     );
     assert!(eng.sparse_on());
     let tk = Tokenizer::load(&eng.g);
-    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active!)
+    // Stream 0: 640 tok (20 pages -> 15 cold candidates > top_k=8 -> GPU ProtoMem active; the
+    // 4-page window is pinned so the production 32-page default cannot swallow the candidates).
     // Stream 1: 320 tok (10 pages -> below sparse threshold -> dense in the exact same batch!)
     let prompts = [prompt(640, 7), prompt(320, 9)];
     let steps = 12;
@@ -361,13 +364,26 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
 
     // Modular .ipm mount/unmount on a fresh short prompt (ZERO far KV pages — pure mounted module!):
     let short_p = [prompt(64, 11)];
+    // The sparse prefill's own tile folds the module too (no `SteinTok`, no evaluator dispatch):
+    // its last-chunk logits must move on mount and come back on unmount.
+    let prefill_logits = |q: &[u32]| -> Vec<f32> {
+        eng.reset_stream(0);
+        eng.set_tokens_on(0, 0, q);
+        let mut s = Session::with_stream(&eng, &tk, 0);
+        let _ = s.prefill(q);
+        eng.logits().to_vec()
+    };
+    let pre_unmounted = prefill_logits(&short_p[0]);
     let unmounted = run(&eng, &tk, &short_p, 4, false, false);
     let d_before = eng.proto_mem_dispatches();
     eng.mount_proto_module(&exported);
     assert_eq!(eng.proto_mem_stats(0).1, inkling::proto_mem::PROTO_K);
+    let pre_mounted = prefill_logits(&short_p[0]);
+    let pre_shift = pre_unmounted.iter().zip(&pre_mounted).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(pre_shift > 1e-4, "the sparse prefill's tile must fold a mounted .ipm module (shift={pre_shift})");
     let mounted = run(&eng, &tk, &short_p, 4, false, false);
     let d_after = eng.proto_mem_dispatches();
-    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b even on short prompts");
+    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b on decode prompts");
     let mut max_shift = 0.0f32;
     for st_i in 0..4 {
         for (&ab, &bb) in unmounted[0][st_i].iter().zip(mounted[0][st_i].iter()) {
@@ -381,6 +397,8 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
     eng.unmount_proto_modules();
     let after_unmount = run(&eng, &tk, &short_p, 4, false, false);
     compare("unmounting .ipm module restores bit-exact baseline logits", &unmounted[0], &after_unmount[0]);
+    let pre_after = prefill_logits(&short_p[0]);
+    assert_eq!(bits(&pre_unmounted), bits(&pre_after), "unmounting .ipm restores the prefill's own logits");
     println!(
         "[batch_page_set] GPU Modular ProtoMem (kivi72): {steps} batched == serial (clean + forget), dispatches={d_after}, tracked={tracked_h}, ipm_shift={max_shift:.4}"
     );
@@ -401,7 +419,7 @@ fn batched_decode_subq2_matches_serial_with_holes() {
             streams: 2,
             full_fmt: fmt,
             swa_fmt: fmt,
-            sparse: SparseCfg { top_k: 8, ..Default::default() },
+            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
             ..Default::default()
         },
     );
@@ -431,8 +449,64 @@ fn batched_decode_subq2_matches_serial_with_holes() {
     for s in 0..2 {
         compare(&format!("stream {s}: batched vs serial with forget + GPU SubQ2"), &holes_serial[s], &holes_batched[s]);
     }
+    // Zero-rebuild `forget()` on a live SubQ2 index: build during decode, forget 4/15 pages (26%),
+    // then continue decoding — tombstone remap reuses the index with 0 rebuilds!
+    eng.reset();
+    let mut s0 = Session::with_stream(&eng, &tk, 0);
+    let mut tok = s0.prefill(&prompts[0]);
+    for _ in 0..2 {
+        eng.set_tokens_on(0, s0.n_past, &[tok]);
+        eng.step_on(0, s0.n_past, true, false).waitUntilCompleted();
+        s0.n_past += 1;
+        tok = argmax(eng.logits());
+    }
+    let sb_live = eng.subq_builds();
+    let sd_live = eng.subq_dispatches();
+    assert!(sd_live > 0, "expected live SubQ2 dispatches before forget");
+    eng.forget(0, 6 * KV_BLK, 2 * KV_BLK);
+    for _ in 0..4 {
+        eng.set_tokens_on(0, s0.n_past, &[tok]);
+        eng.step_on(0, s0.n_past, true, false).waitUntilCompleted();
+        s0.n_past += 1;
+        let lg = eng.logits();
+        assert!(lg.iter().all(|x| x.is_finite()), "remapped SubQ2 decode produced non-finite logits");
+        tok = argmax(lg);
+    }
+    assert_eq!(eng.subq_builds(), sb_live, "forget() < 50% of pages must reuse SubQ2 via tombstone remap with 0 rebuilds");
+    assert!(eng.subq_dispatches() > sd_live, "remapped SubQ2 must keep dispatching after forget()");
+
+    // Position-free cross-agent sharing: Stream 1 has its own 2-page prelude, then mounts Stream 0's
+    // surviving candidate pages at a DIFFERENT offset and in SWAPPED chunk order (`[9..16, 1..6]`),
+    // plus a fresh tail — must reuse Stream 0's `SubQIndex` zero-copy with 0 rebuilds!
+    let sd_after_forget = eng.subq_dispatches();
+    eng.reset_stream(1);
+    let mut s1 = Session::with_stream(&eng, &tk, 1);
+    let _ = s1.prefill(&prompt(64, 99)); // 2-page distinct prelude at logical pages 0..2
+    {
+        let mut pg = eng.paged.borrow_mut();
+        let p = pg.as_mut().unwrap();
+        // Stream 0 forgot pages 6..8; mount surviving [8..16) at dst 2..10 and [1..6) at dst 10..15 (swapped + shifted!).
+        p.share_range(0, 1, 1, 8, 2, 8);
+        p.share_range(0, 1, 1, 1, 10, 5);
+        p.seqs[1].n_pos = 15 * KV_BLK;
+    }
+    eng.sync_stream_tables(1);
+    s1.n_past = 15 * KV_BLK;
+    let tail_toks = prompt(160, 123); // 5 trailing pages (recent window + 1 extra)
+    let mut tok1 = s1.prefill(&tail_toks);
+    for _ in 0..4 {
+        eng.set_tokens_on(1, s1.n_past, &[tok1]);
+        eng.step_on(1, s1.n_past, true, false).waitUntilCompleted();
+        s1.n_past += 1;
+        let lg = eng.logits();
+        assert!(lg.iter().all(|x| x.is_finite()), "position-free shared SubQ2 decode produced non-finite logits");
+        tok1 = argmax(lg);
+    }
+    assert_eq!(eng.subq_builds(), sb_live, "position-free shifted/swapped cross-stream page share must reuse SubQ2 with 0 rebuilds");
+    assert!(eng.subq_dispatches() > sd_after_forget, "position-free shared SubQ2 must dispatch on stream 1");
+
     println!(
-        "[batch_page_set] GPU 2-Hop SubQ2 (kivi72): {steps} batched == serial (clean + forget), subq_dispatches={}, subq_builds={sb_holes}",
-        eng.subq_dispatches(),
+        "[batch_page_set] GPU 2-Hop SubQ2 v2 (kivi72): {steps} batched == serial (clean + forget) + 0-rebuild forget + 0-rebuild position-free share, subq_dispatches={}, subq_builds={}",
+        eng.subq_dispatches(), eng.subq_builds(),
     );
 }

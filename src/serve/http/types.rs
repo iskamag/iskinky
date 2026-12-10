@@ -110,6 +110,7 @@ pub enum IkvCmd {
         text: String,
         label: String,
         bos_sink: usize,
+        squads: bool,
         out_path: String,
         mount: bool,
         tx: mpsc::Sender<Result<String, CmdErr>>,
