@@ -1486,9 +1486,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_atoms(
 // ================================================================================================
 // 7. O(1) Modular `e-means` Parametric Memory evaluator (`k_proto_eval_b`, ZERO KV pool reads!).
 //    Evaluates stream `seq`'s live K=64 exact Abelian prototypes PLUS any mounted external `.ipm`
-//    `ProtoAtom` modules in IEEE-754 FP64 max-shifted online softmax, collapsing all of them into
-//    ONE exact `SteinTok (l_bg, v_bg)` guaranteed to lie inside the convex hull of real V vectors!
-//    Grid = (n_reqs, NKV, 1), block = 128 (~256 B LDS).
+//    `ProtoAtom` modules in FP32 max-shifted online softmax (matching prefill's `at_proto_fold`),
+//    collapsing all of them into ONE synthetic `SteinTok (l_bg, v_bg)` in the convex hull of V.
+//    Grid = (n_reqs, NKV, 1), block = 128 (~128 B LDS).
 //    Slots: 1 = PB, 2 = A, 5 = ProtoEvalBArgs.
 extern "C" __global__ void k_proto_eval_b(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
@@ -1521,119 +1521,108 @@ extern "C" __global__ void k_proto_eval_b(
     const ulong M_bg = proto_only
         ? M_tot
         : ((rq.n_cand > rq.top_k) ? ((ulong) (rq.n_cand - rq.top_k) * (ulong) KV_PAGE) : 0ull);
-    // The fold's mass is the unselected candidate mass, but the prototype state only covers pages
-    // that `summarize_full_pages`/`sync_stein_stream` have accumulated so far. During prefill that
-    // state lags the chunk (it is extended per chunk), so never extrapolate beyond the mass it
-    // actually represents: `M_bg > M_tot` would inflate old context to cover the chunk's own pages.
-    const double eff_ratio = (M_tot > 0ull && M_bg > 0ull)
-        ? (fmin(fmin((double) M_bg, (double) M_tot), (double) PROTO_MASS_CAP) / (double) M_tot)
-        : 0.0;
+    const float eff_ratio = (M_tot > 0ull && M_bg > 0ull)
+        ? (fminf(fminf((float) M_bg, (float) M_tot), (float) PROTO_MASS_CAP) / (float) M_tot)
+        : 0.0f;
     const bool has_mod = (a.mod_ptr != 0ull) && (a.mod_n_atoms > 0u);
 
-    if (eff_ratio <= 0.0 && !has_mod) {
+    if (eff_ratio <= 0.0f && !has_mod) {
         if (tid < 3u) out->l_bg[tid] = -INFINITY;
         return;
     }
 
-    __shared__ float  red[4][3];
-    __shared__ double dred[2][4][6];
+    __shared__ float red[4][3];
+    __shared__ float fred[2][4][6];
 
     // 1. Prepare 3 query heads in native space (exact qclip + QK_CLIP + tau / sqrt(128)).
     const float * qptr = A + (ulong) rq.q_off;
     const float * qclip = (const float *) (PB + a.qclip_w);
-    double q_nat[3];
+    float q_nat[3];
     #pragma unroll
     for (int h = 0; h < 3; h++) {
         const uint H = g * 3u + (uint) h;
         const float qv = qptr[H * HD + tid] * qclip[H * HD + tid];
-        q_nat[h] = (double) qv;
+        q_nat[h] = qv;
         const float s = simd_sum(qv * qv);
         if (lane == 0u) red[sg][h] = s;
     }
     threadgroup_barrier(0);
+    float q_nat2[3];
     #pragma unroll
     for (int h = 0; h < 3; h++) {
         const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
         const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
-        q_nat[h] *= (double) f;
+        q_nat[h] *= f;
+        q_nat2[h] = q_nat[h] * q_nat[h];
     }
 
     const float * sink_p = A + (ulong) rq.sink_off + g * 3u;
     const bool use_tcut = (a.tcut_ptr != 0ull) && !proto_only && (rq.top_k > 0u) && (rq.n_cand > rq.top_k);
     const float * tcut_p = use_tcut ? ((const float *) a.tcut_ptr + ((ulong) rq.list_slot * NKV + g) * 3u) : nullptr;
-    double sink_d[3], tcut_d[3];
+    float sink_f[3], tcut_f[3];
     #pragma unroll
     for (int h = 0; h < 3; h++) {
-        sink_d[h] = (double) sink_p[h];
-        tcut_d[h] = (tcut_p != nullptr && isfinite(tcut_p[h])) ? (double) tcut_p[h] : 1e30;
+        sink_f[h] = sink_p[h];
+        tcut_f[h] = (tcut_p != nullptr && isfinite(tcut_p[h])) ? tcut_p[h] : 1e30f;
     }
 
-    double m_max[3] = {-1e300, -1e300, -1e300};
-    double l_sum[3] = {0.0, 0.0, 0.0};
-    double o_acc[3] = {0.0, 0.0, 0.0};
+    float m_max[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float l_sum[3] = {0.0f, 0.0f, 0.0f};
+    float o_acc[3] = {0.0f, 0.0f, 0.0f};
+    const float mgf_c = a.mgf_c;
+    const float inv_c2 = (mgf_c > 0.0f) ? (0.5f / mgf_c) : 0.0f;
     uint dbuf = 0u;
 
-    // 2. Evaluate stream's live K=64 exact Abelian prototypes with Power-Law Log-Damped MGF.
-    //    `atom_ptr` selects the normalized fp16 atoms (`k_proto_atoms`) over the i64 accumulator:
-    //    same formula, 4x less state traffic. `0` keeps the exact-state path for A/B.
-    auto eval_cluster = [&](double cnt_d, double mk, double var_d, double mv) {
-        {
-            const uint bslot = dbuf & 1u;
-            dbuf++;
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                double d = q_nat[h] * mk;
-                double v = q_nat[h] * q_nat[h] * var_d;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) {
-                    d += __shfl_xor(d, off, 32);
-                    v += __shfl_xor(v, off, 32);
-                }
-                if (lane == 0u) {
-                    dred[bslot][sg][h] = d;
-                    dred[bslot][sg][3 + h] = v;
-                }
+    // 2. Evaluate stream's live K=64 prototypes with Power-Law Log-Damped MGF (FP32).
+    auto eval_cluster = [&](float cnt_f, float mk, float var_f, float mv) {
+        const uint bslot = dbuf & 1u;
+        dbuf++;
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const float d = simd_sum(q_nat[h] * mk);
+            const float v = simd_sum(q_nat2[h] * var_f);
+            if (lane == 0u) {
+                fred[bslot][sg][h] = d;
+                fred[bslot][sg][3 + h] = v;
             }
-            threadgroup_barrier(0);
-            const double log_w = log(cnt_d * eff_ratio);
-            const double mgf_c = (double) a.mgf_c;
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                const double dot_h = dred[bslot][0][h] + dred[bslot][1][h] + dred[bslot][2][h] + dred[bslot][3][h];
-                const double qvk_h = fmax(0.0, dred[bslot][0][3 + h] + dred[bslot][1][3 + h] + dred[bslot][2][3 + h] + dred[bslot][3][3 + h]);
-                const double mgf = (mgf_c > 0.0) ? (mgf_c * log1p(0.5 * qvk_h / mgf_c)) : 0.0;
-                const double sc = fmin(dot_h + mgf, tcut_d[h]);
-                const double logit = sc + log_w - sink_d[h];
-                if (logit > m_max[h]) {
-                    const double decay = (m_max[h] > -1e200) ? exp(m_max[h] - logit) : 0.0;
-                    l_sum[h] = l_sum[h] * decay + 1.0;
-                    o_acc[h] = o_acc[h] * decay + mv;
-                    m_max[h] = logit;
-                } else {
-                    const double w = exp(logit - m_max[h]);
-                    l_sum[h] += w;
-                    o_acc[h] += w * mv;
-                }
+        }
+        threadgroup_barrier(0);
+        const float log_w = logf(cnt_f * eff_ratio);
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const float dot_h = fred[bslot][0][h] + fred[bslot][1][h] + fred[bslot][2][h] + fred[bslot][3][h];
+            const float qvk_h = fmaxf(0.0f, fred[bslot][0][3 + h] + fred[bslot][1][3 + h] + fred[bslot][2][3 + h] + fred[bslot][3][3 + h]);
+            const float mgf = (mgf_c > 0.0f) ? (mgf_c * log1pf(qvk_h * inv_c2)) : 0.0f;
+            const float sc = fminf(dot_h + mgf, tcut_f[h]);
+            const float logit = sc + log_w - sink_f[h];
+            if (logit > m_max[h]) {
+                const float decay = (m_max[h] > -1e30f) ? expf(m_max[h] - logit) : 0.0f;
+                l_sum[h] = l_sum[h] * decay + 1.0f;
+                o_acc[h] = o_acc[h] * decay + mv;
+                m_max[h] = logit;
+            } else {
+                const float w = expf(logit - m_max[h]);
+                l_sum[h] += w;
+                o_acc[h] += w * mv;
             }
         }
     };
-    if (eff_ratio > 0.0) {
+    if (eff_ratio > 0.0f) {
         if (AT != nullptr) {
             for (uint c = 0u; c < PROTO_K; c++) {
-                const double cnt_d = AT[c].count;
-                if (cnt_d <= 0.0) continue;
-                eval_cluster(cnt_d, (double) float(AT[c].mu_k[tid]), (double) float(AT[c].var_k[tid]),
-                             (double) float(AT[c].mu_v[tid]));
+                const float cnt_f = (float) AT[c].count;
+                if (cnt_f <= 0.0f) continue;
+                eval_cluster(cnt_f, float(AT[c].mu_k[tid]), float(AT[c].var_k[tid]), float(AT[c].mu_v[tid]));
             }
         } else {
             for (uint c = 0u; c < PROTO_K; c++) {
                 const uint cnt = st->cnt[c];
                 if (cnt == 0u) continue;
-                const double inv_cnt = 1.0 / (double) cnt;
-                const double mk = (double) st->sum_k[c][tid] * (PROTO_K_INV * inv_cnt);
-                const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_K2_INV * inv_cnt);
-                eval_cluster((double) cnt, mk, fmax(0.0, mk2 - mk * mk),
-                             (double) st->sum_v[c][tid] * (PROTO_V_INV * inv_cnt));
+                const float inv_cnt = 1.0f / (float) cnt;
+                const float mk = (float) st->sum_k[c][tid] * ((float) PROTO_K_INV * inv_cnt);
+                const float mk2 = (float) st->sum_k2[c][tid] * ((float) PROTO_K2_INV * inv_cnt);
+                eval_cluster((float) cnt, mk, fmaxf(0.0f, mk2 - mk * mk),
+                             (float) st->sum_v[c][tid] * ((float) PROTO_V_INV * inv_cnt));
             }
         }
     }
@@ -1641,39 +1630,37 @@ extern "C" __global__ void k_proto_eval_b(
     // 3. Evaluate any mounted modular `.ipm` cartridges (`ProtoAtom`) in the EXACT same online softmax!
     if (has_mod) {
         const ProtoAtom * MOD = ((const ProtoAtom *) a.mod_ptr) + ((ulong) a.slot * NKV + g) * (ulong) a.mod_n_atoms;
-        double mod_tot = 0.0;
+        float mod_tot = 0.0f;
         for (uint m = 0u; m < a.mod_n_atoms; m++) {
-            const double mc = MOD[m].count;
-            if (mc > 0.0 && isfinite(mc)) mod_tot += mc;
+            const float mc = (float) MOD[m].count;
+            if (mc > 0.0f && isfinite(mc)) mod_tot += mc;
         }
-        const double mod_scale = (mod_tot > PROTO_MASS_CAP) ? (PROTO_MASS_CAP / mod_tot) : 1.0;
+        const float mod_scale = (mod_tot > (float) PROTO_MASS_CAP) ? ((float) PROTO_MASS_CAP / mod_tot) : 1.0f;
         for (uint m = 0u; m < a.mod_n_atoms; m++) {
-            const double cnt = MOD[m].count;
-            if (!(cnt > 0.0) || !isfinite(cnt)) continue;
-            const double mk = (double) float(MOD[m].mu_k[tid]);
-            const double mv = (double) float(MOD[m].mu_v[tid]);
+            const float cnt = (float) MOD[m].count;
+            if (!(cnt > 0.0f) || !isfinite(cnt)) continue;
+            const float mk = float(MOD[m].mu_k[tid]);
+            const float mv = float(MOD[m].mu_v[tid]);
             const uint bslot = dbuf & 1u;
             dbuf++;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                double d = q_nat[h] * mk;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) d += __shfl_xor(d, off, 32);
-                if (lane == 0u) dred[bslot][sg][h] = d;
+                const float d = simd_sum(q_nat[h] * mk);
+                if (lane == 0u) fred[bslot][sg][h] = d;
             }
             threadgroup_barrier(0);
-            const double log_w = log(cnt * mod_scale);
+            const float log_w = logf(cnt * mod_scale);
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                const double dot_h = dred[bslot][0][h] + dred[bslot][1][h] + dred[bslot][2][h] + dred[bslot][3][h];
-                const double logit = dot_h + log_w - sink_d[h];
+                const float dot_h = fred[bslot][0][h] + fred[bslot][1][h] + fred[bslot][2][h] + fred[bslot][3][h];
+                const float logit = dot_h + log_w - sink_f[h];
                 if (logit > m_max[h]) {
-                    const double decay = (m_max[h] > -1e200) ? exp(m_max[h] - logit) : 0.0;
-                    l_sum[h] = l_sum[h] * decay + 1.0;
+                    const float decay = (m_max[h] > -1e30f) ? expf(m_max[h] - logit) : 0.0f;
+                    l_sum[h] = l_sum[h] * decay + 1.0f;
                     o_acc[h] = o_acc[h] * decay + mv;
                     m_max[h] = logit;
                 } else {
-                    const double w = exp(logit - m_max[h]);
+                    const float w = expf(logit - m_max[h]);
                     l_sum[h] += w;
                     o_acc[h] += w * mv;
                 }
@@ -1684,11 +1671,11 @@ extern "C" __global__ void k_proto_eval_b(
     // 4. Emit ONE exact SteinTok (l_bg = log Z_param, v_bg = O_param / Z_param in convex hull of V!).
     #pragma unroll
     for (int h = 0; h < 3; h++) {
-        if (l_sum[h] > 0.0 && m_max[h] > -1e200) {
-            const double lbg = m_max[h] + log(l_sum[h]);
-            const double vbg = o_acc[h] / l_sum[h];
-            if (tid == 0u) out->l_bg[h] = isfinite(lbg) ? (float) lbg : -INFINITY;
-            out->v_bg[h][tid] = isfinite(vbg) ? (float) vbg : 0.0f;
+        if (l_sum[h] > 0.0f && m_max[h] > -1e30f) {
+            const float lbg = m_max[h] + logf(l_sum[h]);
+            const float vbg = o_acc[h] / l_sum[h];
+            if (tid == 0u) out->l_bg[h] = isfinite(lbg) ? lbg : -INFINITY;
+            out->v_bg[h][tid] = isfinite(vbg) ? vbg : 0.0f;
         } else {
             if (tid == 0u) out->l_bg[h] = -INFINITY;
             out->v_bg[h][tid] = 0.0f;

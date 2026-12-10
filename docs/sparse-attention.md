@@ -39,9 +39,9 @@ keys decomposes into two complementary components:
    their full quantized `K, V` rows (`fp16` / `kv8` / `kivi64` / `kivi72`).
 2. **Modular `O(1)` `e-means` Parametric Memory (`ProtoMem`):** Compresses the unselected far bulk
    into `K = 64` weighted virtual KV prototypes `(μ_k, μ_v, log n_c)` per `(full_slot, kv_group)`
-   evaluated in max-shifted online softmax (fp64 in the decode evaluator, fp32 in the prefill tile),
-   folding one exact synthetic `(l_bg, v_bg)` entry directly into the FlashAttention softmax
-   accumulator alongside any mounted `.ipm` modules.
+   evaluated in fp32 max-shifted online softmax (in both `k_proto_eval_b` for decode and
+   `at_proto_fold` in the prefill tile), folding one exact synthetic `(l_bg, v_bg)` entry directly
+   into the FlashAttention softmax accumulator alongside any mounted `.ipm` modules.
 
 This preserves both exact verbatim recall (via the sparse skip) and diffuse/global context fidelity
 (via the `O(1)` linear bottleneck) without modifying model weights or training for far recall.
@@ -149,7 +149,7 @@ prototype, a turn, or a mounted codebase cartridge — is the same mathematical 
 weighted NoPE KV atoms `{(μ_k, μ_v, log n_c)}`.
 
 For `K = 64` `e-means` prototypes per `(full_slot, kv_group)` (plus any mounted external `.ipm`
-`ProtoModule` atoms), `k_proto_eval_b` computes the exact IEEE-754 FP64 log-sum-exp:
+`ProtoModule` atoms), `k_proto_eval_b` computes the fp32 max-shifted log-sum-exp:
 ```text
 logit_c = min(q · μ_{k,c}, T_cut) + log(n_c * eff_ratio) - sink[h]
 Z_param = ∑_c exp(logit_c),     v_bg = (∑_c exp(logit_c) · μ_{v,c}) / Z_param
@@ -158,8 +158,8 @@ l_bg    = log Z_param
 and folds `(l_bg, v_bg)` into every attention kernel through the same exact online-softmax identity.
 The evaluator reads a normalized fp16 atom (`ProtoAtomFull`: `mu_k`, `mu_v`, `var_k`, exact count,
 784 B/cluster) that `k_proto_atoms` refreshes from the i64 state after every accumulate, so the state
-traffic per query is 50 KB/head instead of the accumulator's 197 KB; the formula and its fp64
-arithmetic are unchanged, and `INK_PROTO_ATOMS=0` keeps the exact-state path for A/B.
+traffic per query is 50 KB/head instead of the accumulator's 98 KB; the formula is unchanged,
+and `INK_PROTO_ATOMS=0` keeps the exact-state path for A/B.
 
 Cadence. Decode (`k_proto_eval_b`) evaluates once per query and hands the result to every attention
 kernel as a `SteinTok`. A listed sparse prefill tile evaluates the same formula **in the tile, once
