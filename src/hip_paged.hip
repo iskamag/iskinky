@@ -1015,6 +1015,22 @@ extern "C" __global__ void k_pt_set(void * __b0, void * __b1, void * __b2, void 
     pt[a.idx] = a.pid;
 }
 
+// Batched page-table update: writes `n` `(idx, pid)` pairs from inline slot 8 in one launch.
+struct PtSetBatchArgs { uint n, pad0, pad1, pad2; };
+extern "C" __global__ void k_pt_set_batch(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+    uint * pt = (uint *) __b3;
+    const PtSetBatchArgs & a = *(const PtSetBatchArgs *) __b5;
+    const uint2 * pairs = (const uint2 *) __b8;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < a.n) {
+        const uint2 p = pairs[i];
+        pt[p.x] = p.y;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------
 // --loop-cd on the paged prefill path: the tail slots' K/V row at `pos`, saved to / restored from a raw
 // byte backup. One entry per (slot, K or V); the pool is bound at 3, the backup at 8, the stream's page

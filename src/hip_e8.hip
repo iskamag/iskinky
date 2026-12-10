@@ -1089,61 +1089,62 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         const uint * POST = ((const uint *) sd.post_ptr) + head_id * (ulong) sd.post_stride;
         const uint * REMAP = (const uint *) sd.remap_ptr;
 
-        // Hop 2a: Stream ONLY the winning splats' CSR posting lists (filtering tombstones if forgotten).
+        // Hop 2: Pack probed CSR postings + outlier skeleton + unindexed tail into full 256-page
+        // tiles before calling `score_tile` (eliminates ~36 underfilled per-bucket tile flushes!).
+        uint fill = 0u;
+        auto push_span = [&](const uint * src, uint count, bool is_remap_idx, uint base_ci, bool is_skel) {
+            uint off = 0u;
+            while (off < count) {
+                const uint take = min((uint) E8_SCORE_TILE - fill, count - off);
+                if (tid < take) {
+                    uint ci;
+                    if (src != nullptr) {
+                        ci = src[off + tid];
+                        if (is_remap_idx) {
+                            if (REMAP != nullptr) ci = (ci < sd.idx_nc) ? REMAP[ci] : 0xFFFFFFFFu;
+                            else if (is_skel && ci >= nc) ci = 0xFFFFFFFFu;
+                        } else if (ci >= nc) {
+                            ci = 0xFFFFFFFFu;
+                        }
+                    } else {
+                        ci = base_ci + off + tid;
+                    }
+                    ci_tile[fill + tid] = ci;
+                    keys_tile[fill + tid] = (ci != 0xFFFFFFFFu) ? KEYS[ci] : 0u;
+                }
+                fill += take;
+                off += take;
+                if (fill == E8_SCORE_TILE) {
+                    threadgroup_barrier(0);
+                    score_tile(E8_SCORE_TILE, false, true);
+                    fill = 0u;
+                }
+            }
+        };
+
+        // Hop 2a: Winning splats' CSR posting lists (tombstone-aware).
         const uint np_u = n_probe_u;
         for (uint bi = 0u; bi < np_u; bi++) {
             const uint b = probe_b[bi];
             const uint p0 = OFF[b];
             const uint p1 = OFF[b + 1u];
-            for (uint pos = p0; pos < p1; pos += E8_SCORE_TILE) {
-                const uint tlen = min((uint) E8_SCORE_TILE, p1 - pos);
-                if (tid < tlen) {
-                    uint ci = POST[pos + tid];
-                    if (REMAP != nullptr) ci = (ci < sd.idx_nc) ? REMAP[ci] : 0xFFFFFFFFu;
-                    ci_tile[tid] = ci;
-                    keys_tile[tid] = (ci != 0xFFFFFFFFu) ? KEYS[ci] : 0u;
-                }
-                score_tile(tlen, false, true);
-            }
+            if (p1 > p0) push_span(POST + p0, p1 - p0, true, 0u, false);
         }
-        // Hop 2a2: exact-score the outlier skeleton (pages the bucket means dilute; tombstone-aware).
+        // Hop 2a2: Outlier skeleton (tombstone-aware).
         if (sd.skel_ptr != 0ull && sd.skel_m > 0u) {
             const uint * SKEL = (const uint *) sd.skel_ptr + head_id * (ulong) sd.skel_m;
             const uint m = min(sd.skel_n, sd.idx_nc);
-            for (uint pos = 0u; pos < m; pos += E8_SCORE_TILE) {
-                const uint tlen = min((uint) E8_SCORE_TILE, m - pos);
-                if (tid < tlen) {
-                    uint ci = SKEL[pos + tid];
-                    if (REMAP != nullptr) ci = (ci < sd.idx_nc) ? REMAP[ci] : 0xFFFFFFFFu;
-                    else if (ci >= nc) ci = 0xFFFFFFFFu;
-                    ci_tile[tid] = ci;
-                    keys_tile[tid] = (ci != 0xFFFFFFFFu) ? KEYS[ci] : 0u;
-                }
-                score_tile(tlen, false, true);
-            }
+            if (m > 0u) push_span(SKEL, m, true, 0u, true);
         }
-    // Hop 2b: Exact-score any unindexed pages (contiguous `[tail_start .. nc)` when identity,
-    // or arbitrary-position list `REMAP[idx_nc .. idx_nc + tail_start)` when position-free remapped!).
+        // Hop 2b: Unindexed tail pages (contiguous `[tail_start .. nc)` or remapped list).
         if (REMAP == nullptr) {
-            for (uint base = sd.tail_start; base < nc; base += E8_SCORE_TILE) {
-                const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
-                if (tid < tlen) {
-                    ci_tile[tid] = base + tid;
-                    keys_tile[tid] = KEYS[base + tid];
-                }
-                score_tile(tlen, false, true);
-            }
+            if (nc > sd.tail_start) push_span(nullptr, nc - sd.tail_start, false, sd.tail_start, false);
         } else {
-            const uint n_unidx = sd.tail_start;
-            for (uint base = 0u; base < n_unidx; base += E8_SCORE_TILE) {
-                const uint tlen = min((uint) E8_SCORE_TILE, n_unidx - base);
-                if (tid < tlen) {
-                    const uint ci = REMAP[sd.idx_nc + base + tid];
-                    ci_tile[tid] = (ci < nc) ? ci : 0xFFFFFFFFu;
-                    keys_tile[tid] = (ci < nc) ? KEYS[ci] : 0u;
-                }
-                score_tile(tlen, false, true);
-            }
+            if (sd.tail_start > 0u) push_span(REMAP + sd.idx_nc, sd.tail_start, false, 0u, false);
+        }
+        if (fill > 0u) {
+            threadgroup_barrier(0);
+            score_tile(fill, false, true);
         }
     }
 

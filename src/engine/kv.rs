@@ -267,9 +267,21 @@ impl Engine {
             let items = t.take_dirty(parity);
             if items.is_empty() { continue; }
             e.buf(&p.tables[parity], t.off * 4, 3);
-            for (idx, pid) in items {
+            if items.len() == 1 {
+                let (idx, pid) = items[0];
                 let a = PtSetArgs { idx, pid, pad: [0; 2] };
                 e.pso(&self.gpu.pso("k_pt_set")); e.bytes(&a, 5); e.dispatch((1, 1, 1), 32);
+            } else {
+                // Inline staging slot is 1024 B = 128 `(idx, pid)` pairs per launch.
+                let pairs: Vec<[u32; 2]> = items.into_iter().map(|(i, p)| [i, p]).collect();
+                e.pso(&self.gpu.pso("k_pt_set_batch"));
+                for chunk in pairs.chunks(128) {
+                    let a = PtSetBatchArgs { n: chunk.len() as u32, pad0: 0, pad1: 0, pad2: 0 };
+                    e.bytes(&a, 5);
+                    e.bytes_slice(chunk, 8);
+                    e.dispatch((chunk.len().div_ceil(64), 1, 1), 64);
+                }
+                e.unbind(8);
             }
         }
         // slot 3 was `bind`'s sliding-window ring; leave it as `bind` did
