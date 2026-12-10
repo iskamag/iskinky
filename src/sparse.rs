@@ -5,16 +5,22 @@
 //! See `docs/sparse-attention.md` for full architecture and mathematical details.
 //!
 //! For each of the 8 full-attention slots and each completed 32-token logical page, we store a
-//! compact 96-byte self-contained Platonic E8 descriptor per KV group (`8 * 96 = 768 B` per
+//! compact 96-byte 4 x sub-8 Platonic E8 + Haar descriptor per KV group (`8 * 96 = 768 B` per
 //! slot-page, always resident in VRAM even when cold pages live in Host RAM or on disk):
 //! ```text
 //! struct PageE8Desc {
-//!     kb_idx: [[u8; 16]; 3],  // 48 B: 3 residual E8 stages for H_8(k_bar)
-//!     dl_idx: [[u8; 16]; 2],  // 32 B: 2 residual E8 stages for H_8(k_delta)
-//!     kb_sc:  [u16; 3],       //  6 B: fp16 stage scales for k_bar
-//!     dl_sc:  [u16; 2],       //  4 B: fp16 stage scales for k_delta
-//!     dl_mlt: [u8; 6],        //  6 B: 16 x 3-bit log2 block multipliers for k_delta stage 0
-//! }                           // 96 B total (zero sequence-specific k_dc)
+//!     kb_idx: [[u8; 16]; 2],  // 32 B: 2 residual E8 stages for H_8(k_bar - mu_K - cb_sc * CB[cb_idx])
+//!     dh_idx: [u8; 16],       // 16 B: 1 E8 stage for H_8(((s2+s3) - (s0+s1)) / 4)
+//!     dl_idx: [u8; 16],       // 16 B: 1 E8 stage for H_8((s1 - s0) / 2)
+//!     dr_idx: [u8; 16],       // 16 B: 1 E8 stage for H_8((s3 - s2) / 2)
+//!     kb_sc:  [u16; 2],       //  4 B: fp16 stage scales for k_bar residual
+//!     dh_sc:  u16,            //  2 B: fp16 stage scale for d_half
+//!     dl_sc:  u16,            //  2 B: fp16 stage scale for d_lo
+//!     dr_sc:  u16,            //  2 B: fp16 stage scale for d_hi
+//!     cb_sc:  u16,            //  2 B: fp16 projection scale along CB[cb_idx] (0 if no frozen CB)
+//!     cb_idx: u8,             //  1 B: nearest frozen ProtoMem centroid (0..63)
+//!     spr:    [u8; 3],        //  3 B: 4 x 6-bit intra-sub-8 RMS spread r_s (step 0.05, [0, 3.15])
+//! }                           // 96 B total (zero per-sequence k_dc)
 //! ```
 //! Because `inkling2_loop` is NoPE (`rope.dimension_count == 0`), `PageE8Desc` depends only on the
 //! page's stored keys and is 100% invariant under relocation, prefix sharing, `.ikv` restore,

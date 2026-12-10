@@ -635,6 +635,7 @@ struct E8SumArgs {
     n_pages: u32, n_slots: u32, slot: u32, pt_wrap: u32,
     page0: u32, n_todo: u32, n_pos: u32, key_by_pid: u32,
     mode: u32, kivi_bits: u32, pad0: u32, pad1: u32,
+    cb_ptr: u64,
 }
 /// CPU-fallback per-head Platonic E8 scorer (`k_score_pages_e8` for `--kv-disk`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -642,6 +643,7 @@ struct E8ScoreArgs {
     slot: u32, n_slots: u32, n_cand: u32, q_off: u32,
     qclip_w: u32, pad0: u32, pad1: u32, pad2: u32,
     tau: f32, pad3: u32,
+    cb_ptr: u64,
 }
 /// Per-stream request entry in pinned ring for `k_e8_score_select_b` & `k_proto_eval_b` (`E8BatchReq` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -694,6 +696,7 @@ pub(super) struct SubQBuildArgs {
     pub skel_ptr: u64,
     pub norm_stride: u32,
     pub skel_m: u32,
+    pub e8_cb_ptr: u64,
 }
 /// Zero-sync batched Platonic E8 scorer + 2-Hop GPU SubQ2 + per-KV-group RR Top-K + Ballot Carry + T_cut
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -704,6 +707,7 @@ struct E8ScoreSelectBArgs {
     ballot_ptr: u64,
     tcut_ptr: u64,
     subq_ptr: u64,
+    cb_ptr: u64,
 }
 /// GPU-native 1-pass `e-means` shared codebook initializer (`k_proto_fit_codebook`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1050,6 +1054,19 @@ struct SparseState {
     subq_dispatches: Cell<u64>,
     /// Telemetry: number of GPU SubQ2 builds (`fit + assign + csr`)
     subq_builds: Cell<u64>,
+}
+
+impl SparseState {
+    /// Device pointer to the immutable offline ProtoMem codebook (`ref/inkling2-proto-cb.pcb`)
+    /// when loaded; `0` otherwise so `PageE8Desc` degrades cleanly to page-local Haar 2+3.
+    #[inline]
+    pub(super) fn e8_cb_ptr(&self) -> u64 {
+        if self.proto_cb_pages.get() == usize::MAX {
+            self.proto_cb_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64)
+        } else {
+            0
+        }
+    }
 }
 
 /// Options for `Engine::encode_prefill_ex` (SWA bounded replay & SCR repair).
