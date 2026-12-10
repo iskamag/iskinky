@@ -3,7 +3,10 @@
 
 Reads the dump written by `tests/paged_core/fold_oracle.rs` and:
   1. reproduces the engine's listed (selected pages + ProtoMem fold) attention output from the dump
-     and compares it with the probed `attn_z` (validates q/K/V/rel-bias/sink/scale reconstruction);
+     and compares it with the probed `attn_z` (validates q/K/V/rel-bias/sink/scale reconstruction).
+     The engine's fold cadence comes from the manifest (`cadence row|sb`): `row` is the fused
+     per-row fold the tile evaluates from the atoms (no per-sub-block `SteinTok` exists), `sb` the
+     legacy `SteinTok` table. `--cadence` overrides the record.
   2. computes exact attention over every stored key;
   3. decomposes the fold error: l_bg mass bias, v_bg direction, T_cut binding, prototype
      contamination (selected pages counted in the background), per-row vs per-sub-block query.
@@ -51,7 +54,8 @@ def load(d: pathlib.Path):
         p = line.split()
         if p[0] == "cfg":
             for i in range(1, len(p), 2):
-                cfg[p[i]] = int(p[i + 1])
+                v = p[i + 1]
+                cfg[p[i]] = int(v) if v.lstrip("-").isdigit() else v
             continue
         name, dtype = p[0], p[1]
         shape = tuple(int(x) for x in p[2:])
@@ -75,6 +79,7 @@ def load(d: pathlib.Path):
         a["tcut"] = a["tcut_all"][slot0:slot0 + a["stein"].shape[0]]  # per-sub-block view
         del a["tcut_all"]
     a["cfg_pos"] = cfg["P"]
+    a["cadence"] = cfg.get("cadence", "sb")   # dumps before the fused fold never recorded one
     if "kv" in a:
         a["_K"], a["_V"] = prep_kv(a)
     return a, cfg
@@ -169,6 +174,17 @@ def q_nat_kernel(a, row):
                    np.float32(0.0), np.float32(1.0))
     f = (clip * np.float32(a["tau"][row]) * np.float32(QSCALE)).astype(np.float64)
     return q32.astype(np.float64) * f[:, None]
+
+
+def engine_cadence(a, override):
+    return override or a.get("cadence", "sb")
+
+
+def engine_folds(a, state_row, row, sb):
+    """The engine's own fold at `row`: per-row from the state (fused cadence) or the dumped SteinTok."""
+    if state_row is None:
+        return [parse_stein(a["stein"][sb][g]) for g in range(NKV)]
+    return state_row(row, sb)["row"]
 
 
 def eff_ratio_of(st, n_cand, top_k):
@@ -313,7 +329,8 @@ def run_listed_fold(a, row, sel, folds, q=None, r=None):
     return apply_fold(listed_base(a, row, sel, q, r), folds)
 
 
-def run_listed(a, row, sel, sb):
+def run_listed(a, row, sel, sb, folds=None):
+    """Engine-shaped listed attention; `folds[g] = (l_bg, v_bg)` overrides the dumped `SteinTok`."""
     pos = a["cfg_pos"] + row
     out = np.zeros((NH, HD))
     q, r = q_scaled(a, row), r_scaled(a, row)
@@ -322,7 +339,7 @@ def run_listed(a, row, sel, sb):
         sel_mask = page_mask(let, sel[g])
         s = scores(a, row, g, pos, let[sel_mask], k[sel_mask], q, r)
         m, l, o = online(s, v[sel_mask])
-        lb, vb = parse_stein(a["stein"][sb][g])
+        lb, vb = parse_stein(a["stein"][sb][g]) if folds is None else folds[g]
         if np.isfinite(lb).all():
             m, l, o = fold(m, l, o, lb, vb)
         out[g * 3:g * 3 + 3] = o / l[:, None]
@@ -418,19 +435,22 @@ def rowfold_analysis(a, cfg, mgf_c):
           f"mgf_c={mgf_c:g}")
 
     # ---- validate the state formula against the engine's own SteinTok at the scoring rows ----
-    print("\nper-row `k_proto_eval_b` reconstruction of the dumped SteinTok (sub-block scoring rows):")
-    dl, dv = [], []
-    for sb in range(n_sb):
-        row = min((sb + 1) * sb_len, t_len) - 1
-        fr = state_row(row, sb)["row"]
-        for g in range(NKV):
-            lb_s, vb_s = parse_stein(a["stein"][sb][g])
-            lb, vb = fr[g]
-            both = np.isneginf(lb) & np.isneginf(lb_s)
-            dl.append(0.0 if both.all() else float(np.max(np.abs(np.where(both, 0.0, lb - lb_s)))))
-            dv.append(float(np.linalg.norm(vb - vb_s) / (np.linalg.norm(vb_s) + 1e-12)))
-    print(f"  max |dl_bg|={max(dl):.2e}   max rel|dv_bg|={max(dv):.2e}   heads={len(dl)}   "
-          f"=> formula {'OK' if max(dl) < 2e-3 and max(dv) < 2e-3 else 'MISMATCH'}")
+    if engine_cadence(a, None) == "row":
+        print("\nengine cadence is per-row: the tile evaluates the atoms itself (no `SteinTok` to check)")
+    else:
+        print("\nper-row `k_proto_eval_b` reconstruction of the dumped SteinTok (sub-block scoring rows):")
+        dl, dv = [], []
+        for sb in range(n_sb):
+            row = min((sb + 1) * sb_len, t_len) - 1
+            fr = state_row(row, sb)["row"]
+            for g in range(NKV):
+                lb_s, vb_s = parse_stein(a["stein"][sb][g])
+                lb, vb = fr[g]
+                both = np.isneginf(lb) & np.isneginf(lb_s)
+                dl.append(0.0 if both.all() else float(np.max(np.abs(np.where(both, 0.0, lb - lb_s)))))
+                dv.append(float(np.linalg.norm(vb - vb_s) / (np.linalg.norm(vb_s) + 1e-12)))
+        print(f"  max |dl_bg|={max(dl):.2e}   max rel|dv_bg|={max(dv):.2e}   heads={len(dl)}   "
+              f"=> formula {'OK' if max(dl) < 2e-3 and max(dv) < 2e-3 else 'MISMATCH'}")
 
     # ---- every row of the chunk ----
     variants = ["sb", "row", "row4", "row8", "row_mgf0", "row_gauss", "row_notcut",
@@ -449,7 +469,7 @@ def rowfold_analysis(a, cfg, mgf_c):
         fr = state_row(row, sb)
         f8 = state_row(min((row // 8) * 8 + 7, t_len - 1), sb)["row"]
         f4 = state_row(min((row // 4) * 4 + 3, t_len - 1), sb)["row"]
-        sb_folds = [parse_stein(a["stein"][sb][g]) for g in range(NKV)]
+        sb_folds = engine_folds(a, state_row, min((sb + 1) * sb_len, t_len) - 1, sb)
         reps = {
             "sb": apply_fold(base, sb_folds),
             "row": apply_fold(base, fr["row"]),
@@ -546,7 +566,7 @@ def longrange_analysis(a, cfg, mgf_c):
         sb = row // sb_len
         sel = sel_of(a, sb)
         fr = state_row(row, sb)["row"]
-        sb_folds = [parse_stein(a["stein"][sb][g]) for g in range(NKV)]
+        sb_folds = engine_folds(a, state_row, min((sb + 1) * sb_len, t_len) - 1, sb)
         qn = q_nat_kernel(a, row)
         sink = a["sink"][row].astype(np.float64)
         far = far_agg(a, row, sel)
@@ -603,15 +623,22 @@ def main():
     ap.add_argument("--mgf-c", type=float, default=None, help="override INK_PROTO_MGF_C (engine default 0.25)")
     ap.add_argument("--skip-rowfold", action="store_true", help="skip the per-row ProtoHeadState analysis")
     ap.add_argument("--i64-state", action="store_true", help="evaluate the fold from the exact i64 state (pre-atom)")
+    ap.add_argument("--cadence", choices=["row", "sb"], default=None,
+                    help="engine fold cadence to reconstruct (default: the dump's manifest record)")
     args = ap.parse_args()
     global FP16_ATOMS
     FP16_ATOMS = not args.i64_state
     a, cfg = load(pathlib.Path(args.dir))
     t_len, n_sb, sb_len = cfg["T"], cfg["n_sb"], cfg["sb_len"]
+    cadence = engine_cadence(a, args.cadence)
     print(f"P={cfg['P']} T={t_len} top_k={cfg['topk']} sink={cfg['sink']} recent={cfg['recent']} "
-          f"exec={cfg['exec']} slot={cfg['slot']} atoms={cfg['proto_atoms']}")
+          f"exec={cfg['exec']} slot={cfg['slot']} atoms={cfg['proto_atoms']} cadence={cadence}")
 
     rows = list(range(t_len)) if args.grid else [min((sb + 1) * sb_len, t_len) - 1 for sb in range(n_sb)]
+
+    # ---- the engine's own fold of a row: per-row (fused, evaluated in the tile) or the dumped SteinTok ----
+    mgf_c0 = args.mgf_c if args.mgf_c is not None else float(os.environ.get("INK_PROTO_MGF_C", "0.25"))
+    state_row = fold_ctx(a, cfg, mgf_c0)[0] if ("state" in a and cadence == "row") else None
 
     # ---- 1. validate the dump against the engine ----
     eng = a["attn_z"].reshape(t_len, NH, HD).astype(np.float64)
@@ -620,7 +647,7 @@ def main():
     for row in rows:
         sb = row // sb_len
         sel = a["sel"][sb].reshape(NKV, -1)[:, : int(a["n_sel"][sb])]
-        rep = run_listed(a, row, sel, sb)
+        rep = run_listed(a, row, sel, sb, engine_folds(a, state_row, row, sb) if cadence == "row" else None)
         mask = gate[row] > 1e-2
         d = np.abs(rep - eng[row] / np.maximum(gate[row], 1e-6))[mask]
         if d.size:
@@ -639,7 +666,7 @@ def main():
         sb = row // sb_len
         sel = a["sel"][sb].reshape(NKV, -1)[:, : int(a["n_sel"][sb])]
         exact = run_exact(a, row)
-        rep = run_listed(a, row, sel, sb)
+        rep = run_listed(a, row, sel, sb, engine_folds(a, state_row, row, sb) if cadence == "row" else None)
         err = np.linalg.norm(exact - rep) / (np.linalg.norm(exact) + 1e-9)
         st = far_stats(a, row, sel)
         zf = {g: z for tag, g, z, v, n in st if tag == "far"}
@@ -650,7 +677,7 @@ def main():
             if g not in zu or zu[g][0] is None:
                 continue
             za, va = zu[g]
-            lb, vb = parse_stein(a["stein"][sb][g])
+            lb, vb = engine_folds(a, state_row, row, sb)[g]
             if not np.isfinite(lb).all():
                 agg["nonfinite"] += 1
                 continue

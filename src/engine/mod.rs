@@ -577,8 +577,18 @@ struct PagedPrepArgs { a: KvPrepArgs, n_pages: u32, slot: u32, pt_wrap: u32, fla
 struct PagedBAttnArgs {
     a: AttnBArgs, n_pages: u32, slot: u32, pt_wrap: u32, min_kpos: u32,
     sel_off: u32, nkeys: u32, pad: [u32; 2],
-    /// `SteinTok * [total_list_slots][NKV]` background fold of a listed tile (`(0, 0, 0)` = off)
-    stein_base_lo: u32, stein_base_hi: u32, stein_list_stride: u32, stein_pad: u32,
+    /// fused per-row ProtoMem fold of the listed tile (`ProtoFold` in `src/hip_attn.hip`): the
+    /// pointers of `proto_fold_ptrs`, the head's `(seq, n_slots)`, the sub-block's fold word
+    /// (`u32::MAX` = the tile folds nothing), and `list_stride` (`0` = fold off)
+    pf: ProtoFoldArgs,
+}
+/// Fused per-row ProtoMem fold fields of a listed attention dispatch (`ProtoFoldArgs` in
+/// `src/hip_attn.hip`; `list_stride == 0` disables the fold).
+#[repr(C)] #[derive(Clone, Copy, Default)]
+struct ProtoFoldArgs {
+    atom_lo: u32, atom_hi: u32, mod_lo: u32, mod_hi: u32, state_lo: u32, state_hi: u32, tcut_lo: u32, tcut_hi: u32,
+    mod_n: u32, n_slots: u32, seq_or_fold0: u32, word: u32,
+    mgf_c: f32, list_stride: u32,
 }
 /// page -> page across every slot of the kind (`k_page_copy`: COW / prefix pinning)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1117,8 +1127,10 @@ struct PackedBAttnArgs {
     pt_base: u32, pt_stride: u32, qtiles_off: u32,
     /// META offsets of the per-tile page-set list offset (slot 7) and key count; 0: no listed tile
     sel_off0: u32, nkeys0: u32, pad: [u32; 3],
-    /// `SteinTok * [total_list_slots][NKV]` background fold of a listed tile (`(0, 0, 0)` = off)
-    stein_base_lo: u32, stein_base_hi: u32, stein_list_stride: u32, stein_pad: u32,
+    /// fused per-row ProtoMem fold of a listed tile (`ProtoFold` in `src/hip_attn.hip`): the
+    /// pointers of `proto_fold_ptrs`, `n_slots`, `fold0` (the META offset of the per-tile fold
+    /// words; `u32::MAX` = the tile folds nothing; `0` = off), and `list_stride` (`0` = fold off)
+    pf: ProtoFoldArgs,
 }
 #[repr(C)] #[derive(Clone, Copy)]
 struct ArgmaxBatchArgs {

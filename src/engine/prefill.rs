@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Offsets into the packed META buffer (`encode_prefill_packed_core` builds it; the per-layer
+/// dispatch and the INK_LOOP_KV backup read from it).
+type PackedMetaOffs = (
+    usize, // META slot
+    u32, u32, u32, u32, u32, // tok_seg, seg_seq, seg_t0, seg_len, seg_p0
+    u32, u32, usize, // qtiles, per-tile SWA key floor, n_qtiles (the first tile size)
+    u32, u32, usize, // the same for the second tile size
+    bool, usize, // any_swa_wrap, n_segs
+    [u32; 8], // per-tile page-set list offset / key count, [kind][tile size]
+    [[u32; 2]; 2], [u32; 2], [(u32, usize); 2], // kivi tail_pos0, kivi local rows, seal descriptors
+    [u32; 2], // per-tile fused-fold word, [tile size]
+);
+
 #[derive(Clone, Copy)]
 pub(super) struct PfSparseSub {
     seq: usize,
@@ -746,13 +759,11 @@ impl Engine {
             let mut pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos, ..Default::default() };
             let kind = if l.swa { 0 } else { 1 };
             if !l.swa && pf_sparse {
-                // Listed sparse tiles fold the ProtoMem background (unselected far mass) exactly like
-                // decode; `k_proto_eval_b` writes one `SteinTok` per sub-block below.
+                // Listed sparse tiles fold the ProtoMem background (unselected far mass) per row in
+                // the tile from each row's own query, tau and sink (`at_proto_fold`).
                 let fold = self.sparse_prefill_fold();
-                let (stein_lo, stein_hi, stein_stride) = if fold { self.stein_tok_base_ptr() } else { (0, 0, 0) };
-                pa.stein_base_lo = stein_lo;
-                pa.stein_base_hi = stein_hi;
-                pa.stein_list_stride = stein_stride;
+                pa.pf = if fold { self.proto_fold_ptrs().unwrap_or_default() } else { ProtoFoldArgs::default() };
+                pa.pf.seq_or_fold0 = seq as u32;
                 // Sparse Quest full-attention prefill: score the pages older than each sub-block's own
                 // last token, keeping the newest `recent` pages dense for exact causal self-attention.
                 let done_pages = p0 / crate::paged::KV_BLK;
@@ -763,6 +774,7 @@ impl Engine {
                 let n_sb = t.div_ceil(sb_len);
                 let mut pf_reqs: Vec<QuestSelectReq> = Vec::with_capacity(n_sb);
                 let mut sb_spans: Vec<(usize, usize)> = Vec::with_capacity(n_sb);
+                let mut sb_words: Vec<u32> = Vec::with_capacity(n_sb);
                 for sb in 0..n_sb {
                     let sb0 = sb * sb_len;
                     let sb1 = (sb0 + sb_len).min(t);
@@ -776,12 +788,15 @@ impl Engine {
                         total_pages: sb_total_pages,
                         cand_end: Some(cand_end),
                         q_off: b.q + ((sb1 - 1) * NH * HD) as u32,
-                        sink_off: if fold { b.sink + ((sb1 - 1) * NH) as u32 } else { u32::MAX },
+                        sink_off: u32::MAX,
                         tau,
                         parity: 0,
                         emit_pf: sb + 1 == n_sb,
                     });
                     sb_spans.push((sb0, sb1 - sb0));
+                    sb_words.push(if fold {
+                        self.sparse_prefill_fold_word(seq, Some(cand_end), sb_total_pages)
+                    } else { u32::MAX });
                 }
                 let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &pf_reqs);
                 let list_stride = self.list_stride();
@@ -808,7 +823,7 @@ impl Engine {
                 } else {
                     ((p0 + t) & !(crate::paged::KV_BLK - 1)) as u32
                 };
-                for (&(sb0, sbn), &(sel_off, n_sel)) in sb_spans.iter().zip(&sel_res) {
+                for (&(sb0, sbn), (&(sel_off, n_sel), &word)) in sb_spans.iter().zip(sel_res.iter().zip(&sb_words)) {
                     let mut aa_sub = aa;
                     aa_sub.t = sbn as u32;
                     aa_sub.p0 = (p0 + sb0) as u32;
@@ -822,6 +837,7 @@ impl Engine {
                     pa_sub.a = aa_sub;
                     pa_sub.sel_off = sel_off;
                     pa_sub.nkeys = (n_sel * crate::paged::KV_BLK) as u32;
+                    pa_sub.pf.word = word;
                     let use_qt16 = sbn > 16;
                     let (aqt, atg) = if use_qt16 { (16usize, 256usize) } else { (8usize, 128usize) };
                     if self.slot_kivi(false) {
@@ -1448,6 +1464,15 @@ impl Engine {
                 meta.extend(std::iter::repeat(0u32).take(n_tiles));
             }
         }
+        // Per-tile fold word of the fused per-row ProtoMem fold (`u32::MAX`: the tile folds nothing);
+        // only a sparse Quest sub-block's tiles get one. Same order as the page-set arrays.
+        let fold_row = self.sparse_prefill_fold();
+        let mut fold_offs = [0u32; 2];
+        for (qi, &qt) in tile_qts.iter().enumerate() {
+            let n_tiles: usize = segs.iter().enumerate().filter(|&(si, s)| is_pf_seg(si, s)).map(|(_, s)| s.len.div_ceil(qt)).sum();
+            fold_offs[qi] = meta.len() as u32;
+            meta.extend(std::iter::repeat(u32::MAX).take(n_tiles));
+        }
         let mut kivi_tail_offs = [[0u32; 2]; 2];
         let mut kivi_loc_offs = [0u32; 2];
         if self.any_kivi() && (n_qtiles > 0 || n_qtiles8 > 0) {
@@ -1642,12 +1667,14 @@ impl Engine {
                                 emit_pf: true,
                             });
                             let nk = (n_sel * crate::paged::KV_BLK) as u32;
+                            let fw = if fold_row { self.sparse_prefill_fold_word(s.seq, None, total_pages) } else { u32::MAX };
                             for (qi, &qt) in tile_qts.iter().enumerate() {
                                 let nt = s.len.div_ceil(qt);
                                 for q in 0..nt {
                                     let tile = tile_base[qi] + q;
                                     meta[set_offs[4 + qi * 2] as usize + tile] = sel_off;
                                     meta[set_offs[4 + qi * 2 + 1] as usize + tile] = nk;
+                                    meta[fold_offs[qi] as usize + tile] = fw;
                                 }
                             }
                         } else {
@@ -1655,6 +1682,7 @@ impl Engine {
                             let (sink_pages, recent_pages) = self.sparse_window();
                             let n_sb = s.len.div_ceil(sb_len);
                             let mut sb_sel: Vec<(u32, u32)> = Vec::with_capacity(n_sb);
+                            let mut sb_fold: Vec<u32> = Vec::with_capacity(n_sb);
                             for sb in 0..n_sb {
                                 let sb0 = sb * sb_len;
                                 let sb1 = (sb0 + sb_len).min(s.len);
@@ -1675,14 +1703,17 @@ impl Engine {
                                     emit_pf: sb + 1 == n_sb,
                                 });
                                 sb_sel.push((sel_off, (n_sel * crate::paged::KV_BLK) as u32));
+                                sb_fold.push(if fold_row { self.sparse_prefill_fold_word(s.seq, Some(cand_end), sb_total_pages) } else { u32::MAX });
                             }
                             for (qi, &qt) in tile_qts.iter().enumerate() {
                                 let nt = s.len.div_ceil(qt);
                                 for q in 0..nt {
                                     let tile = tile_base[qi] + q;
-                                    let (sel, nk) = sb_sel[(q * qt) / sb_len];
+                                    let sub = (q * qt) / sb_len;
+                                    let (sel, nk) = sb_sel[sub];
                                     meta[set_offs[4 + qi * 2] as usize + tile] = sel;
                                     meta[set_offs[4 + qi * 2 + 1] as usize + tile] = nk;
+                                    meta[fold_offs[qi] as usize + tile] = sb_fold[sub];
                                 }
                             }
                             self.listed_prefills.set(self.listed_prefills.get() + n_full_layers);
@@ -1731,7 +1762,7 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        let meta_offs = (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc);
+        let meta_offs = (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, segs.len(), set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc, fold_offs);
 
         let tap_on = self.dspark_enabled();
         let prev_in_packed = self.in_packed.replace(is_wide_verify || !dec_segs.is_empty());
@@ -2081,7 +2112,7 @@ impl Engine {
     /// INK_LOOP_KV `l02` packed prefill: save (dir 0) or restore (dir 1) the owner's chunk rows that a
     /// late reader's prep overwrites. The kernel maps the flat packed token index to (seq, pos) through
     /// the same META the packed prep reads; each entry holds one slot's K or V rows for every token.
-    fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &(usize, u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [[u32; 2]; 2], [u32; 2], [(u32, usize); 2])) {
+    fn packed_loopkv_bak(&self, e: &Enc, dir: u32, t: usize, slots: &[usize], meta_offs: &PackedMetaOffs) {
         let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, _, seg_p0_off, ..) = *meta_offs;
         let slot_stride = HD * self.kvb;
         let need = 2 * 24 * t * NKV * slot_stride;
@@ -2140,7 +2171,7 @@ impl Engine {
         pf_sparse_subs: &[PfSparseSub],
         sum_pages: &[(usize, usize, usize)],
         hist_stride_opt: Option<usize>,
-        meta_offs: (usize, u32, u32, u32, u32, u32, u32, u32, usize, u32, u32, usize, bool, usize, [u32; 8], [[u32; 2]; 2], [u32; 2], [(u32, usize); 2]),
+        meta_offs: PackedMetaOffs,
         kivi_defer_tails: &[(usize, usize, usize, bool)],
         slot: usize,
         ip: usize,
@@ -2151,7 +2182,7 @@ impl Engine {
         pinned: &[usize],
     ) -> usize {
         let save_hist = if !self.in_cd_tail.get() { hist_stride_opt } else { None };
-        let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc) = meta_offs;
+        let (meta_slot, tok_seg_off, seg_seq_off, seg_t0_off, seg_len_off, seg_p0_off, qtiles_off, qtile_klo_off, n_qtiles, qtiles8_off, qtile8_klo_off, n_qtiles8, any_swa_wrap, n_segs, set_offs, kivi_tail_offs, kivi_loc_offs, kivi_seal_desc, fold_offs) = meta_offs;
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -2318,6 +2349,9 @@ impl Engine {
 
         // Attention reads PT (slot 8) and META (slot 9) before we unbind 9 for state_upd.
         let topk = self.pf_topk_now();
+        // ProtoMem fold of the full-attention listed tiles: fused per row in the tile (`at_proto_fold`),
+        // or off (`INK_SPARSE_PREFILL_FOLD=0`); prefill never writes a `SteinTok`.
+        let fold = !l.swa && !pf_sparse_subs.is_empty() && self.sparse_prefill_fold();
         let swin = self.pf_swa_now().min(self.swa_win_probe[slot] as usize);
         let aa = AttnBArgs {
             t: tt, p0: 0, ring: 0, cap: 0, k_base: 0, v_base: 0,
@@ -2349,7 +2383,7 @@ impl Engine {
                     total_pages: sub.total_pages,
                     cand_end: sub.cand_end,
                     q_off: b.q + (sub.q_tok_idx * NH * HD) as u32,
-                    sink_off: if self.sparse_prefill_fold() { b.sink + (sub.q_tok_idx * NH) as u32 } else { u32::MAX },
+                    sink_off: u32::MAX,
                     tau,
                     parity: 0,
                     emit_pf: sub.emit_pf,
@@ -2386,12 +2420,12 @@ impl Engine {
         // the tile's page set (list offset and key count per tile) lives in META after the tile tables
         let set = if l.swa { 0 } else { 4 };
         let set = &set_offs[set + if use_qt16 { 0 } else { 2 }..set + if use_qt16 { 0 } else { 2 } + 2];
-        let (stein_base_lo, stein_base_hi, stein_list_stride) =
-            if self.sparse_prefill_fold() { self.stein_tok_base_ptr() } else { (0, 0, 0) };
+        let mut pf = if fold { self.proto_fold_ptrs().unwrap_or_default() } else { ProtoFoldArgs::default() };
+        pf.seq_or_fold0 = fold_offs[if use_qt16 { 0 } else { 1 }];
         let pba = PackedBAttnArgs {
             a: aa, n_pages, slot: slot_i, pt_wrap, pad0: if l.swa { klo_off } else { 0 }, pt_base, pt_stride, qtiles_off: q_off,
             sel_off0: set[0], nkeys0: set[1], pad: [pf_hot_desc.0, pf_hot_desc.1, 0],
-            stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0,
+            pf,
         };
         if let Some(ps) = self.page_sets.as_ref() { e.buf(ps, 0, 7); }
         let atg = if use_qt16 { 256usize } else { 128usize };

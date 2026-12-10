@@ -2294,21 +2294,20 @@ impl Engine {
             e.pso(&self.gpu.pso("k_proto_accum_pages"));
             e.bytes(&a, 5);
             e.dispatch((st.n_slots, NKV, 1), 128);
-            // Refresh the evaluator atoms in the same encoder: every `k_proto_eval_b` then reads the
-            // normalized fp16 form (4x less state traffic) instead of this i64 accumulator.
-            if Self::proto_atoms_on() {
-                if let Some(ab) = st.atom_buf.as_ref() {
-                    e.buf(ab, 0, 10);
-                    e.pso(&self.gpu.pso("k_proto_atoms"));
-                    let aa = ProtoAtomArgs {
-                        seq: seq as u32, n_slots: st.n_slots as u32, pad0: 0, pad1: 0,
-                        state_ptr: st.stein_buf.as_ref().unwrap().dev_ptr() as u64,
-                        out_ptr: ab.dev_ptr() as u64,
-                    };
-                    e.bytes(&aa, 5);
-                    e.dispatch((st.n_slots, NKV, 1), 128);
-                    e.unbind(10);
-                }
+            // Refresh the evaluator atoms in the same encoder: both the fused per-row prefill fold
+            // (`at_proto_fold`) and decode (`k_proto_eval_b`, unless `INK_PROTO_ATOMS=0`) read the
+            // normalized fp16 form (4x less state traffic) instead of the i64 accumulator.
+            if let Some(ab) = st.atom_buf.as_ref() {
+                e.buf(ab, 0, 10);
+                e.pso(&self.gpu.pso("k_proto_atoms"));
+                let aa = ProtoAtomArgs {
+                    seq: seq as u32, n_slots: st.n_slots as u32, pad0: 0, pad1: 0,
+                    state_ptr: st.stein_buf.as_ref().unwrap().dev_ptr() as u64,
+                    out_ptr: ab.dev_ptr() as u64,
+                };
+                e.bytes(&aa, 5);
+                e.dispatch((st.n_slots, NKV, 1), 128);
+                e.unbind(10);
             }
         }
         e.unbind(3);
@@ -2715,6 +2714,58 @@ impl Engine {
     /// denominator). `INK_SPARSE_PREFILL_FOLD=0` disables it for A/B measurement.
     pub(super) fn sparse_prefill_fold(&self) -> bool {
         std::env::var("INK_SPARSE_PREFILL_FOLD").ok().as_deref() != Some("0")
+    }
+
+    /// Fold word of a prefill sub-block over `total_pages` with candidate ceiling `cand_end`
+    /// (`None` = the decode ceiling `total_pages - recent_pages`): the pages the selection drops
+    /// (`n_cand - min(top_k, n_cand)`, the mass the fold claims) with `proto_only` in bit 31, or
+    /// `u32::MAX` when it drops none. Counted exactly as `sparse_select_batch_gpu` counts `n_cand`.
+    pub(super) fn sparse_prefill_fold_word(&self, seq: usize, cand_end: Option<usize>, total_pages: usize) -> u32 {
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return u32::MAX };
+        let c0 = st.cfg.sink_pages;
+        let c1 = match cand_end {
+            Some(ce) => ce,
+            None => total_pages.saturating_sub(st.cfg.recent_pages).max(c0),
+        };
+        let pg = self.paged.borrow();
+        let Some(p) = pg.as_ref() else { return u32::MAX };
+        let entries = &p.seqs[seq].full.entries;
+        let lim = total_pages.min(entries.len());
+        let n_cand = (c0.min(lim)..c1.min(lim))
+            .filter(|&page| !st.key_by_pid || entries[page] != crate::paged::INVALID)
+            .count();
+        let pages = n_cand.saturating_sub(if st.proto_only { 0 } else { st.cfg.top_k });
+        // A dropped mass of zero still folds a mounted `.ipm` module, and `k = 0` mode folds the
+        // whole state (`M_bg = M_tot`); only "nothing at all to fold" skips the tile.
+        if pages == 0 && !st.proto_only && st.proto_mod_atoms.get() == 0 { return u32::MAX; }
+        pages as u32 | ((st.proto_only as u32) << 31)
+    }
+
+    /// Fused-fold pointers of the listed prefill tile (`seq_or_fold0` and `word` are the caller's):
+    /// the atoms, i64 state and `T_cut` the evaluator reads, and the mounted `.ipm` atoms. `None`
+    /// when none of them exists (a mounted module alone still folds).
+    pub(super) fn proto_fold_ptrs(&self) -> Option<ProtoFoldArgs> {
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref()?;
+        let atoms = st.atom_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
+        let state = st.stein_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
+        let (mod_lo, mod_hi) = st.proto_mod_buf.borrow().as_ref()
+            .map_or((0, 0), |b| (b.dev_ptr() as u32, ((b.dev_ptr() as usize) >> 32) as u32));
+        if atoms == 0 && state == 0 && mod_lo == 0 && mod_hi == 0 { return None; }
+        let tcut = st.tcut_buf.dev_ptr() as u64;
+        Some(ProtoFoldArgs {
+            atom_lo: atoms as u32, atom_hi: (atoms >> 32) as u32,
+            mod_lo, mod_hi,
+            state_lo: state as u32, state_hi: (state >> 32) as u32,
+            tcut_lo: tcut as u32, tcut_hi: (tcut >> 32) as u32,
+            mod_n: st.proto_mod_atoms.get() as u32,
+            n_slots: st.n_slots as u32,
+            seq_or_fold0: 0,
+            word: 0,
+            mgf_c: st.proto_mgf_c,
+            list_stride: self.list_stride() as u32,
+        })
     }
 
     /// Whether sparse prefill publishes and reads the Cross-Layer Ballot Carry (the default).

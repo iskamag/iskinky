@@ -1,5 +1,6 @@
 //! Mass-fold oracle: dump one sparse-prefill chunk's real attention inputs, exact context K/V,
-//! selector lists, `SteinTok`/`T_cut`, and the `ProtoMem` module for offline float64 analysis.
+//! selector lists, `T_cut`, and the `ProtoMem` module for offline float64 analysis.
+//! The manifest records `cadence row` (fused per-row fold, no `SteinTok` written) or `off`.
 //!
 //! Real data only (`INK_LISP_DIR`, default `target/mi/mezzano_lisp`). Shape of the dump:
 //!   sink_pages/recent/top_k/P/T/exec/slot  -> `manifest.txt`
@@ -276,9 +277,14 @@ fn fold_oracle_dump() {
         out.raw("proto_state.u8", "u8", &[n_heads, per], &raw);
     }
 
+    let cadence = if std::env::var("INK_SPARSE_PREFILL_FOLD").ok().as_deref() == Some("0") {
+        "off"
+    } else {
+        "row"
+    };
     out.finish(&format!(
         "cfg P {p_pos} T {t_len} topk {top_k} sink {head} recent {recent} ip {ip} exec {exec} slot {slot_i} \
-         n_sb {n_sb} sb_len {sb_len} n_pages {n_pages} proto_atoms {}",
+         n_sb {n_sb} sb_len {sb_len} n_pages {n_pages} proto_atoms {} cadence {cadence}",
         proto.n_atoms
     ));
     println!("[oracle] dumped {} bytes to {}", std::fs::read_dir(&dir).unwrap().count(), dir.display());

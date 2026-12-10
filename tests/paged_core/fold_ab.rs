@@ -1,10 +1,11 @@
-//! Two controlled A/Bs on a real long prompt, without a dense reference (infeasible past ~64K):
+//! Controlled A/Bs on a real long prompt, without a dense reference (infeasible past ~64K), all
+//! teacher-forced on the first arm's own fed tokens:
 //!
-//! 1. `atoms` — the normalized fp16 evaluator atoms (`k_proto_atoms` / `ProtoAtomFull`) vs the exact
-//!    i64 `ProtoHeadState` path (`INK_PROTO_ATOMS=0`). Same engine, same corpus, same teacher tokens;
-//!    the KLD must be ~0, i.e. the fold's state-read reduction changed no arithmetic that matters.
-//! 2. `fold` — the ProtoMem prefill fold on vs off (`INK_SPARSE_PREFILL_FOLD=0` + `INK_SPARSE_STEIN_OFF`),
-//!    teacher-forced, to price the fold at the real context on two distributions.
+//! 1. `fold` — the fused per-row ProtoMem prefill fold (shipped; evaluated in the tile, one query
+//!    per row) vs fold off (`INK_SPARSE_PREFILL_FOLD=0` + `INK_SPARSE_STEIN_OFF`).
+//! 2. `atoms` — decode-time normalized fp16 evaluator atoms (`k_proto_atoms` / `ProtoAtomFull`) vs
+//!    the exact i64 `ProtoHeadState` path (`INK_PROTO_ATOMS=0`). The KLD must be ~0, i.e. the
+//!    evaluator's state-read reduction changed no arithmetic that matters.
 //!
 //!   INK_AB_DOC=target/mi/mezzano_lisp INK_AB_CTX=262144 INK_AB_KVHOST=1 \
 //!     ./tools/inkdev.sh test paged_core --paged -- fold_ab
@@ -72,13 +73,7 @@ fn run(toks: &[u32], ctx: usize, sparse: SparseCfg, kv_host: bool, teacher: Opti
     let pre = eng.logits().to_vec();
     let pre_tok = tok;
     if std::env::var_os("INK_AB_DEBUG").is_some() {
-        let mut lbg = f32::NAN;
-        if eng.proto_mem_dispatches() > 0 {
-            let slot = eng.debug_prefill_list_slot(0);
-            let st = eng.debug_stein_tok(slot);
-            lbg = f32::from_le_bytes(st[0..4].try_into().unwrap());
-        }
-        eprintln!("[fold_ab] listed={} proto_dispatches={} sb0 l_bg[0]={lbg:?}",
+        eprintln!("[fold_ab] listed={} proto_dispatches={}",
                   eng.listed_prefills.get(), eng.proto_mem_dispatches());
     }
     let mut pos = toks.len();
@@ -139,15 +134,15 @@ fn fold_ab() {
     println!("[fold_ab] doc={dir} ctx={ctx} prompt={} tok ({} pages) k={k} recent={recent} kvhost={kv_host}",
              toks.len(), toks.len() / KV_BLK);
 
-    // Arm A: shipped path. The tokens it actually fed are the shared teacher for every other arm.
+    // Arm A: shipped path (fused per-row prefill fold + atoms decode). Its fed tokens are the shared teacher.
     std::env::remove_var("INK_PROTO_ATOMS");
     let (pre_a, _pre_tok, teacher, lg_a) = run(&toks, ctx, sparse, kv_host, None, steps);
 
-    // 1. atoms vs exact i64 state, both on A's inputs (same fold formula).
+    // 1. decode atoms vs exact i64 state (`INK_PROTO_ATOMS=0` affects decode `k_proto_eval_b`).
     std::env::set_var("INK_PROTO_ATOMS", "0");
-    let (pre_b, _, _, lg_b) = run(&toks, ctx, sparse, kv_host, Some(&teacher), steps);
+    let (pre_i64, _, _, lg_i64) = run(&toks, ctx, sparse, kv_host, Some(&teacher), steps);
     std::env::remove_var("INK_PROTO_ATOMS");
-    println!("[fold_ab] atoms vs i64: {}", steps_stats(&lg_a, &lg_b, &pre_a, &pre_b));
+    println!("[fold_ab] atoms vs i64 (decode): {}", steps_stats(&lg_a, &lg_i64, &pre_a, &pre_i64));
 
     // 2. fold on vs off on the same inputs (prefill fold off + decode fold off).
     std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0");
@@ -155,7 +150,7 @@ fn fold_ab() {
     let (pre_off, _, _, lg_off) = run(&toks, ctx, sparse, kv_host, Some(&teacher), steps);
     std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
     std::env::remove_var("INK_SPARSE_STEIN_OFF");
-    println!("[fold_ab] fold on vs off: {}", steps_stats(&lg_a, &lg_off, &pre_a, &pre_off));
+    println!("[fold_ab] per-row vs fold off: {}", steps_stats(&lg_a, &lg_off, &pre_a, &pre_off));
 
     // 2b. prefill fold off only (decode fold stays on), to split prefill vs decode contributions.
     std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0");

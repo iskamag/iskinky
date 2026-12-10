@@ -68,6 +68,15 @@ struct ProtoAtomFull {
     ulong  pad;         //   8 B: 16-byte align
 };
 static_assert(sizeof(ProtoAtomFull) == 784u, "ProtoAtomFull layout mismatch");
+// The fused per-row fold in src/hip_attn.hip (compiled first) addresses these records by byte offset.
+static_assert(sizeof(ProtoAtom) == AT_PF_MOD_STRIDE && offsetof(ProtoAtom, mu_v) == AT_PF_MU_V_OFF
+               && offsetof(ProtoAtom, count) == AT_PF_CNT_OFF_MOD,
+               "ProtoAtom layout vs AT_PF_MOD_STRIDE / AT_PF_MU_V_OFF / AT_PF_CNT_OFF_MOD");
+static_assert(sizeof(ProtoAtomFull) == AT_PF_FULL_STRIDE && offsetof(ProtoAtomFull, mu_v) == AT_PF_MU_V_OFF
+               && offsetof(ProtoAtomFull, var_k) == AT_PF_VAR_K_OFF && offsetof(ProtoAtomFull, count) == AT_PF_CNT_OFF_FULL,
+               "ProtoAtomFull layout vs AT_PF_FULL_STRIDE / AT_PF_MU_V_OFF / AT_PF_VAR_K_OFF / AT_PF_CNT_OFF_FULL");
+static_assert(sizeof(ProtoHeadState) == AT_PROTO_STATE_BYTES && PROTO_K == AT_PROTO_K
+               && (double) PROTO_MASS_CAP == (double) AT_PROTO_MASS_CAP, "proto constants vs src/hip_attn.hip");
 
 // `k_proto_atoms`: normalize one stream's i64 `ProtoHeadState` into `ProtoAtomFull`.
 struct ProtoAtomArgs {

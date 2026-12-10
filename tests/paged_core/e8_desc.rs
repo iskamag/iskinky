@@ -203,7 +203,8 @@ fn mounted_ikv_reproduces_raw_prefill_logits() {
 
 /// Sparse KLD against exact attention (a `top_k` above the page count disables pruning, and with it
 /// the ProtoMem background fold). `sparse_prefill=false` keeps the prefill exact so decode-time page
-/// selection is the only difference; `stein` re-enables the ProtoMem background fold.
+/// selection is the only difference; `stein` re-enables the ProtoMem background fold. The last two
+/// cells compare the fused per-row prefill fold against fold-off (`INK_SPARSE_PREFILL_FOLD=0`).
 #[test]
 #[ignore]
 fn sparse_decode_kld_vs_exact_attention() {
@@ -254,18 +255,28 @@ fn sparse_decode_kld_vs_exact_attention() {
     let mut teacher: Vec<u32> = Vec::with_capacity(steps);
     teacher.push(dense_pre_tok);
     teacher.extend_from_slice(&dense_tok[..steps - 1]);
-    for (k, stein, spf) in [(8, false, false), (16, false, false), (32, false, false), (8, true, false), (8, false, true)] {
-        let tag = format!("sparse k={k}{}{}", if stein { "+stein" } else { "" }, if spf { "+sparse-prefill" } else { "" });
+    let cells = [(8, false, false, true), (16, false, false, true), (32, false, false, true),
+                 (8, true, false, true), (8, false, true, true),
+                 (8, true, true, true), (8, true, true, false)];
+    for (k, stein, spf, fold_on) in cells {
+        let tag = format!("sparse k={k}{}{}{}", if stein { "+stein" } else { "" }, if spf { "+sparse-prefill" } else { "" },
+                          if spf && !fold_on { " fold-off" } else { "" });
+        if fold_on { std::env::remove_var("INK_SPARSE_PREFILL_FOLD"); }
+        else { std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0"); }
         let (lg, _, tok, _) = run(SparseCfg { top_k: k, prefetch_k: 0, sink_pages: 2, recent_pages: 2 }, stein, spf, Some(&teacher), &tag);
+        std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
         let mut sum_kl = 0.0f64;
         let mut agree = 0usize;
+        let mut per_step = Vec::with_capacity(lg.len());
         for (a, b) in dense_lg.iter().zip(&lg) {
             let (kl, ap, aq, _) = kld(a, b, 0.0);
+            per_step.push(format!("{kl:.4}"));
             sum_kl += kl;
             agree += usize::from(ap == aq);
         }
         let tok_agree = dense_tok.iter().zip(&tok).filter(|(a, b)| a == b).count(); // free-running argmax
-        eprintln!("[e8_desc] {tag} vs exact ({ntok} tok): mean KLD={:.6}, argmax {agree}/{steps}, tokens {tok_agree}/{steps}", sum_kl / steps as f64);
+        eprintln!("[e8_desc] {tag} vs exact ({ntok} tok): mean KLD={:.6}, argmax {agree}/{steps}, tokens {tok_agree}/{steps} [{}]",
+                  sum_kl / steps as f64, per_step.join(" "));
     }
 }
 

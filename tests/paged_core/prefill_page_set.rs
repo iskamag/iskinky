@@ -198,6 +198,13 @@ fn sparse_prefill_and_packed_replay_parity() {
     assert!(sp_forget_a.iter().all(|x| x.is_finite()), "sparse prefill with forget holes must be finite");
     bits_eq(&sp_forget_a, &sp_forget_b, "sparse prefill with forget holes determinism");
 
+    // The shipped per-row fold is live (not silently inert): the A/B knob must move the logits.
+    std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0");
+    let (sp_nofold, _) = run_single_sp(false);
+    std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
+    let moved = sp_single_a.iter().zip(&sp_nofold).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert!(moved > 0, "the sparse prefill's ProtoMem fold must move the logits ({moved}/{} differ)", sp_single_a.len());
+
     // 2. Packed sparse Quest prefill (`prefill_packed`, 2 streams with 128-tok continuations -> 2 sub-blocks each)
     let run_packed_sp = || -> (Vec<f32>, Vec<f32>, usize) {
         eng.reset_stream(0);
@@ -225,6 +232,14 @@ fn sparse_prefill_and_packed_replay_parity() {
     assert!(lp_packed >= 16, "packed sparse prefill (2 streams x 8 full layers) must run Quest listed attention, got {lp_packed}");
     assert!(pk0.iter().all(|x| x.is_finite()) && pk1.iter().all(|x| x.is_finite()));
     bits_eq(&pk0, &pk1, "packed sparse prefill parity across identical streams");
+
+    // The fused per-row fold is live in the packed path and moves logits vs fold-off.
+    std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0");
+    let (pk_off, _, _) = run_packed_sp();
+    std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
+    let moved_off = pk0.iter().zip(&pk_off).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+    assert!(moved_off > 0, "the packed sparse prefill's ProtoMem fold must move the logits ({moved_off}/{} differ)", pk0.len());
+    assert!(pk_off.iter().all(|x| x.is_finite()), "fold-off must stay finite");
 
     // 3. Packed Sarathi SWA Replay vs Synchronous `attach_range` (`replay_window`) parity!
     // Use real tokenized prose so greedy tokens have genuine semantic margins (not random-token ties).

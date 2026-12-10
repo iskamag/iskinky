@@ -1,7 +1,7 @@
 //! Prefill fold attribution at the production point (`--sparse-topk 32 --sparse-recent 32`): the
-//! full-attention output (`attn_z`, post-gate) of the last chunk's rows, in three prefills that share
-//! a **dense prefix** (identical prior K/V and hidden state) and differ only in the last chunk —
-//! dense, sparse with the ProtoMem fold, sparse without it — compared per (row, head).
+//! full-attention output (`attn_z`, post-gate) of the last chunk's rows, in three prefills that
+//! share a **dense prefix** (identical prior K/V and hidden state) and differ only in the last
+//! chunk — dense, sparse with the per-row ProtoMem fold, sparse without it — compared per (row, head).
 //!
 //! That isolates the fold from the selection and from the cascade: all three runs see the same keys
 //! for the same rows. `bias` is the share of the error vector that is constant across the chunk's
@@ -53,10 +53,11 @@ fn real_tokens(tk: &Tokenizer, want: usize) -> Vec<u32> {
 
 /// Prefill `toks` in `chunk`-sized pieces with a **dense prefix** and return the last chunk's
 /// `attn_z` `[rows][NH*HD]`. Only the last chunk varies: `sparse_last` selects sparse prefill there,
-/// `fold` sets `INK_SPARSE_PREFILL_FOLD`.
+/// `fold` enables the fused per-row ProtoMem fold.
 fn attn_z(toks: &[u32], chunk: usize, top_k: usize, recent: usize, sparse_last: bool, fold: bool) -> Vec<f32> {
     std::env::set_var("INK_SPARSE_PREFILL", "0");
-    if fold { std::env::remove_var("INK_SPARSE_PREFILL_FOLD"); } else { std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0"); }
+    if fold { std::env::remove_var("INK_SPARSE_PREFILL_FOLD"); }
+    else    { std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0"); }
     let eng = Engine::load_with_opts(&model(), LoadOpts {
         max_ctx: (toks.len() + 8).div_ceil(64) * 64,
         streams: 1,
@@ -101,8 +102,8 @@ fn attn_z(toks: &[u32], chunk: usize, top_k: usize, recent: usize, sparse_last: 
     std::env::remove_var("INK_SPARSE_PREFILL");
     std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
     if std::env::var_os("INK_AB_DEBUG").is_some() {
-        eprintln!("[fold_ab] sparse_last={sparse_last} fold={fold} listed={} sparse={} nlist_slots={}",
-                  eng.listed_prefills.get(), eng.sparse_on(), eng.paged_decode());
+        eprintln!("[fold_ab] sparse_last={sparse_last} fold={fold:?} listed={} proto_dispatch={} sparse={} nlist_slots={}",
+                  eng.listed_prefills.get(), eng.proto_mem_dispatches(), eng.sparse_on(), eng.paged_decode());
     }
     let pb = eng.probe.borrow();
     let pc = pb.as_ref().unwrap();
@@ -168,8 +169,8 @@ fn fold_attn_ab() {
     };
     let (e_with, b_with, n_with) = stats(&with);
     let (e_without, b_without, n_without) = stats(&without);
-    println!("[fold_ab] fold ON  vs dense: relErr {e_with:.4}, row-constant share {b_with:.3}, |o| ratio {n_with:.3}");
-    println!("[fold_ab] fold OFF vs dense: relErr {e_without:.4}, row-constant share {b_without:.3}, |o| ratio {n_without:.3}");
+    println!("[fold_ab] fold per-row vs dense: relErr {e_with:.4}, row-constant share {b_with:.3}, |o| ratio {n_with:.3}");
+    println!("[fold_ab] fold OFF     vs dense: relErr {e_without:.4}, row-constant share {b_without:.3}, |o| ratio {n_without:.3}");
 
     // per-head relErr, so a few loud heads cannot hide the rest
     let mut per_head: Vec<(usize, f64, f64)> = (0..NH).map(|h| {
@@ -187,13 +188,14 @@ fn fold_attn_ab() {
     let worst: Vec<String> = per_head[..8].iter().map(|(h, w, o)| format!("h{h}:{w:.3}/{o:.3}")).collect();
     per_head.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
     let worst_off: Vec<String> = per_head[..8].iter().map(|(h, w, o)| format!("h{h}:{w:.3}/{o:.3}")).collect();
-    println!("[fold_ab] worst heads (fold-on/fold-off): {}", worst.join(" "));
-    println!("[fold_ab] worst heads (fold-off/fold-on): {}", worst_off.join(" "));
+    println!("[fold_ab] worst heads (per-row/fold-off): {}", worst.join(" "));
+    println!("[fold_ab] worst heads (fold-off/per-row): {}", worst_off.join(" "));
 
     // Position inside the 16-token sub-block: the fold's query is the sub-block's last row, so
     // position 15 must tie and the interior rows show what the stale query costs.
+    // Prime here is 512 tokens, i.e. 32 sub-blocks of 16 rows; the last chunk is the sub-block set.
     let sb_len = env_usize("INK_AB_SB", 16).max(1);
-    let mut pos_on = vec![0.0f64; sb_len];
+    let mut pos_row = vec![0.0f64; sb_len];
     let mut pos_off = vec![0.0f64; sb_len];
     let mut pos_n = vec![0usize; sb_len];
     for r in 0..rows {
@@ -205,7 +207,7 @@ fn fold_attn_ab() {
                 let dd: Vec<f32> = a.iter().zip(d).map(|(x, y)| x - y).collect();
                 norm(&dd) as f64 / norm(d).max(1e-9) as f64
             };
-            pos_on[p] += e(&with);
+            pos_row[p] += e(&with);
             pos_off[p] += e(&without);
         }
         pos_n[p] += NH;
@@ -213,6 +215,6 @@ fn fold_attn_ab() {
     let fmt = |v: &[f64]| -> String {
         (0..sb_len).map(|p| format!("{:.3}", v[p] / pos_n[p].max(1) as f64)).collect::<Vec<_>>().join(" ")
     };
-    println!("[fold_ab] per-pos fold-on : {}", fmt(&pos_on));
+    println!("[fold_ab] per-pos per-row : {}", fmt(&pos_row));
     println!("[fold_ab] per-pos fold-off: {}", fmt(&pos_off));
 }

@@ -20,6 +20,8 @@
 //    mapped pages (a stream with an unmapped range, or a sparse selection). The list never holds an
 //    unmapped page, so the kernel has no INVALID test; the causal mask, the window and the relative
 //    bias are computed from the positions. Contiguous is the identity list, the <false> instantiation.
+//  * A listed sparse tile folds the ProtoMem background (docs/sparse-attention.md §5.1) into its
+//    softmax: evaluated in the tile once per query row from the fp16 atoms (`pb->pf`).
 //
 // What changed is the schedule:
 //
@@ -52,6 +54,7 @@
 #ifndef KV_PAGE
 #define KV_PAGE 32          // tokens per page (src/paged.rs KV_BLK)
 #endif
+#define AT_PROTO_K 64u      // prototypes per (full slot, kv group) the fused fold evaluates
 
 template <int QT>
 struct AttnStageT {
@@ -61,6 +64,7 @@ struct AttnStageT {
     float ss[QT * 3][AT_NK];      // exp(s - m) of this key block, the value pass's p
     float rs[QT * 3][NREL];       // relative-position weights of the 3*QT rows
     float sk[QT * 3];             // per-head sink the scores are offset by
+    h16   pw[QT * 3][AT_PROTO_K]; // fused per-row ProtoMem fold: exp(logit - M) of every prototype
 };
 using AttnStage = AttnStageT<AQT>;
 
@@ -74,8 +78,7 @@ __device__ __forceinline__ v2h at_pair(const int4 u, int i) { return *(const v2h
 __device__ __forceinline__ float at_shfl_xor(float v, int lane_mask) { return __shfl_xor(v, lane_mask, 32); }
 
 // Synthetic Truncated-Stein U-Net bottleneck token per (list_slot, g): 1,552 B (16-byte aligned).
-// Defined here (not in src/hip_paged.hip, which is compiled later) because the prefill tile below
-// folds it exactly like the decode kernels do.
+// Used by the decode / verify kernels (defined here before src/hip_paged.hip and src/hip_spec.hip).
 struct SteinTok {
     float l_bg[3];      // log Z_bg - sink[h] (-INFINITY when disabled / M_bg == 0)
     float pad;
@@ -83,18 +86,84 @@ struct SteinTok {
 };
 static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
 
-// Resolve the `(list_slot, g)` SteinTok of a listed tile (`raw_sel_off` still carries bit 31).
-__device__ __forceinline__ const SteinTok * at_stein_tok(uint raw_sel_off, ulong base, uint stride, uint g) {
-    if (base == 0ull || stride == 0u || (raw_sel_off & 0x80000000u) == 0u) return nullptr;
-    const uint lslot = (raw_sel_off & 0x7FFFFFFFu) / stride;
-    return ((const SteinTok *) base) + (ulong) lslot * NKV + g;
+// ---- fused per-row ProtoMem fold -----------------------------------------------------------------------
+// `k_proto_eval_b`'s formula in fp32, evaluated inside the listed tile once per query row from the
+// normalized fp16 atoms: no `SteinTok` is written or read, and every row uses its own query, tau
+// and sink.
+
+#define AT_PROTO_MASS_CAP   1048576.0f
+#define AT_PROTO_STATE_BYTES 197136u   // sizeof(ProtoHeadState) (src/hip_e8.hip; asserted there)
+#define AT_PF_FULL_STRIDE   784u       // ProtoAtomFull: mu_k | mu_v | var_k | count | pad
+#define AT_PF_MOD_STRIDE    528u       // ProtoAtom:     mu_k | mu_v | count | pad
+#define AT_PF_MU_V_OFF      256u       // both records: mu_k is 128 fp16 (256 B) at offset 0
+#define AT_PF_VAR_K_OFF     512u       // ProtoAtomFull only
+#define AT_PF_CNT_OFF_FULL  768u
+#define AT_PF_CNT_OFF_MOD   512u
+#define AT_PF_NONE          0xFFFFFFFFu   // a tile's fold word: this tile folds nothing
+
+// Per-tile inputs. `atoms` is one head's `[PROTO_K]` `ProtoAtomFull` (0 = no live prototypes),
+// `mod` its `[mod_n]` mounted `ProtoAtom` (0 = none), `m_tot` its `ProtoHeadState::M_tot`, and
+// `tcut` the selector's `[3]` cutoffs of the tile's list slot.
+struct ProtoFold {
+    const uchar * atoms;
+    const uchar * mod;
+    const ulong * m_tot;
+    const float * tcut;
+    float mgf_c;
+    uint  mod_n;        // mounted module atoms per (slot, g)
+    uint  pages;        // unselected candidate pages the fold claims (M_bg / KV_PAGE)
+    uint  proto_only;   // k=0 mode: the fold carries the whole M_tot and takes no T_cut clamp
+};
+
+// Fused-fold fields of a listed attention dispatch (`ProtoFoldArgs` in src/engine/mod.rs): raw
+// pointers as `lo, hi` pairs (all 0 = none), the mounted-atom count, the head geometry, the
+// dispatch's per-tile locator (`seq` for the single-stream prefill, the META offset of the per-tile
+// fold words for the packed one; `word` is the single-stream's fold word), and `list_stride`
+// (0 disables the fold).
+struct ProtoFoldArgs {
+    uint  atom_lo, atom_hi, mod_lo, mod_hi, state_lo, state_hi, tcut_lo, tcut_hi;
+    uint  mod_n, n_slots, seq_or_fold0, word;
+    float mgf_c;
+    uint  list_stride;
+};
+
+// Raw per-dispatch inputs (`lo, hi` pairs, all 0 = none) and the per-tile fold word
+// (`pages | proto_only << 31`, `AT_PF_NONE` = none).
+struct ProtoFoldSrc {
+    ulong atoms, mod, state, tcut;
+    float mgf_c;
+    uint  mod_n, n_slots;
+    uint  word;
+};
+
+// Resolve the fold of one listed tile from `ProtoFoldSrc`. `head` is `(seq * n_slots + slot) * NKV + g`;
+// a source that is absent stays null (a mounted module can be folded with no live prototypes).
+__device__ __forceinline__ bool at_proto_fold_init(const ProtoFoldSrc & s, ulong head, uint slot, uint g, uint lslot, ProtoFold & pf) {
+    if (s.word == AT_PF_NONE) return false;
+    pf.atoms = s.atoms ? (const uchar *) (s.atoms + head * (AT_PROTO_K * AT_PF_FULL_STRIDE)) : nullptr;
+    pf.mod = s.mod ? (const uchar *) (s.mod + ((ulong) slot * NKV + g) * (ulong) s.mod_n * AT_PF_MOD_STRIDE) : nullptr;
+    pf.m_tot = s.state ? (const ulong *) (s.state + head * AT_PROTO_STATE_BYTES) : nullptr;
+    pf.tcut = s.tcut ? (const float *) (s.tcut + ((ulong) lslot * NKV + g) * 3u * 4u) : nullptr;
+    pf.mgf_c = s.mgf_c;
+    pf.mod_n = s.mod_n;
+    pf.pages = s.word & 0x7FFFFFFFu;
+    pf.proto_only = s.word >> 31;
+    return true;
 }
+
+// `ProtoFoldSrc` of a kernel argument block's `pf` member.
+#define AT_PROTO_FOLD_SRC(pa) \
+    ProtoFoldSrc { ((ulong) (pa).pf.atom_hi << 32) | (ulong) (pa).pf.atom_lo, \
+                   ((ulong) (pa).pf.mod_hi << 32) | (ulong) (pa).pf.mod_lo, \
+                   ((ulong) (pa).pf.state_hi << 32) | (ulong) (pa).pf.state_lo, \
+                   ((ulong) (pa).pf.tcut_hi << 32) | (ulong) (pa).pf.tcut_lo, \
+                   (pa).pf.mgf_c, (pa).pf.mod_n, (pa).pf.n_slots, 0u }
 
 // Paged row lookup, defined in src/hip_paged.hip (included after this file). `wrap` is 0 for a
 // full-attention table. A listed read adds the page set: `sel[sel_off ..]` is an ascending list of
 // mapped logical pages and `nkeys` its key count (a multiple of KV_PAGE); `sel == nullptr` means the
 // contiguous range.
-struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; const void * hot_desc = nullptr; const SteinTok * stein = nullptr; };
+struct PagedBRow { const uint * pt; const uint * sel; uint n_pages, slot, wrap, sel_off, nkeys; uint n_slots, seq, tail_pos0, kivi_bits; const void * hot_desc = nullptr; const ProtoFold * pf = nullptr; };
 __device__ __forceinline__ const kv_t * at_page_row(kv_t * KV, const PagedBRow & pb, uint g, uint page, uint off, uint which);
 
 // ---- row sources ------------------------------------------------------------------------------------------
@@ -268,6 +337,210 @@ __device__ __forceinline__ uint at_list_upper(const PagedBRow & pb, uint pos) {
     return (lo > 0 && pb.sel[pb.sel_off + lo - 1] == pg) ? ((lo - 1) << 5) + (pos & 31u) + 1u : (lo << 5);
 }
 
+// `mu_v` of the fold's current cluster tile, staged `[cluster][dim unit]` in the key/value stage,
+// which the key loop is done with: clusters 0..31 in `vs`, 32..63 in `ks`.
+template <int QT>
+__device__ __forceinline__ int4 & at_pf_mu_v(AttnStageT<QT> & S, uint c, uint du) {
+    return c < 32u ? S.vs[c * AT_NU + du] : S.ks[(c - 32u) * AT_NU + du];
+}
+
+// Fold the per-row ProtoMem background into the lane's row (`o, m, l`: its 3 heads and 8 output
+// dims). Lane = (row group rg, key pair kp) as in the key loop: the 16 lanes of a row group split
+// the 64 prototypes four each (c = 4 * kp + j), reduce the log-sum-exp with the row group's xor
+// shuffles, publish the normalized weights through `S.pw`, and every lane then sums all 64 `mu_v`
+// over its 8 output dims. fp32 throughout; the reduction order is fixed and nothing is atomic, so
+// the result is a pure function of the inputs (a sparse prefill bakes it into its K/V pages).
+template <int QT, int TH>
+__device__ __forceinline__ void at_proto_fold(AttnStageT<QT> & S, const ProtoFold & pf, uint nq, ushort tid,
+                                              float (&o)[3][8], float (&m)[3], float (&l)[3])
+{
+    const uint rg = tid >> 4, kp = tid & (AT_NG - 1u), r0 = rg * 3u;
+    const bool row = rg < nq;
+    // The fold claims `pages` unselected candidate pages, but never more mass than the state holds.
+    float eff = 0.0f;
+    if (pf.atoms != nullptr && pf.m_tot != nullptr) {
+        const float m_tot = (float) *pf.m_tot;
+        if (m_tot > 0.0f) {
+            const float m_bg = (pf.proto_only != 0u) ? m_tot : (float) pf.pages * (float) KV_PAGE;
+            eff = fminf(fminf(m_bg, m_tot), AT_PROTO_MASS_CAP) / m_tot;
+        }
+    }
+    const bool live_tile = eff > 0.0f;
+    const bool has_mod = (pf.mod != nullptr) && (pf.mod_n > 0u);
+    // cluster tiles: the live prototypes, then the mounted module atoms 64 at a time
+    const uint n_ct = (live_tile ? 1u : 0u) + (has_mod ? (pf.mod_n + AT_PROTO_K - 1u) / AT_PROTO_K : 0u);
+    if (n_ct == 0u) return;
+    float tc[3];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        tc[h] = (live_tile && pf.proto_only == 0u && pf.pages > 0u && pf.tcut != nullptr && isfinite(pf.tcut[h]))
+            ? pf.tcut[h] : 1e30f;
+    }
+
+    __shared__ float mod_tot_sh;
+    if (has_mod && tid < 32u) {
+        float s = 0.0f;
+        for (uint i = tid; i < pf.mod_n; i += 32u) {
+            const float c = (float) *(const double *) (pf.mod + (ulong) i * AT_PF_MOD_STRIDE + AT_PF_CNT_OFF_MOD);
+            if (c > 0.0f && isfinite(c)) s += c;
+        }
+        s = simd_sum(s);
+        if (tid == 0u) mod_tot_sh = s;
+    }
+    threadgroup_barrier(0);
+    const float mod_scale = (has_mod && mod_tot_sh > AT_PROTO_MASS_CAP) ? (AT_PROTO_MASS_CAP / mod_tot_sh) : 1.0f;
+
+    float fm[3] = {-INFINITY, -INFINITY, -INFINITY};   // the prototypes' running (max, sum, value)
+    float fl[3] = {0.0f, 0.0f, 0.0f};
+    float fo[3][8];
+    #pragma unroll
+    for (int h = 0; h < 3; h++) {
+        #pragma unroll
+        for (int d = 0; d < 8; d++) fo[h][d] = 0.0f;
+    }
+    const float inv_c2 = (pf.mgf_c > 0.0f) ? (0.5f / pf.mgf_c) : 0.0f;
+
+    for (uint ct = 0u; ct < n_ct; ct++) {
+        const bool is_live = live_tile && ct == 0u;
+        const uint mi = ct - (live_tile ? 1u : 0u);
+        const uint n = is_live ? AT_PROTO_K : min(AT_PROTO_K, pf.mod_n - mi * AT_PROTO_K);
+        const uint stride = is_live ? AT_PF_FULL_STRIDE : AT_PF_MOD_STRIDE;
+        const uint cnt_off = is_live ? AT_PF_CNT_OFF_FULL : AT_PF_CNT_OFF_MOD;
+        const uchar * base = is_live ? pf.atoms : pf.mod + (ulong) mi * AT_PROTO_K * AT_PF_MOD_STRIDE;
+        const float scale = is_live ? eff : mod_scale;
+        if (ct > 0u) threadgroup_barrier(0);       // the previous tile's value pass reads the stage
+        // stage mu_v; past `n` it stays zero (those weights are zero too)
+        for (uint i = tid; i < AT_PROTO_K * AT_NU; i += TH) {
+            const uint c = i >> 4, du = i & 15u;
+            int4 x = {0, 0, 0, 0};
+            if (c < n) x = *(const int4 *) (base + (ulong) c * stride + AT_PF_MU_V_OFF + du * 16u);
+            at_pf_mu_v<QT>(S, c, du) = x;
+        }
+        // log mass of this lane's four prototypes
+        const uint c0 = kp * 4u;
+        float lw[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; j++) {
+            const float cnt = (c0 + j < n) ? (float) *(const double *) (base + (ulong) (c0 + j) * stride + cnt_off) : 0.0f;
+            lw[j] = (cnt > 0.0f && isfinite(cnt)) ? logf(cnt * scale) : -INFINITY;
+        }
+        threadgroup_barrier(0);                     // mu_v staged
+        float lg[3][4];
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) lg[h][j] = -INFINITY;
+        }
+        if (row) {
+            #pragma unroll 4
+            for (uint j = 0u; j < 4u; j++) {
+                if (lw[j] == -INFINITY) continue;
+                const uchar * cp = base + (ulong) (c0 + j) * stride;
+                float dq[3] = {0.0f, 0.0f, 0.0f};     // q . mu_k, the logit before the MGF and T_cut
+                #pragma unroll 4
+                for (uint du = 0u; du < AT_NU; du++) {
+                    const int4 mk = *(const int4 *) (cp + du * 16u);                            // mu_k
+                    #pragma unroll
+                    for (int h = 0; h < 3; h++) {
+                        const int4 q = *(const int4 *) &S.qs[r0 + h][du * 8];
+                        #pragma unroll
+                        for (int b = 0; b < 4; b++) dq[h] = at_fdot2(at_pair(q, b), at_pair(mk, b), dq[h]);
+                    }
+                }
+                float qvk[3] = {0.0f, 0.0f, 0.0f};
+                if (is_live) {
+                    #pragma unroll 4
+                    for (uint du = 0u; du < AT_NU; du++) {
+                        const int4 vk = *(const int4 *) (cp + AT_PF_VAR_K_OFF + du * 16u);           // var_k
+                        #pragma unroll
+                        for (int h = 0; h < 3; h++) {
+                            const int4 q = *(const int4 *) &S.qs[r0 + h][du * 8];
+                            const v4f q0 = mk_v4f(*(const v4h *) &q.x), q1 = mk_v4f(*(const v4h *) &q.z);
+                            const v4f v0 = mk_v4f(*(const v4h *) &vk.x), v1 = mk_v4f(*(const v4h *) &vk.z);
+                            qvk[h] += dot(q0 * q0, v0) + dot(q1 * q1, v1);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float corr = (is_live && pf.mgf_c > 0.0f) ? pf.mgf_c * log1pf(fmaxf(qvk[h], 0.0f) * inv_c2) : 0.0f;
+                    const float sc = dq[h] + corr;
+                    lg[h][j] = fminf(sc, tc[h]) + lw[j] - S.sk[r0 + h];
+                }
+            }
+        }
+        // log-sum-exp over the prototypes: 4 in the lane, then the row group's 16 lanes
+        float mloc[3], lloc[3];
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            const float mx = fmaxf(fmaxf(lg[h][0], lg[h][1]), fmaxf(lg[h][2], lg[h][3]));
+            float s = 0.0f;
+            if (mx > -INFINITY) {
+                #pragma unroll
+                for (int j = 0; j < 4; j++) s += expf(lg[h][j] - mx);
+            }
+            float mg = mx;
+            mg = fmaxf(mg, at_shfl_xor(mg, 1));
+            mg = fmaxf(mg, at_shfl_xor(mg, 2));
+            mg = fmaxf(mg, at_shfl_xor(mg, 4));
+            mg = fmaxf(mg, at_shfl_xor(mg, 8));
+            float t = (mx == -INFINITY) ? 0.0f : s * expf(mx - mg);
+            t += at_shfl_xor(t, 1);
+            t += at_shfl_xor(t, 2);
+            t += at_shfl_xor(t, 4);
+            t += at_shfl_xor(t, 8);
+            mloc[h] = mg;
+            lloc[h] = t;
+        }
+        if (row) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float mn = fmaxf(fm[h], mloc[h]);
+                const float ro = (fm[h] == -INFINITY) ? 0.0f : expf(fm[h] - mn);
+                const float rc = (mloc[h] == -INFINITY) ? 0.0f : expf(mloc[h] - mn);
+                fl[h] = fl[h] * ro + lloc[h] * rc;
+                fm[h] = mn;
+                #pragma unroll
+                for (int d = 0; d < 8; d++) fo[h][d] *= ro;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const float x = lg[h][j];
+                    S.pw[r0 + h][c0 + j] = h16((x == -INFINITY) ? 0.0f : expf(x - mn));
+                }
+            }
+        }
+        threadgroup_barrier(0);                     // weights published
+        if (row) {
+            for (uint c = 0u; c < AT_PROTO_K; c++) {
+                const int4 v = at_pf_mu_v<QT>(S, c, kp);
+                const v4f v0 = mk_v4f(*(const v4h *) &v.x), v1 = mk_v4f(*(const v4h *) &v.z);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float w = (float) S.pw[r0 + h][c];
+                    fo[h][0] += w * v0.x; fo[h][1] += w * v0.y; fo[h][2] += w * v0.z; fo[h][3] += w * v0.w;
+                    fo[h][4] += w * v1.x; fo[h][5] += w * v1.y; fo[h][6] += w * v1.z; fo[h][7] += w * v1.w;
+                }
+            }
+        }
+    }
+    // One synthetic token (l_bg = log Z, v_bg = O / Z) joins the row's softmax.
+    if (row) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            if (fl[h] > 0.0f && fm[h] > -INFINITY) {
+                const float lbg = fm[h] + logf(fl[h]);
+                const float m2 = fmaxf(m[h], lbg);
+                const float w_old = (m[h] == -INFINITY) ? 0.0f : expf(m[h] - m2);
+                const float k = expf(lbg - m2) / fl[h];
+                l[h] = l[h] * w_old + k * fl[h];
+                #pragma unroll
+                for (int d = 0; d < 8; d++) o[h][d] = o[h][d] * w_old + k * fo[h][d];
+                m[h] = m2;
+            }
+        }
+    }
+}
+
 // ---- the tile ---------------------------------------------------------------------------------------------
 
 // the `nk` keys of block `kc` (index space; lanes past nk-1 repeat the last key, which the mask drops)
@@ -421,25 +694,15 @@ __device__ __forceinline__ void k_attn_b_tile_t(const uchar * PB, float * A, kv_
         }
         threadgroup_barrier(0);
     }
-    // Fold the ProtoMem background token (unselected far mass). `l_bg` already includes `-sink` at
-    // the sub-block's scoring query, and `T_cut` from the selector bounds it below the weakest
-    // selected page. Exact online-softmax identity, identical to `stein_fold_token` on the decode
-    // paths; without it a sparse prefill stores KV with the denominator missing the far bulk.
+    // Fold the ProtoMem background (unselected far mass): exact online-softmax identity, the same
+    // as `stein_fold_token` on the decode paths; without it a sparse prefill stores KV with the
+    // denominator missing the far bulk. `T_cut` from the selector bounds the prototypes below the
+    // weakest selected page. The fused per-row fold evaluates them in the tile from each row's own
+    // query, tau and sink.
     if constexpr (LISTED) {
-        if (pb->stein != nullptr) {
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                const float lb = pb->stein->l_bg[h];
-                if (lb > -1e20f) {
-                    const float M2 = fmaxf(m[h], lb);
-                    const float w_old = (m[h] == -INFINITY) ? 0.0f : expf(m[h] - M2);
-                    const float w_bg = expf(lb - M2);
-                    l[h] = l[h] * w_old + w_bg;
-                    #pragma unroll
-                    for (int d = 0; d < 8; d++) o[h][d] = o[h][d] * w_old + w_bg * pb->stein->v_bg[h][kp * 8 + d];
-                    m[h] = M2;
-                }
-            }
+        if (pb->pf != nullptr) {
+            const ProtoFold pfv = *pb->pf;   // a register copy: the descriptor is not read through memory again
+            at_proto_fold<QT, TH>(S, pfv, nq, tid, o, m, l);
         }
     }
     Rows<RS>::template finish<QT, TH>(S, A, a, g, t0, nq, pb, tid, o, m, l);

@@ -39,8 +39,9 @@ keys decomposes into two complementary components:
    their full quantized `K, V` rows (`fp16` / `kv8` / `kivi64` / `kivi72`).
 2. **Modular `O(1)` `e-means` Parametric Memory (`ProtoMem`):** Compresses the unselected far bulk
    into `K = 64` weighted virtual KV prototypes `(μ_k, μ_v, log n_c)` per `(full_slot, kv_group)`
-   evaluated in IEEE-754 FP64 max-shifted online softmax, folding one exact synthetic `(l_bg, v_bg)`
-   entry directly into the FlashAttention softmax accumulator alongside any mounted `.ipm` modules.
+   evaluated in max-shifted online softmax (fp64 in the decode evaluator, fp32 in the prefill tile),
+   folding one exact synthetic `(l_bg, v_bg)` entry directly into the FlashAttention softmax
+   accumulator alongside any mounted `.ipm` modules.
 
 This preserves both exact verbatim recall (via the sparse skip) and diffuse/global context fidelity
 (via the `O(1)` linear bottleneck) without modifying model weights or training for far recall.
@@ -154,25 +155,25 @@ logit_c = min(q · μ_{k,c}, T_cut) + log(n_c * eff_ratio) - sink[h]
 Z_param = ∑_c exp(logit_c),     v_bg = (∑_c exp(logit_c) · μ_{v,c}) / Z_param
 l_bg    = log Z_param
 ```
-and folds `(l_bg, v_bg)` into every attention kernel via the same `SteinTok` hook (exact
-online-softmax identity; decode, batched/packed decode, verify, and sparse prefill tiles all fold it).
+and folds `(l_bg, v_bg)` into every attention kernel through the same exact online-softmax identity.
 The evaluator reads a normalized fp16 atom (`ProtoAtomFull`: `mu_k`, `mu_v`, `var_k`, exact count,
 784 B/cluster) that `k_proto_atoms` refreshes from the i64 state after every accumulate, so the state
 traffic per query is 50 KB/head instead of the accumulator's 197 KB; the formula and its fp64
 arithmetic are unchanged, and `INK_PROTO_ATOMS=0` keeps the exact-state path for A/B.
-In sparse prefill the evaluator runs once per sub-block and the fold's mass is
-`(candidates - selected) * 32` clamped to the prototype state's own `M_tot`: the accumulator is
-advanced at chunk boundaries, so the fold never invents mass for pages it has not seen. The state
-reset is eager (`Engine::reset_stream`), because prefill chunk 1 has no `summarize` call and would
-otherwise fold the previous sequence's prototypes. Two consequences of that per-sub-block cadence
-are intrinsic, not tunable: one `(l_bg, v_bg)` is shared by all rows of a sub-block even though
-their exact far log-partitions differ, and the state it reads lags the chunk's own pages by one
-chunk. The interior rows therefore inherit the scoring row's far query: for them the fold is a
-row-dependent perturbation (a wrong-direction vector added with the scoring row's weight), not a
-correction, which is why a finer cadence — not a different mass — is what the per-row analysis
-shows to be needed. The fold is still the only carrier of the unselected far mass — omitting it truncates the
-softmax denominator — so `INK_SPARSE_PREFILL_FOLD=0` exists for A/B measurement only. The structural
-fixes are per-row cadence (matching decode's one evaluation per query) and a finer `PROTO_K`.
+
+Cadence. Decode (`k_proto_eval_b`) evaluates once per query and hands the result to every attention
+kernel as a `SteinTok`. A listed sparse prefill tile evaluates the same formula **in the tile, once
+per query row** (`at_proto_fold`, fp32, from the atoms): each row uses its own query, `tau` and sink,
+so no `SteinTok` is written or read for prefill and the fold cannot leak one row's far field into
+another's. The mounted `.ipm` atoms are evaluated in the same pass. `INK_SPARSE_PREFILL_FOLD=0`
+disables the prefill fold for A/B only (it truncates the softmax denominator).
+
+Mass model. In prefill the fold claims the sub-block's dropped candidate mass,
+`(candidates - selected) * 32`, clamped to the prototype state's own `M_tot`: the accumulator is
+advanced at chunk boundaries, so the fold never invents mass for pages it has not seen, and the
+state it reads lags the chunk's own pages by one chunk. The state reset is eager
+(`Engine::reset_stream`), because prefill chunk 1 has no `summarize` call and would otherwise fold
+the previous sequence's prototypes. A finer `PROTO_K` remains the other structural knob.
 
 Key properties:
 - **Convex-hull numerical stability:** No `128×128` cross-covariance matrix, no `var_k = E[k²] - E[k]²`

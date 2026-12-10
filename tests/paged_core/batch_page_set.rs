@@ -364,13 +364,26 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
 
     // Modular .ipm mount/unmount on a fresh short prompt (ZERO far KV pages — pure mounted module!):
     let short_p = [prompt(64, 11)];
+    // The sparse prefill's own tile folds the module too (no `SteinTok`, no evaluator dispatch):
+    // its last-chunk logits must move on mount and come back on unmount.
+    let prefill_logits = |q: &[u32]| -> Vec<f32> {
+        eng.reset_stream(0);
+        eng.set_tokens_on(0, 0, q);
+        let mut s = Session::with_stream(&eng, &tk, 0);
+        let _ = s.prefill(q);
+        eng.logits().to_vec()
+    };
+    let pre_unmounted = prefill_logits(&short_p[0]);
     let unmounted = run(&eng, &tk, &short_p, 4, false, false);
     let d_before = eng.proto_mem_dispatches();
     eng.mount_proto_module(&exported);
     assert_eq!(eng.proto_mem_stats(0).1, inkling::proto_mem::PROTO_K);
+    let pre_mounted = prefill_logits(&short_p[0]);
+    let pre_shift = pre_unmounted.iter().zip(&pre_mounted).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(pre_shift > 1e-4, "the sparse prefill's tile must fold a mounted .ipm module (shift={pre_shift})");
     let mounted = run(&eng, &tk, &short_p, 4, false, false);
     let d_after = eng.proto_mem_dispatches();
-    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b even on short prompts");
+    assert!(d_after > d_before, "mounted .ipm module must trigger k_proto_eval_b on decode prompts");
     let mut max_shift = 0.0f32;
     for st_i in 0..4 {
         for (&ab, &bb) in unmounted[0][st_i].iter().zip(mounted[0][st_i].iter()) {
@@ -384,6 +397,8 @@ fn batched_decode_proto_mem_matches_serial_with_holes_and_module_roundtrip() {
     eng.unmount_proto_modules();
     let after_unmount = run(&eng, &tk, &short_p, 4, false, false);
     compare("unmounting .ipm module restores bit-exact baseline logits", &unmounted[0], &after_unmount[0]);
+    let pre_after = prefill_logits(&short_p[0]);
+    assert_eq!(bits(&pre_unmounted), bits(&pre_after), "unmounting .ipm restores the prefill's own logits");
     println!(
         "[batch_page_set] GPU Modular ProtoMem (kivi72): {steps} batched == serial (clean + forget), dispatches={d_after}, tracked={tracked_h}, ipm_shift={max_shift:.4}"
     );
