@@ -95,7 +95,6 @@ fn write_span_to_ikv(
         n_full: n_full as u32,
         page_bytes: page_bytes as u32,
         flags,
-        n_cold_pages: 0,
         model_fp: eng.model_fingerprint(),
         token_hash: hash_tokens(file_toks),
         payload_off: payload_off as u64,
@@ -234,8 +233,6 @@ pub struct CacheEntry {
     pub tokens: Vec<u32>,
     /// Unpadded content token length (`<= tokens.len()`; `< tokens.len()` for `.ikv` v5 with baked tail padding).
     pub(super) content_len: usize,
-    /// Leading cold tokens `[0..squad_cold_tokens)` packed as per-head NoPE Semantic Squads (`0` if chronological).
-    pub(super) squad_cold_tokens: usize,
     /// Content-identity vector: vision positions carry hashed embeddings, not placeholder ids.
     pub keys: Vec<u32>,
     pub(super) tier: CacheTier,
@@ -629,7 +626,7 @@ impl ChunkCache {
         }
         let content_len = tokens.len();
         self.entries.insert(id, CacheEntry {
-            id, tokens, content_len, squad_cold_tokens: 0, keys, tier, vram_bytes: 0, pinned, label, last_used,
+            id, tokens, content_len, keys, tier, vram_bytes: 0, pinned, label, last_used,
             kind, refs: 0, leases: 0, ttl: 0,
             sender: String::new(), summary: String::new(),
         });
@@ -832,18 +829,16 @@ impl ChunkCache {
         pinned: bool,
     ) -> bool {
         let content_len = tokens.len();
-        self.insert_host_chunk_full(tokens, content_len, 0, full_pages, None, seam, label, pinned)
+        self.insert_host_chunk_full(tokens, content_len, full_pages, None, seam, label, pinned)
     }
 
     /// Insert a host-resident `.ikv` v5 cartridge or slice carrying optional baked tail padding
-    /// (`content_len < tokens.len()`), per-head NoPE Semantic Squads (`squad_cold_tokens`), and
-    /// precomputed 96-byte Platonic E8 descriptors (`e8_descs`).
+    /// (`content_len < tokens.len()`) and precomputed 96-byte Platonic E8 descriptors (`e8_descs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_host_chunk_full(
         &mut self,
         tokens: Vec<u32>,
         content_len: usize,
-        squad_cold_tokens: usize,
         full_pages: Vec<Vec<u8>>,
         e8_descs: Option<Vec<Vec<u8>>>,
         seam: Option<HostSeam>,
@@ -859,12 +854,11 @@ impl ChunkCache {
         if let Some(eid) = self.find_exact_id(&tokens, |e| matches!(e.tier, CacheTier::Host { .. })) {
             let need_replace = self.entries.get(&eid).is_some_and(|e| match &e.tier {
                 CacheTier::Host { seam: None, e8_descs: ex_d, .. } => {
-                    has_new_seam || (has_new_descs && ex_d.is_none()) || e.squad_cold_tokens != squad_cold_tokens
+                    has_new_seam || (has_new_descs && ex_d.is_none())
                 }
                 CacheTier::Host { seam: Some(ex), e8_descs: ex_d, .. } => {
                     seam.as_ref().is_some_and(|ns| ns.pos0_valid && !ex.pos0_valid)
                         || (has_new_descs && ex_d.is_none())
-                        || e.squad_cold_tokens != squad_cold_tokens
                 }
                 _ => false,
             });
@@ -913,7 +907,6 @@ impl ChunkCache {
         );
         if let Some(e) = self.entries.get_mut(&eid) {
             e.content_len = content_len;
-            e.squad_cold_tokens = squad_cold_tokens;
         }
         self.host_used_bytes += bytes;
         if pinned {
@@ -1197,20 +1190,9 @@ impl ChunkCache {
                         let trim = rp - nope_limit;
                         rs -= trim;
                     }
-                    // Squad integrity: cold pages `[0..squad_cold_tokens)` are permuted per-head,
-                    // so only whole-squad matches (`ls == 0` covering all cold/content tokens) or
-                    // post-squad chronological tail matches (`ls >= squad_cold_tokens`) are valid!
                     // During `stitch_pad` pre-scan (`bpe_slack > 0`), allow 1..=2 boundary tokens
                     // merged by BPE (e.g. `\n` + `\n` -> `\n\n`) to be repaired before actual stitch.
                     let slack = if entry.pinned { bpe_slack } else { 0 };
-                    if entry.squad_cold_tokens > 0 {
-                        let whole_sq = ls <= slack
-                            && (rs >= entry.squad_cold_tokens || rs + slack >= entry.content_len);
-                        let after_sq = ls >= entry.squad_cold_tokens;
-                        if !whole_sq && !after_sq {
-                            continue;
-                        }
-                    }
                     let len = rs - ls;
                     let full_content_match = ls <= slack
                         && entry.pinned
@@ -1293,18 +1275,7 @@ impl ChunkCache {
                 let sl = if e.pinned { bpe_slack } else { 0 };
                 e.pinned && e.content_len >= KV_BLK && c.src_off <= sl && c.src_off + c.len + sl >= e.content_len
             });
-            let squad_ok = self.entries.get(&c.src_id).map_or(true, |e| {
-                if e.squad_cold_tokens == 0 {
-                    true
-                } else {
-                    let sl = if e.pinned { bpe_slack } else { 0 };
-                    (c.src_off <= sl
-                        && (c.src_off + c.len >= e.squad_cold_tokens
-                            || c.src_off + c.len + sl >= e.content_len))
-                        || c.src_off >= e.squad_cold_tokens
-                }
-            });
-            if !blocked && squad_ok && (c.len >= MIN_STITCH_LEN || full_content) {
+            if !blocked && (c.len >= MIN_STITCH_LEN || full_content) {
                 chosen.push(c);
             }
         }

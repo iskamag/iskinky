@@ -487,11 +487,6 @@ impl<'a> PagedBatchEngine<'a> {
         self.eng.assert_nope("mount_ikv_cartridge");
         cart.validate_for_engine(self.eng)?;
         let content_len = (cart.header.n_content_tokens as usize).min(cart.tokens.len());
-        let squad_cold_tokens = if cart.header.has_squads() {
-            cart.header.n_cold_pages as usize * KV_BLK
-        } else {
-            0
-        };
         self.ikv_sam.add_document(&cart.tokens[..content_len]);
         let seam = cart.seam.map(|s| HostSeam {
             swa_pages: s.swa_pages,
@@ -502,7 +497,6 @@ impl<'a> PagedBatchEngine<'a> {
         if !self.chunk_cache.insert_host_chunk_full(
             cart.tokens,
             content_len,
-            squad_cold_tokens,
             cart.pages,
             cart.descs,
             seam,
@@ -536,13 +530,8 @@ impl<'a> PagedBatchEngine<'a> {
             first_logits: None,
             pos0_valid: pos0_ok,
         });
-        let squad_cold_tokens = if start_tok == 0 && cart.header.has_squads() {
-            (cart.header.n_cold_pages as usize * KV_BLK).min(n)
-        } else {
-            0
-        };
         let label = format!("{}[{start_tok}..{end_tok}]", cart.header.label);
-        if !self.chunk_cache.insert_host_chunk_full(toks, n, squad_cold_tokens, pages, descs, host_seam, label, true) {
+        if !self.chunk_cache.insert_host_chunk_full(toks, n, pages, descs, host_seam, label, true) {
             return Err(format!("failed to insert .ikv slice [{start_tok}..{end_tok})"));
         }
         self.chunk_reuse = true;

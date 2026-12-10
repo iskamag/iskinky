@@ -439,10 +439,9 @@ fn ikv_pack(stream: &mut TcpStream, shared: &Shared, json: &JVal) {
         Ok(v) => v.unwrap_or(crate::ikv::DEFAULT_BOS_SINK),
         Err(e) => return bad(stream, &e),
     };
-    let squads = json.get("squads").and_then(|v| v.as_bool()).unwrap_or(false);
     let mount = json.get("mount").and_then(|v| v.as_bool()).unwrap_or(true);
     let out_path = out_path.to_string();
     command_to(stream, shared, move |g, tx| g.ikv_cmds.push_back(IkvCmd::Pack {
-        text, label, bos_sink, squads, out_path, mount, tx,
+        text, label, bos_sink, out_path, mount, tx,
     }));
 }

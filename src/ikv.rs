@@ -1,6 +1,6 @@
 //! Pre-processed `.ikv` v5 (`INKIKV05`) directly-copyable KV cartridges for Inkling 2 Mini:
-//! NoPE full-attention pages + optional per-head NoPE Semantic Squads + precomputed 96-byte
-//! Platonic E8 descriptors (`PageE8Desc`) + optional trailing SWA window & 3-tap conv seam.
+//! NoPE full-attention pages + precomputed 96-byte Platonic E8 descriptors (`PageE8Desc`) +
+//! optional trailing SWA window & 3-tap conv seam.
 //!
 //! Because Inkling 2 Mini has zero RoPE (`rope.dimension_count == 0`) on its 8 global full-attention
 //! slots, any file or document can be compiled ONCE into a 4 KiB-aligned `.ikv` v5 cartridge:
@@ -13,13 +13,8 @@
 //!   - **Precomputed Platonic E8 descriptors (`IKV_FLAG_HAS_DESC`):** stores the exact 96-byte
 //!     `PageE8Desc` per `(page, slot, g)` (`6 KiB/page`), uploaded directly to `SparseState::desc_buf`
 //!     on mount so `k_summarize_e8_pages` never needs to run on mounted cartridges.
-//!   - **Per-head NoPE Semantic Squads (`--squads` / `IKV_FLAG_SQUADS`):** optionally clusters cold
-//!     full-attention pages `[0..n_cold_pages)` independently per `(slot, g)` via cone-centered
-//!     cosine `e-means` into homogeneous 32-token semantic pages so short/single-token needles are
-//!     not diluted by unrelated chronological filler tokens (100% transparent to FlashAttention,
-//!     `PagedKv`, and `SubQ2`).
 
-use crate::engine::{Engine, CS_SEQ, HD, NKV};
+use crate::engine::{Engine, CS_SEQ, NKV};
 use crate::kivi::KvFmt;
 use crate::kvcache_disk::hash_tokens;
 use crate::paged::{KV_BLK, SWA_PAGES};
@@ -42,9 +37,6 @@ pub const DEFAULT_BOS_SINK: usize = KV_BLK;
 pub const IKV_BOS_OPENING: &str =
     "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference files:\n";
 
-/// Header flag: leading `[0..n_cold_pages)` full-attention pages are packed into per-`(slot, g)`
-/// homogeneous 32-token NoPE Semantic Squads.
-pub const IKV_FLAG_SQUADS: u32 = 1 << 0;
 /// Header flag: cartridge includes precomputed 96-byte `PageE8Desc` records at `desc_off`.
 pub const IKV_FLAG_HAS_DESC: u32 = 1 << 1;
 
@@ -141,10 +133,8 @@ pub struct IkvHeader {
     pub n_pages: u32,
     pub n_full: u32,
     pub page_bytes: u32,
-    /// Bitmask of `IKV_FLAG_*` (`IKV_FLAG_SQUADS`, `IKV_FLAG_HAS_DESC`).
+    /// Bitmask of `IKV_FLAG_*` (`IKV_FLAG_HAS_DESC`).
     pub flags: u32,
-    /// Leading cold pages `[0..n_cold_pages)` packed as per-`(slot, g)` NoPE Semantic Squads (`0` if chronological).
-    pub n_cold_pages: u32,
     pub model_fp: u64,
     pub token_hash: u64,
     pub payload_off: u64,
@@ -181,7 +171,6 @@ impl IkvHeader {
         buf[76..80].copy_from_slice(&self.cs_bytes.to_le_bytes());
         buf[80..88].copy_from_slice(&self.seam_off.to_le_bytes());
         buf[88..92].copy_from_slice(&self.n_content_tokens.to_le_bytes());
-        buf[92..96].copy_from_slice(&self.n_cold_pages.to_le_bytes());
         buf[96..104].copy_from_slice(&self.desc_off.to_le_bytes());
         buf[104..112].copy_from_slice(&self.desc_bytes.to_le_bytes());
         let lb = self.label.as_bytes();
@@ -224,7 +213,6 @@ impl IkvHeader {
         let cs_bytes = rd_u32(76);
         let seam_off = rd_u64(80);
         let n_content_tokens = rd_u32(88);
-        let n_cold_pages = rd_u32(92);
         let desc_off = rd_u64(96);
         let desc_bytes = rd_u64(104);
         let llen = (rd_u32(112) as usize).min(IKV_ALIGN - 116);
@@ -244,18 +232,6 @@ impl IkvHeader {
         }
         if n_full == 0 || page_bytes == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid ikv zero slot/page size"));
-        }
-        if n_cold_pages > n_pages {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid ikv n_cold_pages={n_cold_pages} > n_pages={n_pages}"),
-            ));
-        }
-        if (flags & IKV_FLAG_SQUADS) == 0 && n_cold_pages != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid ikv non-zero n_cold_pages without IKV_FLAG_SQUADS",
-            ));
         }
         let min_off = IKV_ALIGN as u64 + (n_tokens as u64) * 4;
         if payload_off < min_off {
@@ -318,7 +294,6 @@ impl IkvHeader {
             n_full,
             page_bytes,
             flags,
-            n_cold_pages,
             model_fp,
             token_hash,
             payload_off,
@@ -335,10 +310,6 @@ impl IkvHeader {
 
     pub fn has_seam(&self) -> bool {
         self.n_swa_pages > 0
-    }
-
-    pub fn has_squads(&self) -> bool {
-        (self.flags & IKV_FLAG_SQUADS) != 0 && self.n_cold_pages > 0
     }
 
     pub fn has_descs(&self) -> bool {
@@ -447,8 +418,7 @@ impl IkvCartridge {
     }
 
     /// Extract a page-aligned slice `[start_page .. end_page)` including sliced precomputed E8
-    /// descriptors and rebased trailing SWA+CS seam. Refuses partial mid-squad slices inside
-    /// `[0..n_cold_pages)` when `IKV_FLAG_SQUADS` is set.
+    /// descriptors and rebased trailing SWA+CS seam.
     #[allow(clippy::type_complexity)]
     pub fn slice_pages_full(
         &self,
@@ -460,14 +430,6 @@ impl IkvCartridge {
         let ep = end_page.min(np);
         if sp >= ep {
             return None;
-        }
-        if self.header.has_squads() {
-            let nc = self.header.n_cold_pages as usize;
-            let whole_squads = sp == 0 && ep >= nc;
-            let after_squads = sp >= nc;
-            if !whole_squads && !after_squads {
-                return None;
-            }
         }
         let t0 = sp * KV_BLK;
         let t1 = (ep * KV_BLK).min(self.tokens.len());
@@ -589,13 +551,11 @@ pub struct PackOpts {
     pub bos_sink: usize,
     /// Store the trailing SWA window + 3-tap conv seam.
     pub include_seam: bool,
-    /// Pack cold full-attention pages `[0..n_cold)` into per-`(slot, g)` NoPE Semantic Squads.
-    pub squads: bool,
 }
 
 impl Default for PackOpts {
     fn default() -> Self {
-        PackOpts { slot: 0, bos_sink: DEFAULT_BOS_SINK, include_seam: true, squads: false }
+        PackOpts { slot: 0, bos_sink: DEFAULT_BOS_SINK, include_seam: true }
     }
 }
 
@@ -603,262 +563,6 @@ impl PackOpts {
     /// Free `(swa, full)` page headroom this pack needs for `aligned_n` padded tokens.
     pub fn page_demand(&self, opening_len: usize, aligned_n: usize, chunk: usize) -> (usize, usize) {
         pack_ikv_page_demand(aligned_n, bos_sink_len(self.bos_sink, opening_len), chunk, self.include_seam)
-    }
-}
-
-/// Repack cold full-attention pages `[0..n_cold)` independently per `(slot, g)` into homogeneous
-/// 32-token NoPE Semantic Squads using cone-centered cosine `e-means`.
-///
-/// Preserves the exact multiset of `(K_t, V_t)` pairs per `(slot, g)` across `[0..n_cold)` (100%
-/// invariant for NoPE full attention with flat `rel_bias` at distance `>= 1024`), while eliminating
-/// chronological page dilution of short/single-token needles!
-pub fn repack_cold_pages_squads(raw_pages: &mut [Vec<u8>], n_full: usize, full_fmt: KvFmt) {
-    let n_cold = raw_pages.len();
-    if n_cold < 4 || n_full == 0 {
-        return;
-    }
-    let pb = full_fmt.page_bytes();
-    let n_toks = n_cold * KV_BLK;
-    let k_loc = (n_cold / 3).clamp(2, 256);
-    let k_is_4b = full_fmt.k_is_4b(false);
-    let v_is_4b = full_fmt.v_is_4b(false);
-    let head_bytes = full_fmt.head_bytes();
-    let k_half_bytes = if k_is_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES };
-    let v_half_bytes = if v_is_4b { crate::kivi::KIVI4_HALF_BYTES } else { crate::kivi::KIVI3_HALF_BYTES };
-    let v_sub_off = crate::kivi::half_sub_off(1, k_is_4b);
-    let kvb = match full_fmt {
-        KvFmt::Fp16 => 2usize,
-        KvFmt::Kv8 => 1usize,
-        _ => 0usize,
-    };
-
-    // Process 1 full-attention slot at a time with `NKV = 8` heads clustered in parallel.
-    for slot in 0..n_full {
-        let slot_off = slot * pb;
-        let pages_ro: &[Vec<u8>] = raw_pages;
-        let mut head_outs: Vec<Vec<Vec<u8>>> = vec![Vec::new(); NKV];
-
-        std::thread::scope(|sc| {
-            for (g, dst_head) in head_outs.iter_mut().enumerate() {
-                sc.spawn(move || {
-                    // 1. Unpack K (for clustering) and V (for KIVI) or raw bytes (for Fp16/Kv8).
-                    let mut k_vecs = vec![[0.0f32; HD]; n_toks];
-                    let mut v_vecs: Vec<[f32; HD]> = if full_fmt.is_kivi() {
-                        vec![[0.0f32; HD]; n_toks]
-                    } else {
-                        Vec::new()
-                    };
-                    for p in 0..n_cold {
-                        let slot_raw = &pages_ro[p][slot_off..slot_off + pb];
-                        let base_t = p * KV_BLK;
-                        match full_fmt {
-                            KvFmt::Kivi64 | KvFmt::Kivi72 => {
-                                let h_off = g * head_bytes;
-                                let k_blk = crate::kivi::unpack_half_block(
-                                    &slot_raw[h_off..h_off + k_half_bytes],
-                                    k_is_4b,
-                                );
-                                let v_blk = crate::kivi::unpack_half_block(
-                                    &slot_raw[h_off + v_sub_off..h_off + v_sub_off + v_half_bytes],
-                                    v_is_4b,
-                                );
-                                k_vecs[base_t..base_t + KV_BLK].copy_from_slice(&k_blk);
-                                v_vecs[base_t..base_t + KV_BLK].copy_from_slice(&v_blk);
-                            }
-                            KvFmt::Fp16 | KvFmt::Kv8 => {
-                                let g_off = g * KV_BLK * HD * kvb;
-                                for t in 0..KV_BLK {
-                                    let r0 = g_off + t * HD * kvb;
-                                    crate::kvrec::row_to_f32(&slot_raw[r0..r0 + HD * kvb], kvb, &mut k_vecs[base_t + t]);
-                                }
-                            }
-                        }
-                    }
-
-                    // 2. Cone-center & L2-normalize K vectors.
-                    let mut mu = [0.0f32; HD];
-                    let inv_n = 1.0f32 / n_toks as f32;
-                    for kv in &k_vecs {
-                        for d in 0..HD {
-                            mu[d] += kv[d];
-                        }
-                    }
-                    for d in 0..HD {
-                        mu[d] *= inv_n;
-                    }
-                    let mut u_vecs = vec![[0.0f32; HD]; n_toks];
-                    for t in 0..n_toks {
-                        let mut n2 = 0.0f32;
-                        for d in 0..HD {
-                            let c = k_vecs[t][d] - mu[d];
-                            u_vecs[t][d] = c;
-                            n2 += c * c;
-                        }
-                        let inv = 1.0f32 / (n2.sqrt() + 1e-8f32);
-                        for d in 0..HD {
-                            u_vecs[t][d] *= inv;
-                        }
-                    }
-
-                    // 3. Deterministic strided cone-centered cosine `e-means` (3 fitting passes + full assign).
-                    let mut centroids = vec![[0.0f32; HD]; k_loc];
-                    for c in 0..k_loc {
-                        let idx = (c * n_toks) / k_loc;
-                        centroids[c] = u_vecs[idx];
-                    }
-                    let fit_stride = (n_toks / 4096).max(1);
-                    let mut sums = vec![[0.0f32; HD]; k_loc];
-                    let mut counts = vec![0u32; k_loc];
-                    for _iter in 0..3 {
-                        for s in &mut sums {
-                            s.fill(0.0);
-                        }
-                        counts.fill(0);
-                        let mut worst_sim = f32::INFINITY;
-                        let mut worst_t = 0usize;
-                        let mut t = 0usize;
-                        while t < n_toks {
-                            let u = &u_vecs[t];
-                            let mut best_c = 0usize;
-                            let mut best_d = f32::NEG_INFINITY;
-                            for c in 0..k_loc {
-                                let cent = &centroids[c];
-                                let mut dot = 0.0f32;
-                                for d in 0..HD {
-                                    dot += u[d] * cent[d];
-                                }
-                                if dot > best_d {
-                                    best_d = dot;
-                                    best_c = c;
-                                }
-                            }
-                            if best_d < worst_sim {
-                                worst_sim = best_d;
-                                worst_t = t;
-                            }
-                            counts[best_c] += 1;
-                            let sm = &mut sums[best_c];
-                            for d in 0..HD {
-                                sm[d] += u[d];
-                            }
-                            t += fit_stride;
-                        }
-                        let mut revive_cursor = worst_t;
-                        for c in 0..k_loc {
-                            if counts[c] == 0 {
-                                centroids[c] = u_vecs[revive_cursor % n_toks];
-                                revive_cursor = revive_cursor.wrapping_add(137);
-                            } else {
-                                let mut n2 = 0.0f32;
-                                for d in 0..HD {
-                                    n2 += sums[c][d] * sums[c][d];
-                                }
-                                let inv = 1.0f32 / (n2.sqrt() + 1e-8f32);
-                                for d in 0..HD {
-                                    centroids[c][d] = sums[c][d] * inv;
-                                }
-                            }
-                        }
-                    }
-
-                    // 4. Full assignment pass over all `n_toks` + stable sort by bucket (preserves
-                    //    chronological adjacency for multi-token needles landing in the same bucket!).
-                    let mut assign = vec![0u16; n_toks];
-                    for t in 0..n_toks {
-                        let u = &u_vecs[t];
-                        let mut best_c = 0usize;
-                        let mut best_d = f32::NEG_INFINITY;
-                        for c in 0..k_loc {
-                            let cent = &centroids[c];
-                            let mut dot = 0.0f32;
-                            for d in 0..HD {
-                                dot += u[d] * cent[d];
-                            }
-                            if dot > best_d {
-                                best_d = dot;
-                                best_c = c;
-                            }
-                        }
-                        assign[t] = best_c as u16;
-                    }
-                    let mut order: Vec<usize> = (0..n_toks).collect();
-                    order.sort_by_key(|&t| assign[t]);
-
-                    // 5. Repack reordered tokens into `n_cold` homogeneous 32-token squad tiles.
-                    let mut out_pages = Vec::with_capacity(n_cold);
-                    match full_fmt {
-                        KvFmt::Kivi64 | KvFmt::Kivi72 => {
-                            let mut k_blk = [[0.0f32; HD]; KV_BLK];
-                            let mut v_blk = [[0.0f32; HD]; KV_BLK];
-                            for p in 0..n_cold {
-                                for r in 0..KV_BLK {
-                                    let src_t = order[p * KV_BLK + r];
-                                    k_blk[r] = k_vecs[src_t];
-                                    v_blk[r] = v_vecs[src_t];
-                                }
-                                let mut hb = vec![0u8; head_bytes];
-                                crate::kivi::pack_half_block(&k_blk, k_is_4b, &mut hb[..k_half_bytes]);
-                                crate::kivi::pack_half_block(
-                                    &v_blk,
-                                    v_is_4b,
-                                    &mut hb[v_sub_off..v_sub_off + v_half_bytes],
-                                );
-                                out_pages.push(hb);
-                            }
-                        }
-                        KvFmt::Fp16 | KvFmt::Kv8 => {
-                            let row_bytes = HD * kvb;
-                            let k_grp_off = g * KV_BLK * row_bytes;
-                            let v_grp_off = (NKV + g) * KV_BLK * row_bytes;
-                            for p in 0..n_cold {
-                                // Store concatenated `[K_32_rows | V_32_rows]` for this `(slot, g)`.
-                                let mut kv_tile = vec![0u8; 2 * KV_BLK * row_bytes];
-                                for r in 0..KV_BLK {
-                                    let src_t = order[p * KV_BLK + r];
-                                    let sp = src_t / KV_BLK;
-                                    let sr = src_t % KV_BLK;
-                                    let src_slot = &pages_ro[sp][slot_off..slot_off + pb];
-                                    let sk = k_grp_off + sr * row_bytes;
-                                    let sv = v_grp_off + sr * row_bytes;
-                                    kv_tile[r * row_bytes..(r + 1) * row_bytes]
-                                        .copy_from_slice(&src_slot[sk..sk + row_bytes]);
-                                    kv_tile[(KV_BLK + r) * row_bytes..(KV_BLK + r + 1) * row_bytes]
-                                        .copy_from_slice(&src_slot[sv..sv + row_bytes]);
-                                }
-                                out_pages.push(kv_tile);
-                            }
-                        }
-                    }
-                    *dst_head = out_pages;
-                });
-            }
-        });
-
-        // Scatter repacked `(slot, g)` tiles back into `raw_pages[0..n_cold]`.
-        match full_fmt {
-            KvFmt::Kivi64 | KvFmt::Kivi72 => {
-                for p in 0..n_cold {
-                    let slot_dst = &mut raw_pages[p][slot_off..slot_off + pb];
-                    for g in 0..NKV {
-                        let h_off = g * head_bytes;
-                        slot_dst[h_off..h_off + head_bytes].copy_from_slice(&head_outs[g][p]);
-                    }
-                }
-            }
-            KvFmt::Fp16 | KvFmt::Kv8 => {
-                let grp_bytes = KV_BLK * HD * kvb;
-                for p in 0..n_cold {
-                    let slot_dst = &mut raw_pages[p][slot_off..slot_off + pb];
-                    for g in 0..NKV {
-                        let tile = &head_outs[g][p];
-                        let k_off = g * grp_bytes;
-                        let v_off = (NKV + g) * grp_bytes;
-                        slot_dst[k_off..k_off + grp_bytes].copy_from_slice(&tile[..grp_bytes]);
-                        slot_dst[v_off..v_off + grp_bytes].copy_from_slice(&tile[grp_bytes..]);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -872,7 +576,7 @@ pub fn pack_ikv(
     opts: PackOpts,
     out_path: &Path,
 ) -> io::Result<IkvHeader> {
-    let PackOpts { slot, bos_sink, include_seam, squads } = opts;
+    let PackOpts { slot, bos_sink, include_seam } = opts;
     if !eng.paged_decode() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pack_ikv requires paged KV"));
     }
@@ -950,7 +654,7 @@ pub fn pack_ikv(
 
     // 1. Read the `n_pages` clean full-attention pages: zero-reloc direct read when `bos_sink` is
     //    page-aligned (0 or default 32), or row-relocate when unaligned (e.g. explicit `bos_sink=8`).
-    let (mut raw_pages, page_pids): (Vec<Vec<u8>>, Vec<u32>) = if aligned_bos {
+    let (raw_pages, page_pids): (Vec<Vec<u8>>, Vec<u32>) = if aligned_bos {
         let pids: Vec<u32> = {
             let pg = eng.paged.borrow();
             let p = pg.as_ref().unwrap();
@@ -1065,23 +769,6 @@ pub fn pack_ikv(
     };
 
     let (n_swa, n_full) = eng.paged_slot_counts();
-    let full_fmt = eng.full_fmt;
-
-    // 3. Optionally pack cold full-attention pages `[0..n_cold)` into per-`(slot, g)` NoPE Semantic Squads.
-    //    Always leave up to `SWA_PAGES` (32) trailing pages chronological even for `--no-swa-seam`
-    //    cartridges so a file placed at the very end of a prompt still reuses its entire cold prefix!
-    let n_cold = if squads {
-        let nc = n_pages.saturating_sub(SWA_PAGES);
-        if nc >= 4 {
-            repack_cold_pages_squads(&mut raw_pages[..nc], n_full, full_fmt);
-            nc
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
     let page_bytes = eng.kind_page_bytes(1);
     let swa_page_bytes = eng.kind_page_bytes(0);
     let tok_bytes = padded_n * 4;
@@ -1101,16 +788,12 @@ pub fn pack_ikv(
     } else {
         (0, 0, 0, 0, 0, payload_end)
     };
-    // Bake the GPU summarizer's own 96-byte `PageE8Desc` records for the final page bytes (after
-    // squad repacking) so mounting copies them straight into VRAM: exact by construction, no
-    // host-side re-encoding that could drift from `k_summarize_e8_pages`. Relocated (unaligned
-    // BOS) and repacked squad pages have no descriptor yet; the aligned chronological pages were
-    // summarized by the prefill itself.
+    // Bake the GPU summarizer's own 96-byte `PageE8Desc` records for the final page bytes so
+    // mounting copies them straight into VRAM: exact by construction, no host-side re-encoding
+    // that could drift from `k_summarize_e8_pages`. Relocated (unaligned BOS) pages have no
+    // descriptor yet; aligned chronological pages were summarized by the prefill itself.
     let descs: Option<Vec<Vec<u8>>> = if eng.sparse_on() {
-        if n_cold > 0 || !aligned_bos {
-            for (&pid, raw) in page_pids[..n_cold].iter().zip(&raw_pages[..n_cold]) {
-                eng.write_page_all_slots_raw(1, pid, raw);
-            }
+        if !aligned_bos {
             eng.summarize_pages_gpu(&page_pids);
         }
         let d = eng.read_page_e8_descs(&page_pids);
@@ -1123,7 +806,7 @@ pub fn pack_ikv(
     // `IKV_FLAG_HAS_DESC` is rejected by `IkvHeader::decode`/`inspect_ikv`.
     let desc_off = if descs.is_some() { align_up(after_seam, IKV_ALIGN) as u64 } else { 0 };
     let desc_bytes = descs.as_ref().map_or(0, |_| (n_pages * n_full * NKV * E8_DESC_BYTES) as u64);
-    let flags = if descs.is_some() { IKV_FLAG_HAS_DESC } else { 0 } | if n_cold > 0 { IKV_FLAG_SQUADS } else { 0 };
+    let flags = if descs.is_some() { IKV_FLAG_HAS_DESC } else { 0 };
 
     let hdr = IkvHeader {
         version: IKV_VERSION,
@@ -1135,7 +818,6 @@ pub fn pack_ikv(
         n_full: n_full as u32,
         page_bytes: page_bytes as u32,
         flags,
-        n_cold_pages: n_cold as u32,
         model_fp: engine_fingerprint(eng),
         token_hash: hash_tokens(&padded_toks),
         payload_off: payload_off as u64,
@@ -1371,7 +1053,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ikv_v5_roundtrip_desc_seam_slice_and_squads() {
+    fn ikv_v5_roundtrip_desc_seam_slice() {
         let tokens: Vec<u32> = (0..128).map(|i| 100 + i).collect();
         let stride = 8 * 64;
         let pages: Vec<Vec<u8>> = (0..4).map(|p| vec![(p * 17 + 3) as u8; stride]).collect();
@@ -1400,7 +1082,6 @@ mod tests {
             n_full: 8,
             page_bytes: 64,
             flags: IKV_FLAG_HAS_DESC,
-            n_cold_pages: 0,
             model_fp: 0x1234_5678_9abc_def0,
             token_hash: hash_tokens(&tokens),
             payload_off: payload_off as u64,
@@ -1445,14 +1126,7 @@ mod tests {
         assert_eq!(apages.len(), 2);
         let _ = std::fs::remove_file(&tmp);
 
-        // 2. Squads flag rejects partial mid-squad slice while allowing whole-squad slice
-        let mut sq_cart = loaded.clone();
-        sq_cart.header.flags |= IKV_FLAG_SQUADS;
-        sq_cart.header.n_cold_pages = 4;
-        assert!(sq_cart.slice_pages_full(1, 3).is_none(), "partial mid-squad slice must be rejected");
-        assert!(sq_cart.slice_pages_full(0, 4).is_some(), "full-squad slice must be accepted");
-
-        // 3. Reject legacy v4 magic & crafted headers BEFORE allocating
+        // 2. Reject legacy v4 magic & crafted headers BEFORE allocating
         let bad_tmp = std::env::temp_dir().join("inkling_test_crafted_v5.ikv");
         let mut old_magic = hdr.encode();
         old_magic[0..8].copy_from_slice(b"INKIKV04");
@@ -1466,7 +1140,6 @@ mod tests {
             n_full: u32::MAX,
             page_bytes: u32::MAX,
             flags: 0,
-            n_cold_pages: 0,
             payload_off: (IKV_ALIGN * 2) as u64,
             n_swa_pages: 0,
             n_swa_slots: 0,
@@ -1481,62 +1154,5 @@ mod tests {
         std::fs::write(&bad_tmp, bad_hdr.encode()).unwrap();
         assert!(load_ikv(&bad_tmp).is_err());
         let _ = std::fs::remove_file(&bad_tmp);
-    }
-
-    #[test]
-    fn repack_cold_pages_squads_separates_semantic_clusters_losslessly() {
-        // Construct 6 pages (192 tokens) in Kivi72 with 2 well-separated semantic topics interleaved
-        // evenly across every chronological page, and verify Squads clusters them cleanly!
-        let n_full = 1usize;
-        let n_cold = 6usize;
-        let fmt = KvFmt::Kivi72;
-        let pb = fmt.page_bytes();
-        let hb = fmt.head_bytes();
-        let k_bytes = crate::kivi::KIVI4_HALF_BYTES;
-        let mut raw_pages: Vec<Vec<u8>> = vec![vec![0u8; n_full * pb]; n_cold];
-        let mut k_a = [0.0f32; HD];
-        let mut k_b = [0.0f32; HD];
-        for d in 0..HD {
-            k_a[d] = if d < 64 { 2.0 } else { -2.0 };
-            k_b[d] = if d < 64 { -2.0 } else { 2.0 };
-        }
-        for p in 0..n_cold {
-            for g in 0..NKV {
-                let mut k_blk = [[0.0f32; HD]; KV_BLK];
-                let mut v_blk = [[0.0f32; HD]; KV_BLK];
-                for t in 0..KV_BLK {
-                    let is_a = (t & 1) == 0;
-                    k_blk[t] = if is_a { k_a } else { k_b };
-                    v_blk[t].fill(if is_a { 1.0 } else { -1.0 });
-                }
-                let h_off = g * hb;
-                crate::kivi::pack_half_block(&k_blk, true, &mut raw_pages[p][h_off..h_off + k_bytes]);
-                crate::kivi::pack_half_block(&v_blk, true, &mut raw_pages[p][h_off + k_bytes..h_off + hb]);
-            }
-        }
-        repack_cold_pages_squads(&mut raw_pages, n_full, fmt);
-
-        // After Squads repacking, exact multiset of topic A (96) and topic B (96) is preserved AND
-        // every page should be 100% pure (all 32 tokens from the same topic)!
-        let mut count_a = 0usize;
-        let mut count_b = 0usize;
-        for p in 0..n_cold {
-            let k_blk = crate::kivi::unpack_half_block(&raw_pages[p][..k_bytes], true);
-            let v_blk = crate::kivi::unpack_half_block(&raw_pages[p][k_bytes..hb], true);
-            let mut page_a = 0usize;
-            for t in 0..KV_BLK {
-                if k_blk[t][0] > 0.0 {
-                    page_a += 1;
-                    assert!(v_blk[t][0] > 0.5, "V must stay paired with K during squad permutation!");
-                } else {
-                    assert!(v_blk[t][0] < -0.5, "V must stay paired with K during squad permutation!");
-                }
-            }
-            assert!(page_a == 0 || page_a == KV_BLK, "page {p} not pure after squad clustering: {page_a}/32");
-            count_a += page_a;
-            count_b += KV_BLK - page_a;
-        }
-        assert_eq!(count_a, 96);
-        assert_eq!(count_b, 96);
     }
 }
