@@ -22,8 +22,8 @@
 #define PROTO_MASS_CAP   1048576.0
 #define PROTO_MGF_C      2.0
 
-#define SUBQ_K           256u
-#define SUBQ_MAX_PROBE_U 48u
+#define SUBQ_K_MAX       1024u
+#define SUBQ_MAX_PROBE_U 64u
 #define SUBQ_SKEL_M      64u
 
 // 96-byte (16-byte aligned) self-contained page-local Platonic E8 descriptor per (page, slot, g).
@@ -129,27 +129,30 @@ struct E8BatchReq {
     uint  proto_flags;  // bit 1 = pure k=0 parametric mode (ignore T_cut clamp, use full M_tot)
 };
 
-// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQ2`).
+// Shared / per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQ2` v2).
 struct SubQStreamDesc {
-    ulong mu_var_ptr;   // h16 [n_slots][NKV][2][SUBQ_K][HD] (per head: mu_k[256][128], var_k[256][128])
-    ulong off_ptr;      // uint [n_slots][NKV][SUBQ_K + 1] CSR offsets
-    ulong post_ptr;     // uint [n_slots][NKV][post_stride] CSR candidate indices `ci`
+    ulong mu_var_ptr;   // h16 [n_slots][NKV][2][subq_k][HD] (per head: mu_k[K][128], var_k[K][128])
+    ulong off_ptr;      // uint [n_slots][NKV][subq_k + 1] CSR offsets
+    ulong post_ptr;     // uint [n_slots][NKV][post_stride] CSR candidate indices `orig_ci`
     ulong skel_ptr;     // uint [n_slots][NKV][skel_m] large-deviation page ids (0xFFFFFFFF padded)
-    uint  idx_nc;       // indexed candidate prefix count (`0` = flat fallback for this stream)
+    ulong remap_ptr;    // const uint * [idx_nc] (0 = identity; 0xFFFFFFFF = forgotten tombstone)
+    uint  idx_nc;       // indexed prefix count (length of remap table when remap_ptr != 0)
+    uint  tail_start;   // first unindexed tail ci in KEYS (`idx_nc` when identity; `live` when remapped)
     uint  post_stride;  // u32 stride per `(slot, g)` in `post_ptr`
     uint  skel_m;       // skeleton capacity per `(slot, g)`
     uint  skel_n;       // valid skeleton entries at build time (`<= skel_m`)
+    uint  subq_k;       // runtime power-of-2 bucket count (128, 256, 512, 1024)
 };
-static_assert(sizeof(SubQStreamDesc) == 48u, "SubQStreamDesc must be 48 B");
+static_assert(sizeof(SubQStreamDesc) == 64u, "SubQStreamDesc must be 64 B");
 
 struct SubQBuildArgs {
-    uint  n_slots, nc, post_stride, pad0;
+    uint  n_slots, nc, post_stride, subq_k;
     ulong keys_ptr;     // const uint * KEYS[nc]
     ulong desc_ptr;     // const PageE8Desc * DESC
-    ulong cb_ptr;       // h16 * [n_slots][NKV][SUBQ_K + 1][HD] (scratch: C[0..255] + mu_g[256])
+    ulong cb_ptr;       // h16 * [n_slots][NKV][subq_k + 1][HD] (scratch: C[0..K-1] + mu_g[K])
     ulong assign_ptr;   // ushort * [n_slots][NKV][2 * nc] (scratch half-page bucket IDs)
-    ulong mu_var_ptr;   // h16 * [n_slots][NKV][2][SUBQ_K][HD] (also fp32 sum scratch during fit!)
-    ulong off_ptr;      // uint * [n_slots][NKV][SUBQ_K + 1]
+    ulong mu_var_ptr;   // h16 * [n_slots][NKV][2][subq_k][HD] (also fp32 EMA sum scratch during fit!)
+    ulong off_ptr;      // uint * [n_slots][NKV][subq_k + 1]
     ulong post_ptr;     // uint * [n_slots][NKV][post_stride]
     ulong norm_ptr;     // float * [n_slots][NKV][norm_stride] scratch (aliases assign_ptr after Pass C)
     ulong skel_ptr;     // uint * [n_slots][NKV][skel_m] large-deviation page ids
@@ -624,12 +627,16 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         return;
     }
 
-    __shared__ h16   lut[3][16][240];            // 23,040 B
+    // Alias Hop-1 `splat_v[3][1024]` (12 KB) with Hop-2 `lut[3][16][240]` (23 KB) -> 0 extra LDS!
+    __shared__ union {
+        h16   lut[3][16][240];                   // 23,040 B
+        float splat_v[3][SUBQ_K_MAX];            // 12,288 B
+    } lsu;
     __shared__ float q_sh[3][HD];                //  1,536 B
     __shared__ float red[4][3];                  //     48 B
     __shared__ uint  keys_tile[E8_SCORE_TILE];   //  1,024 B
     __shared__ uint  ci_tile[E8_SCORE_TILE];     //  1,024 B
-    __shared__ float pass_v[3][E8_SCORE_TILE];   //  3,072 B (also Hop-1 splat_sc[3][256])
+    __shared__ float pass_v[3][E8_SCORE_TILE];   //  3,072 B
     __shared__ uint  pass_i[3][E8_SCORE_TILE];   //  3,072 B
     __shared__ float top_v[3][E8_K_HEAD_CAP];    //  2,304 B
     __shared__ uint  top_i[3][E8_K_HEAD_CAP];    //  2,304 B
@@ -637,11 +644,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ float sc_part[8][3], sc2_part[8][3];   // per-warp partials (8 warps), combined in a fixed order
     __shared__ uint  act_out[E8_K_HEAD_CAP * 3]; //  2,304 B
     __shared__ uint  pf_out[E8_PF_G_STRIDE];     //    256 B
-    __shared__ uint  probe_b[SUBQ_MAX_PROBE_U];  //    192 B
+    __shared__ uint  probe_b[SUBQ_MAX_PROBE_U];  //    256 B
     __shared__ uint  n_probe_u;
     __shared__ float glob_tot_cnt;
 
-    // 1. Prepare 3 query heads of group g (threads 0..127), then H_8 per 8D chunk.
+    SubQStreamDesc sd = {0ull, 0ull, 0ull, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u};
+    if (a.subq_ptr != 0ull) {
+        sd = ((const SubQStreamDesc *) a.subq_ptr)[r];
+    }
+    const uint sd_k = sd.subq_k & 0xFFFFu;
+    const uint sd_probe = sd.subq_k >> 16;
+    const bool use_subq = (sd.idx_nc > 0u) && (sd.tail_start <= nc) && (sd_k >= 32u) && (sd_k <= SUBQ_K_MAX)
+        && (sd.mu_var_ptr != 0ull) && (sd.off_ptr != 0ull) && (sd.post_ptr != 0ull) && ((sd_probe > 0u ? sd_probe : a.subq_probe) > 0u);
+
+    // 1. Prepare 3 scaled native query heads of group g (threads 0..127).
     if (tid < 128u) {
         const float * qptr = A + (ulong) rq.q_off;
         const float * qclip = (const float *) (PB + a.qclip_w);
@@ -654,6 +670,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             if (lane == 0u) red[sg][h] = s;
         }
     }
+    if (tid < 8u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) { sc_part[tid][h] = 0.0f; sc2_part[tid][h] = 0.0f; }
+    }
     threadgroup_barrier(0);
 
     if (tid < 128u) {
@@ -661,18 +681,124 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         for (int h = 0; h < 3; h++) {
             const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
             const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
-            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid] * f, lane);
+            q_sh[h][tid] *= f;
         }
     }
     threadgroup_barrier(0);
 
-    // 2. Build zero-multiply LDS LUT[3][16][240] + init streaming top-K heaps.
+    // 1b. If SubQ2 is active, run Hop 1 directly on native `q_sh` BEFORE WHT8 (zero extra LDS,
+    //     zero inverse WHT8!), writing splat scores into `lsu.splat_v` and selecting `probe_b`.
+    if (use_subq) {
+        const uint K = sd_k;
+        const ulong head_id = (ulong) a.slot * NKV + g;
+        const h16 * MU_K = ((const h16 *) sd.mu_var_ptr) + head_id * (2u * (ulong) K * HD);
+        const h16 * VAR_K = MU_K + (ulong) K * HD;
+        const uint * OFF = ((const uint *) sd.off_ptr) + head_id * (ulong) (K + 1u);
+
+        const uint b_per_sg = K >> 3;
+        for (uint j = 0u; j < b_per_sg; j++) {
+            const uint b = sg * b_per_sg + j;
+            const uint bcnt = OFF[b + 1u] - OFF[b];
+            if (bcnt == 0u) {
+                if (lane == 0u) {
+                    lsu.splat_v[0][b] = -INFINITY;
+                    lsu.splat_v[1][b] = -INFINITY;
+                    lsu.splat_v[2][b] = -INFINITY;
+                }
+                continue;
+            }
+            float dot_h[3] = {0.0f, 0.0f, 0.0f};
+            float var_h[3] = {0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (uint k = 0u; k < 4u; k++) {
+                const uint d = lane + k * 32u;
+                const float mk = float(MU_K[(ulong) b * HD + d]);
+                const float vk = float(VAR_K[(ulong) b * HD + d]);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    const float qv = q_sh[h][d];
+                    dot_h[h] += qv * mk;
+                    var_h[h] += (qv * qv) * vk;
+                }
+            }
+            const float cnt_f = float(bcnt);
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                const float dh = simd_sum(dot_h[h]);
+                const float vh = fmaxf(0.0f, simd_sum(var_h[h]));
+                const float sd_h = sqrtf(vh);
+                const float dh_cal = dh + 0.25f * sd_h;
+                if (lane == 0u) {
+                    lsu.splat_v[h][b] = dh + 2.0f * sd_h;
+                    sc_part[sg][h] += dh_cal * cnt_f;
+                    sc2_part[sg][h] += (dh_cal * dh_cal + vh) * cnt_f;
+                }
+            }
+        }
+        threadgroup_barrier(0);
+
+        // Parallel 256-thread Round-Robin top-`per_h` splat selection across the 3 GQA heads
+        // (replaces the O(per_h * 3 * K) serial thread-0 loop that stalled at K = 512..1024!).
+        __shared__ uint  picked_mask[SUBQ_K_MAX / 32u];
+        __shared__ float arg_v[8];
+        __shared__ uint  arg_b[8];
+        const uint nw = K >> 5;
+        if (tid < nw) picked_mask[tid] = 0u;
+        if (tid == 0u) { glob_tot_cnt = float(OFF[K]); n_probe_u = 0u; }
+        threadgroup_barrier(0);
+
+        const uint per_h = min((sd_probe > 0u) ? sd_probe : a.subq_probe, 21u);
+        for (uint r_i = 0u; r_i < per_h; r_i++) {
+            #pragma unroll
+            for (int h = 0; h < 3; h++) {
+                if (n_probe_u >= SUBQ_MAX_PROBE_U) break;
+                float bv = -INFINITY;
+                uint  bb = 0xFFFFFFFFu;
+                for (uint b = tid; b < K; b += 256u) {
+                    if ((picked_mask[b >> 5] >> (b & 31u)) & 1u) continue;
+                    const float v = lsu.splat_v[h][b];
+                    if (v > bv) { bv = v; bb = b; }
+                }
+                // Wave-local argmax reduction
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor(bv, off, 32);
+                    const uint  ob = __shfl_xor(bb, off, 32);
+                    if (ov > bv || (ov == bv && ob < bb)) { bv = ov; bb = ob; }
+                }
+                if (lane == 0u) { arg_v[sg] = bv; arg_b[sg] = bb; }
+                threadgroup_barrier(0);
+                if (tid == 0u) {
+                    float gv = arg_v[0];
+                    uint  gb = arg_b[0];
+                    #pragma unroll
+                    for (uint w = 1u; w < 8u; w++) {
+                        if (arg_v[w] > gv || (arg_v[w] == gv && arg_b[w] < gb)) { gv = arg_v[w]; gb = arg_b[w]; }
+                    }
+                    if (gb != 0xFFFFFFFFu && gv > -1e29f) {
+                        picked_mask[gb >> 5] |= (1u << (gb & 31u));
+                        probe_b[n_probe_u++] = gb;
+                    }
+                }
+                threadgroup_barrier(0);
+            }
+        }
+    }
+
+    // 2. Apply H_8 per 8D chunk, then build zero-multiply LDS LUT[3][16][240] + init streaming top-K heaps.
+    if (tid < 128u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid], lane);
+        }
+    }
+    threadgroup_barrier(0);
     for (uint i = tid; i < 16u * 240u; i += 256u) {
         const uint b = i / 240u;
         const uint rt = i - b * 240u;
         #pragma unroll
         for (int h = 0; h < 3; h++) {
-            lut[h][b][rt] = h16(e8_dot_root(&q_sh[h][b * 8u], rt));
+            lsu.lut[h][b][rt] = h16(e8_dot_root(&q_sh[h][b * 8u], rt));
         }
     }
     const uint k_head = min(max(k_wide, 1u), (uint) E8_K_HEAD_CAP);
@@ -683,53 +809,45 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             top_i[h][tid] = 0xFFFFFFFFu;
         }
     }
-    if (tid < 8u) {
-        #pragma unroll
-        for (int h = 0; h < 3; h++) { sc_part[tid][h] = 0.0f; sc2_part[tid][h] = 0.0f; }
-    }
     threadgroup_barrier(0);
 
     // 3. Score candidate pages (2-Hop GPU SubQ2 Gaussian Splats when active, else flat 256-page tiles).
-    SubQStreamDesc sd = {0ull, 0ull, 0ull, 0ull, 0u, 0u, 0u, 0u};
-    if (a.subq_ptr != 0ull) {
-        sd = ((const SubQStreamDesc *) a.subq_ptr)[r];
-    }
-    const bool use_subq = (sd.idx_nc > 0u) && (sd.idx_nc <= nc) && (sd.mu_var_ptr != 0ull)
-        && (sd.off_ptr != 0ull) && (sd.post_ptr != 0ull) && (a.subq_probe > 0u);
-
     auto score_tile = [&](uint tlen, bool accum_ballot, bool dedup_heap) {
         float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
         if (tid < tlen) {
-            const uint key = keys_tile[tid];
             const uint ci = ci_tile[tid];
-            const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
-            const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
-            const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
-            const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
-            const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
-            const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
-            ulong dpk = 0u;
-            #pragma unroll
-            for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+            if (ci != 0xFFFFFFFFu) {
+                const uint key = keys_tile[tid];
+                const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
+                const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
+                const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
+                const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
+                const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
+                const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
+                ulong dpk = 0u;
                 #pragma unroll
-                for (uint b = 0u; b < 16u; b++) {
-                    s0 += float(lut[h][b][d.kb_idx[0][b]]);
-                    s1 += float(lut[h][b][d.kb_idx[1][b]]);
-                    s2 += float(lut[h][b][d.kb_idx[2][b]]);
-                    t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lut[h][b][d.dl_idx[0][b]]);
-                    t1 += float(lut[h][b][d.dl_idx[1][b]]);
+                for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
+                #pragma unroll
+                for (int h = 0; h < 3; h++) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+                    #pragma unroll
+                    for (uint b = 0u; b < 16u; b++) {
+                        s0 += float(lsu.lut[h][b][d.kb_idx[0][b]]);
+                        s1 += float(lsu.lut[h][b][d.kb_idx[1][b]]);
+                        s2 += float(lsu.lut[h][b][d.kb_idx[2][b]]);
+                        t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lsu.lut[h][b][d.dl_idx[0][b]]);
+                        t1 += float(lsu.lut[h][b][d.dl_idx[1][b]]);
+                    }
+                    const float sc = ks0 * s0 + ks1 * s1 + ks2 * s2 + fabsf(ds0 * t0 + ds1 * t1);
+                    my_sc[h] = sc;
+                    const float thresh = top_v[h][k_head - 1u];
+                    const bool pass = (sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u]);
+                    pass_v[h][tid] = sc;
+                    pass_i[h][tid] = pass ? ci : 0xFFFFFFFFu;
                 }
-                const float sc = ks0 * s0 + ks1 * s1 + ks2 * s2 + fabsf(ds0 * t0 + ds1 * t1);
-                my_sc[h] = sc;
-                const float thresh = top_v[h][k_head - 1u];
-                // Fixed per-thread slot (no atomic compaction): the merge order must not depend on
-                // lane scheduling, or two identical prefills can select different page sets.
-                const bool pass = (sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u]);
-                pass_v[h][tid] = sc;
-                pass_i[h][tid] = pass ? ci : 0xFFFFFFFFu;
+            } else {
+                #pragma unroll
+                for (int h = 0; h < 3; h++) { pass_v[h][tid] = -INFINITY; pass_i[h][tid] = 0xFFFFFFFFu; }
             }
         }
         if (accum_ballot) {
@@ -792,95 +910,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             score_tile(tlen, true, false);
         }
     } else {
-        // Recover scaled native `q_nat` from `q_sh` via involution `H_8^2 = I` (zero extra LDS!).
-        if (tid < 128u) {
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid], lane);
-            }
-        }
-        threadgroup_barrier(0);
-
+        const uint K = sd_k;
         const ulong head_id = (ulong) a.slot * NKV + g;
-        const h16 * MU_K = ((const h16 *) sd.mu_var_ptr) + head_id * (2u * SUBQ_K * HD);
-        const h16 * VAR_K = MU_K + SUBQ_K * HD;
-        const uint * OFF = ((const uint *) sd.off_ptr) + head_id * (SUBQ_K + 1u);
+        const uint * OFF = ((const uint *) sd.off_ptr) + head_id * (ulong) (K + 1u);
         const uint * POST = ((const uint *) sd.post_ptr) + head_id * (ulong) sd.post_stride;
+        const uint * REMAP = (const uint *) sd.remap_ptr;
 
-        // Hop 1: 8 waves evaluate all 256 anisotropic Gaussian Splats `q.mu + 2*sqrt(q^2.var)` in parallel,
-        // while accumulating exact global Ballot mean/variance via law of total variance!
-        const uint b_per_sg = SUBQ_K >> 3; // 32 buckets per wave
-        for (uint j = 0u; j < b_per_sg; j++) {
-            const uint b = sg * b_per_sg + j;
-            const uint bcnt = OFF[b + 1u] - OFF[b];
-            if (bcnt == 0u) {
-                if (lane == 0u) {
-                    pass_v[0][b] = -INFINITY;
-                    pass_v[1][b] = -INFINITY;
-                    pass_v[2][b] = -INFINITY;
-                }
-                continue;
-            }
-            float dot_h[3] = {0.0f, 0.0f, 0.0f};
-            float var_h[3] = {0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (uint k = 0u; k < 4u; k++) {
-                const uint d = lane + k * 32u;
-                const float mk = float(MU_K[b * HD + d]);
-                const float vk = float(VAR_K[b * HD + d]);
-                #pragma unroll
-                for (int h = 0; h < 3; h++) {
-                    const float qv = q_sh[h][d];
-                    dot_h[h] += qv * mk;
-                    var_h[h] += (qv * qv) * vk;
-                }
-            }
-            const float cnt_f = float(bcnt);
-            #pragma unroll
-            for (int h = 0; h < 3; h++) {
-                const float dh = simd_sum(dot_h[h]);
-                const float vh = fmaxf(0.0f, simd_sum(var_h[h]));
-                const float sd_h = sqrtf(vh);
-                // Calibrate Ballot moments for half-page max `kb + |dl|` without over-inflating
-                // cluster-level mean/variance (keeps tight k=16 Z-scores aligned with flat scan).
-                const float dh_cal = dh + 0.25f * sd_h;
-                if (lane == 0u) {
-                    pass_v[h][b] = dh + 2.0f * sd_h;
-                    sc_part[sg][h] += dh_cal * cnt_f;
-                    sc2_part[sg][h] += (dh_cal * dh_cal + vh) * cnt_f;
-                }
-            }
-        }
-        threadgroup_barrier(0);
-
-        // Thread 0 selects deduplicated Round-Robin union of top-`subq_probe` splats across the 3 GQA heads.
-        if (tid == 0u) {
-            glob_tot_cnt = float(OFF[SUBQ_K]);
-            uint picked_mask[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-            uint np_u = 0u;
-            const uint per_h = min(a.subq_probe, 16u);
-            for (uint r_i = 0u; r_i < per_h && np_u < SUBQ_MAX_PROBE_U; r_i++) {
-                #pragma unroll
-                for (int h = 0; h < 3; h++) {
-                    if (np_u >= SUBQ_MAX_PROBE_U) break;
-                    float best_v = -INFINITY;
-                    uint best_b = 0xFFFFFFFFu;
-                    for (uint b = 0u; b < SUBQ_K; b++) {
-                        if ((picked_mask[b >> 5] >> (b & 31u)) & 1u) continue;
-                        const float v = pass_v[h][b];
-                        if (v > best_v) { best_v = v; best_b = b; }
-                    }
-                    if (best_b != 0xFFFFFFFFu) {
-                        picked_mask[best_b >> 5] |= (1u << (best_b & 31u));
-                        probe_b[np_u++] = best_b;
-                    }
-                }
-            }
-            n_probe_u = np_u;
-        }
-        threadgroup_barrier(0);
-
-        // Hop 2a: Stream ONLY the winning splats' CSR posting lists through the exact Plato's Key LDS LUT scorer.
+        // Hop 2a: Stream ONLY the winning splats' CSR posting lists (filtering tombstones if forgotten).
         const uint np_u = n_probe_u;
         for (uint bi = 0u; bi < np_u; bi++) {
             const uint b = probe_b[bi];
@@ -889,30 +925,32 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             for (uint pos = p0; pos < p1; pos += E8_SCORE_TILE) {
                 const uint tlen = min((uint) E8_SCORE_TILE, p1 - pos);
                 if (tid < tlen) {
-                    const uint ci = POST[pos + tid];
+                    uint ci = POST[pos + tid];
+                    if (REMAP != nullptr) ci = (ci < sd.idx_nc) ? REMAP[ci] : 0xFFFFFFFFu;
                     ci_tile[tid] = ci;
-                    keys_tile[tid] = KEYS[ci];
+                    keys_tile[tid] = (ci != 0xFFFFFFFFu) ? KEYS[ci] : 0u;
                 }
                 score_tile(tlen, false, true);
             }
         }
-        // Hop 2a2: exact-score the per-stream outlier skeleton (pages the bucket means dilute).
+        // Hop 2a2: exact-score the outlier skeleton (pages the bucket means dilute; tombstone-aware).
         if (sd.skel_ptr != 0ull && sd.skel_m > 0u) {
             const uint * SKEL = (const uint *) sd.skel_ptr + head_id * (ulong) sd.skel_m;
-            const uint m = min(sd.skel_n, nc);
+            const uint m = min(sd.skel_n, sd.idx_nc);
             for (uint pos = 0u; pos < m; pos += E8_SCORE_TILE) {
                 const uint tlen = min((uint) E8_SCORE_TILE, m - pos);
                 if (tid < tlen) {
-                    const uint ci = SKEL[pos + tid];
-                    const uint safe = (ci < nc) ? ci : 0u;
-                    ci_tile[tid] = safe;
-                    keys_tile[tid] = KEYS[safe];
+                    uint ci = SKEL[pos + tid];
+                    if (REMAP != nullptr) ci = (ci < sd.idx_nc) ? REMAP[ci] : 0xFFFFFFFFu;
+                    else if (ci >= nc) ci = 0xFFFFFFFFu;
+                    ci_tile[tid] = ci;
+                    keys_tile[tid] = (ci != 0xFFFFFFFFu) ? KEYS[ci] : 0u;
                 }
                 score_tile(tlen, false, true);
             }
         }
-        // Hop 2b: Score any fresh unindexed decode tail `[sd.idx_nc .. nc)` flat (zero rebuild during decode!).
-        for (uint base = sd.idx_nc; base < nc; base += E8_SCORE_TILE) {
+        // Hop 2b: Score any fresh unindexed tail `[sd.tail_start .. nc)` flat (zero rebuild!).
+        for (uint base = sd.tail_start; base < nc; base += E8_SCORE_TILE) {
             const uint tlen = min((uint) E8_SCORE_TILE, nc - base);
             if (tid < tlen) {
                 ci_tile[tid] = base + tid;
@@ -1694,33 +1732,50 @@ extern "C" __global__ void k_proto_eval_b(
 // 8. Per-stream GPU 2-Hop Subquadratic Splat Index (`SubQ2`, ZERO shared frozen codebook, ZERO CPU sync).
 //    Operates purely on `PageE8Desc` (works identically across fp16, kv8, kivi64, kivi72, --kv-host, --kv-disk).
 //
-//    8a. `k_subq_fit_stream`: fits `SUBQ_K = 256` cone-centered cosine `e-means` centroids directly on
-//        this stream's own half-pages (2 microbatch passes + dead-centroid revival). Uses `mu_var_ptr`
-//        (`8 MiB`) temporarily as FP32 `sum[256][128]` scratch before `k_subq_build_csr` writes final FP16 splats.
-//        Grid = (n_slots, NKV, 1), block = 128 (~4.5 KiB LDS).
-extern "C" __global__ void __launch_bounds__(128, 2) k_subq_fit_stream(
+//    8a. `k_subq_fit_stream`: real `e-means v2` + `e-means-balanced` (Bessa et al., Meta FAIR 2026)
+//        over uncentered 128D Euclidean half-pages with runtime `K <= 1024`:
+//        - bijective shuffled mini-batches (coprime modular permutation per epoch)
+//        - scaling-law batch size `B` and cosine-annealed EMA step `alpha` on `(S_j, N_j)`
+//        - `e-means-balanced` Lagrange bias `b_j` during training (discarded at IVF assign time!)
+//        - v2 cost-based revival (`k = 2` 2nd-nearest centroid removal cost `R_j`) protecting needles
+//        - 4-wave parallel centroid distance scan (`v4f`/`v4h`, 1 barrier/vector instead of `K/4`)
+//        Grid = (n_slots, NKV, 1), block = 128 (~37.5 KiB LDS).
+extern "C" __global__ void __launch_bounds__(128, 1) k_subq_fit_stream(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
 {
     const SubQBuildArgs & a = *(const SubQBuildArgs *) __b5;
     const uint slot = blockIdx.x, g = blockIdx.y;
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    const uint K = min(max(a.subq_k, 32u), SUBQ_K_MAX);
     if (slot >= a.n_slots || g >= NKV || a.nc == 0u) return;
 
     const uint * KEYS = (const uint *) a.keys_ptr;
     const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
     const ulong head_id = (ulong) slot * NKV + g;
-    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
-    float * SUM_G = ((float *) a.mu_var_ptr) + head_id * (SUBQ_K * HD);
+    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((ulong) (K + 1u) * HD);
+    float * SUM_G = ((float *) a.mu_var_ptr) + head_id * ((ulong) K * HD);
 
-    __shared__ uint  cnt_sh[SUBQ_K];      // 1,024 B
-    __shared__ float usage_sh[SUBQ_K];    // 1,024 B
-    __shared__ float far_cos[SUBQ_K];     // 1,024 B
-    __shared__ uint  far_hidx[SUBQ_K];    // 1,024 B
-    __shared__ float red4[2][4][4];       //   128 B
-    __shared__ uint  rev_dst[16], rev_hidx[16], rev_n;
+    __shared__ float n_ema[SUBQ_K_MAX];      // 4,096 B
+    __shared__ float bias[SUBQ_K_MAX];       // 4,096 B (`e-means-balanced` Lagrange multipliers)
+    __shared__ float c_norm2[SUBQ_K_MAX];    // 4,096 B (`||c_j||^2`)
+    __shared__ float rem_cost[SUBQ_K_MAX];   // 4,096 B (v2 removal cost `sum(d2 - d1)`)
+    __shared__ float dist_sum[SUBQ_K_MAX];   // 4,096 B (donor distortion `sum(d1)`)
+    __shared__ uint  cnt_sh[SUBQ_K_MAX];     // 4,096 B (mini-batch counts)
+    __shared__ uint  ep_cnt[SUBQ_K_MAX];     // 4,096 B (epoch counts)
+    __shared__ float far_d2[SUBQ_K_MAX];     // 4,096 B (farthest assigned point per donor)
+    __shared__ uint  far_hidx[SUBQ_K_MAX];   // 4,096 B
+    __shared__ float x_sh[HD];               //   512 B (current 128D half-page)
+    __shared__ float w_eff1[4], w_raw1[4], w_raw2[4];
+    __shared__ uint  w_c1[4];
+    __shared__ float mb_d1_sum;
+    __shared__ uint  rev_dst[64], rev_don[64], rev_hidx[64], rev_n;
+    __shared__ uint  shuf_stride;
 
     const uint n_half = a.nc * 2u;
-    const uint s_max = min(n_half, 1024u);
+    // Sample enough half-pages per cluster (>= 8*K, capped at 4096) so e-means-balanced + v2 revival
+    // have real statistics across long 256k–1M contexts (avoids missing rare needle files!).
+    const uint s_max = min(n_half, max(2048u, K * 8u));
+    const uint d0 = lane * 4u;
 
     auto load_half = [&](uint hidx) -> float {
         const uint ci = hidx >> 1;
@@ -1730,125 +1785,210 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_subq_fit_stream(
         e8_decode_half_lane(d, tid, lane, klo, khi);
         return (hidx & 1u) ? khi : klo;
     };
-    auto norm_vec = [&](float v) -> float {
-        const float s = simd_sum(v * v);
-        if (lane == 0u) red4[0][sg][0] = s;
-        threadgroup_barrier(0);
-        const float tot = red4[0][0][0] + red4[0][1][0] + red4[0][2][0] + red4[0][3][0];
-        threadgroup_barrier(0);
-        return v * rsqrtf(fmaxf(tot, 1e-12f));
-    };
 
-    // 1. Exact stream cone mean `mu_val`.
+    // 1. Stream mean `mu_val` (stored at `CB[K]` for Pass D outlier skeleton).
     float mu_acc = 0.0f;
-    for (uint si = 0u; si < s_max; si++) {
-        const uint hidx = (uint) (((ulong) si * (ulong) n_half) / (ulong) s_max);
+    const uint mu_n = min(n_half, 1024u);
+    for (uint si = 0u; si < mu_n; si++) {
+        const uint hidx = (uint) (((ulong) si * (ulong) n_half) / (ulong) mu_n);
         mu_acc += load_half(hidx);
     }
-    const float mu_val = mu_acc / float(s_max);
-    CB[SUBQ_K * HD + tid] = h16(mu_val);
+    CB[(ulong) K * HD + tid] = h16(mu_acc / float(mu_n));
 
-    // 2. Deterministic evenly-spaced unit cone-centered initialization of all 256 centroids.
-    for (uint c = 0u; c < SUBQ_K; c++) {
-        const uint hidx = (uint) (((ulong) c * (ulong) n_half) / (ulong) SUBQ_K);
-        const float x = load_half(hidx) - mu_val;
-        CB[c * HD + tid] = h16(norm_vec(x));
+    // 2. Deterministic strided initialization in uncentered 128D Euclidean space + EMA state `(S, N)`.
+    for (uint c = 0u; c < K; c++) {
+        const uint hidx = (uint) (((ulong) c * (ulong) n_half) / (ulong) K);
+        const float xv = load_half(hidx);
+        CB[(ulong) c * HD + tid] = h16(xv);
+        SUM_G[(ulong) c * HD + tid] = xv;
     }
-    usage_sh[tid] = 1e-4f;
-    usage_sh[tid + 128u] = 1e-4f;
+    for (uint c = tid; c < K; c += 128u) {
+        n_ema[c] = 1.0f;
+        bias[c] = 0.0f;
+    }
+    threadgroup_barrier(0);
+    // 4-wave parallel `||c_j||^2` (0 barriers inside the loop!).
+    for (uint c = sg; c < K; c += 4u) {
+        const v4f v4 = mk_v4f(*(const v4h *) &CB[(ulong) c * HD + d0]);
+        const float n2 = simd_sum(dot(v4, v4));
+        if (lane == 0u) c_norm2[c] = n2;
+    }
     threadgroup_barrier(0);
 
-    // 3. 2 streaming cosine `e-means` passes (microbatch 256, cosine alpha schedule, dead-centroid revival).
-    const uint n_passes = 2u;
-    const uint mb_size = 256u;
+    // 3. `e-means v2` + `e-means-balanced` scaling laws (`T = 4` epochs on `s_max` shuffled vectors).
+    const uint n_epochs = 4u;
+    const float fk = float(K), fn = float(s_max), ft = float(n_epochs);
+    const uint b_law = (uint) lrintf(0.035f * powf(fk, 0.13f) * powf(fn, 0.88f) * powf(ft, 0.81f));
+    const uint mb_size = min(s_max, max(max(K, 128u), b_law));
+    const float alpha0 = fminf(0.824f * powf(fk, -0.46f) * powf(float(mb_size), 0.90f) * powf(fn, -0.45f) * powf(ft, -0.11f), 1.0f);
     const uint n_mb = (s_max + mb_size - 1u) / mb_size;
-    const uint total_steps = max(1u, n_passes * n_mb);
+    const uint total_steps = max(1u, n_epochs * n_mb);
     uint step = 0u;
 
-    for (uint pass = 0u; pass < n_passes; pass++) {
-        far_cos[tid] = 2.0f; far_cos[tid + 128u] = 2.0f;
-        far_hidx[tid] = 0xFFFFFFFFu; far_hidx[tid + 128u] = 0xFFFFFFFFu;
+    for (uint ep = 0u; ep < n_epochs; ep++) {
+        // Bijective coprime modular stride for epoch `ep` over `0..s_max-1` (0 memory, deterministic).
+        if (tid == 0u) {
+            uint st = ((2654435761u ^ (ep * 0x9E3779B9u + 17u)) % max(s_max, 2u)) | 1u;
+            if (s_max > 1u) {
+                while (true) {
+                    uint u = st, v = s_max;
+                    while (v != 0u) { uint t = u % v; u = v; v = t; }
+                    if (u == 1u) break;
+                    st = (st + 2u) % s_max;
+                    if (st == 0u) st = 1u;
+                }
+            } else { st = 1u; }
+            shuf_stride = st;
+        }
+        for (uint c = tid; c < K; c += 128u) {
+            rem_cost[c] = 0.0f;
+            dist_sum[c] = 0.0f;
+            ep_cnt[c] = 0u;
+            far_d2[c] = -1.0f;
+            far_hidx[c] = 0xFFFFFFFFu;
+        }
         threadgroup_barrier(0);
+        const uint ep_st = shuf_stride;
+        const uint ep_off = (ep * 1315423911u) % max(s_max, 1u);
 
         for (uint mb0 = 0u; mb0 < s_max; mb0 += mb_size) {
             const uint mb1 = min(s_max, mb0 + mb_size);
-            for (uint c = 0u; c < SUBQ_K; c++) SUM_G[c * HD + tid] = 0.0f;
-            cnt_sh[tid] = 0u; cnt_sh[tid + 128u] = 0u;
+            const uint blen = mb1 - mb0;
+            const float alpha = 0.1f * alpha0 + 0.9f * alpha0 * 0.5f * (1.0f + cosf(3.14159265f * float(step) / float(total_steps)));
+            const float decay = 1.0f - alpha;
+            for (uint c = 0u; c < K; c++) SUM_G[(ulong) c * HD + tid] *= decay;
+            for (uint c = tid; c < K; c += 128u) cnt_sh[c] = 0u;
+            if (tid == 0u) mb_d1_sum = 0.0f;
             threadgroup_barrier(0);
 
             for (uint si = mb0; si < mb1; si++) {
-                const uint hidx = (uint) (((ulong) si * (ulong) n_half) / (ulong) s_max);
-                const float xn = norm_vec(load_half(hidx) - mu_val);
+                const uint perm_i = (uint) (((ulong) si * (ulong) ep_st + (ulong) ep_off) % (ulong) s_max);
+                const uint hidx = (uint) (((ulong) perm_i * (ulong) n_half) / (ulong) s_max);
+                const float xv = load_half(hidx);
+                x_sh[tid] = xv;
+                threadgroup_barrier(0);
 
-                uint best_c = 0u;
-                float best_cos = -2.0f;
-                for (uint cb = 0u; cb < SUBQ_K; cb += 4u) {
-                    const uint bslot = (cb >> 2) & 1u;
-                    const float s0 = simd_sum(xn * float(CB[(cb + 0u) * HD + tid]));
-                    const float s1 = simd_sum(xn * float(CB[(cb + 1u) * HD + tid]));
-                    const float s2 = simd_sum(xn * float(CB[(cb + 2u) * HD + tid]));
-                    const float s3 = simd_sum(xn * float(CB[(cb + 3u) * HD + tid]));
-                    if (lane == 0u) {
-                        red4[bslot][sg][0] = s0; red4[bslot][sg][1] = s1;
-                        red4[bslot][sg][2] = s2; red4[bslot][sg][3] = s3;
-                    }
-                    threadgroup_barrier(0);
-                    #pragma unroll
-                    for (uint j = 0u; j < 4u; j++) {
-                        const float tot = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
-                        if (tot > best_cos) { best_cos = tot; best_c = cb + j; }
+                // 4 waves scan `c = sg, sg+4, ...` in parallel (0 barriers inside the loop!).
+                const v4f x4 = *(const v4f *) &x_sh[d0];
+                const float x2 = simd_sum(dot(x4, x4));
+                float b_eff1 = 1e30f, b_raw1 = 1e30f, b_raw2 = 1e30f;
+                uint  b_c1 = 0u;
+                for (uint c = sg; c < K; c += 4u) {
+                    const v4f c4 = mk_v4f(*(const v4h *) &CB[(ulong) c * HD + d0]);
+                    const float xd = simd_sum(dot(x4, c4));
+                    const float d2_raw = fmaxf(0.0f, x2 + c_norm2[c] - 2.0f * xd);
+                    const float d2_eff = d2_raw - bias[c];
+                    if (d2_eff < b_eff1) {
+                        if (b_raw1 < b_raw2) b_raw2 = b_raw1;
+                        b_eff1 = d2_eff;
+                        b_raw1 = d2_raw;
+                        b_c1 = c;
+                    } else if (d2_raw < b_raw2) {
+                        b_raw2 = d2_raw;
                     }
                 }
-                SUM_G[best_c * HD + tid] += xn;
+                if (lane == 0u) {
+                    w_eff1[sg] = b_eff1;
+                    w_raw1[sg] = b_raw1;
+                    w_raw2[sg] = b_raw2;
+                    w_c1[sg] = b_c1;
+                }
+                threadgroup_barrier(0);
+
+                uint best_c = w_c1[0];
+                float best_eff = w_eff1[0], best_raw1 = w_raw1[0];
+                #pragma unroll
+                for (uint w = 1u; w < 4u; w++) {
+                    if (w_eff1[w] < best_eff || (w_eff1[w] == best_eff && w_c1[w] < best_c)) {
+                        best_eff = w_eff1[w];
+                        best_raw1 = w_raw1[w];
+                        best_c = w_c1[w];
+                    }
+                }
+                SUM_G[(ulong) best_c * HD + tid] += alpha * xv;
                 if (tid == 0u) {
+                    float best_raw2 = 1e30f;
+                    #pragma unroll
+                    for (uint w = 0u; w < 4u; w++) {
+                        if (w_c1[w] != best_c && w_raw1[w] < best_raw2) best_raw2 = w_raw1[w];
+                        if (w_raw2[w] < best_raw2) best_raw2 = w_raw2[w];
+                    }
                     cnt_sh[best_c] += 1u;
-                    if (best_cos < far_cos[best_c]) {
-                        far_cos[best_c] = best_cos;
+                    ep_cnt[best_c] += 1u;
+                    dist_sum[best_c] += best_raw1;
+                    rem_cost[best_c] += fmaxf(0.0f, best_raw2 - best_raw1);
+                    mb_d1_sum += best_raw1;
+                    if (best_raw1 > far_d2[best_c]) {
+                        far_d2[best_c] = best_raw1;
                         far_hidx[best_c] = hidx;
                     }
                 }
             }
             threadgroup_barrier(0);
 
-            const float alpha = 0.05f + 0.25f * 0.5f * (1.0f + cosf(3.14159265f * float(step) / float(total_steps)));
-            for (uint c = 0u; c < SUBQ_K; c++) {
-                const uint cnt = cnt_sh[c];
-                if (cnt > 0u) {
-                    const float cf = float(cnt);
-                    const float u_new = (1.0f - alpha) * usage_sh[c] + alpha * cf;
-                    const float w = (alpha * cf) / fmaxf(u_new, 1e-6f);
-                    const float old_c = float(CB[c * HD + tid]);
-                    const float mean_b = SUM_G[c * HD + tid] / cf;
-                    CB[c * HD + tid] = h16(norm_vec(old_c + w * (mean_b - old_c)));
+            // Update EMA counts, centroids `c_j = S_j / N_j`, norms `||c_j||^2` (4-wave parallel, 1 barrier!), and biases.
+            for (uint c = tid; c < K; c += 128u) {
+                n_ema[c] = decay * n_ema[c] + alpha * float(cnt_sh[c]);
+            }
+            threadgroup_barrier(0);
+            for (uint c = 0u; c < K; c++) {
+                const float nc_f = n_ema[c];
+                if (nc_f > 1e-6f) {
+                    CB[(ulong) c * HD + tid] = h16(SUM_G[(ulong) c * HD + tid] / nc_f);
                 }
             }
             threadgroup_barrier(0);
-            usage_sh[tid] = (1.0f - alpha) * usage_sh[tid] + alpha * float(cnt_sh[tid]);
-            usage_sh[tid + 128u] = (1.0f - alpha) * usage_sh[tid + 128u] + alpha * float(cnt_sh[tid + 128u]);
+            for (uint c = sg; c < K; c += 4u) {
+                const v4f v4 = mk_v4f(*(const v4h *) &CB[(ulong) c * HD + d0]);
+                const float n2 = simd_sum(dot(v4, v4));
+                if (lane == 0u) c_norm2[c] = n2;
+            }
+            const float cbar = fmaxf(float(blen) / fk, 1e-6f);
+            const float u_eff = 0.04f * fmaxf(mb_d1_sum / float(max(blen, 1u)), 1e-6f);
+            for (uint c = tid; c < K; c += 128u) {
+                bias[c] += u_eff * ((cbar - float(cnt_sh[c])) / cbar);
+            }
+            threadgroup_barrier(0);
+            if (tid == 0u) {
+                float bsum = 0.0f;
+                for (uint c = 0u; c < K; c++) bsum += bias[c];
+                const float bmean = bsum / fk;
+                for (uint c = 0u; c < K; c++) bias[c] -= bmean;
+            }
             threadgroup_barrier(0);
             step++;
         }
 
-        if (pass + 1u < n_passes) {
+        // v2 Cost-based revival (except on final epoch): protect high-removal-cost needles!
+        if (ep + 1u < n_epochs) {
             if (tid == 0u) {
-                float u_sum = 0.0f;
-                for (uint c = 0u; c < SUBQ_K; c++) u_sum += usage_sh[c];
-                const float u_thr = 0.05f * (u_sum / float(SUBQ_K));
+                float r_sum = 0.0f;
+                uint r_pos = 0u;
+                for (uint c = 0u; c < K; c++) {
+                    if (rem_cost[c] > 0.0f) { r_sum += rem_cost[c]; r_pos++; }
+                }
+                const float r_thr = (r_pos > 0u) ? (0.20f * (r_sum / float(r_pos))) : 0.0f;
+                const uint max_rev = min(64u, max(1u, K >> 4));
                 uint rn = 0u;
-                for (uint c = 0u; c < SUBQ_K && rn < 16u; c++) {
-                    if (usage_sh[c] >= u_thr) continue;
+                for (uint c = 0u; c < K && rn < max_rev; c++) {
+                    const bool is_empty = (ep_cnt[c] == 0u);
+                    if (!is_empty && rem_cost[c] >= r_thr) continue;
                     uint best_don = 0xFFFFFFFFu;
-                    float best_u = u_thr * 3.0f;
-                    for (uint d = 0u; d < SUBQ_K; d++) {
-                        if (d == c || far_hidx[d] == 0xFFFFFFFFu) continue;
-                        if (usage_sh[d] > best_u) { best_u = usage_sh[d]; best_don = d; }
+                    float best_e = is_empty ? 0.0f : (4.0f * rem_cost[c]);
+                    for (uint d = 0u; d < K; d++) {
+                        if (d == c || ep_cnt[d] < 4u || far_hidx[d] == 0xFFFFFFFFu) continue;
+                        if (dist_sum[d] > best_e) { best_e = dist_sum[d]; best_don = d; }
                     }
                     if (best_don == 0xFFFFFFFFu) break;
                     rev_dst[rn] = c;
+                    rev_don[rn] = best_don;
                     rev_hidx[rn] = far_hidx[best_don];
                     far_hidx[best_don] = 0xFFFFFFFFu;
-                    usage_sh[best_don] *= 0.5f;
-                    usage_sh[c] = usage_sh[best_don];
+                    dist_sum[best_don] *= 0.5f;
+                    const float hn = fmaxf(n_ema[best_don] * 0.5f, 1.0f);
+                    n_ema[best_don] = hn;
+                    n_ema[c] = hn;
+                    bias[c] = bias[best_don];
                     rn++;
                 }
                 rev_n = rn;
@@ -1856,16 +1996,41 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_subq_fit_stream(
             threadgroup_barrier(0);
             const uint rn = rev_n;
             for (uint r = 0u; r < rn; r++) {
-                const float x = load_half(rev_hidx[r]) - mu_val;
-                CB[rev_dst[r] * HD + tid] = h16(norm_vec(x));
+                const uint dst = rev_dst[r];
+                const uint don = rev_don[r];
+                const float xf = load_half(rev_hidx[r]);
+                const float cd = float(CB[(ulong) don * HD + tid]);
+                const float step_v = 0.25f * (xf - cd);
+                const float c_new_dst = cd + step_v;
+                const float c_new_don = cd - step_v;
+                CB[(ulong) dst * HD + tid] = h16(c_new_dst);
+                CB[(ulong) don * HD + tid] = h16(c_new_don);
+                SUM_G[(ulong) dst * HD + tid] = c_new_dst * n_ema[dst];
+                SUM_G[(ulong) don * HD + tid] = c_new_don * n_ema[don];
+                x_sh[tid] = c_new_dst;
+                threadgroup_barrier(0);
+                if (sg == 0u) {
+                    const v4f v4 = *(const v4f *) &x_sh[d0];
+                    const float n2 = simd_sum(dot(v4, v4));
+                    if (lane == 0u) c_norm2[dst] = n2;
+                }
+                threadgroup_barrier(0);
+                x_sh[tid] = c_new_don;
+                threadgroup_barrier(0);
+                if (sg == 0u) {
+                    const v4f v4 = *(const v4f *) &x_sh[d0];
+                    const float n2 = simd_sum(dot(v4, v4));
+                    if (lane == 0u) c_norm2[don] = n2;
+                }
+                threadgroup_barrier(0);
             }
-            threadgroup_barrier(0);
         }
     }
 }
 
-// 8b. `k_subq_assign_stream`: massively parallel half-page bucket assignment against per-stream `CB`.
-//     Grid = (ceil(nc / 8), NKV, n_slots), block = 128 (~256 B LDS).
+// 8b. `k_subq_assign_stream`: 4-wave parallel unbiased 128D Euclidean assignment (IVF trick: biases
+//     from `e-means-balanced` are discarded here!). 1 barrier/page instead of `K/4`.
+//     Grid = (ceil(nc / 8), NKV, n_slots), block = 128 (~5.1 KiB LDS).
 extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
 {
@@ -1874,90 +2039,104 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
     const uint g = blockIdx.y;
     const uint slot = blockIdx.z;
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    const uint K = min(max(a.subq_k, 32u), SUBQ_K_MAX);
     if (slot >= a.n_slots || g >= NKV || ci0 >= a.nc) return;
 
     const uint * KEYS = (const uint *) a.keys_ptr;
     const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
     const ulong head_id = (ulong) slot * NKV + g;
-    const h16 * CB = ((const h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
+    const h16 * CB = ((const h16 *) a.cb_ptr) + head_id * ((ulong) (K + 1u) * HD);
     ushort * ASSIGN = ((ushort *) a.assign_ptr) + head_id * ((ulong) a.nc * 2u);
 
-    __shared__ float red4[2][4][8]; // 256 B: 4 centroids x (lo, hi)
+    __shared__ float c_norm2[SUBQ_K_MAX]; // 4,096 B
+    __shared__ float xlo_sh[HD];          //   512 B
+    __shared__ float xhi_sh[HD];          //   512 B
+    __shared__ float w_lo[4], w_hi[4];
+    __shared__ uint  w_blo[4], w_bhi[4];
 
-    const float mu_val = float(CB[SUBQ_K * HD + tid]);
+    const uint d0 = lane * 4u;
+    for (uint c = sg; c < K; c += 4u) {
+        const v4f c4 = mk_v4f(*(const v4h *) &CB[(ulong) c * HD + d0]);
+        const float n2 = 0.5f * simd_sum(dot(c4, c4));
+        if (lane == 0u) c_norm2[c] = n2;
+    }
+    threadgroup_barrier(0);
+
     const uint ci1 = min(a.nc, ci0 + 8u);
-
     for (uint ci = ci0; ci < ci1; ci++) {
         const uint key = KEYS[ci];
         const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
         float klo, khi;
         e8_decode_half_lane(d, tid, lane, klo, khi);
-        // Unit-centroid cosine argmax does not require dividing `kc` by `||kc||`!
-        const float xl = klo - mu_val;
-        const float xh = khi - mu_val;
+        xlo_sh[tid] = klo;
+        xhi_sh[tid] = khi;
+        threadgroup_barrier(0);
 
-        uint best_lo = 0u, best_hi = 0u;
-        float dot_lo = -1e30f, dot_hi = -1e30f;
-        for (uint cb = 0u; cb < SUBQ_K; cb += 4u) {
-            const uint bslot = (cb >> 2) & 1u;
-            const float c0 = float(CB[(cb + 0u) * HD + tid]);
-            const float c1 = float(CB[(cb + 1u) * HD + tid]);
-            const float c2 = float(CB[(cb + 2u) * HD + tid]);
-            const float c3 = float(CB[(cb + 3u) * HD + tid]);
-            const float l0 = simd_sum(xl * c0), l1 = simd_sum(xl * c1), l2 = simd_sum(xl * c2), l3 = simd_sum(xl * c3);
-            const float h0 = simd_sum(xh * c0), h1 = simd_sum(xh * c1), h2 = simd_sum(xh * c2), h3 = simd_sum(xh * c3);
-            if (lane == 0u) {
-                red4[bslot][sg][0] = l0; red4[bslot][sg][1] = l1; red4[bslot][sg][2] = l2; red4[bslot][sg][3] = l3;
-                red4[bslot][sg][4] = h0; red4[bslot][sg][5] = h1; red4[bslot][sg][6] = h2; red4[bslot][sg][7] = h3;
-            }
-            threadgroup_barrier(0);
-            #pragma unroll
-            for (uint j = 0u; j < 4u; j++) {
-                const float tl = red4[bslot][0][j] + red4[bslot][1][j] + red4[bslot][2][j] + red4[bslot][3][j];
-                const float th = red4[bslot][0][4u + j] + red4[bslot][1][4u + j] + red4[bslot][2][4u + j] + red4[bslot][3][4u + j];
-                if (tl > dot_lo) { dot_lo = tl; best_lo = cb + j; }
-                if (th > dot_hi) { dot_hi = th; best_hi = cb + j; }
-            }
+        const v4f xl4 = *(const v4f *) &xlo_sh[d0];
+        const v4f xh4 = *(const v4f *) &xhi_sh[d0];
+        float best_l = 1e30f, best_h = 1e30f;
+        uint bl = 0u, bh = 0u;
+        for (uint c = sg; c < K; c += 4u) {
+            const v4f c4 = mk_v4f(*(const v4h *) &CB[(ulong) c * HD + d0]);
+            const float half_n2 = c_norm2[c];
+            const float dl = half_n2 - simd_sum(dot(xl4, c4));
+            const float dh = half_n2 - simd_sum(dot(xh4, c4));
+            if (dl < best_l) { best_l = dl; bl = c; }
+            if (dh < best_h) { best_h = dh; bh = c; }
         }
+        if (lane == 0u) {
+            w_lo[sg] = best_l; w_blo[sg] = bl;
+            w_hi[sg] = best_h; w_bhi[sg] = bh;
+        }
+        threadgroup_barrier(0);
         if (tid == 0u) {
-            ASSIGN[ci * 2u + 0u] = (ushort) best_lo;
-            ASSIGN[ci * 2u + 1u] = (ushort) best_hi;
+            uint alo = w_blo[0], ahi = w_bhi[0];
+            float vlo = w_lo[0], vhi = w_hi[0];
+            #pragma unroll
+            for (uint w = 1u; w < 4u; w++) {
+                if (w_lo[w] < vlo || (w_lo[w] == vlo && w_blo[w] < alo)) { vlo = w_lo[w]; alo = w_blo[w]; }
+                if (w_hi[w] < vhi || (w_hi[w] == vhi && w_bhi[w] < ahi)) { vhi = w_hi[w]; ahi = w_bhi[w]; }
+            }
+            ASSIGN[ci * 2u + 0u] = (ushort) alo;
+            ASSIGN[ci * 2u + 1u] = (ushort) ahi;
         }
+        threadgroup_barrier(0);
     }
 }
 
 // 8c. `k_subq_build_csr`: zero-global-atomic CSR builder + exact native-space Gaussian Splat `(mu_k, var_k)`.
-//     Grid = (n_slots, NKV, 1), block = 256 (~3 KiB LDS).
+//     Supports runtime `K <= 1024`. Grid = (n_slots, NKV, 1), block = 256 (~12.8 KiB LDS).
 extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
 {
     const SubQBuildArgs & a = *(const SubQBuildArgs *) __b5;
     const uint slot = blockIdx.x, g = blockIdx.y;
     const uint tid = threadIdx.x;
+    const uint K = min(max(a.subq_k, 32u), SUBQ_K_MAX);
     if (slot >= a.n_slots || g >= NKV || a.nc == 0u) return;
 
     const uint * KEYS = (const uint *) a.keys_ptr;
     const PageE8Desc * DESC = (const PageE8Desc *) a.desc_ptr;
     const ulong head_id = (ulong) slot * NKV + g;
     const ushort * ASSIGN = ((const ushort *) a.assign_ptr) + head_id * ((ulong) a.nc * 2u);
-    h16 * MU_K = ((h16 *) a.mu_var_ptr) + head_id * (2u * SUBQ_K * HD);
-    h16 * VAR_K = MU_K + SUBQ_K * HD;
-    uint * OFF = ((uint *) a.off_ptr) + head_id * (SUBQ_K + 1u);
+    h16 * MU_K = ((h16 *) a.mu_var_ptr) + head_id * (2u * (ulong) K * HD);
+    h16 * VAR_K = MU_K + (ulong) K * HD;
+    uint * OFF = ((uint *) a.off_ptr) + head_id * (ulong) (K + 1u);
     uint * POST = ((uint *) a.post_ptr) + head_id * (ulong) a.post_stride;
 
-    __shared__ uint cnt_sh[SUBQ_K];        // 1,024 B
-    __shared__ uint off_sh[SUBQ_K + 1u];   // 1,028 B
-    __shared__ uint cur_sh[SUBQ_K];        // 1,024 B
-    __shared__ uint  sk_ci[SUBQ_SKEL_M];   //   256 B
-    __shared__ float sk_v[SUBQ_SKEL_M];    //   256 B
+    __shared__ uint cnt_sh[SUBQ_K_MAX];        // 4,096 B
+    __shared__ uint off_sh[SUBQ_K_MAX + 1u];   // 4,100 B
+    __shared__ uint cur_sh[SUBQ_K_MAX];        // 4,096 B
+    __shared__ uint  sk_ci[SUBQ_SKEL_M];       //   256 B
+    __shared__ float sk_v[SUBQ_SKEL_M];        //   256 B
 
-    cnt_sh[tid] = 0u;
+    for (uint b = tid; b < K; b += 256u) cnt_sh[b] = 0u;
     threadgroup_barrier(0);
 
     // Pass A: Count unique page postings per splat bucket (dedup if `b_lo == b_hi`).
     for (uint ci = tid; ci < a.nc; ci += 256u) {
-        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
-        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], K - 1u);
+        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], K - 1u);
         atomicAdd(&cnt_sh[blo], 1u);
         if (bhi != blo) atomicAdd(&cnt_sh[bhi], 1u);
     }
@@ -1965,22 +2144,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
 
     if (tid == 0u) {
         uint acc = 0u;
-        for (uint b = 0u; b < SUBQ_K; b++) {
+        for (uint b = 0u; b < K; b++) {
             off_sh[b] = acc;
             cur_sh[b] = acc;
             acc += cnt_sh[b];
         }
-        off_sh[SUBQ_K] = acc;
+        off_sh[K] = acc;
     }
     threadgroup_barrier(0);
 
-    OFF[tid] = off_sh[tid];
-    if (tid == 0u) OFF[SUBQ_K] = off_sh[SUBQ_K];
+    for (uint b = tid; b <= K; b += 256u) OFF[b] = off_sh[b];
 
     // Pass B: Scatter `ci` into CSR `POST`.
     for (uint ci = tid; ci < a.nc; ci += 256u) {
-        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
-        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+        const uint blo = min((uint) ASSIGN[ci * 2u + 0u], K - 1u);
+        const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], K - 1u);
         const uint p0 = atomicAdd(&cur_sh[blo], 1u);
         if (p0 < a.post_stride) POST[p0] = ci;
         if (bhi != blo) {
@@ -1990,28 +2168,24 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     }
     threadgroup_barrier(0);
 
-    // Pass C: Compute exact native-space Gaussian Splat `(mu_k, var_k)` for all 256 buckets (2 buckets in parallel!).
+    // Pass C: Compute exact native-space Gaussian Splat `(mu_k, var_k)` for all K buckets (2 buckets in parallel!).
     const uint half = tid >> 7;        // 0 or 1
     const uint d = tid & 127u;         // dim 0..127
     const uint lane = d & 31u;
-    for (uint b = half; b < SUBQ_K; b += 2u) {
+    for (uint b = half; b < K; b += 2u) {
         const uint p0 = off_sh[b];
         const uint p1 = min(off_sh[b + 1u], a.post_stride);
         if (p0 >= p1) {
-            MU_K[b * HD + d] = h16(0.0f);
-            VAR_K[b * HD + d] = h16(0.0f);
+            MU_K[(ulong) b * HD + d] = h16(0.0f);
+            VAR_K[(ulong) b * HD + d] = h16(0.0f);
             continue;
         }
-        // Fixed-point moments: `POST` is built by an atomic scatter, so its order is not stable
-        // across launches. A float sum here would make the splats (and the page selection that reads
-        // them) differ run to run. `i64` addition is associative, so the bucket is a pure function of
-        // its posting set. Scale 2^12 leaves |q| <= 2^19 and q^2 * nc <= 2^50 for a 4K-page list.
         long long isx = 0, isx2 = 0;
         uint nv = 0u;
         for (uint p = p0; p < p1; p++) {
             const uint ci = POST[p];
-            const uint blo = min((uint) ASSIGN[ci * 2u + 0u], SUBQ_K - 1u);
-            const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], SUBQ_K - 1u);
+            const uint blo = min((uint) ASSIGN[ci * 2u + 0u], K - 1u);
+            const uint bhi = min((uint) ASSIGN[ci * 2u + 1u], K - 1u);
             const uint key = KEYS[ci];
             const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
             float klo, khi;
@@ -2022,15 +2196,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
         const double inv = (nv > 0u) ? (1.0 / (double) nv) : 0.0;
         const double mk = (double) isx * inv / 4096.0;
         const double vk = fmax(0.0, (double) isx2 * inv / (4096.0 * 4096.0) - mk * mk);
-        MU_K[b * HD + d] = h16((float) mk);
-        VAR_K[b * HD + d] = h16((float) vk);
+        MU_K[(ulong) b * HD + d] = h16((float) mk);
+        VAR_K[(ulong) b * HD + d] = h16((float) vk);
     }
 
-    // Pass D: page-level outlier skeleton. The bucket mean dilutes a coherent needle by the
-    // bucket population; keep the top-M pages by centered half-norm and exact-score them in Hop-2.
-    // `norm_ptr` aliases `assign_ptr` (same byte size) after Pass C has finished reading ASSIGN.
+    // Pass D: page-level outlier skeleton.
     threadgroup_barrier(0);
-    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((SUBQ_K + 1u) * HD);
+    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((ulong) (K + 1u) * HD);
     float * NORM = (float *) a.norm_ptr + head_id * (ulong) a.norm_stride;
     const uint warp = tid >> 5u;
     const uint wlane = tid & 31u;
@@ -2043,7 +2215,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
             const uint dd = wlane + k * 32u;
             float klo, khi;
             e8_decode_half_lane(desc, dd, wlane, klo, khi);
-            const float mu = float(CB[SUBQ_K * HD + dd]);
+            const float mu = float(CB[(ulong) K * HD + dd]);
             const float cl = klo - mu, ch = khi - mu;
             sl += cl * cl;
             sh += ch * ch;

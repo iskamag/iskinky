@@ -449,8 +449,34 @@ fn batched_decode_subq2_matches_serial_with_holes() {
     for s in 0..2 {
         compare(&format!("stream {s}: batched vs serial with forget + GPU SubQ2"), &holes_serial[s], &holes_batched[s]);
     }
+    // Zero-rebuild `forget()` on a live SubQ2 index: build during decode, forget 4/15 pages (26%),
+    // then continue decoding — tombstone remap reuses the index with 0 rebuilds!
+    eng.reset();
+    let mut s0 = Session::with_stream(&eng, &tk, 0);
+    let mut tok = s0.prefill(&prompts[0]);
+    for _ in 0..2 {
+        eng.set_tokens_on(0, s0.n_past, &[tok]);
+        eng.step_on(0, s0.n_past, true, false).waitUntilCompleted();
+        s0.n_past += 1;
+        tok = argmax(eng.logits());
+    }
+    let sb_live = eng.subq_builds();
+    let sd_live = eng.subq_dispatches();
+    assert!(sd_live > 0, "expected live SubQ2 dispatches before forget");
+    eng.forget(0, 6 * KV_BLK, 2 * KV_BLK);
+    for _ in 0..4 {
+        eng.set_tokens_on(0, s0.n_past, &[tok]);
+        eng.step_on(0, s0.n_past, true, false).waitUntilCompleted();
+        s0.n_past += 1;
+        let lg = eng.logits();
+        assert!(lg.iter().all(|x| x.is_finite()), "remapped SubQ2 decode produced non-finite logits");
+        tok = argmax(lg);
+    }
+    assert_eq!(eng.subq_builds(), sb_live, "forget() < 50% of pages must reuse SubQ2 via tombstone remap with 0 rebuilds");
+    assert!(eng.subq_dispatches() > sd_live, "remapped SubQ2 must keep dispatching after forget()");
+
     println!(
-        "[batch_page_set] GPU 2-Hop SubQ2 (kivi72): {steps} batched == serial (clean + forget), subq_dispatches={}, subq_builds={sb_holes}",
-        eng.subq_dispatches(),
+        "[batch_page_set] GPU 2-Hop SubQ2 v2 (kivi72): {steps} batched == serial (clean + forget) + 0-rebuild forget remap, subq_dispatches={}, subq_builds={}",
+        eng.subq_dispatches(), eng.subq_builds(),
     );
 }

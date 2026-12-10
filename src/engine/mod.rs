@@ -663,22 +663,26 @@ pub(super) struct E8BatchReq {
     pub cand_c1: u32,
     pub proto_flags: u32,
 }
-/// Per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
+/// Shared / per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQStreamDesc` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(super) struct SubQStreamDesc {
     pub mu_var_ptr: u64,
     pub off_ptr: u64,
     pub post_ptr: u64,
     pub skel_ptr: u64,
+    pub remap_ptr: u64,
     pub idx_nc: u32,
+    pub tail_start: u32,
     pub post_stride: u32,
     pub skel_m: u32,
     pub skel_n: u32,
+    /// Low 16 bits = runtime `K` (128..=1024); high 16 bits = per-request Hop-1 `probe` (0 = use `E8ScoreSelectBArgs::subq_probe`)
+    pub subq_k: u32,
 }
-/// GPU-native per-stream SubQ2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
+/// GPU-native SubQ2 v2 fit / assign / CSR build args (`SubQBuildArgs` in `src/hip_e8.hip`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(super) struct SubQBuildArgs {
-    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub pad0: u32,
+    pub n_slots: u32, pub nc: u32, pub post_stride: u32, pub subq_k: u32,
     pub keys_ptr: u64,
     pub desc_ptr: u64,
     pub cb_ptr: u64,
@@ -937,18 +941,24 @@ impl HostHotCache {
     }
 }
 
-/// Lazy per-stream persistent GPU 2-Hop Gaussian Splat index (`12 MiB` @ 256K; 0 B for short streams).
-struct SubQStreamState {
-    mu_var_buf: Buf,      // [n_slots][NKV][2][SUBQ_K][HD] fp16 (8 MiB; also temp fp32 sum scratch during fit)
-    off_buf: Buf,         // [n_slots][NKV][SUBQ_K + 1] u32 (64 KiB)
-    post_buf: Buf,        // [n_slots][NKV][post_stride] u32 (4 MiB @ 256K)
-    skel_buf: Buf,        // [n_slots][NKV][SUBQ_SKEL_M] u32 (16 KiB)
+/// Content-addressed zero-copy shareable GPU 2-Hop Gaussian Splat index (`SubQ2` v2).
+/// Shared across streams with matching `(pid, gen)` prefixes and tombstoned without rebuild on `forget()`.
+struct SubQIndex {
+    id: u64,
+    mu_var_buf: Buf,      // [n_slots][NKV][2][k_cap][HD] fp16 (also fp32 EMA sum scratch during fit)
+    off_buf: Buf,         // [n_slots][NKV][k_cap + 1] u32
+    post_buf: Buf,        // [n_slots][NKV][post_stride] u32
+    skel_buf: Buf,        // [n_slots][NKV][SUBQ_SKEL_M] u32
+    k: usize,             // active runtime power-of-2 bucket count (128, 256, 512, 1024)
+    k_cap: usize,         // allocated capacity in buckets
     skel_m: usize,
     skel_n: usize,
     post_stride: usize,
     idx_c0: usize,
     idx_nc: usize,
-    idx_hash: u64,
+    idx_hash: u64,        // exact hash of `(pid, gen)` for `0..idx_nc`
+    pid_gens: Vec<(u32, u64)>, // exact `(pid, gen)` list at build time (for GC-safe sharing & forget remap)
+    last_used: u64,
 }
 
 struct SparseState {
@@ -1017,19 +1027,28 @@ struct SparseState {
     proto_eval_dispatches: Cell<u64>,
     /// Minimum candidate pages to activate GPU 2-Hop SubQ2 (`0` disables; env `INK_SUBQ_MIN_PAGES`)
     subq_min_pages: usize,
-    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 10)
+    /// Hop-1 splat probes per GQA head (`env INK_SUBQ_PROBE`, default 12 @ K=256)
     subq_probe: u32,
-    /// Lazy per-stream persistent GPU SubQ2 splat CSR indices (0 B for short streams)
-    subq_streams: RefCell<Vec<Option<SubQStreamState>>>,
-    /// Reusable GPU scratch for per-stream `k_subq_fit_stream` (`4.02 MiB`, allocated lazily on first SubQ build)
+    /// Whether `INK_SUBQ_PROBE` was explicitly overridden by the caller (else scale with `K`)
+    subq_probe_explicit: bool,
+    /// Content-addressed zero-copy shared pool of GPU SubQ2 indices (LRU-capped; 0 B for short streams)
+    subq_pool: RefCell<Vec<SubQIndex>>,
+    /// Per-stream bound `SubQIndex::id` (for O(N) zero-rebuild `forget()` tombstone remap)
+    subq_bound: RefCell<Vec<Option<u64>>>,
+    /// Monotonic tick / ID counter for `subq_pool` LRU & index identity
+    subq_tick: Cell<u64>,
+    /// Reusable GPU scratch for `k_subq_fit_stream` (allocated lazily on first SubQ build)
     subq_cb_scratch: RefCell<Option<Buf>>,
     /// Reusable GPU scratch for `k_subq_assign_stream` (`[n_slots][NKV][2*nc] u16`, allocated lazily)
     subq_assign_scratch: RefCell<Option<Buf>>,
+    /// Lazy pinned host ring of `u32` tombstone remap tables (allocated only when `forget()` remaps an index)
+    subq_remap_ring: RefCell<Option<Buf>>,
+    subq_remap_cur: Cell<usize>,
     /// Pinned host ring of `SubQStreamDesc` aligned with `e8_req_ring` (zero pipelining race!)
     subq_desc_ring: Buf,
     /// Telemetry: number of `k_e8_score_select_b` dispatches routed through GPU 2-Hop SubQ2
     subq_dispatches: Cell<u64>,
-    /// Telemetry: number of per-stream GPU SubQ2 builds (`fit + assign + csr`)
+    /// Telemetry: number of GPU SubQ2 builds (`fit + assign + csr`)
     subq_builds: Cell<u64>,
 }
 
@@ -2951,10 +2970,15 @@ impl Engine {
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(crate::sparse::SUBQ_DEFAULT_PROBE as u32)
-                        .clamp(1, 16),
-                    subq_streams: RefCell::new((0..n_str).map(|_| None).collect()),
+                        .clamp(1, 21),
+                    subq_probe_explicit: std::env::var("INK_SUBQ_PROBE").ok().and_then(|v| v.parse::<u32>().ok()).is_some(),
+                    subq_pool: RefCell::new(Vec::new()),
+                    subq_bound: RefCell::new(vec![None; n_str]),
+                    subq_tick: Cell::new(0),
                     subq_cb_scratch: RefCell::new(None),
                     subq_assign_scratch: RefCell::new(None),
+                    subq_remap_ring: RefCell::new(None),
+                    subq_remap_cur: Cell::new(0),
                     subq_desc_ring: eng.gpu.buffer_host(128 * MAX_BATCH * std::mem::size_of::<SubQStreamDesc>()),
                     subq_dispatches: Cell::new(0),
                     subq_builds: Cell::new(0),

@@ -2092,8 +2092,8 @@ impl Engine {
             if seq < tr.len() { tr[seq].clear(); }
             let mut nr = st.stein_needs_reset.borrow_mut();
             if seq < nr.len() { nr[seq] = true; }
-            let mut sq = st.subq_streams.borrow_mut();
-            if let Some(Some(ss)) = sq.get_mut(seq) { ss.idx_nc = 0; }
+            let mut bound = st.subq_bound.borrow_mut();
+            if seq < bound.len() { bound[seq] = None; }
         }
         self.run_stein_accum(seq, &[], 1, true);
     }
@@ -2103,8 +2103,10 @@ impl Engine {
         if let Some(st) = self.sparse.borrow().as_ref() {
             for v in st.stein_tracked.borrow_mut().iter_mut() { v.clear(); }
             st.stein_needs_reset.borrow_mut().fill(true);
-            for slot in st.subq_streams.borrow_mut().iter_mut() {
-                if let Some(ss) = slot.as_mut() { ss.idx_nc = 0; }
+            st.subq_bound.borrow_mut().fill(None);
+            for idx in st.subq_pool.borrow_mut().iter_mut() {
+                idx.idx_nc = 0;
+                idx.pid_gens.clear();
             }
         }
         for seq in 0..self.streams { self.run_stein_accum(seq, &[], 1, true); }
@@ -2886,7 +2888,10 @@ impl Engine {
         let mut any_subq = false;
         let eff_top_k = if st.proto_only { 0 } else { st.cfg.top_k };
         let proto_flags = if st.proto_only { 2u32 } else { 0u32 };
-        let mut subq_streams = st.subq_streams.borrow_mut();
+        let mut subq_pool = st.subq_pool.borrow_mut();
+        let mut subq_bound = st.subq_bound.borrow_mut();
+        let max_pool = st.streams.max(2).min(8);
+        let mut cached_pfx: Option<(usize, usize, usize, u64)> = None; // (seq, c0, len, hash)
 
         for req in reqs {
             let entries = &p.seqs[req.seq].full.entries;
@@ -2908,12 +2913,10 @@ impl Engine {
             let mut n_mapped = 0usize;
             let mut n_recent = 0usize;
             let mut identity = true;
-            let existing_idx_nc = subq_streams.get(req.seq)
-                .and_then(|o| o.as_ref())
-                .filter(|ss| ss.idx_c0 == c0 && ss.idx_nc > 0)
-                .map_or(0usize, |ss| ss.idx_nc);
-            let mut key_hash: u64 = 0xcbf2_9ce4_8422_2325u64;
-            let mut prefix_hash: u64 = 0u64;
+            // Only pay per-page `(pid, gen)` hashing when SubQ2 can actually use it!
+            let want_subq_hash = st.subq_min_pages > 0
+                && (req.cand_end.is_none() || subq_pool.iter().any(|x| x.idx_nc > 0));
+            let mut full_hash: u64 = 0xcbf2_9ce4_8422_2325u64;
 
             for page in 0..c0 {
                 if !st.key_by_pid || entries[page] != crate::paged::INVALID {
@@ -2932,11 +2935,12 @@ impl Engine {
                     page as u32
                 };
                 if keys_dst[n_cand] != key { keys_dst[n_cand] = key; }
-                key_hash = (key_hash ^ (key as u64)).wrapping_mul(0x0000_0100_0000_01b3u64);
-                n_cand += 1;
-                if n_cand == existing_idx_nc {
-                    prefix_hash = key_hash;
+                if want_subq_hash {
+                    let g = if st.key_by_pid { p.full.pages.gen(key) } else { 0 };
+                    full_hash = (full_hash ^ (key as u64)).wrapping_mul(0x0000_0100_0000_01b3u64);
+                    full_hash = (full_hash ^ g).wrapping_mul(0x0000_0100_0000_01b3u64);
                 }
+                n_cand += 1;
                 n_mapped += 1;
             }
             for page in c1_lim..lim {
@@ -2960,69 +2964,197 @@ impl Engine {
             }
             let k_pick = eff_top_k.min(n_cand);
 
-            // GPU-native 2-Hop SubQ2 check / inline zero-sync rebuild:
-            // Only build on decode (`req.cand_end.is_none()`) so multi-file stitched sparse prefill gaps
-            // don't pay ~15 throwaway rebuilds mid-prompt; prefill reuses any existing covering index.
+            // GPU-native 2-Hop SubQ2 v2 (`e-means v2` + `e-means-balanced` + growing `K(N)`):
+            // 1. Zero-copy sharing across streams with matching `(pid, gen)` prefix in `subq_pool`
+            // 2. Zero-rebuild `forget()` via O(N) two-pointer tombstone remap (ONLY when `!identity`)
+            // 3. Geometric rebuild slack (`clamp(idx_nc / 4, 256, 1024)`) + growing `K = 128/256/512/1024`
             let mut sd = SubQStreamDesc::default();
-            if st.subq_min_pages > 0 && n_cand >= st.subq_min_pages && k_pick > 0 && req.seq < subq_streams.len() {
-                let reuse_ok = subq_streams[req.seq].as_ref().is_some_and(|ss| {
-                    ss.idx_c0 == c0
-                        && ss.idx_nc > 0
-                        && ss.idx_nc <= n_cand
-                        && (n_cand - ss.idx_nc) <= crate::sparse::SUBQ_TAIL_SLACK
-                        && prefix_hash == ss.idx_hash
-                });
+            if want_subq_hash && n_cand >= st.subq_min_pages && k_pick > 0 && req.seq < subq_bound.len() {
+                let want_k = crate::sparse::subq_k_for_pages(n_cand);
+                let tick = st.subq_tick.get().wrapping_add(1);
+                st.subq_tick.set(tick);
+
+                // Zero-allocation hash of `keys_dst[0..len]` with `(pid, gen)` (cached across prefill sub-blocks!).
+                let mut hash_prefix = |len: usize| -> u64 {
+                    if len == n_cand { return full_hash; }
+                    if let Some((cs, cc0, clen, ch)) = cached_pfx {
+                        if cs == req.seq && cc0 == c0 && clen == len { return ch; }
+                    }
+                    let mut h: u64 = 0xcbf2_9ce4_8422_2325u64;
+                    for &k in &keys_dst[..len] {
+                        let g = if st.key_by_pid { p.full.pages.gen(k) } else { 0 };
+                        h = (h ^ (k as u64)).wrapping_mul(0x0000_0100_0000_01b3u64);
+                        h = (h ^ g).wrapping_mul(0x0000_0100_0000_01b3u64);
+                    }
+                    cached_pfx = Some((req.seq, c0, len, h));
+                    h
+                };
+
+                // Pass 1: Exact zero-copy prefix match in `subq_pool` (0 rebuilds, 0 remap, 0 allocations).
+                // Fast-path: check stream's bound index first; if its `idx_nc <= n_cand` and within slack,
+                // verify first/last `(pid, gen)` + prefix hash.
+                let bound_id = subq_bound[req.seq];
+                let mut hit: Option<(usize, u64, u32)> = None; // (pool_idx, remap_ptr, tail_start)
+                let mut best_nc = 0usize;
+                for (pi, idx) in subq_pool.iter().enumerate() {
+                    if idx.idx_nc == 0 || idx.idx_c0 != c0 || idx.k != want_k || idx.idx_nc > n_cand {
+                        continue;
+                    }
+                    let slack = crate::sparse::subq_tail_slack(idx.idx_nc);
+                    if n_cand - idx.idx_nc > slack { continue; }
+                    if idx.idx_nc <= best_nc { continue; }
+                    // O(1) endpoint pre-check avoids hashing non-matching streams!
+                    let last_i = idx.idx_nc - 1;
+                    let k0 = keys_dst[0];
+                    let g0 = if st.key_by_pid { p.full.pages.gen(k0) } else { 0 };
+                    let kl = keys_dst[last_i];
+                    let gl = if st.key_by_pid { p.full.pages.gen(kl) } else { 0 };
+                    if idx.pid_gens[0] != (k0, g0) || idx.pid_gens[last_i] != (kl, gl) { continue; }
+                    if hash_prefix(idx.idx_nc) == idx.idx_hash {
+                        best_nc = idx.idx_nc;
+                        hit = Some((pi, 0u64, idx.idx_nc as u32));
+                    }
+                }
+
+                // Pass 2: Zero-rebuild `forget()` tombstone remap — ONLY when `!identity` (real forget holes!)
+                if hit.is_none() && !identity {
+                    let cand_pgs: Vec<(u32, u64)> = keys_dst[..n_cand].iter().map(|&k| {
+                        let g = if st.key_by_pid { p.full.pages.gen(k) } else { 0 };
+                        (k, g)
+                    }).collect();
+                    let mut order: Vec<usize> = Vec::with_capacity(subq_pool.len());
+                    if let Some(bid) = bound_id {
+                        if let Some(pi) = subq_pool.iter().position(|x| x.id == bid) { order.push(pi); }
+                    }
+                    for pi in 0..subq_pool.len() {
+                        if !order.contains(&pi) { order.push(pi); }
+                    }
+                    for pi in order {
+                        let idx = &subq_pool[pi];
+                        if idx.idx_nc == 0 || idx.idx_c0 != c0 || idx.k != want_k { continue; }
+                        let mut j = 0usize;
+                        let mut live = 0usize;
+                        for &pg in &idx.pid_gens {
+                            if j < n_cand && cand_pgs[j] == pg {
+                                j += 1;
+                                live += 1;
+                            }
+                        }
+                        let slack = crate::sparse::subq_tail_slack(idx.idx_nc);
+                        if live * 2 >= idx.idx_nc && (n_cand - live) <= slack {
+                            let mut remap_vec: Vec<u32> = vec![u32::MAX; idx.idx_nc];
+                            let mut j2 = 0usize;
+                            for (orig_ci, &pg) in idx.pid_gens.iter().enumerate() {
+                                if j2 < n_cand && cand_pgs[j2] == pg {
+                                    remap_vec[orig_ci] = j2 as u32;
+                                    j2 += 1;
+                                }
+                            }
+                            let need_u32 = idx.idx_nc;
+                            let mut rbuf_opt = st.subq_remap_ring.borrow_mut();
+                            let min_cap_u32 = (need_u32 * 8).max(65536);
+                            if rbuf_opt.as_ref().map_or(true, |b| b.length() < min_cap_u32 * 4) {
+                                *rbuf_opt = Some(self.gpu.buffer_host(min_cap_u32.next_power_of_two() * 4));
+                                st.subq_remap_cur.set(0);
+                            }
+                            let rbuf = rbuf_opt.as_ref().unwrap();
+                            let cap_u32 = rbuf.length() / 4;
+                            let mut rcur = st.subq_remap_cur.get();
+                            if rcur + need_u32 > cap_u32 { rcur = 0; }
+                            st.subq_remap_cur.set(rcur + need_u32);
+                            rbuf.write_range(rcur * 4, &remap_vec);
+                            let rptr = (rbuf.dev_ptr() as u64) + (rcur * 4) as u64;
+                            hit = Some((pi, rptr, j2 as u32));
+                            break;
+                        }
+                    }
+                }
+
+                // Pass 3: Build a fresh `SubQIndex` on decode (`cand_end.is_none()`):
+                // prefill's 64 sub-blocks share L2-hot flat `DESC` at full speed without Hop-1 overhead,
+                // while decode reuses/builds `SubQ2` v2 across turns, shared prefixes, and `forget()`!
                 let allow_build = req.cand_end.is_none();
-                if !reuse_ok && allow_build {
+                if hit.is_none() && allow_build {
+                    let cand_pgs: Vec<(u32, u64)> = keys_dst[..n_cand].iter().map(|&k| {
+                        let g = if st.key_by_pid { p.full.pages.gen(k) } else { 0 };
+                        (k, g)
+                    }).collect();
                     let want_post = (n_cand * 2).next_power_of_two().max(4096);
-                    let need_cb = crate::sparse::subq_cb_bytes(st.n_slots);
+                    let need_cb = crate::sparse::subq_cb_bytes_for(st.n_slots, want_k);
                     let need_assign = st.n_slots * NKV * n_cand * 2 * 2;
                     let mut cb_sc = st.subq_cb_scratch.borrow_mut();
                     let mut as_sc = st.subq_assign_scratch.borrow_mut();
+
+                    // Pick an invalid or LRU pool slot (or append if below `max_pool`).
+                    let slot_idx = if let Some(pi) = subq_pool.iter().position(|x| x.idx_nc == 0) {
+                        Some(pi)
+                    } else if subq_pool.len() < max_pool {
+                        None
+                    } else {
+                        subq_pool.iter().enumerate().min_by_key(|(_, x)| x.last_used).map(|(pi, _)| pi)
+                    };
+
                     let mut need_sync = false;
                     if cb_sc.as_ref().map_or(true, |b| b.length() < need_cb) { need_sync = true; }
                     if as_sc.as_ref().map_or(true, |b| b.length() < need_assign) { need_sync = true; }
-                    if subq_streams[req.seq].as_ref().map_or(true, |ss| ss.post_stride < want_post) {
-                        need_sync = true;
+                    if let Some(pi) = slot_idx {
+                        let ex = &subq_pool[pi];
+                        if ex.k_cap < want_k || ex.post_stride < want_post || ex.idx_nc > 0 { need_sync = true; }
                     }
-                    if need_sync {
-                        self.gpu.sync();
-                    }
+                    if need_sync { self.gpu.sync(); }
+
                     if cb_sc.as_ref().map_or(true, |b| b.length() < need_cb) {
-                        *cb_sc = Some(self.gpu.buffer(need_cb));
+                        *cb_sc = Some(self.gpu.buffer(need_cb.next_power_of_two()));
                     }
                     if as_sc.as_ref().map_or(true, |b| b.length() < need_assign) {
                         *as_sc = Some(self.gpu.buffer(need_assign.next_power_of_two()));
                     }
-                    if subq_streams[req.seq].is_none() {
-                        let mv_bytes = st.n_slots * NKV * 2 * crate::sparse::SUBQ_K * HD * 2;
-                        let off_bytes = st.n_slots * NKV * (crate::sparse::SUBQ_K + 1) * 4;
+
+                    let pi = if let Some(pi) = slot_idx {
+                        let ex = &mut subq_pool[pi];
+                        if ex.k_cap < want_k {
+                            let mv_bytes = st.n_slots * NKV * 2 * want_k * HD * 2;
+                            let off_bytes = st.n_slots * NKV * (want_k + 1) * 4;
+                            ex.mu_var_buf = self.gpu.buffer(mv_bytes);
+                            ex.off_buf = self.gpu.buffer(off_bytes);
+                            ex.k_cap = want_k;
+                        }
+                        if ex.post_stride < want_post {
+                            ex.post_buf = self.gpu.buffer(st.n_slots * NKV * want_post * 4);
+                            ex.post_stride = want_post;
+                        }
+                        pi
+                    } else {
+                        let mv_bytes = st.n_slots * NKV * 2 * want_k * HD * 2;
+                        let off_bytes = st.n_slots * NKV * (want_k + 1) * 4;
                         let post_bytes = st.n_slots * NKV * want_post * 4;
                         let skel_m = crate::sparse::SUBQ_SKEL_M;
-                        subq_streams[req.seq] = Some(SubQStreamState {
+                        subq_pool.push(SubQIndex {
+                            id: tick,
                             mu_var_buf: self.gpu.buffer(mv_bytes),
                             off_buf: self.gpu.buffer(off_bytes),
                             post_buf: self.gpu.buffer(post_bytes),
                             skel_buf: self.gpu.buffer(st.n_slots * NKV * skel_m * 4),
+                            k: want_k,
+                            k_cap: want_k,
                             skel_m,
                             skel_n: 0,
                             post_stride: want_post,
                             idx_c0: 0,
                             idx_nc: 0,
                             idx_hash: 0,
+                            pid_gens: Vec::new(),
+                            last_used: tick,
                         });
-                    } else if subq_streams[req.seq].as_ref().unwrap().post_stride < want_post {
-                        let post_bytes = st.n_slots * NKV * want_post * 4;
-                        let ss = subq_streams[req.seq].as_mut().unwrap();
-                        ss.post_buf = self.gpu.buffer(post_bytes);
-                        ss.post_stride = want_post;
-                    }
-                    let ss = subq_streams[req.seq].as_mut().unwrap();
+                        subq_pool.len() - 1
+                    };
+
+                    let ss = &mut subq_pool[pi];
                     let ba = SubQBuildArgs {
                         n_slots: st.n_slots as u32,
                         nc: n_cand as u32,
                         post_stride: ss.post_stride as u32,
-                        pad0: 0,
+                        subq_k: want_k as u32,
                         keys_ptr: (st.cand_keys_buf.dev_ptr() as u64) + (slice_off * 4) as u64,
                         desc_ptr: st.desc_buf.dev_ptr() as u64,
                         cb_ptr: cb_sc.as_ref().unwrap().dev_ptr() as u64,
@@ -3038,23 +3170,35 @@ impl Engine {
                     self.go(e, C_ATTN, "k_subq_fit_stream", &ba, (st.n_slots, NKV, 1), 128);
                     self.go(e, C_ATTN, "k_subq_assign_stream", &ba, (n_cand.div_ceil(8), NKV, st.n_slots), 128);
                     self.go(e, C_ATTN, "k_subq_build_csr", &ba, (st.n_slots, NKV, 1), 256);
+                    ss.id = tick;
+                    ss.k = want_k;
                     ss.idx_c0 = c0;
                     ss.idx_nc = n_cand;
                     ss.skel_n = ss.skel_m.min(n_cand);
-                    ss.idx_hash = key_hash;
+                    ss.idx_hash = hash_prefix(n_cand);
+                    ss.pid_gens = cand_pgs;
+                    ss.last_used = tick;
                     st.subq_builds.set(st.subq_builds.get() + 1);
+                    hit = Some((pi, 0u64, n_cand as u32));
                 }
-                if reuse_ok || allow_build {
-                    let ss = subq_streams[req.seq].as_ref().unwrap();
+
+                if let Some((pi, remap_ptr, tail_start)) = hit {
+                    let ss = &mut subq_pool[pi];
+                    ss.last_used = tick;
+                    subq_bound[req.seq] = Some(ss.id);
+                    let probe_k = crate::sparse::subq_probe_for_k(st.subq_probe, ss.k, st.subq_probe_explicit);
                     sd = SubQStreamDesc {
                         mu_var_ptr: ss.mu_var_buf.dev_ptr() as u64,
                         off_ptr: ss.off_buf.dev_ptr() as u64,
                         post_ptr: ss.post_buf.dev_ptr() as u64,
                         skel_ptr: ss.skel_buf.dev_ptr() as u64,
+                        remap_ptr,
                         idx_nc: ss.idx_nc as u32,
+                        tail_start,
                         post_stride: ss.post_stride as u32,
                         skel_m: ss.skel_m as u32,
                         skel_n: ss.skel_n as u32,
+                        subq_k: (probe_k << 16) | (ss.k as u32),
                     };
                     any_subq = true;
                 }
@@ -3085,7 +3229,8 @@ impl Engine {
             });
             out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
         }
-        drop(subq_streams);
+        drop(subq_bound);
+        drop(subq_pool);
 
         let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
         assert!(batch_reqs.len() <= ring_cap, "e8_req_ring capacity exceeded");
