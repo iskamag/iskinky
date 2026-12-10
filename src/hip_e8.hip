@@ -13,10 +13,12 @@
 #define E8_BALLOT_ZMIN  3.5f
 
 #define PROTO_K          64u
-#define PROTO_VEC_SCALE  65536.0
-#define PROTO_VEC_INV    (1.0 / 65536.0)
-#define PROTO_VEC2_SCALE 256.0
-#define PROTO_VEC2_INV   (1.0 / 256.0)
+#define PROTO_K_SCALE   64.0
+#define PROTO_K_INV     (1.0 / 64.0)
+#define PROTO_V_SCALE   128.0
+#define PROTO_V_INV     (1.0 / 128.0)
+#define PROTO_K2_SCALE  16.0
+#define PROTO_K2_INV    (1.0 / 16.0)
 #define PROTO_MASS_CAP   1048576.0
 #define PROTO_MGF_C      2.0
 
@@ -35,18 +37,19 @@ struct PageE8Desc {
 };
 static_assert(sizeof(PageE8Desc) == E8_DESC_BYTES, "PageE8Desc must be 96 B");
 
-// Exact fixed-point int64 Abelian `e-means` parametric memory per (seq, full_slot, g).
+// Exact fixed-point 32-bit Abelian `e-means` parametric memory per (seq, full_slot, g),
+// held in pinned host RAM (zero VRAM) and normalized into VRAM `ProtoAtomFull` by `k_proto_atoms`.
 // Zero floating-point cancellation drift under arbitrary non-prefix turn-boundary `forget()`,
-// >10^12-token headroom, exact diagonal variance (`sum_k2`) for Power-Law Log-Damped MGF.
+// sized to the hard QK_CLIP (`||k||_2 <= 22.63`) and V RMSNorm (`||v||_2 <= 11.31`) ceilings.
 struct ProtoHeadState {
-    ulong     M_tot;                    //     8 B: exact live sealed token count
-    ulong     pad;                      //     8 B
-    ulong     cnt[PROTO_K];             //   512 B: exact live token count per prototype
-    long long sum_k[PROTO_K][HD];       // 65536 B: exact fixed-point int64 K sums (S = 65536)
-    long long sum_k2[PROTO_K][HD];      // 65536 B: exact fixed-point int64 K^2 sums (S2 = 256)
-    long long sum_v[PROTO_K][HD];       // 65536 B: exact fixed-point int64 V sums (S = 65536)
+    uint M_tot;                   //     4 B: exact live sealed token count
+    uint pad[3];                  //    12 B: 16-byte align
+    uint cnt[PROTO_K];            //   256 B: exact live token count per prototype
+    int  sum_k[PROTO_K][HD];      // 32768 B: exact fixed-point int32 K sums (S_k = 64)
+    uint sum_k2[PROTO_K][HD];     // 32768 B: exact fixed-point uint32 K^2 sums (S_k2 = 16)
+    int  sum_v[PROTO_K][HD];      // 32768 B: exact fixed-point int32 V sums (S_v = 128)
 };
-static_assert(sizeof(ProtoHeadState) == 197136u, "ProtoHeadState layout mismatch");
+static_assert(sizeof(ProtoHeadState) == 98576u, "ProtoHeadState layout mismatch");
 
 // Portable 528-byte normalized FP16 parametric memory atom (`src/proto_mem.rs::ProtoAtom`).
 struct ProtoAtom {
@@ -58,14 +61,14 @@ struct ProtoAtom {
 static_assert(sizeof(ProtoAtom) == 528u, "ProtoAtom layout mismatch");
 
 // Live per-stream evaluator atom: the normalized FP16 form of one `ProtoHeadState` cluster, plus the
-// exact diagonal variance the Power-Law MGF needs. `k_proto_eval_b` reads this instead of the 197 KB
-// i64 accumulator, so the fold's state traffic is 4x smaller for the same formula.
+// exact diagonal variance the Power-Law MGF needs. Lives in VRAM; atom 0's `m_tot` holds `M_tot`
+// so neither `at_proto_fold` nor `k_proto_eval_b` touches host-RAM `ProtoHeadState`.
 struct ProtoAtomFull {
     h16    mu_k[HD];    // 256 B
     h16    mu_v[HD];    // 256 B
     h16    var_k[HD];   // 256 B: exact diagonal variance, fp16
     double count;       //   8 B: exact token mass
-    ulong  pad;         //   8 B: 16-byte align
+    ulong  m_tot;       //   8 B: head `M_tot` on atom 0 (16-byte align)
 };
 static_assert(sizeof(ProtoAtomFull) == 784u, "ProtoAtomFull layout mismatch");
 // The fused per-row fold in src/hip_attn.hip (compiled first) addresses these records by byte offset.
@@ -73,10 +76,11 @@ static_assert(sizeof(ProtoAtom) == AT_PF_MOD_STRIDE && offsetof(ProtoAtom, mu_v)
                && offsetof(ProtoAtom, count) == AT_PF_CNT_OFF_MOD,
                "ProtoAtom layout vs AT_PF_MOD_STRIDE / AT_PF_MU_V_OFF / AT_PF_CNT_OFF_MOD");
 static_assert(sizeof(ProtoAtomFull) == AT_PF_FULL_STRIDE && offsetof(ProtoAtomFull, mu_v) == AT_PF_MU_V_OFF
-               && offsetof(ProtoAtomFull, var_k) == AT_PF_VAR_K_OFF && offsetof(ProtoAtomFull, count) == AT_PF_CNT_OFF_FULL,
-               "ProtoAtomFull layout vs AT_PF_FULL_STRIDE / AT_PF_MU_V_OFF / AT_PF_VAR_K_OFF / AT_PF_CNT_OFF_FULL");
-static_assert(sizeof(ProtoHeadState) == AT_PROTO_STATE_BYTES && PROTO_K == AT_PROTO_K
-               && (double) PROTO_MASS_CAP == (double) AT_PROTO_MASS_CAP, "proto constants vs src/hip_attn.hip");
+               && offsetof(ProtoAtomFull, var_k) == AT_PF_VAR_K_OFF && offsetof(ProtoAtomFull, count) == AT_PF_CNT_OFF_FULL
+               && offsetof(ProtoAtomFull, m_tot) == AT_PF_MTOT_OFF,
+               "ProtoAtomFull layout vs AT_PF_FULL_STRIDE / AT_PF_MU_V_OFF / AT_PF_VAR_K_OFF / AT_PF_CNT_OFF_FULL / AT_PF_MTOT_OFF");
+static_assert(PROTO_K == AT_PROTO_K && (double) PROTO_MASS_CAP == (double) AT_PROTO_MASS_CAP,
+              "proto constants vs src/hip_attn.hip");
 
 // `k_proto_atoms`: normalize one stream's i64 `ProtoHeadState` into `ProtoAtomFull`.
 struct ProtoAtomArgs {
@@ -1328,12 +1332,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
 
     ProtoHeadState * st = STATES + ((ulong) a.seq * (ulong) a.n_slots + (ulong) slot) * NKV + g;
     if (a.reset_first) {
-        if (tid == 0u) st->M_tot = 0ull;
-        if (tid < PROTO_K) st->cnt[tid] = 0ull;
+        if (tid == 0u) st->M_tot = 0u;
+        if (tid < PROTO_K) st->cnt[tid] = 0u;
         for (uint c = 0u; c < PROTO_K; c++) {
-            st->sum_k[c][tid] = 0ll;
-            st->sum_k2[c][tid] = 0ll;
-            st->sum_v[c][tid] = 0ll;
+            st->sum_k[c][tid] = 0;
+            st->sum_k2[c][tid] = 0u;
+            st->sum_v[c][tid] = 0;
         }
     }
     if (a.n_todo == 0u) return;
@@ -1348,8 +1352,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
     const float mu_val = float(cb_src[PROTO_K * HD + tid]);
     threadgroup_barrier(0);
 
-    const long long lsign = (a.sign >= 0) ? 1ll : -1ll;
-    ulong n_valid_pages = 0ull;
+    uint n_valid_pages = 0u;
 
     for (uint pi = 0u; pi < a.n_todo; pi++) {
         const uint pid = PIDS[pi];
@@ -1411,27 +1414,36 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_accum_pages(
                 }
             }
 
-            // 100% coalesced exact int64 Abelian update across all 128 dims (`sum_k`, `sum_k2`, `sum_v`)!
+            // 100% coalesced exact 32-bit Abelian update across all 128 dims (`sum_k`, `sum_k2`, `sum_v`)!
             const double kvd = (double) kv_;
-            st->sum_k[best_c][tid]  += lsign * llrint(kvd * PROTO_VEC_SCALE);
-            st->sum_k2[best_c][tid] += lsign * llrint(kvd * kvd * PROTO_VEC2_SCALE);
-            st->sum_v[best_c][tid]  += lsign * llrint((double) vv_ * PROTO_VEC_SCALE);
+            const uint dk  = (uint) (int) llrint(kvd * PROTO_K_SCALE);
+            const uint dk2 = (uint) llrint(kvd * kvd * PROTO_K2_SCALE);
+            const uint dv  = (uint) (int) llrint((double) vv_ * PROTO_V_SCALE);
+            if (a.sign >= 0) {
+                st->sum_k[best_c][tid]  = (int) ((uint) st->sum_k[best_c][tid] + dk);
+                st->sum_k2[best_c][tid] += dk2;
+                st->sum_v[best_c][tid]  = (int) ((uint) st->sum_v[best_c][tid] + dv);
+            } else {
+                st->sum_k[best_c][tid]  = (int) ((uint) st->sum_k[best_c][tid] - dk);
+                st->sum_k2[best_c][tid] -= dk2;
+                st->sum_v[best_c][tid]  = (int) ((uint) st->sum_v[best_c][tid] - dv);
+            }
             if (tid == 0u) {
-                if (a.sign >= 0) st->cnt[best_c] += 1ull;
-                else if (st->cnt[best_c] > 0ull) st->cnt[best_c] -= 1ull;
+                if (a.sign >= 0) st->cnt[best_c] += 1u;
+                else if (st->cnt[best_c] > 0u) st->cnt[best_c] -= 1u;
             }
         }
     }
 
     if (tid == 0u) {
-        const ulong delta = n_valid_pages * (ulong) KV_PAGE;
+        const uint delta = n_valid_pages * (uint) KV_PAGE;
         if (a.sign >= 0) st->M_tot += delta;
-        else st->M_tot = (st->M_tot > delta) ? (st->M_tot - delta) : 0ull;
+        else st->M_tot = (st->M_tot > delta) ? (st->M_tot - delta) : 0u;
     }
 }
 
-// Normalize `ProtoHeadState[seq][slot][g]` (i64, exact) into `PROTO_K` evaluator atoms (fp16).
-// The evaluator's formula is unchanged; only its input shrinks from 197 KB to 50 KB per head.
+// Normalize `ProtoHeadState[seq][slot][g]` (32-bit, exact, host RAM) into `PROTO_K` evaluator atoms (fp16, VRAM).
+// Atom 0's `m_tot` caches `M_tot` in VRAM so neither `at_proto_fold` nor `k_proto_eval_b` touches host RAM.
 // Grid = (n_slots, NKV, 1), block = 128. Slots: 5 = ProtoAtomArgs, 9 = state, 10 = atoms.
 extern "C" __global__ void __launch_bounds__(128, 2) k_proto_atoms(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
@@ -1445,22 +1457,29 @@ extern "C" __global__ void __launch_bounds__(128, 2) k_proto_atoms(
     const ulong head_id = ((ulong) a.seq * (ulong) a.n_slots + (ulong) slot) * NKV + g;
     const ProtoHeadState * st = ST + head_id;
     ProtoAtomFull * out = OUT + head_id * PROTO_K;
+    const ulong m_tot = (ulong) st->M_tot;
     for (uint c = 0u; c < PROTO_K; c++) {
-        const ulong cnt = st->cnt[c];
-        if (cnt == 0ull) {
+        const uint cnt = st->cnt[c];
+        if (cnt == 0u) {
             out[c].mu_k[tid] = h16(0.0f);
             out[c].var_k[tid] = h16(0.0f);
             out[c].mu_v[tid] = h16(0.0f);
-            if (tid == 0u) out[c].count = 0.0;
+            if (tid == 0u) {
+                out[c].count = 0.0;
+                out[c].m_tot = (c == 0u) ? m_tot : 0ull;
+            }
             continue;
         }
         const double inv_cnt = 1.0 / (double) cnt;
-        const double mk = (double) st->sum_k[c][tid] * (PROTO_VEC_INV * inv_cnt);
-        const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_VEC2_INV * inv_cnt);
+        const double mk = (double) st->sum_k[c][tid] * (PROTO_K_INV * inv_cnt);
+        const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_K2_INV * inv_cnt);
         out[c].mu_k[tid] = h16((float) mk);
         out[c].var_k[tid] = h16((float) fmax(0.0, mk2 - mk * mk));
-        out[c].mu_v[tid] = h16((float) ((double) st->sum_v[c][tid] * (PROTO_VEC_INV * inv_cnt)));
-        if (tid == 0u) out[c].count = (double) cnt;
+        out[c].mu_v[tid] = h16((float) ((double) st->sum_v[c][tid] * (PROTO_V_INV * inv_cnt)));
+        if (tid == 0u) {
+            out[c].count = (double) cnt;
+            out[c].m_tot = (c == 0u) ? m_tot : 0ull;
+        }
     }
 }
 
@@ -1489,11 +1508,16 @@ extern "C" __global__ void k_proto_eval_b(
         return;
     }
 
+    const ulong head_id = ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+    const ProtoAtomFull * AT = (a.atom_ptr != 0ull)
+        ? (((const ProtoAtomFull *) a.atom_ptr) + head_id * (ulong) PROTO_K)
+        : nullptr;
     const ProtoHeadState * st = (a.proto_ptr != 0ull)
-        ? (((const ProtoHeadState *) a.proto_ptr) + ((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g)
+        ? (((const ProtoHeadState *) a.proto_ptr) + head_id)
         : nullptr;
     const bool proto_only = (rq.proto_flags & 2u) != 0u;
-    const ulong M_tot = (st != nullptr) ? st->M_tot : 0ull;
+    // Prefer VRAM `AT[0].m_tot` so decode never touches host-RAM `ProtoHeadState` unless `INK_PROTO_ATOMS=0`.
+    const ulong M_tot = (AT != nullptr) ? AT[0].m_tot : ((st != nullptr) ? (ulong) st->M_tot : 0ull);
     const ulong M_bg = proto_only
         ? M_tot
         : ((rq.n_cand > rq.top_k) ? ((ulong) (rq.n_cand - rq.top_k) * (ulong) KV_PAGE) : 0ull);
@@ -1594,9 +1618,7 @@ extern "C" __global__ void k_proto_eval_b(
         }
     };
     if (eff_ratio > 0.0) {
-        if (a.atom_ptr != 0ull) {
-            const ProtoAtomFull * AT = ((const ProtoAtomFull *) a.atom_ptr)
-                + (((ulong) rq.seq * (ulong) a.n_slots + (ulong) a.slot) * NKV + g) * (ulong) PROTO_K;
+        if (AT != nullptr) {
             for (uint c = 0u; c < PROTO_K; c++) {
                 const double cnt_d = AT[c].count;
                 if (cnt_d <= 0.0) continue;
@@ -1605,13 +1627,13 @@ extern "C" __global__ void k_proto_eval_b(
             }
         } else {
             for (uint c = 0u; c < PROTO_K; c++) {
-                const ulong cnt = st->cnt[c];
-                if (cnt == 0ull) continue;
+                const uint cnt = st->cnt[c];
+                if (cnt == 0u) continue;
                 const double inv_cnt = 1.0 / (double) cnt;
-                const double mk = (double) st->sum_k[c][tid] * (PROTO_VEC_INV * inv_cnt);
-                const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_VEC2_INV * inv_cnt);
+                const double mk = (double) st->sum_k[c][tid] * (PROTO_K_INV * inv_cnt);
+                const double mk2 = (double) st->sum_k2[c][tid] * (PROTO_K2_INV * inv_cnt);
                 eval_cluster((double) cnt, mk, fmax(0.0, mk2 - mk * mk),
-                             (double) st->sum_v[c][tid] * (PROTO_VEC_INV * inv_cnt));
+                             (double) st->sum_v[c][tid] * (PROTO_V_INV * inv_cnt));
             }
         }
     }

@@ -2743,21 +2743,19 @@ impl Engine {
     }
 
     /// Fused-fold pointers of the listed prefill tile (`seq_or_fold0` and `word` are the caller's):
-    /// the atoms, i64 state and `T_cut` the evaluator reads, and the mounted `.ipm` atoms. `None`
-    /// when none of them exists (a mounted module alone still folds).
+    /// the VRAM atoms (with `M_tot` on atom 0), `T_cut`, and mounted `.ipm` atoms. `None` when
+    /// none of them exists (a mounted module alone still folds).
     pub(super) fn proto_fold_ptrs(&self) -> Option<ProtoFoldArgs> {
         let sref = self.sparse.borrow();
         let st = sref.as_ref()?;
         let atoms = st.atom_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
-        let state = st.stein_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
         let (mod_lo, mod_hi) = st.proto_mod_buf.borrow().as_ref()
             .map_or((0, 0), |b| (b.dev_ptr() as u32, ((b.dev_ptr() as usize) >> 32) as u32));
-        if atoms == 0 && state == 0 && mod_lo == 0 && mod_hi == 0 { return None; }
+        if atoms == 0 && mod_lo == 0 && mod_hi == 0 { return None; }
         let tcut = st.tcut_buf.dev_ptr() as u64;
         Some(ProtoFoldArgs {
             atom_lo: atoms as u32, atom_hi: (atoms >> 32) as u32,
             mod_lo, mod_hi,
-            state_lo: state as u32, state_hi: (state >> 32) as u32,
             tcut_lo: tcut as u32, tcut_hi: (tcut >> 32) as u32,
             mod_n: st.proto_mod_atoms.get() as u32,
             n_slots: st.n_slots as u32,

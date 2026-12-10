@@ -92,22 +92,21 @@ static_assert(sizeof(SteinTok) == 1552u, "SteinTok must be 1552 B");
 // and sink.
 
 #define AT_PROTO_MASS_CAP   1048576.0f
-#define AT_PROTO_STATE_BYTES 197136u   // sizeof(ProtoHeadState) (src/hip_e8.hip; asserted there)
-#define AT_PF_FULL_STRIDE   784u       // ProtoAtomFull: mu_k | mu_v | var_k | count | pad
+#define AT_PF_FULL_STRIDE   784u       // ProtoAtomFull: mu_k | mu_v | var_k | count | m_tot
 #define AT_PF_MOD_STRIDE    528u       // ProtoAtom:     mu_k | mu_v | count | pad
 #define AT_PF_MU_V_OFF      256u       // both records: mu_k is 128 fp16 (256 B) at offset 0
 #define AT_PF_VAR_K_OFF     512u       // ProtoAtomFull only
 #define AT_PF_CNT_OFF_FULL  768u
+#define AT_PF_MTOT_OFF      776u       // ProtoAtomFull::m_tot (ulong, written on atom 0 by k_proto_atoms)
 #define AT_PF_CNT_OFF_MOD   512u
 #define AT_PF_NONE          0xFFFFFFFFu   // a tile's fold word: this tile folds nothing
 
-// Per-tile inputs. `atoms` is one head's `[PROTO_K]` `ProtoAtomFull` (0 = no live prototypes),
-// `mod` its `[mod_n]` mounted `ProtoAtom` (0 = none), `m_tot` its `ProtoHeadState::M_tot`, and
-// `tcut` the selector's `[3]` cutoffs of the tile's list slot.
+// Per-tile inputs. `atoms` is one head's `[PROTO_K]` `ProtoAtomFull` in VRAM (0 = no live
+// prototypes; atom 0 carries `m_tot` at `AT_PF_MTOT_OFF`), `mod` its `[mod_n]` mounted
+// `ProtoAtom` (0 = none), and `tcut` the selector's `[3]` cutoffs of the tile's list slot.
 struct ProtoFold {
     const uchar * atoms;
     const uchar * mod;
-    const ulong * m_tot;
     const float * tcut;
     float mgf_c;
     uint  mod_n;        // mounted module atoms per (slot, g)
@@ -121,7 +120,7 @@ struct ProtoFold {
 // fold words for the packed one; `word` is the single-stream's fold word), and `list_stride`
 // (0 disables the fold).
 struct ProtoFoldArgs {
-    uint  atom_lo, atom_hi, mod_lo, mod_hi, state_lo, state_hi, tcut_lo, tcut_hi;
+    uint  atom_lo, atom_hi, mod_lo, mod_hi, tcut_lo, tcut_hi;
     uint  mod_n, n_slots, seq_or_fold0, word;
     float mgf_c;
     uint  list_stride;
@@ -130,7 +129,7 @@ struct ProtoFoldArgs {
 // Raw per-dispatch inputs (`lo, hi` pairs, all 0 = none) and the per-tile fold word
 // (`pages | proto_only << 31`, `AT_PF_NONE` = none).
 struct ProtoFoldSrc {
-    ulong atoms, mod, state, tcut;
+    ulong atoms, mod, tcut;
     float mgf_c;
     uint  mod_n, n_slots;
     uint  word;
@@ -142,7 +141,6 @@ __device__ __forceinline__ bool at_proto_fold_init(const ProtoFoldSrc & s, ulong
     if (s.word == AT_PF_NONE) return false;
     pf.atoms = s.atoms ? (const uchar *) (s.atoms + head * (AT_PROTO_K * AT_PF_FULL_STRIDE)) : nullptr;
     pf.mod = s.mod ? (const uchar *) (s.mod + ((ulong) slot * NKV + g) * (ulong) s.mod_n * AT_PF_MOD_STRIDE) : nullptr;
-    pf.m_tot = s.state ? (const ulong *) (s.state + head * AT_PROTO_STATE_BYTES) : nullptr;
     pf.tcut = s.tcut ? (const float *) (s.tcut + ((ulong) lslot * NKV + g) * 3u * 4u) : nullptr;
     pf.mgf_c = s.mgf_c;
     pf.mod_n = s.mod_n;
@@ -155,7 +153,6 @@ __device__ __forceinline__ bool at_proto_fold_init(const ProtoFoldSrc & s, ulong
 #define AT_PROTO_FOLD_SRC(pa) \
     ProtoFoldSrc { ((ulong) (pa).pf.atom_hi << 32) | (ulong) (pa).pf.atom_lo, \
                    ((ulong) (pa).pf.mod_hi << 32) | (ulong) (pa).pf.mod_lo, \
-                   ((ulong) (pa).pf.state_hi << 32) | (ulong) (pa).pf.state_lo, \
                    ((ulong) (pa).pf.tcut_hi << 32) | (ulong) (pa).pf.tcut_lo, \
                    (pa).pf.mgf_c, (pa).pf.mod_n, (pa).pf.n_slots, 0u }
 
@@ -357,9 +354,10 @@ __device__ __forceinline__ void at_proto_fold(AttnStageT<QT> & S, const ProtoFol
     const uint rg = tid >> 4, kp = tid & (AT_NG - 1u), r0 = rg * 3u;
     const bool row = rg < nq;
     // The fold claims `pages` unselected candidate pages, but never more mass than the state holds.
+    // `m_tot` lives in VRAM on atom 0 (`AT_PF_MTOT_OFF`), so the tile never touches host-RAM state.
     float eff = 0.0f;
-    if (pf.atoms != nullptr && pf.m_tot != nullptr) {
-        const float m_tot = (float) *pf.m_tot;
+    if (pf.atoms != nullptr) {
+        const float m_tot = (float) *(const ulong *) (pf.atoms + AT_PF_MTOT_OFF);
         if (m_tot > 0.0f) {
             const float m_bg = (pf.proto_only != 0u) ? m_tot : (float) pf.pages * (float) KV_PAGE;
             eff = fminf(fminf(m_bg, m_tot), AT_PROTO_MASS_CAP) / m_tot;

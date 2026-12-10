@@ -35,11 +35,19 @@ HD, NH, NKV, NREL, EXT = 128, 24, 8, 16, 1024
 
 # `ProtoHeadState` / `k_proto_eval_b` constants (`src/hip_e8.hip`, `src/proto_mem.rs`).
 PROTO_K = 64
-PROTO_S = 65536.0
-PROTO_S2 = 256.0
+PROTO_SK = 64.0
+PROTO_SV = 128.0
+PROTO_SK2 = 16.0
 PROTO_MASS_CAP = 1048576.0
 KV_PAGE = 32
 STATE_DT = np.dtype([
+    ("M_tot", "<u4"), ("pad", "<u4", (3,)),
+    ("cnt", "<u4", (PROTO_K,)),
+    ("sum_k", "<i4", (PROTO_K, HD)),
+    ("sum_k2", "<u4", (PROTO_K, HD)),
+    ("sum_v", "<i4", (PROTO_K, HD)),
+])
+STATE_DT_LEGACY = np.dtype([
     ("M_tot", "<u8"), ("pad", "<u8"),
     ("cnt", "<u8", (PROTO_K,)),
     ("sum_k", "<i8", (PROTO_K, HD)),
@@ -70,8 +78,9 @@ def load(d: pathlib.Path):
     state_name = "proto_state_pre" if "proto_state_pre" in a else ("proto_state" if "proto_state" in a else None)
     if state_name is not None:
         raw = np.ascontiguousarray(a[state_name]).reshape(-1)
-        assert raw.size % STATE_DT.itemsize == 0, "proto_state shape vs ProtoHeadState"
-        a["state"] = raw.view(STATE_DT)
+        dt = STATE_DT if a[state_name].shape[-1] == STATE_DT.itemsize else STATE_DT_LEGACY
+        assert raw.size % dt.itemsize == 0, "proto_state shape vs ProtoHeadState"
+        a["state"] = raw.view(dt)
         a["state_name"] = state_name
     a["slot"] = cfg.get("slot", 0)
     if "tcut_all" in a:
@@ -212,11 +221,13 @@ def state_fold(st, qn, sink, tcut, eff_ratio, mgf_c, mgf="mgf", use_tcut=True):
     cnt = cnt[live]
     if cnt.size == 0:
         return lb, vb
-    inv = (1.0 / PROTO_S) * (1.0 / cnt)
-    inv2 = (1.0 / PROTO_S2) * (1.0 / cnt)
-    mk = st["sum_k"][live].astype(np.float64) * inv[:, None]
-    mk2 = st["sum_k2"][live].astype(np.float64) * inv2[:, None]
-    mv = st["sum_v"][live].astype(np.float64) * inv[:, None]
+    legacy = st["sum_k"].dtype == np.int64
+    sk = 65536.0 if legacy else PROTO_SK
+    sv = 65536.0 if legacy else PROTO_SV
+    sk2 = 256.0 if legacy else PROTO_SK2
+    mk = st["sum_k"][live].astype(np.float64) * ((1.0 / sk) / cnt)[:, None]
+    mk2 = st["sum_k2"][live].astype(np.float64) * ((1.0 / sk2) / cnt)[:, None]
+    mv = st["sum_v"][live].astype(np.float64) * ((1.0 / sv) / cnt)[:, None]
     var = np.maximum(0.0, mk2 - mk * mk)
     if FP16_ATOMS:
         mk = mk.astype(np.float16).astype(np.float64)

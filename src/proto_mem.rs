@@ -6,8 +6,10 @@
 //! mathematical object: a set of weighted NoPE KV atoms `{(mu_k, mu_v, log n_c)}`.
 //!
 //! Key invariants:
-//! - **Exact `i64` Abelian live state (`ProtoHeadState`, `S = 65536`):** `(A + B) - B == A`
-//!   bit-for-bit under arbitrary non-prefix turn-boundary `forget()`, with `>10^12`-token range.
+//! - **Exact 32-bit Abelian live state (`ProtoHeadState`, `S_k = 64`, `S_v = 128`, `S_k2 = 16`):**
+//!   `(A + B) - B == A` bit-for-bit under arbitrary non-prefix turn-boundary `forget()`, sized to
+//!   the hard `QK_CLIP` (`||k||_2 <= 22.63`) and `V` RMSNorm (`||v||_2 <= 11.31`) ceilings for
+//!   >1M tokens in a single cluster (`98,576 B/head`, pinned host RAM).
 //! - **Convex-hull numerical stability:** `k_proto_eval_b` computes pure FP64 max-shifted
 //!   log-sum-exp `v_bg = sum_c p_c * mu_v[c]` (zero `var_k`, zero `128x128` matrix, zero `erfc`,
 //!   zero Mills ratio). `v_bg` is provably trapped inside the convex hull of real model `V` vectors.
@@ -25,15 +27,17 @@ use crate::engine::{HD, NKV};
 
 /// Default number of GPU-resident `e-means` prototypes per `(full_slot, kv_group)`.
 pub const PROTO_K: usize = 64;
-/// Fixed-point integer scale for exact Abelian `sum_k` / `sum_v` (`i64`, `>10^12`-token range).
-pub const PROTO_VEC_SCALE: f64 = 65_536.0;
-/// Fixed-point integer scale for exact Abelian `sum_k2` (`i64`, `>10^14`-token range for `k^2`).
-pub const PROTO_VEC2_SCALE: f64 = 256.0;
+/// Fixed-point integer scale for exact Abelian `sum_k` (`i32`, step `1/64`, >1.48M tokens/cluster at `QK_CLIP`).
+pub const PROTO_K_SCALE: f64 = 64.0;
+/// Fixed-point integer scale for exact Abelian `sum_v` (`i32`, step `1/128`, >1.48M tokens/cluster at V RMSNorm).
+pub const PROTO_V_SCALE: f64 = 128.0;
+/// Fixed-point integer scale for exact Abelian `sum_k2` (`u32`, step `1/16`, >524k tokens/cluster at worst-case `k^2`).
+pub const PROTO_K2_SCALE: f64 = 16.0;
 /// Soft cap on effective consolidated token mass (`1M` training horizon of Inkling-2-Mini)
 /// so `log(n_c)` at `10M-1B` tokens never overpowers `attn_sink_proj`.
 pub const PROTO_MASS_CAP: f64 = 1_048_576.0;
 /// Exact byte size of `ProtoHeadState` (`src/hip_e8.hip::ProtoHeadState`).
-pub const PROTO_HEAD_BYTES: usize = 197_136;
+pub const PROTO_HEAD_BYTES: usize = 98_576;
 /// Exact byte size of `ProtoAtom` (`src/hip_e8.hip::ProtoAtom`).
 pub const PROTO_ATOM_BYTES: usize = 528;
 
@@ -58,16 +62,17 @@ impl Default for ProtoAtom {
     }
 }
 
-/// Live GPU exact fixed-point `i64` Abelian prototype state (`src/hip_e8.hip::ProtoHeadState`).
+/// Live exact fixed-point 32-bit Abelian prototype state (`src/hip_e8.hip::ProtoHeadState`),
+/// held in pinned host RAM and normalized into VRAM `ProtoAtomFull` by `k_proto_atoms`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ProtoHeadState {
-    pub m_tot: u64,
-    pub pad: u64,
-    pub cnt: [u64; PROTO_K],
-    pub sum_k: [[i64; HD]; PROTO_K],
-    pub sum_k2: [[i64; HD]; PROTO_K],
-    pub sum_v: [[i64; HD]; PROTO_K],
+    pub m_tot: u32,
+    pub pad: [u32; 3],
+    pub cnt: [u32; PROTO_K],
+    pub sum_k: [[i32; HD]; PROTO_K],
+    pub sum_k2: [[u32; HD]; PROTO_K],
+    pub sum_v: [[i32; HD]; PROTO_K],
 }
 
 const _: () = assert!(std::mem::size_of::<ProtoHeadState>() == PROTO_HEAD_BYTES);
@@ -76,11 +81,11 @@ impl Default for ProtoHeadState {
     fn default() -> Self {
         Self {
             m_tot: 0,
-            pad: 0,
-            cnt: [0u64; PROTO_K],
-            sum_k: [[0i64; HD]; PROTO_K],
-            sum_k2: [[0i64; HD]; PROTO_K],
-            sum_v: [[0i64; HD]; PROTO_K],
+            pad: [0u32; 3],
+            cnt: [0u32; PROTO_K],
+            sum_k: [[0i32; HD]; PROTO_K],
+            sum_k2: [[0u32; HD]; PROTO_K],
+            sum_v: [[0i32; HD]; PROTO_K],
         }
     }
 }
@@ -156,18 +161,19 @@ impl ProtoAtom {
 }
 
 impl ProtoHeadState {
-    /// Normalize exact fixed-point `i64` accumulators into `PROTO_K` compact FP16 `ProtoAtom`s.
+    /// Normalize exact fixed-point 32-bit accumulators into `PROTO_K` compact FP16 `ProtoAtom`s.
     pub fn to_atoms(&self) -> [ProtoAtom; PROTO_K] {
         let mut out = [ProtoAtom::default(); PROTO_K];
         for c in 0..PROTO_K {
             let cnt = self.cnt[c];
             if cnt == 0 { continue; }
-            let inv = 1.0 / (cnt as f64 * PROTO_VEC_SCALE);
+            let inv_k = 1.0 / (cnt as f64 * PROTO_K_SCALE);
+            let inv_v = 1.0 / (cnt as f64 * PROTO_V_SCALE);
             let mut mk = [0.0f32; HD];
             let mut mv = [0.0f32; HD];
             for d in 0..HD {
-                mk[d] = (self.sum_k[c][d] as f64 * inv) as f32;
-                mv[d] = (self.sum_v[c][d] as f64 * inv) as f32;
+                mk[d] = (self.sum_k[c][d] as f64 * inv_k) as f32;
+                mv[d] = (self.sum_v[c][d] as f64 * inv_v) as f32;
             }
             out[c] = ProtoAtom::from_f32(&mk, &mv, cnt as f64);
         }
@@ -222,7 +228,7 @@ impl ProtoModule {
         for st in states {
             atoms.extend_from_slice(&st.to_atoms());
         }
-        Self { n_slots, n_kv, n_atoms: PROTO_K, total_tokens, atoms }
+        Self { n_slots, n_kv, n_atoms: PROTO_K, total_tokens: total_tokens as u64, atoms }
     }
 
     /// Zero-loss modular concatenation `[mod_0 | mod_1 | ...]` — mounts arbitrary modules side-by-side
@@ -466,19 +472,19 @@ mod tests {
         let mut b = ProtoHeadState::default();
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         for c in 0..PROTO_K {
-            a.cnt[c] = (c as u64 + 1) * 100;
-            b.cnt[c] = (c as u64 + 3) * 50_000;
+            a.cnt[c] = (c as u32 + 1) * 100;
+            b.cnt[c] = (c as u32 + 3) * 50_000;
             a.m_tot += a.cnt[c];
             b.m_tot += b.cnt[c];
             for d in 0..HD {
                 let ka = lcg(&mut seed) as f64;
                 let kb = lcg(&mut seed) as f64;
-                a.sum_k[c][d] = (ka * PROTO_VEC_SCALE * 100.0).round() as i64;
-                a.sum_k2[c][d] = (ka * ka * PROTO_VEC2_SCALE * 100.0).round() as i64;
-                a.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 100.0).round() as i64;
-                b.sum_k[c][d] = (kb * PROTO_VEC_SCALE * 50_000.0).round() as i64;
-                b.sum_k2[c][d] = (kb * kb * PROTO_VEC2_SCALE * 50_000.0).round() as i64;
-                b.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_VEC_SCALE * 50_000.0).round() as i64;
+                a.sum_k[c][d] = (ka * PROTO_K_SCALE * 100.0).round() as i32;
+                a.sum_k2[c][d] = (ka * ka * PROTO_K2_SCALE * 100.0).round() as u32;
+                a.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_V_SCALE * 100.0).round() as i32;
+                b.sum_k[c][d] = (kb * PROTO_K_SCALE * 50_000.0).round() as i32;
+                b.sum_k2[c][d] = (kb * kb * PROTO_K2_SCALE * 50_000.0).round() as u32;
+                b.sum_v[c][d] = (lcg(&mut seed) as f64 * PROTO_V_SCALE * 50_000.0).round() as i32;
             }
         }
         let orig = a;

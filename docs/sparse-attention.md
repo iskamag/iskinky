@@ -187,13 +187,17 @@ Key properties:
   so the model attends solely to `[sinks | recent | K = 64 ProtoMem]` in strictly `O(1)` memory and
   compute.
 
-### 5.2 Shared Frozen Codebook, Exact `i64` Abelian Forgetting & GC
+### 5.2 Shared Frozen Codebook, Exact 32-bit Abelian Forgetting & GC
 1. **GPU-native 1-pass `e-means` codebook (`k_proto_fit_codebook`):** Calibrates one shared model-wide
    FP16 codebook `CB[n_slots][NKV][64][128]` (`1.0 MiB` total VRAM across all streams) using 3
    streaming micro-batch passes with cosine EMA and dead-centroid outlier revival, then freezes `CB`.
-2. **Exact `i64` Abelian accumulators (`ProtoHeadState`, `197,136 B/head`, `S = 65536`):**
-   - `M_tot: u64`, `cnt[64]: u64`, `sum_k[64][128]: i64`, `sum_k2[64][128]: i64`,
-     `sum_v[64][128]: i64` (`>10¹²`-token headroom per cluster).
+2. **Exact 32-bit Abelian accumulators in pinned host RAM (`ProtoHeadState`, `98,576 B/head`):**
+   - `M_tot: u32`, `cnt[64]: u32`, `sum_k[64][128]: i32` (`S_k = 64`), `sum_k2[64][128]: u32`
+     (`S_k2 = 16`), `sum_v[64][128]: i32` (`S_v = 128`) — sized to the hard `QK_CLIP` and `V`
+     RMSNorm ceilings (>1M tokens per cluster).
+   - Lives in zero-copy pinned host RAM (0 B VRAM); `k_proto_atoms` refreshes the compact VRAM
+     `ProtoAtomFull` table (storing `M_tot` on atom 0) after every accumulate, so neither
+     `at_proto_fold` nor `k_proto_eval_b` touches host RAM on the hot path.
    - Because `CB` is frozen, `c*(k_t) = argmin_c ‖k_t - CB[c]‖²` is a pure function of `k_t`:
      `k_proto_accum_pages(sign = +1)` and `k_proto_accum_pages(sign = -1)` satisfy `(A + B) - B == A`
      bit-for-bit (`0.00e+00` drift) under arbitrary non-prefix turn-boundary `forget()`.

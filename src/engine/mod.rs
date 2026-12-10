@@ -586,7 +586,7 @@ struct PagedBAttnArgs {
 /// `src/hip_attn.hip`; `list_stride == 0` disables the fold).
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ProtoFoldArgs {
-    atom_lo: u32, atom_hi: u32, mod_lo: u32, mod_hi: u32, state_lo: u32, state_hi: u32, tcut_lo: u32, tcut_hi: u32,
+    atom_lo: u32, atom_hi: u32, mod_lo: u32, mod_hi: u32, tcut_lo: u32, tcut_hi: u32,
     mod_n: u32, n_slots: u32, seq_or_fold0: u32, word: u32,
     mgf_c: f32, list_stride: u32,
 }
@@ -981,9 +981,9 @@ struct SparseState {
     ballot_gen: Cell<u32>,
     /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
     tcut_buf: Buf,
-    /// optional VRAM `[streams][n_slots][NKV]` exact fixed-point `i64` `ProtoHeadState` (`131,600 B` each)
+    /// optional pinned host-RAM `[streams][n_slots][NKV]` exact fixed-point 32-bit `ProtoHeadState` (`98,576 B` each)
     stein_buf: Option<Buf>,
-    /// per-stream normalized evaluator atoms (`ProtoAtomFull`), refreshed after every accumulate
+    /// per-stream VRAM normalized evaluator atoms (`ProtoAtomFull`), refreshed after every accumulate
     atom_buf: Option<Buf>,
     /// optional VRAM `[total_list_slots][NKV]` evaluated `SteinTok` (`1,552 B` each)
     stein_tok_buf: Option<Buf>,
@@ -2253,7 +2253,9 @@ impl Engine {
         let sparse_fixed_vram = if sparse.enabled() {
             let n_str = streams.max(1);
             let stein_b = if want_stein {
-                n_str * crate::paged::FULL_SLOTS * NKV * crate::sparse::PROTO_HEAD_BYTES
+                // `stein_buf` (ProtoHeadState) lives in pinned host RAM; only normalized VRAM `atom_buf`
+                // plus the codebook and decode `SteinTok` table consume VRAM.
+                n_str * crate::paged::FULL_SLOTS * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES
                     + crate::sparse::proto_codebook_bytes(crate::paged::FULL_SLOTS)
                     + page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES
             } else { 0 };
@@ -2847,7 +2849,9 @@ impl Engine {
                 let tcut_buf = eng.gpu.buffer_host((page_set_total_slots * NKV * 3 * 4).max(64));
                 unsafe { std::ptr::write_bytes(tcut_buf.contents().as_ptr() as *mut u8, 0, tcut_buf.length()); }
                 let (stein_buf, atom_buf, stein_tok_buf, proto_cb_buf) = if want_stein {
-                    let sb = eng.gpu.buffer(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
+                    // `ProtoHeadState` (32-bit exact Abelian accumulators) lives in pinned host RAM (0 B VRAM);
+                    // `atom_buf` (normalized fp16 atoms + `M_tot` on atom 0) stays in VRAM for hot-path folds.
+                    let sb = eng.gpu.buffer_host(n_str * n_full * NKV * crate::sparse::PROTO_HEAD_BYTES);
                     let ab = eng.gpu.buffer(n_str * n_full * NKV * crate::proto_mem::PROTO_K * crate::sparse::PROTO_ATOM_FULL_BYTES);
                     let stb = eng.gpu.buffer((page_set_total_slots * NKV * crate::sparse::STEIN_TOK_BYTES).max(crate::sparse::STEIN_TOK_BYTES));
                     let cb = eng.gpu.buffer(crate::sparse::proto_codebook_bytes(n_full));
@@ -3107,11 +3111,11 @@ impl Engine {
     }
     /// legacy helper (false: Platonic E8 always uses compact 96 B page descriptors across all formats)
     pub fn sparse_in_place_kivi(&self) -> bool { false }
-    /// Total VRAM bytes of sparse E8 descriptor table + Stein + Ballot buffers (0 when sparse is off)
+    /// Total VRAM bytes of sparse E8 descriptor table + VRAM ProtoMem atoms/SteinTok + Ballot buffers
     pub fn sparse_summary_bytes(&self) -> usize {
         self.sparse.borrow().as_ref().map_or(0, |s| {
             s.desc_buf.length()
-                + s.stein_buf.as_ref().map_or(0, |b| b.length())
+                + s.atom_buf.as_ref().map_or(0, |b| b.length())
                 + s.stein_tok_buf.as_ref().map_or(0, |b| b.length())
                 + s.ballot_buf.as_ref().map_or(0, |b| b.length())
         })
