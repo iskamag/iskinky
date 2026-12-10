@@ -357,8 +357,8 @@ impl Engine {
         if self.swa_win != EXT {
             base ^= (self.swa_win as u64).wrapping_mul(0x7377_6177_696E_0001u64);
         }
-        // PageE8Desc scheme 1: 3-bit per-block `k_delta` stage-0 multipliers (bytes 90..96).
-        base ^= 0x4538_444D_4C54_5A31u64;
+        // PageE8Desc scheme 2: CB1 + 4x sub-8 Haar 2+3 + 4x6-bit intra-sub-8 RMS spread.
+        base ^= 0x4538_5355_4238_4832u64;
         base
     }
     /// Diagnostic FNV-1a hash of applied `.qualia` cartridge(s) (0 = base model; never gates KV/.ikv caches).
@@ -2470,6 +2470,7 @@ impl Engine {
             e.buf(&p.tables[0], p.seqs[seq].full.off * 4, 8);
             e.buf(&st.desc_buf, 0, 9);
             e.pso(&self.gpu.pso("k_summarize_e8_pages"));
+            let cb_ptr = st.e8_cb_ptr();
             for slot_i in 0..n_slots {
                 let a = E8SumArgs {
                     n_pages: p.full.n_pages as u32,
@@ -2484,6 +2485,7 @@ impl Engine {
                     kivi_bits,
                     pad0: 0,
                     pad1: 0,
+                    cb_ptr,
                 };
                 e.bytes(&a, 5);
                 e.dispatch((n_todo, NKV, 1), 128);
@@ -2536,6 +2538,7 @@ impl Engine {
             e.buf(lbuf.as_ref().unwrap(), 0, 8);
             e.buf(&st.desc_buf, 0, 9);
             e.pso(&self.gpu.pso("k_summarize_e8_pages"));
+            let cb_ptr = st.e8_cb_ptr();
             for slot_i in 0..st.n_slots {
                 let a = E8SumArgs {
                     n_pages: p.full.n_pages as u32,
@@ -2550,6 +2553,7 @@ impl Engine {
                     kivi_bits,
                     pad0: 0,
                     pad1: 0,
+                    cb_ptr,
                 };
                 e.bytes(&a, 5);
                 e.dispatch((n_todo, NKV, 1), 128);
@@ -2613,6 +2617,7 @@ impl Engine {
         e.buf(&p.full.buf, 0, 3);
         e.buf(&st.desc_buf, 0, 9);
         e.pso(&self.gpu.pso("k_summarize_e8_pages"));
+        let cb_ptr = st.e8_cb_ptr();
         if st.key_by_pid {
             let pids: Vec<u32> = (page0..page1)
                 .map(|lp| match entries[lp] {
@@ -2634,6 +2639,7 @@ impl Engine {
                 kivi_bits,
                 pad0: 0,
                 pad1: 0,
+                cb_ptr,
             };
             e.bytes(&a, 5);
             e.dispatch((pids.len(), NKV, 1), 128);
@@ -2653,6 +2659,7 @@ impl Engine {
                 kivi_bits,
                 pad0: 0,
                 pad1: 0,
+                cb_ptr,
             };
             e.bytes(&a, 5);
             e.dispatch((page1 - page0, NKV, 1), 128);
@@ -3184,6 +3191,7 @@ impl Engine {
                         skel_ptr: ss.skel_buf.dev_ptr() as u64,
                         norm_stride: n_cand as u32,
                         skel_m: ss.skel_m as u32,
+                        e8_cb_ptr: st.e8_cb_ptr(),
                     };
                     self.go(e, C_ATTN, "k_subq_fit_stream", &ba, (st.n_slots, NKV, 1), 128);
                     self.go(e, C_ATTN, "k_subq_assign_stream", &ba, (n_cand.div_ceil(8), NKV, st.n_slots), 128);
@@ -3295,6 +3303,7 @@ impl Engine {
             ballot_ptr,
             tcut_ptr: st.tcut_buf.dev_ptr() as u64,
             subq_ptr,
+            cb_ptr: st.e8_cb_ptr(),
         };
         self.go(e, C_ATTN, "k_e8_score_select_b", &ea, (batch_reqs.len(), NKV, 1), 256);
 
@@ -3606,6 +3615,7 @@ impl Engine {
                 pad2: 0,
                 tau,
                 pad3: 0,
+                cb_ptr: st.e8_cb_ptr(),
             };
             e.buf(&st.desc_buf, 0, 8);
             e.buf(&st.scores_buf, 0, 9);

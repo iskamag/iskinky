@@ -48,48 +48,69 @@ This preserves both exact verbatim recall (via the sparse skip) and diffuse/glob
 
 ---
 
-## 3. Page Descriptors: Self-Contained Platonic E8 Lattice (`90 B` / head-page)
+## 3. Page Descriptors: 4 × Sub-8 Platonic E8 + Haar Lattice (`96 B` / head-page)
 
-### 3.1 Geometry and Zero-Training Property
-Keys in `inkling2_loop` are temporally smoothed by a 4-tap dynamic `k_conv`, concentrating page
-energy into the first two Haar/DCT temporal modes:
-- Page mean: `k_bar = (1/32) ∑_{t=0..31} k_t`
-- Temporal slope: `k_delta = (1/32) (∑_{t=16..31} k_t - ∑_{t=0..15} k_t)`
+### 3.1 Geometry and Codebook-Assisted Haar Structure
+Keys in `inkling2_loop` are temporally smoothed by a 4-tap dynamic `k_conv` and norm-clipped by
+`QK_CLIP` (`||k_t|| ≈ 22.63`), concentrating a 32-token page's structure into 4 × 8-token sub-page
+means `s_0, s_1, s_2, s_3` (`s_m = (1/8) ∑_{t=8m..8m+7} k_t`), transformed via an orthogonal
+4-point Haar basis:
+- Page mean: `k_bar = (s_0 + s_1 + s_2 + s_3) / 4`
+- Half-page slope: `d_half = ((s_2 + s_3) - (s_0 + s_1)) / 4`
+- Quarter slopes: `d_lo = (s_1 - s_0) / 2`, `d_hi = (s_3 - s_2) / 2`
+- Intra-sub-8 RMS spread: `r_m = sqrt((1/128) · (1/8) ∑_{t=8m..8m+7} ||k_t - s_m||²)`
 
-To keep every physical page's descriptor **100% page-local** (zero per-sequence DC mean dependency,
-preserving zero-copy sharing across prefix caches, `.ikv` cartridges, SCR, and multi-agent swarms),
-each 128D vector is rotated in-register by an 8-point Walsh-Hadamard butterfly (`H_8` on each of
-the 16 disjoint 8D blocks — 24 add/subs, zero cross-lane shuffles) and quantized onto the
-**240 minimal roots of the `E8` lattice** (optimal 8D sphere packing; 112 integer roots
-`(±1, ±1, 0^6)` + 128 even-parity half-integer roots `(±½)^8`, all of equal norm `√2`):
+To keep every physical page's descriptor **100% position-free and stream-independent** (zero
+per-sequence `k_dc` dependency, preserving zero-copy sharing across prefix caches, `.ikv`
+cartridges, SCR, and multi-agent swarms), we subtract only the model-universal frozen ProtoMem cone
+mean `mu_K` and nearest unit centroid `cb_sc · CB[cb_idx]` from `k_bar` (preserving 100% of the
+4-tap `k_conv` temporal smoothness in `d_half, d_lo, d_hi`; degrading cleanly to `mu_K = 0, cb_sc = 0`
+when no frozen `.pcb` codebook is loaded). Each 128D residual vector is rotated in-register by an
+8-point Walsh-Hadamard butterfly (`H_8` on each of the 16 disjoint 8D blocks — 24 add/subs, zero
+cross-lane shuffles) and quantized onto the **240 minimal roots of the `E8` lattice** (optimal 8D
+sphere packing; 112 integer roots `(±1, ±1, 0^6)` + 128 even-parity half-integer roots `(±½)^8`,
+all of equal norm `√2`):
 
-- **Encoding (`O(1)` analytical Conway–Sloane snap, zero codebook search):** For each 8D block,
-  compare the best `D8` integer root (top-2 magnitudes) against the best even-parity half-integer
-  root (flip sign of weakest coordinate if parity is odd); pick the larger dot product. One stage
-  packs 16 root indices (`0..239`, `16 B`) plus one shared `f16` optimal projection scale
-  `alpha = (res · r) / 32` (`2 B`) = `18 B` per stage.
-- **Residual stages (`90 B` total per KV head per page, `720 B` per slot-page — `2.93×` smaller
-  than Quest's `264 B`):**
-  - `k_bar`: **3 residual `E8` stages** (`3 × 18 B = 54 B`) — Stage 1 absorbs the static channel DC
-    offset, Stages 2–3 resolve the semantic residual without any sequence-global `k_dc`.
-  - `k_delta`: **2 residual `E8` stages** (`2 × 18 B = 36 B`).
-  - Struct layout (padded to `96 B` = 1.5 cache lines, 16-byte aligned for coalesced `uint4` loads):
+- **Encoding (`O(1)` analytical Conway–Sloane snap):** For each 8D block, compare the best `D8`
+  integer root (top-2 magnitudes) against the best even-parity half-integer root (flip sign of
+  weakest coordinate if parity is odd); pick the larger dot product. One stage packs 16 root
+  indices (`0..239`, `16 B`) plus one shared `f16` optimal projection scale `alpha = (res · r) / 32`
+  (`2 B`) = `18 B` per stage.
+- **Exact 96-byte layout (`768 B` per slot-page; `6 KiB`/page across all 8 full slots, 16-byte
+  aligned for coalesced `uint4` loads):**
+  - `k_bar` residual (`k_bar - mu_K - cb_sc · CB[cb_idx]`): **2 residual `E8` stages** (`36 B`) +
+    frozen codebook index/scale `(cb_idx, cb_sc)` (`3 B`).
+  - `d_half`, `d_lo`, `d_hi`: **1 `E8` stage each** (`3 × 18 B = 54 B`).
+  - `spr[3]`: **4 × 6-bit** quantized intra-sub-8 RMS spreads `r_0..r_3` (step `0.05`, range
+    `[0, 3.15]`, `3 B`).
     ```text
     struct PageE8Desc {
-        uint8_t  kb_idx[3][16];  // 48 B: 3 stages of 16 E8 root indices (0..239) for H8(k_bar)
-        uint8_t  dl_idx[2][16];  // 32 B: 2 stages of 16 E8 root indices (0..239) for H8(k_delta)
-        uint16_t kb_sc[3];       //  6 B: fp16 optimal stage scales for k_bar
-        uint16_t dl_sc[2];       //  4 B: fp16 optimal stage scales for k_delta
-        uint8_t  dl_mlt[6];      //  6 B: 16 x 3-bit log2 per-block multipliers for k_delta stage 0
+        uint8_t  kb_idx[2][16];  // 32 B: 2 residual E8 stages for H8(k_bar - mu_K - cb_sc * CB[cb_idx])
+        uint8_t  dh_idx[16];     // 16 B: 1 E8 stage for H8(((s2+s3) - (s0+s1)) / 4)
+        uint8_t  dl_idx[16];     // 16 B: 1 E8 stage for H8((s1 - s0) / 2)
+        uint8_t  dr_idx[16];     // 16 B: 1 E8 stage for H8((s3 - s2) / 2)
+        uint16_t kb_sc[2];       //  4 B: fp16 stage scales for k_bar residual
+        uint16_t dh_sc;          //  2 B: fp16 stage scale for d_half
+        uint16_t dl_sc;          //  2 B: fp16 stage scale for d_lo
+        uint16_t dr_sc;          //  2 B: fp16 stage scale for d_hi
+        uint16_t cb_sc;          //  2 B: fp16 projection scale along CB[cb_idx] (0 if no frozen CB)
+        uint8_t  cb_idx;         //  1 B: nearest frozen ProtoMem centroid (0..63)
+        uint8_t  spr[3];         //  3 B: 4 x 6-bit intra-sub-8 RMS spread r_s (step 0.05)
     };                           // 96 B/hd-pg (768 B/slot-pg; 6 KiB/page across all 8 full slots)
     ```
-- **Scoring (Zero-Multiply LDS LUT Decode):** Once per query head `h` in KV group `g`, apply `H_8`
-  to `q_h` and precompute `LUT[h][16][240]` = exact `q_block · root_i` (`fp16`, `7.5 KiB` per head
-  or computed on-the-fly via `8`-dim register dot / compact `240`-root constant table). Scoring a
-  page is purely `16` byte-indexed gathers + adds per stage:
+- **Scoring (Zero-Multiply LDS LUT Decode):** Once per query head `h` in KV group `g`, precompute
+  `mu_dot[h] = q_h · mu_K`, `cb_dot[h][0..63] = q_h · CB[0..63]`, `||q_h||`, apply `H_8` to `q_h`,
+  and build `LUT[h][16][240]` = exact `q_block · root_i` (`fp16`). Scoring a page is purely 5 × 16
+  byte-indexed LUT gathers + adds, 1 `cb_dot` lookup, and a 4-way sub-8 max (`γ = 0.85`, `β = 0.35`):
   ```text
-  score(q_h, page) = ∑_{s=0..2} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
-                   + | ∑_{s=0..1} dl_sc[s] · (∑_{b=0..15} LUT[h][b][dl_idx[s][b]]) |
+  kb_dot = mu_dot[h] + cb_sc · cb_dot[h][cb_idx] + ∑_{s=0..1} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
+  dh_dot = γ · dh_sc · ∑_b LUT[h][b][dh_idx[b]]
+  dl_dot = γ · dl_sc · ∑_b LUT[h][b][dl_idx[b]]
+  dr_dot = γ · dr_sc · ∑_b LUT[h][b][dr_idx[b]]
+  score(q_h, page) = kb_dot + max( -dh_dot - dl_dot + β·||q_h||·r_0,
+                                   -dh_dot + dl_dot + β·||q_h||·r_1,
+                                   +dh_dot - dr_dot + β·||q_h||·r_2,
+                                   +dh_dot + dr_dot + β·||q_h||·r_3 )
   ```
 - **Provenance:** a `.ikv` stores the GPU summarizer's own `PageE8Desc` records (`DESC[pid]` read
   back after the pack prefill), never a host re-encoding; mounting copies them into `SparseState`

@@ -2,7 +2,8 @@
 """Which page scorer loses the mass? Existing chrono 32-token pages, k=16, per-group RR.
 
 Scorers (all on the same pages, no ballot carry):
-  1 PageE8Desc as the engine scores it (WHT-8, 3 kb + 2 dl E8 stages, kb + |dl|)
+  1 PageE8Desc v1 (WHT-8, 3 kb + 2 dl E8 stages, kb + |dl|)
+  1b PageE8Desc v2 (CB1 + 4x sub-8 Haar 2+3 + 4x6-bit RMS spread, 96 B)
   2 exact unquantized kb_dot + |dl_dot| (k_bar, k_delta=hi-half minus lo-half)
   3 exact q.k_bar
   4 exact cosine q.(k_bar/|k_bar|)
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import struct
 import sys
 
 import numpy as np
@@ -108,6 +110,42 @@ def e8_descs(kb, kd):
     return kb_hat, dl_hat
 
 
+def e8_descs_v2(K_raw, sub, C=None, mu=None, gamma=0.85):
+    """Scheme 2 `PageE8Desc` (96 B): CB1 + 2-stage kb_r + 3 Haar (dh, dl, dr) + 4x6-bit RMS spread."""
+    n = len(sub)
+    P = K_raw.reshape(n, 4, 8, 128)
+    rms = np.sqrt(np.maximum(((P - sub[:, :, None, :]) ** 2).mean((2, 3)), 0.0))
+    spr_q = np.clip(np.rint(rms / 0.05), 0, 63) * 0.05
+
+    def q1(res):
+        r = snap8(res)
+        alpha = np.float16((res * r).sum((-2, -1)) / 32.0).astype(np.float64)
+        return alpha[:, None, None] * r
+
+    mu0 = np.zeros(128) if mu is None else mu
+    sub_c = sub - mu0[None, None, :]
+    kb_c = sub_c.mean(1)
+    dh = (sub_c[:, 2] + sub_c[:, 3] - sub_c[:, 0] - sub_c[:, 1]) * 0.25
+    dl = (sub_c[:, 1] - sub_c[:, 0]) * 0.5
+    dr = (sub_c[:, 3] - sub_c[:, 2]) * 0.5
+    if C is not None:
+        dots = kb_c @ C.T
+        idx = np.argmax(dots, axis=-1)
+        sc = np.float16(np.maximum(np.take_along_axis(dots, idx[:, None], -1)[:, 0], 0.0)).astype(np.float64)
+        cb_h = C[idx] * sc[:, None]
+    else:
+        cb_h = np.zeros_like(kb_c)
+    w_kb = wht8((kb_c - cb_h).reshape(n, 16, 8))
+    h0 = q1(w_kb)
+    h1 = q1(w_kb - h0)
+    kb_h = mu0[None, :] + cb_h + wht8(h0 + h1).reshape(n, 128)
+    dh_h = gamma * wht8(q1(wht8(dh.reshape(n, 16, 8)))).reshape(n, 128)
+    dl_h = gamma * wht8(q1(wht8(dl.reshape(n, 16, 8)))).reshape(n, 128)
+    dr_h = gamma * wht8(q1(wht8(dr.reshape(n, 16, 8)))).reshape(n, 128)
+    sub_hat = np.stack([kb_h - dh_h - dl_h, kb_h - dh_h + dl_h, kb_h + dh_h - dr_h, kb_h + dh_h + dr_h], axis=1)
+    return sub_hat, spr_q
+
+
 def page_feats(K, n_pages):
     P = K.reshape(n_pages, 32, 128)
     kb = P.mean(1)
@@ -124,15 +162,25 @@ def main():
     args = ap.parse_args()
     a, cfg = fo.load(args.dir)
     state_row, _ = fo.fold_ctx(a, cfg, float(os.environ.get("INK_PROTO_MGF_C", "0.25")))
+    pcb_path = pathlib.Path("ref/inkling2-proto-cb.pcb")
+    cb_all = None
+    if pcb_path.exists():
+        raw = pcb_path.read_bytes()
+        _, ns, nkv, pk = struct.unpack_from("<4sIII", raw, 0)
+        if int(a["slot"]) < ns and nkv == fo.NKV:
+            cb_all = np.frombuffer(raw, dtype=np.float16, offset=16).reshape(ns, nkv, pk + 1, 128).astype(np.float64)
     n_pages = a["kv"].shape[0]
     feats = []
     for g in range(fo.NKV):
         kb, kd, var, sub = page_feats(a["_K"][g], n_pages)
         kb_hat, dl_hat = e8_descs(kb, kd)
-        feats.append((kb, kd, var, sub, kb_hat, dl_hat))
+        C = cb_all[int(a["slot"]), g, :-1] if cb_all is not None else None
+        mu = cb_all[int(a["slot"]), g, -1] if cb_all is not None else None
+        sub_v2, spr_v2 = e8_descs_v2(a["_K"][g], sub, C, mu)
+        feats.append((kb, kd, var, sub, kb_hat, dl_hat, sub_v2, spr_v2))
     rows = [int(x) for x in args.rows.split(",")]
     print(f"{args.dir} layer {cfg['ip']} slot {a['slot']} P={cfg['P']} T={cfg['T']} k={cfg['topk']}")
-    names = ["1 E8", "2 exact kb|dl", "3 q.kbar", "4 cosine", "5 ell b=1", "5 ell b=2", "6 sub8 max"]
+    names = ["1 E8 v1", "1b E8 v2 sub8", "2 exact kb|dl", "3 q.kbar", "4 cosine", "5 ell b=1", "5 ell b=2", "6 sub8 max"]
     agg = {n: {"rec": [], "kl": [], "klf": [], "rr": []} for n in names}
     for row in rows:
         sb = row // cfg["sb_len"]
@@ -152,12 +200,15 @@ def main():
         for name in names:
             masks, recs = [], []
             for g in range(fo.NKV):
-                kb, kd, var, sub, kb_hat, dl_hat = feats[g]
+                kb, kd, var, sub, kb_hat, dl_hat, sub_v2, spr_v2 = feats[g]
                 q = qs[g * 3:g * 3 + 3]
                 qn = q / (np.linalg.norm(q, axis=1, keepdims=True) + 1e-30)
                 kn = kb / (np.linalg.norm(kb, axis=1, keepdims=True) + 1e-30)
-                if name == "1 E8":
+                if name == "1 E8 v1":
                     sc = q @ kb_hat[cand].T + np.abs(q @ dl_hat[cand].T)
+                elif name == "1b E8 v2 sub8":
+                    qnorm = np.linalg.norm(q, axis=1, keepdims=True)
+                    sc = np.max(np.stack([q @ sub_v2[cand, s].T + 0.35 * qnorm * spr_v2[cand, s][None, :] for s in range(4)]), axis=0)
                 elif name == "2 exact kb|dl":
                     sc = q @ kb[cand].T + np.abs(q @ kd[cand].T)
                 elif name == "3 q.kbar":

@@ -6,6 +6,9 @@
 #define HIP_E8_HIP
 
 #define E8_DESC_BYTES   96u
+#define E8_HAAR_GAMMA   0.85f
+#define E8_SPREAD_BETA  0.35f
+#define E8_SPREAD_STEP  0.05f
 #define E8_SCORE_TILE   256u
 #define E8_K_HEAD_CAP   192u
 #define E8_PF_G_STRIDE  64u
@@ -26,14 +29,22 @@
 #define SUBQ_MAX_PROBE_U 64u
 #define SUBQ_SKEL_M      64u
 
-// 96-byte (16-byte aligned) self-contained page-local Platonic E8 descriptor per (page, slot, g).
-// Zero per-sequence k_dc dependency: zero-copy shareable across prefix cache, .ikv, SCR, and swarms.
+// 96-byte (16-byte aligned) 4 x sub-8 Platonic E8 + Haar descriptor per (page, slot, g).
+// Zero per-sequence k_dc dependency: uses only the frozen model-universal ProtoMem codebook
+// (or degrades cleanly to page-local Haar 2+3 when cb_ptr == 0); zero-copy shareable across
+// prefix cache, .ikv, SCR, and swarms.
 struct PageE8Desc {
-    uchar  kb_idx[3][16];  // 48 B: 3 residual E8 stages for H8(k_bar)
-    uchar  dl_idx[2][16];  // 32 B: 2 residual E8 stages for H8(k_delta)
-    ushort kb_sc[3];       //  6 B: fp16 optimal stage scales for k_bar
-    ushort dl_sc[2];       //  4 B: fp16 optimal stage scales for k_delta
-    uchar  dl_mlt[6];      //  6 B: 16 x 3-bit log2 block multipliers for dl stage 0
+    uchar  kb_idx[2][16];  // 32 B: 2 residual E8 stages for H8(k_bar - mu_K - cb_sc * CB[cb_idx])
+    uchar  dh_idx[16];     // 16 B: 1 E8 stage for H8(d_half) = H8(((s2+s3) - (s0+s1)) / 4)
+    uchar  dl_idx[16];     // 16 B: 1 E8 stage for H8(d_lo)   = H8((s1 - s0) / 2)
+    uchar  dr_idx[16];     // 16 B: 1 E8 stage for H8(d_hi)   = H8((s3 - s2) / 2)
+    ushort kb_sc[2];       //  4 B: fp16 stage scales for k_bar residual
+    ushort dh_sc;          //  2 B: fp16 stage scale for d_half
+    ushort dl_sc;          //  2 B: fp16 stage scale for d_lo
+    ushort dr_sc;          //  2 B: fp16 stage scale for d_hi
+    ushort cb_sc;          //  2 B: fp16 projection scale along CB[cb_idx] (0 if no CB)
+    uchar  cb_idx;         //  1 B: nearest ProtoMem centroid (0..63)
+    uchar  spr[3];         //  3 B: 4 x 6-bit intra-sub-8 RMS spread r_s (step 0.05, [0, 3.15])
 };
 static_assert(sizeof(PageE8Desc) == E8_DESC_BYTES, "PageE8Desc must be 96 B");
 
@@ -98,16 +109,18 @@ struct E8BallotSlot {
 static_assert(sizeof(E8BallotSlot) == 16u, "E8BallotSlot must be 16 B");
 
 struct E8SumArgs {
-    uint n_pages, n_slots, slot, pt_wrap;
-    uint page0, n_todo, n_pos, key_by_pid;
-    uint mode, kivi_bits, pad0, pad1; // mode: 0=fp16/kv8, 2=kivi
+    uint  n_pages, n_slots, slot, pt_wrap;
+    uint  page0, n_todo, n_pos, key_by_pid;
+    uint  mode, kivi_bits, pad0, pad1; // mode: 0=fp16/kv8, 2=kivi
+    ulong cb_ptr;                      // const h16 * frozen ProtoMem CB [n_slots][NKV][PROTO_K+1][HD] (0 = page-local)
 };
 
 struct E8ScoreArgs {
-    uint slot, n_slots, n_cand, q_off;
-    uint qclip_w, pad0, pad1, pad2;
+    uint  slot, n_slots, n_cand, q_off;
+    uint  qclip_w, pad0, pad1, pad2;
     float tau;
-    uint pad3;
+    uint  pad3;
+    ulong cb_ptr;                      // const h16 * frozen ProtoMem CB (0 = page-local)
 };
 
 struct E8BatchReq {
@@ -158,6 +171,7 @@ struct SubQBuildArgs {
     ulong skel_ptr;     // uint * [n_slots][NKV][skel_m] large-deviation page ids
     uint  norm_stride;  // float stride per `(slot, g)` in `norm_ptr` (= nc)
     uint  skel_m;       // top-M page ids to keep per `(slot, g)`
+    ulong e8_cb_ptr;    // const h16 * frozen ProtoMem CB for `e8_decode_half_lane` (0 = page-local)
 };
 
 struct E8ScoreSelectBArgs {
@@ -167,6 +181,7 @@ struct E8ScoreSelectBArgs {
     ulong ballot_ptr;   // E8BallotSlot * [ballot_slots * n_slots * NKV] (0 = disabled)
     ulong tcut_ptr;     // float * [max_list_slots * NKV * 3] (0 = disabled)
     ulong subq_ptr;     // const SubQStreamDesc * [n_reqs] (0 = flat scan)
+    ulong cb_ptr;       // const h16 * frozen ProtoMem CB [n_slots][NKV][PROTO_K+1][HD] (0 = page-local)
 };
 
 struct ProtoFitArgs {
@@ -311,26 +326,27 @@ __device__ __forceinline__ float e8_root_elem(uint idx, uint sub) {
 }
 
 // Decode native-space `(k_lo, k_hi)` at dim `d` (`0..127`) directly from a 96-byte `PageE8Desc`
-// (zero KV pool reads; exact involution `H_8^2 = I`).
+// (zero KV pool reads; exact involution `H_8^2 = I`). `cb_head` points to `CB[slot][g][0][0]`
+// (`[PROTO_K + 1][HD]` fp16, or `nullptr` for page-local fallback).
 __device__ __forceinline__ void e8_decode_half_lane(
-    const PageE8Desc & desc, uint d, uint lane, float & k_lo, float & k_hi
+    const PageE8Desc & desc, const h16 * cb_head, uint d, uint lane, float & k_lo, float & k_hi
 ) {
     const uint blk = d >> 3, sub = d & 7u;
     const float kb_w =
         float(*(const h16 *) &desc.kb_sc[0]) * e8_root_elem(desc.kb_idx[0][blk], sub)
-      + float(*(const h16 *) &desc.kb_sc[1]) * e8_root_elem(desc.kb_idx[1][blk], sub)
-      + float(*(const h16 *) &desc.kb_sc[2]) * e8_root_elem(desc.kb_idx[2][blk], sub);
-    ulong pk = 0u;
-    #pragma unroll
-    for (uint j = 0u; j < 6u; j++) pk |= (ulong) desc.dl_mlt[j] << (8u * j);
-    const float dm = e8_mlt((uint) ((pk >> (3u * blk)) & 7u));
-    const float dl_w =
-        float(*(const h16 *) &desc.dl_sc[0]) * dm * e8_root_elem(desc.dl_idx[0][blk], sub)
-      + float(*(const h16 *) &desc.dl_sc[1]) * e8_root_elem(desc.dl_idx[1][blk], sub);
-    const float kb = e8_wht8_lane(kb_w, lane);
-    const float dl = e8_wht8_lane(dl_w, lane);
-    k_lo = kb - dl;
-    k_hi = kb + dl;
+      + float(*(const h16 *) &desc.kb_sc[1]) * e8_root_elem(desc.kb_idx[1][blk], sub);
+    const float dh_w =
+        float(*(const h16 *) &desc.dh_sc) * e8_root_elem(desc.dh_idx[blk], sub);
+    float kb = e8_wht8_lane(kb_w, lane);
+    if (cb_head != nullptr) {
+        const float mu = float(cb_head[(ulong) PROTO_K * HD + d]);
+        const float cs = float(*(const h16 *) &desc.cb_sc);
+        const uint  ci = min((uint) desc.cb_idx, PROTO_K - 1u);
+        kb += mu + cs * float(cb_head[(ulong) ci * HD + d]);
+    }
+    const float dh = e8_wht8_lane(dh_w, lane);
+    k_lo = kb - dh;
+    k_hi = kb + dh;
 }
 
 // Helper: decode one token row `off` (`0..31`) of K or V (`which = 0` K, `1` V) at dim `tid` (`0..127`)
@@ -390,7 +406,8 @@ extern "C" __global__ void k_summarize_e8_pages(
     if (pid == 0xFFFFFFFFu) return;
     const uint key = (direct_pids || a.key_by_pid) ? pid : page;
 
-    float sum_lo = 0.0f, sum_hi = 0.0f;
+    float sum_s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sq_s[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
     if (a.mode == 2u && cnt > 0u) {
         const uchar * hb = kivi_half_cptr((const uchar *) __b3, a.n_pages, pid, a.slot, 0u, g, a.kivi_bits);
         const bool is_4b = kivi_half_is_4b(0u, a.kivi_bits);
@@ -408,82 +425,142 @@ extern "C" __global__ void k_summarize_e8_pages(
                 q = lo | (hi << 2);
             }
             const float kv = z + float(q) * step;
-            if (t < 16u) sum_lo += kv; else sum_hi += kv;
+            const uint s = t >> 3;
+            sum_s[s] += kv;
+            sq_s[s]  += kv * kv;
         }
     } else {
         for (uint t = 0u; t < cnt; t++) {
             const float kv = e8_load_kv_elem(__b3, a.n_pages, pid, a.slot, 0u, g, t, tid, sg, lane, a.mode, a.kivi_bits);
-            if (t < 16u) sum_lo += kv; else sum_hi += kv;
+            const uint s = t >> 3;
+            sum_s[s] += kv;
+            sq_s[s]  += kv * kv;
         }
     }
 
-    const float inv_c = (cnt > 0u) ? (1.0f / float(cnt)) : 0.0f;
-    const float k_bar = (sum_lo + sum_hi) * inv_c;
-    const float k_del = (cnt > 16u) ? ((sum_hi - sum_lo) * inv_c) : 0.0f;
-
-    float res_kb = e8_wht8_lane(k_bar, lane);
-    float res_dl = e8_wht8_lane(k_del, lane);
+    uint c_s[4];
+    float sub[4];
+    float last_sub = 0.0f;
+    #pragma unroll
+    for (uint s = 0u; s < 4u; s++) {
+        const uint t0 = s * 8u;
+        c_s[s] = (cnt > t0) ? min(8u, cnt - t0) : 0u;
+        if (c_s[s] > 0u) {
+            sub[s] = sum_s[s] / float(c_s[s]);
+            last_sub = sub[s];
+        } else {
+            sub[s] = last_sub;
+        }
+    }
 
     __shared__ float red[4];
-    __shared__ uchar idx_kb[3][16], idx_dl[2][16];
-    __shared__ h16   sc_kb[3], sc_dl[2];
-    __shared__ uchar mlt_sh[16];
+    __shared__ uint  red_i[4];
+    __shared__ float kb_sh[HD];
+    __shared__ uchar idx_sh[5][16]; // 0,1 = kb_idx[0..1], 2 = dh_idx, 3 = dl_idx, 4 = dr_idx
+    __shared__ h16   sc_sh[6];      // 0,1 = kb_sc[0..1], 2 = dh_sc, 3 = dl_sc, 4 = dr_sc, 5 = cb_sc
+    __shared__ uchar cb_idx_sh;
+    __shared__ uint  spr_pk_sh;
 
+    // 4 x 6-bit intra-sub-8 RMS spread r_s = sqrt(mean_{t in s} ||k_t - sub[s]||^2 / 128).
+    uint spr_pk = 0u;
     #pragma unroll
-    for (uint s = 0u; s < 3u; s++) {
-        float r; uchar ridx;
-        e8_snap8_lane(res_kb, lane, r, ridx);
-        const float d = simd_sum(res_kb * r);
-        if (lane == 0u) red[sg] = d;
-        if ((tid & 7u) == 0u) idx_kb[s][tid >> 3] = ridx;
+    for (uint s = 0u; s < 4u; s++) {
+        const float vd = (c_s[s] > 1u) ? fmaxf(0.0f, sq_s[s] / float(c_s[s]) - sub[s] * sub[s]) : 0.0f;
+        const float ws = simd_sum(vd);
+        if (lane == 0u) red[sg] = ws;
         threadgroup_barrier(0);
-        const float alpha = (red[0] + red[1] + red[2] + red[3]) * (1.0f / 32.0f);
-        if (tid == 0u) sc_kb[s] = h16(alpha);
-        res_kb -= float(h16(alpha)) * r;
-        threadgroup_barrier(0);
-    }
-
-    #pragma unroll
-    for (uint s = 0u; s < 2u; s++) {
-        float r; uchar ridx;
-        e8_snap8_lane(res_dl, lane, r, ridx);
-        // Per-block least-squares scale `(x_b.r_b)/2` (same value on the 8 lanes of a block).
-        float bd = res_dl * r;
-        #pragma unroll
-        for (int off = 1; off <= 4; off <<= 1) bd += simd_shuffle_xor(bd, off);
-        const float d = simd_sum(res_dl * r);
-        if (lane == 0u) red[sg] = d;
-        if ((tid & 7u) == 0u) idx_dl[s][tid >> 3] = ridx;
-        threadgroup_barrier(0);
-        const float alpha = float(h16((red[0] + red[1] + red[2] + red[3]) * (1.0f / 32.0f)));
-        uint code = 3u;
-        if (s == 0u) {
-            const float ratio = fmaxf((bd * 0.5f) / fmaxf(fabsf(alpha), 1e-20f), 1e-20f);
-            code = (uint) min(max((int) rintf(log2f(ratio)) + 3, 0), 7);
-            if ((tid & 7u) == 0u) mlt_sh[tid >> 3] = (uchar) code;
+        if (tid == 0u) {
+            const float tot_v = red[0] + red[1] + red[2] + red[3];
+            const float rms = sqrtf(fmaxf(0.0f, tot_v) * (1.0f / 128.0f));
+            const uint qs = (uint) min(max((int) rintf(rms * (1.0f / E8_SPREAD_STEP)), 0), 63);
+            spr_pk |= qs << (6u * s);
         }
-        if (tid == 0u) sc_dl[s] = h16(alpha);
-        const float a_b = (s == 0u) ? alpha * e8_mlt(code) : alpha;
-        res_dl -= a_b * r;
         threadgroup_barrier(0);
     }
+    if (tid == 0u) spr_pk_sh = spr_pk;
 
-    if (tid < 96u) {
+    // Orthogonal 4-point Haar transform of the 4 sub-8 means:
+    //   s0 = kb - dh - dl,  s1 = kb - dh + dl,  s2 = kb + dh - dr,  s3 = kb + dh + dr.
+    const float kb = 0.25f * (sub[0] + sub[1] + sub[2] + sub[3]);
+    const float dh = 0.25f * ((sub[2] + sub[3]) - (sub[0] + sub[1]));
+    const float dl = 0.50f * (sub[1] - sub[0]);
+    const float dr = 0.50f * (sub[3] - sub[2]);
+
+    // Subtract frozen ProtoMem cone mean `mu_K` + nearest unit centroid `cb_sc * CB[cb_idx]` from `kb` ONLY
+    // (preserving 100% of 4-tap k_conv temporal smoothness in dh, dl, dr).
+    float kb_r = kb;
+    if (a.cb_ptr != 0ull) {
+        const h16 * cb_head = ((const h16 *) a.cb_ptr) + ((ulong) a.slot * NKV + g) * ((ulong) (PROTO_K + 1u) * HD);
+        const float kb_c = kb - float(cb_head[(ulong) PROTO_K * HD + tid]);
+        kb_sh[tid] = kb_c;
+        threadgroup_barrier(0);
+        const uint d0 = lane * 4u;
+        const v4f x4 = *(const v4f *) &kb_sh[d0];
+        float best_d = -1e30f;
+        uint  best_c = 0u;
+        for (uint c = sg; c < PROTO_K; c += 4u) {
+            const v4f c4 = mk_v4f(*(const v4h *) &cb_head[(ulong) c * HD + d0]);
+            const float dd = simd_sum(dot(x4, c4));
+            if (dd > best_d) { best_d = dd; best_c = c; }
+        }
+        if (lane == 0u) { red[sg] = best_d; red_i[sg] = best_c; }
+        threadgroup_barrier(0);
+        float gd = red[0];
+        uint  gc = red_i[0];
+        #pragma unroll
+        for (uint w = 1u; w < 4u; w++) {
+            if (red[w] > gd || (red[w] == gd && red_i[w] < gc)) { gd = red[w]; gc = red_i[w]; }
+        }
+        const h16 csc = h16(fmaxf(gd, 0.0f));
+        if (tid == 0u) { cb_idx_sh = (uchar) gc; sc_sh[5] = csc; }
+        kb_r = kb_c - float(csc) * float(cb_head[(ulong) gc * HD + tid]);
+    } else {
+        if (tid == 0u) { cb_idx_sh = 0u; sc_sh[5] = h16(0.0f); }
+    }
+    threadgroup_barrier(0);
+
+    auto enc_stage = [&](float & res, uint st_i, bool sub_res) {
+        float r; uchar ridx;
+        e8_snap8_lane(res, lane, r, ridx);
+        const float d = simd_sum(res * r);
+        if (lane == 0u) red[sg] = d;
+        if ((tid & 7u) == 0u) idx_sh[st_i][tid >> 3] = ridx;
+        threadgroup_barrier(0);
+        const h16 alpha = h16((red[0] + red[1] + red[2] + red[3]) * (1.0f / 32.0f));
+        if (tid == 0u) sc_sh[st_i] = alpha;
+        if (sub_res) res -= float(alpha) * r;
+        threadgroup_barrier(0);
+    };
+
+    float res_kb = e8_wht8_lane(kb_r, lane);
+    enc_stage(res_kb, 0u, true);
+    enc_stage(res_kb, 1u, false);
+    float res_dh = e8_wht8_lane(dh, lane);
+    enc_stage(res_dh, 2u, false);
+    float res_dl = e8_wht8_lane(dl, lane);
+    enc_stage(res_dl, 3u, false);
+    float res_dr = e8_wht8_lane(dr, lane);
+    enc_stage(res_dr, 4u, false);
+
+    if (tid < 82u) {
         PageE8Desc * dst = DESC + ((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
-        if (tid < 48u)      dst->kb_idx[tid >> 4][tid & 15u] = idx_kb[tid >> 4][tid & 15u];
-        else if (tid < 80u) { const uint u = tid - 48u; dst->dl_idx[u >> 4][u & 15u] = idx_dl[u >> 4][u & 15u]; }
+        if (tid < 32u)      dst->kb_idx[tid >> 4][tid & 15u] = idx_sh[tid >> 4][tid & 15u];
+        else if (tid < 48u) dst->dh_idx[tid - 32u] = idx_sh[2][tid - 32u];
+        else if (tid < 64u) dst->dl_idx[tid - 48u] = idx_sh[3][tid - 48u];
+        else if (tid < 80u) dst->dr_idx[tid - 64u] = idx_sh[4][tid - 64u];
         else if (tid == 80u) {
-            dst->kb_sc[0] = *(const ushort *) &sc_kb[0];
-            dst->kb_sc[1] = *(const ushort *) &sc_kb[1];
-            dst->kb_sc[2] = *(const ushort *) &sc_kb[2];
-            dst->dl_sc[0] = *(const ushort *) &sc_dl[0];
-            dst->dl_sc[1] = *(const ushort *) &sc_dl[1];
+            dst->kb_sc[0] = *(const ushort *) &sc_sh[0];
+            dst->kb_sc[1] = *(const ushort *) &sc_sh[1];
+            dst->dh_sc    = *(const ushort *) &sc_sh[2];
+            dst->dl_sc    = *(const ushort *) &sc_sh[3];
+            dst->dr_sc    = *(const ushort *) &sc_sh[4];
+            dst->cb_sc    = *(const ushort *) &sc_sh[5];
         } else if (tid == 81u) {
-            ulong pk = 0u;
-            #pragma unroll
-            for (uint b = 0u; b < 16u; b++) pk |= (ulong) mlt_sh[b] << (3u * b);
-            #pragma unroll
-            for (uint j = 0u; j < 6u; j++) dst->dl_mlt[j] = (uchar) (pk >> (8u * j));
+            dst->cb_idx = cb_idx_sh;
+            const uint sp = spr_pk_sh;
+            dst->spr[0] = (uchar) (sp & 0xFFu);
+            dst->spr[1] = (uchar) ((sp >> 8) & 0xFFu);
+            dst->spr[2] = (uchar) ((sp >> 16) & 0xFFu);
         }
     }
 }
@@ -512,6 +589,9 @@ extern "C" __global__ void k_score_pages_e8(
     __shared__ h16   lut[3][16][240];
     __shared__ float q_sh[3][HD];
     __shared__ float red[4][3];
+    __shared__ float cb_dot[3][PROTO_K];
+    __shared__ float mu_dot[3];
+    __shared__ float q_norm[3];
 
     if (tid < 128u) {
         const float * qptr = A + (ulong) a.q_off;
@@ -531,8 +611,45 @@ extern "C" __global__ void k_score_pages_e8(
         #pragma unroll
         for (int h = 0; h < 3; h++) {
             const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
-            const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
-            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid] * f, lane);
+            const float sn = sqrtf(tot);
+            const float f = clamp(QK_CLIP / (sn + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+            q_sh[h][tid] *= f;
+            if (tid == 0u) q_norm[h] = sn * f;
+        }
+    }
+    threadgroup_barrier(0);
+
+    // Precompute `mu_dot[3]` and `cb_dot[3][64]` on native `q_sh` BEFORE WHT-8.
+    if (a.cb_ptr != 0ull) {
+        const h16 * cb_head = ((const h16 *) a.cb_ptr) + ((ulong) a.slot * NKV + g) * ((ulong) (PROTO_K + 1u) * HD);
+        const uint d0 = lane * 4u;
+        const v4f q0 = *(const v4f *) &q_sh[0][d0];
+        const v4f q1 = *(const v4f *) &q_sh[1][d0];
+        const v4f q2 = *(const v4f *) &q_sh[2][d0];
+        for (uint c = sg; c < PROTO_K; c += 8u) {
+            const v4f c4 = mk_v4f(*(const v4h *) &cb_head[(ulong) c * HD + d0]);
+            const float d0_ = simd_sum(dot(q0, c4));
+            const float d1_ = simd_sum(dot(q1, c4));
+            const float d2_ = simd_sum(dot(q2, c4));
+            if (lane == 0u) { cb_dot[0][c] = d0_; cb_dot[1][c] = d1_; cb_dot[2][c] = d2_; }
+        }
+        if (sg == 0u) {
+            const v4f m4 = mk_v4f(*(const v4h *) &cb_head[(ulong) PROTO_K * HD + d0]);
+            const float m0 = simd_sum(dot(q0, m4));
+            const float m1 = simd_sum(dot(q1, m4));
+            const float m2 = simd_sum(dot(q2, m4));
+            if (lane == 0u) { mu_dot[0] = m0; mu_dot[1] = m1; mu_dot[2] = m2; }
+        }
+    } else {
+        if (tid < PROTO_K) { cb_dot[0][tid] = 0.0f; cb_dot[1][tid] = 0.0f; cb_dot[2][tid] = 0.0f; }
+        if (tid < 3u) mu_dot[tid] = 0.0f;
+    }
+    threadgroup_barrier(0);
+
+    if (tid < 128u) {
+        #pragma unroll
+        for (int h = 0; h < 3; h++) {
+            q_sh[h][tid] = e8_wht8_lane(q_sh[h][tid], lane);
         }
     }
     threadgroup_barrier(0);
@@ -553,26 +670,37 @@ extern "C" __global__ void k_score_pages_e8(
         const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
         const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
         const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
-        const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
-        const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
-        const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
-        ulong dpk = 0u;
-        #pragma unroll
-        for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
+        const float dhs = float(*(const h16 *) &d.dh_sc) * E8_HAAR_GAMMA;
+        const float dls = float(*(const h16 *) &d.dl_sc) * E8_HAAR_GAMMA;
+        const float drs = float(*(const h16 *) &d.dr_sc) * E8_HAAR_GAMMA;
+        const float cbs = float(*(const h16 *) &d.cb_sc);
+        const uint  cbi = min((uint) d.cb_idx, PROTO_K - 1u);
+        const uint  sp  = (uint) d.spr[0] | ((uint) d.spr[1] << 8) | ((uint) d.spr[2] << 16);
+        const float sp0 = float(sp & 63u);
+        const float sp1 = float((sp >> 6) & 63u);
+        const float sp2 = float((sp >> 12) & 63u);
+        const float sp3 = float((sp >> 18) & 63u);
         #pragma unroll
         for (int h = 0; h < 3; h++) {
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+            float s0 = 0.0f, s1 = 0.0f, th = 0.0f, tl = 0.0f, tr = 0.0f;
             #pragma unroll
             for (uint b = 0u; b < 16u; b++) {
                 s0 += float(lut[h][b][d.kb_idx[0][b]]);
                 s1 += float(lut[h][b][d.kb_idx[1][b]]);
-                s2 += float(lut[h][b][d.kb_idx[2][b]]);
-                t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lut[h][b][d.dl_idx[0][b]]);
-                t1 += float(lut[h][b][d.dl_idx[1][b]]);
+                th += float(lut[h][b][d.dh_idx[b]]);
+                tl += float(lut[h][b][d.dl_idx[b]]);
+                tr += float(lut[h][b][d.dr_idx[b]]);
             }
-            const float kb_dot = ks0 * s0 + ks1 * s1 + ks2 * s2;
-            const float dl_dot = ds0 * t0 + ds1 * t1;
-            SCORES[(ci * NKV + g) * 3u + (uint) h] = kb_dot + fabsf(dl_dot);
+            const float kb_dot = mu_dot[h] + cbs * cb_dot[h][cbi] + ks0 * s0 + ks1 * s1;
+            const float dh_dot = dhs * th;
+            const float dl_dot = dls * tl;
+            const float dr_dot = drs * tr;
+            const float bq = q_norm[h] * (E8_SPREAD_BETA * E8_SPREAD_STEP);
+            const float q0 = -dh_dot - dl_dot + bq * sp0;
+            const float q1 = -dh_dot + dl_dot + bq * sp1;
+            const float q2 =  dh_dot - dr_dot + bq * sp2;
+            const float q3 =  dh_dot + dr_dot + bq * sp3;
+            SCORES[(ci * NKV + g) * 3u + (uint) h] = kb_dot + fmaxf(fmaxf(q0, q1), fmaxf(q2, q3));
         }
     }
 }
@@ -647,6 +775,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
     __shared__ uint  probe_b[SUBQ_MAX_PROBE_U];  //    256 B
     __shared__ uint  n_probe_u;
     __shared__ float glob_tot_cnt;
+    __shared__ float cb_dot[3][PROTO_K];         //    768 B
+    __shared__ float mu_dot[3];
+    __shared__ float q_norm[3];
 
     SubQStreamDesc sd = {0ull, 0ull, 0ull, 0ull, 0ull, 0u, 0u, 0u, 0u, 0u, 0u};
     if (a.subq_ptr != 0ull) {
@@ -680,9 +811,38 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         #pragma unroll
         for (int h = 0; h < 3; h++) {
             const float tot = red[0][h] + red[1][h] + red[2][h] + red[3][h];
-            const float f = clamp(QK_CLIP / (sqrtf(tot) + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
+            const float sn = sqrtf(tot);
+            const float f = clamp(QK_CLIP / (sn + 1e-6f), 0.0f, 1.0f) * rq.tau * 0.08838834764831845f;
             q_sh[h][tid] *= f;
+            if (tid == 0u) q_norm[h] = sn * f;
         }
+    }
+    threadgroup_barrier(0);
+
+    // 1a. Precompute `mu_dot[3]` and `cb_dot[3][64]` on native `q_sh` BEFORE WHT-8.
+    if (a.cb_ptr != 0ull) {
+        const h16 * cb_head = ((const h16 *) a.cb_ptr) + ((ulong) a.slot * NKV + g) * ((ulong) (PROTO_K + 1u) * HD);
+        const uint d0 = lane * 4u;
+        const v4f q0 = *(const v4f *) &q_sh[0][d0];
+        const v4f q1 = *(const v4f *) &q_sh[1][d0];
+        const v4f q2 = *(const v4f *) &q_sh[2][d0];
+        for (uint c = sg; c < PROTO_K; c += 8u) {
+            const v4f c4 = mk_v4f(*(const v4h *) &cb_head[(ulong) c * HD + d0]);
+            const float d0_ = simd_sum(dot(q0, c4));
+            const float d1_ = simd_sum(dot(q1, c4));
+            const float d2_ = simd_sum(dot(q2, c4));
+            if (lane == 0u) { cb_dot[0][c] = d0_; cb_dot[1][c] = d1_; cb_dot[2][c] = d2_; }
+        }
+        if (sg == 0u) {
+            const v4f m4 = mk_v4f(*(const v4h *) &cb_head[(ulong) PROTO_K * HD + d0]);
+            const float m0 = simd_sum(dot(q0, m4));
+            const float m1 = simd_sum(dot(q1, m4));
+            const float m2 = simd_sum(dot(q2, m4));
+            if (lane == 0u) { mu_dot[0] = m0; mu_dot[1] = m1; mu_dot[2] = m2; }
+        }
+    } else {
+        if (tid < PROTO_K) { cb_dot[0][tid] = 0.0f; cb_dot[1][tid] = 0.0f; cb_dot[2][tid] = 0.0f; }
+        if (tid < 3u) mu_dot[tid] = 0.0f;
     }
     threadgroup_barrier(0);
 
@@ -821,24 +981,37 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) a.slot) * NKV + g];
                 const float ks0 = float(*(const h16 *) &d.kb_sc[0]);
                 const float ks1 = float(*(const h16 *) &d.kb_sc[1]);
-                const float ks2 = float(*(const h16 *) &d.kb_sc[2]);
-                const float ds0 = float(*(const h16 *) &d.dl_sc[0]);
-                const float ds1 = float(*(const h16 *) &d.dl_sc[1]);
-                ulong dpk = 0u;
-                #pragma unroll
-                for (uint j = 0u; j < 6u; j++) dpk |= (ulong) d.dl_mlt[j] << (8u * j);
+                const float dhs = float(*(const h16 *) &d.dh_sc) * E8_HAAR_GAMMA;
+                const float dls = float(*(const h16 *) &d.dl_sc) * E8_HAAR_GAMMA;
+                const float drs = float(*(const h16 *) &d.dr_sc) * E8_HAAR_GAMMA;
+                const float cbs = float(*(const h16 *) &d.cb_sc);
+                const uint  cbi = min((uint) d.cb_idx, PROTO_K - 1u);
+                const uint  sp  = (uint) d.spr[0] | ((uint) d.spr[1] << 8) | ((uint) d.spr[2] << 16);
+                const float sp0 = float(sp & 63u);
+                const float sp1 = float((sp >> 6) & 63u);
+                const float sp2 = float((sp >> 12) & 63u);
+                const float sp3 = float((sp >> 18) & 63u);
                 #pragma unroll
                 for (int h = 0; h < 3; h++) {
-                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, t0 = 0.0f, t1 = 0.0f;
+                    float s0 = 0.0f, s1 = 0.0f, th = 0.0f, tl = 0.0f, tr = 0.0f;
                     #pragma unroll
                     for (uint b = 0u; b < 16u; b++) {
                         s0 += float(lsu.lut[h][b][d.kb_idx[0][b]]);
                         s1 += float(lsu.lut[h][b][d.kb_idx[1][b]]);
-                        s2 += float(lsu.lut[h][b][d.kb_idx[2][b]]);
-                        t0 += e8_mlt((uint) ((dpk >> (3u * b)) & 7u)) * float(lsu.lut[h][b][d.dl_idx[0][b]]);
-                        t1 += float(lsu.lut[h][b][d.dl_idx[1][b]]);
+                        th += float(lsu.lut[h][b][d.dh_idx[b]]);
+                        tl += float(lsu.lut[h][b][d.dl_idx[b]]);
+                        tr += float(lsu.lut[h][b][d.dr_idx[b]]);
                     }
-                    const float sc = ks0 * s0 + ks1 * s1 + ks2 * s2 + fabsf(ds0 * t0 + ds1 * t1);
+                    const float kb_dot = mu_dot[h] + cbs * cb_dot[h][cbi] + ks0 * s0 + ks1 * s1;
+                    const float dh_dot = dhs * th;
+                    const float dl_dot = dls * tl;
+                    const float dr_dot = drs * tr;
+                    const float bq = q_norm[h] * (E8_SPREAD_BETA * E8_SPREAD_STEP);
+                    const float q0 = -dh_dot - dl_dot + bq * sp0;
+                    const float q1 = -dh_dot + dl_dot + bq * sp1;
+                    const float q2 =  dh_dot - dr_dot + bq * sp2;
+                    const float q3 =  dh_dot + dr_dot + bq * sp3;
+                    const float sc = kb_dot + fmaxf(fmaxf(q0, q1), fmaxf(q2, q3));
                     my_sc[h] = sc;
                     const float thresh = top_v[h][k_head - 1u];
                     const bool pass = (sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u]);
@@ -1790,13 +1963,16 @@ extern "C" __global__ void __launch_bounds__(128, 1) k_subq_fit_stream(
     // have real statistics across long 256k–1M contexts (avoids missing rare needle files!).
     const uint s_max = min(n_half, max(2048u, K * 8u));
     const uint d0 = lane * 4u;
+    const h16 * e8_cb_head = (a.e8_cb_ptr != 0ull)
+        ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
+        : nullptr;
 
     auto load_half = [&](uint hidx) -> float {
         const uint ci = hidx >> 1;
         const uint key = KEYS[ci];
         const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
         float klo, khi;
-        e8_decode_half_lane(d, tid, lane, klo, khi);
+        e8_decode_half_lane(d, e8_cb_head, tid, lane, klo, khi);
         return (hidx & 1u) ? khi : klo;
     };
 
@@ -2076,12 +2252,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
     }
     threadgroup_barrier(0);
 
+    const h16 * e8_cb_head = (a.e8_cb_ptr != 0ull)
+        ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
+        : nullptr;
     const uint ci1 = min(a.nc, ci0 + 8u);
     for (uint ci = ci0; ci < ci1; ci++) {
         const uint key = KEYS[ci];
         const PageE8Desc d = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
         float klo, khi;
-        e8_decode_half_lane(d, tid, lane, klo, khi);
+        e8_decode_half_lane(d, e8_cb_head, tid, lane, klo, khi);
         xlo_sh[tid] = klo;
         xhi_sh[tid] = khi;
         threadgroup_barrier(0);
@@ -2183,6 +2362,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
     threadgroup_barrier(0);
 
     // Pass C: Compute exact native-space Gaussian Splat `(mu_k, var_k)` for all K buckets (2 buckets in parallel!).
+    const h16 * e8_cb_head = (a.e8_cb_ptr != 0ull)
+        ? (((const h16 *) a.e8_cb_ptr) + head_id * ((ulong) (PROTO_K + 1u) * HD))
+        : nullptr;
     const uint half = tid >> 7;        // 0 or 1
     const uint d = tid & 127u;         // dim 0..127
     const uint lane = d & 31u;
@@ -2203,7 +2385,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
             const uint key = KEYS[ci];
             const PageE8Desc desc = DESC[((ulong) key * (ulong) a.n_slots + (ulong) slot) * NKV + g];
             float klo, khi;
-            e8_decode_half_lane(desc, d, lane, klo, khi);
+            e8_decode_half_lane(desc, e8_cb_head, d, lane, klo, khi);
             if (blo == b) { const long long q = (long long) llroundf(klo * 4096.0f); isx += q; isx2 += q * q; nv++; }
             if (bhi == b) { const long long q = (long long) llroundf(khi * 4096.0f); isx += q; isx2 += q * q; nv++; }
         }
@@ -2228,7 +2410,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
         for (uint k = 0u; k < 4u; k++) {
             const uint dd = wlane + k * 32u;
             float klo, khi;
-            e8_decode_half_lane(desc, dd, wlane, klo, khi);
+            e8_decode_half_lane(desc, e8_cb_head, dd, wlane, klo, khi);
             const float mu = float(CB[(ulong) K * HD + dd]);
             const float cl = klo - mu, ch = khi - mu;
             sl += cl * cl;
