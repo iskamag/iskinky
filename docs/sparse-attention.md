@@ -101,7 +101,7 @@ all of equal norm `√2`):
 - **Scoring (Zero-Multiply LDS LUT Decode):** Once per query head `h` in KV group `g`, precompute
   `mu_dot[h] = q_h · mu_K`, `cb_dot[h][0..63] = q_h · CB[0..63]`, `||q_h||`, apply `H_8` to `q_h`,
   and build `LUT[h][16][240]` = exact `q_block · root_i` (`fp16`). Scoring a page is purely 5 × 16
-  byte-indexed LUT gathers + adds, 1 `cb_dot` lookup, and a 4-way sub-8 max (`γ = 0.85`, `β = 0.35`):
+  byte-indexed LUT gathers + adds, 1 `cb_dot` lookup, and a 4-way sub-8 max (`γ = 0.85`, `β = 0.20`):
   ```text
   kb_dot = mu_dot[h] + cb_sc · cb_dot[h][cb_idx] + ∑_{s=0..1} kb_sc[s] · (∑_{b=0..15} LUT[h][b][kb_idx[s][b]])
   dh_dot = γ · dh_sc · ∑_b LUT[h][b][dh_idx[b]]
@@ -142,9 +142,11 @@ all of equal norm `√2`):
    retrieval scales with `max_layer` SNR instead of `min_layer` SNR. Seats are keyed by
    `(list_slot, slot, g)` and gated by a per-chunk/step generation, so a batched launch's requests
    (and a prefill's sub-blocks, which share `seq` and `slot`) never overwrite each other and a reader
-   only sees slots that have already executed in its generation. A carried page spends one of the
-   `top_k` slots, so the carry's value is a recall/precision trade against `k`: it is a recall aid,
-   not a diffuse-quality one. `INK_SPARSE_BALLOT_PREFILL=0` disables it inside prefill only, for A/B.
+   only sees slots that have already executed in its generation. Ballot z-scores are computed on the
+   pure directional score (excluding query-independent `β·||q_h||·r_s` spread) so high-spread
+   distractors cannot hijack cross-layer carry. Because a carried page spends one of the `top_k`
+   slots across an entire 16-token prefill sub-block, cross-layer carry is on by default for decode
+   and off by default during sparse prefill (`INK_SPARSE_BALLOT_PREFILL=1` opts in for A/B).
 5. **16-Token Sparse Prefill Sub-Blocks:** Sparse prefill scores at 16-token sub-block granularity
    (rather than 1 token per 64), matching half-page temporal resolution.
 6. **Prefill selection is position-based and reproducible:** each full-attention sub-block scores the

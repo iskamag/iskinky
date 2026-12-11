@@ -7,7 +7,7 @@
 
 #define E8_DESC_BYTES   96u
 #define E8_HAAR_GAMMA   0.85f
-#define E8_SPREAD_BETA  0.35f
+#define E8_SPREAD_BETA  0.20f
 #define E8_SPREAD_STEP  0.05f
 #define E8_SCORE_TILE   256u
 #define E8_K_HEAD_CAP   192u
@@ -1095,6 +1095,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         if (tid < 3u) pass_n[tid] = 0u;
         threadgroup_barrier(0);
         float my_sc[3] = {-INFINITY, -INFINITY, -INFINITY};
+        float my_dir[3] = {0.0f, 0.0f, 0.0f};
         if (tid < tlen) {
             const uint ci = ci_tile[tid];
             if (ci != 0xFFFFFFFFu) {
@@ -1121,13 +1122,17 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                     const float dh_dot = dhs * lut_stage_u4(u2, h);
                     const float dl_dot = dls * lut_stage_u4(u3, h);
                     const float dr_dot = drs * lut_stage_u4(u4, h);
+                    const float d0 = -dh_dot - dl_dot;
+                    const float d1 = -dh_dot + dl_dot;
+                    const float d2 =  dh_dot - dr_dot;
+                    const float d3 =  dh_dot + dr_dot;
                     const float bq = q_norm[h] * (E8_SPREAD_BETA * E8_SPREAD_STEP);
-                    const float q0 = -dh_dot - dl_dot + bq * sp0;
-                    const float q1 = -dh_dot + dl_dot + bq * sp1;
-                    const float q2 =  dh_dot - dr_dot + bq * sp2;
-                    const float q3 =  dh_dot + dr_dot + bq * sp3;
-                    const float sc = kb_dot + fmaxf(fmaxf(q0, q1), fmaxf(q2, q3));
+                    const float sc = kb_dot + fmaxf(fmaxf(d0 + bq * sp0, d1 + bq * sp1),
+                                                    fmaxf(d2 + bq * sp2, d3 + bq * sp3));
                     my_sc[h] = sc;
+                    if (accum_ballot) {
+                        my_dir[h] = kb_dot + fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
+                    }
                     if (k_head > 32u) {
                         const float thresh = top_v[h][k_head - 1u];
                         if ((sc > thresh) || (sc == thresh && ci < top_i[h][k_head - 1u])) {
@@ -1142,7 +1147,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         if (accum_ballot) {
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                const float x = (tid < tlen) ? my_sc[h] : 0.0f;
+                const float x = (tid < tlen) ? my_dir[h] : 0.0f;
                 const float ws = simd_sum(x);
                 const float ws2 = simd_sum(x * x);
                 if (lane == 0u) {
@@ -1425,17 +1430,37 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         }
 
         if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.list_slot < a.ballot_slots) || cap_act >= 8u)) {
+            // Compute Ballot Z-scores on the pure directional score (excluding query-independent
+            // `bq * sp` spread) so high-spread distractors cannot hijack cross-layer ballot carry.
             float best_z = -1.0f;
             uint best_ci = 0xFFFFFFFFu;
             const float inv_nc = 1.0f / (use_subq ? fmaxf(glob_tot_cnt, 1.0f) : float(nc));
             #pragma unroll
             for (int h = 0; h < 3; h++) {
+                const uint ci0 = top_i[h][0];
+                if (ci0 >= nc) continue;
+                const uint4 * dp = (const uint4 *) (DESC_HEAD + (ulong) KEYS[ci0]);
+                const uint4 u0 = dp[0], u1 = dp[1], u2 = dp[2], u3 = dp[3], u4 = dp[4], meta = dp[5];
+                const float ks0 = float(*(const h16 *) &meta.x);
+                const float ks1 = float(*((const h16 *) &meta.x + 1));
+                const float dhs = float(*(const h16 *) &meta.y) * E8_HAAR_GAMMA;
+                const float dls = float(*((const h16 *) &meta.y + 1)) * E8_HAAR_GAMMA;
+                const float drs = float(*(const h16 *) &meta.z) * E8_HAAR_GAMMA;
+                const float cbs = float(*((const h16 *) &meta.z + 1));
+                const uint  cbi = min(meta.w & 0xFFu, PROTO_K - 1u);
+                const float kb_dot = mu_dot[h] + cbs * cb_dot[h][cbi]
+                    + ks0 * lut_stage_u4(u0, h) + ks1 * lut_stage_u4(u1, h);
+                const float dh_dot = dhs * lut_stage_u4(u2, h);
+                const float dl_dot = dls * lut_stage_u4(u3, h);
+                const float dr_dot = drs * lut_stage_u4(u4, h);
+                const float v_dir = kb_dot + fmaxf(fmaxf(-dh_dot - dl_dot, -dh_dot + dl_dot),
+                                                   fmaxf( dh_dot - dr_dot,  dh_dot + dr_dot));
                 const float mu = sum_sc[h] * inv_nc;
                 const float var = fmaxf(sum_sc2[h] * inv_nc - mu * mu, 1e-6f);
-                const float z = (top_v[h][0] - mu) * rsqrtf(var);
-                if (z > best_z && top_i[h][0] < nc) {
+                const float z = (v_dir - mu) * rsqrtf(var);
+                if (z > best_z) {
                     best_z = z;
-                    best_ci = top_i[h][0];
+                    best_ci = ci0;
                 }
             }
             const bool hi_z = (best_z >= z_min && best_ci < nc);

@@ -208,7 +208,7 @@ def main():
                     sc = q @ kb_hat[cand].T + np.abs(q @ dl_hat[cand].T)
                 elif name == "1b E8 v2 sub8":
                     qnorm = np.linalg.norm(q, axis=1, keepdims=True)
-                    sc = np.max(np.stack([q @ sub_v2[cand, s].T + 0.35 * qnorm * spr_v2[cand, s][None, :] for s in range(4)]), axis=0)
+                    sc = np.max(np.stack([q @ sub_v2[cand, s].T + 0.20 * qnorm * spr_v2[cand, s][None, :] for s in range(4)]), axis=0)
                 elif name == "2 exact kb|dl":
                     sc = q @ kb[cand].T + np.abs(q @ kd[cand].T)
                 elif name == "3 q.kbar":
