@@ -79,9 +79,11 @@ PATCHES = [
 ]
 
 
-# Metal-only artifacts (matrix helpers) that must be dropped from the top level
+# host instantiations the translated MSL needs but gen.py cannot see (the [[host_name]] lines are stripped
+# before parsing). k_mix_b's grid matches this model's depth-mix bound: n_s <= 5 for inkling2_loop
+# (BLOCK=6, LOOP_START=6, LOOP_END=18), asserted in engine/decode.rs::mix_job_off.
 EXTRA_INSTS = {
-    "k_mix_b": [(f"k_mix_b_{ns}_{nq}", f"{ns}, {nq}, false") for ns in range(1, 7) for nq in (1, 3, 4)]
+    "k_mix_b": [(f"k_mix_b_{ns}_{nq}", f"{ns}, {nq}, false") for ns in range(1, 6) for nq in (1, 3, 4)]
               + [("k_mix_b_id", "1, 1, true")],
 }
 

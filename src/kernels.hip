@@ -1646,39 +1646,6 @@ extern "C" __global__ void k_mix_b_5_4(void * __b0, void * __b1, void * __b2, vo
     k_mix_b_impl<5, 4, false>(PB, A, J, tg, sg, nsg, lane);
 }
 
-extern "C" __global__ void k_mix_b_6_1(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 1, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
-extern "C" __global__ void k_mix_b_6_3(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 3, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
-extern "C" __global__ void k_mix_b_6_4(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 4, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
 extern "C" __global__ void k_mix_b_id(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;

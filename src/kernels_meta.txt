@@ -29,7 +29,4 @@ k_mix_b_4_4
 k_mix_b_5_1
 k_mix_b_5_3
 k_mix_b_5_4
-k_mix_b_6_1
-k_mix_b_6_3
-k_mix_b_6_4
 k_mix_b_id

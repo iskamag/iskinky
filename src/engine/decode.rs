@@ -97,7 +97,8 @@ impl Engine {
     }
     pub(crate) fn mix_job_off(&self, states: &[u32], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32], tstride: u32) -> MixJob {
         let mut j = MixJob { n_s: states.len() as u32, n_q, q_off, eps: self.eps, tstride, ..Default::default() };
-        assert!(states.len() <= 6);
+        // k_mix_b's generated grid (hip/gen.py EXTRA_INSTS) is sized to this bound for inkling2_loop
+        assert!(states.len() <= 5, "depth-mix sources {} exceed the k_mix_b grid", states.len());
         for (i, &s) in states.iter().enumerate() { j.s_off[i] = s; }
         for i in 0..4 { j.norm_off[i] = -1; j.ncopy[i] = [-1; 3]; j.hcopy[i] = [-1; 3]; j.hout[i] = -1; }
         j.hstride = (2 * E) as u32;
