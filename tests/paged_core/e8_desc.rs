@@ -206,7 +206,7 @@ fn mounted_ikv_reproduces_raw_prefill_logits() {
 #[test]
 #[ignore]
 fn pos0_ikv_mount_is_lossless() {
-    let qualia = format!("{}/ref/champions/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR"));
+    let qualia = format!("{}/ref/mi/modules/gigainkling_v2.q2", env!("CARGO_MANIFEST_DIR"));
     for (use_qualia, cd) in [(false, 0.0f32), (false, 0.35), (true, 0.0), (true, 0.35)] {
     let eng = engine(Some(KvFmt::Kivi72), 4096, 2, SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 2, recent_pages: 2 });
     if use_qualia { eng.apply_qualia(&qualia); }
@@ -253,7 +253,7 @@ fn pos0_ikv_after_production_prelude() {
     use inkling::session::Session;
     use inkling::cpu_decode::{CpuDecoder, CpuModel};
     use std::sync::Arc;
-    let qualia = format!("{}/ref/champions/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR"));
+    let qualia = format!("{}/ref/mi/modules/gigainkling_v2.q2", env!("CARGO_MANIFEST_DIR"));
     let prelude = std::env::var("E8_PRELUDE").unwrap_or_default();
     let eng = engine(Some(KvFmt::Kivi72), 4096, 8, SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 2, recent_pages: 2 });
     eng.apply_qualia(&qualia);

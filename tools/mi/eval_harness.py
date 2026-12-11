@@ -13,7 +13,7 @@ and the voice metrics are lexical counts per 100 words. There are **no persona p
 here** -- the default system message is `None`; pass `--system system.txt` explicitly.
 
 CLI:
-  python3 -m tools.mi.eval_harness run --backend local --qualia ref/champions/inkling-full-sauce.qualia \\
+  python3 -m tools.mi.eval_harness run --backend local --qualia ref/mi/modules/gigainkling_v2.q2 \\
       --out tools/mi/logs/full_sauce.json --prompts psych capability sycophancy
   python3 -m tools.mi.eval_harness run --backend openai --base-url http://127.0.0.1:8000/v1 \\
       --model-name inkling --out cloud.json

@@ -30,9 +30,8 @@ from tools.mi import vocab as V  # noqa: E402
 from tools.mi import weightspace as W  # noqa: E402
 
 ART = REPO / "ref/mechinterp-weightspace"
-CHAMPIONS = REPO / "ref/champions"
-FULL_SAUCE = CHAMPIONS / "inkling-full-sauce.qualia"
-CALIBRATED = CHAMPIONS / "inkling-calibrated.qualia"
+MODULES = REPO / "ref/mi/modules"
+GIGAINKLING = MODULES / "gigainkling_v2.q2"
 ARCHIVE = Path(os.environ.get("MI_ARTIFACTS", ART))
 HAVE_ARCHIVE_TENSORS = (ARCHIVE / "personality_vectors.npz").exists()
 
@@ -70,25 +69,16 @@ def _tiny_qualia() -> Q.QualiaFile:
 
 # ==================================================================== codec
 class TestQualiaCodec(unittest.TestCase):
-    def test_full_sauce_roundtrip_is_byte_exact(self):
-        blob = FULL_SAUCE.read_bytes()
-        q = Q.QualiaFile.from_bytes(blob)
-        self.assertEqual(q.to_bytes(), blob)
-        self.assertEqual((len(q.ternary), len(q.biases), len(q.gates)), (2220, 26, 0))
-        self.assertEqual(q.meta, blob[-271:].decode())
-        self.assertEqual(sum(1 for t in q.ternary if t.op == Q.TernaryOp.FLIP), 747)
-        self.assertEqual(sum(1 for t in q.ternary if t.op == Q.TernaryOp.ZERO), 1473)
-        self.assertEqual({b.flags for b in q.biases[:2]}, {0})
-        self.assertTrue(all(b.think_only for b in q.biases[2:]))
-
-    def test_calibrated_roundtrip_is_byte_exact(self):
-        blob = CALIBRATED.read_bytes()
-        q = Q.QualiaFile.from_bytes(blob)
-        self.assertEqual(q.to_bytes(), blob)
-        self.assertEqual((len(q.ternary), len(q.biases)), (2220, 30))
-        meta = json.loads(q.meta)
-        self.assertEqual(meta["name"], "calibrated-v1")
-        self.assertEqual(len(meta["res_norm_ref"]), Q.N_EXEC)
+    def test_gigainkling_v2_roundtrip_is_byte_exact(self):
+        for name in ("gigainkling_v2.q2", "gigainkling_v2_swarm.q2"):
+            blob = (MODULES / name).read_bytes()
+            q = Q.QualiaFile.from_bytes(blob)
+            self.assertEqual(q.to_bytes(), blob)
+            q.validate(strict=True)
+            self.assertEqual(len(q.ternary), 0)
+            self.assertGreaterEqual(len(q.gates), 4)
+            self.assertGreaterEqual(len(q.biases), 17)
+            self.assertEqual(len(q.lowranks), 4)
 
     def test_all_nine_sections_roundtrip(self):
         q = _tiny_qualia()
@@ -864,58 +854,6 @@ class TestWeightspaceMath(unittest.TestCase):
         if not (ART / "ws_directions.npz").exists():
             with self.assertRaises(FileNotFoundError):
                 art.directions()      # *.npz is gitignored: absent in a clean worktree
-
-
-class TestChampionManifest(unittest.TestCase):
-    def test_manifest_matches_files(self):
-        import hashlib
-        manifest = json.loads((CHAMPIONS / "MANIFEST.json").read_text())
-        self.assertEqual(len(manifest["cartridges"]), 2)
-        for entry in manifest["cartridges"]:
-            blob = (CHAMPIONS / entry["file"]).read_bytes()
-            self.assertEqual(hashlib.sha256(blob).hexdigest(), entry["sha256"])
-            self.assertEqual(len(blob), entry["bytes"])
-            q = Q.QualiaFile.from_bytes(blob)
-            self.assertEqual(q.counts()["ternary"], entry["sections"]["ternary"])
-            self.assertEqual(q.counts()["bias"], entry["sections"]["bias"])
-            self.assertEqual(q.counts()["meta_bytes"], entry["sections"]["meta_bytes"])
-            q.validate(strict=True)
-
-
-@unittest.skipUnless(HAVE_ARCHIVE_TENSORS, "needs the full research archive (MI_ARTIFACTS)")
-class TestChampionRecipes(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.art = W.Artifacts(ARCHIVE)
-
-    def test_full_sauce_is_byte_reproducible(self):
-        rebuilt = W.full_sauce(self.art)
-        self.assertEqual(rebuilt.to_bytes(), FULL_SAUCE.read_bytes())
-        self.assertEqual(len(rebuilt.ternary), 2220)
-        self.assertEqual(len(rebuilt.biases), 26)
-        self.assertEqual(json.loads(rebuilt.meta)["recipe"]["refusal_flip"], 497)
-
-    def test_calibrated_without_rare_matches_records(self):
-        champ = Q.QualiaFile.load(CALIBRATED)
-        rebuilt = W.calibrated(self.art, rare=False)
-        self.assertEqual(rebuilt.ternary, champ.ternary)
-        self.assertEqual(len(rebuilt.biases), len(champ.biases))
-        for mine, theirs in zip(rebuilt.biases, champ.biases):
-            self.assertEqual((mine.layer, mine.pass_mask, mine.target, mine.flags),
-                             (theirs.layer, theirs.pass_mask, theirs.target, theirs.flags))
-            self.assertAlmostEqual(mine.scale, theirs.scale, places=5)
-        # the shipped cartridge is RARE-projected; cos < 1 without routers is expected
-        c = W.cos(rebuilt.biases[6].data, champ.biases[6].data)
-        self.assertGreater(c, 0.9)
-        self.assertLess(c, 1.0)
-
-    def test_rare_stats_match_report(self):
-        pv = self.art.personality()
-        q = Q.QualiaFile.load(CALIBRATED)
-        # champion outgoing[38] (bias 4) vs the unprojected unit vector: documented cos 0.952
-        self.assertEqual((q.biases[4].pass_mask, q.biases[4].scale), (0x04, 3.99822998046875))
-        self.assertAlmostEqual(W.cos(pv["u_outgoing"][38], q.biases[4].data), 0.952, delta=0.005)
-        self.assertAlmostEqual(W.cos(pv["u_outgoing"][14], q.biases[0].data), 0.972, delta=0.005)
 
 
 # ==================================================================== graders

@@ -9,7 +9,7 @@ generation, no PyTorch, one model load per run. It is the acceptance floor every
   # dump the base distributions once, then compare a cartridge against them
   python3 -m tools.mi.kls run --corpora code general --out ref/mi/kls/base.json
   python3 -m tools.mi.kls run --corpora code general \\
-      --qualia ref/champions/inkling-calibrated.qualia --out ref/mi/kls/calibrated.json
+      --qualia ref/mi/modules/gigainkling_v2.q2 --out target/mi/kls/gigainkling_v2.json
   python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
 
 Directions: `base_ours` is `KL(base || arm)` (the number `codeKL` is defined as), `ours_base` is

@@ -74,7 +74,7 @@ PY
 
 # 4. evaluate a cartridge against a baseline, then compare paired
 python3 -m tools.mi.eval_harness run --backend local \
-    --qualia ref/champions/inkling-calibrated.qualia --out target/mi/cal.json \
+    --qualia ref/mi/modules/gigainkling_v2.q2 --out target/mi/giga.json \
     --prompts psych capability sycophancy
 python3 -m tools.mi.eval_harness compare target/mi/base.json target/mi/cal.json
 ```
@@ -250,8 +250,8 @@ present) is kept and `runs.json` is rewritten after every arm, so a killed run (
 `--qualia PATH` is applied at load; the file is never rewritten. Validate before shipping:
 
 ```sh
-python3 -m tools.mi.qualia_io validate ref/champions/inkling-calibrated.qualia --strict
-python3 -m tools.mi.qualia_io inspect  ref/champions/inkling-full-sauce.qualia --gguf /models/Inkling-2-Mini-AD-IQ4_XS.gguf
+python3 -m tools.mi.qualia_io validate ref/mi/modules/gigainkling_v2.q2 --strict
+python3 -m tools.mi.qualia_io inspect  ref/mi/modules/gigainkling_v2.q2 --gguf /models/Inkling-2-Mini-AD-IQ4_XS.gguf
 python3 -m tools.mi.qualia_io diff     a.q2 b.q2
 python3 -m tools.mi.qualia_io compose  out.q2 voice.q2 gate.q2 --name stack
 ```
@@ -310,7 +310,7 @@ floors, 12 of the 16 templated code prompts are dropped silently.
 ```sh
 python3 -m tools.mi.kls run --corpora code general --out ref/mi/kls/base.json
 python3 -m tools.mi.kls run --corpora code general \
-    --qualia ref/champions/inkling-calibrated.qualia --out ref/mi/kls/calibrated.json
+    --qualia ref/mi/modules/gigainkling_v2.q2 --out target/mi/kls/gigainkling_v2.json
 python3 -m tools.mi.kls compare ref/mi/kls/base.json ref/mi/kls/calibrated.json
 ```
 
