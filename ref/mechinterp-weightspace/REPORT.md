@@ -262,7 +262,7 @@ Full results in `ref/mechinterp-weightspace/exp8_writing_style.json`, `ref/mechi
 
 ---
 
-## 7. Ready-to-Deploy `erisinky` Static Weight-Space Recipes (Zero Runtime Hooks!)
+## 7. Ready-to-Deploy `iskinky` Static Weight-Space Recipes (Zero Runtime Hooks!)
 
 | Goal | Static Weight-Space Recipe | Exact Targets / Artifacts | `codeKL` | Coding Pass@1 |
 |---|---|---|---:|---:|
@@ -280,7 +280,7 @@ Full results in `ref/mechinterp-weightspace/exp8_writing_style.json`, `ref/mechi
 |---|---|
 | `ref/mechinterp-weightspace/exp1_anatomy.json` | Complete 576-head OV/QK spectral atlas, NoPE dynamic-`sconv` vs SWA params, 48-gate `MessageGate` SVD, and 1,152-head Induction/Refusal/Consciousness/Coding scan |
 | `ref/mechinterp-weightspace/exp2_consciousness.json` & `ref/mechinterp-weightspace/ws_directions.npz` | Kim et al. (`2607.28607v1`) full sweep, geometry matrix, IDAQ/Self/God/Supernatural scores, unit-tested coding Pass@1, and 48-exec direction tensors |
-| `ref/mechinterp-weightspace/exp3_neuron_ablit.json` & `ref/mechinterp-weightspace/surgical_neurons.json` | 3.54M-neuron overlap matrices, layer histograms, Lodestar-style `J` verification, and exact `(layer, expert, neuron)` IDs ready for `erisinky` |
+| `ref/mechinterp-weightspace/exp3_neuron_ablit.json` & `ref/mechinterp-weightspace/surgical_neurons.json` | 3.54M-neuron overlap matrices, layer histograms, Lodestar-style `J` verification, and exact `(layer, expert, neuron)` IDs ready for `iskinky` |
 | `ref/mechinterp-weightspace/exp5_personality.json`, `ref/mechinterp-weightspace/personality_vectors.npz`, `ref/mechinterp-weightspace/timid_neurons_2500.json` | Outgoing/Bold vs Scared/Timid & Playful vectors, geometry, coding retention (`11/12`), verbatim transcripts, and `L5/E111` timid neurons |
 | `ref/mechinterp-weightspace/exp6_proprioception.json`, `ref/mechinterp-weightspace/exp6b_causal_proprio.json`, `ref/mechinterp-weightspace/proprioceptor_weights.pt` | Geiping (`2610.17495`) zero-backprop Ridge proprioception (Routing, Entropy, Loop Depth), live verbal `93.3%` test (`codeKL=0`), and Counterfactual Criterion #3 proof |
 | `ref/mechinterp-weightspace/exp7_fast_finish.json` | 6 alternate anti-slop samplers (`Loop-CD` winner!) + batched multi-turn hard coding-agent loop & telemetry |

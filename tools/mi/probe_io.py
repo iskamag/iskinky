@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Activation / route / weight-space I/O for MI on both backends.
 
-Local `erisinky` (RX 6800) and cloud PyTorch/JAX runs write the same logical objects:
+Local `iskinky` (RX 6800) and cloud PyTorch/JAX runs write the same logical objects:
 
   * `inkling probe`  -> DIR/<tap>.npy ([n_tokens, n_execs, dim]) + DIR/meta.json
   * `inkling routes --ref F`      -> text (`P tok` / `G tok e0,...;...`, 48 execs per row)

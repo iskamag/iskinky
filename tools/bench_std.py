@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standardized, fixed-prompt, fixed-config benchmark suite for erisinky (ROCm).
+"""Standardized, fixed-prompt, fixed-config benchmark suite for iskinky (ROCm).
 
 Eliminates TPS drift across runs by pinning:
 - Model: Inkling-2-Mini-AD-IQ4_XS.gguf (+ dspark-Inkling-2-Mini-Q8_0.gguf)

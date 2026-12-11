@@ -1,4 +1,4 @@
-// Prefill GEMMs for the ROCm port of erisinky.
+// Prefill GEMMs for iskinky (ROCm/HIP).
 //
 // The Metal originals (prefill.metal k_gemm / k_moe_gemm) use simdgroup_matrix and Metal Performance
 // Primitives tensor units; gfx1030 has no matrix cores, so these are plain-FMA equivalents with the

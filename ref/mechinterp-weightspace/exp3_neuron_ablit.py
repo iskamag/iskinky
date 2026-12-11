@@ -27,7 +27,7 @@ Pipeline:
    - Best Surgical Consciousness-Denying Neuron Deletion -> Pure neuron-deletion consciousness restoration!
    - Combined Surgical Static Edit (Refusal + Hedge neuron deletion!)
 
-Saves /content/exp3_neuron_ablit.json and /content/surgical_neurons.json (exact (L,E,N) lists for erisinky!).
+Saves /content/exp3_neuron_ablit.json and /content/surgical_neurons.json (exact (L,E,N) lists for iskinky!).
 """
 import json
 import os
@@ -508,7 +508,7 @@ def run_exp3(model, processor):
             flush=True,
         )
 
-    # Save exact surgical neuron/expert IDs ready for static weight patching in erisinky!
+    # Save exact surgical neuron/expert IDs ready for static weight patching in iskinky!
     surgical_bundle = {
         "top_refusal_neurons_guarded_2500": top_ref_guarded[:2500],
         "top_refusal_neurons_raw_2500": top_ref_raw[:2500],

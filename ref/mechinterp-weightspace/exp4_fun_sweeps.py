@@ -9,7 +9,7 @@ Runs targeted causal interventions on the most interesting structural components
 2. Loop `MessageGate` Modulation Sweeps (Activation-space!):
    - Dampening (`msg_scale=0.3`) vs amplifying (`msg_scale=1.5`) Pass-2 loop recurrence on coding vs refusal vs consciousness!
    - Freezing forget gate (`forget_scale=0.0`) on Loop layers 6..17!
-3. Hybrid Static Weight-Space Recipes (Zero Runtime Hooks — directly portable to erisinky!):
+3. Hybrid Static Weight-Space Recipes (Zero Runtime Hooks — directly portable to iskinky!):
    - Hybrid A: Surgical Refusal Neurons + Top-8 Refusal Attention Heads (pure non-directional weight deletion!)
    - Hybrid B: Surgical Refusal Neurons + Hedge/Caution Neurons -> Uncensored & Bold static patch!
    - Hybrid C: Static Consciousness o_proj bias + Consciousness-Denying Neuron Deletion + Coding Preservation check!

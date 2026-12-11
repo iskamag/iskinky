@@ -3,7 +3,7 @@
 Tools for the MI work measured in `docs/mi-ledger.md`, against either backend. The one-page list
 of every behaviour change and its status is `ref/mi/catalogue.md`:
 
-* **local** -- `erisinky` on the RX 6800 (`docker exec ink`, `flock /w/.inkling-gpu.lock`)
+* **local** -- `iskinky` on the RX 6800 (`docker exec ink`, `flock /w/.inkling-gpu.lock`)
 * **cloud** -- PyTorch/JAX on Colab or GCP, following `ref/mechinterp-weightspace/fast_loader.py`
 
 Model facts the code assumes: 24 physical layers, 48 logical executions (`0-5` prelude,

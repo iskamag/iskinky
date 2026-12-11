@@ -1,13 +1,13 @@
-# Speculative Decoding Survey & DSpark Blueprint for Inkling-2-Mini on RX 6800 (`erisinky`)
+# Speculative Decoding Survey & DSpark Blueprint for Inkling-2-Mini on RX 6800 (`iskinky`)
 
 Target hardware & baseline:
 - **GPU:** AMD RX 6800 (`gfx1030`, 30 WGP / 60 CU, 512 GB/s GDDR6, 16,368 MiB VRAM).
 - **Target model:** `Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf` — `inkling2_loop`, 26.4B total / ~3.4B active MoE (128 experts, `top_k = 8`, no shared expert), 24 physical layers (`0–5` prelude + `6–17` × 3 passes + `18–23` tail = 48 logical layer visits, 40 SWA-1024 + 8 full-attention slots, NoPE + 16-dim relative bias + 4-tap short-convs), `E = 2304`, `vocab_padded = 201024`, `vocab_unpadded = 200058`, `softcap = 30.0`.
 - **VRAM budget:** 14,377 MiB (14.04 GiB) weights + 512 MiB `INK_VRAM_RESERVE` + ~320 MiB 65K `--kv4` target KV (272 MiB 8 full KV4 + 40 MiB 40 SWA KV8 + slack) + ~150 MiB arena/scratch ≈ **15,359 MiB used → ~1,009 MiB free VRAM**.
-- **Measured `erisinky` baseline (commit `6b66b09`, `B=1` pipelined, `--kv4`, 65K ctx):**
+- **Measured `iskinky` baseline (commit `6b66b09`, `B=1` pipelined, `--kv4`, 65K ctx):**
   - `--loop-cd 0.35` (default): **62.6 tok/s** (`16.22 ms/step`)
   - `--loop-cd 0`: **70.9 tok/s** (`14.33 ms/step`)
-- **Measured `erisinky` verify cost (commit `21605c1`, `verify_batch_on`, `--loop-cd 0.35`):**
+- **Measured `iskinky` verify cost (commit `21605c1`, `verify_batch_on`, `--loop-cd 0.35`):**
   - `T = 2`: **30.71 ms**, `T = 3`: **35.46 ms**, `T = 4`: **40.99 ms** (`~4.8–5.5 ms` marginal per extra verify token; currently capped at `MVB_NT = SPEC_MAX_T = 4`, and `k_moe_down_b` is NOT expert-grouped yet!).
 
 ---
@@ -40,7 +40,7 @@ Target hardware & baseline:
 - **The MoE Speculative Decoding Dilemma:** Verifying `T` tokens in parallel activates the **union** of `top_k = 8` experts per token across 128 experts — growing from 8 experts at `T=1` to ~26 at `T=4` and ~43 at `T=8`. On bandwidth-bound single-GPU RX 6800, this inflates `T_verify(T)` rapidly (`~16.2 ms → 41.0 ms at T=4 → ~58.5 ms at T=8` unless `k_moe_down_b` is expert-grouped).
 - Key 2025–2026 papers:
   - **MoE-Spec** (Feb 2026): Enforces a verification-time expert capacity budget (lossy unless paired with exact fallback — NOT suitable for lossless verify, though informative).
-  - **Cascade** (Jun 2025): Utility-driven adaptive draft length `K` — dynamically shrinks or disables `K` when `tau / (T_draft + T_verify(K+1))` falls below `1 / T_decode(1)`. **Directly applicable to `erisinky`!**
+  - **Cascade** (Jun 2025): Utility-driven adaptive draft length `K` — dynamically shrinks or disables `K` when `tau / (T_draft + T_verify(K+1))` falls below `1 / T_decode(1)`. **Directly applicable to `iskinky`!**
   - **DraftExpert** (Jul 2026) & **S2-MoE** (Aug 2026): Self-distilled resident draft expert / top-1 pruning for offloaded edge MoEs. Unnecessary here because all 14.04 GiB weights are already VRAM-resident and DSpark already exists.
   - **SP-MoE** (late 2025): Prefetching experts from host RAM (not needed for fully resident IQ4_XS).
 
@@ -48,11 +48,11 @@ Target hardware & baseline:
 - **SuffixDecoding** ([arXiv:2411.04975](https://arxiv.org/abs/2411.04975), NeurIPS Spotlight): Dynamic CPU suffix tree over prompt + cross-turn history/tool outputs with acceptance-probability-calibrated draft length (up to 5.3× on agentic SWE-bench/code editing).
 - **SAM-Decoding** ([arXiv:2411.10666](https://arxiv.org/abs/2411.10666)): `O(1)` amortized longest-suffix match via Suffix Automaton (dynamic prompt SAM + optional static corpus SAM).
 - **Prompt Lookup / REST** ([arXiv:2304.04487](https://arxiv.org/abs/2304.04487), [arXiv:2311.08252](https://arxiv.org/abs/2311.08252)) & `llama.cpp`'s `ngram-mod` / `ngram-map-k4v` (`llamacpp/common/speculative.cpp`).
-- **Role in `erisinky`:** We already ship basic `--spec-lookup` (+32.6% on code-echo). Upgrading `--spec-lookup` to a **CPU Suffix Automaton / Suffix Tree** (with cross-turn history) and chaining it **in front of DSpark** (just like `llama.cpp`'s proposer chain: hit → 0 ms draft; miss → fall through to DSpark) gives the best of both worlds for agentic/coding workloads at **0 MiB VRAM**.
+- **Role in `iskinky`:** We already ship basic `--spec-lookup` (+32.6% on code-echo). Upgrading `--spec-lookup` to a **CPU Suffix Automaton / Suffix Tree** (with cross-turn history) and chaining it **in front of DSpark** (just like `llama.cpp`'s proposer chain: hit → 0 ms draft; miss → fall through to DSpark) gives the best of both worlds for agentic/coding workloads at **0 MiB VRAM**.
 
 ---
 
-## 3. Exact `DSpark` Implementation Blueprint for `erisinky`
+## 3. Exact `DSpark` Implementation Blueprint for `iskinky`
 
 Verified 100% against `/home/iskam/AI/dspark-Inkling-2-Mini-Q8_0.gguf` (`--verify OK`), `llamacpp/src/models/{dflash.cpp,dspark.cpp,inkling2-loop.cpp}`, `llamacpp/src/llama-kv-cache.cpp`, and `llamacpp/common/speculative.cpp`.
 
@@ -87,7 +87,7 @@ Verified 100% against `/home/iskam/AI/dspark-Inkling-2-Mini-Q8_0.gguf` (`--verif
 ### 3.2 Exact Target Feature Tap Points (`dflash.target_layers = [5, 23, 41, 48]`)
 From `llamacpp/src/models/inkling2-loop.cpp:85–122` and `inkling2.cpp:440–445`, target features are indexed by **logical layer visit** (execution order, NOT KV slot id!):
 
-| Tap idx | Target visit | Exact tensor in `erisinky` (`engine.rs`) |
+| Tap idx | Target visit | Exact tensor in `iskinky` (`engine.rs`) |
 |---|---|---|
 | `t = 0` | `visit = 5` | Running partial residual `cur` **entering** prelude physical layer `5` (= output of layer `4`, BEFORE layer `5`'s `attn_res` `mix()`!). |
 | `t = 1` | `visit = 23` | Running partial residual `cur` **entering** loop pass `1`, physical layer `11` (`6 + 12 + (11 - 6) = 23`, = output of pass-1 layer `10`, BEFORE layer `11`'s `mix()`!). |
@@ -161,14 +161,14 @@ Given anchor token `id_last` (the last token emitted by the target, to be fed at
   - Markov RNN (`K` steps): `K × 105.2 MiB` BF16 → **~1.1 ms (`K=4`) / ~1.9 ms (`K=7`)**; or with **on-load Q8_0 re-quant of `markov_w2`** (`K × 59.4 MiB`): **~0.65 ms (`K=4`) / ~1.1 ms (`K=7`)**.
   - **Total `T_draft`:** **~3.4–4.0 ms (`K=4`)** to **~4.2–4.8 ms (`K=7`)** (Q8_0 `w2`).
 - **Target `verify_batch` latency (`T = K+1` tokens) — THE KEY LEVER:**
-  - **Current `erisinky` (`verify_batch_on`, `k_moe_down_b` ungrouped, `MVB_NT=4` extrapolated to 8):**
+  - **Current `iskinky` (`verify_batch_on`, `k_moe_down_b` ungrouped, `MVB_NT=4` extrapolated to 8):**
     `T=4: 41.0 ms`, `T=5: ~46.0 ms`, `T=6: ~50.5 ms`, `T=8: ~58.5 ms`.
   - **With expert-grouped `k_moe_down_b` + `MVB_NT=8` (projected):**
     Grouping `k_moe_down_b` by expert (matching `k_moe_gu_b` via `k_moe_tiles_dec_b`) eliminates redundant IQ4_NL expert loads (`32→~24` at `T=4`, `64→~43` at `T=8`, saving ~1.5 GiB = ~3–4 ms at `T=8`) and removing `B=1` batched overhead (~4–5 ms) brings projected `T_verify`: **`T=5: ~34–38 ms`, `T=6: ~38–42 ms`, `T=8: ~44–49 ms`**.
 
 ### Ranked Candidate Comparison Table (RX 6800 16 GiB, alongside 14.04 GiB IQ4_XS + 65K `--kv4`)
 
-| Rank | Candidate | Extra VRAM (Weights + 65K KV) | Draft Cost (ms / block) | Realistic Mean `tau` (Chat / Code / Agent) | Net tok/s — Current Verify (`--loop-cd 0.35` base: 62.6) | Net tok/s — Grouped-Down Verify (`T<=8`, base: 62.6 / 70.9) | Complexity in `erisinky` |
+| Rank | Candidate | Extra VRAM (Weights + 65K KV) | Draft Cost (ms / block) | Realistic Mean `tau` (Chat / Code / Agent) | Net tok/s — Current Verify (`--loop-cd 0.35` base: 62.6) | Net tok/s — Grouped-Down Verify (`T<=8`, base: 62.6 / 70.9) | Complexity in `iskinky` |
 |---|---|---|---|---|---|---|---|
 | **#1** | **Native `DSpark` (3L + RNN Markov)** (`dspark-Inkling-2-Mini-Q8_0.gguf`, `markov_w1` host / `w2` Q8_0 opt) | **~460–605 MiB** *(fits cleanly in 1,009 MiB free!)* | **3.5–4.8 ms** (for all `K=4..7` tokens) | **3.6–4.0** (chat/math) / **4.5–5.2** (code) / **5.5–6.4** (JSON/agent) | **66–91 tok/s** (`1.06–1.45×`; use `K=4..5` on chat, `K=7` on code) | **85–135+ tok/s** (**`1.36–2.15×`** vs 62.6; **`1.3–2.0×`** vs 70.9!) | **Medium** (~700–900 LOC Rust + 3–4 small HIP kernels; reuses `verify_batch_on` + `k_spec_cs_restore` + target `token_embd`/`output.weight`) |
 | **#2** | **Verify-path Optimization (`MVB_NT=8` + expert-grouped `k_moe_down_b`) + Adaptive `K` (Cascade)** | **+5 MiB** (`spec_hist` `4→8`) | 0 ms | Multiplier for #1 & #3 | Prerequisite | **Cuts `T_verify(5..8)` by ~20–25%** — essential to unlock >1.5× with DSpark on MoE! | **Low–Medium** (~250 LOC in `hip_dec.hip`, `hip_spec.hip`, `engine.rs`) |
@@ -178,7 +178,7 @@ Given anchor token `id_last` (the last token emitted by the target, to be fed at
 
 ---
 
-## 5. Concrete Recommended Execution Plan for `erisinky`
+## 5. Concrete Recommended Execution Plan for `iskinky`
 
 1. **Step 1 — Upgrade Verify Engine for `T <= 8` MoE Efficiency (prerequisite for high speedup):**
    - Raise `MVB_NT` & `SPEC_MAX_T` from `4` → `8` (`hip_dec.hip`, `hip_spec.hip`, `specdec.rs`).

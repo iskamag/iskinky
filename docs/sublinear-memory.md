@@ -56,7 +56,7 @@ weights $w_m > 0$:
 
 $$O_h(q; \mu_h) = \frac{\sum_{m=1}^{M_h} \exp\bigl(q^\top k_m + \ln w_m - s_h(q)\bigr)\, v_m}{1 + \sum_{m=1}^{M_h} \exp\bigl(q^\top k_m + \ln w_m - s_h(q)\bigr)}$$
 
-Every memory regime in `erisinky` is a special case of this single operator, parameterized by the
+Every memory regime in `iskinky` is a special case of this single operator, parameterized by the
 key-space merge tolerance $\varepsilon$:
 
 | Regime | Merge rule | Memory $M_h(T)$ | Role |
@@ -155,7 +155,7 @@ corner case: **~43% of sharp attention mass (up to ~69% at p90) lands on rare at
 
 ## 4. Storage, Indexing, and Engine Integration
 
-An adaptive `e-means` coreset composes directly with `erisinky`'s existing primitives:
+An adaptive `e-means` coreset composes directly with `iskinky`'s existing primitives:
 
 1. **Per-head heterogeneous sizing:** Each of the 64 `(slot, kv_head)` streams maintains its own
    atom count $M_h(T)$ according to its intrinsic entropy (stereotyped heads stay at a few hundred

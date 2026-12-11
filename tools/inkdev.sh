@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified build, test, harness, gate, A/B benchmark, and GPU debug helper for erisinky (ROCm).
+# Unified build, test, harness, gate, A/B benchmark, and GPU debug helper for iskinky (ROCm).
 # Works from the host (auto-runs inside the `ink` container) OR from inside the container.
 # Always serializes GPU jobs on `/w/.inkling-gpu.lock` and uses worktree-local `CARGO_TARGET_DIR`.
 

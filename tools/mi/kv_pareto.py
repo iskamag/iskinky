@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Global target-KLD Pareto autoconfigurator for Inkling-2-Mini (`erisinky`).
+"""Global target-KLD Pareto autoconfigurator for Inkling-2-Mini (`iskinky`).
 
 Searches across all production KV/prefill/speculation/offload flags using exact engine byte
 formulas (`src/paged.rs`, `src/kv4.rs`, `src/engine/mod.rs`) and empirical KLD measurements from

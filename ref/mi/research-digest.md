@@ -238,7 +238,7 @@ The experiment file format also allows `"times": 0` to switch a neuron off (`REA
 
 **What is not in the checkout.** Every script HANDOFF cites under `research/inkling_surgical/` and `research/abliteration_xray/` (`find_refusal_neurons.py`, `surgical_abliterate.py`, `scale_eval_inkling.py`, the JSON outputs, `recipes.json`) is absent from `/tmp/lodestar`; `docs/` holds only `media/`. The Inkling numbers cannot be re-derived from this checkout.
 
-**What would transfer to Inkling in erisinky.**
+**What would transfer to Inkling in iskinky.**
 
 * The pass-3 leverage finding (same neurons 2.5x stronger per unit NLL on pass 3 than pass 2) is directly expressible: QUALIA02 records carry a pass mask (`0x02`/`0x04`), so a recipe can hit exec 33/34/35/41 only. It contradicts nothing in the archive but was not tested there (the archive tested pass-2-exclusive vs cross-pass *sets*, not the same neurons on different passes).
 * The additive-push mechanism maps to an edit the archive did not try: a constant bias on one neuron. The engine's ternary record only scales the row (`patch_quant_row`, ledger:209-210); a per-neuron constant would need `PB`/`GAIN`-style support or a rank-1 `LOWRANK` on the FFN input, which targets the residual, not the unit. `BIAS_FLAG_*` records are residual biases. So the mechanism itself is **not** expressible today without an engine change.
@@ -249,7 +249,7 @@ The experiment file format also allows `"times": 0` to switch a neuron off (`REA
 **What would not transfer.**
 
 * Dose units assume a dense MLP where every neuron fires every token. In a 128-expert top-8 MoE a neuron is active only when its expert is routed (`K*8/128` active units per token, ledger:31), so a fixed additive dose lands on 6 % of tokens and the median-residual-norm calibration does not hold.
-* Lodestar's `research/` scripts rely on `transformers.models.inkling2_loop` and a Metal streaming engine (`HANDOFF.md:82-85`); the erisinky path is the Rust engine plus QUALIA02.
+* Lodestar's `research/` scripts rely on `transformers.models.inkling2_loop` and a Metal streaming engine (`HANDOFF.md:82-85`); the iskinky path is the Rust engine plus QUALIA02.
 * Baked orthogonalisation and the LoRA compiler target `mlp.down_proj` of a dense layer; the engine never rewrites expert weights (cartridges are applied at load and are non-destructive, `MANIFEST.json:3`).
 * Sign-flipping (`up_proj * -1`) has no Lodestar equivalent; Lodestar only adds or multiplies.
 

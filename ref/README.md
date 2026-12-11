@@ -1,6 +1,6 @@
 # Reference outputs used for parity checks
 
-Both engines read `LMStudio-Inkling-2-Mini-Q4_K_M.gguf` (the file erisinky targets: arch `inkling2_loop`,
+Both engines read `LMStudio-Inkling-2-Mini-Q4_K_M.gguf` (the file iskinky targets: arch `inkling2_loop`,
 gu=Q4_K, dn=Q8_0, output=Q6_K).
 
 ## 24-token greedy parity (chat template applied, reasoning effort none)
