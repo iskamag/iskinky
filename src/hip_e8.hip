@@ -983,28 +983,32 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         }
         threadgroup_barrier(0);
         if (sg < 4u) {
+            const uint dst0 = (sg * 2u) * 32u + lane;
+            const uint src1 = (sg * 2u + 1u) * 32u + lane;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                float va = pass_v[h][(sg * 2u) * 32u + lane];
-                uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
-                float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
-                uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                float va = pass_v[h][dst0];
+                uint  ia = pass_i[h][dst0];
+                float vb = pass_v[h][src1];
+                uint  ib = pass_i[h][src1];
                 e8_warp_top32_merge(va, ia, vb, ib, lane, false);
-                pass_v[h][sg * 32u + lane] = va;
-                pass_i[h][sg * 32u + lane] = ia;
+                pass_v[h][dst0] = va;
+                pass_i[h][dst0] = ia;
             }
         }
         threadgroup_barrier(0);
         if (sg < 2u) {
+            const uint dst0 = (sg * 4u) * 32u + lane;
+            const uint src1 = (sg * 4u + 2u) * 32u + lane;
             #pragma unroll
             for (int h = 0; h < 3; h++) {
-                float va = pass_v[h][(sg * 2u) * 32u + lane];
-                uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
-                float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
-                uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                float va = pass_v[h][dst0];
+                uint  ia = pass_i[h][dst0];
+                float vb = pass_v[h][src1];
+                uint  ib = pass_i[h][src1];
                 e8_warp_top32_merge(va, ia, vb, ib, lane, false);
-                pass_v[h][sg * 32u + lane] = va;
-                pass_i[h][sg * 32u + lane] = ia;
+                pass_v[h][dst0] = va;
+                pass_i[h][dst0] = ia;
             }
         }
         threadgroup_barrier(0);
@@ -1012,8 +1016,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             const int h = (int) sg;
             float va = pass_v[h][lane];
             uint  ia = pass_i[h][lane];
-            float vb = pass_v[h][32u + lane];
-            uint  ib = pass_i[h][32u + lane];
+            float vb = pass_v[h][4u * 32u + lane];
+            uint  ib = pass_i[h][4u * 32u + lane];
             e8_warp_top32_merge(va, ia, vb, ib, lane, false);
             top_v[h][lane] = va;
             top_i[h][lane] = ia;
@@ -1166,31 +1170,35 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 pass_i[h][tid] = c;
             }
             threadgroup_barrier(0);
-            // Level 1: 4 warps merge 8 -> 4 sorted 32-element runs.
+            // Level 1: 4 warps merge 8 -> 4 sorted 32-element runs into disjoint even slots {0, 2, 4, 6}.
             if (sg < 4u) {
+                const uint dst0 = (sg * 2u) * 32u + lane;
+                const uint src1 = (sg * 2u + 1u) * 32u + lane;
                 #pragma unroll
                 for (int h = 0; h < 3; h++) {
-                    float va = pass_v[h][(sg * 2u) * 32u + lane];
-                    uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
-                    float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
-                    uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                    float va = pass_v[h][dst0];
+                    uint  ia = pass_i[h][dst0];
+                    float vb = pass_v[h][src1];
+                    uint  ib = pass_i[h][src1];
                     e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
-                    pass_v[h][sg * 32u + lane] = va;
-                    pass_i[h][sg * 32u + lane] = ia;
+                    pass_v[h][dst0] = va;
+                    pass_i[h][dst0] = ia;
                 }
             }
             threadgroup_barrier(0);
-            // Level 2: 2 warps merge 4 -> 2 sorted 32-element runs.
+            // Level 2: 2 warps merge 4 -> 2 sorted 32-element runs into disjoint slots {0, 4}.
             if (sg < 2u) {
+                const uint dst0 = (sg * 4u) * 32u + lane;
+                const uint src1 = (sg * 4u + 2u) * 32u + lane;
                 #pragma unroll
                 for (int h = 0; h < 3; h++) {
-                    float va = pass_v[h][(sg * 2u) * 32u + lane];
-                    uint  ia = pass_i[h][(sg * 2u) * 32u + lane];
-                    float vb = pass_v[h][(sg * 2u + 1u) * 32u + lane];
-                    uint  ib = pass_i[h][(sg * 2u + 1u) * 32u + lane];
+                    float va = pass_v[h][dst0];
+                    uint  ia = pass_i[h][dst0];
+                    float vb = pass_v[h][src1];
+                    uint  ib = pass_i[h][src1];
                     e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
-                    pass_v[h][sg * 32u + lane] = va;
-                    pass_i[h][sg * 32u + lane] = ia;
+                    pass_v[h][dst0] = va;
+                    pass_i[h][dst0] = ia;
                 }
             }
             threadgroup_barrier(0);
@@ -1199,8 +1207,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
                 const int h = (int) sg;
                 float va = pass_v[h][lane];
                 uint  ia = pass_i[h][lane];
-                float vb = pass_v[h][32u + lane];
-                uint  ib = pass_i[h][32u + lane];
+                float vb = pass_v[h][4u * 32u + lane];
+                uint  ib = pass_i[h][4u * 32u + lane];
                 e8_warp_top32_merge(va, ia, vb, ib, lane, dedup_heap);
                 float ta = (lane < k_head) ? top_v[h][lane] : -INFINITY;
                 uint  ti = (lane < k_head) ? top_i[h][lane] : 0xFFFFFFFFu;
