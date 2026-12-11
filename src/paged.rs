@@ -12,7 +12,7 @@
 //! in `pg_row` in step.
 
 use crate::engine::{EXT, HD, NKV};
-use crate::metal::{Buf, Gpu};
+use crate::hip::{Buf, Gpu};
 
 pub const KV_BLK: usize = 32;
 /// 32 visible pages + one slack page for a window that does not start on a page boundary (default W=1024)

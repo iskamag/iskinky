@@ -286,7 +286,7 @@ Two instrument facts, both needed to read the above:
   cliche/crisp pairs (`7.1` vs `0.0` per 100 words) and reads `0.0` on the model's own register,
   which paraphrases it ("a new era", "vote of confidence", "compass and spark") and uses none of
   the archive's cliche content words. `ref/mi/corpus/aislop_pairs.json` plus
-  `tests/test_mi_slopmeter.py` pin that; use the `u_aislop` projection instead.
+  `tools/mi/tests/test_mi_slopmeter.py` pin that; use the `u_aislop` projection instead.
 * **`codeKL` is still not implemented here.** The engine number remains `kld`; `codebench` above
   is the 12-problem battery, which is a capability score, not a distributional distance.
 

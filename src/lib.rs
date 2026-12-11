@@ -12,7 +12,6 @@ pub mod kvcache_disk;
 pub mod kvrec;
 pub mod logit_dump;
 pub mod kvsnap;
-pub mod metal;
 pub mod npy;
 pub mod paged;
 pub mod pgdisk;

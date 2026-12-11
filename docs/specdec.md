@@ -95,7 +95,7 @@ recomputed normally.
 
 ## Sources
 
-- Engine loop order and snapshots: [engine.rs](../src/engine.rs) (`N_PASS`, `LOOP_START`,
+- Engine loop order and snapshots: [engine.rs](../src/engine/mod.rs) (`N_PASS`, `LOOP_START`,
   `LOOP_END`, `slot_of`, `encode_step`, `encode_prefill`, `--loop-cd`).
 - Decode loop-CD and CS copy: [hip_dec.hip](../src/hip_dec.hip) (`k_loopcd`, `k_loopcd_cs`).
 - Session pipeline: [session.rs](../src/session.rs).

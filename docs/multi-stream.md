@@ -35,8 +35,8 @@ owns the scheduler.
   would reassociate, so down stays per token (its weights are re-read per stream).
 - `k_mix` and `k_ctrl_apply_f16` already carry a token axis (`tstride`); only the `k_ctrl_apply`
   copy needs a batched twin because the same-token `ss`/`ctrlg` slots move into the token's slice.
-- `BatchEngine` cannot be reused on ROCm (asserts `hgemm`, Metal memory model, WMMA kernels). A new
-  paged path is required.
+- The upstream `BatchEngine` is not reused on ROCm (Metal memory model, WMMA kernels); the port's
+  paged path is `BatchDec` / `PagedBatchEngine` (`src/engine/batch.rs`, `src/serve/scheduler.rs`).
 
 ## Data model
 
@@ -103,8 +103,8 @@ Batched decode twins (bit-exact per token), in `src/hip_dec.hip` and `src/hip_pa
 - `k_mix` (decode) and `k_embed` are reused: the mix gets `tstride` and grid `(jobs, streams, 1)`
   (the decode reduction order, not the one-wave prefill `k_mix_b_*`), embed runs once per stream.
 - Argmax stays `k_argmax1`/`k_argmax2` per stream (`part`/`logits`/`amax` per slice).
-- `k_attn_combine_b`, `k_sample_topk`, `k_topk_merge` (batch.metal) are still Metal-only; the
-  scheduler's GPU sampling arrives with 3c.
+- `k_attn_combine_b`, `k_sample_topk`, `k_topk_merge` were the upstream `batch.metal` kernels; the
+  port's equivalents are `k_attn_shared_combine_b` and `k_sample_topk_b` in `src/hip_serve.hip`.
 
 Packed prefill (3c): `k_packed_kvprep_b`, `k_packed_postconv_b`, `k_packed_state_upd`,
 `k_attn_b_packed` -- scalar ports from `batch.metal`, with per-seq positions/CS/paged rows.
@@ -128,7 +128,7 @@ and dev tools). It decodes streams `0..n-1` of a paged engine sized for `n` stre
 per stream (`Session::prefill`). The arena is one single-token `Arena` slice per stream plus the
 step's routing tile list (`Engine::batch_arena`), so every single-token `Arena` offset is reused.
 
-New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` (3c).
+New `src/serve/scheduler.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` (3c).
 - `inkling batch-paged -b N --prompts file -n ...` for synthetic multi-stream benchmarking.
 - `inkling serve-paged --port ...` for HTTP; reuse the server, no persona adapter.
 - `Engine::load_with_opts(path, LoadOpts{max_ctx, kv8, streams})`; existing `load`/`load_with`
@@ -146,7 +146,7 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 - Scheduler determinism and starvation check; memory accounting.
 - Kernel-level: `k_attn_paged_b` vs `k_attn_paged_d` (two tokens, different split counts, written
   rows) in `hip/gemmtest/pagedtest.hip`; `k_mv_b`/`k_moe_*_b` are covered end to end by
-  `tests/paged_batch.rs` (every logit of every layer's consumers).
+  `tests/paged_core/streams_snap_batch.rs` (every logit of every layer's consumers).
 - Existing gates and paged bit-exact tests stay green.
 
 ## Phases
@@ -154,7 +154,7 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 1. **3a** -- merged. Per-sequence state, B=1, no behavior change: `PagedKv.seqs`,
   `SeqSlot.n_pos/cs`, seq-indexed `prepare*`, `Engine::load_with_opts(streams)`,
   `cs_off(seq,slot)`, `Session::with_stream`. No new kernels. Existing bit-exact tests and the
-  B=1 byte accounting are unchanged; `tests/paged_streams.rs` runs two streams on one engine.
+  B=1 byte accounting are unchanged; `tests/paged_core/streams_snap_batch.rs` runs two streams on one engine.
   The activation arena and the logits buffer are still shared, so without 3b a caller serializes
   one stream's prefill or decode step at a time.
 2. **3a'** -- merged. Dropped the dense SWA prefill ring; the SWA table covers the window plus the
@@ -163,7 +163,7 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 3. **3b** -- merged. B<=4 independent sequences: batched decode twins, per-seq prefill
    (sequential), the per-stream metadata in the dispatch argument blocks (streams are at different
    positions and step parities). Bit-exact per token against single-stream steps;
-   `tests/paged_batch.rs` runs four streams and compares every logit of every step. Aggregate
+   `tests/paged_core/streams_snap_batch.rs` runs four streams and compares every logit of every step. Aggregate
    throughput comes from the shared weight reads and the expert union, not from B x.
 4. **3c** -- scheduler/admission, packed prefill, GPU sampling. Acceptance: mixed prefill/decode
   test, packed prefill bit-exact, deterministic scheduler, memory invariants.
@@ -171,7 +171,8 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 
 ## Blockers / risks
 
-- `BatchEngine` hgemm assert and Metal memory model; write the paged path.
+- ~~`BatchEngine` hgemm assert and Metal memory model~~ resolved: the paged path is `BatchDec` /
+  `PagedBatchEngine`.
 - Per-sequence CS plumbing touches every conv kernel; a missed `cs_off` corrupts another stream.
 - Two page-table mechanisms (single-stream device `k_pt_set` vs batch host metadata) must not
   overlap; assert in-flight depth.
@@ -184,17 +185,17 @@ New `src/serve.rs` (`PagedBatchEngine`): `new`, `admit`, `step`, `run`, `stats` 
 - Hidden single-token assumptions: `sel_log` stride, arena row offsets, single logits buffer.
   Build the batch layer on `BArena`/`mix_t`, which already handle `t` tokens.
 - SWA page-direct prefill is the one unproven assumption; verify with
-  `tests/paged_prefill_bitexact.rs` before depending on it.
+  `tests/paged_core/prefill_bitexact.rs` before depending on it.
 
 ## Sources
 
-Internal: [paged.rs](../src/paged.rs), [engine.rs](../src/engine.rs), [session.rs](../src/session.rs),
+Internal: [paged.rs](../src/paged.rs), [engine.rs](../src/engine/mod.rs), [session.rs](../src/session.rs),
 [hip.rs](../src/hip.rs), [hip_paged.hip](../src/hip_paged.hip),
 [hip_attn.hip](../src/hip_attn.hip), [hip_dec.hip](../src/hip_dec.hip),
-[hip_gemm.hip](../src/hip_gemm.hip), [batch.rs](../src/batch.rs),
-[batch.metal](../src/batch.metal), [kv_share.rs](../src/kv_share.rs),
-[kv256k.rs](../src/kv256k.rs), [paged-kv.md](paged-kv.md), [parallelism.md](parallelism.md),
-`ref/routes/{a,b,c}.txt`, `tests/paged_bitexact.rs`, `tests/paged_prefill_bitexact.rs`,
+[hip_gemm.hip](../src/hip_gemm.hip), [engine/batch.rs](../src/engine/batch.rs),
+[shared_kv.rs](../src/shared_kv.rs), [kivi.rs](../src/kivi.rs), [serve/cache.rs](../src/serve/cache.rs),
+[paged-kv.md](paged-kv.md), [parallelism.md](parallelism.md),
+`ref/routes/{a,b,c}.txt`, `tests/paged_core/bitexact.rs`, `tests/paged_core/prefill_bitexact.rs`,
 [hip/gemmtest/pagedtest.hip](../hip/gemmtest/pagedtest.hip).
 
 External: PagedAttention/vLLM <https://arxiv.org/abs/2309.06180>; Orca (continuous batching)

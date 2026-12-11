@@ -263,8 +263,6 @@ __device__ __forceinline__ void mv_epilogue( Seg & S, uint row, float y,  float 
 
 
 
-struct NormJob { uint in_off, out_off, w_off, ss_off; };
-struct NormArgs { uint n, nparts; float eps; uint tstride; NormJob job[4]; };
 
 
 
@@ -532,7 +530,6 @@ struct MoeCombArgs { uint yd_off, inv_off, sel_off, out_off, topk; };
 
 
 #define NTC 2
-struct Route3Args { uint sel_off, T, perm_off, inv_off, aw_off, ind_off, gu_y, dn_y; uint tiles_off[NTC]; uint pad0, pad1; };
 
 
 
@@ -629,7 +626,6 @@ struct CtrlBArgs { uint n; uint pad0, pad1, pad2; CtrlBJob job[4]; };
 #define HB_K 32
 
 
-struct ToHalfArgs { uint src_off, dst_off, K, rows, perm_off, gather, src_stride, dst_stride; };
 
 
 
@@ -791,76 +787,14 @@ __device__ __forceinline__ void k_mix_impl(const uchar * PB, float * A, MixJob *
         }
     }
 }
-// skipped (Metal matrix hardware): k_mv
+// skipped (hand-written in src/hip_dec.hip): k_mv
 
-__device__ __forceinline__ void k_norm_impl(const uchar * PB, float * A, NormArgs & a, v2u tgp, ushort tid) {
-     NormJob & J = a.job[tgp.x];
-    const uint tok = tgp.y, toff = tok * a.tstride;
-    float ss = 0;
-    for (uint i = 0; i < a.nparts; i++) ss += A[J.ss_off + tok * 128 + i];
-    const float r = rsqrt(ss / E + a.eps);
-     const float * w = ( const float *) (PB + J.w_off);
-    for (uint i = tid; i < E; i += 256) A[J.out_off + toff + i] = A[J.in_off + toff + i] * r * w[i];
-}
-__device__ __forceinline__ void k_ctrl_down_impl(const uchar * PB, float * A, CtrlArgs & a, v2u tgp, ushort tid, ushort sg, ushort lane) {
-    __shared__ float xs[2 * E];
-    __shared__ float sh[32];
-    const uint tg = tgp.x, tok = tgp.y, toff = tok * a.tstride;
-    const uint c = tg / 16;
-     CtrlJob & J = a.job[c];
-    float su = 0, sm = 0;
-    for (uint i = tid; i < E; i += 128) { float u = A[J.u_off + toff + i], m = A[J.m_off + toff + i]; su += u * u; sm += m * m; }
-    su = tg_sum(su, sh, sg, lane, 4);
-    sm = tg_sum(sm, sh, sg, lane, 4);
-    const float ru = rsqrt(su / E + 1e-6f), rm = rsqrt(sm / E + 1e-6f);
-    for (uint i = tid; i < E; i += 128) { xs[i] = A[J.u_off + toff + i] * ru; xs[E + i] = A[J.m_off + toff + i] * rm; }
-    threadgroup_barrier(0);
-    const uint row = (tg % 16) * 4 + sg;
-     const uchar * wr = PB + J.d_off + row * (2 * E) * 2;
-    float acc = 0;
-    for (int i = lane * 8; i < 2 * E; i += 256) {
-        const v4f xa = *( const v4f *) (xs + i), xb = *( const v4f *) (xs + i + 4);
-        const v4us p = *( const v4us *) (wr + 2 * i), q = *( const v4us *) (wr + 2 * i + 8);
-        acc += dot(xa, mk_v4f(bf16f(p.x), bf16f(p.y), bf16f(p.z), bf16f(p.w))) + dot(xb, mk_v4f(bf16f(q.x), bf16f(q.y), bf16f(q.z), bf16f(q.w)));
-    }
-    const float y = simd_sum(acc);
-    if (lane == 0) A[J.out_off + tok * 64 + row] = y;
-}
-__device__ __forceinline__ void k_ctrl_apply_impl(const uchar * PB, float * A, CtrlArgs & a, atomic_uint * CTR, v3u tg, v3u ntg, ushort tid, ushort sg, ushort lane) {
-    __shared__ float sh[32];
-    __shared__ uint flag;
-     CtrlJob & J = a.job[tg.y];
-    const uint tok = tg.z, toff = tok * a.tstride;
-    const uint ch = tg.x * 32 + sg * 4 + lane / 8;
-    const uint p = lane % 8;
-    float g[8];
-    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + tok * 64 + p * 8 + i];
-    v4us ga = *( const v4us *) (PB + J.gain_off + ch * 128 + p * 16);
-    v4us gb = *( const v4us *) (PB + J.gain_off + ch * 128 + p * 16 + 8);
-    v4us fa = *( const v4us *) (PB + J.forget_off + ch * 128 + p * 16);
-    v4us fb = *( const v4us *) (PB + J.forget_off + ch * 128 + p * 16 + 8);
-    float dg = bf16f(ga.x) * g[0] + bf16f(ga.y) * g[1] + bf16f(ga.z) * g[2] + bf16f(ga.w) * g[3] +
-               bf16f(gb.x) * g[4] + bf16f(gb.y) * g[5] + bf16f(gb.z) * g[6] + bf16f(gb.w) * g[7];
-    float df = bf16f(fa.x) * g[0] + bf16f(fa.y) * g[1] + bf16f(fa.z) * g[2] + bf16f(fa.w) * g[3] +
-               bf16f(fb.x) * g[4] + bf16f(fb.y) * g[5] + bf16f(fb.z) * g[6] + bf16f(fb.w) * g[7];
-    dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
-    df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
-    float o = 0;
-    if (p == 0) {
-        const float u = A[J.u_off + toff + ch], m = A[J.m_off + toff + ch];
-        o = u - tanh(df) * u + tanh(dg) * m;
-        A[J.res_out + toff + ch] = o;
-    }
-    const float ss = tg_sum(o * o, sh, sg, lane, 8);
-    if (tid == 0) A[J.ss_off + tok * 128 + tg.x] = ss;
-    if (J.norm_w >= 0 && last_tg(CTR + J.ctr, ntg.x, tid, &flag)) {
-        float t = 0;
-        for (uint i = 0; i < ntg.x; i++) t += A[J.ss_off + tok * 128 + i];
-        const float r = rsqrt(t / E + 1e-6f);
-         const float * w = ( const float *) (PB + J.norm_w);
-        for (uint i = tid; i < E; i += 256) A[J.res_out + toff + i] *= r * w[i];
-    }
-}
+// skipped (folded into k_ctrl_apply_f16 (hip_dec.hip)): k_norm
+
+// skipped (replaced by the k_mv control-down path): k_ctrl_down
+
+// skipped (replaced by k_ctrl_apply_f16 (hip_dec.hip) and k_ctrl_apply_b): k_ctrl_apply
+
 __device__ __forceinline__ void k_attn_impl(const uchar * PB, float * A, kv_t * KV, float * CS, AttnArgs & a, atomic_uint * CTR, v2u tgp, ushort tid, ushort sg, ushort lane) {
     
     __shared__ v4f qs4[3][HD / 4];
@@ -1057,30 +991,11 @@ __device__ __forceinline__ void k_attn_combine_impl(float * A, CombineArgs & a, 
     const uint i = h * HD + tid;
     A[a.out_off + i] = o / L * sigm(A[a.gate_off + i]);
 }
-__device__ __forceinline__ void k_topk_impl(const uchar * PB, float * A, MoeArgs & a, ushort lane) {
-     const float * lg = A + a.logits_off;
-     const float * bias = ( const float *) (PB + a.bias_off);
-    float pr[4], sel[4];
-    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
-    float wsum = 0, myw = 0; int myid = 0;
-    for (int k = 0; k < TOPK; k++) {
-        float bv = sel[0]; int bi = 0;
-        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
-        const float mv = simd_max(bv);
-        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
-        const float pw = simd_shuffle(pr[win % 4], (ushort) (win / 4));
-        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
-        if (lane == (ushort) k) { myid = win; myw = pw; }
-        wsum += pw;
-    }
-    if (lane < TOPK) {
-        A[a.sel_off + lane] = (float) myid;
-        A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
-    }
-}
-// skipped (Metal matrix hardware): k_moe_gu
+// skipped (replaced by k_topk_b + k_moe_route): k_topk
 
-// skipped (Metal matrix hardware): k_moe_down
+// skipped (hand-written in src/hip_dec.hip): k_moe_gu
+
+// skipped (hand-written in src/hip_dec.hip): k_moe_down
 
 __device__ __forceinline__ void k_argmax1_impl(float * A, ArgmaxArgs & a, uint tg, uint ntg, ushort tid, ushort sg, ushort lane) {
     __shared__ float bv[32]; __shared__ int bi[32];
@@ -1173,64 +1088,10 @@ __device__ __forceinline__ void k_moe_route_impl(float * A, RouteArgs & a, ushor
         }
     }
 }
-__device__ __forceinline__ void k_moe_route3_impl(float * A, Route3Args & a, ushort tid) {
-    __shared__ atomic_uint cnt[NEXP];
-    __shared__ uint off[NEXP], toff[NTC][NEXP];
-    __shared__ atomic_uint fill[NEXP];
-    if (tid < NEXP) { atomic_store_explicit(&cnt[tid], 0, 0); atomic_store_explicit(&fill[tid], 0, 0); }
-    threadgroup_barrier(0);
-    const uint n = a.T * TOPK;
-    for (uint i = tid; i < n; i += 1024) {
-        const uint e = (uint) A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
-        atomic_fetch_add_explicit(&cnt[e], 1, 0);
-    }
-    threadgroup_barrier(0);
-    if (tid == 0) {
-        uint s = 0, ts[NTC] = {0, 0};
-        for (int e = 0; e < NEXP; e++) {
-            const uint c = atomic_load_explicit(&cnt[e], 0), r = c % 128;
-            off[e] = s; s += c;
-            toff[0][e] = ts[0]; toff[1][e] = ts[1];
-            ts[0] += c / 128 + (r > 64 ? 1 : 0);
-            ts[1] += (r > 0 && r <= 64) ? 1 : 0;
-        }
-         uint * ind = ( uint *) (A + a.ind_off);
-        for (int c = 0; c < NTC; c++) {
-            ind[c * 4 + 0] = ts[c]; ind[c * 4 + 1] = a.gu_y; ind[c * 4 + 2] = 1; ind[c * 4 + 3] = ts[c];
-            ind[4 * NTC + c * 4 + 0] = ts[c]; ind[4 * NTC + c * 4 + 1] = a.dn_y; ind[4 * NTC + c * 4 + 2] = 1; ind[4 * NTC + c * 4 + 3] = ts[c];
-        }
-    }
-    threadgroup_barrier(0);
-     uint * perm = ( uint *) (A + a.perm_off);
-     uint * inv = ( uint *) (A + a.inv_off);
-    for (uint i = tid; i < n; i += 1024) {
-        const uint t = i / TOPK, k = i % TOPK;
-        const uint e = (uint) A[a.sel_off + t * 16 + k];
-        const uint slot = off[e] + atomic_fetch_add_explicit(&fill[e], 1, 0);
-        perm[slot] = t;
-        inv[i] = slot;
-        A[a.aw_off + slot] = A[a.sel_off + t * 16 + TOPK + k];
-    }
-    if (tid < NEXP) {
-        const uint c = atomic_load_explicit(&cnt[tid], 0), n128 = c / 128, r = c % 128;
-         uint * t8 = ( uint *) (A + a.tiles_off[0]) + toff[0][tid] * 4;
-        for (uint j = 0; j < n128; j++) { t8[j * 4] = tid; t8[j * 4 + 1] = off[tid] + j * 128; t8[j * 4 + 2] = 128; t8[j * 4 + 3] = 0; }
-        if (r > 0) {
-             uint * tt = r > 64 ? t8 + n128 * 4 : ( uint *) (A + a.tiles_off[1]) + toff[1][tid] * 4;
-            tt[0] = tid; tt[1] = off[tid] + n128 * 128; tt[2] = r; tt[3] = 0;
-        }
-    }
-}
-__device__ __forceinline__ void k_moe_comb_h_impl(float * A, MoeCombArgs & a, v2u tgp, ushort tid) {
-    const uint t = tgp.x, c = (tgp.y * 256 + tid) * 4;
-    if (c >= E) return;
-    const uint nk = a.topk == 0 ? (uint) TOPK : min(a.topk, (uint) TOPK);
-     const uint * inv = ( const uint *) (A + a.inv_off) + t * nk;
-     const h16 * yd = ( const h16 *) (A + a.yd_off);
-    v4f y = 0;
-    for (uint k = 0; k < nk; k++) y += mk_v4f(*( const v4h *) (yd + (ulong) inv[k] * E + c));
-    *( v4f *) (A + a.out_off + t * E + c) = y;
-}
+// skipped (replaced by k_moe_route): k_moe_route3
+
+// skipped (replaced by k_moe_comb_b): k_moe_comb_h
+
 __device__ __forceinline__ void k_moe_comb_b_impl(float * A, MoeCombArgs & a, v2u tgp, ushort tid) {
     const uint t = tgp.y, c = tgp.x * 256 + tid;
      const uint * inv = ( const uint *) (A + a.inv_off);
@@ -1451,14 +1312,8 @@ template <int NS, int NQ, bool IDENT> __device__ __forceinline__ void k_mix_b_im
         }
     }
 }
-__device__ __forceinline__ void k_tohalf_impl(float * A, ToHalfArgs & a, v2u tgp, ushort tid) {
-    const uint r = tgp.y, c = (tgp.x * 256 + tid) * 4;
-    if (c >= a.K) return;
-    const uint sr = (a.gather & 1) ? (( const uint *) (A + a.perm_off))[r] : r;
-     v4h * dst = ( v4h *) (( h16 *) (A + a.dst_off) + (ulong) r * a.dst_stride + c);
-    if (a.gather & 2) *dst = *( const v4h *) (( const h16 *) (A + a.src_off) + (ulong) sr * a.src_stride + c);   
-    else *dst = mk_v4h(*( const v4f *) (A + a.src_off + (ulong) sr * a.src_stride + c));
-}
+// skipped (no HIP caller): k_tohalf
+
 // skipped (Metal matrix hardware): k_gemm_sg
 
 // skipped (Metal matrix hardware): k_moe_sg
@@ -1491,39 +1346,6 @@ extern "C" __global__ void k_mix(void * __b0, void * __b1, void * __b2, void * _
     k_mix_impl(PB, A, jobs, tgp, tid, sg, lane);
 }
 
-extern "C" __global__ void k_norm(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    NormArgs & a = *(NormArgs *)__b5;
-    v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    ushort tid = ((ushort)threadIdx.x);
-    k_norm_impl(PB, A, a, tgp, tid);
-}
-
-extern "C" __global__ void k_ctrl_down(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    CtrlArgs & a = *(CtrlArgs *)__b5;
-    v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    ushort tid = ((ushort)threadIdx.x);
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_ctrl_down_impl(PB, A, a, tgp, tid, sg, lane);
-}
-
-extern "C" __global__ void k_ctrl_apply(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    CtrlArgs & a = *(CtrlArgs *)__b5;
-    atomic_uint * CTR = (atomic_uint *)__b7;
-    v3u tg = mk_v3u(blockIdx.x, blockIdx.y, blockIdx.z);
-    v3u ntg = mk_v3u(gridDim.x, gridDim.y, gridDim.z);
-    ushort tid = ((ushort)threadIdx.x);
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_ctrl_apply_impl(PB, A, a, CTR, tg, ntg, tid, sg, lane);
-}
-
 extern "C" __global__ void k_attn(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6, void * __b7) {
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;
@@ -1544,14 +1366,6 @@ extern "C" __global__ void k_attn_combine(void * __b0, void * __b1, void * __b2,
     uint h = blockIdx.x;
     ushort tid = ((ushort)threadIdx.x);
     k_attn_combine_impl(A, a, h, tid);
-}
-
-extern "C" __global__ void k_topk(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MoeArgs & a = *(MoeArgs *)__b5;
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_topk_impl(PB, A, a, lane);
 }
 
 extern "C" __global__ void k_argmax1(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
@@ -1587,21 +1401,6 @@ extern "C" __global__ void k_moe_route(void * __b0, void * __b1, void * __b2, vo
     RouteArgs & a = *(RouteArgs *)__b5;
     ushort tid = ((ushort)threadIdx.x);
     k_moe_route_impl(A, a, tid);
-}
-
-extern "C" __global__ void k_moe_route3(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    float * A = (float *)__b2;
-    Route3Args & a = *(Route3Args *)__b5;
-    ushort tid = ((ushort)threadIdx.x);
-    k_moe_route3_impl(A, a, tid);
-}
-
-extern "C" __global__ void k_moe_comb_h(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    float * A = (float *)__b2;
-    MoeCombArgs & a = *(MoeCombArgs *)__b5;
-    v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    ushort tid = ((ushort)threadIdx.x);
-    k_moe_comb_h_impl(A, a, tgp, tid);
 }
 
 extern "C" __global__ void k_moe_comb_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
@@ -1847,39 +1646,6 @@ extern "C" __global__ void k_mix_b_5_4(void * __b0, void * __b1, void * __b2, vo
     k_mix_b_impl<5, 4, false>(PB, A, J, tg, sg, nsg, lane);
 }
 
-extern "C" __global__ void k_mix_b_6_1(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 1, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
-extern "C" __global__ void k_mix_b_6_3(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 3, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
-extern "C" __global__ void k_mix_b_6_4(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * PB = (const uchar *)__b1;
-    float * A = (float *)__b2;
-    MixJob & J = *(MixJob *)__b5;
-    uint tg = blockIdx.x;
-    ushort sg = ((ushort)(threadIdx.x >> 5));
-    ushort nsg = ((ushort)(blockDim.x >> 5));
-    ushort lane = ((ushort)(threadIdx.x & 31));
-    k_mix_b_impl<6, 4, false>(PB, A, J, tg, sg, nsg, lane);
-}
-
 extern "C" __global__ void k_mix_b_id(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     const uchar * PB = (const uchar *)__b1;
     float * A = (float *)__b2;
@@ -1889,14 +1655,6 @@ extern "C" __global__ void k_mix_b_id(void * __b0, void * __b1, void * __b2, voi
     ushort nsg = ((ushort)(blockDim.x >> 5));
     ushort lane = ((ushort)(threadIdx.x & 31));
     k_mix_b_impl<1, 1, true>(PB, A, J, tg, sg, nsg, lane);
-}
-
-extern "C" __global__ void k_tohalf(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    float * A = (float *)__b2;
-    ToHalfArgs & a = *(ToHalfArgs *)__b5;
-    v2u tgp = mk_v2u(blockIdx.x, blockIdx.y);
-    ushort tid = ((ushort)threadIdx.x);
-    k_tohalf_impl(A, a, tgp, tid);
 }
 
 // hand-written IQ4/Q8_0 dequantizers and the Q8_0 embedding row (see hip/gen.py hooks)

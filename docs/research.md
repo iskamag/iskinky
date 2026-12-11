@@ -27,7 +27,7 @@ dead ends): [mi-ledger.md](mi-ledger.md) and `tools/mi/README.md`.
   per-layer specs. K/V probes (`inkling probe`) and 1-load causal sweeps (`inkling loopkv-sweep`)
   show Pass 1 is much closer to Pass 2 across `L06..L15` (`cosK(1,2) = 0.82-0.90`), while `L16..L17`
   is the sharp Pass-2 divergence boundary (matching the pass-2-exclusive experts below). Composes
-  with fp16, `--kv8`, `--kv4`, `--sparse-topk`, speculative verify, and `--cpu-offload`; only dense
+  with fp16, `--kv8`, `--sparse-topk`, speculative verify, and `--cpu-offload`; only dense
   `--kv-disk` remains refused (use paged `--kv-disk`).
 - K/V is 4 KiB per token per slot in fp16, i.e. 192 KiB per token across the 48 slots. The conv
   seam is 3.66 MiB per stream.
@@ -151,8 +151,9 @@ axes across all 48 executions alongside `inkling loopkv-sweep`:
   relative bias is computed from logical positions. Relocation is a page-table operation, not a
   re-rotation pass.
 - SCR needs **paged KV**. The current ROCm cache is a dense position ring; relocating a suffix there
-  would be a large copy. The Metal-only `src/batch.rs` (`PagedKvPool`, `PrefixCache`) and
-  `src/kv_share.rs` (master blocks, zero-RoPE paste) are the reference implementations.
+  would be a large copy. The upstream Metal `batch.rs` (`PagedKvPool`, `PrefixCache`) and
+  `kv_share.rs` (master blocks, zero-RoPE paste) are the reference implementations; the port's paged
+  equivalent is `src/paged.rs` + `src/hip_paged.hip`.
 - The only non-K/V state that must travel is the 3-row conv seam per slot. A repair window of 3
   tokens makes the conv exact; longer windows (measure 16/32/64) repair attention drift. Bound the
   number of relocated spans as in the paper (start K=6).
@@ -210,7 +211,8 @@ Two targets, sharing the paged-KV foundation:
 - **Hybrid KV precision:** the 40 SWA slots are bounded at 1024 tokens (33 pages/stream) and carry
   local detail, so they stay 8-bit (`--kv8`), while the 8 full-attention slots grow linearly with
   context and are the right target for **WHT-KV4** (4-bit Walsh-Hadamard + Rademacher orthogonal
-  quantisation, reference in `src/kv256k.rs` and `src/batch_opt.metal`).
+  quantisation, reference in the upstream `kv256k.rs` and `batch_opt.metal`; the port's quantized
+  pages are `src/kivi.rs`).
 - **Paged sparse full-attention + disk tier (`ikv`):** per-page summaries (Quest min/max bounds or
   WHT-2bit sketches) let decode score and select top-k full-attention pages before attending. When
   combined with the paged disk tier (`src/pgdisk.rs`, `src/kvcache_disk.rs`), unselected cold full
@@ -235,14 +237,14 @@ Measured-and-rejected work stays in `ROCM.md`; do not re-litigate it without a n
 
 ## Source map
 
-- Model/engine/loop/KV/session: [engine.rs](../src/engine.rs), [session.rs](../src/session.rs).
+- Model/engine/loop/KV/session: [engine.rs](../src/engine/mod.rs), [session.rs](../src/session.rs).
 - Decode/prefill kernels: [hip_dec.hip](../src/hip_dec.hip), [hip_attn.hip](../src/hip_attn.hip),
   [hip_gemm.hip](../src/hip_gemm.hip), [kernels.hip](../src/kernels.hip).
-- Paged/shared/compressed Metal reference: [batch.rs](../src/batch.rs),
-  [batch.metal](../src/batch.metal), [kv_share.rs](../src/kv_share.rs),
-  [kv256k.rs](../src/kv256k.rs).
+- Paged/shared/compressed: [paged.rs](../src/paged.rs), [hip_paged.hip](../src/hip_paged.hip),
+  [shared_kv.rs](../src/shared_kv.rs), [kivi.rs](../src/kivi.rs), [sparse.rs](../src/sparse.rs).
+  (Upstream Metal reference: `batch.rs`, `batch.metal`, `kv_share.rs`, `kv256k.rs`.)
 - Offload: [tier.rs](../src/tier.rs), [cpu_moe.rs](../src/cpu_moe.rs),
-  [offload.rs](../src/offload.rs).
+  [cpu_decode.rs](../src/cpu_decode.rs), [wstream.rs](../src/wstream.rs).
 - Harness/gate: [iq4test.hip](../hip/gemmtest/iq4test.hip), `ref/iq4xs-gate.md`,
   `ref/routes/{a,b,c}.txt`.
 - Full source map and external links: [roadmap.md](roadmap.md#source-map).

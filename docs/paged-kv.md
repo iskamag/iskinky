@@ -130,7 +130,7 @@ are just pids in the same table, so the prefix/suffix cascade is unnecessary.
 file (fp16 or `--kv8` records). The paged version tiers **full-attention pages**, the only K/V a
 bounded window cannot rebuild (33 sliding-window pages stay resident); it works with fp16 and `--kv8`
 pages and is bit-identical to a fully resident paged run. `src/pgdisk.rs` holds the policy as pure
-functions (resident floor, cold boundary, staging rounds, file offsets), `src/engine.rs` the IO.
+functions (resident floor, cold boundary, staging rounds, file offsets), `src/engine/mod.rs` the IO.
 
 - **Resident pool.** The full-attention pool is swapped for one of `hold+2` pages (`hold` = half of the
   context's pages, at least 4) when the first decode step past `TIER_MIN` runs, and the pages that do
@@ -160,7 +160,7 @@ functions (resident floor, cold boundary, staging rounds, file offsets), `src/en
   flight. `pg_spill` also only writes pages whose rows are final (`done_page`).
 - **Accounting.** `paged_bytes()` follows the pool that exists (it drops by
   `n_full * (ctx_pages - pool_pages) * page_bytes`), `kv_bytes()` adds the staging pool and the two cold
-  tables, and `kv_disk_bytes(n)` is exactly the spilled pages. `tests/paged_disk_bitexact.rs` asserts all
+  tables, and `kv_disk_bytes(n)` is exactly the spilled pages. `tests/disk_tier_e2e/paged_disk.rs` asserts all
   three against `pg_disk_layout()`.
 - **Refused:** `--kv-disk` with more than one stream (including `step_batch`), and a context so
   short that `hold` cannot round its floor up to a split (that run stays fully resident and says so).
@@ -245,11 +245,11 @@ check that a pid is never reused while a step could still read it, that the resi
 split boundary and that the file is bounded by the context.
 
 The kv8-vs-fp16 quality comparison (KLD both ways, max-abs, argmax agreement) for prefill and decode
-on wikitext is `tests/kv8_quality.rs` (`KV8Q_PAGED=1` also compares paged kv8 against paged fp16).
+on wikitext is `tests/misc_kernels/kv8_quality.rs` (`KV8Q_PAGED=1` also compares paged kv8 against paged fp16).
 
-End to end, `tests/paged_bitexact.rs` runs dense and paged in separate processes, replays the dense
+End to end, `tests/paged_core/bitexact.rs` runs dense and paged in separate processes, replays the dense
 tokens through paged decode and compares every logit of every step as raw bits, plus every slot's K/V
-row at the first decoded position. `tests/paged_prefill_bitexact.rs` does the same for prefill: the
+row at the first decoded position. `tests/paged_core/prefill_bitexact.rs` does the same for prefill: the
 same tokens in the same chunks, comparing every chunk's logits and every cached row
 (`PAGED_PF_FULL=1` adds the 8K cases):
 
@@ -258,16 +258,16 @@ same tokens in the same chunks, comparing every chunk's logits and every cached 
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf PAGED_PF_FULL=1 \
       cargo test --release --test paged_prefill_bitexact -- --ignored --nocapture
 
-`tests/paged_batch.rs` runs four sequences on one engine, each alone and then all four in one
+`tests/paged_core/streams_snap_batch.rs` runs four sequences on one engine, each alone and then all four in one
 batched decode dispatch, and compares every logit bit for bit.
 
-`tests/paged_streams.rs` sizes one engine for two sequences, runs each prompt alone and then both
+`tests/paged_core/streams_snap_batch.rs` sizes one engine for two sequences, runs each prompt alone and then both
 interleaved, and compares every logit bit for bit; it also asserts the two page tables share no page:
 
     INK_PAGED_KV=1 INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
       cargo test --release --test paged_streams -- --ignored --nocapture
 
-`tests/paged_disk_bitexact.rs` is the disk tier's gate: the same prompt and teacher-forced tokens run
+`tests/disk_tier_e2e/paged_disk.rs` is the disk tier's gate: the same prompt and teacher-forced tokens run
 resident and with `--kv-disk`, comparing every logit of every step and the K/V rows of full-attention
 slots that were spilled (read back out of the file), plus the three byte counts against the layout. It
 covers a pool that starts out holding the whole prompt, a context where several pages are spilled and
@@ -277,14 +277,14 @@ a second prompt after a tiered decode (enter -> merge -> enter). `INK_KV8=1` run
     INK_MODEL=/models/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf \
       cargo test --release --test paged_disk_bitexact -- --ignored --nocapture
 
-`tests/dense_disk_bitexact.rs` is the same gate for the dense rings' tier (fp16 and `INK_KV8=1`), and
-`tests/kvrec_kernel.rs` checks the host record codec (`src/kvrec.rs`) against rows a real prefill wrote:
+`tests/disk_tier_e2e/dense_disk.rs` is the same gate for the dense rings' tier (fp16 and `INK_KV8=1`), and
+`tests/misc_kernels/kvrec_kernel.rs` checks the host record codec (`src/kvrec.rs`) against rows a real prefill wrote:
 an fp16 record round-trips through the `h16` conversion, a kv8 record's in-row scale covers its values,
 its low-bit parity is the code and re-quantising with that code reproduces the stored integers.
 
-`tests/devtools_kv.rs` runs `kv_dump` and `kv_screen` on the dense rings and on the page pool and
+`tests/misc_kernels/devtools_kv.rs` runs `kv_dump` and `kv_screen` on the dense rings and on the page pool and
 compares them bit for bit (the layout flag of the child processes), also asserting every dumped row
-against `Engine::kv_rows_bytes`. `tests/paged_snapshot.rs` snapshots a 1100-token paged cache, reruns
+against `Engine::kv_rows_bytes`. `tests/paged_core/streams_snap_batch.rs` snapshots a 1100-token paged cache, reruns
 the same 96 decode steps after three restores (one of them from a snapshot taken after a restore) and
 compares every logit bit for bit; `INK_KV8=1` runs the 8-bit pages and `SNAP_STREAMS=2` adds two
 streams' tables.
@@ -313,8 +313,8 @@ streams' tables.
   cache up front (dense grows on demand).
 - `prune`/`qcap` assume dense rings and the fp16 attention path; `kv_dump`, `kv_screen` and
   snapshot/restore cover both layouts and both record widths.
-- On Linux `F_NOCACHE` is zero; neither disk tier is actually uncached. Use `O_DIRECT`/`fadvise` for
-  the paged disk cache (its reads are per-slot page blocks, so they are aligned and direct-IO friendly).
+- The disk tiers are uncached with `O_DIRECT` + `posix_fadvise`: the paged cache reads per-slot page
+  blocks, so they are aligned and direct-IO friendly.
 - The paged disk tier's staging is one slot's pages, so the cold history of the eight full-attention
   slots is read eight times per step (the same volume as the dense tier's per-slot records). Reading all
   slots of a round into a wider staging buffer would cut the file reads but not the bytes.
@@ -332,11 +332,14 @@ streams' tables.
 
 ## Sources
 
-- Dense KV layout, `kv_slot`, `reserve`, decode/prefill: [engine.rs](../src/engine.rs).
-- Metal paged pool/page tables and paged attention: [batch.rs](../src/batch.rs),
-  [batch.metal](../src/batch.metal).
-- Zero-RoPE paste and master/diff sharing: [kv_share.rs](../src/kv_share.rs).
-- Radix prefix table and WHT-KV4: [kv256k.rs](../src/kv256k.rs).
+- Dense KV layout, `kv_slot`, `reserve`, decode/prefill: [engine.rs](../src/engine/mod.rs).
+- Paged pool/page tables and paged attention: [paged.rs](../src/paged.rs),
+  [hip_paged.hip](../src/hip_paged.hip).
+- Shared contexts and KV-native mounts: [shared_kv.rs](../src/shared_kv.rs),
+  [kv_native.rs](../src/kv_native.rs).
+- Quantized pages and sparse full attention: [kivi.rs](../src/kivi.rs), [sparse.rs](../src/sparse.rs),
+  [proto_mem.rs](../src/proto_mem.rs). (The upstream `batch.rs`/`batch.metal`/`kv_share.rs`/`kv256k.rs`
+  are the Metal reference for the page pool, sharing and WHT-KV4; they are not in this tree.)
 - Decode attention and prefill attention: [hip_attn.hip](../src/hip_attn.hip).
 - K/V prep, conv state, post-conv: [kernels.hip](../src/kernels.hip).
 - Session pipeline: [session.rs](../src/session.rs).

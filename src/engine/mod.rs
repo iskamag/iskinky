@@ -8,7 +8,7 @@ mod prefill;
 mod verify;
 
 use crate::gguf::*;
-use crate::metal::*;
+use crate::hip::*;
 
 use std::cell::{Cell, RefCell};
 
@@ -476,54 +476,6 @@ pub(crate) const C_CTRLN: u32 = 20; pub(crate) const C_TOPK: u32 = 21; pub(crate
 pub(crate) const C_EMBED: u32 = 0; pub(crate) const C_MIXA: u32 = 1; pub(crate) const C_QKV: u32 = 2; pub(crate) const C_ATTN: u32 = 3; pub(crate) const C_COMB: u32 = 4; pub(crate) const C_WO: u32 = 5;
 pub(crate) const C_MIXF: u32 = 6; pub(crate) const C_ROUTER: u32 = 7; pub(crate) const C_GU: u32 = 8; pub(crate) const C_DOWN: u32 = 9; pub(crate) const C_CTRLD: u32 = 10; pub(crate) const C_CTRLA: u32 = 11;
 pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crate) const C_ARGMAX: u32 = 14;
-
-pub const KERNELS: &[&str] = &[
-    "k_embed", "k_mix", "k_mv", "k_ctrl_down", "k_ctrl_apply", "k_ctrl_apply_f16", "k_attn", "k_attn_combine",
-    "k_moe_gu", "k_moe_down", "k_argmax1", "k_argmax2",
-    "k_topk", "k_norm",
-    "k_gemm", "k_moe_gemm", "k_gemm_p", "k_moe_gemm_p", "k_moe_gemm_q8", "k_moe_gemm_q9", "k_moe_gemm_q10", "k_moe_down_q10",
-    "k_topk_b", "k_moe_route", "k_moe_comb_b", "k_postconv_b", "k_state_upd", "k_kvprep_b", "k_attn_b", "k_ctrl_apply_b",
-    "k_tohalf", "k_moe_route3", "k_moe_comb_h", "k_kvcopy",
-    "k_mix_b_1_1", "k_mix_b_2_1", "k_mix_b_3_1", "k_mix_b_4_1", "k_mix_b_5_1", "k_mix_b_6_1",
-    "k_mix_b_1_3", "k_mix_b_2_3", "k_mix_b_3_3", "k_mix_b_4_3", "k_mix_b_5_3", "k_mix_b_6_3",
-    "k_mix_b_1_4", "k_mix_b_2_4", "k_mix_b_3_4", "k_mix_b_4_4", "k_mix_b_5_4", "k_mix_b_6_4", "k_mix_b_id",
-    "k_packed_postconv_b", "k_packed_state_upd", "k_packed_kvprep_b",
-    "k_loopcd", "k_loopcd_cs", "k_loopcd_row", "k_loopcd_kv", "k_mv_loopcd", "k_mv_loopcd_b",
-    "k_attn_paged_d", "k_kvprep_paged_b", "k_attn_b_paged", "k_attn_b_paged16", "k_page_ingest", "k_kvcopy_paged", "k_page_copy", "k_pt_set", "k_pt_set_batch", "k_page_reloc_rows",
-    "k_mv_b", "k_mv_quant_b", "k_mv_q8_b", "k_mv_q8_b8", "k_mv_q8_b16", "k_mv_q8_b32", "k_mv_f16_b", "k_mv_f16_b8", "k_mv_f16_b16",
-    "k_gemm_f16_sm8", "k_gemm_f16_sm16",
-    "k_mv_loopcd_q8_b", "k_mv_loopcd_q8_b8", "k_ctrl_apply_f16_b",
-    "k_moe_gu_b", "k_moe_gu_b8", "k_moe_gu_verify_b", "k_moe_gu_verify_b8",
-    "k_moe_quant_act_b", "k_moe_down_b", "k_moe_down_verify_b", "k_moe_down_verify_b8",
-    "k_moe_tiles_dec_b", "k_attn_paged_b", "k_attn_paged_listed_b",
-    "k_attn_b_packed16",
-    "k_attn_paged_sparse_d",
-    "k_loopkv_bak_packed", "k_loopkv_attn_b", "k_loopkv_attn_listed_b",
-    "k_kv_fakequant_paged", "k_kv_fakequant_kivi_page",
-    "k_verify_kvprep", "k_verify_postconv", "k_spec_cs_restore", "k_copy_f32", "k_copy_rows_f32", "k_add_bias_f32",
-    "k_topk_strided", "k_route_soft_mask", "k_probe_gate_f32", "k_gated_bias_f32",
-    "k_scale_f32", "k_blend_f32", "k_lowrank_add_f32", "k_add_logit_bias_f32",
-    "k_attn_verify_gqa", "k_attn_verify_combine",
-    "k_verify_kvprep_multi", "k_verify_postconv_multi",
-    "k_attn_verify_gqa_multi", "k_attn_verify_kivi_gqa_multi", "k_attn_verify_combine_multi",
-    "k_attn_paged_shared_b", "k_attn_paged_kivi_shared_b", "k_attn_shared_combine_b",
-    "k_kivi_seal_tail", "k_kvprep_kivi_b", "k_kivi_seal_prefill", "k_packed_kvprep_kivi_b", "k_kivi_seal_packed", "k_kivi_tmp_to_tail",
-    "k_attn_b_kivi", "k_attn_b_kivi_16", "k_attn_b_kivi_packed", "k_attn_b_kivi_packed16",
-    "k_attn_paged_kivi_d", "k_attn_paged_kivi_sparse_d", "k_attn_paged_kivi_b", "k_attn_paged_kivi_listed_b",
-    "k_loopkv_attn_kivi_b", "k_loopkv_attn_kivi_listed_b",
-    "k_kivi_page_copy", "k_kivi_tail_copy", "k_loopcd_kivi_tail", "k_kivi_reloc_to_tail",
-    "k_summarize_e8_pages", "k_score_pages_e8", "k_e8_score_select_b",
-    "k_subq_fit_stream", "k_subq_assign_stream", "k_subq_build_csr",
-    "k_proto_fit_codebook", "k_proto_accum_pages", "k_proto_atoms", "k_proto_eval_b",
-    "k_hot_cache_plan", "k_hot_cache_fill", "k_hot_cache_inval",
-    "k_attn_verify_kivi_gqa",
-    "k_dspark_copy_taps", "k_dspark_ctx_mix", "k_dspark_build_inp", "k_dspark_rmsnorm",
-    "k_dspark_quant_i8", "k_dspark_mm", "k_dspark_qk_rope_kv",
-    "k_dspark_swiglu", "k_dspark_joint_rnn", "k_dspark_markov_logits", "k_dspark_markov_logits_b",
-    "k_dspark_argmax1", "k_dspark_argmax2",
-    "k_verify_hist_save_slab",
-    "k_embed_override",
-];
 
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1442,8 +1394,8 @@ pub struct QW { pub off: u64, pub row_bytes: u32, pub ty: u32, pub rows: u32, pu
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
     let rb = t.row_bytes();
-    // ROCm: the port places weights itself (VRAM + pinned-host overflow), so offsets/addresses come
-    // from the tier plan; without a plan (Metal) the tensor's offset in the mapped file is used.
+    // The port places weights itself (VRAM + pinned-host overflow), so offsets/addresses come from
+    // the tier plan; without a plan the tensor's offset in the mapped file is used.
     let off = crate::tier::offset_of(name).unwrap_or(t.file_off);
     QW { off, row_bytes: rb as u32, ty: t.ty, rows: t.ne[1] as u32, k: t.ne[0] as u32, expert_bytes: rb * t.ne[1] }
 }
@@ -2494,7 +2446,7 @@ impl Engine {
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
         // K/V cache layout: per row [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full rows in separate
-        // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
+        // buffers that both grow with the context (capacity is committed device memory)
         let loop_kv = LoopKvPlan::from_env();
         let swa_phys: Vec<bool> = layers.iter().map(|l| l.swa).collect();
         let (slot_kind, kv_writes, n_swa, n_full) = kv_slot_layout(&swa_phys, loop_kv);
@@ -2557,7 +2509,7 @@ impl Engine {
         }
         let kv_file = || {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
-            // uncached I/O: F_NOCACHE on macOS, posix_fadvise(DONTNEED) on Linux (avoids F_NOCACHE==0==F_DUPFD)
+            // uncached I/O: posix_fadvise(POSIX_FADV_DONTNEED)
             crate::pgdisk::open_temp_uncached(&path).expect("create the K/V file")
         };
         let disk = KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
