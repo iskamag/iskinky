@@ -1,101 +1,73 @@
-# inkling — ROCm/HIP inference engine for Inkling 2 Mini
+# inkling
 
-A hand-fused HIP engine for Thinking Machines' **Inkling 2 Mini** (`inkling2_loop`: 26.4B total /
-~3.4B active MoE), reading GGUF weights directly. This tree is the AMD-only port of `erisinky`: the
-upstream Metal backend is not part of it.
+A Rust + ROCm/HIP inference engine for Thinking Machines' **Inkling 2 Mini**
+(`inkling2_loop`: 26.4B total / ~3.4B active looped MoE), reading GGUF weights directly
+(`IQ4_XS`, `IQ4_NL`, `Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`) on AMD GPUs (gfx10-class / ROCm).
 
-Target: gfx10-class AMD GPUs on Linux with ROCm. Single active checkpoint:
-`Inkling-2-Mini-AD-IQ4_XS.gguf` (13.97 GiB), so the weights stay hot in RAM with one process.
+## Features
 
-## Status
+- **Paged continuous-batching server** — OpenAI-compatible HTTP/SSE API (`serve-paged`)
+  supporting up to 64 concurrent streams, unified mixed prefill + decode, tool calling,
+  `reasoning_content` with thinking-budget enforcement, multimodal image inputs, and
+  `/v1/tokenize` + `/v1/detokenize`.
+- **Sub-byte KV compression & tiered memory** — Paged 32-token KV cache with **LS-KIVI-72**
+  (default, 4-bit K/V) and **PF-KIVI-64** (3/4-bit asymmetric), alongside 8-bit (`--kv8`) and
+  fp16 (`--fp16-kv`). Spans GPU VRAM, zero-copy pinned Host RAM (`--kv-host`), and NVMe disk
+  spill (`--kv-disk`), plus dynamic CPU↔GPU offload (`--cpu-offload`) and async SDMA outer-layer
+  weight streaming (`--weight-stream-layers`).
+- **Paged sparse full attention** — Top-K sparse full-attention decoding and prefill
+  (`--sparse-topk`) with GPU scoring and async host/disk prefetching (`--sparse-prefetch-k`).
+- **Lossless speculative decoding** — Native GPU **DSpark** block-8 drafter (`--dspark`),
+  zero-VRAM **loop self-speculation** (`--spec-loop`), and **prompt/n-gram lookup**
+  (`--spec-lookup`), across both single-stream and multi-stream serving.
+- **Position-free at the core** — Cross-user arbitrary-offset NoPE chunk reuse, persistent KV
+  sessions with Suffix Cache Reuse (SCR), portable `.ikv` KV cartridges (`pack-ikv`,
+  `/v1/ikv/mount`), and a KV-native API (`/v1/kv/*`) for multi-agent shared-KV swarms.
+- **Loop-CD, vision & interpretability** — Loop-wise contrastive decoding (`--loop-cd`),
+  zero-VRAM CPU/Host-RAM ViT vision encoding (`--mmproj`, `--image`), non-destructive `.qualia`
+  adapters (`--qualia`), activation probing (`probe`), direction steering (`steer`), and the
+  `tools/mi/` interpretability toolkit.
 
-Merged and exercised by the gate/harnesses:
+## Quick start
 
-- dense single-stream prefill + decode (Q4_K / Q6_K / Q8_0 / Q5_0 / IQ4_XS / IQ4_NL weights),
-  fused decode matvecs, hand-written prefill GEMM and attention (`src/hip_*.hip`);
-- paged KV with refcounted 32-token pages, paged prefill, batched multi-stream decode and the
-  OpenAI-compatible HTTP/SSE server (`batch-paged`, `serve-paged`);
-- K/V quantisation: `--kv8` (8-bit rows), LS-KIVI-72 / PF-KIVI-64 (`--kivi72`, `--kivi64`),
-  paged sparse full attention (`--sparse-topk`);
-- lossless speculative decoding: prompt/n-gram lookup (`--spec-lookup`), loop self-speculation
-  (`--spec-loop`), DSpark drafter (`--dspark`);
-- NoPE suffix reuse / on-disk KV (`--kv-cache-save`/`--kv-cache-load`, `--kv-disk`), shared KV
-  contexts, `.ikv` cartridges (`pack-ikv`), and `.qualia` cartridges (`--qualia`).
-
-What is not ported (upstream matrix-unit kernels and the commands built on them) is listed in
-[ROCM.md](ROCM.md); plans and design notes are in [docs/roadmap.md](docs/roadmap.md).
-
-## Build
-
-The build needs ROCm `hipcc` (`/opt/rocm`). Outside the dev container, use
-[`tools/inkdev.sh`](tools/inkdev.sh), which runs commands inside the `ink` container
-([Dockerfile.rocm](Dockerfile.rocm)):
-
-```sh
-tools/inkdev.sh build      # release binary + fp16 and kv8 kernel .so's
-tools/inkdev.sh unit       # CPU-only unit + kv-native suites
-tools/inkdev.sh harness all
-tools/inkdev.sh gate       # one-load logit parity gate (fp16 + strict prompts)
-```
-
-`build.rs` compiles the kernel translation unit twice (fp16 K/V and `-DKV8`) and caches the `.so`
-under `target/hip_cache`; `INK_GPU_ARCH` selects the offload arch (default `gfx1030`), `HIPCC`
-overrides the compiler, and `INK_KERNELS` points at an alternative `.so` at run time.
-
-`src/kernels.hip` is **generated** by `hip/gen.py` from `src/kernels.metal` / `src/prefill.metal`.
-Never edit it by hand: run `tools/inkdev.sh gen` and keep the tree clean. Hand-written kernels live
-in `src/hip_*.hip`; the MSL compatibility layer is `hip/msl_compat.h`.
-
-## Usage
+Requires Rust and ROCm (`hipcc` under `/opt/rocm`), or the provided container
+([Dockerfile.rocm](Dockerfile.rocm)) via [`tools/inkdev.sh`](tools/inkdev.sh).
 
 ```sh
-./target/release/inkling chat
-./target/release/inkling run -p "Explain NoPE"
-./target/release/inkling bench -f prompt.txt -n 128
-./target/release/inkling batch-paged -b 8 -p "Write a haiku."
-./target/release/inkling serve-paged --port 8090 -b 8
-./target/release/inkling gate
+# Build (or `tools/inkdev.sh build` inside the dev container)
+cargo build --release
+
+# Interactive chat / one-shot generation
+./target/release/inkling chat -m /path/to/Inkling-2-Mini-AD-IQ4_XS.gguf
+./target/release/inkling run  -m /path/to/Inkling-2-Mini-AD-IQ4_XS.gguf -p "Explain NoPE"
+
+# OpenAI-compatible multi-stream server
+./target/release/inkling serve-paged -m /path/to/Inkling-2-Mini-AD-IQ4_XS.gguf \
+    --port 8090 -b 8 --effort low
 ```
 
-`-m/--model` defaults to `/models/Inkling-2-Mini-AD-IQ4_XS.gguf` (also `INK_MODEL`). Run
-`./target/release/inkling` with no command for the full option list: effort, sampling, KV format,
-paged/disk KV, sparse attention, speculative decoding, weight streaming, vision and `.qualia`
-options.
-
-## Repository layout
-
-```text
-src/                host engine
-  engine/           weight binding, KV layout, decode / prefill / verify / batch schedules
-  hip.rs            HIP backend: buffers, slot-based kernel binding, streams, timings
-  paged.rs          paged KV pool, page tables, sparse page selection
-  kivi.rs           LS-KIVI-64/72 page codec and layout metadata
-  serve/            multi-stream scheduler, ChunkCache, OpenAI HTTP/SSE
-  session.rs        generate loop, chunked prefill, output rendering
-  main.rs           CLI
-  kernels.hip       GENERATED by hip/gen.py -- do not edit
-  kernels.metal     upstream MSL source of the single-stream/decode kernels
-  prefill.metal     upstream MSL source of the prefill/batch kernels
-  hip_*.hip         hand-written HIP kernels (GEMM, attention, decode, paged, serve, ...)
-hip/                gen.py (MSL -> HIP), msl_compat.h, kernel harnesses
-tests/              consolidated integration suites (paged_core, serve_e2e, specdec_exact,
-                    disk_tier_e2e, misc_kernels) and CPU suites
-tools/              inkdev.sh (build/test/gate/bench), gpuq, mi/*, dev helpers
-docs/               design notes: roadmap, research, paged KV, multi-stream, spec-dec, kernels
-ref/                gate baselines and research notes/cartridges (large blobs are untracked)
-```
+`-m/--model` defaults to `/models/Inkling-2-Mini-AD-IQ4_XS.gguf` (override with `INK_MODEL`).
+Run `./target/release/inkling` with no arguments for the full list of commands and flags.
 
 ## Documentation
 
-- [ROCM.md](ROCM.md) -- what the port covers, measured-and-rejected work, how to measure.
-- [docs/roadmap.md](docs/roadmap.md) -- plans, dependencies, source map.
-- [docs/research.md](docs/research.md) -- model semantics, caches, parallelism, speculation.
-- [docs/paged-kv.md](docs/paged-kv.md), [docs/multi-stream.md](docs/multi-stream.md),
-  [docs/shared-kv.md](docs/shared-kv.md), [docs/loop-kv.md](docs/loop-kv.md),
-  [docs/iq4-xs-kernels.md](docs/iq4-xs-kernels.md).
+Deep-dive docs, build/kernel internals, and design notes live outside this README:
+
+- [ROCM.md](ROCM.md) — build internals, hand-written HIP kernels, environment variables, and
+  correctness gates.
+- [docs/roadmap.md](docs/roadmap.md) — feature status and source map.
+- [docs/paged-kv.md](docs/paged-kv.md) & [docs/multi-stream.md](docs/multi-stream.md) — paged
+  KV layout, continuous batching, and serving architecture.
+- [docs/sparse-attention.md](docs/sparse-attention.md) & [docs/sublinear-memory.md](docs/sublinear-memory.md) —
+  KIVI quantization, sparse full attention, and memory hierarchy.
+- [docs/specdec.md](docs/specdec.md) — speculative decoding (DSpark, loop self-spec, lookup).
+- [docs/shared-kv.md](docs/shared-kv.md) & [docs/parallelism.md](docs/parallelism.md) — NoPE
+  KV reuse, `.ikv` cartridges, SCR, and shared-KV swarms.
+- [docs/research.md](docs/research.md), [docs/loop-cd.md](docs/loop-cd.md),
+  [docs/loop-kv.md](docs/loop-kv.md), [docs/mi-ledger.md](docs/mi-ledger.md) — model
+  internals, loop-pass behavior, and mechanistic interpretability.
 
 ## License
 
-Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** -- Copyright
-(C) 2026 Eris. See [LICENSE](LICENSE) for the full text. This covers the engine source only; model
-weights are not included and remain under their own terms.
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see
+[LICENSE](LICENSE). Covers engine source code only; model weights remain under their own terms.
