@@ -1,17 +1,11 @@
 k_embed
 k_mix
-k_norm
-k_ctrl_down
-k_ctrl_apply
 k_attn
 k_attn_combine
-k_topk
 k_argmax1
 k_argmax2
 k_topk_b
 k_moe_route
-k_moe_route3
-k_moe_comb_h
 k_moe_comb_b
 k_postconv_b
 k_state_upd
@@ -39,4 +33,3 @@ k_mix_b_6_1
 k_mix_b_6_3
 k_mix_b_6_4
 k_mix_b_id
-k_tohalf
