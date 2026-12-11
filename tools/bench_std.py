@@ -4,7 +4,7 @@
 Eliminates TPS drift across runs by pinning:
 - Model: Inkling-2-Mini-AD-IQ4_XS.gguf (+ dspark-Inkling-2-Mini-Q8_0.gguf)
 - Production flags: --kivi72 --loop-cd 0.35 --effort none -c 4096 -n 96
-- Optional --qualia (defaults to ref/mechinterp-weightspace/inkling-full-sauce.qualia if present)
+- Optional --qualia (defaults to ref/champions/inkling-full-sauce.qualia if present)
 - 5 canonical operating points:
   1. b1_plain_greedy    : B=1 plain decode (--greedy)
   2. b1_dspark_greedy   : B=1 DSpark K=5 adaptive (--greedy)
@@ -107,7 +107,7 @@ def main():
     ap.add_argument("--bin", default="/w/erisinky/target/release/inkling")
     ap.add_argument("--model", default="/models/Inkling-2-Mini-AD-IQ4_XS.gguf")
     ap.add_argument("--dspark", default="/models/dspark-Inkling-2-Mini-Q8_0.gguf")
-    ap.add_argument("--qualia", default="/w/erisinky/ref/mechinterp-weightspace/inkling-full-sauce.qualia")
+    ap.add_argument("--qualia", default="/w/erisinky/ref/champions/inkling-full-sauce.qualia")
     ap.add_argument("--no-qualia", action="store_true")
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--n", type=int, default=96)

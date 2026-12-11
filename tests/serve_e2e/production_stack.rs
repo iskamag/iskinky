@@ -28,7 +28,7 @@ fn model() -> String {
 /// build reads its own `ref/` and two checkouts do not share a cartridge file.
 fn qualia_path() -> String {
     std::env::var("INK_QUALIA")
-        .unwrap_or_else(|_| format!("{}/ref/mechinterp-weightspace/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|_| format!("{}/ref/champions/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR")))
 }
 
 fn dspark_path() -> String {
