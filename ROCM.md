@@ -20,26 +20,29 @@ agent rules are in the workspace-level `AGENTS.md` (one directory up).
 | `k_attn` (decode attention, generated) | hand-written `k_attn_d` in `src/hip_attn.hip` for the default decode path |
 | one `mmap`'d weight buffer | loop-core-prioritized weight tiering (`src/tier.rs`), AVX2 CPU expert FFN (`src/cpu_moe.rs`), and standalone zero-copy AVX2 CPU decoder (`src/cpu_decode.rs`) |
 | Metal `simdgroup` (32 lanes) | gfx1030 wave32 -- `simd_sum`/`simd_max`/`simd_shuffle` keep their meaning |
-| Metal `BatchEngine` (WMMA) | paged multi-stream serving (`src/serve.rs`, `src/hip_serve.hip`): `batch-paged` & OpenAI `serve-paged` (`--kv4`, `--spec-lookup`, `--cpu-offload`) |
+| Metal `BatchEngine` (WMMA) | paged multi-stream serving (`src/serve/`, `src/hip_serve.hip`): `batch-paged` & OpenAI `serve-paged` (`--kivi72`, `--spec-lookup`, `--cpu-offload`) |
 
 ### Not ported (Metal-only kernels)
 
 The matrix-unit GEMMs (`k_gemm_t`, `k_gemm_sg*`, `k_moe_sg*`, `k_attn_h/bt`, `k_ctrl_gf*`) and the features
 built on them: `batch`, `bench-256k`/`needle-10m` (`Kv256kPool`), `kv-share-probe`, `serve`/`persona-*`,
 `multistream`, and `bench-offload`. Those commands panic with "kernel not part of the ROCm
-build" rather than doing something wrong. (Use `batch-paged` / `serve-paged` and `--kv-disk` / `--kv4` / `--sparse-topk` on ROCm.)
+build" rather than doing something wrong. (Use `batch-paged` / `serve-paged` and `--kv-disk` / `--kivi72` / `--sparse-topk` on ROCm.)
 
-## Model files
+Upstream kernels that no HIP path dispatches (`k_ctrl_down`, `k_ctrl_apply`, `k_topk`, `k_norm`,
+`k_tohalf`, `k_moe_route3`, `k_moe_comb_h`) are skipped by `hip/gen.py` (`DEAD`), so the generated
+module exports only symbols the engine can launch.
 
-Both are `inkling2_loop`, 24 layers, 704 tensors with identical names, and both are read by this engine:
+## Model file
 
-* `~/AI/LMStudio-Inkling-2-Mini-Q4_K_M.gguf` -- 16.3 GiB, so it does not fit and `src/tier.rs` tiers the
-  overflow into pinned host memory, where `src/cpu_moe.rs` computes those layers' expert FFN on the CPU.
-* `~/AI/Inkling-2-Mini-Uncensored-AD-IQ4_XS.gguf` -- 14.04 GiB, fits: zero host tier, all 24 layers' experts on
-  the GPU. Tensor types and the kernel map: `docs/iq4-xs-kernels.md`. `python3 hip/ggufinfo.py <file>` prints
-  any GGUF's census and `--verify` checks its tensor table against the file size.
+The single active checkpoint is `Inkling-2-Mini-AD-IQ4_XS.gguf` (13.97 GiB, `inkling2_loop`, 24
+layers, 704 tensors). It fits: no host tier, all 24 layers' experts on the GPU. Tensor types and the
+kernel map: `docs/iq4-xs-kernels.md`. `python3 hip/ggufinfo.py <file>` prints any GGUF's census and
+`--verify` checks its tensor table against the file size. The file is mounted as `/models` in the
+commands below.
 
-Both are mounted as `/models` in the commands below.
+A larger checkpoint can still run: `src/tier.rs` tiers the overflow into pinned host memory, where
+`src/cpu_moe.rs` computes those layers' expert FFN on the CPU.
 
 ## Build & run
 
@@ -51,7 +54,7 @@ cargo build --release            # build.rs runs hipcc on src/hip_prefill.hip (+
 ./target/release/inkling bench -m ... -p "..." -n 32 -c 2048 --effort none
 ./target/release/inkling info -m ...        # type census + weight placement, no step
 ./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
-    --kv4 --loop-cd 0.35 --qualia ref/champions/inkling-full-sauce.qualia \
+        --kivi72 --loop-cd 0.35 --qualia ref/champions/inkling-full-sauce.qualia \
     --spec-lookup --cpu-offload -c 16384 -b 8 --port 8090 --effort low
 ```
 
@@ -72,21 +75,20 @@ See [docs/shared-kv.md](docs/shared-kv.md).
 refcounted prefixes, three-tier GPU↔Host-RAM↔Disk spilling & in-place auto-promotion (`--host-cache-mib` / `INK_HOST_CACHE_MIB`, `INK_KV_SPILL_DIR`),
 multi-turn decode-end context caching, and cross-user arbitrary-offset NoPE chunk / `.ikv` v2 cartridge stitching
 (`--chunk-reuse`, `--swa-replay`, `--ikv`, `pack-ikv`, `inspect-ikv`). By default (`--no-swa-seam` opts out), `.ikv` v2
-stores the trailing SWA window (up to 32 pages / 1024 tokens, KV8 under `--kv4`/`--kv8` or fp16) and 48-slot 3-tap conv
+stores the trailing SWA window (up to 32 pages / 1024 tokens, in the run's K/V format: fp16, `--kv8`, or KIVI pages) and 48-slot 3-tap conv
 seam (`CS_SEQ * 4`): `--bos-sink 0` cartridges hit exact pos-0 prefix reuse with zero replay for any length ≥ 32 tokens,
 and arbitrary-offset BOS-stripped cartridges paste both full pages and the trailing SWA+CS seam (sub-1024 and >1024
 tokens alike) without 1024-token SWA replay.
 
 `tools/inkdev.sh` wraps the common build/test/debug workflows inside `ink` with unified GPU locking (`/w/.inkling-gpu.lock`), worktree-local `CARGO_TARGET_DIR`, and `INK_VRAM_RESERVE=536870912` (`gen`, `build`, `unit`, `harness`, `gate`, `test <suite>`, `bench`, `ab`, `kmoepfq`, `prof`, `vram`, `clean-gpu`, `check-all`). `tools/mi/` hosts the unified mechanistic-interpretability toolkit (`qualia_io`, `vocab`, `probe_io`, `weightspace`, `heads`, `eval_harness`; see `tools/mi/README.md` and `docs/mi-ledger.md`).
 
-`build.rs` must keep `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
-`src/hip_serve.hip`, `src/hip_kv4.hip`, `src/hip_kivi.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_iq4.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
+`build.rs` must keep `src/kernels.hip`, `src/hip_dec.hip`, `src/hip_gemm.hip`, `src/hip_attn.hip`, `src/hip_paged.hip`,
+`src/hip_serve.hip`, `src/hip_stats.hip`, `src/hip_kivi.hip`, `src/hip_e8.hip`, `src/hip_spec.hip`, `src/hip_dspark.hip`, `src/hip_prefill.hip` and `hip/msl_compat.h` in its `rerun-if-changed` list; a missing entry
 silently keeps a stale `.so` and your edit does nothing. It compiles the same translation unit twice: the fp16
 cache into `libinkling_kernels.so` and, with `-DKV8`, the 8-bit cache into `libinkling_kernels_kv8.so`; the
-engine loads the second only for `--kv8` / `--kv4` / `--kivi64` / `--kivi72` (`INK_KERNELS` overrides both).
+engine loads the second only for `--kv8` / `--kivi64` / `--kivi72` (`INK_KERNELS` overrides both).
 
-Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kv4` (hybrid WHT-128 + 16-level Gaussian Lloyd-Max + least-squares-scale 4-bit full-attention + KV8 SWA, 68 B/row NoPE-compatible, implies paged),
-`--kv4-all` (all-48 WHT-KV4), `--kivi64` (Polarity-Flipped LS-KIVI-64 all-48: exact 32 KiB/page = 64 B/row avg, SWA K3/V4 + Full K4/V3, zero WHT/LUT, implies paged), `--kivi72` (LS-KIVI-72 all-48: 36 KiB/page = 72 B/row, symmetric K4/V4, implies paged), `--swa-kivi64` / `--swa-kivi72` (KIVI on SWA slots only, composing with any Full KV format), `--swa-window <128..=1024>` (uniform active SWA window, multiple of 32),
+Key opt-in CLI flags: `--kv8` (8-bit K/V), `--kivi64` (Polarity-Flipped LS-KIVI-64 all-48: exact 32 KiB/page = 64 B/row avg, SWA K3/V4 + Full K4/V3, zero WHT/LUT, implies paged), `--kivi72` (LS-KIVI-72 all-48: 36 KiB/page = 72 B/row, symmetric K4/V4, implies paged), `--swa-kivi64` / `--swa-kivi72` (KIVI on SWA slots only, composing with any Full KV format), `--swa-window <128..=1024>` (uniform active SWA window, multiple of 32),
 `--sparse-topk <K>` (Quest paged sparse full-attention: zero-VRAM in-place FP8-header scoring `k_score_pages_kivi` for VRAM-resident KIVI, or VRAM `PageQuestSum` scoring with `--kv-host` / `--kv-disk` cold-page skipping),
 `--kv-host` / `--kv-host-mib <N>` / `--kv-host-cache-pages <N>` (zero-copy pinned Host-RAM full-attention KV pool with 0 B full-KV VRAM; SWA stays in VRAM; when paired with `--sparse-topk`, activates a zero-sync GPU VRAM hot-page cache with optional `--sparse-prefetch-k` async `pf_stream` dual-topK prefetch; composes with all KV formats, `batch-paged`/`serve-paged`, `DSpark`, `.qualia`, `.ikv`, `--cpu-offload`),
 `--sparse-prefetch-k <K>` (wide read-ahead cutoff: the top-K set is attended, the extra ranked pages
@@ -108,7 +110,7 @@ Configuration is environment variables. The ones that matter: `INK_CHUNK` (prefi
 in the decode dots), `INK_PAGED_KV` (paged prefill and decode, fp16 or `--kv8` pages, with `--kv-disk` for the paged disk
 tier, see [docs/paged-kv.md](docs/paged-kv.md)), `INK_LOOP_KV` (per-layer loop-pass K/V sharing:
 `per_loop`, `l02f`, `l02r`, `no_swa`, `l02`/`p12`/`l12`/`mid`/`last`, or per-layer specs; composes
-with fp16, `--kv8`, `--kv4`, and `--cpu-offload`, see [docs/loop-kv.md](docs/loop-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
+with fp16, `--kv8`, and `--cpu-offload`, see [docs/loop-kv.md](docs/loop-kv.md)), `INK_PF_F16` / `INK_PF_LEGACY` (the fp16 and original-FMA prefill GEMMs, for differentials),
 `INK_VSPLITS` (single-span verify attention split count, default `16`), `INK_SPECPROBE_T` (CSV verify widths for `specprobe`),
 `INK_CHECK` (synchronise after every launch and name a failing kernel), `INK_SKIP` (kernel-class mask; see the
 warning under "How to measure"), `INK_KERNELS` (override the `.so` path), `INK_GU_KERNEL` / `INK_DN_KERNEL`
@@ -123,8 +125,8 @@ still one self-contained record: copy, relocate and page-share are whole-row byt
 opt-in and lossy; the fp16 path is untouched, `--kv8` is not the default and 4-bit activations are not
 involved. Both disk tiers and the K/V dev tools (`kvdump`, `kvscreen`, snapshot/restore) move and read
 kv8 records as whole rows; `src/kvrec.rs` is the host codec, pinned to the kernels by
-`tests/kvrec_kernel.rs`. `Session::resume` is width-agnostic because it trusts the in-process cache.
-Quality (KLD, max-abs, argmax) against fp16 is measured by `tests/kv8_quality.rs` and the gate text is
+`tests/misc_kernels/kvrec_kernel.rs`. `Session::resume` is width-agnostic because it trusts the in-process cache.
+Quality (KLD, max-abs, argmax) against fp16 is measured by `tests/misc_kernels/kv8_quality.rs` and the gate text is
 checked in both modes.
 
 ## Hand-written kernels and the generator
@@ -159,9 +161,8 @@ and assert their anchors by name, so a regeneration cannot silently drop them:
   rows (the page copy and ingest stay byte copies). Included at the end of `src/hip_gemm.hip`;
   geometry and tests in [docs/paged-kv.md](docs/paged-kv.md).
 * `src/hip_serve.hip` -- packed multi-sequence prefill (`k_packed_*`, `k_attn_b_packed`) and batched GPU argmax / radix top-k/top-p sampling (`k_argmax_b*`, `k_topk_logits_b`, `k_sample_topk_b`), included by `src/hip_paged.hip`.
-* `src/hip_kv4.hip` -- hybrid WHT-128 Gaussian Lloyd-Max KV4 full-attention prefill/packed-prefill/decode (`k_kvprep_kv4_b`, `k_packed_kvprep_kv4_b`, `k_attn_b_kv4[_packed]`, `k_attn_paged_kv4[_sparse]_d`), Quest page summarization/scoring, and page copy/reloc/loop-KV/loop-CD kernels, included by `src/hip_paged.hip`.
-* `src/hip_kivi.hip` -- Polarity-Flipped LS-KIVI-64 (32 KiB/page, SWA K3/V4 + Full K4/V3) and LS-KIVI-72 (36 KiB/page, K4/V4) page-aligned decode (`k_attn_paged_kivi[_sparse]_d`, `k_attn_paged_kivi[_listed]_b`, `k_loopkv_attn_kivi[_listed]_b`), prefill (`k_kvprep_kivi_b`, `k_packed_kvprep_kivi_b`, `k_attn_b_kivi[_16|_packed|_packed16]`), tail sealing (`k_kivi_seal_tail`, `k_kivi_seal_prefill`, `k_kivi_seal_packed`, `k_kivi_tmp_to_tail`), zero-VRAM in-place FP8-header Quest scoring (`k_score_pages_kivi`), zero-copy fused batched Quest score+select (`k_quest_score_select_b`, spanning VRAM `PageQuestSum`, WHT-128 `--kv4`, and in-place KIVI FP8 headers with zero global score buffer), zero-token-scan Quest summarization (`k_summarize_full_kivi`), and page/tail copy/reloc utilities; host codec in `src/kivi.rs`, harness in `hip/gemmtest/kivitest.hip`. Included by `src/hip_paged.hip`.
-* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep[_multi]`, `k_verify_postconv[_multi]`, `k_spec_cs_restore`, `k_attn_verify[_kv4|_kivi]_gqa[_multi]`, `k_attn_paged[_kv4|_kivi]_shared_b`), included by `src/hip_paged.hip`.
+* `src/hip_kivi.hip` -- Polarity-Flipped LS-KIVI-64 (32 KiB/page, SWA K3/V4 + Full K4/V3) and LS-KIVI-72 (36 KiB/page, K4/V4) page-aligned decode (`k_attn_paged_kivi[_sparse]_d`, `k_attn_paged_kivi[_listed]_b`, `k_loopkv_attn_kivi[_listed]_b`), prefill (`k_kvprep_kivi_b`, `k_packed_kvprep_kivi_b`, `k_attn_b_kivi[_16|_packed|_packed16]`), tail sealing (`k_kivi_seal_tail`, `k_kivi_seal_prefill`, `k_kivi_seal_packed`, `k_kivi_tmp_to_tail`), zero-VRAM in-place FP8-header Quest scoring (`k_score_pages_kivi`), zero-copy fused batched Quest score+select (`k_quest_score_select_b`, spanning VRAM `PageQuestSum` and in-place KIVI FP8 headers, with zero global score buffer), zero-token-scan Quest summarization (`k_summarize_full_kivi`), and page/tail copy/reloc utilities; host codec in `src/kivi.rs`, harness in `hip/gemmtest/kivitest.hip`. Included by `src/hip_paged.hip`.
+* `src/hip_spec.hip` -- lossless speculative verification kernels (`k_verify_kvprep[_multi]`, `k_verify_postconv[_multi]`, `k_spec_cs_restore`, `k_attn_verify[_kivi]_gqa[_multi]`, `k_attn_paged[_kivi]_shared_b`), included by `src/hip_paged.hip`.
 * `src/hip_iq4.hip` -- the IQ4 codebook, `deq16_iq4nl/_iq4xs`, the Q8_0 embedding row.
 
 After `python3 hip/gen.py ...`, `git diff src/kernels.hip` must be empty (as root: `git -c safe.directory=/w`).

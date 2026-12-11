@@ -37,8 +37,8 @@ Three runnable forms, cheapest first. They exist because the traps above are inv
 ## Paged K/V and batched decode
 
 The paged cache, the batched decode path, and both `--kv-disk` tiers (dense and paged, fp16 and
-`--kv8`) keep both self-check forms exact; `tests/paged_batch.rs`, `tests/dense_disk_bitexact.rs`
-and `tests/paged_disk_bitexact.rs` run alpha 0, `1e-30`, `1 --loop-cd-pass 2` and the default alpha.
+`--kv8`) keep both self-check forms exact; `tests/paged_core/streams_snap_batch.rs`, `tests/disk_tier_e2e/dense_disk.rs`
+and `tests/disk_tier_e2e/paged_disk.rs` run alpha 0, `1e-30`, `1 --loop-cd-pass 2` and the default alpha.
 
 * **Prefill** on pages: the contrast tail runs the *decode* path at the chunk's last position, so
   that position's K/V row is snapshotted through the page table (`k_loopcd_kv_paged`, raw byte copies
@@ -79,8 +79,8 @@ and the contrast tail runs at the end of the chunk). With the chat template that
 `<|content_thinking|>`, so a templated turn barely moves; with `--raw` it does.
 
 Note: the conv history the prefill contrast reads at that position is the final pass's, since the
-prefill never ran an earlier pass through the tail. The Metal-only `BatchEngine` (`src/batch.rs`)
-does not implement `--loop-cd`.
+prefill never ran an earlier pass through the tail. The upstream Metal `BatchEngine` does not
+implement `--loop-cd`.
 
 ## Cost and behaviour
 

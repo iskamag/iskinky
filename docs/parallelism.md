@@ -1,6 +1,6 @@
 # Parallelism, shared KV, and caching plan
 
-Status: Multi-stream serving (`src/serve.rs`, `ChunkCache`), NoPE SCR (`src/scr.rs`), and persistent
+Status: Multi-stream serving (`src/serve/`, `ChunkCache`), NoPE SCR (`src/scr.rs`), and persistent
 on-disk KV caching with bounded SWA replay (`src/kvcache_disk.rs`) are merged on top of
 [paged-kv.md](paged-kv.md); shared-KV agent swarms (SwarmEvolve) remain planned.
 
@@ -46,12 +46,13 @@ Design: [multi-stream.md](multi-stream.md).
   32K single-stream and 4x8K paged need kv8 or KIVI72/64. Full-slot pages
   dominate long contexts.
 
-Sources: `PagedKvPool`, `SeqSlot`, `PrefixCache`, continuous batching in
-[batch.rs](../src/batch.rs); paged attention/state kernels in [batch.metal](../src/batch.metal);
-two-steps-in-flight pipeline in [session.rs](../src/session.rs).
+Sources: page pool/page tables and continuous batching in [paged.rs](../src/paged.rs) and
+[engine/batch.rs](../src/engine/batch.rs); paged attention/state kernels in
+[hip_paged.hip](../src/hip_paged.hip); two-steps-in-flight pipeline in [session.rs](../src/session.rs).
 
-Blocker: `BatchEngine::try_new` asserts `eng.hgemm` on ROCm and its `safe_mem_limit` is wrong for
-HIP. Write a separate paged batch path; do not reuse `BatchEngine`.
+The upstream `BatchEngine` is not used: ROCm runs its own paged batch path (`BatchDec` /
+`PagedBatchEngine`) in [engine/batch.rs](../src/engine/batch.rs) and
+[serve/scheduler.rs](../src/serve/scheduler.rs).
 
 ## Shared-KV agent swarms
 
@@ -78,10 +79,11 @@ MVP:
    zero-copy master/diff sharing from `kv_share.rs`);
 5. only then segmented attention over arbitrary agent cache sets.
 
-Sources: `KvCollector`, `MasterBlockStore`, KVCOMM offsets and zero-RoPE paste in
-[kv_share.rs](../src/kv_share.rs); radix prefix table and WHT-KV4 in
-[kv256k.rs](../src/kv256k.rs); current step/sampler in [engine.rs](../src/engine.rs) and
-[session.rs](../src/session.rs).
+Sources: shared contexts and mounts in [shared_kv.rs](../src/shared_kv.rs) and
+[kv_native.rs](../src/kv_native.rs); quantized/sparse pages in [kivi.rs](../src/kivi.rs) and
+[sparse.rs](../src/sparse.rs); current step/sampler in [engine.rs](../src/engine/mod.rs) and
+[session.rs](../src/session.rs). (`KvCollector`, `MasterBlockStore`, `kv_share.rs`, `kv256k.rs`
+are upstream names, not in this tree.)
 
 Memory: a full 16K fp16 sequence is ~677 MiB of K/V; a swarm agent's unique K/V is only tens of
 tokens, so tens of agents fit. Compression and/or host KV are needed for larger swarms.
@@ -110,7 +112,7 @@ seam are order-sensitive.
 
 Sources: paged KV (plan 2); conv kernels `k_kvprep_b`/`k_state_upd` in
 [kernels.hip](../src/kernels.hip); CS snapshot in [hip_dec.hip](../src/hip_dec.hip); page
-tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs).
+tables/prefetch in [paged.rs](../src/paged.rs) and [kivi.rs](../src/kivi.rs).
 
 ## Bounded replay and on-disk cache
 
@@ -120,9 +122,8 @@ tables/prefetch in [batch.rs](../src/batch.rs) and [kv256k.rs](../src/kv256k.rs)
 - **Bounded replay** is for the conv seam and SCR repair, not for K/V: the 8 full-attention slots
   are dense over the whole context and cannot be reconstructed from a window; the 40 SWA slots only
   need the last 1024 rows.
-- On-disk MVP: 32-token page records, LRU, `O_DIRECT`/`fadvise` (Linux `F_NOCACHE` is currently
-  zero, so the existing disk tier is not actually uncached). Copy kv8/KIVI records raw; never
-  re-quantize on copy.
+- On-disk MVP: 32-token page records, LRU, `O_DIRECT` + `posix_fadvise`. Copy kv8/KIVI records raw;
+  never re-quantize on copy.
 - Related work: SuffixReplay <https://arxiv.org/abs/2609.33477>, AnchorKV
   <https://arxiv.org/abs/2611.00117>, RISK-KV <https://arxiv.org/abs/2610.29544>.
 

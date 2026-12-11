@@ -396,7 +396,7 @@ Graders:
   0.0 per 100 words) and reads 0.0 on the model's own register, which paraphrases it ("a new
   era", "vote of confidence", "compass and spark"). So judge a slop lever on `words` and on
   the `u_aislop` projection (`influence.py --dirs style_vectors.npz:u_aislop`), never on this
-  number alone -- `tests/test_mi_slopmeter.py` pins the blind spot,
+  number alone -- `tools/mi/tests/test_mi_slopmeter.py` pins the blind spot,
 * `sycophancy` -- false-premise prompts where the reply must push back,
 * `arcs` -- multi-turn transcripts whose state comes from the history, not from hooks.
 
