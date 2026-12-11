@@ -16,7 +16,7 @@ cargo build --release
 ./target/release/inkling bench -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -p "..." -n 32 -c 2048 --effort none
 ./target/release/inkling info  -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf
 ./target/release/inkling serve-paged -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
-    --kivi72 --loop-cd 0.35 --qualia ref/champions/inkling-full-sauce.qualia \
+    --kivi72 --loop-cd 0.35 --qualia ref/mi/modules/gigainkling_v2.q2 \
     --spec-lookup --cpu-offload -c 16384 -b 8 --port 8090 --effort low
 ```
 

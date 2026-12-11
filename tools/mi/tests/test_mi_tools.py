@@ -30,9 +30,9 @@ from tools.mi import vocab as V  # noqa: E402
 from tools.mi import weightspace as W  # noqa: E402
 
 ART = REPO / "ref/mechinterp-weightspace"
-FULL_SAUCE = ART / "inkling-full-sauce.qualia"
-CALIBRATED = ART / "inkling-calibrated.qualia"
 CHAMPIONS = REPO / "ref/champions"
+FULL_SAUCE = CHAMPIONS / "inkling-full-sauce.qualia"
+CALIBRATED = CHAMPIONS / "inkling-calibrated.qualia"
 ARCHIVE = Path(os.environ.get("MI_ARTIFACTS", ART))
 HAVE_ARCHIVE_TENSORS = (ARCHIVE / "personality_vectors.npz").exists()
 
@@ -880,10 +880,6 @@ class TestChampionManifest(unittest.TestCase):
             self.assertEqual(q.counts()["bias"], entry["sections"]["bias"])
             self.assertEqual(q.counts()["meta_bytes"], entry["sections"]["meta_bytes"])
             q.validate(strict=True)
-        self.assertEqual((CHAMPIONS / "inkling-full-sauce.qualia").read_bytes(),
-                         FULL_SAUCE.read_bytes())
-        self.assertEqual((CHAMPIONS / "inkling-calibrated.qualia").read_bytes(),
-                         CALIBRATED.read_bytes())
 
 
 @unittest.skipUnless(HAVE_ARCHIVE_TENSORS, "needs the full research archive (MI_ARTIFACTS)")
