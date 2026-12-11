@@ -371,8 +371,14 @@ __device__ __forceinline__ void at_proto_fold(AttnStageT<QT> & S, const ProtoFol
     float tc[3];
     #pragma unroll
     for (int h = 0; h < 3; h++) {
-        tc[h] = (live_tile && pf.proto_only == 0u && pf.pages > 0u && pf.tcut != nullptr && isfinite(pf.tcut[h]))
+        float t = (live_tile && pf.proto_only == 0u && pf.pages > 0u && pf.tcut != nullptr && isfinite(pf.tcut[h]))
             ? pf.tcut[h] : 1e30f;
+        // Clamp sub-block `T_cut` by each row's own exact attended max raw logit so a row whose
+        // query peaks lower than the sub-block mean-Q never lets background prototypes out-vote it.
+        if (row && live_tile && pf.proto_only == 0u && pf.pages > 0u && isfinite(m[h])) {
+            t = fminf(t, m[h] + S.sk[r0 + h]);
+        }
+        tc[h] = t;
     }
 
     __shared__ float mod_tot_sh;
