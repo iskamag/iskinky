@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Entropy / conditional-mean ceiling analysis over a cap dump."""
-import sys, json, numpy as np
+import os, sys, json, numpy as np
 from fit import gguf_open, read_cap, tnorm_rows, load_f32, cos_rows
 
-model = '/home/iskam/AI/Inkling-2-Mini-AD-IQ4_XS.gguf'
+model = os.environ.get('INK_MODEL', '/models/Inkling-2-Mini-AD-IQ4_XS.gguf')
 cap = read_cap('art/cap_train.bin')
 kvs, tensors, data = gguf_open(model)
 norm_w = load_f32(model, tensors, data, 'token_embd_norm.weight')

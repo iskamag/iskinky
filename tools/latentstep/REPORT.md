@@ -241,10 +241,10 @@ Calibration command:
 
 ```sh
 # program-search task: 4 independent one-shot samples, one load
-flock /home/iskam/src/vibe/newinky/.inkling-gpu.lock docker exec -w /w/latent-wt/tools/latentstep ink   env INK_VRAM_RESERVE=536870912 /w/latent-wt/target/release/inkling batch-paged   -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -c 8192 -b 4 --prompts art/cal/prompts_cp4.txt   -n 5000 --temp 0.8 --seed 11 --effort none > art/cal/cp_batch4_n5000.txt
+flock /w/.inkling-gpu.lock docker exec -w /w/latent-wt/tools/latentstep ink   env INK_VRAM_RESERVE=536870912 /w/latent-wt/target/release/inkling batch-paged   -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf -c 8192 -b 4 --prompts art/cal/prompts_cp4.txt   -n 5000 --temp 0.8 --seed 11 --effort none > art/cal/cp_batch4_n5000.txt
 uv run --python 3.12 --with numpy --with scipy python score_cp.py art/cal/cp_batch4_n5000.txt
 # code agent: one server + nobs runs, all inside the lock
-flock /home/iskam/src/vibe/newinky/.inkling-gpu.lock env TASK_DIR=.../task/repo_hard \
+flock /w/.inkling-gpu.lock env TASK_DIR=.../task/repo_hard \
   tools/latentstep/agent_bench.sh hard 2
 ```
 
@@ -301,7 +301,7 @@ docker exec -w /w/latent-wt/tools/latentstep ink flock /w/.inkling-gpu.lock \
   -m /models/Inkling-2-Mini-AD-IQ4_XS.gguf --probe-spec art/probe_spec.json \
   --prompts data/train_lines.txt -n 1 --raw --out art/probe_train
 # fits (host, no GPU)
-uv run --python 3.12 --with numpy python fit.py --model /home/iskam/AI/Inkling-2-Mini-AD-IQ4_XS.gguf \
+uv run --python 3.12 --with numpy python fit.py --model /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
   --mode hard --lambda 4 --out art/fit_hard.wav
 # 32-step table
 tools/latentstep/run.sh roll --steps 32 --spec spec_final.txt --selfnll 1 --out art/final32.txt
@@ -310,7 +310,7 @@ tools/latentstep/run.sh dagger --w art/fit_hard.wav --rounds 4 --lambda 4 --out 
 # 2-agent bus demo
 tools/latentstep/run.sh swarm --steps 32 --n 24
 # task calibration: code agent and program search
-flock /home/iskam/src/vibe/newinky/.inkling-gpu.lock env TASK_DIR=$PWD/tools/latentstep/task/repo_hard \
+flock /w/.inkling-gpu.lock env TASK_DIR=$PWD/tools/latentstep/task/repo_hard \
   tools/latentstep/agent_bench.sh hard 2
 uv run --python 3.12 --with numpy --with scipy python score_cp.py art/cal/cp_batch4_n5000.txt
 ```

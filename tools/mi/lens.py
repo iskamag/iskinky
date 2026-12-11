@@ -7,6 +7,7 @@ zero Colab, bit-faithful to the served IQ4_XS/IQ4_NL/Q8_0 checkpoint.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -34,7 +35,7 @@ from tools.mi.qualia_io import (  # noqa: E402
 )
 from tools.mi.vocab import Vocab  # noqa: E402
 
-DEFAULT_GGUF = Path("/home/iskam/AI/Inkling-2-Mini-AD-IQ4_XS.gguf")
+DEFAULT_GGUF = Path(os.environ.get("INK_MODEL", "/models/Inkling-2-Mini-AD-IQ4_XS.gguf"))
 E, FF, N_EXP, TOPK, N_EXEC = 2304, 1152, 128, 8, 48
 NH, NKV, HD = 24, 8, 128
 

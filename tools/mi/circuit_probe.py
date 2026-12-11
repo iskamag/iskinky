@@ -18,8 +18,8 @@ than a transcoder encoder row; `W_dec @ grad` becomes `W_down @ grad` for the ro
 
 Stages (run on the Colab VM):
     python3 circuit_probe.py selftest
-    python3 circuit_probe.py capture --limit 8 --max-new 900 --temp 1.0 --out /content/out
-    python3 circuit_probe.py analyze --out /content/out
+    python3 circuit_probe.py capture --limit 8 --max-new 900 --temp 1.0 --out ./out
+    python3 circuit_probe.py analyze --out ./out
 
 Pure functions are numpy-only so `tools/mi/tests` can run them without torch.
 """
@@ -1069,7 +1069,7 @@ def main(argv=None):
     ap.add_argument("--dtype", default="bf16", choices=("bf16", "fp32", "auto"))
     ap.add_argument("--loader", default="hf", choices=("archive", "hf"))
     ap.add_argument("--dirs", default="lever_dirs.npz")
-    ap.add_argument("--out", default="/content/out")
+    ap.add_argument("--out", default="out")
     ap.add_argument("--prompts")
     ap.add_argument("--bench", default="DISCOVERY_BENCH")
     ap.add_argument("--limit", type=int, default=4)

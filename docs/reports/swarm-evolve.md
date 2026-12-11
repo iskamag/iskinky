@@ -6,7 +6,7 @@ page-pool sizing/retirement bug (not a kernel loop) and now completes in 32.5 s.
 hand-written kernel was changed. `wa.bin` is not committed (`.gitignore`); `tools/fit_wa.py` is the
 precompute.
 
-Branch `feat/latent-swarm` in `/w/swarm-wt` (host `/home/iskam/src/vibe/newinky/swarm-wt`).
+Branch `feat/latent-swarm` in `/w/swarm-wt`.
 
 ## 0. Commits and files
 
@@ -49,7 +49,7 @@ CARGO_TARGET_DIR=/w/erisinky/target tools/inkdev.sh unit
 
 # independent W_a precompute (host; the NumPy wheel bundles OpenBLAS)
 uv run --python 3.12 --with numpy python tools/fit_wa.py \
-  --model /home/iskam/AI/Inkling-2-Mini-AD-IQ4_XS.gguf \
+  --model /models/Inkling-2-Mini-AD-IQ4_XS.gguf \
   --vocab 200058 --holdout 50 --rho-rel 1e-4 --out wa.bin --json /tmp/wa_full.json
 
 # E3 (under flock via inkdev)

@@ -36,12 +36,15 @@ fn hip_inputs_hash(arch: &str) -> u64 {
     h.finish()
 }
 
-fn build_kernels(so: &str, kv8: bool, arch: &str) {
+fn build_kernels(so: &str, kv8: bool, arch: &str, rocm: &str) {
+    let rocm_inc = format!("{rocm}/include");
+    let rocm_lib = format!("{rocm}/lib");
+    let rpath = format!("-Wl,-rpath,{rocm_lib}");
     let mut cmd = Command::new(std::env::var("HIPCC").unwrap_or_else(|_| "hipcc".into()));
     cmd.arg(format!("--offload-arch={arch}"))
-        .args(["-O3", "-shared", "-fPIC", "-I", "hip", "-I", "/opt/rocm/include"]);
+        .args(["-O3", "-shared", "-fPIC", "-I", "hip", "-I", &rocm_inc]);
     if kv8 { cmd.arg("-DKV8"); }
-    cmd.args(["-L", "/opt/rocm/lib", "-lrocblas", "-Wl,-rpath,/opt/rocm/lib"])
+    cmd.args(["-L", &rocm_lib, "-lrocblas", &rpath])
         .arg("src/hip_prefill.hip").args(["-o", so]);
     println!("cargo:warning=building HIP kernels for {arch}{}", if kv8 { " (kv8)" } else { "" });
     let st = cmd.status().expect("hipcc not found (set HIPCC or run inside the rocm image)");
@@ -56,6 +59,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/stb_image_wrap.c");
     println!("cargo:rerun-if-env-changed=INK_GPU_ARCH");
     println!("cargo:rerun-if-env-changed=HIPCC");
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    let rocm = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
 
     let out = std::env::var("OUT_DIR").unwrap();
     // Compile tiny zero-dependency stb_image wrapper for multimodal PNG/JPEG/BMP/GIF decoding on CPU.
@@ -102,8 +107,10 @@ fn main() {
         let so8_tmp = format!("{so8_s}.tmp.{}", std::process::id());
         let a1 = arch.clone();
         let a2 = arch.clone();
-        let t1 = std::thread::spawn(move || build_kernels(&so_tmp, false, &a1));
-        let t2 = std::thread::spawn(move || build_kernels(&so8_tmp, true, &a2));
+        let r1 = rocm.clone();
+        let r2 = rocm.clone();
+        let t1 = std::thread::spawn(move || build_kernels(&so_tmp, false, &a1, &r1));
+        let t2 = std::thread::spawn(move || build_kernels(&so8_tmp, true, &a2, &r2));
         t1.join().expect("fp16 hipcc panicked");
         t2.join().expect("kv8 hipcc panicked");
         std::fs::rename(format!("{so_s}.tmp.{}", std::process::id()), &so).unwrap();
@@ -111,19 +118,19 @@ fn main() {
     } else {
         if need_fp16 {
             let tmp = format!("{so_s}.tmp.{}", std::process::id());
-            build_kernels(&tmp, false, &arch);
+            build_kernels(&tmp, false, &arch, &rocm);
             std::fs::rename(&tmp, &so).unwrap();
         }
         if need_kv8 {
             let tmp = format!("{so8_s}.tmp.{}", std::process::id());
-            build_kernels(&tmp, true, &arch);
+            build_kernels(&tmp, true, &arch, &rocm);
             std::fs::rename(&tmp, &so8).unwrap();
         }
     }
     println!("cargo:rustc-env=INK_KERNELS_SO={so_s}");
     println!("cargo:rustc-env=INK_KERNELS_KV8_SO={so8_s}");
     // link the HIP runtime and load it at run time without LD_LIBRARY_PATH gymnastics
-    println!("cargo:rustc-link-search=native=/opt/rocm/lib");
+    println!("cargo:rustc-link-search=native={rocm}/lib");
     println!("cargo:rustc-link-lib=dylib=rocblas");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/opt/rocm/lib");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{rocm}/lib");
 }

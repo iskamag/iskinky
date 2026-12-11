@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic code-agent benchmark: naked AgenticMissionCodec
-# Must be invoked under the GPU lock:  flock /home/iskam/src/vibe/newinky/.inkling-gpu.lock agent_bench.sh naked 3
+# Must be invoked under the GPU lock:  flock /w/.inkling-gpu.lock agent_bench.sh naked 3
 set -euo pipefail
 ARM=${1:-naked}; SEEDS=${2:-3}
 HERE="$(cd "$(dirname "$0")" && pwd)"

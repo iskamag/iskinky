@@ -106,8 +106,8 @@ so a direction is a known feature. `circuit_probe.py` captures what writes into 
 ```sh
 # one load, one forward per (trace, arm): prompt + stored thinking text, prefill only
 python3 circuit_probe.py prefill_all --loader archive --dirs lever_dirs.npz \
-    --traces circuit_traces.json --attn --top-k 256 --out /content/out
-python3 circuit_probe.py summary --dirs lever_dirs.npz --top-k 256 --out /content/out
+    --traces circuit_traces.json --attn --top-k 256 --out ./out
+python3 circuit_probe.py summary --dirs lever_dirs.npz --top-k 256 --out ./out
 # score the captures against the engine's own down projection, no 49 GiB host load
 python3 tools/mi/circuit_score.py --captures target/mi/colab_out \
     --gguf /models/Inkling-2-Mini-AD-IQ4_XS.gguf --dirs target/mi/lever_dirs.npz \
