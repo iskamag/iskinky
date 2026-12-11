@@ -2801,11 +2801,12 @@ impl Engine {
         })
     }
 
-    /// Whether sparse prefill publishes and reads the Cross-Layer Ballot Carry (the default).
-    /// `INK_SPARSE_BALLOT_PREFILL=0` disables it for A/B measurement: a carried page spends one of
-    /// `top_k` slots, so its value scales with `1/k` (it is a recall aid, not a diffuse-quality one).
+    /// Whether sparse prefill publishes and reads the Cross-Layer Ballot Carry (off by default).
+    /// A carried page spends one of `top_k` slots across an entire 16-token prefill sub-block,
+    /// starving the other 15 tokens and amplifying end-of-sub-block distractors at small `k`.
+    /// Decode ballot carry remains on by default; `INK_SPARSE_BALLOT_PREFILL=1` opts in for A/B.
     pub(super) fn sparse_ballot_prefill(&self) -> bool {
-        std::env::var("INK_SPARSE_BALLOT_PREFILL").ok().as_deref() != Some("0")
+        std::env::var("INK_SPARSE_BALLOT_PREFILL").ok().as_deref() == Some("1")
     }
 
     /// Exact number of pages `sparse_select_batch_gpu` will emit for a prefill request with
