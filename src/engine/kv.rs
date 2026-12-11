@@ -11,7 +11,7 @@ pub(super) fn page_set_slots(streams: usize) -> usize { 4 * streams }
 /// Dedicated `page_sets` slots for per-sub-block 16-tok E8 sparse prefill (`encode_prefill_packed_core`
 /// and `encode_prefill_ex`), disjoint from decode/verify/prefetch slots.
 pub(super) fn pf_sparse_slots(streams: usize, chunk: usize) -> usize {
-    (chunk.div_ceil(16) + streams).max(32)
+    (chunk.div_ceil(8) + streams).max(64)
 }
 
 impl Engine {
@@ -3280,7 +3280,7 @@ impl Engine {
                 sink_off: req.sink_off,
                 cand_c0: c0 as u32,
                 cand_c1: c1_lim as u32,
-                proto_flags,
+                proto_flags: proto_flags | (req.q_len.max(1) << 16),
             });
             out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
         }
@@ -3447,7 +3447,7 @@ impl Engine {
         &self, e: &Enc, seq: usize, list_slot: usize, slot_i: usize, total_pages: usize,
         q_off: u32, sink_off: u32, qclip_w: u32, tau: f32, parity: usize,
     ) -> (u32, usize) {
-        let req = QuestSelectReq { seq, list_slot, total_pages, cand_end: None, q_off, sink_off, tau, parity, emit_pf: true };
+        let req = QuestSelectReq { seq, list_slot, total_pages, cand_end: None, q_off, q_len: 1, sink_off, tau, parity, emit_pf: true };
         self.sparse_select_batch_gpu(e, slot_i, qclip_w, &[req])[0]
     }
 

@@ -139,7 +139,7 @@ struct E8BatchReq {
     uint  sink_off;     // float offset in A for sink[24] (0xFFFFFFFF = disable ProtoMem for this req)
     uint  cand_c0;      // reserved / candidate range lo
     uint  cand_c1;      // reserved / candidate range hi
-    uint  proto_flags;  // bit 1 = pure k=0 parametric mode (ignore T_cut clamp, use full M_tot)
+    uint  proto_flags;  // bit 1 = pure k=0 parametric mode; bits 16..31 = q_len (0/1 = single Q, >1 = mean of q_len contiguous Qs)
 };
 
 // Shared / per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQ2` v2).
@@ -847,13 +847,21 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         && (sd.mu_var_ptr != 0ull) && (sd.off_ptr != 0ull) && (sd.post_ptr != 0ull) && ((sd_probe > 0u ? sd_probe : a.subq_probe) > 0u);
 
     // 1. Prepare 3 scaled native query heads of group g (threads 0..127).
+    //    When `q_len > 1` (sparse prefill sub-block mean-Q), average `q_len` contiguous query
+    //    vectors starting at `rq.q_off` in registers before `qclip` + `QK_CLIP` + `tau` scaling.
     if (tid < 128u) {
         const float * qptr = A + (ulong) rq.q_off;
         const float * qclip = (const float *) (PB + a.qclip_w);
+        const uint q_len = max(rq.proto_flags >> 16, 1u);
+        const float inv_ql = 1.0f / float(q_len);
         #pragma unroll
         for (int h = 0; h < 3; h++) {
             const uint H = g * 3u + (uint) h;
-            const float v = qptr[H * HD + tid] * qclip[H * HD + tid];
+            float qsum = 0.0f;
+            for (uint qi = 0u; qi < q_len; qi++) {
+                qsum += qptr[((ulong) qi * NH + H) * HD + tid];
+            }
+            const float v = (qsum * inv_ql) * qclip[H * HD + tid];
             q_sh[h][tid] = v;
             const float s = simd_sum(v * v);
             if (lane == 0u) red[sg][h] = s;

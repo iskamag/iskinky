@@ -15,14 +15,15 @@ type PackedMetaOffs = (
     [u32; 2], // per-tile fused-fold word, [tile size]
 );
 
-/// Offsets into `packed_meta` for single-stream sparse prefill's 1-launch `k_attn_b_*_packed16`.
-type SingleSparseMeta = (usize, usize, u32, u32, u32, u32, u32, u32, bool);
+/// Offsets into `packed_meta` for single-stream sparse prefill's 1-launch `k_attn_b_*_packed`.
+type SingleSparseMeta = (usize, usize, u32, u32, u32, u32, u32, u32, bool, bool);
 
 #[derive(Clone, Copy)]
 pub(super) struct PfSparseSub {
     seq: usize,
     list_slot: usize,
     q_tok_idx: usize,
+    q_len: u32,
     q_pos: usize,
     done_pages: usize,
     total_pages: usize,
@@ -470,7 +471,7 @@ impl Engine {
         let pf_sparse_meta: Option<SingleSparseMeta> = if self.paged_mode && pf_sparse {
             let (sink_pages, recent_pages) = self.sparse_window();
             let slot_cap = self.pf_sparse_slot_cap();
-            let mut sb_len = 16usize;
+            let mut sb_len = 8usize;
             while t.div_ceil(sb_len) > slot_cap && sb_len < t { sb_len *= 2; }
             let n_sb = t.div_ceil(sb_len);
             let list_stride = self.list_stride();
@@ -495,7 +496,7 @@ impl Engine {
             } else {
                 ((p0 + t) & !(crate::paged::KV_BLK - 1)) as u32
             };
-            let use_qt16 = t >= 16;
+            let use_qt16 = sb_len >= 16 && t >= 16;
             let aqt = if use_qt16 { 16usize } else { 8usize };
             let n_tiles = t.div_ceil(aqt);
             let mut meta: Vec<u32> = Vec::with_capacity(n_tiles * 10);
@@ -506,17 +507,17 @@ impl Engine {
                 meta.extend_from_slice(&[seq as u32, q as u32, (p0 + q) as u32, nq as u32]);
             }
             let sel_off0 = meta.len() as u32;
-            for ti in 0..n_tiles { meta.push(sb_sel[(ti * aqt) / sb_len].0); }
+            for ti in 0..n_tiles { meta.push(sb_sel[((ti * aqt) / sb_len).min(n_sb - 1)].0); }
             let nkeys0 = meta.len() as u32;
-            for ti in 0..n_tiles { meta.push(sb_sel[(ti * aqt) / sb_len].1); }
+            for ti in 0..n_tiles { meta.push(sb_sel[((ti * aqt) / sb_len).min(n_sb - 1)].1); }
             let fold0 = meta.len() as u32;
-            for ti in 0..n_tiles { meta.push(sb_fold[(ti * aqt) / sb_len]); }
+            for ti in 0..n_tiles { meta.push(sb_fold[((ti * aqt) / sb_len).min(n_sb - 1)]); }
             let tail0 = meta.len() as u32;
             for _ in 0..n_tiles { meta.push(tail_pos0); }
             let loc0 = meta.len() as u32;
             for _ in 0..n_tiles { meta.extend_from_slice(&[0u32, p0 as u32]); }
             let meta_slot = self.alloc_packed_meta(&meta);
-            Some((meta_slot, n_tiles, qtiles_off, sel_off0, nkeys0, fold0, tail0, loc0, use_qt16))
+            Some((meta_slot, n_tiles, qtiles_off, sel_off0, nkeys0, fold0, tail0, loc0, use_qt16, logits))
         } else { None };
         let tap_on = self.dspark_enabled();
         self.wstream_begin(t);
@@ -814,15 +815,15 @@ impl Engine {
             let min_kpos = if l.swa { opts.swa_min_kpos as u32 } else { 0 };
             let mut pa = PagedBAttnArgs { a: aa, n_pages, slot: slot_i, pt_wrap: wrap, min_kpos, ..Default::default() };
             let kind = if l.swa { 0 } else { 1 };
-            if let (false, Some((meta_slot, n_tiles, qtiles_off, sel_off0, nkeys0, fold0, tail0, loc0, use_qt16))) = (l.swa, pf_sparse_meta) {
-                // Sparse Quest full-attention prefill: score the pages older than each sub-block's own
-                // last token, keeping the newest `recent` pages dense for exact causal self-attention,
-                // then dispatch ALL tiles in ONE `(n_tiles, NKV, 1)` `k_attn_b_*_packed16` launch.
+            if let (false, Some((meta_slot, n_tiles, qtiles_off, sel_off0, nkeys0, fold0, tail0, loc0, use_qt16, want_logits))) = (l.swa, pf_sparse_meta) {
+                // Sparse Quest full-attention prefill: score the pages older than each 8-token
+                // sub-block using its mean-Q (exact last token on the final logits sub-block),
+                // keeping the newest `recent` pages dense, then dispatch ALL tiles in ONE launch.
                 let fold = self.sparse_prefill_fold();
                 let done_pages = p0 / crate::paged::KV_BLK;
                 let (sink_pages, recent_pages) = self.sparse_window();
                 let slot_cap = self.pf_sparse_slot_cap();
-                let mut sb_len = 16usize;
+                let mut sb_len = 8usize;
                 while t.div_ceil(sb_len) > slot_cap && sb_len < t { sb_len *= 2; }
                 let n_sb = t.div_ceil(sb_len);
                 let mut pf_reqs: Vec<QuestSelectReq> = Vec::with_capacity(n_sb);
@@ -833,12 +834,14 @@ impl Engine {
                     let sb_total_pages = sb_last_pos / crate::paged::KV_BLK + 1;
                     let cand_end = sb_total_pages.saturating_sub(recent_pages).max(sink_pages).min(sb_total_pages);
                     let tau = 1.0 + self.log_alpha * (((sb_last_pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+                    let tail_exact = want_logits && sb + 1 == n_sb;
                     pf_reqs.push(QuestSelectReq {
                         seq,
                         list_slot: self.pf_sparse_list_slot(sb),
                         total_pages: sb_total_pages,
                         cand_end: Some(cand_end),
-                        q_off: b.q + ((sb1 - 1) * NH * HD) as u32,
+                        q_off: b.q + ((if tail_exact { sb1 - 1 } else { sb0 }) * NH * HD) as u32,
+                        q_len: if tail_exact { 1 } else { (sb1 - sb0) as u32 },
                         sink_off: u32::MAX,
                         tau,
                         parity: 0,
@@ -1492,13 +1495,14 @@ impl Engine {
             (off, klo_off, n)
         };
         let use_big_qt = !is_wide_verify && total_t > 16;
+        let need_qt8 = use_big_qt && (any_swa_wrap || self.sparse_prefill_wanted());
         let (qtiles_off, qtile_klo_off, n_qtiles) = build_qtiles(&mut meta, if use_big_qt { 16 } else { 8 });
-        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if use_big_qt && any_swa_wrap {
+        let (qtiles8_off, qtile8_klo_off, n_qtiles8) = if need_qt8 {
             build_qtiles(&mut meta, 8)
         } else {
             (qtiles_off, qtile_klo_off, n_qtiles)
         };
-        let tile_qts = [if use_big_qt { 16 } else { 8 }, if use_big_qt && any_swa_wrap { 8 } else if use_big_qt { 16 } else { 8 }];
+        let tile_qts = [if use_big_qt { 16 } else { 8 }, if need_qt8 { 8 } else if use_big_qt { 16 } else { 8 }];
         let mut set_offs = [0u32; 8];
         for kind in 0..2 {
             for (qi, &qt) in tile_qts.iter().enumerate() {
@@ -1676,7 +1680,7 @@ impl Engine {
         // Pick sub-block length (power-of-two multiple of 64 >= max tile qt) so total sub-blocks
         // across all qualifying segments never exceeds `pf_sparse_slot_cap()`.
         let pf_slot_cap = self.pf_sparse_slot_cap();
-        let mut sb_len = 16usize;
+        let mut sb_len = 8usize;
         loop {
             let total_sbs: usize = pf_qual.iter().enumerate().filter_map(|(si, q)| {
                 q.map(|(_, is_single)| if is_single { 1 } else { segs[si].len.div_ceil(sb_len) })
@@ -1705,6 +1709,7 @@ impl Engine {
                                 seq: s.seq,
                                 list_slot,
                                 q_tok_idx: seg_t0[si],
+                                q_len: 1,
                                 q_pos: s.p0,
                                 done_pages: s.p0 / crate::paged::KV_BLK,
                                 total_pages,
@@ -1737,10 +1742,12 @@ impl Engine {
                                 let list_slot = self.pf_sparse_list_slot(pf_sparse_subs.len());
                                 let sel_off = ((list_slot * list_stride) as u32) | crate::sparse::SEL_PER_GROUP_BIT;
                                 let n_sel = self.sparse_selected_count_prefill(s.seq, cand_end, sb_total_pages);
+                                let tail_exact = s.want_logits && sb + 1 == n_sb;
                                 pf_sparse_subs.push(PfSparseSub {
                                     seq: s.seq,
                                     list_slot,
-                                    q_tok_idx: seg_t0[si] + sb1 - 1,
+                                    q_tok_idx: seg_t0[si] + if tail_exact { sb1 - 1 } else { sb0 },
+                                    q_len: if tail_exact { 1 } else { (sb1 - sb0) as u32 },
                                     q_pos: sb_last_pos,
                                     done_pages,
                                     total_pages: sb_total_pages,
@@ -1754,7 +1761,7 @@ impl Engine {
                                 let nt = s.len.div_ceil(qt);
                                 for q in 0..nt {
                                     let tile = tile_base[qi] + q;
-                                    let sub = (q * qt) / sb_len;
+                                    let sub = ((q * qt) / sb_len).min(n_sb - 1);
                                     let (sel, nk) = sb_sel[sub];
                                     meta[set_offs[4 + qi * 2] as usize + tile] = sel;
                                     meta[set_offs[4 + qi * 2 + 1] as usize + tile] = nk;
@@ -2406,7 +2413,7 @@ impl Engine {
             k2: if use_kivi && reader { lk } else { 0 }, v2: if use_kivi && reader { lv } else { 0 },
             cap2: if use_kivi && reader { tt } else { 0 }, p0_2: 0,
         };
-        let use_qt16 = hist_stride_opt.is_none() && t > 16 && (!l.swa || !any_swa_wrap);
+        let use_qt16 = hist_stride_opt.is_none() && t > 16 && (l.swa || pf_sparse_subs.is_empty()) && (!l.swa || !any_swa_wrap);
         let qi = if use_qt16 { 0usize } else { 1usize };
         let (q_off, klo_off, nq_grid) = if use_qt16 {
             (qtiles_off, qtile_klo_off, n_qtiles)
@@ -2428,6 +2435,7 @@ impl Engine {
                     total_pages: sub.total_pages,
                     cand_end: sub.cand_end,
                     q_off: b.q + (sub.q_tok_idx * NH * HD) as u32,
+                    q_len: sub.q_len,
                     sink_off: u32::MAX,
                     tau,
                     parity: 0,
@@ -2538,6 +2546,7 @@ impl Engine {
                         total_pages,
                         cand_end: None,
                         q_off: b.q + (t_idx * NH * HD) as u32,
+                        q_len: 1,
                         sink_off: b.sink + (t_idx * NH) as u32,
                         tau,
                         parity: pos & 1,
