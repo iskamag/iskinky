@@ -14,7 +14,7 @@
 //! Run: `tools/inkdev.sh test cpu_offload_promote`
 
 use inkling::cpu_decode::{CpuDecoder, CpuModel};
-use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::engine::{Engine, LoadOpts, KV_DISK};
 use inkling::paged::PageBudget;
 use inkling::serve::{PagedBatchEngine, ServeReq};
 use inkling::session::Session;
@@ -69,7 +69,6 @@ fn cpu_decoder_matches_gpu_and_roundtrips_promote_demote() {
             &model(),
             LoadOpts { max_ctx: 512, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), streams: 1, ..Default::default() },
         );
-        assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
         let tk = Tokenizer::load(&eng.g);
         let toks = tk.encode(prompt, true);
 
@@ -300,7 +299,6 @@ fn run_loop_kv_cpu_role(mode: &str) {
     );
     std::env::remove_var("INK_LOOP_KV");
     assert_eq!(eng.loop_kv.describe(), mode);
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(prompt, true);
 

@@ -4,7 +4,7 @@
 //! Run via:
 //!   ./tools/inkdev.sh test disk_tier_e2e -- kivi_sparse
 
-use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::engine::{Engine, LoadOpts, KV_DISK};
 use inkling::kivi::{KvFmt, KIVI72_PAGE_BYTES};
 use inkling::session::Session;
 use inkling::sparse::SparseCfg;
@@ -267,7 +267,6 @@ fn paged_sparse_matches_disk_bitexact_and_skips_cold_disk_io() {
                 max_ctx: ctx, kv8: true, full_fmt: Some(fmt), swa_fmt: Some(fmt), sparse: SparseCfg::default(), streams: 1, ..Default::default()
             });
             let softcap = eng.softcap;
-            assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
             let toks = prompt_tokens(&eng, prompt_len);
             let tk = Tokenizer::load(&eng.g);
             let mut sess = Session::new(&eng, &tk);

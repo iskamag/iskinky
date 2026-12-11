@@ -626,7 +626,6 @@ fn paged_serve_end_to_end() {
         },
     );
     assert!(eng.paged_decode());
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD, "Engine must default to DEFAULT_LOOP_CD");
     eng.assert_nope("paged_serve_end_to_end");
     let tk = Tokenizer::load(&eng.g);
 

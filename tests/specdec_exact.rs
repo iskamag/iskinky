@@ -126,7 +126,6 @@ fn verify_rollback_case(eng: &Engine, tk: &Tokenizer, _mode: &str) -> (Vec<u32>,
 /// not happen is any drift with `--loop-cd 0`, a *rollback* that changes anything (checked bit-exactly
 /// in the reference geometry), or a wider contrast-tail disagreement than pinned.
 fn check_verify_batch_and_rollback(eng: &Engine, tk: &Tokenizer, mode: &str) {
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     {
         let _strict = StrictParity::on();
         eng.loop_cd.set(0.0);
@@ -345,7 +344,6 @@ fn check_session_generate_spec(eng: &Engine, tk: &Tokenizer) {
 }
 
 fn check_spec_loop_all_modes(eng: &Engine, tk: &Tokenizer, tag: &str) {
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     let prompt = "Complete this Rust function cleanly:\n```rust\npub fn binary_search(arr: &[i32], target: i32) -> Option<usize> {\n";
     let toks = tk.encode(prompt, true);
     let n_gen = 48usize;

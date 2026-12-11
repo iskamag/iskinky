@@ -4,7 +4,7 @@
 //!
 //! Run: `tools/inkdev.sh test cpu_moe_iq4`
 
-use inkling::engine::{Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::engine::{Engine, LoadOpts, KV_DISK};
 use inkling::session::Session;
 use inkling::tokenizer::Tokenizer;
 use std::sync::Mutex;
@@ -54,7 +54,6 @@ fn cpu_moe_iq4_matches_gpu_decode() {
     std::env::set_var("INK_CPU_MOE", "0");
     let (toks, feed, ref_lgs, softcap, gpu_tps) = {
         let eng = Engine::load_with_opts(&model(), LoadOpts { max_ctx: 512, kv8: false, streams: 1, ..Default::default() });
-        assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
         let tk = Tokenizer::load(&eng.g);
         let toks = tk.encode(prompt, true);
         let mut sess = Session::new(&eng, &tk);

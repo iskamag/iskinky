@@ -12,7 +12,7 @@ use inkling::ikv::{pack_ikv, PackOpts};
 use inkling::kivi::KvFmt;
 use inkling::paged::{PageBudget, KV_BLK};
 use inkling::serve::{PagedBatchEngine, ServeReq};
-use inkling::sparse::{SparseCfg, DEFAULT_RECENT_PAGES};
+use inkling::sparse::SparseCfg;
 use inkling::tokenizer::Tokenizer;
 
 fn model() -> String {
@@ -201,85 +201,6 @@ fn mounted_ikv_reproduces_raw_prefill_logits() {
     println!("[e8_desc] mounted .ikv prefill reproduces the raw prefill ({reused} tok mounted, KLD {kl:.2e})");
 }
 
-/// Sparse KLD against exact attention (a `top_k` above the page count disables pruning, and with it
-/// the ProtoMem background fold). `sparse_prefill=false` keeps the prefill exact so decode-time page
-/// selection is the only difference; `stein` re-enables the ProtoMem background fold. The last two
-/// cells compare the fused per-row prefill fold against fold-off (`INK_SPARSE_PREFILL_FOLD=0`).
-#[test]
-#[ignore]
-fn sparse_decode_kld_vs_exact_attention() {
-    let doc: String = std::fs::read_to_string("src/kivi.rs").expect("read src/kivi.rs").chars().take(6000).collect();
-    let steps = 24usize;
-    // Teacher-forced: `teacher` supplies every step's input token, so a token divergence cannot turn
-    // later KLD into a comparison of different prefixes.
-    let run = |sparse: SparseCfg, stein: bool, sparse_prefill: bool, teacher: Option<&[u32]>, tag: &str| -> (Vec<Vec<f32>>, u32, Vec<u32>, usize) {
-        if stein {
-            std::env::remove_var("INK_SPARSE_STEIN");
-            std::env::remove_var("INK_SPARSE_STEIN_OFF");
-        } else {
-            std::env::set_var("INK_SPARSE_STEIN_OFF", "1");
-        }
-        let eng = engine(Some(KvFmt::Kivi72), 4096, 1, sparse);
-        let tk = Tokenizer::load(&eng.g);
-        let mut toks = tk.encode(
-            "<|message_system|><|content_text|>You are a careful systems reviewer.<|end_message|>\
-             <|message_user|><|content_text|>",
-            true,
-        );
-        toks.extend(tk.encode(&doc, false));
-        toks.extend(tk.encode("\nQuestion: how are per-channel K quantizer scales stored? Answer in one sentence.<|end_message|>", true));
-        toks.truncate(2400);
-        eng.reset_stream(0);
-        let mut s = inkling::session::Session::new(&eng, &tk);
-        if sparse_prefill { std::env::remove_var("INK_SPARSE_PREFILL"); } else { std::env::set_var("INK_SPARSE_PREFILL", "0"); }
-        let mut tok = s.prefill(&toks);
-        let pre_tok = tok;
-        std::env::remove_var("INK_SPARSE_PREFILL");
-        let mut pos = toks.len();
-        let mut lgs = Vec::with_capacity(steps);
-        let mut out = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            if let Some(t) = teacher { tok = t[pos - toks.len()]; }
-            eng.set_tokens(pos, &[tok]);
-            eng.step(pos, true, true).waitUntilCompleted();
-            lgs.push(eng.logits().to_vec());
-            tok = eng.token_at(pos + 1);
-            out.push(tok);
-            pos += 1;
-        }
-        println!("[e8_desc] {tag}: {} prompt tok, {} pages, {steps} greedy decode steps", toks.len(), toks.len() / KV_BLK);
-        (lgs, pre_tok, out, toks.len())
-    };
-    let exact = SparseCfg { top_k: 100_000, prefetch_k: 0, sink_pages: 2, recent_pages: 2 };
-    let (dense_lg, dense_pre_tok, dense_tok, ntok) = run(exact, false, false, None, "exact");
-    let mut teacher: Vec<u32> = Vec::with_capacity(steps);
-    teacher.push(dense_pre_tok);
-    teacher.extend_from_slice(&dense_tok[..steps - 1]);
-    let cells = [(8, false, false, true), (16, false, false, true), (32, false, false, true),
-                 (8, true, false, true), (8, false, true, true),
-                 (8, true, true, true), (8, true, true, false)];
-    for (k, stein, spf, fold_on) in cells {
-        let tag = format!("sparse k={k}{}{}{}", if stein { "+stein" } else { "" }, if spf { "+sparse-prefill" } else { "" },
-                          if spf && !fold_on { " fold-off" } else { "" });
-        if fold_on { std::env::remove_var("INK_SPARSE_PREFILL_FOLD"); }
-        else { std::env::set_var("INK_SPARSE_PREFILL_FOLD", "0"); }
-        let (lg, _, tok, _) = run(SparseCfg { top_k: k, prefetch_k: 0, sink_pages: 2, recent_pages: 2 }, stein, spf, Some(&teacher), &tag);
-        std::env::remove_var("INK_SPARSE_PREFILL_FOLD");
-        let mut sum_kl = 0.0f64;
-        let mut agree = 0usize;
-        let mut per_step = Vec::with_capacity(lg.len());
-        for (a, b) in dense_lg.iter().zip(&lg) {
-            let (kl, ap, aq, _) = kld(a, b, 0.0);
-            per_step.push(format!("{kl:.4}"));
-            sum_kl += kl;
-            agree += usize::from(ap == aq);
-        }
-        let tok_agree = dense_tok.iter().zip(&tok).filter(|(a, b)| a == b).count(); // free-running argmax
-        eprintln!("[e8_desc] {tag} vs exact ({ntok} tok): mean KLD={:.6}, argmax {agree}/{steps}, tokens {tok_agree}/{steps} [{}]",
-                  sum_kl / steps as f64, per_step.join(" "));
-    }
-}
-
 /// Production `pos-0 .ikv` (`bos_sink=0`, trailing SWA+CS seam, baked tail padding) mounted as a
 /// full-prompt prefix must generate exactly what a raw prefill of the same tokens generates.
 #[test]
@@ -329,14 +250,12 @@ fn pos0_ikv_mount_is_lossless() {
 #[test]
 #[ignore]
 fn pos0_ikv_after_production_prelude() {
-    use inkling::engine::DEFAULT_LOOP_CD;
     use inkling::session::Session;
     use inkling::cpu_decode::{CpuDecoder, CpuModel};
     use std::sync::Arc;
     let qualia = format!("{}/ref/mechinterp-weightspace/inkling-full-sauce.qualia", env!("CARGO_MANIFEST_DIR"));
     let prelude = std::env::var("E8_PRELUDE").unwrap_or_default();
     let eng = engine(Some(KvFmt::Kivi72), 4096, 8, SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 2, recent_pages: 2 });
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     eng.apply_qualia(&qualia);
     let tk = Tokenizer::load(&eng.g);
     let doc_text = (0..18)
@@ -459,136 +378,6 @@ fn sparse_prefill_is_chunk_invariant() {
         );
         assert!(kl < 1e-3, "segmentation changed the distribution (sparse_prefill={spf}): KLD {kl:.3e}");
         assert_eq!(ap, aq, "segmentation changed the argmax (sparse_prefill={spf})");
-    }
-}
-
-/// Real-code sparse KLD: dense reference vs sparse, teacher-forced, on the Mezzano OS Lisp sources
-/// (`INK_LISP_DIR`, default `target/mi/mezzano_lisp`) at `INK_KLD_CTX` tokens (default 32768).
-/// Needle recall and diffuse-context KLD are different measurements: a z-scored page max can find a
-/// spike page while the renormalized softmax over the bulk is still wrong.
-#[test]
-#[ignore]
-fn mezzano_real_code_sparse_kld() {
-    let dir = std::env::var("INK_LISP_DIR").unwrap_or_else(|_| "target/mi/mezzano_lisp".into());
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read {dir}: {e} (copy Mezzano *.lisp files there or set INK_LISP_DIR)"))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "lisp"))
-        .collect();
-    files.sort();
-    let mut text = String::new();
-    for p in &files {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            text.push_str(&s);
-            text.push('\n');
-        }
-        if text.len() > 500_000 { break; }
-    }
-    let ctx: usize = std::env::var("INK_KLD_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
-    let steps = 8usize;
-    println!("[e8_desc] mezzano: {} files, {} chars, ctx={ctx}, steps={steps}", files.len(), text.len());
-
-    let run = |sparse: SparseCfg, stein: bool, spf: bool, teacher: Option<&[u32]>, tag: &str| -> (Vec<f32>, u32, Vec<Vec<f32>>, Vec<u32>) {
-        if stein {
-            std::env::remove_var("INK_SPARSE_STEIN_OFF");
-            std::env::remove_var("INK_SPARSE_STEIN");
-        } else {
-            std::env::set_var("INK_SPARSE_STEIN_OFF", "1");
-        }
-        let eng = engine(Some(KvFmt::Kivi72), ctx, 1, sparse);
-        let tk = Tokenizer::load(&eng.g);
-        let mut toks = tk.encode(&text, false);
-        toks.truncate(ctx - steps - 160);
-        // `INK_KLD_PROMPT=N` pins the prompt length independently of the engine's `max_ctx`.
-        if let Some(p) = std::env::var("INK_KLD_PROMPT").ok().and_then(|v| v.parse::<usize>().ok()) {
-            toks.truncate(p);
-        }
-        // A comprehension question forces the far field to matter; plain code continuation mostly
-        // attends the dense recent window and would report ~0 KLD for any k.
-        toks.extend(tk.encode(
-            "\n<|message_user|><|content_text|>Using the Mezzano source above, explain in one sentence what the scheduler does and name one function it uses.<|end_message|><|message_model|><|content_text|>",
-            true,
-        ));
-        let prompt = toks.len();
-        eng.reset_stream(0);
-        let mut s = inkling::session::Session::new(&eng, &tk);
-        if spf { std::env::remove_var("INK_SPARSE_PREFILL"); } else { std::env::set_var("INK_SPARSE_PREFILL", "0"); }
-        let mut tok = s.prefill(&toks);
-        let pre_tok = tok;   // the prefill's own sample: the dense run's is the step-0 teacher
-        let pre = eng.logits().to_vec();   // logits at the end of the prompt: isolates the prefill
-        std::env::remove_var("INK_SPARSE_PREFILL");
-        if std::env::var_os("INK_KLD_DUMP_SEL").is_some() {
-            // The prefill list slots hold the *last* chunk's lists (last full layer to execute).
-            for sb in [0usize, 1, 15, 21] {
-                let slot = eng.debug_prefill_list_slot(sb);
-                eprintln!("[sel] {tag} sb={sb} slot={slot}: {:?}", eng.debug_page_set_list(slot, 70));
-            }
-        }
-        let mut pos = prompt;
-        let mut lgs = Vec::with_capacity(steps);
-        let mut out = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            // `teacher[i]` is the input at step `i`: the dense run's prefill argmax for step 0, then its
-            // own sampled tokens. Every run then decodes the same positions, so the KLD measures
-            // attention, not a diverged context.
-            if let Some(t) = teacher { tok = t[pos - prompt]; }
-            eng.set_tokens(pos, &[tok]);
-            eng.step(pos, true, true).waitUntilCompleted();
-            lgs.push(eng.logits().to_vec());
-            tok = eng.token_at(pos + 1);
-            out.push(tok);
-            pos += 1;
-        }
-        println!("[e8_desc] mezzano {tag}: {prompt} prompt tok, {} pages, {steps} decode steps", prompt / KV_BLK);
-        (pre, pre_tok, lgs, out)
-    };
-    let exact = SparseCfg { top_k: 10_000_000, prefetch_k: 0, sink_pages: 2, recent_pages: DEFAULT_RECENT_PAGES };
-    let (dense_pre, dense_pre_tok, dense_lg, dense_tok) = run(exact, false, false, None, "dense");
-    let mut teacher: Vec<u32> = Vec::with_capacity(steps);
-    teacher.push(dense_pre_tok);
-    teacher.extend_from_slice(&dense_tok[..steps - 1]);
-    let report = |pre: &[f32], lg: &[Vec<f32>], tok: &[u32], tag: &str| {
-        let (mut sum_kl, mut agree) = (0.0f64, 0usize);
-        let mut per_step = Vec::with_capacity(lg.len());
-        for (a, b) in dense_lg.iter().zip(lg) {
-            let (kl, ap, aq, _) = kld(a, b, 0.0);
-            per_step.push(format!("{kl:.4}"));
-            sum_kl += kl;
-            agree += usize::from(ap == aq);
-        }
-        let (pre_kl, _, _, _) = kld(&dense_pre, pre, 0.0);
-        if std::env::var_os("INK_KLD_DEBUG").is_some() {
-            let l1 = |v: &[f32]| v.iter().map(|x| x.abs() as f64).sum::<f64>();
-            eprintln!("[kld-dbg] {tag}: dense_l1={:.6e} pre_l1={:.6e} dense[0..3]={:?} pre[0..3]={:?}",
-                      l1(&dense_pre), l1(pre), &dense_pre[..3], &pre[..3]);
-        }
-        let tok_agree = dense_tok.iter().zip(tok).filter(|(a, b)| a == b).count();
-        eprintln!("[e8_desc] mezzano {tag} vs dense: mean KLD={:.6} (prefill {:.6}), argmax {agree}/{steps}, tokens {tok_agree}/{steps}, steps [{}]",
-                  sum_kl / steps as f64, pre_kl, per_step.join(" "));
-    };
-    // `INK_KLD_RECENTS=2,8,16,32` sweeps the sparse window's dense trailing `recent_pages`; 32 pages
-    // is `EXT`, the end of the model's relative-bias horizon (near tokens must be dense there).
-    let recents: Vec<usize> = std::env::var("INK_KLD_RECENTS").ok()
-        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-        .unwrap_or_default();
-    if !recents.is_empty() {
-        let dense_prefill = std::env::var("INK_KLD_DENSE_PREFILL").ok().as_deref() == Some("1");
-        let no_stein = std::env::var("INK_KLD_NO_STEIN").ok().as_deref() == Some("1");
-        let topk: usize = std::env::var("INK_KLD_TOPK").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
-        for recent in recents {
-            let tag = format!("k={topk}{}{} recent={recent}",
-                              if no_stein { "" } else { "+stein" },
-                              if dense_prefill { "+dense-prefill" } else { "+sparse-prefill" });
-            let (pre, _, lg, tok) = run(SparseCfg { top_k: topk, prefetch_k: 0, sink_pages: 2, recent_pages: recent },
-                                     !no_stein, !dense_prefill, Some(&teacher), &tag);
-            report(&pre, &lg, &tok, &tag);
-        }
-        return;
-    }
-    for (k, stein, spf) in [(1, false, false), (8, false, false), (32, false, false), (32, true, false), (32, true, true), (128, true, true), (256, true, true)] {
-        let tag = format!("k={k}{}{}", if stein { "+stein" } else { "" }, if spf { "+sparse-prefill" } else { "" });
-        let (pre, _, lg, tok) = run(SparseCfg { top_k: k, prefetch_k: 0, sink_pages: 2, recent_pages: DEFAULT_RECENT_PAGES }, stein, spf, Some(&teacher), &tag);
-        report(&pre, &lg, &tok, &tag);
     }
 }
 

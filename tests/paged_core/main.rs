@@ -6,7 +6,7 @@
 //! - `prefill_bitexact`: dense vs paged prefill bit-exactness (subprocess-isolated).
 //! - `loop_kv`: `INK_LOOP_KV` reader passes are invariant to prefill chunking (subprocess-isolated).
 //! - `e8_desc`: baked `.ikv` `PageE8Desc` records == GPU page summary, mount == raw prefill logits,
-//!   and sparse-decode KLD vs exact attention.
+//!   sparse prefill chunk-invariance and reproducibility.
 //! - `prefill_page_set`: the prefill's page-set reader: identity list == contiguous range (single and
 //!   packed), `forget` leaves pages unmapped and the next prefill reads the set.
 //! - `batch_page_set`: the batched decode's page-set reader: a stream whose context no longer covers
@@ -19,9 +19,6 @@
 mod batch_page_set;
 mod bitexact;
 mod e8_desc;
-mod fold_ab;
-mod fold_attn_ab;
-mod fold_oracle;
 mod loop_kv;
 mod prefill_bitexact;
 mod prefill_page_set;

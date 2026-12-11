@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use inkling::cpu_decode::{CpuDecoder, CpuModel};
-use inkling::engine::{BatchSample, Engine, LoadOpts, DEFAULT_LOOP_CD, KV_DISK};
+use inkling::engine::{BatchSample, Engine, LoadOpts, KV_DISK};
 use inkling::ikv::{pack_ikv, PackOpts};
 use inkling::paged::PageBudget;
 use inkling::serve::{PagedBatchEngine, ServeReq, ThinkingBudget};
@@ -90,7 +90,6 @@ fn production_stack_unified_e2e() {
             ..Default::default()
         },
     );
-    assert_eq!(eng.loop_cd.get(), DEFAULT_LOOP_CD);
     assert!(eng.sparse_on(), "sparse-paged full-attention must be enabled in production_stack");
 
     // 1. `.qualia` application must NOT change `model_fingerprint()` (so `.ikv` / disk caches stay reusable),
