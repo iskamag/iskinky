@@ -147,8 +147,11 @@ all of equal norm `√2`):
    distractors cannot hijack cross-layer carry. Because a carried page spends one of the `top_k`
    slots across an entire 16-token prefill sub-block, cross-layer carry is on by default for decode
    and off by default during sparse prefill (`INK_SPARSE_BALLOT_PREFILL=1` opts in for A/B).
-5. **16-Token Sparse Prefill Sub-Blocks:** Sparse prefill scores at 16-token sub-block granularity
-   (rather than 1 token per 64), matching half-page temporal resolution.
+5. **8-Token Mean-Q Sparse Prefill Sub-Blocks:** Sparse prefill scores at 8-token sub-block
+   granularity (matching the 4-tap convolution smear horizon and QT=8 full-attention tiles while
+   keeping all 40 SWA layers on QT=16), averaging the sub-block's query vectors in registers inside
+   `k_e8_score_select_b` (`q_len = sb1 - sb0`) and using the exact final token (`q_len = 1`) on
+   the prompt's final logits-producing sub-block.
 6. **Prefill selection is position-based and reproducible:** each full-attention sub-block scores the
    pages older than *its own* last token (`(pos / 32 + 1) - recent`, clamped to the sink pages), never
    the enclosing chunk's start. The chunk's newly complete pages are summarized per slot into `DESC`

@@ -757,6 +757,8 @@ pub(super) struct QuestSelectReq {
     /// `[done_pages .. total_pages)` stay unscored dense local context!).
     pub cand_end: Option<usize>,
     pub q_off: u32,
+    /// Number of contiguous query tokens at `q_off` to mean-pool (`1` = single query; `>1` = sub-block mean-Q).
+    pub q_len: u32,
     /// Float offset in `A` for `sink[24]` (`u32::MAX` disables Truncated-Stein evaluation for this req, e.g. prefill tiles).
     pub sink_off: u32,
     pub tau: f32,

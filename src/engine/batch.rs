@@ -1237,6 +1237,7 @@ impl Engine {
                     total_pages,
                     cand_end: None,
                     q_off: (b * d.stride) as u32 + ar.q,
+                    q_len: 1,
                     sink_off: (b * d.stride) as u32 + ar.sink,
                     tau,
                     parity: pos & 1,
