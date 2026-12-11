@@ -2909,12 +2909,18 @@ impl Engine {
         let mapped_base = st.mapped_pages_buf.contents().as_ptr() as *mut u32;
         let mut out = Vec::with_capacity(reqs.len());
 
-        // Advance Cross-Layer Ballot generation ONCE at the first full slot of each step.
-        if slot_i == 0 {
-            let nxt = st.ballot_gen.get().wrapping_add(1);
-            st.ballot_gen.set(if nxt == 0 { 1 } else { nxt });
+        // Advance Cross-Layer Ballot generation ONCE at the first full slot of each step,
+        // independently for decode/verify (`[0]`) and sparse prefill (`[1]`) so mixed Sarathi
+        // steps never double-bump or invalidate each other's slot-0 ballots.
+        let prefill_batch = reqs.iter().any(|r| r.cand_end.is_some());
+        let gi = prefill_batch as usize;
+        if slot_i == 0 && (!prefill_batch || self.sparse_ballot_prefill()) {
+            let mut gens = st.ballot_gen.get();
+            let nxt = gens[gi].wrapping_add(1);
+            gens[gi] = if nxt == 0 { 1 } else { nxt };
+            st.ballot_gen.set(gens);
         }
-        let ballot_gen = st.ballot_gen.get().max(1);
+        let ballot_gen = st.ballot_gen.get()[gi].max(1);
 
         let mut batch_reqs: Vec<E8BatchReq> = Vec::with_capacity(reqs.len());
         let mut subq_descs: Vec<SubQStreamDesc> = Vec::with_capacity(reqs.len());
@@ -3313,7 +3319,6 @@ impl Engine {
         // but own distinct list slots, so their seats are independent and the publish/read order is
         // deterministic (earlier slots of the same generation only). A request with `cand_end` is a
         // prefill sub-block; those only carry when enabled (see `sparse_ballot_prefill`).
-        let prefill_batch = reqs.iter().any(|r| r.cand_end.is_some());
         let ballot_ptr = if prefill_batch && !self.sparse_ballot_prefill() {
             0
         } else {
