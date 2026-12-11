@@ -1,23 +1,20 @@
-//! HIP (AMD ROCm) compute backend for the inkling engine -- the ROCm counterpart of `metal.rs`.
+//! HIP (AMD ROCm) compute backend for the inkling engine.
 //!
-//! The Metal backend leaks through to the engine in only a few ways, all preserved here:
+//! Engine-facing shape:
 //!
-//! * buffers are handles whose `contents()` the CPU can read *and* write (Metal's shared storage),
-//! * kernels are launched by *buffer slot index* (`setBuffer`/`setBytes`),
+//! * buffers are handles whose `contents()` the CPU can read *and* write,
+//! * kernels are launched by *buffer slot index* (`Enc::buf` / `Enc::bytes`),
 //! * dispatches recorded on one encoder run in order.
 //!
-//! HIP device memory is not CPU-accessible, so `Buffer` keeps a host shadow: `contents()` pulls the
+//! HIP device memory is not CPU-accessible, so `Buf` keeps a host shadow: `contents()` pulls the
 //! device copy down (and marks the shadow dirty for upload), and every launch first pushes dirty
-//! shadows up. Kernels themselves are pre-compiled into a shared object (see `build.rs`) and found
-//! by symbol name, which keeps Metal's kernel-name lookup unchanged.
+//! shadows up. Kernels are pre-compiled into a shared object (see `build.rs`) and resolved by
+//! symbol name.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::ptr::{null_mut, NonNull};
-
-/// macOS F_NOCACHE (the disk K/V tier is a Metal-platform feature; on Linux this is a no-op flag)
-pub const F_NOCACHE: c_int = 0;
 
 pub type Stream = *mut c_void;
 pub type Event = *mut c_void;
@@ -147,8 +144,8 @@ impl Buf {
                     n as f64 / 1048576.0, f as f64 / 1048576.0, t as f64 / 1048576.0
                 );
             }
-            // Metal hands out zero-filled buffers and the engine relies on it (device-wide counters,
-            // K/V cache, embeddings of unused slots); hipMalloc memory is undefined.
+            // The engine relies on zero-filled buffers (device-wide counters, K/V cache, embeddings
+            // of unused slots); hipMalloc memory is undefined.
             chk(hipMemset(p, 0, n), "hipMemset");
         }
         Buf { len, st: Storage::Device(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
@@ -181,7 +178,7 @@ impl Buf {
     }
     /// CPU view of the buffer. For pinned host buffers, returns the direct zero-copy pointer.
     /// For device buffers, pulls the device copy down first when the GPU wrote it, and marks the
-    /// shadow for upload before the next launch (Metal's shared storage, emulated with a staging copy).
+    /// shadow for upload before the next launch (a host-visible staging copy).
     pub fn contents(&self) -> NonNull<c_void> {
         if let Storage::Pinned(p) = self.st {
             self.dirty_down.set(false);
@@ -233,14 +230,8 @@ impl Buf {
         }
         NonNull::new(s).unwrap()
     }
-    /// the device copy is up to date as far as the host is concerned
-    pub fn cleared_down(&self) { self.dirty_down.set(false); }
     /// mark the device copy newer than the host shadow (e.g. after `write_range`)
     pub fn mark_dirty_down(&self) { self.dirty_down.set(true); }
-    pub fn read_at<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
-        let p = self.contents().as_ptr() as *const u8;
-        unsafe { std::slice::from_raw_parts(p.add(byte_off) as *const T, n).to_vec() }
-    }
     /// Device -> host copy of one range (direct zero-copy memcpy for pinned buffers).
     pub fn read_range<T: Copy>(&self, byte_off: usize, n: usize) -> Vec<T> {
         let mut v: Vec<T> = Vec::with_capacity(n);
@@ -291,7 +282,7 @@ impl Drop for Buf {
 
 // ------------------------------------------------------------------------------------- kernels
 
-/// handle for device-level queries (Metal's MTLDevice.use in the engine's probes)
+/// handle for device-level queries used by the engine's probes
 #[derive(Clone, Copy, Default)]
 pub struct Dev;
 
@@ -300,18 +291,14 @@ impl Dev {
         let (_, total) = mem_info();
         format!("AMD HIP device {} ({:.1} GiB)", std::env::var("HSA_OVERRIDE_GFX_VERSION").unwrap_or_else(|_| "gfx1030".into()), total as f64 / (1u64 << 30) as f64)
     }
-    #[allow(non_snake_case)]
-    pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
-    #[allow(non_snake_case)]
-    pub fn maxBufferLength(&self) -> u64 { mem_info().1 as u64 }
 }
 
 #[derive(Clone, Copy)]
 pub struct Pso { pub f: HipFunction, pub nargs: u32 }
 
-/// Metal's `setBytes` copies the bytes into the command buffer; HIP passes the argument by value, so
-/// the kernel would receive a host stack address it cannot dereference. Every inline argument is
-/// therefore staged in pinned (device-visible) host memory and the kernel gets that address.
+/// HIP passes kernel arguments by value, so an argument the engine means as a pointer would arrive
+/// as a host stack address the kernel cannot dereference. Every inline argument is therefore staged
+/// in pinned (device-visible) host memory and the kernel gets that address.
 struct Stage {
     ptr: *mut c_void,
     slots: usize,
@@ -362,9 +349,8 @@ impl CmdBuf {
     #[allow(non_snake_case)]
     pub fn waitUntilCompleted(&self) { self.wait_until_completed() }
     pub fn status(&self) -> i32 { 4 }
-    /// GPU timestamps in seconds (Metal's CAMetalCommandBuffer.GPUStartTime/GPUEndTime). HIP exposes
-    /// no per-launch timestamps through the runtime API, so this is wall time between the recording
-    /// of the command buffer and its completion.
+    /// GPU timestamps in seconds. HIP exposes no per-launch timestamps through the runtime API, so
+    /// this is wall time between the recording of the command buffer and its completion.
     #[allow(non_snake_case)]
     pub fn GPUStartTime(&self) -> f64 { self.t0.elapsed().as_secs_f64() - self.t1.get().unwrap_or(0.0) }
     #[allow(non_snake_case)]
@@ -392,7 +378,7 @@ extern "C" {
 const RTLD_NOW: c_int = 2;
 
 impl Gpu {
-    /// `src` (the Metal library text) is ignored on ROCm: kernels come pre-compiled from build.rs,
+    /// `src` is accepted for call-site compatibility and ignored: kernels come pre-compiled from build.rs,
     /// located through `INK_KERNELS` (runtime override, e.g. a differential build) or the path the
     /// build script baked in for the requested K/V cache width.
     pub fn new(src: &str, kernels: &[&str]) -> Gpu { Gpu::new_kv8(src, kernels, false) }
@@ -442,7 +428,7 @@ impl Gpu {
         let c = CString::new(name).unwrap();
         let sym = unsafe { dlsym(self.lib, c.as_ptr()) };
         if sym.is_null() {
-            panic!("kernel {name} is not part of the ROCm build (Metal-only kernel?): see hip/gen.py exclusions");
+            panic!("kernel {name} is not part of the ROCm build: see hip/gen.py exclusions");
         }
         let mut f: HipFunction = null_mut();
         chk(unsafe { hipGetFuncBySymbol(&mut f, sym) }, name);
@@ -776,9 +762,9 @@ impl Enc {
         self.launch(grid, tg);
     }
 
-    /// grid size read from 3 u32 in device memory (written by an earlier kernel). Metal reads it on
-    /// the GPU; HIP has no indirect launch, so the port round-trips the 12 bytes through pinned host
-    /// memory (a device-wide sync point, once per dispatch).
+    /// grid size read from 3 u32 in device memory (written by an earlier kernel). HIP has no indirect
+    /// launch, so the 12 bytes round-trip through pinned host memory (a device-wide sync point, once
+    /// per dispatch).
     pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
         b.sync_down();
         let p = b.contents().as_ptr() as *const u32;

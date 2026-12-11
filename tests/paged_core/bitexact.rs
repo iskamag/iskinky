@@ -25,7 +25,7 @@ fn prompt(n: usize) -> Vec<u32> { (0..n).map(|i| ((i.wrapping_mul(7919).wrapping
 /// K and V of group 0 for one (slot, position), wherever the cache is: the dense ring or the page pool
 fn kv_row(eng: &Engine, slot: usize, pos: usize) -> (Vec<u16>, Vec<u16>) {
     let (swa, i) = eng.slot_kind[slot];
-    let read = |buf: &inkling::metal::Buf, base: usize| -> Vec<u16> {
+    let read = |buf: &inkling::hip::Buf, base: usize| -> Vec<u16> {
         let p = buf.contents().as_ptr() as *const u16;
         unsafe { std::slice::from_raw_parts(p.add(base), HD) }.to_vec()
     };

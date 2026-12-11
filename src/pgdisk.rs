@@ -117,7 +117,6 @@ pub fn align_up_u64(v: u64, align: u64) -> u64 {
 }
 
 /// Drop `[off, off + len)` (`len == 0` -> whole file) from the OS page cache on Linux.
-/// Replaces the broken macOS `F_NOCACHE` (`0 == F_DUPFD` on Linux!) fcntl.
 pub fn advise_dontneed(file: &std::fs::File, off: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {
@@ -179,8 +178,7 @@ pub fn advise_willneed(file: &std::fs::File, off: u64, len: u64) {
 }
 
 /// Open a temporary uncached K/V tier file (unlinked immediately so it lives as long as the process).
-/// Uses `F_NOCACHE` on macOS and `posix_fadvise(POSIX_FADV_DONTNEED)` on Linux (avoiding the
-/// `F_NOCACHE == 0 == F_DUPFD` bug on Linux).
+/// Drops the pages with `posix_fadvise(POSIX_FADV_DONTNEED)`.
 pub fn open_temp_uncached(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -188,13 +186,6 @@ pub fn open_temp_uncached(path: &std::path::Path) -> std::io::Result<std::fs::Fi
         .create(true)
         .truncate(true)
         .open(path)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        unsafe {
-            libc::fcntl(file.as_raw_fd(), crate::hip::F_NOCACHE, 1);
-        }
-    }
     #[cfg(target_os = "linux")]
     {
         advise_dontneed(&file, 0, 0);
@@ -217,11 +208,6 @@ pub fn open_persistent_read(path: &std::path::Path, direct: bool) -> std::io::Re
         }
     }
     let f = std::fs::OpenOptions::new().read(true).open(path)?;
-    #[cfg(target_os = "macos")]
-    if direct {
-        use std::os::fd::AsRawFd;
-        unsafe { libc::fcntl(f.as_raw_fd(), crate::hip::F_NOCACHE, 1); }
-    }
     advise_sequential(&f, 0, 0);
     Ok((f, false))
 }
@@ -246,11 +232,6 @@ pub fn open_persistent_write(path: &std::path::Path, direct: bool) -> std::io::R
         }
     }
     let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
-    #[cfg(target_os = "macos")]
-    if direct {
-        use std::os::fd::AsRawFd;
-        unsafe { libc::fcntl(f.as_raw_fd(), crate::hip::F_NOCACHE, 1); }
-    }
     Ok((f, false))
 }
 

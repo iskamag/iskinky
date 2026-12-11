@@ -1,7 +1,7 @@
 //! A generation session: owns the context (tokens + KV/conv state on the GPU), prefill and decode loops.
 
 use crate::engine::Engine;
-use crate::metal::CmdBuf;
+use crate::hip::CmdBuf;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 

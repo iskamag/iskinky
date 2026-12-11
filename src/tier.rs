@@ -162,7 +162,8 @@ impl Weights {
 /// in the same process does not inherit freed device/host base addresses from the first Engine)
 pub fn set_plan(w: Weights) { *PLACED.write().unwrap() = Some(w); }
 
-/// address of a tensor as the kernels see it (`None` before the plan is installed: Metal path)
+/// address of a tensor as the kernels see it (`None` before the plan is installed: the tensor's
+/// offset in the mapped file is used)
 pub fn offset_of(name: &str) -> Option<u64> {
     let guard = PLACED.read().unwrap();
     let w = guard.as_ref()?;

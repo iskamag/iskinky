@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 use crate::engine::{LOOP_END, LOOP_START, N_PHYS};
-use crate::metal::{Buf, Enc, Gpu, HipEvent};
+use crate::hip::{Buf, Enc, Gpu, HipEvent};
 
 #[derive(Clone, Copy, Debug)]
 pub struct StreamLayerInfo {

@@ -8,7 +8,7 @@ use crate::shared_kv::{self, Aperture, KvStats, Mount};
 use crate::cpu_decode::{CpuDecoder, CpuModel, CpuStreamState};
 use crate::engine::{BatchSample, Engine, PackedSeg, PrefillOpts, EXT, MAX_BATCH};
 use crate::ikv::{IkvCartridge, IkvHeader};
-use crate::metal::CmdBuf;
+use crate::hip::CmdBuf;
 use crate::paged::{INVALID, KV_BLK};
 use crate::sampler::Sampler;
 use crate::scr::RowReloc;

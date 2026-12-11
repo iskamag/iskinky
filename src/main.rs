@@ -1,6 +1,6 @@
 use inkling::engine::{self, BatchSample, Engine, LoadOpts};
 use inkling::logit_dump::softcap;
-use inkling::metal;
+use inkling::hip;
 use inkling::paged::PageBudget;
 use inkling::serve::{self, PagedBatchEngine, ServeHttpCfg, ServeReq};
 use inkling::sampler::Sampler;
@@ -1991,7 +1991,7 @@ fn vcost(o: &Opts) {
     eng.reset();
     eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     let pos = 300usize;
-    let time = |f: &dyn Fn(&metal::CmdBuf)| -> f64 {
+    let time = |f: &dyn Fn(&hip::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
         for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap()); ts[6] * 1e3
