@@ -367,14 +367,6 @@ impl CacheEntry {
             CacheTier::Disk { swa_pages, .. } => (self.tokens.len().div_ceil(KV_BLK), *swa_pages),
         }
     }
-
-    #[allow(dead_code)]
-    pub(super) fn host_pages(&self) -> Option<(&[Vec<u8>], Option<&HostSeam>)> {
-        match &self.tier {
-            CacheTier::Host { full_pages, seam, .. } => Some((full_pages.as_slice(), seam.as_ref())),
-            CacheTier::Gpu { .. } | CacheTier::Disk { .. } => None,
-        }
-    }
 }
 
 pub(super) struct NopeChunkMatch {

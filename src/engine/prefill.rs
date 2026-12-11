@@ -1127,13 +1127,6 @@ impl Engine {
         cb
     }
 
-    /// Like `prefill_packed`, synchronous, returning raw logits ONLY for segments where
-    /// `capture[i] && segs[i].want_logits` (reads directly from `self.act` without allocating
-    /// `BatchDec` or copying non-captured decode streams' logits).
-    pub fn prefill_packed_with_select_logits(&self, segs: &[PackedSeg], capture: &[bool]) -> Vec<Option<Vec<f32>>> {
-        self.prefill_packed_with_select_logits_opt(segs, capture, None)
-    }
-
     pub fn prefill_packed_with_select_logits_ex(
         &self, segs: &[PackedSeg], capture: &[bool], skip_full: &[bool],
     ) -> Vec<Option<Vec<f32>>> {

@@ -29,7 +29,7 @@ impl Engine {
     /// GPU KV pages immediately so VRAM and the GPU stream slot become free for prefill or other streams.
     pub fn demote_stream_to_cpu(&self, seq: usize, next_tok: u32) -> crate::cpu_decode::CpuStreamState {
         assert!(self.paged_decode(), "demote_stream_to_cpu requires paged KV");
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         assert!(!self.tier_on(), "demote_stream_to_cpu does not support active --kv-disk tier");
         self.gpu.sync();
 
@@ -115,7 +115,7 @@ impl Engine {
     /// the stream can immediately resume GPU decode at full speed!
     pub fn promote_stream_to_gpu(&self, seq: usize, state: &crate::cpu_decode::CpuStreamState) {
         assert!(self.paged_decode(), "promote_stream_to_gpu requires paged KV");
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         assert_eq!(state.loop_kv, self.loop_kv, "loop_kv mode mismatch on CPU->GPU promotion");
         assert_eq!(state.kv8, self.kv8, "kv8 mode mismatch on CPU->GPU promotion");
         assert_eq!(state.full_fmt, self.full_fmt, "full_fmt mismatch on CPU->GPU promotion");
@@ -379,7 +379,7 @@ impl Engine {
     }
     /// Copy stream `seq`'s 3-tap conv state (`N_SLOT * NCH * 3 * 4` bytes = 3.66 MiB) to host.
     pub fn cs_stream_bytes(&self, seq: usize) -> Vec<u8> {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         self.gpu.sync();
         let off = self.cs_off(seq, 0) as usize * 4;
         let len = CS_SEQ * 4;
@@ -387,7 +387,7 @@ impl Engine {
     }
     /// Restore stream `seq`'s 3-tap conv state from raw host bytes (`CS_SEQ * 4`).
     pub fn set_cs_stream_bytes(&self, seq: usize, bytes: &[u8]) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         assert_eq!(bytes.len(), CS_SEQ * 4, "conv-state stream width");
         self.gpu.sync();
         let off = self.cs_off(seq, 0) as usize * 4;
@@ -395,7 +395,7 @@ impl Engine {
     }
     /// Zero stream `seq`'s 3-tap conv state.
     pub fn zero_cs_stream(&self, seq: usize) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         self.gpu.sync();
         let off = self.cs_off(seq, 0) as usize * 4;
         unsafe { std::ptr::write_bytes((self.cs.contents().as_ptr() as *mut u8).add(off), 0, CS_SEQ * 4); }
@@ -1182,7 +1182,7 @@ impl Engine {
     /// attend only the remaining mapped pages (hole-free). Returns the number of unmapped entries.
     pub fn forget(&self, seq: usize, at: usize, remove: usize) -> usize {
         assert!(self.paged_decode(), "Engine::forget requires paged K/V");
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         self.gpu.sync();
         let freed = {
             let mut pg = self.paged.borrow_mut();
@@ -1201,14 +1201,14 @@ impl Engine {
 
     /// Snapshot one stream's 48-slot conv seam (`N_SLOT * NCH * 3 * 4` = 3.66 MiB). GPU idle.
     pub fn snapshot_stream_cs(&self, seq: usize) -> Vec<u8> {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         let bytes = CS_SEQ * 4;
         self.cs.read_range::<u8>(seq * bytes, bytes)
     }
 
     /// Restore one stream's 48-slot conv seam from a snapshot. GPU idle.
     pub fn restore_stream_cs(&self, seq: usize, data: &[u8]) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         let bytes = CS_SEQ * 4;
         assert_eq!(data.len(), bytes, "conv-state snapshot width mismatch");
         self.cs.write_range::<u8>(seq * bytes, data);
@@ -1259,7 +1259,7 @@ impl Engine {
 
     /// Initialize one stream's SplitMix64 RNG state on the GPU (matches `Sampler::new`).
     pub fn set_stream_rng(&self, seq: usize, seed: u64) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         let st = seed ^ 0x9E37_79B9_7F4A_7C15;
         self.rng.write_range::<u64>(seq * 8, &[st]);
     }
@@ -1301,7 +1301,7 @@ impl Engine {
 
     /// conv-state offset of (stream, slot) in floats: the pool is `[stream][slot][NCH][3]`
     pub fn cs_off(&self, seq: usize, slot: usize) -> u32 {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         let cs = self.paged.borrow().as_ref().map_or(seq, |p| p.seqs[seq].cs);
         ((cs * N_SLOT + slot) * NCH * 3) as u32
     }
@@ -3378,74 +3378,6 @@ impl Engine {
         out
     }
 
-    /// Dev/diagnostic: `page_sets` slot of sparse-prefill sub-block `sb` (see `pf_sparse_list_slot`).
-    #[doc(hidden)]
-    pub fn debug_prefill_list_slot(&self, sb: usize) -> usize { self.pf_sparse_list_slot(sb) }
-
-    /// Dev/diagnostic: `n` u32 entries of `page_sets` slot `slot` (the selector's page list).
-    #[doc(hidden)]
-    pub fn debug_page_set_list(&self, slot: usize, n: usize) -> Vec<u32> {
-        let ps = self.page_sets.as_ref().expect("debug_page_set_list without page sets");
-        let p = ps.contents().as_ptr() as *const u32;
-        unsafe { (0..n).map(|i| *p.add(slot * self.list_stride() + i)).collect() }
-    }
-
-    /// Dev/diagnostic: raw `SteinTok[NKV]` of `list_slot` (1,552 B each, `k_proto_eval_b` output).
-    #[doc(hidden)]
-    pub fn debug_stein_tok(&self, list_slot: usize) -> Vec<u8> {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().expect("debug_stein_tok without SparseState");
-        let b = st.stein_tok_buf.as_ref().expect("debug_stein_tok without stein_tok_buf");
-        b.read_range::<u8>(list_slot * NKV * crate::sparse::STEIN_TOK_BYTES, NKV * crate::sparse::STEIN_TOK_BYTES)
-    }
-
-    /// Dev/diagnostic: `[NKV][3]` exact per-head `T_cut` cutoffs written by the selector for `list_slot`.
-    #[doc(hidden)]
-    pub fn debug_tcut(&self, list_slot: usize) -> Vec<f32> {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().expect("debug_tcut without SparseState");
-        st.tcut_buf.read_range::<f32>(4 * list_slot * NKV * 3, NKV * 3)
-    }
-
-    /// Dev/diagnostic: the whole `T_cut` table `(n_slots, [n_slots][NKV][3])`.
-    #[doc(hidden)]
-    pub fn debug_tcut_all(&self) -> (usize, Vec<f32>) {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().expect("debug_tcut_all without SparseState");
-        let n = st.tcut_buf.length() / (NKV * 3 * 4);
-        (n, st.tcut_buf.read_range::<f32>(0, n * NKV * 3))
-    }
-
-    /// Dev/diagnostic: the whole `SteinTok` table `(n_slots, [n_slots][NKV][1552])`.
-    #[doc(hidden)]
-    pub fn debug_stein_all(&self) -> (usize, Vec<u8>) {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().expect("debug_stein_all without SparseState");
-        let b = st.stein_tok_buf.as_ref().expect("debug_stein_all without stein_tok_buf");
-        let n = b.length() / (NKV * crate::sparse::STEIN_TOK_BYTES);
-        (n, b.read_range::<u8>(0, n * NKV * crate::sparse::STEIN_TOK_BYTES))
-    }
-
-    /// Dev/diagnostic: raw `ProtoHeadState` table of stream 0 (`(n_heads, bytes)`).
-    #[doc(hidden)]
-    pub fn debug_proto_state(&self) -> (usize, Vec<u8>) {
-        let sref = self.sparse.borrow();
-        let st = sref.as_ref().expect("debug_proto_state without SparseState");
-        let b = st.stein_buf.as_ref().expect("debug_proto_state without stein_buf");
-        let n = b.length() / crate::sparse::PROTO_HEAD_BYTES;
-        (n, b.read_range::<u8>(0, n * crate::sparse::PROTO_HEAD_BYTES))
-    }
-
-    /// Dev/diagnostic: qualia/probe execution id of physical layer `ip` in its (pass-0) execution.
-    #[doc(hidden)]
-    pub fn debug_exec_of(&self, ip: usize) -> usize { crate::qualia::exec_of(ip, 0) }
-
-    /// Dev/diagnostic: the log-scale `tau` the attention kernels use at `pos`.
-    #[doc(hidden)]
-    pub fn debug_tau(&self, pos: usize) -> f32 {
-        1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln()
-    }
-
     /// Single-stream wrapper over `sparse_select_batch_gpu` (used by `decode.rs`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sparse_select_gpu(
@@ -3954,7 +3886,7 @@ impl Engine {
 
     /// Register per-position raw vision embeddings for stream `seq` (injected without `tok_norm` during prefill).
     pub fn set_embd_overrides(&self, seq: usize, overrides: &[(usize, Vec<f32>)]) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         let mut maps = self.embd_overrides.borrow_mut();
         let m = &mut maps[seq];
         for (pos, v) in overrides {
@@ -3963,27 +3895,11 @@ impl Engine {
         }
     }
 
-    /// Register a contiguous block of vision embeddings starting at `pos0` for stream `seq`.
-    pub fn set_embd_override_block(&self, seq: usize, pos0: usize, flat_embds: &[f32], n_tokens: usize) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
-        assert_eq!(flat_embds.len(), n_tokens * E, "vision embedding block size mismatch");
-        let mut maps = self.embd_overrides.borrow_mut();
-        let m = &mut maps[seq];
-        for i in 0..n_tokens {
-            m.insert(pos0 + i, flat_embds[i * E..(i + 1) * E].to_vec());
-        }
-    }
-
     /// Clear all registered vision embedding overrides for stream `seq`.
     pub fn clear_embd_overrides(&self, seq: usize) {
         if seq < self.streams {
             self.embd_overrides.borrow_mut()[seq].clear();
         }
-    }
-
-    /// True if stream `seq` has any registered vision embedding overrides.
-    pub fn has_embd_overrides(&self, seq: usize) -> bool {
-        seq < self.streams && !self.embd_overrides.borrow()[seq].is_empty()
     }
 
     /// Apply any registered vision embedding overrides for `(seq, p0, len, local_t0)` into `A[out_off]`.
@@ -4033,7 +3949,7 @@ impl Engine {
     /// Clear one stream: its pages, page tables and conv state; the other streams are untouched.
     /// Nothing may be in flight on the GPU.
     pub fn reset_stream(&self, seq: usize) {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         self.clear_embd_overrides(seq);
         self.stream_think.borrow_mut()[seq] = (0, false);
         unsafe { *(self.qualia_think_state.contents().as_ptr() as *mut u32).add(seq) = 0; }
@@ -4067,7 +3983,7 @@ impl Engine {
     }
 
     pub(super) fn tok_base(&self, seq: usize) -> usize {
-        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+        self.assert_stream(seq);
         seq * (self.max_ctx + 8)
     }
     pub fn set_tokens(&self, start: usize, toks: &[u32]) { self.set_tokens_on(0, start, toks) }

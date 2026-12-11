@@ -82,7 +82,6 @@ cargo build --release
 | `INK_LOOP_KV` | Per-layer loop-pass K/V sharing (`per_loop`, `l02f`, `l02r`, `no_swa`, `l02`, `p12`, `l12`, `mid`, `last`, or per-layer specs; see [docs/loop-kv.md](docs/loop-kv.md)) |
 | `INK_PF_F16` / `INK_PF_LEGACY` | Select fp16 or legacy FMA prefill GEMMs (for differentials) |
 | `INK_VSPLITS` | Single-span verify attention split count (default `16`) |
-| `INK_SPECPROBE_T` | CSV verify widths for `specprobe` |
 | `INK_CHECK` | Synchronize after every kernel launch and report failures |
 | `INK_KERNELS` | Override kernel `.so` path |
 | `INK_GU_KERNEL` / `INK_DN_KERNEL` | Consumers measured by `inkling kmoepfq` |

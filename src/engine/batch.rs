@@ -234,7 +234,7 @@ impl Engine {
             assert_eq!(samps.len(), items.len(), "sampling slice length must match batch items");
         }
         for (i, &(seq, pos)) in items.iter().enumerate() {
-            assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+            self.assert_stream(seq);
             assert!(pos < self.max_ctx, "stream {seq} pos {pos} >= max_ctx {}", self.max_ctx);
             for &(other, _) in &items[..i] {
                 assert_ne!(seq, other, "duplicate stream {seq} in batched decode step");
@@ -2337,10 +2337,6 @@ impl Engine {
         let base = (self.tok_base(seq) + p0) * 4;
         let keys: Vec<u32> = self.toks.read_range::<u32>(base, n_tok);
         self.dspark_inject_taps_slice_keys(seq, p0, tap_row0, n_tok, &keys);
-    }
-
-    pub fn dspark_inject_taps_keys(&self, seq: usize, p0: usize, n_tok: usize, keys: &[u32]) {
-        self.dspark_inject_taps_slice_keys(seq, p0, 0, n_tok, keys);
     }
 
     pub fn dspark_inject_taps_slice_keys(&self, seq: usize, p0: usize, tap_row0: usize, n_tok: usize, keys: &[u32]) {

@@ -492,38 +492,6 @@ pub(crate) unsafe fn row_q8_0_q8_2x2(
     ((hsum_f32(a00), hsum_f32(a01)), (hsum_f32(a10), hsum_f32(a11)))
 }
 
-/// Fused 2-vector Q8_0 dot: reads each Q8_0 weight block ONCE for two Q8_0 activations.
-#[allow(dead_code)]
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn row_q8_0_q8_2(
-    w: *const u8, nb: usize,
-    ad0: *const f32, aq0: *const i8,
-    ad1: *const f32, aq1: *const i8,
-) -> (f32, f32) {
-    let ones = _mm256_set1_epi16(1);
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    for b in 0..nb {
-        let blk = w.add(b * DN_Q8_BLOCK);
-        let dw = h2f(rd_u16(blk));
-        let q = _mm256_loadu_si256(blk.add(2) as *const __m256i);
-
-        let a0 = _mm256_loadu_si256(aq0.add(b * QK8) as *const __m256i);
-        let au0 = _mm256_sign_epi8(a0, a0);
-        let qs0 = _mm256_sign_epi8(q, a0);
-        let p32_0 = _mm256_madd_epi16(_mm256_maddubs_epi16(au0, qs0), ones);
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32_0), _mm256_set1_ps(dw * *ad0.add(b)), acc0);
-
-        let a1 = _mm256_loadu_si256(aq1.add(b * QK8) as *const __m256i);
-        let au1 = _mm256_sign_epi8(a1, a1);
-        let qs1 = _mm256_sign_epi8(q, a1);
-        let p32_1 = _mm256_madd_epi16(_mm256_maddubs_epi16(au1, qs1), ones);
-        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32_1), _mm256_set1_ps(dw * *ad1.add(b)), acc1);
-    }
-    (hsum_f32(acc0), hsum_f32(acc1))
-}
-
 /// One FP16 row (`len` halves, multiple of 8) against an FP32 vector (router / loop controllers).
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -590,7 +558,7 @@ pub(crate) unsafe fn row_q5_0_q8(w: *const u8, nb: usize, ad: *const f32, aq: *c
 /// One IQ4_XS row (136 B / 256 weights) against a Q8_K activation.
 /// Uses `_mm256_madd_epi16(p16, set1_epi16(ls))` (single-uop 16->32 multiply-add, no `vpmulld`),
 /// unrolled 2 sub-blocks at a time with vector float accumulation (`hsum_f32` hoisted out of block loop).
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(crate) unsafe fn row_iq4xs_q8k(w: *const u8, nb: usize, xd: *const f32, xq: *const i8) -> f32 {

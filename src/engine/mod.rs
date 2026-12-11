@@ -1209,10 +1209,6 @@ pub struct PackedSeg {
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
-/// --loop-cd: z = (1 + a) * z_last - a * z_early, in place on the final logits vector
-#[allow(dead_code)]
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct LoopCdArgs { dst: u32, early: u32, n: u32, a: f32, pad: [u32; 3] }
 /// --loop-cd fused lm_head (`k_mv_loopcd` / `k_mv_loopcd_b`): reads output.weight once for both vectors
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LoopCdMvArgs { seg: Seg, early_off: u32, n_vocab: u32, ntok: u32, tstride: u32, alpha: f32, pad: [u32; 3] }
@@ -1560,8 +1556,6 @@ pub struct KvSnapshot { cs: Vec<u8>, kv: Vec<u8>, meta: Vec<u8> }
 impl KvSnapshot {
     /// the paged page-table blob; empty for a dense snapshot
     pub fn paged_meta(&self) -> &[u8] { &self.meta }
-    /// bytes of raw K/V records the snapshot holds (the sliding-window part)
-    pub fn payload_len(&self) -> usize { self.kv.len() }
 }
 
 /// Dev-only in-stream activation probe collector (`inkling probe`). `None` in production = 0 overhead.
@@ -2017,7 +2011,9 @@ impl Engine {
     #[inline]
     pub fn kivi_bits(&self, swa: bool) -> u32 { self.slot_fmt(swa).kivi_mode_bits(swa) }
     #[inline]
-    pub fn kind_kivi_bits(&self, kind: usize) -> u32 { self.kind_fmt(kind).kivi_mode_bits(kind == 0) }
+    pub(super) fn assert_stream(&self, seq: usize) {
+        assert!(seq < self.streams, "stream {seq} of {}", self.streams);
+    }
     #[inline]
     pub(super) fn kivi_tail_pos0(&self, pos: usize) -> u32 {
         self.kivi_tail_pos0_override.get().unwrap_or(pos & !(crate::paged::KV_BLK - 1)) as u32

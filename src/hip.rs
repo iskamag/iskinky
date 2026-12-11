@@ -28,7 +28,6 @@ extern "C" {
     fn hipFree(p: *mut c_void) -> c_int;
     fn hipHostMalloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipHostFree(p: *mut c_void) -> c_int;
-    fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
@@ -449,20 +448,10 @@ impl Gpu {
         }
         b
     }
-    /// register page-aligned host memory for the GPU (zero copy). The ROCm port uses it for weights
-    /// that do not fit in VRAM instead of a staging buffer.
-    pub fn buffer_nocopy(&self, ptr: *mut u8, len: usize) -> Buf {
-        unsafe { chk(hipHostRegister(ptr as *mut c_void, len, 0), "hipHostRegister") };
-        let mut p: *mut c_void = null_mut();
-        unsafe { chk(hipHostMalloc(&mut p, len, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc(nocopy)") };
-        Buf { len, st: Storage::Pinned(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
-    }
     pub fn cmd(&self) -> CmdBuf {
         CmdBuf { stream: self.stream, t0: std::time::Instant::now(), t1: std::rc::Rc::new(Cell::new(None)),
                  stage: self.stage.clone(), stage_slot: 1024 }
     }
-    #[allow(non_snake_case)]
-    pub fn recommendedMaxWorkingSetSize(&self) -> u64 { mem_info().1 as u64 }
     pub fn stream(&self) -> Stream { self.stream }
     pub fn pf_stream(&self) -> Stream { self.pf_stream }
     pub fn w_stream(&self) -> Stream { self.w_stream }
@@ -487,14 +476,6 @@ impl Gpu {
     pub fn w_wait_event(&self, ev: &HipEvent) {
         self.stage.w_active.set(true);
         unsafe { chk(hipStreamWaitEvent(self.w_stream, ev.raw, 0), "hipStreamWaitEvent(w)") };
-    }
-    /// Record an event on the main compute stream (zero host sync).
-    pub fn main_record_event(&self, ev: &HipEvent) {
-        unsafe { chk(hipEventRecord(ev.raw, self.stream), "hipEventRecord(main)") };
-    }
-    /// Make the main compute stream wait on an event from another stream (zero host sync).
-    pub fn main_wait_event(&self, ev: &HipEvent) {
-        unsafe { chk(hipStreamWaitEvent(self.stream, ev.raw, 0), "hipStreamWaitEvent(main)") };
     }
     /// Create a lightweight encoder on the main compute stream without disturbing an active encoder's bindings.
     pub fn sub_enc(&self) -> Enc {
@@ -760,17 +741,6 @@ impl Enc {
     pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
         if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
         self.launch(grid, tg);
-    }
-
-    /// grid size read from 3 u32 in device memory (written by an earlier kernel). HIP has no indirect
-    /// launch, so the 12 bytes round-trip through pinned host memory (a device-wide sync point, once
-    /// per dispatch).
-    pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
-        b.sync_down();
-        let p = b.contents().as_ptr() as *const u32;
-        let g = unsafe { (std::ptr::read_volatile(p.add(off / 4)), std::ptr::read_volatile(p.add(off / 4 + 1)), std::ptr::read_volatile(p.add(off / 4 + 2))) };
-        if g.0 == 0 || g.1 == 0 { return; }
-        self.launch((g.0 as usize, g.1 as usize, g.2.max(1) as usize), tg);
     }
 
     pub fn end(self) {}
