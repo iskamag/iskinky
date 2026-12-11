@@ -1001,7 +1001,9 @@ struct SparseState {
     /// `[ballot_slots][n_slots][NKV]`, one seat per request/sub-block so a launch's blocks never share one
     ballot_buf: Option<Buf>,
     ballot_slots: usize,
-    ballot_gen: Cell<u32>,
+    /// Independent Cross-Layer Ballot generations: `[0]` = decode/verify, `[1]` = sparse prefill
+    /// (their `list_slot` ranges are disjoint, so mixed Sarathi steps never clobber each other).
+    ballot_gen: Cell<[u32; 2]>,
     /// host-pinned `[total_list_slots][NKV * 3]` f32 exact per-head `T_cut` cutoffs for `k_stein_eval_b`
     tcut_buf: Buf,
     /// optional pinned host-RAM `[streams][n_slots][NKV]` exact fixed-point 32-bit `ProtoHeadState` (`98,576 B` each)
@@ -2980,7 +2982,7 @@ impl Engine {
                     e8_req_cur: Cell::new(0),
                     ballot_buf,
                     ballot_slots: page_set_total_slots,
-                    ballot_gen: Cell::new(0),
+                    ballot_gen: Cell::new([0, 0]),
                     tcut_buf,
                     stein_buf,
                     atom_buf,
