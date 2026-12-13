@@ -1244,7 +1244,7 @@ struct GSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u
 /// int8 dense prefill GEMM (k_gemm_qx, hip_gemm.hip): a segment list whose activations come from the
 /// quantised slab bound to slots 3/4 instead of per-segment arena offsets
 #[repr(C)] #[derive(Clone, Copy, Default)]
-struct QxSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, out_off: u32, ldo: u32, wsrc: u32 }
+struct QxSeg { w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32, nrows: u32, k: u32, tile_start: u32, out_off: u32, ldo: u32, wsrc: u32, q_off: u32, s_off: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct QxArgs { nseg: u32, t: u32, q_off: u32, s_off: u32, seg: [QxSeg; 10] }
 /// f32 arena rows -> int8 rows + one fp32 scale per 32 values (k_quant8)
@@ -3348,25 +3348,31 @@ impl Engine {
                 self.bind(&e);
                 for l in &self.layers {
                     if which == 0 {
+                        let gu_xq = matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10" | "k_moe_gu_hyb")
+                            && self.stage_xq(&e, C_GU, b.fin, t, E);
                         let gu = MoeGemmArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32,
                             row_bytes: l.gu.row_bytes, wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: b.fin,
                             gather: 1, perm_off: b.perm, tiles_off: gtiles, ntiles_off: gntiles, out_off: b.act,
-                            ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+                            ldo: FF as u32, situ: 1, pad: if gu_xq { 1 } else { 0 }, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
                         };
                         let (gx, gy, tg) = gu_geom(mg, t);
                         self.go(&e, C_GU, mg, &gu, (gx, gy, 1), tg);
+                        if gu_xq { self.rebind_base(&e); }
                     } else {
+                        let dn_xq = matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10" | "k_moe_dn_hyb")
+                            && self.stage_xq(&e, C_DOWN, b.act, t * TOPK, FF);
                         let dn = MoeGemmArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32,
                             row_bytes: l.dn.row_bytes, wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0,
                             perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles, out_off: b.yd, ldo: es,
-                            situ: 0, pad: self.xh_dn_off() + 1, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
+                            situ: 0, pad: if dn_xq { 1 } else { self.xh_dn_off() + 1 }, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
                         };
                         // rows per block and threads per block of the kernel under test
                         let (dnx, dtg) = if mg_dn == "k_moe_gemm" || mg_dn == "k_moe_gemm_q" { (E / 64, 128) }
-                                         else if mg_dn == "k_moe_down_p" || mg_dn == "k_moe_down_q" { (E / 256, 256) } else { (E / 128, 128) };
+                                         else if mg_dn == "k_moe_down_p" || mg_dn == "k_moe_down_q" || mg_dn == "k_moe_dn_hyb" { (E / 256, 256) } else { (E / 128, 128) };
                         self.go(&e, C_DOWN, mg_dn, &dn, (dnx, max_tiles, 1), dtg);
+                        if dn_xq { self.rebind_base(&e); }
                     }
                 }
                 e.end();

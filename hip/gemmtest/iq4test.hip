@@ -1150,6 +1150,298 @@ static bool test_moe_q10(uint wtype, uint cnt0, uint cnt1) {
     return ok;
 }
 
+// Multi-input QxSeg (per-segment q_off/s_off) + live-col k_gemm_qx + bit-exact k_gemm_qx32
+static bool test_gemm_qx_multi_qx32(uint wtype, uint T) {
+    const uint K = E, N0 = 128, N1 = 96, LDO = N0 + 16;
+    const uint rb = rb_of(wtype, K);
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < N0 + N1; r++) { make_row(row, wtype, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<double> wd((size_t)(N0 + N1) * K);
+    for (uint r = 0; r < N0 + N1; r++) deq_ref(rows.data() + (size_t)r * rb, wtype, K, &wd[(size_t)r * K]);
+
+    std::vector<float> x0((size_t)T * K), x1((size_t)T * K);
+    for (auto & v : x0) v = frnd();
+    for (auto & v : x1) v = frnd();
+    std::vector<signed char> q0, q1; std::vector<float> d0, d1;
+    quant8_ref(x0, T, K, q0, d0);
+    quant8_ref(x1, T, K, q1, d1);
+
+    const uint qb = ((T * K + 63u) / 64u) * 64u;
+    const uint sf = ((T * (K / 32u) + 15u) / 16u) * 16u;
+    std::vector<signed char> qall(2 * qb, 0);
+    std::vector<float> dall(2 * sf, 0.0f);
+    memcpy(qall.data(), q0.data(), q0.size());
+    memcpy(qall.data() + qb, q1.data(), q1.size());
+    memcpy(dall.data(), d0.data(), d0.size() * 4);
+    memcpy(dall.data() + sf, d1.data(), d1.size() * 4);
+
+    const uint OUT1 = ((LDO * T + 63u) & ~63u);
+    const uint TOTAL = ((OUT1 + N1 * T + 63u) & ~63u);
+    void * dW = dev_alloc(rows.size());
+    void * dQ = dev_alloc(qall.size());
+    void * dQS = dev_alloc(dall.size() * 4);
+    void * dA = dev_alloc((size_t)2 * TOTAL * 4);
+    void * dArg = dev_alloc(sizeof(QxArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dQ, qall.data(), qall.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dQS, dall.data(), dall.size() * 4, hipMemcpyHostToDevice);
+    hipMemset(dA, 0, (size_t)2 * TOTAL * 4);
+
+    QxArgs a = {};
+    a.nseg = 2; a.t = T;
+    a.seg[0] = QxSeg { 0, 0, rb, wtype, N0, K, 0, 0, LDO, 0, 0, 0 };
+    a.seg[1] = QxSeg { (uint)((ulong)N0 * rb), 0, rb, wtype, N1, K, (N0 + 63) / 64, OUT1, N1, 0, qb, sf };
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+    const uint tiles64 = (N0 + 63) / 64 + (N1 + 63) / 64;
+    hipModuleLaunchKernel(fn((const void *) k_gemm_qx), tiles64, (T + 63) / 64, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+
+    QxArgs a32 = a;
+    a32.seg[0].out_off = TOTAL;
+    a32.seg[1].tile_start = (N0 + 31) / 32;
+    a32.seg[1].out_off = TOTAL + OUT1;
+    hipMemcpy(dArg, &a32, sizeof a32, hipMemcpyHostToDevice);
+    const uint tiles32 = (N0 + 31) / 32 + (N1 + 31) / 32;
+    hipModuleLaunchKernel(fn((const void *) k_gemm_qx32), tiles32, (T + 31) / 32, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_gemm_qx/qx32 T=%u: launch failed\n", T); return false; }
+
+    std::vector<float> got((size_t)2 * TOTAL);
+    hipMemcpy(got.data(), dA, got.size() * 4, hipMemcpyDeviceToHost);
+    std::vector<double> ref(TOTAL, 0.0);
+    for (uint t = 0; t < T; t++) for (uint r = 0; r < N0; r++) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t)r * K + k] * (double)d0[(size_t)t * (K / 32) + k / 32] * (double)q0[(size_t)t * K + k];
+        ref[(size_t)t * LDO + r] = s;
+    }
+    for (uint t = 0; t < T; t++) for (uint r = 0; r < N1; r++) {
+        double s = 0;
+        for (uint k = 0; k < K; k++) s += wd[(size_t)(N0 + r) * K + k] * (double)d1[(size_t)t * (K / 32) + k / 32] * (double)q1[(size_t)t * K + k];
+        ref[OUT1 + (size_t)t * N1 + r] = s;
+    }
+    double md = 0.0;
+    for (uint i = 0; i < TOTAL; i++) md = std::max(md, (double)fabsf(got[i] - got[TOTAL + i]));
+    bool ok = true;
+    char buf[112];
+    snprintf(buf, sizeof buf, "k_gemm_qx multi-in type %u T=%u", wtype, T);
+    report(buf, rel_err(got.data(), ref.data(), TOTAL), 3e-6, ok);
+    snprintf(buf, sizeof buf, "  k_gemm_qx32 == k_gemm_qx T=%u", T);
+    report(buf, md, 0.0, ok);
+    hipFree(dW); hipFree(dQ); hipFree(dQS); hipFree(dA); hipFree(dArg);
+    return ok;
+}
+
+// Bit-exact small-M FP16 GEMM (k_gemm_p_sm8 / k_gemm_p_sm32) vs k_gemm_p, including split-input in2 != 0
+static bool test_gemm_p_sm(uint T, bool split_in2) {
+    const uint ROWS = split_in2 ? 64u : 128u;
+    const uint K = split_in2 ? (2u * E) : E;
+    const uint Kx = split_in2 ? E : K;
+    const uint rb = K * 2u;
+    std::vector<uchar> row, rows;
+    for (uint r = 0; r < ROWS; r++) { make_row(row, 1, K); rows.insert(rows.end(), row.begin(), row.end()); }
+    std::vector<float> x1((size_t)T * Kx), x2((size_t)T * Kx);
+    for (auto & v : x1) v = frnd();
+    for (auto & v : x2) v = frnd();
+
+    const uint A_X1 = 0, A_X2 = T * Kx, A_O1 = A_X2 + T * Kx, A_O2 = A_O1 + T * ROWS, A_O3 = A_O2 + T * ROWS;
+    const size_t arena = (size_t)A_O3 + (size_t)T * ROWS + 64;
+    std::vector<float> host(arena, 0.0f);
+    memcpy(host.data() + A_X1, x1.data(), x1.size() * 4);
+    memcpy(host.data() + A_X2, x2.data(), x2.size() * 4);
+
+    void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4), * dArg = dev_alloc(sizeof(GemmArgs));
+    hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+
+    GemmArgs a = {}; a.nseg = 1; a.T = T;
+    a.seg[0] = GSeg{ 0, 0, rb, 1, ROWS, K, 0, A_X1, A_O1, ROWS, 1, split_in2 ? A_X2 : 0u };
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    void * args[6] = { &dW, &dW, &dA, &dA, &dA, &dArg };
+    hipModuleLaunchKernel(fn((const void *) k_gemm_p), (ROWS + 127) / 128, (T + 31) / 32, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+
+    a.seg[0].out_off = A_O2;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_gemm_p_sm8), (ROWS + 7) / 8, (T + 15) / 16, 1, 64, 1, 1, 0, nullptr, args, nullptr);
+
+    a.seg[0].out_off = A_O3;
+    hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+    hipModuleLaunchKernel(fn((const void *) k_gemm_p_sm32), (ROWS + 31) / 32, (T + 15) / 16, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+    if (hipDeviceSynchronize()) { printf("  k_gemm_p_sm T=%u: launch failed\n", T); return false; }
+
+    hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+    double d8 = 0.0, d32 = 0.0;
+    for (size_t i = 0; i < (size_t)T * ROWS; i++) {
+        d8  = std::max(d8,  (double)fabsf(host[A_O2 + i] - host[A_O1 + i]));
+        d32 = std::max(d32, (double)fabsf(host[A_O3 + i] - host[A_O1 + i]));
+    }
+    bool ok = true;
+    char buf[112];
+    snprintf(buf, sizeof buf, "k_gemm_p_sm8  == k_gemm_p T=%u %s", T, split_in2 ? "split" : "plain");
+    report(buf, d8, 0.0, ok);
+    snprintf(buf, sizeof buf, "k_gemm_p_sm32 == k_gemm_p T=%u %s", T, split_in2 ? "split" : "plain");
+    report(buf, d32, 0.0, ok);
+    hipFree(dW); hipFree(dA); hipFree(dArg);
+    return ok;
+}
+
+// Single-launch per-tile hybrid MoE kernels (k_moe_gu_hyb + k_moe_dn_hyb) with mixed cold+hot tiles
+static bool test_moe_hyb() {
+    bool ok = true;
+    // ---- Gate+Up IQ4_XS: 6 tiles covering cold (1, 5, 6) + hot (7, 17, 32) across 3 experts
+    {
+        const uint K = E, ROWS = 2 * FF, NE = 3, T = 37;
+        const uint cnts[6] = { 1, 3, 4, 5, 17, 32 };
+        const uint exps[6] = { 0, 1, 2, 0, 1, 2 };
+        const uint rb = rb_of(23, K);
+        std::vector<uchar> row, rows;
+        for (uint e = 0; e < NE; e++)
+            for (uint r = 0; r < ROWS; r++) { make_row(row, 23, K); rows.insert(rows.end(), row.begin(), row.end()); }
+        std::vector<double> wd((size_t)NE * ROWS * K);
+        for (uint e = 0; e < NE; e++)
+            for (uint r = 0; r < ROWS; r++)
+                deq_ref(rows.data() + ((size_t)e * ROWS + r) * rb, 23, K, &wd[((size_t)e * ROWS + r) * K]);
+        std::vector<float> x((size_t)T * K);
+        for (auto & v : x) v = frnd();
+        std::vector<signed char> qx; std::vector<float> dx;
+        quant8_ref(x, T, K, qx, dx);
+
+        uint total = 0;
+        std::vector<uint> pm, tl;
+        for (int i = 0; i < 6; i++) {
+            tl.push_back(exps[i]); tl.push_back(total); tl.push_back(cnts[i]); tl.push_back(0);
+            for (uint j = 0; j < cnts[i]; j++) pm.push_back((total + j * 3) % T);
+            total += cnts[i];
+        }
+        const uint A_NT = 0, A_TL = 4, A_PM = A_TL + 32, A_O1 = A_PM + total + 16, A_O2 = A_O1 + total * FF + 16;
+        const size_t arena = (size_t)A_O2 + (size_t)total * FF + 64;
+        std::vector<float> host(arena, 0.0f);
+        uint nts[2] = { 6, 0 };
+        memcpy(host.data() + A_NT, nts, 8);
+        memcpy(host.data() + A_TL, tl.data(), tl.size() * 4);
+        memcpy(host.data() + A_PM, pm.data(), pm.size() * 4);
+
+        void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4);
+        void * dQ = dev_alloc(qx.size()), * dQS = dev_alloc(dx.size() * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+        hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+        hipMemcpy(dQ, qx.data(), qx.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dQS, dx.data(), dx.size() * 4, hipMemcpyHostToDevice);
+
+        MoeGemmArgs a = {};
+        const ulong wa = (ulong)dW;
+        a.w_lo = (uint)wa; a.w_hi = (uint)(wa >> 32);
+        a.expert_bytes = ROWS * rb; a.row_bytes = rb; a.wtype = 23; a.nrows = ROWS; a.K = K;
+        a.gather = 1; a.perm_off = A_PM; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+        a.out_off = A_O1; a.ldo = FF; a.situ = 1; a.pad = 1; a.beta = 4.0f; a.lbeta = 25.0f;
+        hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+        void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+        hipModuleLaunchKernel(fn((const void *) k_moe_gemm_q9), FF / 64, 8, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+        a.out_off = A_O2;
+        hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+        hipModuleLaunchKernel(fn((const void *) k_moe_gu_hyb), FF / 64, 8, 1, 128, 1, 1, 0, nullptr, args, nullptr);
+        if (hipDeviceSynchronize()) { printf("  k_moe_gu_hyb: launch failed\n"); return false; }
+
+        hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+        auto dot = [&](uint trow, uint r, uint e) {
+            double s = 0;
+            for (uint k = 0; k < K; k++) s += wd[((size_t)e * ROWS + r) * K + k] * (double)dx[(size_t)trow * (K / 32) + k / 32] * (double)qx[(size_t)trow * K + k];
+            return s;
+        };
+        auto sigmd = [](double v) { return 1.0 / (1.0 + exp(-v)); };
+        std::vector<double> ref((size_t)total * FF, 0.0);
+        double all_diff = 0.0;
+        for (int ti = 0; ti < 6; ti++) {
+            const uint e = tl[ti * 4], as0 = tl[ti * 4 + 1], c = tl[ti * 4 + 2];
+            for (uint asg = 0; asg < c; asg++) {
+                const uint trow = pm[as0 + asg];
+                for (uint col = 0; col < FF; col++) {
+                    const double g = dot(trow, col, e), u = dot(trow, FF + col, e);
+                    ref[(size_t)(as0 + asg) * FF + col] = 4.0 * tanh(g / 4.0) * sigmd(g) * (25.0 * tanh(u / 25.0));
+                    const size_t idx = (size_t)(as0 + asg) * FF + col;
+                    all_diff = std::max(all_diff, (double)fabsf(host[A_O2 + idx] - host[A_O1 + idx]));
+                }
+            }
+        }
+        report("k_moe_gu_hyb mixed (1,3,4|5,17,32)", rel_err(host.data() + A_O2, ref.data(), ref.size()), 5e-4, ok);
+        report("  ALL tiles == q9 bit-exact       ", all_diff, 0.0, ok);
+        hipFree(dW); hipFree(dA); hipFree(dQ); hipFree(dQS); hipFree(dArg);
+    }
+
+    // ---- Down IQ4_NL: 6 tiles covering cold (1, 5, 8) + hot (9, 17, 32) across 3 experts
+    {
+        const uint K = FF, ROWS = E, NE = 3;
+        const uint cnts[6] = { 1, 4, 6, 7, 17, 32 };
+        const uint exps[6] = { 0, 1, 2, 0, 1, 2 };
+        const uint rb = rb_of(20, K);
+        std::vector<uchar> row, rows;
+        for (uint e = 0; e < NE; e++)
+            for (uint r = 0; r < ROWS; r++) { make_row(row, 20, K); rows.insert(rows.end(), row.begin(), row.end()); }
+        std::vector<double> wd((size_t)NE * ROWS * K);
+        for (uint e = 0; e < NE; e++)
+            for (uint r = 0; r < ROWS; r++)
+                deq_ref(rows.data() + ((size_t)e * ROWS + r) * rb, 20, K, &wd[((size_t)e * ROWS + r) * K]);
+
+        uint total = 0;
+        std::vector<uint> tl;
+        for (int i = 0; i < 6; i++) {
+            tl.push_back(exps[i]); tl.push_back(total); tl.push_back(cnts[i]); tl.push_back(0);
+            total += cnts[i];
+        }
+        std::vector<float> x((size_t)total * K);
+        for (auto & v : x) v = frnd();
+        std::vector<signed char> qx; std::vector<float> dx;
+        quant8_ref(x, total, K, qx, dx);
+
+        const uint A_NT = 0, A_TL = 4, A_O1 = A_TL + 32, A_O2 = A_O1 + total * ROWS + 16;
+        const size_t arena = (size_t)A_O2 + (size_t)total * ROWS + 64;
+        std::vector<float> host(arena, 0.0f);
+        uint nts[2] = { 6, 0 };
+        memcpy(host.data() + A_NT, nts, 8);
+        memcpy(host.data() + A_TL, tl.data(), tl.size() * 4);
+
+        void * dW = dev_alloc(rows.size()), * dA = dev_alloc(arena * 4);
+        void * dQ = dev_alloc(qx.size()), * dQS = dev_alloc(dx.size() * 4), * dArg = dev_alloc(sizeof(MoeGemmArgs));
+        hipMemcpy(dW, rows.data(), rows.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dA, host.data(), arena * 4, hipMemcpyHostToDevice);
+        hipMemcpy(dQ, qx.data(), qx.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dQS, dx.data(), dx.size() * 4, hipMemcpyHostToDevice);
+
+        MoeGemmArgs a = {};
+        const ulong wa = (ulong)dW;
+        a.w_lo = (uint)wa; a.w_hi = (uint)(wa >> 32);
+        a.expert_bytes = ROWS * rb; a.row_bytes = rb; a.wtype = 20; a.nrows = ROWS; a.K = K;
+        a.gather = 0; a.tiles_off = A_TL; a.ntiles_off = A_NT;
+        a.out_off = A_O1; a.ldo = ROWS; a.situ = 0; a.pad = 1;
+        hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+        void * args[6] = { &dW, &dW, &dA, &dQ, &dQS, &dArg };
+        hipModuleLaunchKernel(fn((const void *) k_moe_down_q), ROWS / DQROW, 8, 1, DQPT, 1, 1, 0, nullptr, args, nullptr);
+        a.out_off = A_O2;
+        hipMemcpy(dArg, &a, sizeof a, hipMemcpyHostToDevice);
+        hipModuleLaunchKernel(fn((const void *) k_moe_dn_hyb), ROWS / DQROW, 8, 1, DQPT, 1, 1, 0, nullptr, args, nullptr);
+        if (hipDeviceSynchronize()) { printf("  k_moe_dn_hyb: launch failed\n"); return false; }
+
+        hipMemcpy(host.data(), dA, arena * 4, hipMemcpyDeviceToHost);
+        std::vector<double> ref((size_t)total * ROWS, 0.0);
+        double all_diff = 0.0;
+        for (int ti = 0; ti < 6; ti++) {
+            const uint e = tl[ti * 4], as0 = tl[ti * 4 + 1], c = tl[ti * 4 + 2];
+            for (uint asg = 0; asg < c; asg++) {
+                const uint src = as0 + asg;
+                for (uint r = 0; r < ROWS; r++) {
+                    double s = 0;
+                    for (uint k = 0; k < K; k++) s += wd[((size_t)e * ROWS + r) * K + k] * (double)dx[(size_t)src * (K / 32) + k / 32] * (double)qx[(size_t)src * K + k];
+                    ref[(size_t)src * ROWS + r] = s;
+                    const size_t idx = (size_t)src * ROWS + r;
+                    all_diff = std::max(all_diff, (double)fabsf(host[A_O2 + idx] - host[A_O1 + idx]));
+                }
+            }
+        }
+        report("k_moe_dn_hyb mixed (1,4,6|7,17,32)", rel_err(host.data() + A_O2, ref.data(), ref.size()), 3e-6, ok);
+        report("  ALL tiles == down_q bit-exact   ", all_diff, 0.0, ok);
+        hipFree(dW); hipFree(dA); hipFree(dQ); hipFree(dQS); hipFree(dArg);
+    }
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     hipDeviceProp_t prop; hipGetDeviceProperties(&prop, 0);
@@ -1167,6 +1459,15 @@ int main(int argc, char ** argv) {
     ok &= test_moe_q10(23, 64, 0);            // one full 64-assignment tile
     ok &= test_moe_q10(23, 5, 0);             // a partial tile
     ok &= test_moe_q10(23, 32, 17);           // two tiles, the second an expert of its own
+    printf("\nsmall-batch GEMMs & hybrid MoE (k_gemm_qx multi-in, k_gemm_qx32, k_gemm_p_sm8/32, k_moe_gu_hyb/dn_hyb)\n");
+    ok &= test_gemm_qx_multi_qx32(8, 17);     // Q8_0 multi-input, partial tile (ng=3)
+    ok &= test_gemm_qx_multi_qx32(8, 53);     // Q8_0 multi-input, partial tile (ng=7!)
+    ok &= test_gemm_qx_multi_qx32(23, 40);    // IQ4_XS multi-input (ng=5)
+    ok &= test_gemm_qx_multi_qx32(20, 64);    // IQ4_NL multi-input, full tile (ng=8)
+    ok &= test_gemm_p_sm(17, false);          // router, partial 16-col tile
+    ok &= test_gemm_p_sm(49, true);           // ctrl_down split-input (in2 != 0), 49 tokens
+    ok &= test_gemm_p_sm(135, false);         // router, >128 tokens (k_gemm_p_sm32)
+    ok &= test_moe_hyb();                     // mixed cold+hot tiles in single launch
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
         return ok ? 0 : 1;
     }
@@ -1226,6 +1527,15 @@ int main(int argc, char ** argv) {
     ok &= test_moe_q10(23, 64, 0);            // one full 64-assignment tile
     ok &= test_moe_q10(23, 5, 0);             // a partial tile
     ok &= test_moe_q10(23, 32, 17);           // two tiles, the second an expert of its own
+    printf("\nsmall-batch GEMMs & hybrid MoE (k_gemm_qx multi-in, k_gemm_qx32, k_gemm_p_sm8/32, k_moe_gu_hyb/dn_hyb)\n");
+    ok &= test_gemm_qx_multi_qx32(8, 17);     // Q8_0 multi-input, partial tile (ng=3)
+    ok &= test_gemm_qx_multi_qx32(8, 53);     // Q8_0 multi-input, partial tile (ng=7!)
+    ok &= test_gemm_qx_multi_qx32(23, 40);    // IQ4_XS multi-input (ng=5)
+    ok &= test_gemm_qx_multi_qx32(20, 64);    // IQ4_NL multi-input, full tile (ng=8)
+    ok &= test_gemm_p_sm(17, false);          // router, partial 16-col tile
+    ok &= test_gemm_p_sm(49, true);           // ctrl_down split-input (in2 != 0), 49 tokens
+    ok &= test_gemm_p_sm(135, false);         // router, >128 tokens (k_gemm_p_sm32)
+    ok &= test_moe_hyb();                     // mixed cold+hot tiles in single launch
     printf("\n%s\n", ok ? "ALL OK" : "FAILED");
     return ok ? 0 : 1;
 }
