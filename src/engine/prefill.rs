@@ -50,60 +50,93 @@ impl Engine {
         else { self.gemm_i8(e, cls, segs, t); }
     }
 
-    /// One int8 GEMM per group of segments that share a (input, K): the group's f32 input rows are
-    /// quantised once by k_quant8 into the xq slab, then k_gemm_qx dots them against the int8 weights.
-    /// A call that is not entirely int8-able (a split input, fp16 PB weights, K not a multiple of 32) keeps
-    /// its single fp16 dispatch: the fp16 controllers and the router are one dispatch there, not one per
-    /// input slab.
+    /// Fused multi-input int8 dense GEMM: deduplicates unique `(in_off, K)` input slabs across all
+    /// segments in `segs`, quantizes each unique input once into consecutive aligned slices of `self.xq`
+    /// (`k_quant8`), and launches ONE fused `k_gemm_qx` (64x64 live-col) or `k_gemm_qx32` (32x32 live-col)
+    /// dispatch. Eliminates 5-way QKV fragmentation on loop layers and fills all 60 CUs on narrow `wo`.
     pub(super) fn gemm_i8(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
         let int8 = |s: &GSeg| s.in2 == 0 && s.k % 32 == 0
             && matches!(s.wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS);
         if !segs.iter().all(int8) { return self.gemm_f16(e, cls, segs, t); }
-        let mut i = 0;
-        while i < segs.len() {
-            let s0 = segs[i];
-            let mut j = i + 1;
-            while j < segs.len() && segs[j].in_off == s0.in_off && segs[j].k == s0.k && segs[j].in2 == 0
-                && matches!(segs[j].wtype, T_Q4_K | T_Q6_K | T_Q8_0 | T_IQ4_NL | T_IQ4_XS) { j += 1; }
-            self.gemm_i8_group(e, cls, &segs[i..j], t);
-            i = j;
+        for chunk in segs.chunks(10) {
+            self.gemm_i8_group(e, cls, chunk, t);
         }
     }
 
     pub(super) fn gemm_i8_group(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
-        let k = segs[0].k as usize;
-        let nt_buf = self.chunk.max(t);
-        let qbytes = nt_buf * k;
-        let sbytes = nt_buf * (k / 32) * 4;
-        self.ensure_xq(qbytes + sbytes);
+        // Deduplicate (in_off, k) inputs so multi-input QKV (xin[0], xin[1], xin[2]) runs in 1 GEMM!
+        let mut uniq: [(u32, u32, usize, usize); 10] = [(0, 0, 0, 0); 10];
+        let mut n_uniq = 0usize;
+        let mut seg_u = [0usize; 10];
+        let mut q_total = 0usize;
+        let mut s_floats = 0usize;
+        for (si, sg) in segs.iter().enumerate() {
+            let mut found = None;
+            for u in 0..n_uniq {
+                if uniq[u].0 == sg.in_off && uniq[u].1 == sg.k {
+                    found = Some(u);
+                    break;
+                }
+            }
+            let u = if let Some(u) = found {
+                u
+            } else {
+                let u = n_uniq;
+                let k = sg.k as usize;
+                let qb = (t * k).div_ceil(64) * 64;
+                let sf = (t * (k / 32)).div_ceil(16) * 16;
+                uniq[u] = (sg.in_off, sg.k, q_total, s_floats);
+                q_total += qb;
+                s_floats += sf;
+                n_uniq += 1;
+                u
+            };
+            seg_u[si] = u;
+        }
+        let s_total = s_floats * 4;
+        self.ensure_xq(q_total + s_total);
         let xq = self.xq.borrow();
         let Some(xq) = xq.as_ref() else { return self.gemm_f16(e, cls, segs, t) };
-        let qa = QuantArgs { src_off: segs[0].in_off, src_stride: k as u32, rows: t as u32, k: k as u32,
-                             dst_off: 0, dst_stride: k as u32, s_off: 0, s_stride: (k / 32) as u32 };
         e.pso(&self.gpu.pso("k_quant8"));
         e.buf(&self.w, 0, 0);
         e.buf(&self.pb, 0, 1);
         e.buf(&self.act.borrow(), 0, 2);
         e.buf(xq, 0, 3);
-        e.buf(xq, qbytes, 4);
-        e.bytes(&qa, 5);
-        e.dispatch(((t * (k / 32)).div_ceil(256), 1, 1), 256);
+        e.buf(xq, q_total, 4);
+        for u in 0..n_uniq {
+            let (in_off, ku, q_off, s_off) = uniq[u];
+            let k = ku as usize;
+            let qa = QuantArgs {
+                src_off: in_off, src_stride: ku, rows: t as u32, k: ku,
+                dst_off: q_off as u32, dst_stride: ku, s_off: s_off as u32, s_stride: (k / 32) as u32,
+            };
+            e.bytes(&qa, 5);
+            e.dispatch(((t * (k / 32)).div_ceil(256), 1, 1), 256);
+        }
         e.barrier();
+        let tiles_64: u32 = segs.iter().map(|s| s.nrows.div_ceil(64)).sum();
+        let use_qx32 = t <= 96 && (tiles_64 as usize) * t.div_ceil(64) < 90;
+        let row_tile = if use_qx32 { 32u32 } else { 64u32 };
+        let col_tile = if use_qx32 { 32usize } else { 64usize };
         let mut a = QxArgs { nseg: segs.len() as u32, t: t as u32, q_off: 0, s_off: 0, ..Default::default() };
         let mut tiles = 0u32;
         for (i, sg) in segs.iter().enumerate() {
-            a.seg[i] = QxSeg { w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
-                               k: sg.k, tile_start: tiles, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc };
-            tiles += sg.nrows.div_ceil(64);
+            let (_, _, q_off, s_off) = uniq[seg_u[i]];
+            a.seg[i] = QxSeg {
+                w_lo: sg.w_lo, w_hi: sg.w_hi, row_bytes: sg.row_bytes, wtype: sg.wtype, nrows: sg.nrows,
+                k: sg.k, tile_start: tiles, out_off: sg.out_off, ldo: sg.ldo, wsrc: sg.wsrc,
+                q_off: q_off as u32, s_off: s_off as u32,
+            };
+            tiles += sg.nrows.div_ceil(row_tile);
         }
-        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.pso(&self.gpu.pso(if use_qx32 { "k_gemm_qx32" } else { "k_gemm_qx" }));
         e.buf(&self.w, 0, 0);
         e.buf(&self.pb, 0, 1);
         e.buf(&self.act.borrow(), 0, 2);
         e.buf(xq, 0, 3);
-        e.buf(xq, qbytes, 4);
+        e.buf(xq, q_total, 4);
         e.bytes(&a, 5);
-        e.dispatch((tiles as usize, t.div_ceil(64), 1), 128);
+        e.dispatch((tiles as usize, t.div_ceil(col_tile), 1), 128);
         e.barrier();
         self.rebind_base(e);
     }
@@ -155,6 +188,8 @@ impl Engine {
             out_off: out_off_floats,
             ldo: out_stride,
             wsrc: 0,
+            q_off: 0,
+            s_off: 0,
         };
         e.pso(&self.gpu.pso("k_gemm_qx"));
         e.buf(&self.w, 0, 0);
@@ -188,7 +223,10 @@ impl Engine {
         ntok: usize,
     ) {
         assert!(ntok >= 1 && k % 128 == 0, "dspark_gemm_qx_prequant ntok={ntok} k={k}");
-        let tiles = (nrows as u32).div_ceil(64);
+        let tiles_64 = (nrows as u32).div_ceil(64);
+        let use_qx32 = ntok <= 96 && (tiles_64 as usize) * ntok.div_ceil(64) < 90;
+        let tiles = if use_qx32 { (nrows as u32).div_ceil(32) } else { tiles_64 };
+        let col_tile = if use_qx32 { 32usize } else { 64usize };
         let mut a = QxArgs { nseg: 1, t: ntok as u32, q_off: 0, s_off: 0, ..Default::default() };
         a.seg[0] = QxSeg {
             w_lo: w_off as u32,
@@ -201,15 +239,17 @@ impl Engine {
             out_off: out_off_floats,
             ldo: out_stride,
             wsrc: 0,
+            q_off: 0,
+            s_off: 0,
         };
-        e.pso(&self.gpu.pso("k_gemm_qx"));
+        e.pso(&self.gpu.pso(if use_qx32 { "k_gemm_qx32" } else { "k_gemm_qx" }));
         e.buf(w_buf, 0, 0);
         e.buf(&self.pb, 0, 1);
         e.buf(out_buf, 0, 2);
         e.buf(xq_buf, 0, 3);
         e.buf(xd_buf, 0, 4);
         e.bytes(&a, 5);
-        e.dispatch((tiles as usize, ntok.div_ceil(64), 1), 128);
+        e.dispatch((tiles as usize, ntok.div_ceil(col_tile), 1), 128);
         e.barrier();
     }
 
@@ -235,22 +275,36 @@ impl Engine {
     pub(super) fn xh_dn_off(&self) -> u32 { (self.chunk * E) as u32 }
 
     pub(super) fn gemm_f16(&self, e: &Enc, cls: u32, segs: &[GSeg], t: usize) {
-        if !self.pf_legacy && (self.in_packed.get() || env_flag("INK_FORCE_F16_SM")) && !segs.is_empty() && t <= 128
+        if !self.pf_legacy && !segs.is_empty()
             && segs.iter().all(|s| s.wtype == T_F16 && s.k >= 512 && s.k % 8 == 0 && (s.in2 == 0 || (s.k / 2) % 8 == 0))
         {
             let tiles_p: u32 = segs.iter().map(|s| s.nrows.div_ceil(128)).sum();
             if (tiles_p as usize) * t.div_ceil(32) < 48 {
-                let nt = if t <= 8 { 8usize } else { 16usize };
-                let kname = if t <= 8 { "k_gemm_f16_sm8" } else { "k_gemm_f16_sm16" };
-                let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
-                let mut tiles = 0u32;
-                for (i, sg) in segs.iter().enumerate() {
-                    a.seg[i] = *sg;
-                    a.seg[i].tile_start = tiles;
-                    tiles += sg.nrows.div_ceil(2);
+                if (self.in_packed.get() || env_flag("INK_FORCE_F16_SM")) && t <= 128 {
+                    let nt = if t <= 8 { 8usize } else { 16usize };
+                    let kname = if t <= 8 { "k_gemm_f16_sm8" } else { "k_gemm_f16_sm16" };
+                    let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+                    let mut tiles = 0u32;
+                    for (i, sg) in segs.iter().enumerate() {
+                        a.seg[i] = *sg;
+                        a.seg[i].tile_start = tiles;
+                        tiles += sg.nrows.div_ceil(2);
+                    }
+                    self.go(e, cls, kname, &a, (tiles as usize, t.div_ceil(nt), 1), 128);
+                    return;
                 }
-                self.go(e, cls, kname, &a, (tiles as usize, t.div_ceil(nt), 1), 128);
-                return;
+                if segs.iter().all(|s| s.k % 64 == 0 && (s.in2 == 0 || (s.k / 2) % 64 == 0)) {
+                    let (kname, rowmul, wg) = if t <= 128 { ("k_gemm_p_sm8", 8u32, 64usize) } else { ("k_gemm_p_sm32", 32u32, 128usize) };
+                    let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
+                    let mut tiles = 0u32;
+                    for (i, sg) in segs.iter().enumerate() {
+                        a.seg[i] = *sg;
+                        a.seg[i].tile_start = tiles;
+                        tiles += sg.nrows.div_ceil(rowmul);
+                    }
+                    self.go(e, cls, kname, &a, (tiles as usize, t.div_ceil(16), 1), wg);
+                    return;
+                }
             }
         }
         let mut a = GemmArgs { nseg: segs.len() as u32, t: t as u32, ..Default::default() };
@@ -979,6 +1033,9 @@ impl Engine {
         // Q4_K/Q5_0 models cleanly use the fp16 fdot2 consumers (k_moe_gemm_p / k_moe_down_p).
         let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
         let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let sm_moe = !self.pf_legacy && !self.pf_f16 && !strict_parity() && !env_flag("INK_NO_SM_MOE");
+        let sm_gu_ok = sm_moe && l.gu.ty == T_IQ4_XS && E % 256 == 0 && FF % 64 == 0;
+        let sm_dn_ok = sm_moe && l.dn.ty == T_IQ4_NL && FF % 128 == 0;
         let mg = if self.pf_legacy { "k_moe_gemm" }
                  else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
         let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
@@ -1016,10 +1073,11 @@ impl Engine {
         let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
             && self.stage_xq(e, C_GU, gu.x_off, t, E);
         let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        let gu_kname = if sm_gu_ok && gu_xq && mg == "k_moe_gemm_q9" { "k_moe_gu_hyb" } else { mg };
         gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
                  else if gu_xq { 1 } else { 0 };
         let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom_t(mg, t, topk) };
-        self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        self.go(e, C_GU, gu_kname, &gu, (gx, gy, 1), gtg);
         if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
         let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
@@ -1031,9 +1089,10 @@ impl Engine {
         let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
             && self.stage_xq(e, C_DOWN, b.act, t * topk, FF);
         let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
+        let dn_kname = if sm_dn_ok && dn_xq && mg_dn == "k_moe_down_q" { "k_moe_dn_hyb" } else { mg_dn };
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, (t * topk) as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         else if dn_xq { dn.pad = 1; }
-        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        self.go(e, C_DOWN, dn_kname, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         if let Some((slot_idx, _, _)) = ws_acq {
             self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
@@ -2718,6 +2777,9 @@ impl Engine {
         let tile = 32usize;
         let q8_gu = matches!(l.gu.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
         let q8_dn = matches!(l.dn.ty, T_IQ4_XS | T_IQ4_NL | T_Q8_0);
+        let sm_moe = !self.pf_legacy && !self.pf_f16 && !strict_parity() && !env_flag("INK_NO_SM_MOE");
+        let sm_gu_ok = sm_moe && l.gu.ty == T_IQ4_XS && E % 256 == 0 && FF % 64 == 0;
+        let sm_dn_ok = sm_moe && l.dn.ty == T_IQ4_NL && FF % 128 == 0;
         let mg = if self.pf_legacy { "k_moe_gemm" }
                  else if self.pf_f16 || !q8_gu { "k_moe_gemm_p" } else { gu_kernel(t) };
         let use_dn_q10 = !(self.pf_legacy || self.pf_f16) && q8_dn && mg == "k_moe_gemm_q10";
@@ -2753,10 +2815,11 @@ impl Engine {
         let gu_xq = stage_moe && matches!(mg, "k_moe_gemm_q9" | "k_moe_gemm_q10")
             && self.stage_xq(e, C_GU, gu.x_off, t, E);
         let gu_xh = stage_moe && mg == "k_moe_gemm_p";
+        let gu_kname = if sm_gu_ok && gu_xq && mg == "k_moe_gemm_q9" { "k_moe_gu_hyb" } else { mg };
         gu.pad = if gu_xh { self.stage_x(e, gu.x_off, es, tt, es, 0).unwrap_or(0) }
                  else if gu_xq { 1 } else { 0 };
         let (gx, gy, gtg) = if self.pf_legacy { (gux, max_tiles, 128) } else { gu_geom_t(mg, t, topk) };
-        self.go(e, C_GU, mg, &gu, (gx, gy, 1), gtg);
+        self.go(e, C_GU, gu_kname, &gu, (gx, gy, 1), gtg);
         if gu_xq || (gu_xh && gu.pad != 0) { self.rebind_base(e); }
         let (dtiles, dntiles, dny) = if use_dn_q10 { (b.tiles_gu, b.ntiles_gu, gu_tiles_t("k_moe_gemm_q10", t, topk)) }
                                      else { (b.tiles, b.ntiles, max_tiles) };
@@ -2768,9 +2831,10 @@ impl Engine {
         let dn_xq = stage_moe && matches!(mg_dn, "k_moe_down_q" | "k_moe_down_q10")
             && self.stage_xq(e, C_DOWN, b.act, t * topk, FF);
         let stage_dn = stage_moe && matches!(mg_dn, "k_moe_gemm_p" | "k_moe_down_p");
+        let dn_kname = if sm_dn_ok && dn_xq && mg_dn == "k_moe_down_q" { "k_moe_dn_hyb" } else { mg_dn };
         if stage_dn { dn.pad = self.stage_x(e, b.act, FF as u32, (t * topk) as u32, FF as u32, self.xh_dn_off()).unwrap_or(0); }
         else if dn_xq { dn.pad = 1; }
-        self.go(e, C_DOWN, mg_dn, &dn, (dnx, dny, 1), dtg);
+        self.go(e, C_DOWN, dn_kname, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         if let Some((slot_idx, _, _)) = ws_acq {
             self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
