@@ -2147,7 +2147,7 @@ impl Engine {
         let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
         assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
-        let g = Gguf::open(path).expect("open gguf");
+        let mut g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
@@ -2503,6 +2503,20 @@ impl Engine {
                 n_both, N_PHYS, cm.nthreads(), cm.mode()
             );
         }
+        // Weights are now resident in VRAM + pinned `whost`. When `--kv-host` will allocate a
+        // multi-GiB pool (>= 4 GiB), unmap the 14 GiB read-only GGUF file and drop its page cache
+        // so KFD `hipHostRegister` succeeds without colliding with the file VMA; smaller `--kv-host`
+        // runs keep the GGUF hot in page cache for fast reloads.
+        let mmap_experts_hot = cpu_moe.as_ref().is_some_and(|cm| {
+            matches!(cm.mode(), crate::cpu_moe::Mode::All | crate::cpu_moe::Mode::FirstN(_))
+        });
+        let kv_host_est_mib = kv_host_mib.unwrap_or_else(|| {
+            let pages = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
+            (pages * n_full * full_fmt.page_bytes()) >> 20
+        });
+        if kv_host && !mmap_experts_hot && kv_host_est_mib >= 4096 {
+            g.release_mmap();
+        }
         let kv_file = || {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             // uncached I/O: posix_fadvise(POSIX_FADV_DONTNEED)
@@ -2734,25 +2748,31 @@ impl Engine {
                     }
                     let spare_after_sum = page_budget_bytes.saturating_sub(swa_min_bytes + n_full_p * sum_per_page);
                     if want_hot_lines > 0 && spare_after_sum > 0 {
-                        // Once mandatory `swa_min` (+ 1 extra chunk of SWA prefill slack) and Quest
-                        // summaries are covered, let the VRAM hot-page cache absorb surplus VRAM up
-                        // to `(streams * 64).min(4096)` (or explicit `hot_cache_ovr`) instead of
-                        // inflating unused SWA pages; this drastically lifts long-context hot-cache
-                        // hit rates at B=32..64!
+                        // Once mandatory `swa_min` (+ 1 extra chunk of SWA prefill slack) and E8
+                        // descriptors are covered, let the VRAM hot-page cache absorb surplus VRAM:
+                        // - up to `want_hot_lines.max((streams * 64).min(4096))` ahead of extra SWA
+                        // - and any remaining surplus beyond `swa_max` (which would otherwise stay
+                        //   unallocated) up to `4096` lines/slot so per-head (`NKV=8`) sparse
+                        //   working sets stay resident at `k=32..128` without PCIe thrashing.
                         let p2l_bytes = n_full * n_full_p * 2;
                         // Keep at least `max(chunk/32, streams*2)` SWA slack pages beyond `swa_min` so
                         // all `B` concurrent prefilling requests admit simultaneously without SWA 503s.
                         let swa_slack_bytes = chunk.div_ceil(crate::paged::KV_BLK).max(streams * 2) * n_swa * swa_pb;
                         let max_hot_vram = spare_after_sum.saturating_sub(p2l_bytes + swa_slack_bytes);
                         let line_bytes = n_full * full_pb + n_full * 8;
-                        let hot_cap_hi = match hot_cache_ovr {
+                        let hot_from_surplus = max_hot_vram / line_bytes;
+                        let target_hot = match hot_cache_ovr {
                             Some(n) => n.min(65534),
-                            None => want_hot_lines.max((streams * 64).min(4096)),
+                            None => {
+                                let base_hi = want_hot_lines.max((streams * 64).min(4096));
+                                let base_hot = hot_from_surplus.max(want_hot_lines).min(base_hi);
+                                let swa_want_bytes = swa_max.max(swa_min) * n_swa * swa_pb;
+                                let extra_after_swa_max = page_budget_bytes
+                                    .saturating_sub(swa_want_bytes + n_full_p * sum_per_page + p2l_bytes)
+                                    / line_bytes;
+                                base_hot.max(extra_after_swa_max.min(4096))
+                            }
                         };
-                        let hot_from_surplus = spare_after_sum
-                            .saturating_sub(p2l_bytes + swa_slack_bytes)
-                            / line_bytes;
-                        let target_hot = hot_from_surplus.max(want_hot_lines).min(hot_cap_hi);
                         hot_cap_pages = target_hot.min(n_full_p).min(max_hot_vram / line_bytes);
                     }
                     let hot_vram = hot_cap_pages * (n_full * full_pb + n_full * 8) + n_full * n_full_p * 2;

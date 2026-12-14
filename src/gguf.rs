@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
 pub const T_F32: u32 = 0;
@@ -83,7 +84,11 @@ unsafe impl Send for Gguf {}
 unsafe impl Sync for Gguf {}
 
 impl Drop for Gguf {
-    fn drop(&mut self) { unsafe { libc::munmap(self.map as *mut _, self.map_len); } }
+    fn drop(&mut self) {
+        if !self.map.is_null() {
+            unsafe { libc::munmap(self.map as *mut _, self.map_len); }
+        }
+    }
 }
 
 struct Rd<'a> { b: &'a [u8], p: usize }
@@ -169,6 +174,20 @@ impl Gguf {
         Ok(Gguf { file, map, map_len, file_len, kv, tensors })
     }
 
+    /// Unmap the read-only GGUF file mapping and drop clean page-cache pages after weights have
+    /// been copied to GPU/pinned buffers. Removing the 14 GiB VMA via `munmap` + `posix_fadvise`
+    /// avoids both Linux AMDKFD MMU-notifier lock contention (which hangs `madvise(MADV_DONTNEED)`)
+    /// and KFD `hipHostRegister` rejection on multi-GiB `--kv-host` pools.
+    pub fn release_mmap(&mut self) {
+        unsafe {
+            if !self.map.is_null() {
+                libc::munmap(self.map as *mut _, self.map_len);
+                self.map = std::ptr::null_mut();
+            }
+            libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+    }
+
     pub fn u(&self, k: &str) -> u64 {
         match self.kv.get(k) {
             Some(Value::U(u)) => *u,
@@ -185,6 +204,18 @@ impl Gguf {
     }
     pub fn opt(&self, name: &str) -> Option<&Tensor> { self.tensors.get(name) }
     pub fn bytes(&self, t: &Tensor) -> &[u8] {
+        assert!(!self.map.is_null(), "Gguf::bytes({}) called after release_mmap()", t.name);
         unsafe { std::slice::from_raw_parts(self.map.add(t.file_off as usize), t.nbytes as usize) }
+    }
+    /// Read an arbitrary byte range from the GGUF file whether `map` is still live or released.
+    pub fn read_range_bytes(&self, file_off: u64, len: usize) -> Vec<u8> {
+        assert!(file_off as usize + len <= self.file_len, "gguf read out of bounds");
+        if !self.map.is_null() {
+            unsafe { std::slice::from_raw_parts(self.map.add(file_off as usize), len).to_vec() }
+        } else {
+            let mut buf = vec![0u8; len];
+            self.file.read_exact_at(&mut buf, file_off).expect("gguf pread");
+            buf
+        }
     }
 }
