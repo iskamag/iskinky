@@ -356,7 +356,7 @@ pub fn dequant_row(g: &Gguf, t: &crate::gguf::Tensor, row: u32) -> Vec<f32> {
     let d = t.ne[0] as usize;
     assert!((row as usize) < t.ne[1] as usize, "{}: row {row} of {}", t.name, t.ne[1]);
     let rb = t.row_bytes() as usize;
-    let raw = &g.bytes(t)[row as usize * rb..(row as usize + 1) * rb];
+    let raw = g.read_range_bytes(t.file_off + row as u64 * rb as u64, rb);
     let mut out = vec![0f32; d];
     match t.ty {
         T_Q8_0 => {

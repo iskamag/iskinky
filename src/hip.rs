@@ -28,6 +28,9 @@ extern "C" {
     fn hipFree(p: *mut c_void) -> c_int;
     fn hipHostMalloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
     fn hipHostFree(p: *mut c_void) -> c_int;
+    fn hipHostRegister(p: *mut c_void, n: usize, flags: u32) -> c_int;
+    fn hipHostUnregister(p: *mut c_void) -> c_int;
+    fn hipHostGetDevicePointer(dp: *mut *mut c_void, hp: *mut c_void, flags: u32) -> c_int;
     fn hipMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
@@ -115,6 +118,11 @@ pub fn kernels_manifest() -> &'static [&'static str] {
 enum Storage {
     Device(*mut c_void),
     Pinned(*mut c_void),
+    /// Large host-pinned buffers (>= 1 GiB): anonymous `mmap` (already zeroed by the OS) +
+    /// `hipHostRegister` (KFD userptr). ~9x faster to allocate than `hipHostMalloc`, avoids
+    /// touching multi-GiB pools upfront, and avoids 50%-RAM TTM/compaction stalls on 32 GiB hosts
+    /// while matching `hipHostMalloc` PCIe Gen4 bandwidth.
+    Registered { host: *mut c_void, dev: *mut c_void, alloc_len: usize },
 }
 
 pub struct Buf {
@@ -150,8 +158,43 @@ impl Buf {
         Buf { len, st: Storage::Device(p), shadow: RefCell::new(None), dirty_up: Cell::new(false), dirty_down: Cell::new(false) }
     }
     fn new_pinned(len: usize) -> Buf {
-        let mut p: *mut c_void = null_mut();
         let n = len.max(16);
+        // Use anonymous `mmap` + `hipHostRegister` (KFD userptr) for >= 1 GiB host-pinned pools
+        // (multi-GiB `--kv-host` full-KV buffers and large weight-stream host tiers).
+        const REGISTER_MIN: usize = 1024 << 20;
+        if n >= REGISTER_MIN {
+            let page = 4096usize;
+            let alloc_len = n.div_ceil(page) * page;
+            unsafe {
+                let p = libc::mmap(
+                    null_mut(),
+                    alloc_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if p != libc::MAP_FAILED {
+                    let rc = hipHostRegister(p, alloc_len, 0);
+                    if rc == 0 {
+                        let mut dp: *mut c_void = null_mut();
+                        let rc2 = hipHostGetDevicePointer(&mut dp, p, 0);
+                        if rc2 == 0 && !dp.is_null() {
+                            return Buf {
+                                len,
+                                st: Storage::Registered { host: p, dev: dp, alloc_len },
+                                shadow: RefCell::new(None),
+                                dirty_up: Cell::new(false),
+                                dirty_down: Cell::new(false),
+                            };
+                        }
+                        let _ = hipHostUnregister(p);
+                    }
+                    libc::munmap(p, alloc_len);
+                }
+            }
+        }
+        let mut p: *mut c_void = null_mut();
         unsafe {
             chk(hipHostMalloc(&mut p, n, HIP_HOST_MALLOC_DEFAULT), "hipHostMalloc");
             std::ptr::write_bytes(p as *mut u8, 0, n);
@@ -160,7 +203,17 @@ impl Buf {
     }
     pub fn length(&self) -> usize { self.len }
     pub fn dev_ptr(&self) -> *mut c_void {
-        match self.st { Storage::Device(p) | Storage::Pinned(p) => p }
+        match self.st {
+            Storage::Device(p) | Storage::Pinned(p) => p,
+            Storage::Registered { dev, .. } => dev,
+        }
+    }
+    fn host_pinned_ptr(&self) -> Option<*mut c_void> {
+        match self.st {
+            Storage::Pinned(p) => Some(p),
+            Storage::Registered { host, .. } => Some(host),
+            Storage::Device(_) => None,
+        }
     }
     fn shadow_ptr(&self) -> *mut c_void {
         let mut s = self.shadow.borrow_mut();
@@ -179,7 +232,7 @@ impl Buf {
     /// For device buffers, pulls the device copy down first when the GPU wrote it, and marks the
     /// shadow for upload before the next launch (a host-visible staging copy).
     pub fn contents(&self) -> NonNull<c_void> {
-        if let Storage::Pinned(p) = self.st {
+        if let Some(p) = self.host_pinned_ptr() {
             self.dirty_down.set(false);
             return NonNull::new(p).unwrap();
         }
@@ -192,7 +245,7 @@ impl Buf {
         NonNull::new(s).unwrap()
     }
     fn upload_if_dirty(&self) {
-        if matches!(self.st, Storage::Pinned(_)) {
+        if self.host_pinned_ptr().is_some() {
             self.dirty_up.set(false);
             return;
         }
@@ -203,7 +256,7 @@ impl Buf {
     }
     /// device-written since the last `contents()` call
     pub fn sync_down(&self) {
-        if matches!(self.st, Storage::Pinned(_)) {
+        if self.host_pinned_ptr().is_some() {
             self.dirty_down.set(false);
             return;
         }
@@ -217,7 +270,7 @@ impl Buf {
     /// Bring just one range down from the device (the sampling path reads ~800 KiB of logits, not the
     /// whole 4.5 MiB arena) and leave nothing marked for upload: the host only reads it.
     pub fn contents_ro_range(&self, byte_off: usize, len: usize) -> NonNull<c_void> {
-        if let Storage::Pinned(p) = self.st {
+        if let Some(p) = self.host_pinned_ptr() {
             self.dirty_down.set(false);
             return NonNull::new(p).unwrap();
         }
@@ -237,7 +290,7 @@ impl Buf {
         let bytes = n * std::mem::size_of::<T>();
         unsafe {
             match self.st {
-                Storage::Pinned(p) => {
+                Storage::Pinned(p) | Storage::Registered { host: p, .. } => {
                     std::ptr::copy_nonoverlapping((p as *const u8).add(byte_off), v.as_mut_ptr() as *mut u8, bytes);
                 }
                 Storage::Device(p) => {
@@ -253,7 +306,7 @@ impl Buf {
         let bytes = std::mem::size_of_val(v);
         unsafe {
             match self.st {
-                Storage::Pinned(p) => {
+                Storage::Pinned(p) | Storage::Registered { host: p, .. } => {
                     std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, (p as *mut u8).add(byte_off), bytes);
                 }
                 Storage::Device(p) => {
@@ -274,6 +327,10 @@ impl Drop for Buf {
             match self.st {
                 Storage::Device(p) => { let _ = hipFree(p); }
                 Storage::Pinned(p) => { let _ = hipHostFree(p); }
+                Storage::Registered { host, alloc_len, .. } => {
+                    let _ = hipHostUnregister(host);
+                    libc::munmap(host, alloc_len);
+                }
             }
         }
     }

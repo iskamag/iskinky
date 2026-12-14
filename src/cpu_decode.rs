@@ -234,6 +234,21 @@ impl CpuModel {
                 }
             }
             (base as *const u8, Some((base as usize, eng.g.map_len)))
+        } else if eng.g.map.is_null() {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    eng.g.map_len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    eng.g.file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return None;
+            }
+            (ptr as *const u8, Some((ptr as usize, eng.g.map_len)))
         } else {
             (eng.g.map as *const u8, None)
         };

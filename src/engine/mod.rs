@@ -2147,7 +2147,7 @@ impl Engine {
         let sparse = if sparse.enabled() { sparse } else { env_sparse_cfg() };
         assert!(streams >= 1, "an engine serves at least one stream");
         let t0 = std::time::Instant::now();
-        let g = Gguf::open(path).expect("open gguf");
+        let mut g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
@@ -2502,6 +2502,20 @@ impl Engine {
                 "[inkling] CPU MoE: {} of {} layers with their expert FFN on the CPU ({} threads, mode {:?})",
                 n_both, N_PHYS, cm.nthreads(), cm.mode()
             );
+        }
+        // Weights are now resident in VRAM + pinned `whost`. When `--kv-host` will allocate a
+        // multi-GiB pool (>= 4 GiB), unmap the 14 GiB read-only GGUF file and drop its page cache
+        // so KFD `hipHostRegister` succeeds without colliding with the file VMA; smaller `--kv-host`
+        // runs keep the GGUF hot in page cache for fast reloads.
+        let mmap_experts_hot = cpu_moe.as_ref().is_some_and(|cm| {
+            matches!(cm.mode(), crate::cpu_moe::Mode::All | crate::cpu_moe::Mode::FirstN(_))
+        });
+        let kv_host_est_mib = kv_host_mib.unwrap_or_else(|| {
+            let pages = max_ctx.div_ceil(crate::paged::KV_BLK) * streams;
+            (pages * n_full * full_fmt.page_bytes()) >> 20
+        });
+        if kv_host && !mmap_experts_hot && kv_host_est_mib >= 4096 {
+            g.release_mmap();
         }
         let kv_file = || {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
