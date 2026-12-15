@@ -3147,7 +3147,7 @@ impl Engine {
                 // Pass 3: Build a fresh `SubQIndex` on decode (`cand_end.is_none()`):
                 // prefill's 64 sub-blocks share L2-hot flat `DESC` at full speed without Hop-1 overhead,
                 // while decode reuses/builds `SubQ2` v2 across turns, shared prefixes, and `forget()`!
-                let allow_build = req.cand_end.is_none();
+                let allow_build = req.cand_end.is_none() && !in_cd;
                 if hit.is_none() && allow_build {
                     // Pick an invalid or LRU pool slot not already bound in this batch (or append
                     // if below `max_pool`). If every pool slot is already pinned by earlier streams

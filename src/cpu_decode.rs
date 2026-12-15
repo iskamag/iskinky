@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::cpu_moe::{
     precompute_abs_i8, quantize_q8_0, quantize_q8k, row_f16_f32, row_iq4nl_q8, row_iq4nl_q8_4,
-    row_iq4xs_f32_2, row_q4k_q8k, row_q5_0_q8, row_q8_0_q8, row_q8_0_q8_2x2, row_q8_0_q8_4,
+    row_iq4xs_f32_2, row_q4k_q8k, row_q5_0_q8, row_q8_0_q8, row_q8_0_q8_4,
     sigm, situ_8_avx2, tanh_f32_avx2, DnTy, GuTy,
 };
 use crate::engine::{
@@ -620,16 +620,12 @@ enum TaskKind {
         aq: usize,
         au: usize,
     },
-    LmHeadLoopCd {
+    LmHead {
         mat: HostMat,
         n_vocab: usize,
         ad0: usize,
         aq0: usize,
         au0: usize,
-        ad1: usize,
-        aq1: usize,
-        au1: usize,
-        alpha: f32,
         out: usize,
     },
     MoeGu {
@@ -864,37 +860,11 @@ unsafe fn run_task(id: usize, nt: usize, task: TaskKind) {
                 }
             }
         }
-        TaskKind::LmHeadLoopCd { mat, n_vocab, ad0, aq0, au0, ad1, aq1, au1, alpha, out } => {
+        TaskKind::LmHead { mat, n_vocab, ad0, aq0, au0, out } => {
             let per = n_vocab.div_ceil(nt);
             let r0 = (id * per).min(n_vocab);
             let r1 = ((id + 1) * per).min(n_vocab);
-            let nb = mat.k / QK8;
-            let w = mat.ptr as *const u8;
-            let op = out as *mut f32;
-            if alpha == 0.0 {
-                run_q8_rows(mat, r0, r1, ad0 as *const f32, aq0 as *const i8, au0 as *const u8, op);
-            } else {
-                let s = 1.0 + alpha;
-                let (ad0p, aq0p, au0p) = (ad0 as *const f32, aq0 as *const i8, au0 as *const u8);
-                let (ad1p, aq1p, au1p) = (ad1 as *const f32, aq1 as *const i8, au1 as *const u8);
-                let mut r = r0;
-                while r + 2 <= r1 {
-                    let ((a0, b0), (a1, b1)) = row_q8_0_q8_2x2(
-                        w.add(r * mat.row_bytes),
-                        w.add((r + 1) * mat.row_bytes),
-                        nb, ad0p, aq0p, au0p, ad1p, aq1p, au1p,
-                    );
-                    *op.add(r) = a0 * s - b0 * alpha;
-                    *op.add(r + 1) = a1 * s - b1 * alpha;
-                    r += 2;
-                }
-                while r < r1 {
-                    let y0 = row_q8_0_q8(w.add(r * mat.row_bytes), nb, ad0p, aq0p);
-                    let y1 = row_q8_0_q8(w.add(r * mat.row_bytes), nb, ad1p, aq1p);
-                    *op.add(r) = y0 * s - y1 * alpha;
-                    r += 1;
-                }
-            }
+            run_q8_rows(mat, r0, r1, ad0 as *const f32, aq0 as *const i8, au0 as *const u8, out as *mut f32);
         }
         TaskKind::MoeGu { gu, gu_row, gu_ty, sel, xf, xd, xq, xb, act, actd, actq, actu, beta, lbeta } => {
             let nblk = TOPK * (FF / QK8);
@@ -1412,7 +1382,6 @@ pub struct CpuDecoder {
     q8_u: Vec<u8>,
     q8_d2: Vec<f32>,
     q8_q2: Vec<i8>,
-    q8_u2: Vec<u8>,
     q8k_d: Vec<f32>,
     q8k_q: Vec<i8>,
     q8k_b: Vec<i16>,
@@ -1462,7 +1431,6 @@ impl CpuDecoder {
             q8_u: vec![0; (NH * HD).max(E)],
             q8_d2: vec![0.0; E / QK8],
             q8_q2: vec![0; E],
-            q8_u2: vec![0; E],
             q8k_d: vec![0.0; E / QK],
             q8k_q: vec![0; E],
             q8k_b: vec![0; E / 16],
@@ -2069,11 +2037,6 @@ impl CpuDecoder {
 
         let cd = loop_cd != 0.0;
         let cd_pass = loop_cd_pass.min(N_PASS - 1);
-        static CD_LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cd_legacy = *CD_LEGACY.get_or_init(|| {
-            std::env::var("INK_LOOPCD_MODE").ok().as_deref().map(str::trim) == Some("legacy")
-        });
-        let mut has_fout_early = false;
         let mut early_snap: Option<(Vec<f32>, Vec<Vec<f32>>)> = None;
 
         for pass in 0..N_PASS {
@@ -2089,28 +2052,9 @@ impl CpuDecoder {
             let b0 = blocks.get(prelude_blocks.len() + 1).cloned().unwrap_or_else(|| vec![0.0; E]);
             bank = Some((b0, cur.clone()));
 
-            if cd && pass == cd_pass {
-                if cd_legacy {
-                    // Legacy pre-softcap path: run contrast tail immediately before real tail.
-                    let tail_cs_start = LOOP_END * NCH * 3;
-                    let tail_cs_end = N_PHYS * NCH * 3;
-                    self.cd_cs_bak.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
-                    let mut early = cur.clone();
-                    let mut early_next = vec![0.0f32; E];
-                    let mut st_e = blocks.clone();
-                    self.in_cd_tail = true;
-                    for ip in LOOP_END..N_PHYS {
-                        self.run_layer(state, pos, ip, ip, &early, &mut st_e, None, &mut early_next);
-                        std::mem::swap(&mut early, &mut early_next);
-                    }
-                    self.in_cd_tail = false;
-                    Self::output_mix_into(&self.model, &early, &st_e, &mut self.fout_early_buf);
-                    has_fout_early = true;
-                    state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&self.cd_cs_bak);
-                } else if cd_pass < N_PASS - 1 {
-                    // Lazy Soft-APC: save only the pass snapshot (~36 KiB); skip contrast tail on |V_head| <= 1!
-                    early_snap = Some((cur.clone(), blocks.clone()));
-                }
+            if cd && pass == cd_pass && cd_pass < N_PASS - 1 {
+                // Lazy Soft-APC: save only the pass snapshot (~36 KiB); skip contrast tail on |V_head| <= 1!
+                early_snap = Some((cur.clone(), blocks.clone()));
             }
         }
         let tail_cs_start = LOOP_END * NCH * 3;
@@ -2134,22 +2078,12 @@ impl CpuDecoder {
             quantize_q8_0(self.fout_buf.as_ptr(), E / QK8, self.q8_d.as_mut_ptr(), self.q8_q.as_mut_ptr());
             precompute_abs_i8(self.q8_q.as_ptr(), self.q8_u.as_mut_ptr(), E);
         }
-        if has_fout_early {
-            unsafe {
-                quantize_q8_0(self.fout_early_buf.as_ptr(), E / QK8, self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr());
-                precompute_abs_i8(self.q8_q2.as_ptr(), self.q8_u2.as_mut_ptr(), E);
-            }
-        }
-        self.pool.run(TaskKind::LmHeadLoopCd {
+        self.pool.run(TaskKind::LmHead {
             mat: self.model.output,
             n_vocab: self.model.n_vocab,
             ad0: self.q8_d.as_ptr() as usize,
             aq0: self.q8_q.as_ptr() as usize,
             au0: self.q8_u.as_ptr() as usize,
-            ad1: self.q8_d2.as_ptr() as usize,
-            aq1: self.q8_q2.as_ptr() as usize,
-            au1: self.q8_u2.as_ptr() as usize,
-            alpha: if cd && cd_legacy { loop_cd } else { 0.0 },
             out: self.logits.as_mut_ptr() as usize,
         });
 

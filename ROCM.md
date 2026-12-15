@@ -94,7 +94,7 @@ cargo build --release
 `git diff src/kernels.hip` must be empty. Hand-written kernels live in `src/hip_*.hip`:
 
 - `src/hip_dec.hip` — single-stream and batched decode matvecs (`k_mv*`, `k_moe_gu*`,
-  `k_moe_down*`, `k_loopcd`, `k_ctrl_apply_f16*`, `k_moe_tiles_dec_b`), fp16 parameter-buffer
+  `k_moe_down*`, `k_mv_vhead_b`, `k_vhead_*_b`, `k_topk_*_b`, `k_embed_b`, `k_loopcd_cs*`, `k_ctrl_apply_f16*`, `k_moe_tiles_dec_b`), fp16 parameter-buffer
   `deq16_any` and `v_dot2c_f32_f16` dots.
 - `src/hip_gemm.hip` — prefill GEMMs: FMA (`k_gemm`, `k_moe_gemm`), fp16 fdot2 (`*_p`), and int8
   (`k_gemm_qx`, `k_moe_gemm_q8/q9/q10`, `k_moe_down_q`).

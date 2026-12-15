@@ -609,7 +609,7 @@ pub fn weight_budget_with(
     page_budget: Option<crate::paged::PageBudget>,
     extra_reserve_bytes: usize,
 ) -> usize {
-    weight_budget_with_kv(max_ctx, chunk, kvb, paged, streams, page_budget, extra_reserve_bytes, false, None, None, None, 0)
+    weight_budget_with_kv(max_ctx, chunk, kvb, paged, streams, page_budget, extra_reserve_bytes, false, None, None, None, None, 0)
 }
 
 /// Same as `weight_budget_with`, with exact KV format, SWA window size & optional pinned Host-RAM
@@ -626,6 +626,7 @@ pub fn weight_budget_with_kv(
     page_budget: Option<crate::paged::PageBudget>,
     extra_reserve_bytes: usize,
     full_host: bool,
+    full_host_mib: Option<usize>,
     swa_win_ovr: Option<usize>,
     swa_pb_ovr: Option<usize>,
     full_pb_ovr: Option<usize>,
@@ -649,10 +650,14 @@ pub fn weight_budget_with_kv(
         let swa_min_pages = swa_tbl.max(swa_keep * streams + chunk.div_ceil(crate::paged::KV_BLK));
         let swa_tail_est = if swa_pb <= 36864 { crate::kivi::tail_region_bytes(streams, n_swa) } else { 0 };
         let full_min_pages = if full_host {
-            // When full KV lives on Host RAM, reserve Quest VRAM summaries for at least
-            // min(full_tbl * streams, 4096) pages (or full_tbl * streams for moderate ctx)
-            // so `--kv-host --sparse-topk` always has full-pool Quest headroom at B=16..64.
-            (full_tbl * streams).min(65536)
+            // When full KV lives on Host RAM, cap Quest VRAM E8 descriptor reservation by the
+            // actual `--kv-host-mib` page capacity so phantom pages never spill extra MoE layers!
+            let host_mib = full_host_mib.unwrap_or(2048).max(16);
+            let f_pb = full_pb_ovr.unwrap_or_else(|| crate::paged::page_bytes(kvb));
+            let full_tail = if f_pb <= 36864 { crate::kivi::tail_region_bytes(streams, n_full) } else { 0 };
+            let full_min = chunk.div_ceil(crate::paged::KV_BLK).max(1);
+            let host_cap_pages = ((host_mib << 20).saturating_sub(full_tail) / (n_full * f_pb)).max(full_min);
+            (full_tbl * streams).min(host_cap_pages).min(65536)
         } else {
             chunk.div_ceil(crate::paged::KV_BLK).max(8)
         };

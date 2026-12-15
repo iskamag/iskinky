@@ -95,7 +95,7 @@ degenerates. No repeated n-grams up to alpha 1 over long generations.
 
 Because Inkling applies a `softcap = 30.0` tanh nonlinearity after the LM head, linear pre-softcap logit
 subtraction `(1 + alpha) * z_2 - alpha * z_0` is compressed on the tanh plateau where high-confidence
-logits sit. By default (`INK_LOOPCD_MODE=softapc`, `INK_LOOPCD_APC=0.10`), LoopCD operates in **post-softcap
+logits sit. LoopCD (`INK_LOOPCD_APC=0.10`) operates exclusively in **post-softcap
 space** over the Adaptive Plausibility Constraint head set `V_head = {v : c_2(v) >= max(c_2) - ln(1 / alpha_apc)}`
 (`|V_head| <= 64`):
 
@@ -103,17 +103,16 @@ space** over the Adaptive Plausibility Constraint head set `V_head = {v : c_2(v)
    `LSE(c_2 | V_head) - LSE(s_cd | V_head)` so the tail probability mass outside `V_head` is preserved under
    both greedy and positive-temperature sampling (`T > 0`), then mapped back via `atanh` (identity-preserved
    bit-for-bit when `|target_c - c_2| < 1e-12`).
-2. **60-CU parallel `V_head` extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`):**
-   scans the vocabulary in parallel to extract `V_head` for greedy/eager paths, and dots only `|V_head|` rows of
-   `output.weight` (`k_mv_vhead_b`) instead of reading the full vocabulary matrix twice.
-3. **Two-CB Lazy Read-Only Contrast Coda (`INK_LOOPCD_LAZY=1` default, paged in-memory paths):**
+2. **60-CU parallel `V_head` & Top-K extraction (`k_vhead_*_b` / `k_topk_*_b`):**
+   scans the vocabulary in parallel to extract `V_head` (and exact Top-K for `T > 0` sampling), and dots only
+   `|V_head|` rows of `output.weight` (`k_mv_vhead_b`) instead of reading the full vocabulary matrix twice.
+3. **Lazy Read-Only Contrast Coda (`INK_LOOPCD_LAZY=1` default, paged in-memory paths):**
    - Whenever `|V_head| <= 1` (top-1 already dominates by `>= 1 / alpha_apc`), APC leaves the distribution
      unchanged, so the entire 6-layer contrast tail is skipped.
-   - When `|V_head| > 1`, CB #2 compacts only the uncertain streams (`M <= B`) and runs layers 18..24
-     read-only against pre-real-tail conv-state backups (`cs_bak`, `noown = 2`, `S.epi = 3`, `pad2 = 2`) with
-     zero KV or conv-state mutations (and compacts `.qualia` `QualiaGates` values across the active subset).
-   - Used for `B = 1..15` decode (`INK_LOOPCD_LAZY_MAX_B`, default `15`), non-strict mixed Sarathi
-     prefill+decode (`prefill_packed` up to `B = 64`), and `CpuDecoder`; pure `B >= 16` Gigadecode stays on
-     single-CB `cd_batched` + `apply_vhead_softapc`.
-   - Set `INK_LOOPCD_MODE=legacy` to restore pre-softcap linear subtraction, or `INK_LOOPCD_LAZY=0` to run
-     eager single-CB Soft-APC.
+   - At `B = 1..15` decode (`INK_LOOPCD_LAZY_MAX_B`, default `15`) and non-strict mixed Sarathi
+     prefill+decode (`prefill_packed` up to `B = 64`), CB #2 compacts only the uncertain streams (`M <= B`)
+     and runs layers 18..24 read-only against pre-real-tail conv-state backups (`cs_bak`, `noown = 2`,
+     `S.epi = 3`, `pad2 = 2`) with zero KV or conv-state mutations (and compacts `.qualia` `QualiaGates`
+     values across the active subset); pure `B >= 16` Gigadecode stays on single-CB `cd_batched` +
+     `apply_vhead_softapc`.
+   - Set `INK_LOOPCD_LAZY=0` to force eager single-CB Soft-APC.

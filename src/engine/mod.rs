@@ -428,7 +428,7 @@ struct PgDiskState {
 pub struct Cx { e: Enc, cb: Option<CmdBuf> }
 
 /// Phase 3b / Gigabatch decode arena: `ntok` compact per-stream slices (all layer activations +
-/// split-K partials, excluding per-token `logits`/`logits2` bloat), followed by routing tile list,
+/// split-K partials, excluding per-token `logits` bloat), followed by routing tile list,
 /// pre-quantized Q8_0 scratch, expert-grouped down partials, and a compact `logits_cap`-row logits
 /// staging region (`<= 32` rows when sampling on GPU, `ntok` when caller pulls full logits).
 struct BatchDec {
@@ -442,13 +442,12 @@ struct BatchDec {
     xq_off: u32, xd_off: u32,
     /// expert-grouped verify down-projection partials `[ntok][TOPK][E]` floats (summed in `k_verify_postconv_multi`)
     dn_part_off: u32,
-    /// compact logits region (`[logits_cap][logits_stride]` floats, each row `[logits | amax | fout_tmp | fout2_tmp]`)
+    /// compact logits region (`[logits_cap][logits_stride]` floats, each row `[logits | amax | fout_tmp]`)
     logits_off: u32,
     logits_stride: usize,
     logits_cap: usize,
     amax_rel: u32,
     fout_tmp_rel: u32,
-    fout2_tmp_rel: u32,
     /// pinned ring buffers for wide (>8 stream) `seq_map` & `AttnTok` descriptors (zero pipeline races)
     seq_map_ring: Buf,
     seq_map_cur: Cell<usize>,
@@ -487,6 +486,19 @@ pub(crate) const C_OMIX: u32 = 12; pub(crate) const C_LMHEAD: u32 = 13; pub(crat
 // ----------------------------------------------------------------------------- kernel arg structs (mirror kernels.metal)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct EmbedArgs { pub emb_lo: u32, pub emb_hi: u32, pub row_bytes: u32, pub norm_off: u32, pub out0: u32, pub out1: u32, pub tok_index: u32, pub ty: u32, pub eps: f32 }
+#[repr(C)] #[derive(Clone, Copy)]
+struct EmbedBArgs {
+    base: EmbedArgs,
+    ntok: u32,
+    pad: [u32; 3],
+    out_off: [u32; 64],
+    tok_idx: [u32; 64],
+}
+impl Default for EmbedBArgs {
+    fn default() -> Self {
+        Self { base: EmbedArgs::default(), ntok: 0, pad: [0; 3], out_off: [0; 64], tok_idx: [0; 64] }
+    }
+}
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 pub(crate) struct MixJob { pub n_s: u32, pub n_q: u32, pub s_off: [u32; 6], pub q_off: i32, pub out_off: [u32; 4], pub norm_off: [i32; 4], pub eps: f32, pub tstride: u32, pub ncopy: [[i32; 3]; 4], pub ntok: u32,
@@ -843,6 +855,23 @@ impl Default for ThinkUpdArgs {
         Self { ntok: 0, tok_open: 0, n_close: 0, pad: 0, tok_idx: [0; 64], seq_id: [0; 64], close_toks: [0; 12] }
     }
 }
+#[repr(C)] #[derive(Clone, Copy)]
+struct GatherRowsF32Args {
+    dim: u32, ntok: u32, nvec: u32, pad: u32,
+    src_vec_off: [u32; 4],
+    dst_vec_off: [u32; 4],
+    src_row_off: [u32; 64],
+    dst_row_off: [u32; 64],
+}
+impl Default for GatherRowsF32Args {
+    fn default() -> Self {
+        Self {
+            dim: 0, ntok: 0, nvec: 0, pad: 0,
+            src_vec_off: [0; 4], dst_vec_off: [0; 4],
+            src_row_off: [0; 64], dst_row_off: [0; 64],
+        }
+    }
+}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct AddBiasArgs { out_off: u32, bias_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -855,8 +884,6 @@ struct ProbeGateArgs { in_off: u32, param_off: u32, gate_off: u32, tstride: u32,
 struct GatedBiasArgs { out_off: u32, bias_off: u32, gate_off: u32, tstride: u32, ntok: u32, dim: u32, mask_lo: u32, mask_hi: u32, mode_off: u32, pad: u32 }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct ScaleF32Args { out_off: u32, tstride: u32, ntok: u32, dim: u32, scale: f32, pad: [u32; 3] }
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct BlendF32Args { dst_off: u32, src_off: u32, n: u32, pad: u32, a: f32, b: f32, pad2: [f32; 2] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LowRankArgs { x_off: u32, a_off: u32, b_off: u32, out_off: u32, tstride: u32, ntok: u32, dim: u32, r: u32, gate_off: u32, has_gate: u32, pad: [u32; 2] }
 #[repr(C)] #[derive(Clone, Copy, Default)]
@@ -1065,7 +1092,7 @@ pub const CS_TAIL_SEQ: usize = (N_PHYS - LOOP_END) * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MvBArgs { a: MvArgs, ntok: u32, tstride: u32, cs_stride: u32, pad: u32 }
-/// pre-quantize unique Q8_0 input slices for `k_mv_q8_b` / `k_mv_loopcd_q8_b`
+/// pre-quantize unique Q8_0 input slices for `k_mv_q8_b*`
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MvQuantBArgs {
     nslot: u32, ntok: u32, tstride: u32, xq_off: u32,
@@ -1158,17 +1185,6 @@ struct LogitStatsArgs {
     ntok: u32, k: u32, chosen_off: u32, cap_bits: u32,
     pad: [u32; 2],
 }
-#[repr(C)] #[derive(Clone, Copy)]
-struct TopkLogitsBArgs {
-    logits_off: u32, n: u32, topk_off: u32, tstride: u32,
-    ntok: u32, pad0: u32, pad1: u32, pad2: u32,
-    top_k: [u32; 64],
-}
-impl Default for TopkLogitsBArgs {
-    fn default() -> Self {
-        Self { logits_off: 0, n: 0, topk_off: 0, tstride: 0, ntok: 0, pad0: 0, pad1: 0, pad2: 0, top_k: [1; 64] }
-    }
-}
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct SampleStream {
     temp: f32, top_p: f32,
@@ -1218,27 +1234,6 @@ pub struct PackedSeg {
 
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
-/// --loop-cd fused lm_head (`k_mv_loopcd` / `k_mv_loopcd_b`): reads output.weight once for both vectors
-#[repr(C)] #[derive(Clone, Copy, Default)]
-struct LoopCdMvArgs { seg: Seg, early_off: u32, n_vocab: u32, ntok: u32, tstride: u32, alpha: f32, pad: [u32; 3] }
-/// Lazy Soft-APC V_head cardinality check (`k_vhead_check_b` in `src/hip_dec.hip`)
-#[repr(C)] #[derive(Clone, Copy)]
-struct VHeadCheckArgs {
-    n_vocab: u32, ntok: u32, top_k: u32, topk_off: u32,
-    tk_stride: u32, compact_off: u32, write_tok_on_skip: u32, pad0: u32,
-    apc_thr: f32, softcap: f32,
-    pad1: u32, pad2: u32,
-    out_idx: [u32; 64],
-}
-impl Default for VHeadCheckArgs {
-    fn default() -> Self {
-        Self {
-            n_vocab: 0, ntok: 0, top_k: 64, topk_off: 0,
-            tk_stride: 0, compact_off: u32::MAX, write_tok_on_skip: 0, pad0: 0,
-            apc_thr: 0.0, softcap: 0.0, pad1: 0, pad2: 0, out_idx: [0; 64],
-        }
-    }
-}
 /// 60-CU parallel V_head extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`)
 #[repr(C)] #[derive(Clone, Copy)]
 struct VHeadExtArgs {
@@ -1281,15 +1276,41 @@ impl Default for VHeadCdArgs {
         }
     }
 }
-/// LoopCD contrast formulation (default `SoftApc`; opt-out via `INK_LOOPCD_MODE=legacy`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoopCdMode {
-    SoftApc,
-    Legacy,
+/// 60-CU adaptive parallel exact Top-K (`k_topk_max_b` + `k_topk_hist_b` + `k_topk_collect_b` + `k_topk_finalize_b`)
+#[repr(C)] #[derive(Clone, Copy)]
+struct TopkFastArgs {
+    logits_off: u32, n_vocab: u32, topk_off: u32, l_stride: u32,
+    tk_stride: u32, ntok: u32, n_parts: u32, compact_off: u32,
+    flags: u32, pad0: u32,
+    apc_thr: f32, softcap: f32,
+    top_k: [u32; 64],
+    out_idx: [u32; 64],
+}
+impl Default for TopkFastArgs {
+    fn default() -> Self {
+        Self {
+            logits_off: 0, n_vocab: 0, topk_off: 0, l_stride: 0,
+            tk_stride: 0, ntok: 0, n_parts: 64, compact_off: u32::MAX,
+            flags: 0, pad0: 0, apc_thr: 0.0, softcap: 0.0,
+            top_k: [1; 64], out_idx: [0; 64],
+        }
+    }
 }
 /// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
+/// Batched tail conv-state save/restore (`k_loopcd_cs_b`)
+#[repr(C)] #[derive(Clone, Copy)]
+struct CsBakBArgs {
+    n: u32, dir: u32, ntok: u32, pad: u32,
+    cs_off: [u32; 64],
+    bak_off: [u32; 64],
+}
+impl Default for CsBakBArgs {
+    fn default() -> Self {
+        Self { n: 0, dir: 0, ntok: 0, pad: 0, cs_off: [0; 64], bak_off: [0; 64] }
+    }
+}
 /// --loop-cd (prefill): one float row gathered out of a per-token vector into a decode vector
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct RowCopyArgs { dst: u32, src: u32, n: u32, pad: u32 }
@@ -1579,7 +1600,7 @@ impl Pb {
 pub struct Arena {
     pub q: u32, pub gate: u32, pub k: u32, pub v: u32, pub rel: u32, pub sink: u32, pub kdyn: u32, pub vdyn: u32,
     pub attn_g: u32, pub inp: [u32; 3], pub msg: [u32; 4], pub cin: [u32; 3], pub ctrlg: [u32; 4], pub ssp: [u32; 4],
-    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub amax: u32, pub batch_stride: u32, pub logits: u32, pub logits2: u32, pub vocab_pad: u32, pub total: u32,
+    pub cat: [u32; 4], pub fin: u32, pub finc: u32, pub fout: u32, pub fout2: u32, pub rlog: u32, pub sel: u32, pub sel_log: u32, pub act: u32, pub part: u32, pub amax: u32, pub batch_stride: u32, pub logits: u32, pub vocab_pad: u32, pub total: u32,
 }
 const N_VEC: usize = 16;
 /// hidden-state vectors of the batch arena: at most 4 block states + the current one + 3 pinned + the one being written
@@ -1604,8 +1625,7 @@ impl Arena {
         let part = take(NH * max_split * (HD + 2));
         let batch_stride = part + ((NH * BATCH_MAX_SPLIT * (HD + 2) + 63) / 64 * 64) as u32;
         let logits = take(vocab_pad);
-        let logits2 = take(vocab_pad);      // --loop-cd: the contrast pass's logits
-        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, amax, batch_stride, logits, logits2, vocab_pad: vocab_pad as u32, total: o }
+        Arena { q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat, fin, finc, fout, fout2, rlog, sel, sel_log, act, part, amax, batch_stride, logits, vocab_pad: vocab_pad as u32, total: o }
     }
     pub fn vec(i: usize) -> u32 { (i * E) as u32 }
 }
@@ -1904,10 +1924,14 @@ pub struct Engine {
     cs_bak: Buf,
     /// Lazy Soft-APC LoopCD: per-stream saved early-pass hidden state `[streams][4][E]` f32 (`36 KiB/stream`)
     cd_snap_buf: Buf,
-    /// Lazy Soft-APC LoopCD: host-pinned `[MAX_BATCH]` u32 `|V_head|` counts written by `k_vhead_check_b`
+    /// Lazy Soft-APC LoopCD: host-pinned `[MAX_BATCH]` u32 `|V_head|` counts
     vhead_cnt_buf: Buf,
+    /// 60-CU parallel exact Top-K scratch (`MAX_BATCH * 1536` u32s = 384 KiB VRAM)
+    vhead_topk_buf: Buf,
     /// True while running a post-real-tail Read-Only Contrast Coda (reads `cs_bak`, skips KV & CS writes)
     ro_cd_tail: std::cell::Cell<bool>,
+    /// True during Lazy LoopCD CB #1 so tail layers stay cached in `wstream` for CB #2
+    lazy_cd_p1_active: std::cell::Cell<bool>,
     /// Lazy Soft-APC telemetry: `(streams_skipped_khead_le_1, streams_ran_coda_khead_gt_1)`
     lazy_cd_skips: std::cell::Cell<u64>,
     lazy_cd_runs: std::cell::Cell<u64>,
@@ -1970,13 +1994,26 @@ impl Drop for RoCdTailGuard<'_> {
     }
 }
 
+pub(super) struct LazyCdP1Guard<'a>(&'a Engine, bool);
+impl Drop for LazyCdP1Guard<'_> {
+    fn drop(&mut self) {
+        self.0.lazy_cd_p1_active.set(self.1);
+    }
+}
+
+/// Panic-safe RAII guard for `Engine::wstream_active` (restores prior value on scope exit/panic).
+pub(super) struct WstreamGuard<'a>(&'a Engine, bool);
+impl Drop for WstreamGuard<'_> {
+    fn drop(&mut self) {
+        self.0.wstream_active.set(self.1);
+    }
+}
+
 /// `#define XQ_MAX 4096` in `src/hip_dec.hip`. `k_mv` stages a Q8_0 segment's activation vector as int8
 /// in one `__shared__ signed char xq[XQ_MAX]` per workgroup (`quant_x_i8`), so a Q8_0 segment longer than
 /// this writes past that array -- and nothing in the kernel checks. `xq_max_matches_the_kernel` keeps the
 /// two numbers together.
 pub(crate) const XQ_MAX: usize = 4096;
-/// `#define LM_XQ_MAX 3072` in `src/hip_dec.hip` (batched fused --loop-cd lm_head activation staging)
-pub(crate) const LM_XQ_MAX: usize = 3072;
 
 /// one `k_mv` segment has to fit the int8 activation staging buffer (see `XQ_MAX`)
 fn check_mv_segment(role: &str, ty: u32, k: usize) {
@@ -2160,50 +2197,72 @@ impl Engine {
     #[inline]
     pub fn swa_keep_pages(&self) -> usize { crate::paged::swa_keep_pages(self.swa_win) }
 
-    /// Begin an optional async outer-layer weight-streaming pass (`ntok >= 4` or forced via
-    /// `INK_WEIGHT_STREAM=1` / `--weight-stream-layers`). Returns true if active for this step.
-    pub(super) fn wstream_begin(&self, ntok: usize) -> bool {
-        let Some(ws) = self.weight_stream.as_ref() else {
-            self.wstream_active.set(false);
-            return false;
-        };
-        let force = env_flag("INK_WEIGHT_STREAM");
-        let active = !env_flag("INK_NO_WEIGHT_STREAM") && (force || ntok >= 4);
-        self.wstream_active.set(active);
+    /// Minimum batch size for full-layer async SDMA weight streaming (default `16`, matching
+    /// `INK_GEMM_DECODE_MIN`; below 16, `cpu_moe` / active-expert reads + resident ring hits beat
+    /// full-layer PCIe DMA by 1.5x-2.6x!).
+    #[inline]
+    fn wstream_min_ntok() -> usize {
+        static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MIN.get_or_init(|| {
+            std::env::var("INK_WEIGHT_STREAM_MIN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(16)
+        })
+    }
+
+    #[inline]
+    fn wstream_would_activate(&self, ntok: usize) -> bool {
+        self.weight_stream.is_some()
+            && !env_flag("INK_NO_WEIGHT_STREAM")
+            && (env_flag("INK_WEIGHT_STREAM") || ntok >= Self::wstream_min_ntok())
+    }
+
+    /// Begin an optional async outer-layer weight-streaming pass (`ntok >= 16` or forced via
+    /// `INK_WEIGHT_STREAM=1`). Returns a panic-safe RAII guard that restores `wstream_active`.
+    #[must_use]
+    pub(super) fn wstream_begin(&self, ntok: usize) -> WstreamGuard<'_> {
+        let active = self.wstream_would_activate(ntok);
+        let prev = self.wstream_active.replace(active);
         if active {
-            ws.begin_step(&self.gpu);
+            if let Some(ws) = self.weight_stream.as_ref() {
+                ws.begin_step(&self.gpu);
+            }
         }
-        active
+        WstreamGuard(self, prev)
     }
 
     /// Activate weight streaming for a tail-only pass (Read-Only Lazy Contrast Coda) without
     /// priming stem layers `0..LOOP_START` (tail layers acquire/hit on demand and wrap cleanly).
-    pub(super) fn wstream_begin_tail(&self, ntok: usize) -> bool {
-        if self.weight_stream.is_none() {
-            self.wstream_active.set(false);
-            return false;
-        }
-        let force = env_flag("INK_WEIGHT_STREAM");
-        let active = !env_flag("INK_NO_WEIGHT_STREAM") && (force || ntok >= 4);
-        self.wstream_active.set(active);
-        active
-    }
-
-    #[inline]
-    pub(super) fn wstream_end(&self) {
-        self.wstream_active.set(false);
+    #[must_use]
+    pub(super) fn wstream_begin_tail(&self, ntok: usize) -> WstreamGuard<'_> {
+        let active = self.wstream_would_activate(ntok);
+        let prev = self.wstream_active.replace(active);
+        WstreamGuard(self, prev)
     }
 
     #[inline]
     pub(super) fn wstream_acquire(&self, e: &Enc, ip: usize) -> Option<(usize, Option<u64>, Option<u64>)> {
-        if !self.wstream_active.get() { return None; }
-        self.weight_stream.as_ref()?.acquire_layer(&self.gpu, e, ip)
+        let ws = self.weight_stream.as_ref()?;
+        if self.wstream_active.get() {
+            ws.acquire_layer(&self.gpu, e, ip)
+        } else if !env_flag("INK_NO_WEIGHT_STREAM") {
+            ws.acquire_resident_only(e, ip)
+        } else {
+            None
+        }
     }
 
     #[inline]
-    pub(super) fn wstream_release(&self, e: &Enc, ip: usize, slot_idx: usize, wrap_next_step: bool) {
+    pub(super) fn wstream_release(&self, e: &Enc, ip: usize, slot_idx: usize) {
         if let Some(ws) = self.weight_stream.as_ref() {
-            ws.release_layer(&self.gpu, e, ip, slot_idx, wrap_next_step);
+            if self.wstream_active.get() {
+                let wrap_to_tail = !self.ro_cd_tail.get()
+                    && (self.in_cd_tail.get() || self.lazy_cd_p1_active.get());
+                ws.release_layer(&self.gpu, e, ip, slot_idx, wrap_to_tail);
+            } else {
+                ws.release_resident_only(e, slot_idx);
+            }
         }
     }
 
@@ -2398,7 +2457,7 @@ impl Engine {
             .max(WEIGHT_STREAM_LAYERS.load(std::sync::atomic::Ordering::Relaxed));
         let budget = crate::hip::weight_budget_with_kv(
             max_ctx, chunk, kvb0, paged_mode, streams, page_budget, extra_reserve_bytes + hot_pre_reserve + sparse_fixed_vram,
-            kv_host, Some(swa_win), Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
+            kv_host, kv_host_mib, Some(swa_win), Some(swa_fmt.page_bytes()), Some(full_fmt.page_bytes()), full_vram_extra,
         );
         let allow_ws = !env_flag("INK_NO_WEIGHT_STREAM");
         let force_ws = min_outer_spill > 0 || env_flag("INK_WEIGHT_STREAM");
@@ -2699,7 +2758,9 @@ impl Engine {
             None => panic!("GGUF checkpoint is missing required tokenizer.ggml.padding_token_id"),
         };
         let cd_snap_buf = gpu.buffer((streams * 4 * E * 4).max(64));
-        let vhead_cnt_buf = gpu.buffer_host((MAX_BATCH * 4).max(64));
+        let vhead_cnt_buf = gpu.buffer_host(MAX_BATCH * 4);
+        vhead_cnt_buf.write_range(0, &[0u32; MAX_BATCH]);
+        let vhead_topk_buf = gpu.buffer(MAX_BATCH * 1536 * 4);
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -2740,7 +2801,8 @@ impl Engine {
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
-            cs_bak, cd_snap_buf, vhead_cnt_buf, ro_cd_tail: std::cell::Cell::new(false),
+            cs_bak, cd_snap_buf, vhead_cnt_buf, vhead_topk_buf, ro_cd_tail: std::cell::Cell::new(false),
+            lazy_cd_p1_active: std::cell::Cell::new(false),
             lazy_cd_skips: std::cell::Cell::new(0), lazy_cd_runs: std::cell::Cell::new(0),
             verify_loopkv_scratch,
             packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
@@ -3311,14 +3373,6 @@ impl Engine {
     pub(super) fn active_cs_stride(&self) -> u32 {
         if self.ro_cd_tail.get() { CS_TAIL_SEQ as u32 } else { CS_SEQ as u32 }
     }
-    /// Active LoopCD mode (default `SoftApc`; opt-out via `INK_LOOPCD_MODE=legacy`).
-    pub fn loop_cd_mode(&self) -> LoopCdMode {
-        static MODE: std::sync::OnceLock<LoopCdMode> = std::sync::OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("INK_LOOPCD_MODE").ok().as_deref().map(str::trim) {
-            Some("legacy") => LoopCdMode::Legacy,
-            _ => LoopCdMode::SoftApc,
-        })
-    }
     /// Whether Lazy Read-Only Contrast Coda is enabled (default `true`; `INK_LOOPCD_LAZY=0` forces eager).
     pub fn loop_cd_lazy(&self) -> bool {
         match LOOP_CD_LAZY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3340,7 +3394,6 @@ impl Engine {
             && self.paged_decode()
             && !self.tier_on()
             && self.stop.get() == usize::MAX
-            && self.loop_cd_mode() == LoopCdMode::SoftApc
             && self.loop_cd_lazy()
     }
     /// True if any `.qualia` logit biases are currently loaded.
@@ -3348,7 +3401,12 @@ impl Engine {
     pub(super) fn has_qualia_logits(&self) -> bool {
         !self.qualia_logits_src.borrow().is_empty()
     }
-    /// Read `|V_head|` counts written by `k_vhead_check_b` into pinned `vhead_cnt_buf[0..n]` after CB #1 sync.
+    /// Panic-safe RAII guard setting `lazy_cd_p1_active` during Lazy LoopCD CB #1.
+    pub(super) fn enter_lazy_cd_p1(&self, active: bool) -> LazyCdP1Guard<'_> {
+        let prev = self.lazy_cd_p1_active.replace(active);
+        LazyCdP1Guard(self, prev)
+    }
+    /// Read `|V_head|` counts written by `k_vhead_finalize_b` / `k_topk_finalize_b` into pinned `vhead_cnt_buf[0..n]`.
     #[inline]
     pub(super) fn read_vhead_counts(&self, n: usize) -> Vec<u32> {
         let p = self.vhead_cnt_buf.contents().as_ptr() as *const u32;
@@ -3632,9 +3690,6 @@ mod tests {
         let line = src.lines().find(|l| l.trim_start().starts_with("#define XQ_MAX")).expect("#define XQ_MAX in src/hip_dec.hip");
         let n: usize = line.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define XQ_MAX <number>");
         assert_eq!(n, XQ_MAX, "src/hip_dec.hip has XQ_MAX = {n}, src/engine.rs has {XQ_MAX}");
-        let line2 = src.lines().find(|l| l.trim_start().starts_with("#define LM_XQ_MAX")).expect("#define LM_XQ_MAX in src/hip_dec.hip");
-        let n2: usize = line2.split_whitespace().nth(2).and_then(|v| v.parse().ok()).expect("#define LM_XQ_MAX <number>");
-        assert_eq!(n2, LM_XQ_MAX, "src/hip_dec.hip has LM_XQ_MAX = {n2}, src/engine.rs has {LM_XQ_MAX}");
     }
 
     #[test]
