@@ -33,7 +33,7 @@ impl Engine {
     }
 
     /// Allocate (or enlarge) the compact batched decode arena (`ntok` lean per-stream slices
-    /// without per-token logits/logits2 bloat, plus `logits_cap` shared logits staging rows).
+    /// without per-token logits bloat, plus `logits_cap` shared logits staging rows).
     /// Nothing may be in flight on the GPU.
     pub(super) fn batch_arena_ex(&self, ntok: usize, logits_cap: usize) {
         let logits_cap = logits_cap.max(1);
@@ -64,20 +64,19 @@ impl Engine {
         let dn_part_off = ((xd_off as usize + xd_floats).div_ceil(64) * 64) as u32;
         let dn_part_floats = ntok.max(MVB_MAX_NT) * TOPK * E;
         // Compact logits region: `[logits_cap][logits_stride]` where each row holds
-        // `[logits: vocab_pad | amax: 512 | fout_tmp: E | fout2_tmp: E]`.
+        // `[logits: vocab_pad | amax: 512 | fout_tmp: E]`.
         let logits_off = ((dn_part_off as usize + dn_part_floats).div_ceil(64) * 64) as u32;
         let vocab_pad = (self.ar.vocab_pad as usize).div_ceil(64) * 64;
         let amax_rel = vocab_pad as u32;
         let fout_tmp_rel = amax_rel + 512;
-        let fout2_tmp_rel = fout_tmp_rel + E as u32;
-        let logits_stride = (fout2_tmp_rel as usize + E).div_ceil(64) * 64;
+        let logits_stride = (fout_tmp_rel as usize + E).div_ceil(64) * 64;
         let total = logits_off as usize + logits_cap * logits_stride;
         let buf = self.gpu.buffer(total * 4);
         let seq_map_ring = self.gpu.buffer_host(256 * MAX_BATCH * 4);
         let attn_tok_ring = self.gpu.buffer_host(16384 * std::mem::size_of::<AttnTok>());
         *b = Some(BatchDec {
             buf, stride, ntok, as_off, tiles_off, ntiles_off, xq_off, xd_off, dn_part_off,
-            logits_off, logits_stride, logits_cap, amax_rel, fout_tmp_rel, fout2_tmp_rel,
+            logits_off, logits_stride, logits_cap, amax_rel, fout_tmp_rel,
             seq_map_ring, seq_map_cur: Cell::new(0),
             attn_tok_ring, attn_tok_cur: Cell::new(0),
         });
@@ -206,7 +205,7 @@ impl Engine {
 
     /// Two-CB Compacted Lazy Read-Only Soft-APC LoopCD over `items` (covers BOTH `BatchDec`
     /// `B = 1..15` and tiled-GEMM Gigadecode `B = 16..64`).
-    /// - CB #1 runs the 48 real layers + 1× `lm_head` + `k_vhead_check_b` (+ immediate emission of
+    /// - CB #1 runs the 48 real layers + 1× `lm_head` + 60-CU parallel `V_head` / Top-K (+ immediate emission of
     ///   all `K_head <= 1` streams).
     /// - CB #2 compacts to ONLY the `M` streams with `K_head > 1` (~36% of streams!), runs the
     ///   6-layer Read-Only Contrast Coda on `cs_bak` (zero KV/CS writes), dots ONLY `V_head` rows
@@ -310,17 +309,13 @@ impl Engine {
             }
             for &(seq, pos) in items { self.paged_step_prepare(&e, seq, pos); }
             let shared_plan = self.prepare_shared_read_plan(items);
-            for (b, &(seq, pos)) in items.iter().enumerate() {
-                let base = (b * d.stride) as u32;
-                let ea = EmbedArgs {
-                    emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
-                    row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: base, out1: base,
-                    tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps,
-                };
-                self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
-            }
+            let embed_pairs: Vec<(u32, u32)> = items.iter().enumerate()
+                .map(|(b, &(seq, pos))| ((b * d.stride) as u32, (self.tok_base(seq) + pos) as u32))
+                .collect();
+            self.embed_batch(&e, &embed_pairs);
             self.done.set(0);
-            self.wstream_begin(ntok);
+            let _lazy_p1_guard = self.enter_lazy_cd_p1(true);
+            let _ws_guard = self.wstream_begin(ntok);
             let mut va = VecAlloc { next: 1, n: N_VEC };
             let mut blocks: Vec<usize> = Vec::new();
             let mut cur = 0usize;
@@ -353,16 +348,15 @@ impl Engine {
                     let nvec = blocks.len() + 1;
                     assert!(nvec <= 4, "lazy LoopCD expected <= 4 state vectors, got {nvec}");
                     snap_nvec = nvec;
-                    for (vi, &v) in blocks.iter().chain(std::iter::once(&cur)).enumerate() {
-                        for b in 0..ntok {
-                            self.copy_f32(&e, &d.buf, (b * d.stride) as u32 + Arena::vec(v),
-                                          &self.cd_snap_buf, ((vi * ntok + b) * E) as u32, E as u32);
-                        }
-                    }
+                    let src_vecs: Vec<u32> = blocks.iter().chain(std::iter::once(&cur)).map(|&v| Arena::vec(v)).collect();
+                    let dst_vecs: Vec<u32> = (0..nvec).map(|vi| (vi * ntok * E) as u32).collect();
+                    let rows: Vec<(u32, u32)> = (0..ntok).map(|b| ((b * d.stride) as u32, (b * E) as u32)).collect();
+                    self.gather_rows_f32(&e, C_LOOPCD, &d.buf, &self.cd_snap_buf, E, &src_vecs, &dst_vecs, &rows);
                     e.buf(&d.buf, 0, 2);
                 }
             }
-            for &(seq, _) in items { self.cs_bak(&e, seq, 0); }
+            let cs_pairs: Vec<(usize, usize)> = items.iter().map(|&(seq, _)| (seq, seq)).collect();
+            self.cs_bak_batch(&e, &cs_pairs, 0);
             for ip in LOOP_END..N_PHYS {
                 cur = self.layer_batch(&e, items, &seqs, d, ip, ip, cur, &mut blocks, None, &mut va, &[], shared_plan.as_ref());
             }
@@ -394,7 +388,8 @@ impl Engine {
                     );
                 }
             }
-            self.wstream_end();
+            drop(_ws_guard);
+            drop(_lazy_p1_guard);
             e.end();
             drop(bd);
             cb1.commit();
@@ -475,26 +470,25 @@ impl Engine {
         let cb2 = self.gpu.cmd();
         let e2 = Enc::new(&cb2);
         self.bind_batch(&e2, d);
-        for vi in 0..snap_nvec {
-            for (j, &orig_b) in active.iter().enumerate() {
-                self.copy_f32(&e2, &self.cd_snap_buf, ((vi * ntok + orig_b) * E) as u32,
-                              &d.buf, (j * d.stride) as u32 + Arena::vec(vi + 1), E as u32);
-            }
-        }
+        let src_vecs: Vec<u32> = (0..snap_nvec).map(|vi| (vi * ntok * E) as u32).collect();
+        let dst_vecs: Vec<u32> = (0..snap_nvec).map(|vi| Arena::vec(vi + 1)).collect();
+        let rows: Vec<(u32, u32)> = active.iter().enumerate()
+            .map(|(j, &orig_b)| ((orig_b * E) as u32, (j * d.stride) as u32))
+            .collect();
+        self.gather_rows_f32(&e2, C_LOOPCD, &self.cd_snap_buf, &d.buf, E, &src_vecs, &dst_vecs, &rows);
         let mut st: Vec<usize> = (1..snap_nvec).collect();
         let mut early = snap_nvec;
         let mut va2 = VecAlloc { next: snap_nvec + 1, n: N_VEC };
         self.done.set(N_SLOT);
         e2.buf(&self.cs_bak, 0, 4);
-        self.wstream_begin_tail(m);
         {
+            let _ws_guard = self.wstream_begin_tail(m);
             let _ro_guard = self.enter_ro_cd_tail();
             for ip in LOOP_END..N_PHYS {
                 early = self.layer_batch(&e2, &active_items, &active_seqs, d, ip, ip, early, &mut st, None, &mut va2, &[], shared_plan2.as_ref());
             }
         }
         e2.buf(&self.cs, 0, 4);
-        self.wstream_end();
         self.output_mix_batch(&e2, early, &st, self.ar.fout2, d, m);
 
         let mut vflags = 1u32;
@@ -507,11 +501,9 @@ impl Engine {
             // Gigadecode: copy compacted `M * E` fout2 from `d.buf` -> `self.act[b.sk]` (dead after CB #1).
             let sk_off = self.ba.get().sk;
             let act_b = self.act.borrow();
-            for j in 0..m {
-                self.copy_f32(&e2, &d.buf, (j * d.stride) as u32 + self.ar.fout2,
-                              &act_b, sk_off + (j * E) as u32, E as u32);
-            }
-            // `copy_f32` left `&act_b` bound on slot 2!
+            let fout_rows: Vec<(u32, u32)> = (0..m).map(|j| ((j * d.stride) as u32, (j * E) as u32)).collect();
+            self.gather_rows_f32(&e2, C_LOOPCD, &d.buf, &act_b, E, &[self.ar.fout2], &[sk_off], &fout_rows);
+            // `gather_rows_f32` left `&act_b` bound on slot 2!
             self.apply_vhead_softapc_ex(
                 &e2, m, max_k_tk, sk_off, E as u32,
                 p1.logits_off, p1.row_stride as u32,
@@ -618,7 +610,6 @@ impl Engine {
         let alpha = self.loop_cd.get();
         let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
         let cd = logits && alpha != 0.0;
-        let cd_mode = self.loop_cd_mode();
         let dual_tail = cd && self.dual_tail_enabled(items.len());
         let ntok = items.len();
         self.wide_logits_view.set(None);
@@ -685,17 +676,14 @@ impl Engine {
         }
         for &(seq, pos) in items { self.paged_step_prepare(&e, seq, pos); }
         let shared_plan = self.prepare_shared_read_plan(items);
-        for (b, &(seq, pos)) in items.iter().enumerate() {
-            let base = (b * d.stride) as u32;
-            let ea = EmbedArgs { emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32, row_bytes: self.tok_embd.row_bytes,
-                                 norm_off: self.tok_norm, out0: base, out1: base,
-                                 tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps };
-            self.go(&e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
-        }
+        let embed_pairs: Vec<(u32, u32)> = items.iter().enumerate()
+            .map(|(b, &(seq, pos))| ((b * d.stride) as u32, (self.tok_base(seq) + pos) as u32))
+            .collect();
+        self.embed_batch(&e, &embed_pairs);
         if let Some(vecs) = cfg.inject { self.batch_inject(&e, d, ntok, vecs); }
 
         self.done.set(0);
-        self.wstream_begin(ntok);
+        let _ws_guard = self.wstream_begin(ntok);
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -754,7 +742,8 @@ impl Engine {
                 }
                 self.copy_f32(&e, &d.buf, s_dst + self.ar.msg[blocks.len()], &d.buf, s_dst + Arena::vec(cur), E as u32);
             }
-            for &(seq, _) in items { self.cs_bak(&e, seq, 0); }
+            let cs_pairs: Vec<(usize, usize)> = items.iter().map(|&(seq, _)| (seq, seq)).collect();
+            self.cs_bak_batch(&e, &cs_pairs, 0);
             let real_spans: Vec<super::verify::VerifySpan> = items.iter().enumerate()
                 .map(|(b, &(seq, pos))| super::verify::VerifySpan { seq, pos0: pos, slice0: b, ntok: 1 })
                 .collect();
@@ -795,19 +784,15 @@ impl Engine {
             let chunk_cap = d.logits_cap;
             for c0 in (0..ntok).step_by(chunk_cap) {
                 let cn = (ntok - c0).min(chunk_cap);
-                if cd && cd_mode == LoopCdMode::Legacy {
-                    self.mv_loopcd_batch_chunk(&e, self.ar.fout, self.ar.fout2, alpha, d, c0, cn);
-                } else {
-                    self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, c0, cn);
-                    if cd {
-                        let e0 = (c0 * d.stride) as u32 + self.ar.fout2;
-                        self.apply_vhead_softapc(
-                            &e, cn, e0, d.stride as u32,
-                            d.logits_off, d.logits_stride as u32,
-                            d.logits_off + d.amax_rel, d.logits_stride as u32,
-                            alpha,
-                        );
-                    }
+                self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, c0, cn);
+                if cd {
+                    let e0 = (c0 * d.stride) as u32 + self.ar.fout2;
+                    self.apply_vhead_softapc(
+                        &e, cn, e0, d.stride as u32,
+                        d.logits_off, d.logits_stride as u32,
+                        d.logits_off + d.amax_rel, d.logits_stride as u32,
+                        alpha,
+                    );
                 }
                 self.apply_qualia_logits(&e, d.logits_off, d.logits_stride as u32, cn);
                 if let Some(samps) = sampling {
@@ -826,7 +811,7 @@ impl Engine {
         // after the sampler: the chosen token is the stats row's `chosen` entry
         cfg.stats &= logits && sampling.is_some();
         if cfg.stats { self.encode_logit_stats(&e, &d.buf, ntok, d.logits_stride as u32, d.logits_off, true); }
-        self.wstream_end();
+        drop(_ws_guard);
         e.end();
     }
 
@@ -937,31 +922,32 @@ impl Engine {
             self.go(e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, ntok, 1), 1024);
             self.go(e, C_ARGMAX, "k_argmax_b2", &am, (ntok, 1, 1), 32);
         } else {
+            let mut ks = [1u32; MAX_BATCH];
+            for (b, &sp) in samps.iter().enumerate() {
+                ks[b] = if sp.is_greedy() { 1 } else { sp.top_k.clamp(1, 128) as u32 };
+            }
+            self.topk_fast_batch(
+                e, C_ARGMAX, ntok, &ks[..ntok], logits_off, tstride, scratch_off, tstride,
+                false, None,
+            );
             for c0 in (0..ntok).step_by(32) {
                 let cn = (ntok - c0).min(32);
                 let off = (c0 as u32) * tstride;
                 let co_c = compact_off.map_or(u32::MAX, |c| c + c0 as u32);
-                let mut tk = TopkLogitsBArgs {
-                    logits_off: logits_off + off, n: self.n_vocab as u32, topk_off: scratch_off + off, tstride,
-                    ntok: cn as u32, pad0: 0, pad1: 0, pad2: 0, top_k: [1; 64],
-                };
                 let mut sa = SampleBatchArgs {
                     topk_off: scratch_off + off, tstride, ntok: cn as u32, compact_off: co_c,
                     softcap: self.softcap, pad0: 0, pad1: 0, pad2: 0, s: [SampleStream::default(); 32],
                 };
                 for (b, (&(seq, pos), &sp)) in items[c0..c0 + cn].iter().zip(&samps[c0..c0 + cn]).enumerate() {
-                    let k = if sp.is_greedy() { 1 } else { sp.top_k.clamp(1, 128) } as u32;
-                    tk.top_k[b] = k;
                     sa.s[b] = SampleStream {
                         temp: if sp.is_greedy() { 0.0 } else { sp.temp },
                         top_p: sp.top_p,
-                        top_k: k,
+                        top_k: ks[c0 + b],
                         out_idx: (self.tok_base(seq) + pos + 1) as u32,
                         rng_idx: seq as u32,
                         pad: 0,
                     };
                 }
-                self.go(e, C_ARGMAX, "k_topk_logits_b", &tk, (cn, 1, 1), 256);
                 e.buf(&self.rng, 0, 8);
                 self.go(e, C_ARGMAX, "k_sample_topk_b", &sa, (cn, 1, 1), 128);
                 e.unbind(8);
@@ -1148,73 +1134,6 @@ impl Engine {
         }
     }
 
-    /// Batched fused --loop-cd lm_head for chunk `c0 .. c0 + cn` (`cn <= d.logits_cap`), writing into
-    /// `d.logits_off + (0..cn) * d.logits_stride`.
-    pub(super) fn mv_loopcd_batch_chunk(&self, e: &Enc, in_last: u32, in_early: u32, alpha: f32, d: &BatchDec, c0: usize, cn: usize) {
-        assert!(self.output.ty != T_Q8_0 || self.output.k as usize <= LM_XQ_MAX,
-            "output.weight K={} exceeds LM_XQ_MAX={LM_XQ_MAX}", self.output.k);
-        if self.skip.get() & (1 << C_LMHEAD) != 0 { return; }
-        let strict = strict_parity();
-        if !strict && self.output.ty == T_Q8_0 && (self.output.k as usize) <= 4096 && self.output.k % 32 == 0 {
-            // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
-            // Blend in fp32 inside k_mv_quant_b (pad0=1, pad1=alpha.to_bits()) and run single-pass k_mv_q8_b*!
-            let mut seg = Self::seg(&self.output, in_last, d.logits_off);
-            seg.nrows = self.n_vocab as u32;
-            seg.tg_start = 0;
-            seg.pad[0] = 0;
-            let tg = seg.nrows.div_ceil(8);
-            for sub0 in (0..cn).step_by(32) {
-                let subn = (cn - sub0).min(32);
-                let in_base = ((c0 + sub0) * d.stride) as u32;
-                let out_base = d.logits_off + (sub0 * d.logits_stride) as u32;
-                let qa = MvQuantBArgs {
-                    nslot: 1, ntok: subn as u32, tstride: d.stride as u32,
-                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 1, pad1: alpha.to_bits(), pad2: subn as u32,
-                    in_off: [in_last + in_base, in_early + in_base, 0, 0],
-                    k: [self.output.k, self.output.k, 0, 0],
-                };
-                self.go(e, C_LMHEAD, "k_mv_quant_b", &qa, ((self.output.k / 32) as usize, subn, 1), 32);
-                let mut a = MvArgs { nseg: 1, eps: self.eps, ..MvArgs::default() };
-                a.seg[0] = seg;
-                a.seg[0].out_off = out_base;
-                let q = MvQ8BArgs {
-                    b: MvBArgs { a, ntok: subn as u32, tstride: d.logits_stride as u32, cs_stride: CS_SEQ as u32, pad: 0 },
-                    xq_off: d.xq_off, xd_off: d.xd_off, pad0: 0, pad1: subn as u32,
-                };
-                self.go(e, C_LMHEAD, Self::mv_q8_kernel_name(subn), &q, (tg as usize, 1, 1), 128);
-            }
-            return;
-        }
-        for t in 0..cn {
-            let src_base = ((c0 + t) * d.stride) as u32;
-            let dst_base = d.logits_off + (t * d.logits_stride) as u32;
-            self.copy_f32(e, &d.buf, src_base + in_last, &d.buf, dst_base + d.fout_tmp_rel, E as u32);
-            self.copy_f32(e, &d.buf, src_base + in_early, &d.buf, dst_base + d.fout2_tmp_rel, E as u32);
-        }
-        let mut seg = Self::seg(&self.output, d.logits_off + d.fout_tmp_rel, d.logits_off);
-        let nr: u32 = if strict { 8 } else { 4 };
-        seg.pad[0] = if strict { 0 } else { nr };
-        let tg = seg.nrows.div_ceil(4 * nr);
-        for sub0 in (0..cn).step_by(MVB_NT) {
-            let subn = (cn - sub0).min(MVB_NT);
-            let off = (sub0 * d.logits_stride) as u32;
-            let mut s = seg;
-            s.in_off += off;
-            s.out_off += off;
-            let a = LoopCdMvArgs {
-                seg: s, early_off: d.logits_off + d.fout2_tmp_rel + off, n_vocab: self.n_vocab as u32, ntok: subn as u32,
-                tstride: d.logits_stride as u32, alpha, pad: [0; 3],
-            };
-            self.go(e, C_LMHEAD, "k_mv_loopcd_b", &a, (tg as usize, 1, 1), 128);
-        }
-    }
-
-    /// Batched fused --loop-cd lm_head (writes `0..ntok` into `d.logits_off`).
-    pub(super) fn mv_loopcd_batch(&self, e: &Enc, in_last: u32, in_early: u32, alpha: f32, d: &BatchDec, ntok: usize) {
-        assert!(ntok <= d.logits_cap, "mv_loopcd_batch ntok {ntok} > logits_cap {}", d.logits_cap);
-        self.mv_loopcd_batch_chunk(e, in_last, in_early, alpha, d, 0, ntok);
-    }
-
     /// The head of a batched step: the output mix and lm_head for every stream, into `d.logits_off`.
     pub(super) fn output_logits_batch(&self, e: &Enc, cur: usize, blocks: &[usize], d: &BatchDec, ntok: usize) {
         assert!(ntok <= d.logits_cap, "output_logits_batch ntok {ntok} > logits_cap {}", d.logits_cap);
@@ -1231,7 +1150,8 @@ impl Engine {
     pub(super) fn contrast_logits_batch(&self, e: &Enc, items: &[(usize, usize)], seqs: &[usize], d: &BatchDec, cur: usize, blocks: &[usize], prelude: usize, shared_plan: Option<&SharedReadPlan>) {
         let ntok = items.len();
         self.wide_logits_view.set(None);
-        for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 0); }
+        let cs_pairs: Vec<(usize, usize)> = items.iter().enumerate().map(|(b, &(seq, _))| (seq, b)).collect();
+        self.cs_bak_batch(e, &cs_pairs, 0);
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
@@ -1240,7 +1160,7 @@ impl Engine {
             for ip in LOOP_END..N_PHYS { early = self.layer_batch(e, items, seqs, d, ip, ip, early, &mut st, None, &mut va, &pinned, shared_plan); }
         }
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, ntok);
-        for (b, &(seq, _)) in items.iter().enumerate() { self.cs_bak_tok(e, seq, b, 1); }
+        self.cs_bak_batch(e, &cs_pairs, 1);
     }
 
     /// `k_mv_b` / `k_mv_q8_b*` / `k_mv_f16_b*` over every stream: same segment list, one weight fetch per row for up to 32 tokens.
@@ -1920,7 +1840,7 @@ impl Engine {
         }
         }
         if let Some((slot_idx, _, _)) = ws_acq {
-            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get() || ro_cd);
+            self.wstream_release(e, ip, slot_idx);
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), d.stride as u32, ntok);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), d.stride as u32, ntok, 0);
@@ -2097,6 +2017,8 @@ impl Engine {
         };
         let t0 = std::time::Instant::now();
         let qf = QualiaFile::load(path).unwrap_or_else(|e| panic!("load .qualia {path}: {e}"));
+        // Drain any in-flight compute or async `w_stream` SDMA reads from `whost` before mutating weights in place.
+        self.gpu.sync();
 
         let mut n_flip = 0usize;
         let mut n_zero = 0usize;
@@ -2161,7 +2083,10 @@ impl Engine {
         *self.qualia_gates.borrow_mut() = QualiaGates::build(&self.gpu, &self.qualia_gates_src.borrow());
         *self.qualia_lowranks.borrow_mut() = QualiaLowRanks::build(&self.gpu, &self.qualia_lowranks_src.borrow());
         *self.qualia_logits.borrow_mut() = QualiaLogits::build(&self.gpu, &self.qualia_logits_src.borrow());
-        if let Some(ws) = self.weight_stream.as_ref() { ws.invalidate(); }
+        if let Some(ws) = self.weight_stream.as_ref() {
+            ws.invalidate();
+            ws.begin_step(&self.gpu);
+        }
         self.gpu.sync();
         let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
         eprintln!(

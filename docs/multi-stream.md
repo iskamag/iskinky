@@ -93,10 +93,9 @@ Batched decode twins (bit-exact per token), in `src/hip_dec.hip` and `src/hip_pa
   and conv epilogue are unchanged, so no expert union (see above).
 - `k_ctrl_apply_f16_b` -- `k_ctrl_apply_f16` with the per-token `ss`/`ctrlg` slots reached by
   `tstride` instead of the single-token `slot` stride; same arithmetic.
-- `--loop-cd`: `contrast_logits_batch` runs the tail once for all streams, with one conv-state backup
-  set per stream (`k_loopcd_cs` at the stream's slice) and `k_loopcd` folded per stream over
-  `logits`/`logits2`; the tail's K/V writes at each stream's position are overwritten by the real
-  tail, so no row backup is needed (see `docs/loop-cd.md`).
+- `--loop-cd`: Soft-APC contrast (`k_mv_vhead_b` over `|V_head| <= 64` rows of `output.weight`) with
+  batched conv-state backup (`k_loopcd_cs_b`) and Read-Only Lazy Contrast Coda on uncertain streams
+  (see `docs/loop-cd.md`).
 - `k_attn_paged_b` -- builds one `k_attn_paged_d` argument block per stream (pos, nkeys, splits, tau,
   table stripe, cs, counters) and calls the same impl, so split-K/softmax/combine cannot drift;
   grid `(widest split count, NKV, streams)` with a per-token early return.

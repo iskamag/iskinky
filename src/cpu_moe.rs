@@ -451,47 +451,6 @@ pub(crate) unsafe fn row_q8_0_q8_4(
     (hsum_f32(acc0), hsum_f32(acc1), hsum_f32(acc2), hsum_f32(acc3))
 }
 
-/// Fused 2-row x 2-vector Q8_0 dot with precomputed `au0 = |aq0|`, `au1 = |aq1|`.
-/// Reads each weight block once for both activations and amortizes activation loads across 2 rows.
-#[inline]
-#[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn row_q8_0_q8_2x2(
-    w0: *const u8, w1: *const u8, nb: usize,
-    ad0: *const f32, aq0: *const i8, au0: *const u8,
-    ad1: *const f32, aq1: *const i8, au1: *const u8,
-) -> ((f32, f32), (f32, f32)) {
-    let ones = _mm256_set1_epi16(1);
-    let mut a00 = _mm256_setzero_ps();
-    let mut a01 = _mm256_setzero_ps();
-    let mut a10 = _mm256_setzero_ps();
-    let mut a11 = _mm256_setzero_ps();
-    for b in 0..nb {
-        let x0 = _mm256_loadu_si256(aq0.add(b * QK8) as *const __m256i);
-        let u0 = _mm256_loadu_si256(au0.add(b * QK8) as *const __m256i);
-        let x1 = _mm256_loadu_si256(aq1.add(b * QK8) as *const __m256i);
-        let u1 = _mm256_loadu_si256(au1.add(b * QK8) as *const __m256i);
-        let d0 = *ad0.add(b);
-        let d1 = *ad1.add(b);
-
-        let blk0 = w0.add(b * DN_Q8_BLOCK);
-        let dw0 = h2f(rd_u16(blk0));
-        let q0 = _mm256_loadu_si256(blk0.add(2) as *const __m256i);
-        let p00 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, _mm256_sign_epi8(q0, x0)), ones);
-        let p01 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, _mm256_sign_epi8(q0, x1)), ones);
-        a00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p00), _mm256_set1_ps(dw0 * d0), a00);
-        a01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p01), _mm256_set1_ps(dw0 * d1), a01);
-
-        let blk1 = w1.add(b * DN_Q8_BLOCK);
-        let dw1 = h2f(rd_u16(blk1));
-        let q1 = _mm256_loadu_si256(blk1.add(2) as *const __m256i);
-        let p10 = _mm256_madd_epi16(_mm256_maddubs_epi16(u0, _mm256_sign_epi8(q1, x0)), ones);
-        let p11 = _mm256_madd_epi16(_mm256_maddubs_epi16(u1, _mm256_sign_epi8(q1, x1)), ones);
-        a10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p10), _mm256_set1_ps(dw1 * d0), a10);
-        a11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p11), _mm256_set1_ps(dw1 * d1), a11);
-    }
-    ((hsum_f32(a00), hsum_f32(a01)), (hsum_f32(a10), hsum_f32(a11)))
-}
-
 /// One FP16 row (`len` halves, multiple of 8) against an FP32 vector (router / loop controllers).
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
@@ -2619,7 +2578,7 @@ mod tests {
             assert!((want - *got).abs() / want.abs().max(1e-6) < 1e-5, "iq4nl_4[{idx}]: {want} vs {got}");
         }
 
-        // 3. row_q8_0_q8_4 and row_q8_0_q8_2x2
+        // 3. row_q8_0_q8_4
         let q0 = q8_0_row(nbd, &mut seed);
         let q1 = q8_0_row(nbd, &mut seed);
         let q2 = q8_0_row(nbd, &mut seed);
@@ -2630,27 +2589,6 @@ mod tests {
         for (idx, (row, got)) in [(&q0, got_q4.0), (&q1, got_q4.1), (&q2, got_q4.2), (&q3, got_q4.3)].iter().enumerate() {
             let want = row_q8_0_q8_ref(row, nbd, &ad, &aq);
             assert!((want - *got).abs() / want.abs().max(1e-6) < 1e-5, "q8_0_4[{idx}]: {want} vs {got}");
-        }
-        let a2: Vec<f32> = (0..FF).map(|_| rnd(&mut seed) * 2.5).collect();
-        let mut ad2 = vec![0.0f32; nbd];
-        let mut aq2 = vec![0i8; FF];
-        let mut au2 = vec![0u8; FF];
-        quantize_q8_0_ref(&a2, &mut ad2, &mut aq2);
-        unsafe { precompute_abs_i8(aq2.as_ptr(), au2.as_mut_ptr(), FF) };
-        let ((g00, g01), (g10, g11)) = unsafe {
-            row_q8_0_q8_2x2(
-                q0.as_ptr(), q1.as_ptr(), nbd,
-                ad.as_ptr(), aq.as_ptr(), au.as_ptr(),
-                ad2.as_ptr(), aq2.as_ptr(), au2.as_ptr(),
-            )
-        };
-        for (label, got, want) in [
-            ("00", g00, row_q8_0_q8_ref(&q0, nbd, &ad, &aq)),
-            ("01", g01, row_q8_0_q8_ref(&q0, nbd, &ad2, &aq2)),
-            ("10", g10, row_q8_0_q8_ref(&q1, nbd, &ad, &aq)),
-            ("11", g11, row_q8_0_q8_ref(&q1, nbd, &ad2, &aq2)),
-        ] {
-            assert!((want - got).abs() / want.abs().max(1e-6) < 1e-5, "q8_0_2x2[{label}]: {want} vs {got}");
         }
 
         // 4. situ_8_avx2

@@ -585,7 +585,7 @@ impl Engine {
             Some((meta_slot, n_tiles, qtiles_off, sel_off0, nkeys0, fold0, tail0, loc0, use_qt16, logits))
         } else { None };
         let tap_on = self.dspark_enabled();
-        self.wstream_begin(t);
+        let _ws_guard = self.wstream_begin(t);
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -623,6 +623,9 @@ impl Engine {
             }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, seq, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], opts, page_sets, pf_sparse_meta); }
+        // Release wide weight-streaming before 1-token `prefill_contrast` so it hits resident slots
+        // instead of synchronously streaming full 128-expert outer layers for a single token.
+        drop(_ws_guard);
         let want_head = self.probe_wants("head_in", 47);
         if tap_on || want_head {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
@@ -649,14 +652,9 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
-            let cd_mode = self.loop_cd_mode();
-            if cd && cd_mode == LoopCdMode::Legacy {
-                self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
-            } else {
-                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-                if cd {
-                    self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
-                }
+            self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            if cd {
+                self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
             }
             self.apply_qualia_logits(&e, ar.logits, 0, 1);
             if argmax {
@@ -667,7 +665,6 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
             }
         }
-        self.wstream_end();
         e.end();
     }
 
@@ -1110,7 +1107,7 @@ impl Engine {
         self.go(e, C_DOWN, dn_kname, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         if let Some((slot_idx, _, _)) = ws_acq {
-            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
+            self.wstream_release(e, ip, slot_idx);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);
@@ -1199,7 +1196,7 @@ impl Engine {
 
     /// Two-CB Compacted Lazy Read-Only Soft-APC LoopCD for mixed prefill+decode (`prefill_packed*` /
     /// Sarathi `step_unified`, up to `B=64` decode + prefill chunks in one pass).
-    /// - CB #1 runs all tokens through the 48 real layers + 1× batched LM-head + `k_vhead_check_b`
+    /// - CB #1 runs all tokens through the 48 real layers + 1× batched LM-head + 60-CU parallel `V_head` / Top-K
     ///   (emitting `K_head <= 1` streams immediately).
     /// - CB #2 compacts ONLY the `K_head > 1` `len == 1` decode tokens into ONE `BatchDec`
     ///   Read-Only Contrast Coda on exact pre-real-tail `cs_bak` (plus `prefill_contrast` only for
@@ -1312,33 +1309,30 @@ impl Engine {
             let cb_d = self.gpu.cmd();
             let e_d = Enc::new(&cb_d);
             self.bind_batch(&e_d, d);
-            for vi in 0..p1.snap_nvec {
-                for (j, &wi) in active_dec.iter().enumerate() {
-                    self.copy_f32(&e_d, &self.cd_snap_buf, ((vi * want_count + wi) * E) as u32,
-                                  &d.buf, (j * d.stride) as u32 + Arena::vec(vi + 1), E as u32);
-                }
-            }
+            let src_vecs: Vec<u32> = (0..p1.snap_nvec).map(|vi| (vi * want_count * E) as u32).collect();
+            let dst_vecs: Vec<u32> = (0..p1.snap_nvec).map(|vi| Arena::vec(vi + 1)).collect();
+            let rows: Vec<(u32, u32)> = active_dec.iter().enumerate()
+                .map(|(j, &wi)| ((wi * E) as u32, (j * d.stride) as u32))
+                .collect();
+            self.gather_rows_f32(&e_d, C_LOOPCD, &self.cd_snap_buf, &d.buf, E, &src_vecs, &dst_vecs, &rows);
             let mut st: Vec<usize> = (1..p1.snap_nvec).collect();
             let mut early = p1.snap_nvec;
             let mut va2 = VecAlloc { next: p1.snap_nvec + 1, n: N_VEC };
             self.done.set(N_SLOT);
             e_d.buf(&self.cs_bak, 0, 4);
-            self.wstream_begin_tail(md);
             {
+                let _ws_guard = self.wstream_begin_tail(md);
                 let _ro_guard = self.enter_ro_cd_tail();
                 for ip in LOOP_END..N_PHYS {
                     early = self.layer_batch(&e_d, &dec_items, &dec_seqs, d, ip, ip, early, &mut st, None, &mut va2, &[], shared_plan2.as_ref());
                 }
             }
             e_d.buf(&self.cs, 0, 4);
-            self.wstream_end();
             self.output_mix_batch(&e_d, early, &st, self.ar.fout2, d, md);
             {
                 let act_b = self.act.borrow();
-                for j in 0..md {
-                    self.copy_f32(&e_d, &d.buf, (j * d.stride) as u32 + self.ar.fout2,
-                                  &act_b, sk_off + (j * E) as u32, E as u32);
-                }
+                let fout_rows: Vec<(u32, u32)> = (0..md).map(|j| ((j * d.stride) as u32, (j * E) as u32)).collect();
+                self.gather_rows_f32(&e_d, C_LOOPCD, &d.buf, &act_b, E, &[self.ar.fout2], &[sk_off], &fout_rows);
             }
             // Fast path (99% of Sarathi mixed steps): no active prefill tail -> finish in this single CB #2!
             if active_pf.is_empty() {
@@ -2190,18 +2184,26 @@ impl Engine {
         let meta_slot = self.alloc_packed_meta(&meta);
 
         // Embed each segment straight into its packed slice of b.vec(0).
+        // Batch all `len == 1` decode segments into ONE `k_embed_b` dispatch!
         let b = self.ba.get();
         let mut ovr_spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(segs.len());
+        let mut dec_embeds: Vec<(u32, u32)> = Vec::new();
         for (si, s) in segs.iter().enumerate() {
             let out = b.vec(0) + (seg_t0[si] * E) as u32;
-            let ea = EmbedArgs {
-                emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
-                row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: out, out1: out,
-                tok_index: (self.tok_base(s.seq) + s.p0) as u32, ty: self.tok_embd.ty, eps: self.eps,
-            };
-            self.go(&e, C_EMBED, "k_embed", &ea, (s.len, 1, 1), 256);
+            let tok_idx = (self.tok_base(s.seq) + s.p0) as u32;
+            if s.len == 1 {
+                dec_embeds.push((out, tok_idx));
+            } else {
+                let ea = EmbedArgs {
+                    emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+                    row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm, out0: out, out1: out,
+                    tok_index: tok_idx, ty: self.tok_embd.ty, eps: self.eps,
+                };
+                self.go(&e, C_EMBED, "k_embed", &ea, (s.len, 1, 1), 256);
+            }
             ovr_spans.push((s.seq, s.p0, s.len, seg_t0[si]));
         }
+        self.embed_batch(&e, &dec_embeds);
         self.apply_embd_overrides(&e, b.vec(0), &ovr_spans);
 
         let mut cd_snaps: Vec<(usize, usize, u32)> = Vec::new(); // (seg_idx, n_vecs, sk_off)
@@ -2214,7 +2216,8 @@ impl Engine {
 
         let tap_on = self.dspark_enabled();
         let prev_in_packed = self.in_packed.replace(is_wide_verify || !dec_segs.is_empty());
-        self.wstream_begin(total_t);
+        let _lazy_p1_guard = self.enter_lazy_cd_p1(lazy_cd_p1);
+        let _ws_guard = self.wstream_begin(total_t);
         for ip in 0..LOOP_START {
             if tap_on && ip == 5 { self.dspark_copy_tap(cb, &self.act.borrow(), b.vec(cur), E as u32, total_t, 0); }
             cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_subs, &sum_pages, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
@@ -2246,22 +2249,22 @@ impl Engine {
                             self.copy_f32(&e, &act_b, b.vec(v), &self.cd_snap_buf, (vi * want_count * E) as u32, (total_t * E) as u32);
                         }
                     } else {
-                        for (vi, &v) in blocks.iter().chain(std::iter::once(&cur)).enumerate() {
-                            let mut wi = 0usize;
-                            for (si, s) in segs.iter().enumerate() {
-                                if !s.want_logits { continue; }
-                                let last = ((seg_t0[si] + s.len - 1) * E) as u32;
-                                self.copy_f32(&e, &act_b, b.vec(v) + last, &self.cd_snap_buf, ((vi * want_count + wi) * E) as u32, E as u32);
-                                wi += 1;
-                            }
+                        let src_vecs: Vec<u32> = blocks.iter().chain(std::iter::once(&cur)).map(|&v| b.vec(v)).collect();
+                        let dst_vecs: Vec<u32> = (0..nvec).map(|vi| (vi * want_count * E) as u32).collect();
+                        let mut rows: Vec<(u32, u32)> = Vec::with_capacity(want_count);
+                        let mut wi = 0usize;
+                        for (si, s) in segs.iter().enumerate() {
+                            if !s.want_logits { continue; }
+                            rows.push((((seg_t0[si] + s.len - 1) * E) as u32, (wi * E) as u32));
+                            wi += 1;
                         }
+                        self.gather_rows_f32(&e, C_LOOPCD, &act_b, &self.cd_snap_buf, E, &src_vecs, &dst_vecs, &rows);
                     }
                     e.buf(&act_b, 0, 2);
                 } else if cd_batched {
                     assert!(b.sk + (total_t * E) as u32 <= b.phase_base, "cd_batched fout2 overflowed b.sk..phase_base");
-                    for (bi, s) in segs.iter().enumerate() {
-                        self.cs_bak_tok(&e, s.seq, bi, 0);
-                    }
+                    let cs_pairs: Vec<(usize, usize)> = segs.iter().enumerate().map(|(bi, s)| (s.seq, bi)).collect();
+                    self.cs_bak_batch(&e, &cs_pairs, 0);
                     let mut early_cur = cur;
                     let mut early_blocks = blocks.clone();
                     let mut early_va = VecAlloc { next: va.next, n: B_NVEC };
@@ -2276,9 +2279,7 @@ impl Engine {
                     st_e.push(b.vec(early_cur));
                     let j_e = self.mix_job_off(&st_e, self.output_res_query as i32, 1, &[b.sk], &[self.output_norm as i32], E as u32);
                     self.mix_t(&e, C_OMIX, &[j_e], total_t);
-                    for (bi, s) in segs.iter().enumerate() {
-                        self.cs_bak_tok(&e, s.seq, bi, 1);
-                    }
+                    self.cs_bak_batch(&e, &cs_pairs, 1);
                 } else {
                     let nvec = blocks.len() + 1;
                     let mut sk_off = b.sk;
@@ -2299,15 +2300,17 @@ impl Engine {
             }
         }
         if lazy_cd_p1 {
-            for (si, s) in segs.iter().enumerate() {
-                if s.want_logits && s.len == 1 && !seg_skip_full(si) {
-                    self.cs_bak(&e, s.seq, 0);
-                }
-            }
+            let cs_pairs: Vec<(usize, usize)> = segs.iter().enumerate()
+                .filter(|&(si, s)| s.want_logits && s.len == 1 && !seg_skip_full(si))
+                .map(|(_, s)| (s.seq, s.seq))
+                .collect();
+            self.cs_bak_batch(&e, &cs_pairs, 0);
         }
         for ip in LOOP_END..N_PHYS {
             cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_subs, &sum_pages, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
+        // Release wide weight-streaming before any 1-token `prefill_contrast` fallback below.
+        drop(_ws_guard);
         if tap_on {
             let mut st_all: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
             st_all.push(b.vec(cur));
@@ -2326,12 +2329,6 @@ impl Engine {
             st_all.push(b.vec(cur));
             let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[fout_all_off], &[self.output_norm as i32], E as u32);
             self.mix_t(&e, C_OMIX, &[j_all], total_t);
-            let cd_mode = self.loop_cd_mode();
-            if cd_batched && cd_mode == LoopCdMode::Legacy {
-                let n = (total_t * E) as u32;
-                let ba = BlendF32Args { dst_off: fout_all_off, src_off: b.sk, n, pad: 0, a: 1.0 + alpha, b: -alpha, pad2: [0.0; 2] };
-                self.go(&e, C_LOOPCD, "k_blend_f32", &ba, ((n as usize).div_ceil(256), 1, 1), 256);
-            }
             let fout_floats = align64(total_t * E);
             let topk_base_off = b.phase_base + fout_floats as u32;
             let topk_floats = if use_topk { align64(total_t * 256) } else { 0 };
@@ -2347,7 +2344,7 @@ impl Engine {
                 let mut lm_seg = Self::gseg(&self.output, fout_all_off + (c0 * E) as u32, chunk_logits_off);
                 lm_seg.ldo = row_stride as u32;
                 self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
-                if cd_batched && cd_mode != LoopCdMode::Legacy {
+                if cd_batched {
                     self.apply_vhead_softapc(
                         &e, cn, b.sk + (c0 * E) as u32, E as u32,
                         chunk_logits_off, row_stride as u32,
@@ -2373,21 +2370,14 @@ impl Engine {
                 self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, cn, 1), 1024);
                 self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (cn, 1, 1), 32);
                 if let Some(ks) = wide_topk {
-                    let mut tk = TopkLogitsBArgs {
-                        logits_off: chunk_logits_off,
-                        n: self.n_vocab as u32,
-                        topk_off: topk_base_off + (c0 * 256) as u32,
-                        tstride: row_stride as u32,
-                        ntok: cn as u32,
-                        pad0: 1, // compact 256-float/row output into topk_base_off
-                        pad1: 0,
-                        pad2: 0,
-                        top_k: [1; 64],
-                    };
-                    for j in 0..cn {
-                        tk.top_k[j] = ks[c0 + j].clamp(1, 128);
-                    }
-                    self.go(&e, C_ARGMAX, "k_topk_logits_b", &tk, (cn, 1, 1), 256);
+                    let mut ks_c = [1u32; MAX_BATCH];
+                    for j in 0..cn { ks_c[j] = ks[c0 + j].clamp(1, 128); }
+                    self.topk_fast_batch(
+                        &e, C_ARGMAX, cn, &ks_c[..cn],
+                        chunk_logits_off, row_stride as u32,
+                        topk_base_off + (c0 * 256) as u32, 256,
+                        false, None,
+                    );
                 }
             }
             if use_topk {
@@ -2416,24 +2406,13 @@ impl Engine {
                 fout_all_off
             } else {
                 let compact_off = fout_all_off + align64(total_t * E) as u32;
-                for (wi, &ti) in want_tok_idxs.iter().enumerate() {
-                    let a = RowCopyArgs {
-                        dst: compact_off + (wi * E) as u32,
-                        src: fout_all_off + (ti * E) as u32,
-                        n: E as u32,
-                        pad: 0,
-                    };
-                    self.go(&e, C_OMIX, "k_loopcd_row", &a, (E.div_ceil(1024), 1, 1), 1024);
-                }
+                let act_b = self.act.borrow();
+                let rows: Vec<(u32, u32)> = want_tok_idxs.iter().enumerate()
+                    .map(|(wi, &ti)| ((ti * E) as u32, (wi * E) as u32))
+                    .collect();
+                self.gather_rows_f32(&e, C_OMIX, &act_b, &act_b, E, &[fout_all_off], &[compact_off], &rows);
                 compact_off
             };
-            let cd_mode = self.loop_cd_mode();
-            if cd_batched && !lazy_cd_p1 && cd_mode == LoopCdMode::Legacy {
-                // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
-                let n = (want_count * E) as u32;
-                let ba = BlendF32Args { dst_off: fout_src_off, src_off: b.sk, n, pad: 0, a: 1.0 + alpha, b: -alpha, pad2: [0.0; 2] };
-                self.go(&e, C_LOOPCD, "k_blend_f32", &ba, ((n as usize).div_ceil(256), 1, 1), 256);
-            }
             let fout_floats = align64(total_t * E) + if want_count < total_t { align64(want_count * E) } else { 0 };
             let logits_off = b.phase_base + fout_floats as u32;
             let vocab_pad = align64(self.ar.vocab_pad as usize);
@@ -2481,7 +2460,7 @@ impl Engine {
                 let mut lm_seg = Self::gseg(&self.output, fout_src_off + (c0 * E) as u32, logits_off);
                 lm_seg.ldo = row_stride as u32;
                 self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
-                if cd_batched && cd_mode != LoopCdMode::Legacy {
+                if cd_batched {
                     let e0 = b.sk + (c0 * E) as u32;
                     self.apply_vhead_softapc(
                         &e, cn, e0, E as u32,
@@ -2555,14 +2534,9 @@ impl Engine {
                 st.push(b.vec(cur) + last);
                 let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
                 self.mix(&e, C_OMIX, &[j]);
-                let cd_mode = self.loop_cd_mode();
-                if cd && cd_mode == LoopCdMode::Legacy {
-                    self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
-                } else {
-                    self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
-                    if cd {
-                        self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
-                    }
+                self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                if cd {
+                    self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
                 }
                 self.apply_qualia_logits(&e, ar.logits, 0, 1);
                 if capture_multi_logits {
@@ -2584,7 +2558,7 @@ impl Engine {
                 wi += 1;
             }
         }
-        self.wstream_end();
+        drop(_lazy_p1_guard);
         self.in_packed.set(prev_in_packed);
         e.end();
         lazy_out
@@ -3272,7 +3246,7 @@ impl Engine {
         self.go(e, C_DOWN, dn_kname, &dn, (dnx, dny, 1), dtg);
         if (stage_dn && dn.pad != 0) || dn_xq { self.rebind_base(e); }
         if let Some((slot_idx, _, _)) = ws_acq {
-            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
+            self.wstream_release(e, ip, slot_idx);
         }
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y, topk: topk as u32 };
         self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256);

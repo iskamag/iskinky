@@ -16,7 +16,7 @@ fn fp16_and_kv8_libraries_resolve_in_one_process() {
     let fp16 = Gpu::new("", kernels_manifest());
     let kv8 = Gpu::new_kv8("", kernels_manifest(), true);
     let mut n = 0usize;
-    for name in ["k_embed", "k_attn", "k_mv_loopcd", "k_loopcd_kv"] {
+    for name in ["k_embed", "k_attn", "k_mv_vhead_b", "k_loopcd_kv"] {
         fp16.pso(name);
         kv8.pso(name);
         n += 1;

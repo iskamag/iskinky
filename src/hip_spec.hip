@@ -200,6 +200,30 @@ extern "C" __global__ void k_copy_f32(void * __b0, void * __b1, void * __b2, voi
     if (i < a.n) dst[a.dst_off + i] = src[a.src_off + i];
 }
 
+struct GatherRowsF32Args {
+    uint dim, ntok, nvec, pad;
+    uint src_vec_off[4];
+    uint dst_vec_off[4];
+    uint src_row_off[64];
+    uint dst_row_off[64];
+};
+
+// Batched multi-vector row gather/scatter (replaces up to 256 serial k_copy_f32 barriers in ONE launch):
+// dst[dst_vec_off[v] + dst_row_off[b] + i] = src[src_vec_off[v] + src_row_off[b] + i].
+// Grid = ((dim + 255) / 256, ntok, nvec), block = 256. Slot 2 = dst, 5 = GatherRowsF32Args, 8 = src.
+extern "C" __global__ void k_gather_rows_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                             void * __b6, void * __b7, void * __b8) {
+    float * dst = (float *) __b2;
+    const float * src = (const float *) __b8;
+    const GatherRowsF32Args & a = *(const GatherRowsF32Args *) __b5;
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint b = blockIdx.y;
+    const uint v = blockIdx.z;
+    if (i < a.dim && b < a.ntok && v < a.nvec) {
+        dst[(ulong) a.dst_vec_off[v] + a.dst_row_off[b] + i] = src[(ulong) a.src_vec_off[v] + a.src_row_off[b] + i];
+    }
+}
+
 struct CopyRowsF32Args {
     uint src_off, src_stride, dst_off, dim, rows, pad;
 };
@@ -414,23 +438,6 @@ extern "C" __global__ void k_scale_f32(void * __b0, void * __b1, void * __b2, vo
     const uint t = blockIdx.y;
     if (i < a.dim && t < a.ntok) {
         A[(ulong) t * a.tstride + a.out_off + i] *= a.scale;
-    }
-}
-
-struct BlendF32Args {
-    uint dst_off, src_off, n, pad;
-    float a, b, pad2[2];
-};
-
-// In-place linear blend for tiled-GEMM --loop-cd pre-LM-head contrast:
-// A[dst_off + i] = a * A[dst_off + i] + b * A[src_off + i].
-// Grid = ((n + 255) / 256, 1, 1), block = 256. Slot 2 = A, 5 = BlendF32Args.
-extern "C" __global__ void k_blend_f32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    float * A = (float *) __b2;
-    const BlendF32Args & args = *(const BlendF32Args *) __b5;
-    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < args.n) {
-        A[args.dst_off + i] = args.a * A[args.dst_off + i] + args.b * A[args.src_off + i];
     }
 }
 

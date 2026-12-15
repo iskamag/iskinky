@@ -62,7 +62,10 @@ fn layer_of(name: &str) -> u32 {
 ///   is hidden behind 10 outer layers (`L19..23` + `L0..4`) + `lm_head` (~25-35 ms).
 /// - 3..4 spilled layers (`[5, 18, 0]`, `[5, 18, 0, 2]`): keeps at most 1 tail layer spilled so
 ///   `L18` never double-DMAs under `--loop-cd`.
-pub const OUTER_SPILL_ORDER: [usize; 12] = [5, 18, 0, 2, 22, 4, 1, 19, 3, 23, 20, 21];
+/// - 5..8 spilled layers (`[5, 18, 0, 2, 22, 4, 1, 3]`): exhausts all 6 stem layers (1x/step)
+///   before spilling a 3rd tail layer (`L19`, 2x/step under `--loop-cd`), keeping `<= 2` tail
+///   layers resident across contrast and real tails on the 2-slot ring (zero tail double-DMA!).
+pub const OUTER_SPILL_ORDER: [usize; 12] = [5, 18, 0, 2, 22, 4, 1, 3, 19, 23, 20, 21];
 
 /// Higher return value = earlier spill to Host RAM (placed later in the greedy Device fill).
 fn outer_spill_rank(layer: usize) -> u32 {

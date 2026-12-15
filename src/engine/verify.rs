@@ -122,7 +122,7 @@ impl Engine {
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
         self.bind_batch(&e, d);
-        self.wstream_begin(total_ntok);
+        let _ws_guard = self.wstream_begin(total_ntok);
 
         // 1. Snapshot all 48 slots' CS for every participating stream into its `spec.cs_pre` slot.
         {
@@ -232,8 +232,7 @@ impl Engine {
             }
         }
 
-        // 5. Output mix + lm_head (`--loop-cd` Soft-APC or legacy) + greedy argmax into compact token slots.
-        let cd_mode = self.loop_cd_mode();
+        // 5. Output mix + lm_head (`--loop-cd` Soft-APC) + greedy argmax into compact token slots.
         if cd {
             if dual_tail {
                 self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok * 2);
@@ -247,17 +246,13 @@ impl Engine {
                 self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok);
                 if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
             }
-            if cd_mode == LoopCdMode::Legacy {
-                self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, alpha, d, total_ntok);
-            } else {
-                self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, 0, total_ntok);
-                self.apply_vhead_softapc(
-                    &e, total_ntok, self.ar.fout2, d.stride as u32,
-                    d.logits_off, d.logits_stride as u32,
-                    d.logits_off + d.amax_rel, d.logits_stride as u32,
-                    alpha,
-                );
-            }
+            self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, 0, total_ntok);
+            self.apply_vhead_softapc(
+                &e, total_ntok, self.ar.fout2, d.stride as u32,
+                d.logits_off, d.logits_stride as u32,
+                d.logits_off + d.amax_rel, d.logits_stride as u32,
+                alpha,
+            );
         } else {
             self.output_logits_batch(&e, cur, &cur_blocks, d, total_ntok);
             if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
@@ -273,26 +268,21 @@ impl Engine {
         self.go(&e, C_ARGMAX, "k_argmax_b1", &am, (nparts as usize, total_ntok, 1), 1024);
         self.go(&e, C_ARGMAX, "k_argmax_b2", &am, (total_ntok, 1, 1), 32);
         if let Some(ks) = row_topk {
-            let mut tk = TopkLogitsBArgs {
-                logits_off: d.logits_off,
-                n: self.n_vocab as u32,
-                topk_off: d.logits_off + d.amax_rel,
-                tstride: d.logits_stride as u32,
-                ntok: total_ntok as u32,
-                pad0: 0,
-                pad1: 0,
-                pad2: 0,
-                top_k: [1; 64],
-            };
-            for b in 0..total_ntok { tk.top_k[b] = ks[b].clamp(1, 128); }
-            self.go(&e, C_ARGMAX, "k_topk_logits_b", &tk, (total_ntok, 1, 1), 256);
+            let mut ks_c = [1u32; MAX_BATCH];
+            for b in 0..total_ntok { ks_c[b] = ks[b].clamp(1, 128); }
+            self.topk_fast_batch(
+                &e, C_ARGMAX, total_ntok, &ks_c[..total_ntok],
+                d.logits_off, d.logits_stride as u32,
+                d.logits_off + d.amax_rel, d.logits_stride as u32,
+                false, None,
+            );
         }
         // `--logits-dump`: per-row summaries after the argmax, read by `logit_stats_rows`
         if crate::logit_dump::enabled() {
             self.encode_logit_stats(&e, &d.buf, total_ntok, d.logits_stride as u32, d.logits_off, false);
         }
 
-        self.wstream_end();
+        drop(_ws_guard);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -835,19 +825,14 @@ impl Engine {
                 cur = self.layer_verify_batch(e, seq, pos0, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut v_va, &[], true);
             }
 
-            if cd && self.loop_cd_mode() == LoopCdMode::Legacy {
-                self.output_mix_batch(e, cur, &blocks, self.ar.fout, d, ntok);
-                self.mv_loopcd_batch(e, self.ar.fout, self.ar.fout2, alpha, d, ntok);
-            } else {
-                self.output_logits_batch(e, cur, &blocks, d, ntok);
-                if cd {
-                    self.apply_vhead_softapc(
-                        e, ntok, self.ar.fout2, d.stride as u32,
-                        d.logits_off, d.logits_stride as u32,
-                        d.logits_off + d.amax_rel, d.logits_stride as u32,
-                        alpha,
-                    );
-                }
+            self.output_logits_batch(e, cur, &blocks, d, ntok);
+            if cd {
+                self.apply_vhead_softapc(
+                    e, ntok, self.ar.fout2, d.stride as u32,
+                    d.logits_off, d.logits_stride as u32,
+                    d.logits_off + d.amax_rel, d.logits_stride as u32,
+                    alpha,
+                );
             }
 
             let nparts = 128u32;
@@ -1609,7 +1594,7 @@ impl Engine {
             }
         };
         if let Some((slot_idx, _, _)) = ws_acq {
-            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
+            self.wstream_release(e, ip, slot_idx);
         }
         let ffn_cs_off = ((2 * NKV * HD + E) * 3) as u32;
         if let Some(early_spans) = dual_early {

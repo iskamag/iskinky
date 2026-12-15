@@ -19,54 +19,9 @@ static void check(const char * what, double worst, double tol) {
 
 int main() {
     hipStream_t s = nullptr;
-    const uint nvc = 3001;                    // deliberately not a multiple of 4
-    const uint o_last = 64, o_early = 64 + 3072, o_dst = o_last;
-    std::vector<float> A(o_early + nvc + 64, 0.f), last(nvc), early(nvc);
     std::mt19937 rng(7);
     std::uniform_real_distribution<float> U(-12.f, 12.f);
-    for (uint i = 0; i < nvc; i++) { last[i] = U(rng); early[i] = U(rng); }
-    memcpy(A.data() + o_last, last.data(), nvc * 4);
-    memcpy(A.data() + o_early, early.data(), nvc * 4);
-
-    float *dA = nullptr;
-    hipMalloc(&dA, A.size() * 4);
-    hipMemcpy(dA, A.data(), A.size() * 4, hipMemcpyHostToDevice);
-
-    hipFunction_t f;
-    hipGetFuncBySymbol(&f, (const void *) k_loopcd);
     void *dS = nullptr;  hipMalloc(&dS, 4096);
-    LoopCdArgs a; memset(&a, 0, sizeof(a));
-    a.dst = o_dst; a.early = o_early; a.n = nvc;
-    // the early vector sits under the logits vector: contrast must not touch anything outside [dst, dst + n)
-    std::vector<float> before = A;
-    for (float alpha : {0.0f, 0.25f, 0.5f, 1.0f, 2.0f}) {
-        hipMemcpy(dA, A.data(), A.size() * 4, hipMemcpyHostToDevice);
-        a.a = alpha;
-        void *dArgs = nullptr; hipMalloc(&dArgs, sizeof(a));
-        hipMemcpy(dArgs, &a, sizeof(a), hipMemcpyHostToDevice);
-        void *pargs[6] = { &dS, &dS, &dA, &dS, &dS, &dArgs };
-        hipModuleLaunchKernel(f, (nvc + 1023) / 1024, 1, 1, 256, 1, 1, 0, s, pargs, nullptr);
-        auto e = hipDeviceSynchronize();
-        if (e) { printf("k_loopcd failed: %s\n", hipGetErrorString(e)); return 1; }
-        std::vector<float> got(A.size());
-        hipMemcpy(got.data(), dA, A.size() * 4, hipMemcpyDeviceToHost);
-        double worst = 0;
-        for (uint i = 0; i < nvc; i++) {
-            const double w = (1.0 + alpha) * (double) last[i] - (double) alpha * (double) early[i];
-            worst = fmax(worst, fabs(w - (double) got[o_dst + i]));
-        }
-        // everything outside the dst range must be untouched, the early vector included
-        double stray = 0;
-        for (size_t i = 0; i < got.size(); i++) {
-            const bool in = i >= o_dst && i < o_dst + nvc;
-            if (!in) stray = fmax(stray, fabs((double) got[i] - (double) before[i]));
-        }
-        char m[64]; snprintf(m, sizeof m, "k_loopcd alpha %.2f", alpha);
-        check(m, worst, 1e-4);
-        snprintf(m, sizeof m, "k_loopcd alpha %.2f strays", alpha);
-        check(m, stray, 0.0);
-        hipFree(dArgs);
-    }
 
     // ---- k_loopcd_cs: conv-state save/restore around the contrast tail
     const uint ncs = 6 * 6656 * 3, off = 18 * 6656 * 3;     // the six tail slots of N_SLOT * NCH * 3
@@ -484,6 +439,169 @@ int main() {
             if (t2[1] != 0 || t2[33] != 0) ov_err++;
             check("k_vhead >128 radix + r65 + NaN", (double) ov_err, 0.0);
             hipFree(dAov);
+        }
+
+        // Verify 60-CU parallel exact Top-K (`k_topk_max_b` + `k_topk_hist_b` + `k_topk_collect_b` + `k_topk_finalize_b`)
+        // across all 3 internal modes + adversarial edge cases:
+        //   stream 0: sharp peak (|V_head|==1, mode 0 guess fast path, K=64)
+        //   stream 1: wide spread > 10.25 logits for top-100 (mode 1 exact-bin collect, K=100)
+        //   stream 2: 400 exact +0.0f/-0.0f ties across chunk boundary + 100 higher tokens at high IDs (mode 2 deterministic low-ID tie-break, K=128 + rank-65)
+        //   stream 3: mixed NaNs + ties + 5 V_head peaks (K=40, V_head count & greedy skip check)
+        //   stream 4: only 12 finite logits, rest NaN (< K_need=65 non-NaN in Mode 2; NaNs must NEVER beat finite!)
+        {
+            const uint ntok_t = 5;
+            std::vector<float> At(ntok_t * stride, -30.0f);
+            // Stream 0: sharp peak at 555 + 90 tokens inside [10..15] (delta <= 8 -> mode 0!)
+            At[0 * stride + 555] = 20.0f;
+            for (uint r = 0; r < 90; r++) {
+                uint idx = (r * 131 + 7) % nv;
+                if (idx != 555) At[0 * stride + idx] = 15.0f - 0.03f * (float) r;
+            }
+            // Stream 1: 150 tokens spread over [0..25] (delta up to 25 -> mode 1 exact-bin!)
+            for (uint r = 0; r < 150; r++) {
+                uint idx = (r * 173 + 19) % nv;
+                At[1 * stride + idx] = 25.0f - 0.20f * (float) r;
+            }
+            // Stream 2: 100 tokens > 0 at high IDs + 400 exact -0.0f/+0.0f ties at low IDs 0..399 (crosses 256-chunk!)
+            for (uint i = 0; i < 400; i++) At[2 * stride + i] = (i & 1u) ? 0.0f : -0.0f;
+            for (uint r = 0; r < 100; r++) At[2 * stride + 5000 + r] = 1.0f - 0.001f * (float) r;
+            // Stream 3: NaNs + 5 V_head peaks + 70 tokens
+            for (uint i = 0; i < 200; i++) At[3 * stride + i * 7] = NAN;
+            At[3 * stride + 900] = 14.0f;
+            At[3 * stride + 100] = 14.0f; // exact tie -> 100 must rank before 900
+            At[3 * stride + 2500] = 13.5f;
+            At[3 * stride + 3500] = 12.8f;
+            At[3 * stride + 4500] = 12.2f;
+            for (uint r = 0; r < 80; r++) {
+                uint idx = 5000 + r * 3;
+                At[3 * stride + idx] = 9.0f - 0.04f * (float) r;
+            }
+            // Stream 4: almost all NaN, only 12 finite values (Mode 2 with < K_need non-NaN)
+            for (uint i = 0; i < nv; i++) At[4 * stride + i] = NAN;
+            for (uint r = 0; r < 12; r++) At[4 * stride + (r * 317 + 41) % nv] = 5.0f - 0.2f * (float) r;
+
+            float * dAt = nullptr; hipMalloc(&dAt, At.size() * 4);
+            hipMemcpy(dAt, At.data(), At.size() * 4, hipMemcpyHostToDevice);
+            uint * dTkBuf = nullptr; hipMalloc(&dTkBuf, ntok_t * TOPK_BUF_STRIDE * 4);
+            hipMemset(dTkBuf, 0, ntok_t * TOPK_BUF_STRIDE * 4);
+            uint * dCnt2 = nullptr; hipMalloc(&dCnt2, 64 * 4);
+            hipMemset(dCnt2, 0, 64 * 4);
+            std::vector<int> t3(64, -1);
+            hipMemcpy(dToks, t3.data(), 64 * 4, hipMemcpyHostToDevice);
+
+            TopkFastArgs ta; memset(&ta, 0, sizeof(ta));
+            ta.logits_off = 0; ta.n_vocab = nv; ta.topk_off = amax_rel;
+            ta.l_stride = stride; ta.tk_stride = stride; ta.ntok = ntok_t;
+            ta.n_parts = 32; ta.compact_off = 32;
+            ta.flags = 1u | 2u; // V_head + greedy-skip
+            ta.apc_thr = apc_thr; ta.softcap = softcap;
+            ta.top_k[0] = 64; ta.top_k[1] = 100; ta.top_k[2] = 128; ta.top_k[3] = 40; ta.top_k[4] = 64;
+            for (uint b = 0; b < ntok_t; b++) ta.out_idx[b] = b;
+
+            void * dTa = nullptr; hipMalloc(&dTa, sizeof(ta));
+            hipMemcpy(dTa, &ta, sizeof(ta), hipMemcpyHostToDevice);
+            hipFunction_t ftmax, fthist, ftcol, ftfin;
+            hipGetFuncBySymbol(&ftmax, (const void *) k_topk_max_b);
+            hipGetFuncBySymbol(&fthist, (const void *) k_topk_hist_b);
+            hipGetFuncBySymbol(&ftcol, (const void *) k_topk_collect_b);
+            hipGetFuncBySymbol(&ftfin, (const void *) k_topk_finalize_b);
+            void * pt9[9] = { &dS, &dS, &dAt, &dS, &dS, &dTa, &dS, &dS, &dTkBuf };
+            void * pt10[10] = { &dS, &dS, &dAt, &dS, &dS, &dTa, &dToks, &dS, &dTkBuf, &dCnt2 };
+            hipModuleLaunchKernel(ftmax, ta.n_parts, ntok_t, 1, 256, 1, 1, 0, s, pt9, nullptr);
+            hipModuleLaunchKernel(fthist, ta.n_parts, ntok_t, 1, 256, 1, 1, 0, s, pt9, nullptr);
+            hipModuleLaunchKernel(ftcol, ta.n_parts, ntok_t, 1, 256, 1, 1, 0, s, pt9, nullptr);
+            hipModuleLaunchKernel(ftfin, ntok_t, 1, 1, 256, 1, 1, 0, s, pt10, nullptr);
+            if (hipDeviceSynchronize()) { printf("k_topk_*_b failed\n"); return 1; }
+
+            std::vector<float> got_t(At.size());
+            std::vector<uint> got_c2(64), got_sb(ntok_t * TOPK_BUF_STRIDE);
+            hipMemcpy(got_t.data(), dAt, At.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(got_c2.data(), dCnt2, 64 * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(got_sb.data(), dTkBuf, got_sb.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(t3.data(), dToks, 64 * 4, hipMemcpyDeviceToHost);
+
+            uint tk_err = 0;
+            // Confirm all 3 internal modes actually exercised!
+            if (got_sb[0 * TOPK_BUF_STRIDE + 258] != 0u) tk_err++;
+            if (got_sb[1 * TOPK_BUF_STRIDE + 258] != 1u) tk_err++;
+            if (got_sb[2 * TOPK_BUF_STRIDE + 258] != 2u) tk_err++;
+            if (got_sb[4 * TOPK_BUF_STRIDE + 258] != 2u) tk_err++;
+            for (uint b = 0; b < ntok_t; b++) {
+                const float * lg = At.data() + b * stride;
+                std::vector<std::pair<float, uint>> ref;
+                ref.reserve(nv);
+                for (uint i = 0; i < nv; i++) {
+                    if (!std::isnan(lg[i])) ref.push_back({lg[i], i});
+                }
+                std::sort(ref.begin(), ref.end(), [](auto & x, auto & y) {
+                    return x.first > y.first || (x.first == y.first && x.second < y.second);
+                });
+                const uint K = ta.top_k[b];
+                const uint K_fin = (uint) std::min<size_t>(K, ref.size());
+                const float * tk = got_t.data() + b * stride + amax_rel;
+                for (uint j = 0; j < K_fin; j++) {
+                    uint gid; memcpy(&gid, &tk[128 + j], 4);
+                    if (gid != ref[j].second || tk[j] != ref[j].first) tk_err++;
+                }
+                for (uint j = K_fin; j < K; j++) {
+                    uint gid; memcpy(&gid, &tk[128 + j], 4);
+                    if (gid != 0x7fffffffu || !std::isinf(tk[j]) || tk[j] > 0.f) tk_err++;
+                }
+                double top1_c = sc_d(ref[0].first);
+                uint exp_kh = 0;
+                uint kcap = std::min<uint>(K_fin, 64);
+                for (uint j = 0; j < kcap; j++) {
+                    if (top1_c - sc_d(ref[j].first) <= apc_thr + 1e-6) exp_kh = j + 1;
+                    else break;
+                }
+                if (got_c2[b] != exp_kh) tk_err++;
+                if (exp_kh == 64u) {
+                    uint r65_id; memcpy(&r65_id, &tk[258], 4);
+                    if (r65_id != ref[64].second || tk[257] != ref[64].first) tk_err++;
+                }
+            }
+            // Stream 0 (kh==1) wrote 555; streams 1..4 (kh>1) untouched (-1)
+            if (t3[0] != 555 || t3[32] != 555) tk_err++;
+            for (uint b = 1; b < ntok_t; b++) if (t3[b] != -1 || t3[32 + b] != -1) tk_err++;
+            check("k_topk_fast_b (modes 0/1/2+ties+NaN+r65)", (double) tk_err, 0.0);
+            hipFree(dTa); hipFree(dCnt2); hipFree(dTkBuf); hipFree(dAt);
+        }
+
+        // Verify batched conv-state backup (`k_loopcd_cs_b`) across 4 streams
+        {
+            const uint ncs_b = 6 * 6656 * 3;
+            const uint ns_b = 4;
+            std::vector<float> csb(ns_b * ncs_b + 128), bakb(ns_b * ncs_b + 128, 0.f);
+            for (auto & v : csb) v = U(rng);
+            float * dCsB = nullptr, * dBakB = nullptr;
+            hipMalloc(&dCsB, csb.size() * 4); hipMalloc(&dBakB, bakb.size() * 4);
+            hipMemcpy(dCsB, csb.data(), csb.size() * 4, hipMemcpyHostToDevice);
+            hipMemcpy(dBakB, bakb.data(), bakb.size() * 4, hipMemcpyHostToDevice);
+            hipFunction_t fcsb; hipGetFuncBySymbol(&fcsb, (const void *) k_loopcd_cs_b);
+            CsBakBArgs cb; memset(&cb, 0, sizeof(cb));
+            cb.n = ncs_b; cb.ntok = ns_b; cb.dir = 0;
+            for (uint b = 0; b < ns_b; b++) { cb.cs_off[b] = 32 + b * ncs_b; cb.bak_off[b] = (ns_b - 1 - b) * ncs_b; }
+            void * dCb = nullptr; hipMalloc(&dCb, sizeof(cb));
+            hipMemcpy(dCb, &cb, sizeof(cb), hipMemcpyHostToDevice);
+            void * pcsb[9] = { &dS, &dS, &dS, &dS, &dCsB, &dCb, &dS, &dS, &dBakB };
+            hipModuleLaunchKernel(fcsb, (ncs_b + 255) / 256, ns_b, 1, 256, 1, 1, 0, s, pcsb, nullptr);
+            if (hipDeviceSynchronize()) { printf("k_loopcd_cs_b save failed\n"); return 1; }
+            std::vector<float> zeros(csb.size(), -9.f);
+            hipMemcpy(dCsB, zeros.data(), csb.size() * 4, hipMemcpyHostToDevice);
+            cb.dir = 1;
+            hipMemcpy(dCb, &cb, sizeof(cb), hipMemcpyHostToDevice);
+            hipModuleLaunchKernel(fcsb, (ncs_b + 255) / 256, ns_b, 1, 256, 1, 1, 0, s, pcsb, nullptr);
+            if (hipDeviceSynchronize()) { printf("k_loopcd_cs_b restore failed\n"); return 1; }
+            std::vector<float> got_csb(csb.size());
+            hipMemcpy(got_csb.data(), dCsB, csb.size() * 4, hipMemcpyDeviceToHost);
+            double worst_b = 0;
+            for (uint b = 0; b < ns_b; b++) {
+                for (uint i = 0; i < ncs_b; i++) {
+                    worst_b = std::fmax(worst_b, fabs((double) got_csb[32 + b * ncs_b + i] - (double) csb[32 + b * ncs_b + i]));
+                }
+            }
+            check("k_loopcd_cs_b save+restore", worst_b, 0.0);
+            hipFree(dCb); hipFree(dBakB); hipFree(dCsB);
         }
 
         hipFree(dW); hipFree(dVa); hipFree(dVe); hipFree(dCnt); hipFree(dToks); hipFree(dA2);

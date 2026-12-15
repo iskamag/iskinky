@@ -635,194 +635,7 @@ extern "C" __global__ void k_moe_down(void * __b0, void * __b1, void * __b2, voi
 }
 
 // ------------------------------------------------------------------------------------------------
-// Loop-wise contrastive decoding (--loop-cd, decode path only).
-//
-// `z = (1 + a) * z_last - a * z_early` is applied in place on the final logits vector, so the argmax
-// kernel, the sampler and the host-side read all see the same contrasted distribution (the softcap is
-// monotone, so capping afterwards is equivalent to capping each side). One thread owns four entries;
-// n (the vocabulary) is not a multiple of four, so the last partial group falls back to scalars.
-struct LoopCdArgs { uint dst, early, n; float a; uint pad[3]; };
-
-extern "C" __global__ void k_loopcd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    float * A = (float *)__b2;
-    const LoopCdArgs & a = *(const LoopCdArgs *)__b5;
-    const uint i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
-    const float s = 1.0f + a.a;
-    if (i + 4 <= a.n) {
-        const v4f d = *(const v4f *)(A + a.dst + i) * s - *(const v4f *)(A + a.early + i) * a.a;
-        *(v4f *)(A + a.dst + i) = d;
-        return;
-    }
-    for (uint j = i; j < a.n; j++) A[a.dst + j] = A[a.dst + j] * s - A[a.early + j] * a.a;
-}
-
-// Fused --loop-cd lm_head: reads output.weight once for both the final post-tail vector (`seg.in_off`)
-// and the deferred contrast post-tail vector (`early_off`), and folds `y_last * (1 + alpha) - y_early * alpha`
-// in registers before writing `seg.out_off`. Bit-identical to running two k_mv dispatches + k_loopcd.
-struct LoopCdMvArgs { Seg seg; uint early_off, n_vocab, ntok, tstride; float alpha; uint pad[3]; };
-
-template <int NR>
-__device__ __forceinline__ void dot_q8_0_2(const uchar * const * wp, int nb,
-                                           const signed char * xq0, const float * xd0,
-                                           const signed char * xq1, const float * xd1,
-                                           uint lane, float * acc0, float * acc1) {
-    float s0[NR] = {}, s1[NR] = {};
-    #pragma unroll 2
-    for (int b = lane; b < nb; b += 32) {
-        const signed char * xb0 = xq0 + b * 32;
-        const signed char * xb1 = xq1 + b * 32;
-        const float d0 = xd0[b], d1 = xd1[b];
-        #pragma unroll
-        for (int rr = 0; rr < NR; rr++) {
-            const uchar * blk = wp[rr] + b * 34;
-            const float wd = (float)*(const h16 *)blk;
-            int i0 = 0, i1 = 0;
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const int w = *(const int *)(blk + 2 + 4 * i);
-                i0 = __builtin_amdgcn_sdot4(w, *(const int *)(xb0 + 4 * i), i0, false);
-                i1 = __builtin_amdgcn_sdot4(w, *(const int *)(xb1 + 4 * i), i1, false);
-            }
-            s0[rr] += wd * d0 * (float)i0;
-            s1[rr] += wd * d1 * (float)i1;
-        }
-    }
-    #pragma unroll
-    for (int rr = 0; rr < NR; rr++) { acc0[rr] += s0[rr]; acc1[rr] += s1[rr]; }
-}
-
-template <int NR>
-__device__ __forceinline__ void dot_q6k_2(const uchar * const * wp, int nb, const float * x0, const float * x1,
-                                          uint lane, float * acc0, float * acc1) {
-    const uint h = lane >> 4, j = lane & 15u, k = 2 * j;
-    for (int ib = 0; ib < nb; ib++) {
-        const float * xp0 = x0 + ib * 256 + h * 128 + k;
-        const float * xp1 = x1 + ib * 256 + h * 128 + k;
-        const v2f a0 = *(const v2f *)(xp0),      a1 = *(const v2f *)(xp0 + 32);
-        const v2f a2 = *(const v2f *)(xp0 + 64), a3 = *(const v2f *)(xp0 + 96);
-        const v2f b0 = *(const v2f *)(xp1),      b1 = *(const v2f *)(xp1 + 32);
-        const v2f b2 = *(const v2f *)(xp1 + 64), b3 = *(const v2f *)(xp1 + 96);
-        #pragma unroll
-        for (int r = 0; r < NR; r++) {
-            const uchar * b = wp[r] + ib * 210;
-            const uint qa = *(const ushort *)(b + 64 * h + k);
-            const uint qb = *(const ushort *)(b + 64 * h + 32 + k);
-            const uint qh = *(const ushort *)(b + 128 + 32 * h + k);
-            const uchar * sc = b + 192 + 8 * h;
-            const uint is = j >> 3;
-            const float s0 = (float)(signed char)sc[is], s1 = (float)(signed char)sc[is + 2];
-            const float s2 = (float)(signed char)sc[is + 4], s3 = (float)(signed char)sc[is + 6];
-            const float d = (float)*(const h16 *)(b + 208);
-            const uint i0 = (qa & 0xFFu), i1 = (qb & 0xFFu), i2 = (qh & 0xFFu);
-            const uint i3 = (qa >> 8) & 0xFFu, i4 = (qb >> 8) & 0xFFu, i5 = (qh >> 8) & 0xFFu;
-            const float v00 = (float)(int)((i0 & 0xFu) | ((i2 & 0x03u) << 4)) - 32.0f;
-            const float v01 = (float)(int)((i1 & 0xFu) | ((i2 & 0x0Cu) << 2)) - 32.0f;
-            const float v02 = (float)(int)((i0 >> 4)   | (i2 & 0x30u))       - 32.0f;
-            const float v03 = (float)(int)((i1 >> 4)   | ((i2 & 0xC0u) >> 2)) - 32.0f;
-            const float v10 = (float)(int)((i3 & 0xFu) | ((i5 & 0x03u) << 4)) - 32.0f;
-            const float v11 = (float)(int)((i4 & 0xFu) | ((i5 & 0x0Cu) << 2)) - 32.0f;
-            const float v12 = (float)(int)((i3 >> 4)   | (i5 & 0x30u))       - 32.0f;
-            const float v13 = (float)(int)((i4 >> 4)   | ((i5 & 0xC0u) >> 2)) - 32.0f;
-            acc0[r] += d * (s0 * (a0.x * v00 + a0.y * v10) + s1 * (a1.x * v01 + a1.y * v11)
-                          + s2 * (a2.x * v02 + a2.y * v12) + s3 * (a3.x * v03 + a3.y * v13));
-            acc1[r] += d * (s0 * (b0.x * v00 + b0.y * v10) + s1 * (b1.x * v01 + b1.y * v11)
-                          + s2 * (b2.x * v02 + b2.y * v12) + s3 * (b3.x * v03 + b3.y * v13));
-        }
-    }
-}
-
-extern "C" __global__ void k_mv_loopcd(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * W = (const uchar *)__b0;
-    float * A = (float *)__b2;
-    const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
-    const Seg & S = a.seg;
-    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
-    const uint row0 = tg * (DMV_NSG * nr) + sg * nr;
-    __shared__ signed char xq0[XQ_MAX], xq1[XQ_MAX];
-    __shared__ float xd0[XQ_MAX / 32], xd1[XQ_MAX / 32];
-    const bool blend_q8 = (S.wtype == 8 && a.pad[0] == 1u);
-    if (blend_q8) {
-        const float * x0 = A + S.in_off;
-        const float * x1 = A + a.early_off;
-        const float scale = 1.0f + a.alpha;
-        for (uint b = threadIdx.x; b < S.K / 32; b += blockDim.x) {
-            float bv[32];
-            float mx = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) {
-                const float v = scale * x0[b * 32 + i] - a.alpha * x1[b * 32 + i];
-                bv[i] = v;
-                mx = fmaxf(mx, fabsf(v));
-            }
-            const float inv = mx > 0.0f ? 127.0f / mx : 0.0f;
-            xd0[b] = mx > 0.0f ? mx / 127.0f : 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) {
-                xq0[b * 32 + i] = (signed char) min(max(__float2int_rn(bv[i] * inv), -127), 127);
-            }
-        }
-        __syncthreads();
-    } else if (S.wtype == 8) {
-        quant_x_i8(A + S.in_off, S.K, xq0, xd0, threadIdx.x, blockDim.x);
-        quant_x_i8(A + a.early_off, S.K, xq1, xd1, threadIdx.x, blockDim.x);
-        __syncthreads();
-    }
-    if (row0 >= S.nrows) return;
-    const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-    const uchar * wp[DMV_NR];
-    #pragma unroll
-    for (int rr = 0; rr < DMV_NR; rr++) {
-        const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
-        wp[rr] = W + wbase + (ulong)r2 * S.row_bytes;
-    }
-    float acc0[DMV_NR] = {}, acc1[DMV_NR] = {};
-    if (blend_q8) {
-        if (nr == DMV_NR) dot_q8_0_w<DMV_NR>(wp, S.K / 32, xq0, xd0, lane, acc0);
-        else if (nr == 4) dot_q8_0_w<4>(wp, S.K / 32, xq0, xd0, lane, acc0);
-        else dot_q8_0_w<2>(wp, S.K / 32, xq0, xd0, lane, acc0);
-        for (uint rr = 0; rr < nr; rr++) {
-            const float y0 = simd_sum(acc0[rr]);
-            if (lane == 0 && row0 + rr < S.nrows) A[S.out_off + row0 + rr] = y0;
-        }
-        return;
-    }
-    if (S.wtype == 8) {
-        if (nr == DMV_NR) dot_q8_0_2<DMV_NR>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
-        else if (nr == 4) dot_q8_0_2<4>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
-        else dot_q8_0_2<2>(wp, S.K / 32, xq0, xd0, xq1, xd1, lane, acc0, acc1);
-    } else {
-        const float * x0 = A + S.in_off, * x1 = A + a.early_off;
-        if (nr == DMV_NR) dot_q6k_2<DMV_NR>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
-        else if (nr == 4) dot_q6k_2<4>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
-        else dot_q6k_2<2>(wp, S.K / 256, x0, x1, lane, acc0, acc1);
-    }
-    const float scale = 1.0f + a.alpha;
-    for (uint rr = 0; rr < nr; rr++) {
-        const float y0 = simd_sum(acc0[rr]);
-        const float y1 = simd_sum(acc1[rr]);
-        if (lane == 0 && row0 + rr < S.nrows) {
-            const uint row = row0 + rr;
-            A[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
-        }
-    }
-}
-
-// ------------------------------------------------------------------------------------------------
-// Lazy Soft-APC V_head cardinality check (`k_vhead_check_b`):
-// Given top-K descending `(raw_logit, bitcast_u32_id)` produced by `k_topk_logits_b` for `ntok`
-// streams, counts `K_head = |{v : softcap(z_e[v]) >= softcap(z_e[0]) - apc_thr}|` (capped at 64),
-// writes `K_head` to both pinned host buffer `cnt[b]` (`__b8`) and `((uint*)tk)[256]` (for
-// `k_sample_topk_b` lazy skip), and when `write_tok_on_skip != 0 && K_head <= 1` writes the
-// exact greedy argmax `id[0]` directly to `toks[out_idx[b]]` (and `compact_off + b`).
-// Grid = (ntok, 1, 1), block = 64. Slots: __b2 = A, __b5 = args, __b6 = TOKS, __b8 = vhead_cnt_buf.
-struct VHeadCheckArgs {
-    uint n_vocab, ntok, top_k, topk_off;
-    uint tk_stride, compact_off, write_tok_on_skip, pad0;
-    float apc_thr, softcap;
-    uint pad1, pad2;
-    uint out_idx[64];
-};
+// Post-softcap LSE-Conserving Soft-APC LoopCD & 60-CU Parallel V_head / Top-K kernels:
 
 __device__ __forceinline__ float vhead_softcap(float x, float cap) {
     return (cap > 0.0f) ? (cap * tanhf(x / cap)) : x;
@@ -836,9 +649,13 @@ __device__ __forceinline__ float vhead_inv_softcap(float y, float cap) {
 
 __device__ __forceinline__ uint vhead_f32_to_ord(float x) {
     if (x != x) return 0u;
+    if (x == 0.0f) x = 0.0f;
     const uint u = __float_as_uint(x);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
+
+#define TOPK_BUF_STRIDE 1536u
+#define TOPK_GUESS_BIN  40u
 
 // ------------------------------------------------------------------------------------------------
 // 60-CU Parallel V_head Extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`):
@@ -1014,6 +831,7 @@ extern "C" __global__ void k_vhead_finalize_b(
     __shared__ float sv[128];
     __shared__ uint  si[128];
     __shared__ uint  rhist[256];
+    __shared__ uint  wcnt[4];
     __shared__ uint  rpref, rrem, rncand;
     uint sort_n = n;
     if (raw_n > 128u) {
@@ -1054,22 +872,33 @@ extern "C" __global__ void k_vhead_finalize_b(
         __syncthreads();
         for (uint i = tid; i < a.n_vocab; i += 128u) {
             const float v = lg[i];
-            if (vhead_f32_to_ord(v) > thresh32) {
+            if (v == v && vhead_f32_to_ord(v) > thresh32) {
                 const uint p = atomicAdd(&rncand, 1u);
                 if (p < 128u) { sv[p] = v; si[p] = i; }
             }
         }
         __syncthreads();
+        const uint sg = tid >> 5u, lane = tid & 31u;
         for (uint base = 0u; base < a.n_vocab; base += 128u) {
-            if (rncand >= 128u) break;
+            const uint cur_n = rncand;
+            if (cur_n >= 128u) break;
             const uint i = base + tid;
-            if (i < a.n_vocab) {
-                const float v = lg[i];
-                if (vhead_f32_to_ord(v) == thresh32) {
-                    const uint p = atomicAdd(&rncand, 1u);
-                    if (p < 128u) { sv[p] = v; si[p] = i; }
-                }
+            const float v = (i < a.n_vocab) ? lg[i] : NAN;
+            const bool match = (i < a.n_vocab) && (v == v) && (vhead_f32_to_ord(v) == thresh32);
+            const uint lm = (uint) __ballot(match);
+            const uint l_off = __popc(lm & ((1u << lane) - 1u));
+            if (lane == 0u) wcnt[sg] = __popc(lm);
+            __syncthreads();
+            uint w_base = cur_n;
+            #pragma unroll
+            for (uint w = 0u; w < 4u; w++) {
+                if (w < sg) w_base += wcnt[w];
             }
+            if (match) {
+                const uint p = w_base + l_off;
+                if (p < 128u) { sv[p] = v; si[p] = i; }
+            }
+            if (tid == 0u) rncand = cur_n + wcnt[0] + wcnt[1] + wcnt[2] + wcnt[3];
             __syncthreads();
         }
         sort_n = min(rncand, 128u);
@@ -1090,7 +919,8 @@ extern "C" __global__ void k_vhead_finalize_b(
                 const bool asc = ((tid & k) == 0u);
                 const float va = sv[tid], vb = sv[ixj];
                 const uint  ia = si[tid], ib = si[ixj];
-                const bool a_better = (va > vb) || (va == vb && ia < ib);
+                const bool a_ok = (va == va), b_ok = (vb == vb);
+                const bool a_better = (a_ok && !b_ok) || (a_ok && b_ok && ((va > vb) || (va == vb && ia < ib)));
                 if (asc ? !a_better : a_better) {
                     sv[tid] = vb; si[tid] = ib;
                     sv[ixj] = va; si[ixj] = ia;
@@ -1120,56 +950,371 @@ extern "C" __global__ void k_vhead_finalize_b(
     }
 }
 
-extern "C" __global__ void k_vhead_check_b(
+// ------------------------------------------------------------------------------------------------
+// 60-CU Adaptive Parallel Exact Top-K (`k_topk_max_b` + `k_topk_hist_b` + `k_topk_collect_b` +
+// `k_topk_finalize_b`): replaces single-WG 6-pass `k_topk_logits_b` across B = 1..64 and wide
+// speculative verify (T <= 160), with a 2-pass speculative-guess fast path (~95%+ of tokens skip
+// Pass 3 completely!) and deterministic 4-pass 32-bit radix fallback on flat/tied distributions.
+// Scratch buffer `__b8` (`vhead_topk_buf`): `1536` uints/stream:
+//   [0..256)     = ghist[256] (0.25-logit raw-delta bins)
+//   [256]        = guess_cnt (bi <= 40), [257] = exact_cnt (bi <= cut_bin), [258] = mode (0/1/2), [259] = top1_v
+//   [260..324)   = part_max_v[64], [324..388) = part_max_id[64]
+//   [512..768)   = guess_v[256],   [768..1024) = guess_id[256]
+//   [1024..1280) = exact_v[256],   [1280..1536) = exact_id[256]
+struct TopkFastArgs {
+    uint logits_off, n_vocab, topk_off, l_stride;
+    uint tk_stride, ntok, n_parts, compact_off;
+    uint flags, pad0;      // bit0=V_head count + rank-65, bit1=write greedy tok on K_head<=1
+    float apc_thr, softcap;
+    uint top_k[64];
+    uint out_idx[64];
+};
+
+__device__ __forceinline__ uint topk_delta_bin(float top1_v, float v) {
+    if (!(v == v)) return 255u;
+    if (v >= top1_v) return 0u;
+    if (v == -INFINITY || top1_v == INFINITY) return 255u;
+    const float d = (top1_v - v) * 4.0f;
+    if (!(d >= 0.0f)) return 255u;
+    return (d >= 255.0f) ? 255u : (uint) d;
+}
+
+// Grid = (n_parts, ntok, 1), block = 256. Slots: __b2 = A, __b5 = args, __b8 = vhead_topk_buf.
+extern "C" __global__ void k_topk_max_b(
     void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
     void * __b5, void * __b6, void * __b7, void * __b8)
 {
-    float * A = (float *) __b2;
-    const VHeadCheckArgs & a = *(const VHeadCheckArgs *) __b5;
-    int * toks = (int *) __b6;
-    uint * cnt_out = (uint *) __b8;
-    const uint b = blockIdx.x;
-    if (b >= a.ntok) return;
+    const float * A = (const float *) __b2;
+    const TopkFastArgs & a = *(const TopkFastArgs *) __b5;
+    uint * buf = (uint *) __b8;
+    const uint p = blockIdx.x, b = blockIdx.y;
+    if (b >= a.ntok || p >= a.n_parts) return;
     const uint tid = threadIdx.x;
-    const uint K_full = min(max(a.top_k, 1u), 128u);
-    const uint K_tk = min(K_full, 64u);
-    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    uint * sb = buf + (ulong) b * TOPK_BUF_STRIDE;
+    if (p == 0u) {
+        sb[tid] = 0u;
+        if (tid < 4u) sb[256u + tid] = 0u;
+    }
 
-    __shared__ float sh_c2[64];
-    __shared__ uint  sh_id[64];
-    if (tid < K_tk) {
-        sh_c2[tid] = vhead_softcap(tk[tid], a.softcap);
-        sh_id[tid] = __float_as_uint(tk[128u + tid]);
-    } else if (tid < 64u) {
-        sh_c2[tid] = -INFINITY;
-        sh_id[tid] = 0x7fffffffu;
+    const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+    const uint chunk = (a.n_vocab + a.n_parts - 1u) / a.n_parts;
+    const uint i0 = p * chunk;
+    const uint i1 = min(a.n_vocab, i0 + chunk);
+
+    float mv = -INFINITY;
+    uint  mi = 0x7fffffffu;
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const float v = lg[i];
+        if (v > mv || (v == mv && i < mi)) { mv = v; mi = i; }
+    }
+    #pragma unroll
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        const float ov = __shfl_xor(mv, off, 32);
+        const uint  oi = __shfl_xor(mi, off, 32);
+        if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+    }
+    __shared__ float smv[8];
+    __shared__ uint  smi[8];
+    if (lane == 0u) { smv[sg] = mv; smi[sg] = mi; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = smv[0]; uint bi = smi[0];
+        #pragma unroll
+        for (uint w = 1u; w < 8u; w++) {
+            if (smv[w] > bv || (smv[w] == bv && smi[w] < bi)) { bv = smv[w]; bi = smi[w]; }
+        }
+        sb[260u + p] = __float_as_uint(bv);
+        sb[324u + p] = bi;
+    }
+}
+
+// Grid = (n_parts, ntok, 1), block = 256. Slots: __b2 = A, __b5 = args, __b8 = vhead_topk_buf.
+extern "C" __global__ void k_topk_hist_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+    const float * A = (const float *) __b2;
+    const TopkFastArgs & a = *(const TopkFastArgs *) __b5;
+    uint * buf = (uint *) __b8;
+    const uint p = blockIdx.x, b = blockIdx.y;
+    if (b >= a.ntok || p >= a.n_parts) return;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    uint * sb = buf + (ulong) b * TOPK_BUF_STRIDE;
+
+    __shared__ float smv[2];
+    __shared__ uint  smi[2];
+    __shared__ float s_top1_v;
+    __shared__ uint  lhist[256];
+
+    lhist[tid] = 0u;
+    if (tid < 64u) {
+        float mv = (tid < a.n_parts) ? __uint_as_float(sb[260u + tid]) : -INFINITY;
+        uint  mi = (tid < a.n_parts) ? sb[324u + tid] : 0x7fffffffu;
+        #pragma unroll
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = __shfl_xor(mv, off, 32);
+            const uint  oi = __shfl_xor(mi, off, 32);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) { smv[sg] = mv; smi[sg] = mi; }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = smv[0]; uint bi = smi[0];
+        if (smv[1] > bv || (smv[1] == bv && smi[1] < bi)) { bv = smv[1]; bi = smi[1]; }
+        s_top1_v = bv;
+        if (p == 0u) sb[259u] = __float_as_uint(bv);
     }
     __syncthreads();
 
-    if (tid == 0u) {
-        const float top1_c = sh_c2[0];
-        uint kh = 0u;
-        for (uint j = 0u; j < K_tk; j++) {
-            if (sh_id[j] < a.n_vocab && (top1_c - sh_c2[j]) <= a.apc_thr) {
-                kh = j + 1u;
-            } else {
-                break;
+    const float top1_v = s_top1_v;
+    const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+    const uint chunk = (a.n_vocab + a.n_parts - 1u) / a.n_parts;
+    const uint i0 = p * chunk;
+    const uint i1 = min(a.n_vocab, i0 + chunk);
+
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const float v = lg[i];
+        const uint bi = topk_delta_bin(top1_v, v);
+        atomicAdd(&lhist[bi], 1u);
+        if (bi <= TOPK_GUESS_BIN) {
+            if (*(const volatile uint *) &sb[256u] < 256u) {
+                const uint slot = atomicAdd(&sb[256u], 1u);
+                if (slot < 256u) {
+                    ((float *) sb)[512u + slot] = v;
+                    sb[768u + slot] = i;
+                }
             }
         }
-        cnt_out[b] = kh;
-        ((uint *) tk)[256u] = kh;
-        if (kh == 64u && K_full > 64u) {
-            const uint id64 = __float_as_uint(tk[128u + 64u]);
-            tk[257u] = (id64 < a.n_vocab) ? tk[64u] : -INFINITY;
-            ((uint *) tk)[258u] = (id64 < a.n_vocab) ? id64 : 0x7fffffffu;
+    }
+    __syncthreads();
+    const uint lc = lhist[tid];
+    if (lc != 0u) atomicAdd(&sb[tid], lc);
+}
+
+// Grid = (n_parts, ntok, 1), block = 256. Slots: __b2 = A, __b5 = args, __b8 = vhead_topk_buf.
+extern "C" __global__ void k_topk_collect_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+    const float * A = (const float *) __b2;
+    const TopkFastArgs & a = *(const TopkFastArgs *) __b5;
+    uint * buf = (uint *) __b8;
+    const uint p = blockIdx.x, b = blockIdx.y;
+    if (b >= a.ntok || p >= a.n_parts) return;
+    const uint tid = threadIdx.x;
+    uint * sb = buf + (ulong) b * TOPK_BUF_STRIDE;
+
+    __shared__ uint sh_h[256];
+    __shared__ uint s_cut_bin;
+    __shared__ uint s_need_scan;
+    sh_h[tid] = sb[tid];
+    __syncthreads();
+
+    if (tid == 0u) {
+        const uint K_req = min(max(a.top_k[b], 1u), 128u);
+        const uint K_need = min(((a.flags & 1u) != 0u) ? max(K_req, 65u) : K_req, a.n_vocab);
+        uint guess_tot = 0u;
+        for (uint bi = 0u; bi <= TOPK_GUESS_BIN; bi++) guess_tot += sh_h[bi];
+        const uint gcnt = sb[256u];
+        if (guess_tot >= K_need && guess_tot <= 256u && gcnt == guess_tot) {
+            s_need_scan = 0u;
+            if (p == 0u) sb[258u] = 0u;
         } else {
-            tk[257u] = -INFINITY;
-            ((uint *) tk)[258u] = 0x7fffffffu;
+            uint acc = 0u, cb = 255u;
+            for (uint bi = 0u; bi < 256u; bi++) {
+                acc += sh_h[bi];
+                if (acc >= K_need) { cb = bi; break; }
+            }
+            if (acc <= 256u && cb < 255u) {
+                s_cut_bin = cb;
+                s_need_scan = 1u;
+                if (p == 0u) sb[258u] = 1u;
+            } else {
+                s_need_scan = 0u;
+                if (p == 0u) sb[258u] = 2u;
+            }
         }
-        if (a.write_tok_on_skip != 0u && kh <= 1u) {
-            const int pick = (sh_id[0] < a.n_vocab) ? (int) sh_id[0] : 0;
-            toks[a.out_idx[b]] = pick;
-            if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + b] = pick;
+    }
+    __syncthreads();
+    if (s_need_scan == 0u) return;
+
+    const float top1_v = __uint_as_float(sb[259u]);
+    const uint cut_bin = s_cut_bin;
+    const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+    const uint chunk = (a.n_vocab + a.n_parts - 1u) / a.n_parts;
+    const uint i0 = p * chunk;
+    const uint i1 = min(a.n_vocab, i0 + chunk);
+
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const float v = lg[i];
+        if (topk_delta_bin(top1_v, v) <= cut_bin) {
+            const uint slot = atomicAdd(&sb[257u], 1u);
+            if (slot < 256u) {
+                ((float *) sb)[1024u + slot] = v;
+                sb[1280u + slot] = i;
+            }
+        }
+    }
+}
+
+// Grid = (ntok, 1, 1), block = 256. Slots: __b2 = A, __b5 = args, __b6 = TOKS, __b8 = vhead_topk_buf, __b9 = vhead_cnt_buf.
+extern "C" __global__ void k_topk_finalize_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8, void * __b9)
+{
+    float * A = (float *) __b2;
+    const TopkFastArgs & a = *(const TopkFastArgs *) __b5;
+    int * toks = (int *) __b6;
+    uint * buf = (uint *) __b8;
+    uint * cnt_out = (uint *) __b9;
+    const uint b = blockIdx.x;
+    if (b >= a.ntok) return;
+    const uint tid = threadIdx.x;
+    const uint * sb = buf + (ulong) b * TOPK_BUF_STRIDE;
+    const uint K_req = min(max(a.top_k[b], 1u), 128u);
+    const uint K_need = min(((a.flags & 1u) != 0u) ? max(K_req, 65u) : K_req, a.n_vocab);
+    const uint mode = sb[258u];
+
+    __shared__ float cv[256];
+    __shared__ uint  ci[256];
+    __shared__ uint  rhist[256];
+    __shared__ uint  wcnt[8];
+    __shared__ uint  rpref, rrem, rncand;
+    __shared__ float sc2[64];
+
+    uint n = 0u;
+    if (mode == 0u) {
+        n = min(sb[256u], 256u);
+        if (tid < n) { cv[tid] = ((const float *) sb)[512u + tid]; ci[tid] = sb[768u + tid]; }
+        else { cv[tid] = -INFINITY; ci[tid] = 0x7fffffffu; }
+    } else if (mode == 1u) {
+        n = min(sb[257u], 256u);
+        if (tid < n) { cv[tid] = ((const float *) sb)[1024u + tid]; ci[tid] = sb[1280u + tid]; }
+        else { cv[tid] = -INFINITY; ci[tid] = 0x7fffffffu; }
+    } else {
+        // Exact 4-pass 32-bit radix top-K_need fallback (flat/tied/extreme distributions).
+        const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+        if (tid == 0u) { rpref = 0u; rrem = K_need; }
+        __syncthreads();
+        for (int pass = 0; pass < 4; pass++) {
+            const uint shift = (uint) (24 - pass * 8);
+            const uint pref = rpref;
+            rhist[tid] = 0u;
+            __syncthreads();
+            for (uint i = tid; i < a.n_vocab; i += 256u) {
+                const uint u = vhead_f32_to_ord(lg[i]);
+                if (pass == 0 || (u >> (shift + 8u)) == pref) {
+                    atomicAdd(&rhist[(u >> shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint acc = 0u, cb = 0u;
+                for (int bi = 255; bi >= 0; bi--) {
+                    const uint c = rhist[bi];
+                    if (acc + c >= rrem) { cb = (uint) bi; break; }
+                    acc += c;
+                }
+                rpref = (pref << 8u) | cb;
+                rrem -= acc;
+            }
+            __syncthreads();
+        }
+        const uint thresh32 = rpref;
+        if (tid == 0u) rncand = 0u;
+        __syncthreads();
+        for (uint i = tid; i < a.n_vocab; i += 256u) {
+            const float v = lg[i];
+            if (v == v && vhead_f32_to_ord(v) > thresh32) {
+                const uint pos = atomicAdd(&rncand, 1u);
+                if (pos < 256u) { cv[pos] = v; ci[pos] = i; }
+            }
+        }
+        __syncthreads();
+        const uint sg = tid >> 5u, lane = tid & 31u;
+        for (uint base = 0u; base < a.n_vocab; base += 256u) {
+            const uint cur_n = rncand;
+            if (cur_n >= 256u) break;
+            const uint i = base + tid;
+            const float v = (i < a.n_vocab) ? lg[i] : NAN;
+            const bool match = (i < a.n_vocab) && (v == v) && (vhead_f32_to_ord(v) == thresh32);
+            const uint lm = (uint) __ballot(match);
+            const uint l_off = __popc(lm & ((1u << lane) - 1u));
+            if (lane == 0u) wcnt[sg] = __popc(lm);
+            __syncthreads();
+            uint w_base = cur_n;
+            #pragma unroll
+            for (uint w = 0u; w < 8u; w++) {
+                if (w < sg) w_base += wcnt[w];
+            }
+            if (match) {
+                const uint pos = w_base + l_off;
+                if (pos < 256u) { cv[pos] = v; ci[pos] = i; }
+            }
+            if (tid == 0u) {
+                rncand = cur_n + wcnt[0] + wcnt[1] + wcnt[2] + wcnt[3] + wcnt[4] + wcnt[5] + wcnt[6] + wcnt[7];
+            }
+            __syncthreads();
+        }
+        n = min(rncand, 256u);
+        if (tid >= n) { cv[tid] = -INFINITY; ci[tid] = 0x7fffffffu; }
+    }
+    __syncthreads();
+
+    // 256-element bitonic sort descending by value, ascending by token ID on tie (NaN-safe).
+    for (uint k = 2u; k <= 256u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = ((tid & k) == 0u);
+                const float va = cv[tid], vb = cv[ixj];
+                const uint  ia = ci[tid], ib = ci[ixj];
+                const bool a_ok = (va == va), b_ok = (vb == vb);
+                const bool a_better = (a_ok && !b_ok) || (a_ok && b_ok && ((va > vb) || (va == vb && ia < ib)));
+                if (asc ? !a_better : a_better) {
+                    cv[tid] = vb; ci[tid] = ib;
+                    cv[ixj] = va; ci[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+    if (tid < K_req) {
+        tk[tid] = cv[tid];
+        tk[128u + tid] = __uint_as_float(ci[tid]);
+    }
+    if ((a.flags & 1u) != 0u) {
+        if (tid < 64u) {
+            sc2[tid] = (tid < K_req) ? vhead_softcap(cv[tid], a.softcap) : -INFINITY;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            const float top1_c = sc2[0];
+            uint kh = 0u;
+            const uint kcap = min(K_req, 64u);
+            for (uint j = 0u; j < kcap; j++) {
+                if (ci[j] < a.n_vocab && (top1_c - sc2[j]) <= a.apc_thr) kh = j + 1u;
+                else break;
+            }
+            cnt_out[b] = kh;
+            ((uint *) tk)[256u] = kh;
+            if (kh == 64u && n > 64u && ci[64] < a.n_vocab) {
+                tk[257u] = cv[64];
+                ((uint *) tk)[258u] = ci[64];
+            } else {
+                tk[257u] = -INFINITY;
+                ((uint *) tk)[258u] = 0x7fffffffu;
+            }
+            if ((a.flags & 2u) != 0u && kh <= 1u) {
+                const int pick = (ci[0] < a.n_vocab) ? (int) ci[0] : 0;
+                toks[a.out_idx[b]] = pick;
+                if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + b] = pick;
+            }
         }
     }
 }
@@ -1388,6 +1533,51 @@ extern "C" __global__ void k_loopcd_cs(void * __b0, void * __b1, void * __b2, vo
     const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= a.n) return;
     if (a.dir) CS[a.off + gid] = BAK[gid]; else BAK[gid] = CS[a.off + gid];
+}
+
+// Batched tail conv-state save/restore for up to 64 streams in ONE dispatch (replaces up to 128 serial barriers).
+// Grid = ((n + 255) / 256, ntok, 1), block = 256. Slots: __b4 = CS, __b5 = CsBakBArgs, __b8 = BAK.
+struct CsBakBArgs {
+    uint n, dir, ntok, pad;
+    uint cs_off[64];
+    uint bak_off[64];
+};
+
+extern "C" __global__ void k_loopcd_cs_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5,
+                                         void * __b6, void * __b7, void * __b8) {
+    float * CS = (float *)__b4;
+    float * BAK = (float *)__b8;
+    const CsBakBArgs & a = *(const CsBakBArgs *)__b5;
+    const uint b = blockIdx.y;
+    const uint gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= a.ntok || gid >= a.n) return;
+    if (a.dir) CS[(ulong)a.cs_off[b] + gid] = BAK[(ulong)a.bak_off[b] + gid];
+    else       BAK[(ulong)a.bak_off[b] + gid] = CS[(ulong)a.cs_off[b] + gid];
+}
+
+// Batched single-token embedding for up to 64 independent decode streams in ONE dispatch (bit-identical to k_embed).
+// Grid = (ntok, 1, 1), block = 256. Slots: __b0 = W/whost, __b1 = PB, __b2 = A, __b5 = EmbedBArgs, __b6 = TOKS.
+struct EmbedBArgs {
+    EmbedArgs base;
+    uint ntok, pad[3];
+    uint out_off[64];
+    uint tok_idx[64];
+};
+
+extern "C" __global__ void k_embed_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6) {
+    const uchar * W = (const uchar *)__b0;
+    const uchar * PB = (const uchar *)__b1;
+    float * A = (float *)__b2;
+    const EmbedBArgs & b = *(const EmbedBArgs *)__b5;
+    const int * toks = (const int *)__b6;
+    const uint idx = blockIdx.x;
+    if (idx >= b.ntok) return;
+    EmbedArgs a = b.base;
+    a.out0 = b.out_off[idx];
+    a.out1 = b.out_off[idx];
+    a.tok_index = b.tok_idx[idx];
+    const ushort tid = (ushort)threadIdx.x;
+    k_embed_impl(W, PB, A, a, toks, 0u, tid, (ushort)(tid >> 5), (ushort)(tid & 31));
 }
 
 // --loop-cd on the prefill path: the snapshot of its last token lives in the prefill arena as the last row
@@ -1695,109 +1885,6 @@ extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * 
     }
 }
 
-// Batched fused --loop-cd lm_head: reads output.weight once across all `ntok` streams' (last, early)
-// hidden-state pairs and folds `y_last * (1 + alpha) - y_early * alpha` per stream into `logits`.
-#define LM_XQ_MAX 3072
-
-template <int NR>
-__device__ __forceinline__ void dot_q8_0_cd_b(const uchar * const * wp, int nb,
-                                              const signed char xq[][LM_XQ_MAX], const float xd[][LM_XQ_MAX / 32],
-                                              uint lane, uint nt, float acc0[MVB_NT][DMV_NR], float acc1[MVB_NT][DMV_NR]) {
-    float s0[MVB_NT][NR], s1[MVB_NT][NR];
-    #pragma unroll
-    for (int t = 0; t < MVB_NT; t++) for (int r = 0; r < NR; r++) { s0[t][r] = 0; s1[t][r] = 0; }
-    #pragma unroll 2
-    for (int b = lane; b < nb; b += 32) {
-        #pragma unroll
-        for (int rr = 0; rr < NR; rr++) {
-            const uchar * blk = wp[rr] + b * 34;
-            const float wd = (float)*(const h16 *)blk;
-            int w[8];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) w[i] = *(const int *)(blk + 2 + 4 * i);
-            #pragma unroll
-            for (int t = 0; t < MVB_NT; t++) {
-                if (t >= nt) break;
-                const signed char * xb0 = xq[2 * t + 0] + b * 32;
-                const signed char * xb1 = xq[2 * t + 1] + b * 32;
-                int i0 = 0, i1 = 0;
-                #pragma unroll
-                for (int i = 0; i < 8; i++) {
-                    i0 = __builtin_amdgcn_sdot4(w[i], *(const int *)(xb0 + 4 * i), i0, false);
-                    i1 = __builtin_amdgcn_sdot4(w[i], *(const int *)(xb1 + 4 * i), i1, false);
-                }
-                s0[t][rr] += wd * xd[2 * t + 0][b] * (float)i0;
-                s1[t][rr] += wd * xd[2 * t + 1][b] * (float)i1;
-            }
-        }
-    }
-    #pragma unroll
-    for (int t = 0; t < MVB_NT; t++) for (int rr = 0; rr < NR; rr++) { acc0[t][rr] += s0[t][rr]; acc1[t][rr] += s1[t][rr]; }
-}
-
-extern "C" __global__ void k_mv_loopcd_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    const uchar * W = (const uchar *)__b0;
-    float * A = (float *)__b2;
-    const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
-    const Seg & S = a.seg;
-    const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const uint nt = a.ntok;
-    const uint nr = S.pad0 ? S.pad0 : DMV_NR;
-    const uint row0 = tg * (DMV_NSG * nr) + sg * nr;
-    __shared__ signed char xq[2 * MVB_NT][LM_XQ_MAX];
-    __shared__ float xd[2 * MVB_NT][LM_XQ_MAX / 32];
-    if (S.wtype == 8) {
-        for (uint t = 0; t < nt; t++) {
-            quant_x_i8(A + t * a.tstride + S.in_off, S.K, xq[2 * t + 0], xd[2 * t + 0], threadIdx.x, blockDim.x);
-            quant_x_i8(A + t * a.tstride + a.early_off, S.K, xq[2 * t + 1], xd[2 * t + 1], threadIdx.x, blockDim.x);
-        }
-        __syncthreads();
-    }
-    if (row0 >= S.nrows) return;
-    const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-    const uchar * wp[DMV_NR];
-    #pragma unroll
-    for (int rr = 0; rr < DMV_NR; rr++) {
-        const uint r2 = (rr < nr) && (row0 + rr < S.nrows) ? row0 + rr : S.nrows - 1;
-        wp[rr] = W + wbase + (ulong)r2 * S.row_bytes;
-    }
-    float acc0[MVB_NT][DMV_NR] = {}, acc1[MVB_NT][DMV_NR] = {};
-    if (S.wtype == 8) {
-        if (nr == DMV_NR) dot_q8_0_cd_b<DMV_NR>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
-        else if (nr == 4) dot_q8_0_cd_b<4>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
-        else dot_q8_0_cd_b<2>(wp, S.K / 32, xq, xd, lane, nt, acc0, acc1);
-    } else {
-        const float * xs0[MVB_NT], * xs1[MVB_NT];
-        #pragma unroll
-        for (int t = 0; t < MVB_NT; t++) if (t < nt) {
-            xs0[t] = A + t * a.tstride + S.in_off;
-            xs1[t] = A + t * a.tstride + a.early_off;
-        }
-        if (nr == DMV_NR) {
-            dot_q6k_bt<DMV_NR, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
-            dot_q6k_bt<DMV_NR, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
-        } else if (nr == 4) {
-            dot_q6k_bt<4, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
-            dot_q6k_bt<4, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
-        } else {
-            dot_q6k_bt<2, MVB_NT, DMV_NR>(wp, S.K / 256, xs0, lane, nt, acc0);
-            dot_q6k_bt<2, MVB_NT, DMV_NR>(wp, S.K / 256, xs1, lane, nt, acc1);
-        }
-    }
-    const float scale = 1.0f + a.alpha;
-    for (uint t = 0; t < nt; t++) {
-        float * At = A + t * a.tstride;
-        for (uint rr = 0; rr < nr; rr++) {
-            const float y0 = simd_sum(acc0[t][rr]);
-            const float y1 = simd_sum(acc1[t][rr]);
-            if (lane == 0 && row0 + rr < S.nrows) {
-                const uint row = row0 + rr;
-                At[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
-            }
-        }
-    }
-}
-
 // ------------------------------------------------------------------------------------------------
 // Zero-LDS batched Q8_0 fast path: pre-quantize each unique input slice once into `BatchDec.buf`,
 // then stream Q8_0 rows at NR=1 row/wave (4 rows/WG, 0 LDS, ~28 VGPRs) for full CU occupancy.
@@ -1820,11 +1907,7 @@ extern "C" __global__ void k_mv_quant_b(void * __b0, void * __b1, void * __b2, v
     const uint nb = a.K[s] >> 5;
     if (b >= nb) return;
     const ulong idx = (ulong)t * a.tstride + (b << 5) + lane;
-    float v = A[idx + a.in_off[s]];
-    if (a.pad0 == 1u && s == 0u) {
-        const float alpha = __uint_as_float(a.pad1);
-        v = (1.0f + alpha) * v - alpha * A[idx + a.in_off[1]];
-    }
+    const float v = A[idx + a.in_off[s]];
     const float mx = simd_max(fabsf(v));
     const float inv = mx > 0.0f ? (127.0f / mx) : 0.0f;
     const uint xq_ts = a.pad2 ? a.pad2 : MVB_MAX_NT;
@@ -1923,82 +2006,6 @@ extern "C" __global__ void __launch_bounds__(128) k_mv_q8_b16(void * __b0, void 
 
 extern "C" __global__ void __launch_bounds__(128) k_mv_q8_b32(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
     k_mv_q8_b_impl<32>(__b0, __b1, __b2, __b4, __b5);
-}
-
-template <int NT>
-__device__ __forceinline__ void k_mv_loopcd_q8_b_impl(void * __b0, void * __b2, void * __b5) {
-    const uchar * W = (const uchar *)__b0;
-    float * A = (float *)__b2;
-    const LoopCdMvArgs & a = *(const LoopCdMvArgs *)__b5;
-    const Seg & S = a.seg;
-    const uint row = blockIdx.x * 4u + (threadIdx.x >> 5);
-    const uint lane = threadIdx.x & 31;
-    const uint nt = a.ntok;
-    if (row >= S.nrows) return;
-
-    const uchar * wp = W + (ulong(S.w_hi) << 32 | S.w_lo) + (ulong)row * S.row_bytes;
-    const uint nb = S.K >> 5;
-    const signed char * xq0_s = (const signed char *)(A + a.pad[0]);
-    const signed char * xq1_s = xq0_s + (ulong)MVB_MAX_NT * XQ_MAX;
-    const float * xd0_s = A + a.pad[1];
-    const float * xd1_s = xd0_s + (ulong)MVB_MAX_NT * (XQ_MAX / 32);
-
-    float acc0[NT] = {}, acc1[NT] = {};
-    #pragma unroll 2
-    for (uint b = lane; b < nb; b += 32) {
-        const uchar * blk = wp + b * 34;
-        const float wd = (float)*(const h16 *)blk;
-        const int w0 = *(const int *)(blk + 2);
-        const int w1 = *(const int *)(blk + 6);
-        const int w2 = *(const int *)(blk + 10);
-        const int w3 = *(const int *)(blk + 14);
-        const int w4 = *(const int *)(blk + 18);
-        const int w5 = *(const int *)(blk + 22);
-        const int w6 = *(const int *)(blk + 26);
-        const int w7 = *(const int *)(blk + 30);
-        #pragma unroll
-        for (uint t = 0; t < NT; t++) {
-            if (t >= nt) break;
-            const signed char * xb0 = xq0_s + (ulong)t * XQ_MAX + (b << 5);
-            const signed char * xb1 = xq1_s + (ulong)t * XQ_MAX + (b << 5);
-            int i0 = 0, i1 = 0;
-            i0 = __builtin_amdgcn_sdot4(w0, *(const int *)(xb0 +  0), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w0, *(const int *)(xb1 +  0), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w1, *(const int *)(xb0 +  4), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w1, *(const int *)(xb1 +  4), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w2, *(const int *)(xb0 +  8), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w2, *(const int *)(xb1 +  8), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w3, *(const int *)(xb0 + 12), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w3, *(const int *)(xb1 + 12), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w4, *(const int *)(xb0 + 16), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w4, *(const int *)(xb1 + 16), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w5, *(const int *)(xb0 + 20), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w5, *(const int *)(xb1 + 20), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w6, *(const int *)(xb0 + 24), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w6, *(const int *)(xb1 + 24), i1, false);
-            i0 = __builtin_amdgcn_sdot4(w7, *(const int *)(xb0 + 28), i0, false);
-            i1 = __builtin_amdgcn_sdot4(w7, *(const int *)(xb1 + 28), i1, false);
-            acc0[t] += wd * xd0_s[t * (XQ_MAX / 32) + b] * (float)i0;
-            acc1[t] += wd * xd1_s[t * (XQ_MAX / 32) + b] * (float)i1;
-        }
-    }
-    const float scale = 1.0f + a.alpha;
-    for (uint t = 0; t < nt; t++) {
-        const float y0 = simd_sum(acc0[t]);
-        const float y1 = simd_sum(acc1[t]);
-        if (lane == 0) {
-            float * At = A + (ulong)t * a.tstride;
-            At[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
-        }
-    }
-}
-
-extern "C" __global__ void k_mv_loopcd_q8_b(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    k_mv_loopcd_q8_b_impl<4>(__b0, __b2, __b5);
-}
-
-extern "C" __global__ void k_mv_loopcd_q8_b8(void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5) {
-    k_mv_loopcd_q8_b_impl<8>(__b0, __b2, __b5);
 }
 
 // Batched F16 segmented matvec (router + loop controller down): NR rows/WG x 4 waves split-K
