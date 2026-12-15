@@ -960,7 +960,6 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     const bool is_sparse = (n_sel_i != 0u);
     const uint * sel_sp = is_sparse ? (sel_all + (ulong) sp_i * va.sel_stride + (sel_per_g ? (ulong) g * n_sel_i : 0ull)) : nullptr;
     const ulong stein_base = ((ulong) va.stein_lo) | (((ulong) va.stein_hi) << 32);
-    const SteinTok * stein_tok = (sel_per_g && stein_base != 0ull) ? (((const SteinTok *) stein_base) + (ulong) sp_i * NKV + g) : nullptr;
     const uint j0 = sp * kps_i;
     const uint j1 = min(nkeys_i, j0 + kps_i);
     if (j0 >= j1) return;
@@ -983,6 +982,9 @@ __device__ __forceinline__ void k_attn_verify_gqa_multi_impl(
     const uint ntok_i = va.ntok[sp_i];
     const bool active = (qb < ntok_i);
     const uint sb = va.slice0[sp_i] + (active ? qb : 0u);
+    // Each verify token `sb` owns its own ProtoMem SteinTok evaluated with `(q_sb, tau_sb, sink_sb)`.
+    const SteinTok * stein_tok = (active && sel_per_g && stein_base != 0ull)
+        ? (((const SteinTok *) stein_base) + (ulong) sb * NKV + g) : nullptr;
     float * At = A + (ulong) sb * va.tstride;
     const uint qpos = va.pos0[sp_i] + (active ? qb : 0u);
     const uint q_first = va.first_pos[sb];

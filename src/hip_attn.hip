@@ -468,8 +468,10 @@ __device__ __forceinline__ void at_proto_fold(AttnStageT<QT> & S, const ProtoFol
                 #pragma unroll
                 for (int h = 0; h < 3; h++) {
                     const float corr = (is_live && pf.mgf_c > 0.0f) ? pf.mgf_c * log1pf(fmaxf(qvk[h], 0.0f) * inv_c2) : 0.0f;
-                    const float sc = dq[h] + corr;
-                    lg[h][j] = fminf(sc, tc[h]) + lw[j] - S.sk[r0 + h];
+                    // Only clamp live stream prototypes against T_cut (the weakest selected live page);
+                    // mounted .ipm cartridges have no verbatim pages in the live top-K set (matches k_proto_eval_b).
+                    const float sc = is_live ? fminf(dq[h] + corr, tc[h]) : dq[h];
+                    lg[h][j] = sc + lw[j] - S.sk[r0 + h];
                 }
             }
         }

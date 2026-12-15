@@ -510,3 +510,174 @@ fn batched_decode_subq2_matches_serial_with_holes() {
         eng.subq_dispatches(), eng.subq_builds(),
     );
 }
+
+#[test]
+#[ignore]
+fn sparse_ballot_cd_and_ipm_long_parity() {
+    let fmt = Some(inkling::kivi::KvFmt::Kivi72);
+    let eng = Engine::load_with_opts(
+        &model(),
+        LoadOpts {
+            max_ctx: 2048,
+            streams: 2,
+            full_fmt: fmt,
+            swa_fmt: fmt,
+            sparse: SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
+            ..Default::default()
+        },
+    );
+    let tk = Tokenizer::load(&eng.g);
+    // Build 1344-token prompts (42 pages -> nc = 37 candidate pages, Samuelson ceiling sqrt(36) = 6.0 >> z_min = 3.5)
+    // with a planted needle inside pages 10..12 and a matching query suffix at the end so Cross-Layer
+    // Ballots genuinely fire (`sparse_ballot_live_hits > 0`) and mounted `.ipm` atoms spike above live `T_cut`!
+    let make_needle_prompt = |needle_text: &str, filler_salt: usize| -> Vec<u32> {
+        let needle = tk.encode(needle_text, false);
+        let mut out = Vec::with_capacity(1344);
+        let filler_src = tk.encode(
+            "In a distributed storage engine, background compaction reconciles WAL segments and refreshes page metadata across shards while balancing IO queues. ",
+            false,
+        );
+        let mut idx = filler_salt * 17;
+        while out.len() < 1344 {
+            if out.len() >= 320 && out.len() < 400 {
+                for &t in &needle {
+                    if out.len() < 400 { out.push(t); }
+                }
+                continue;
+            }
+            out.push(filler_src[idx % filler_src.len()]);
+            idx += 1;
+        }
+        // End with a query referencing the exact needle so induction heads spike on pages 10..12.
+        let query = tk.encode(needle_text, false);
+        let qlen = query.len().min(32);
+        let start = out.len() - qlen;
+        out[start..].copy_from_slice(&query[..qlen]);
+        out
+    };
+    let needle0 = "SECRET_ALPHA_PASSKEY_947218 = \"cobalt-falcon-7731\"; // verify token ";
+    let needle1 = "SECRET_BETA_PASSKEY_518043 = \"amber-osprey-2294\"; // verify token ";
+    let prompts = [make_needle_prompt(needle0, 1), make_needle_prompt(needle1, 5)];
+    let softcap = eng.softcap;
+    let kl_of = |a: &[f32], b: &[f32]| -> (f64, usize, usize) {
+        let cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
+        let ma = a.iter().map(|&x| cap(x)).fold(f32::NEG_INFINITY, f32::max);
+        let mb = b.iter().map(|&x| cap(x)).fold(f32::NEG_INFINITY, f32::max);
+        let mut sa = 0.0f64;
+        let mut sb = 0.0f64;
+        let (mut aa, mut ab) = (0usize, 0usize);
+        let (mut ba, mut bb) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            let cx = cap(x);
+            let cy = cap(y);
+            if cx > ba { ba = cx; aa = i; }
+            if cy > bb { bb = cy; ab = i; }
+            sa += ((cx - ma) as f64).exp();
+            sb += ((cy - mb) as f64).exp();
+        }
+        let lsa = ma as f64 + sa.ln();
+        let lsb = mb as f64 + sb.ln();
+        let mut kld = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let lp = cap(x) as f64 - lsa;
+            let lq = cap(y) as f64 - lsb;
+            let p = lp.exp();
+            if p > 1e-30 { kld += p * (lp - lq); }
+        }
+        (kld, aa, ab)
+    };
+
+    // 1. Bug 1b regression: `loop_cd = 1e-30` runs contrast tail L18..L23 BEFORE Passes 1-2.
+    //    Assert Cross-Layer Ballots ACTUALLY FIRED (`hits > 0`), and with `in_cd_tail` suppression
+    //    `1e-30` must remain bit-identical to `loop_cd = 0.0`!
+    let ballot_hits_0;
+    {
+        let _strict = crate::StrictParity::on();
+        eng.loop_cd.set(0.0);
+        let ref0 = run(&eng, &tk, &[prompts[0].clone()], 6, false, false);
+        ballot_hits_0 = eng.sparse_ballot_live_hits(0);
+        assert!(ballot_hits_0 > 0,
+            "Bug 1 test integrity failure: 0 Cross-Layer Ballots fired on 42-page needle prompt (nc=37)");
+        eng.loop_cd.set(1e-30);
+        let cd_eps = run(&eng, &tk, &[prompts[0].clone()], 6, false, false);
+        compare("Bug 1b: sparse loop_cd=1e-30 == loop_cd=0.0 (no contrast L23 ballot pollution)", &ref0[0], &cd_eps[0]);
+    }
+
+    // 2. Bug 1a regression: `dual_tail` batched decode (`B=2`, `loop_cd=0.35`, non-strict) must stay
+    //    within the same non-strict Q8_0 batched-vs-serial KLD floor as `loop_cd=0.0` (before Bug 1a
+    //    fix, `L23` in `dual_tail` received 0 ballots from L05..L17).
+    let measure_pair = |cd: f32| -> (f64, usize, usize) {
+        eng.loop_cd.set(cd);
+        let ser = run(&eng, &tk, &prompts, 6, false, false);
+        let bat = run(&eng, &tk, &prompts, 6, false, true);
+        let bh = eng.sparse_ballot_live_hits(0) + eng.sparse_ballot_live_hits(1);
+        let mut wkl = 0.0f64;
+        let mut ok = 0usize;
+        for s in 0..2 {
+            for st_i in 0..6 {
+                let a: Vec<f32> = ser[s][st_i].iter().map(|&u| f32::from_bits(u)).collect();
+                let b: Vec<f32> = bat[s][st_i].iter().map(|&u| f32::from_bits(u)).collect();
+                let (kl, aa, ab) = kl_of(&a, &b);
+                wkl = wkl.max(kl);
+                if aa == ab { ok += 1; }
+            }
+        }
+        (wkl, ok, bh)
+    };
+    let (kl_cd0, am_cd0, bh_cd0) = measure_pair(0.0);
+    let (worst_kl, am_ok, bh_cd35) = measure_pair(inkling::engine::DEFAULT_LOOP_CD);
+    eprintln!("[Bug 1a] non-strict B=2 vs serial (ballot_hits={bh_cd0}/{bh_cd35}): cd=0.0 worst_kl={kl_cd0:.3e} ({am_cd0}/12) | cd=0.35 dual_tail worst_kl={worst_kl:.3e} ({am_ok}/12)");
+    assert!(bh_cd35 > 0, "Bug 1a test integrity failure: 0 Cross-Layer Ballots fired in dual_tail B=2");
+    assert!(worst_kl < (kl_cd0 * 3.0).max(2e-2) && am_ok == 12,
+        "Bug 1a: dual_tail B=2 cd=0.35 drifted beyond Q8_0 batch floor (cd0={kl_cd0:.3e}, cd035={worst_kl:.3e}, argmax={am_ok}/12)");
+
+    // 3. Bug 4 regression: mounted `.ipm` on a LONG prompt (`live_tile == true`, 14 pages -> nc=9 > top_k=8):
+    //    end `long_q` (448 tokens) with a query matching the exported `.ipm` needle (`needle0`) so mounted `.ipm`
+    //    scores spike above live `T_cut`. Using `nc=9` (< ballot Samuelson floor) + 1-token prefill chunk on `n-1`
+    //    ensures prefill (`at_proto_fold`) and decode (`k_proto_eval_b`) select the exact same 8 pages for `q[n-1]`.
+    //    Compare against the unmounted prefill-vs-decode FP16-GEMM baseline floor AND assert `.ipm` actively shifts logits.
+    eng.loop_cd.set(0.0);
+    eng.reset();
+    let mut s0 = Session::with_stream(&eng, &tk, 0);
+    let _ = s0.prefill(&prompts[0]);
+    let exported = eng.export_proto_module(0).expect("export_proto_module(0) returned None");
+
+    let mut long_q = prompts[1][..448].to_vec(); // 14 pages -> nc=9, top_k=8 -> pf.pages=1, live_tile == true!
+    let q_match = tk.encode(needle0, false);
+    let qlen = q_match.len().min(32);
+    let qstart = long_q.len() - qlen;
+    long_q[qstart..].copy_from_slice(&q_match[..qlen]);
+    let n = long_q.len();
+
+    let run_pf_vs_dec = || -> (Vec<f32>, Vec<f32>) {
+        eng.reset_stream(0);
+        let mut spf = Session::with_stream(&eng, &tk, 0);
+        spf.prefill_kv_only(&long_q[..n - 1]);
+        let _ = spf.prefill(&long_q[n - 1..]); // 1-token prefill chunk -> `at_proto_fold` with `q_len=1`, `live_tile=true`!
+        let pf = eng.logits().to_vec();
+
+        eng.reset_stream(0);
+        let mut sdec = Session::with_stream(&eng, &tk, 0);
+        sdec.prefill_kv_only(&long_q[..n - 1]);
+        eng.set_tokens_on(0, n - 1, &[long_q[n - 1]]);
+        eng.step_on(0, n - 1, true, false).waitUntilCompleted();
+        let dec = eng.logits().to_vec();
+        (pf, dec)
+    };
+
+    let (pf_unm, dec_unm) = run_pf_vs_dec();
+    let (unm_kl, _, _) = kl_of(&dec_unm, &pf_unm);
+
+    eng.mount_proto_module(&exported);
+    let (pf_lg, dec_lg) = run_pf_vs_dec();
+    eng.unmount_proto_modules();
+
+    let (ipm_kl, ipm_ap, ipm_ad) = kl_of(&dec_lg, &pf_lg);
+    let (ipm_shift, _, _) = kl_of(&dec_unm, &dec_lg);
+    eprintln!("[Bug 4] long .ipm (live_tile=true, nc=9): unmounted pf-vs-dec kl={unm_kl:.3e} | mounted kl={ipm_kl:.3e} (am {ipm_ap}=={ipm_ad}) | .ipm effect shift={ipm_shift:.3e}");
+    assert!(ipm_kl < (unm_kl * 2.5).max(1.5e-2) && ipm_ap == ipm_ad,
+        "Bug 4: long-prompt mounted .ipm prefill vs decode asymmetry (unm={unm_kl:.4e}, mounted={ipm_kl:.4e}, argmax {ipm_ap} vs {ipm_ad})");
+    println!(
+        "[batch_page_set] Bug 1+4 regression OK: ballot_hits={ballot_hits_0}/{bh_cd35}, 1e-30 bit-exact, dual_tail B=2 cd=0.35 worst_kl={worst_kl:.2e} ({am_ok}/12), long .ipm kl={ipm_kl:.2e}"
+    );
+}

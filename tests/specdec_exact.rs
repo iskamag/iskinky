@@ -872,3 +872,201 @@ fn wide_dspark_dualsam_ab() {
         assert!(last_st.spec.verify_rounds > 0 && last_st.spec.draft_accepted > 0, "B={b}: expected active wide specdec");
     }
 }
+
+/// Regression for Bug 3: narrow speculative verify (`total_ntok <= 8`) with sparse `ProtoMem` active
+/// (`total_pages > sink + recent + top_k`). Every verify token `qb = 0..ntok-1` must fold its OWN
+/// `(q_qb, tau_qb, sink_qb)` `SteinTok` in both Path A (`k_attn_verify_gqa_multi`) and Path B (`strict_parity`).
+#[test]
+#[ignore]
+fn narrow_verify_sparse_steintok_parity() {
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    KV_DISK.store(false, std::sync::atomic::Ordering::Relaxed);
+    unsafe { std::env::set_var("INK_PAGED_KV", "1"); }
+
+    let check_engine = |proto_only: bool, tag: &str| {
+        if proto_only { unsafe { std::env::set_var("INK_PROTO_ONLY", "1"); } }
+        else { unsafe { std::env::remove_var("INK_PROTO_ONLY"); } }
+
+        let eng = Engine::load_with_opts(
+            &model(),
+            LoadOpts {
+                max_ctx: 1024,
+                streams: 2,
+                full_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+                swa_fmt: Some(inkling::kivi::KvFmt::Kivi72),
+                sparse: inkling::sparse::SparseCfg { top_k: 8, prefetch_k: 0, sink_pages: 1, recent_pages: 4 },
+                ..Default::default()
+            },
+        );
+        unsafe { std::env::remove_var("INK_PROTO_ONLY"); }
+        let tk = Tokenizer::load(&eng.g);
+        // Truncate to page-aligned 640 tokens so all 4 verify positions (640..643) stay within page 20
+        // and share the exact same `[sink | recent]` window and `ProtoMem` summary state as sequential `step_on`.
+        let mut prompt = build_real_code_prompts(&tk, 1, 640).pop().unwrap();
+        prompt.truncate(640);
+        let n_ver = 4usize;
+
+        // 1) Ground-truth sequential `step_on` (strict fp32) + Path B (`StrictParity::on()`)
+        //    single-span (`rel_s0 == 0`) AND multi-span (`rel_s0 > 0`, testing `B.stein_pad` offset!).
+        let fed: Vec<u32>;
+        {
+            let _strict = StrictParity::on();
+            eng.loop_cd.set(0.0);
+            let mut s = Session::with_stream(&eng, &tk, 0);
+            let first = s.prefill(&prompt);
+            let mut fed_v = Vec::with_capacity(n_ver);
+            let mut ref_lgs: Vec<Vec<f32>> = Vec::with_capacity(n_ver);
+            let mut cur = first;
+            let mut pos = prompt.len();
+            for _ in 0..n_ver {
+                fed_v.push(cur);
+                eng.set_tokens_on(0, pos, &[cur]);
+                eng.step_on(0, pos, true, true).waitUntilCompleted();
+                ref_lgs.push(eng.logits().to_vec());
+                cur = eng.token_at_on(0, pos + 1);
+                pos += 1;
+            }
+            fed = fed_v;
+
+            // Path B single-span (`ntok = 4`, `rel_s0 == 0`).
+            eng.reset_stream(0);
+            let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+            let ver_b1 = eng.verify_batch_on(0, prompt.len(), &fed);
+            let mut max_kl = 0.0f64;
+            let mut agree = 0usize;
+            for b in 0..n_ver {
+                let vl = eng.batch_logits(b);
+                let (kl, ok) = kld_argmax(&ref_lgs[b], &vl, eng.softcap);
+                max_kl = max_kl.max(kl);
+                if ok { agree += 1; }
+                eprintln!("[narrow-steintok {tag} PathB-1span] tok {b}: kl={kl:.3e}, ok={ok}, ver_am={}", ver_b1[b]);
+            }
+            if proto_only {
+                assert!(max_kl < 2e-3 && agree == n_ver,
+                    "Bug 3 ({tag} PathB-1span): SteinTok leak! max_kl={max_kl:.3e}, agree={agree}/{n_ver}");
+            } else {
+                assert!(max_kl < 1.5e-1 && agree >= n_ver - 1,
+                    "Bug 3 ({tag} PathB-1span): sparse drift! max_kl={max_kl:.3e}, agree={agree}/{n_ver}");
+            }
+
+            // Path B multi-span (`spans = [(0, p0, fed[0..2]), (1, p0+2, fed[2..4])]`, `rel_s0 = 2 > 0`!).
+            eng.reset();
+            let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+            let mut p_plus2 = prompt.clone();
+            p_plus2.extend_from_slice(&fed[..2]);
+            let _ = Session::with_stream(&eng, &tk, 1).prefill(&p_plus2);
+            let _ = eng.verify_batch_multi(&[(0, prompt.len(), &fed[..2]), (1, p_plus2.len(), &fed[2..])]);
+            let mut max_kl_m = 0.0f64;
+            let mut agree_m = 0usize;
+            for b in 0..n_ver {
+                let vl = eng.batch_logits(b);
+                let (kl, ok) = kld_argmax(&ref_lgs[b], &vl, eng.softcap);
+                max_kl_m = max_kl_m.max(kl);
+                if ok { agree_m += 1; }
+            }
+            eprintln!("[narrow-steintok {tag} PathB-2span rel_s0=2] max_kl={max_kl_m:.3e}, agree={agree_m}/{n_ver}");
+            if proto_only {
+                assert!(max_kl_m < 2e-3 && agree_m == n_ver,
+                    "Bug 3 ({tag} PathB-2span): multi-span B.stein_pad leak! max_kl={max_kl_m:.3e}, agree={agree_m}/{n_ver}");
+            } else {
+                assert!(max_kl_m < 1.5e-1 && agree_m >= n_ver - 1,
+                    "Bug 3 ({tag} PathB-2span): sparse drift! max_kl={max_kl_m:.3e}, agree={agree_m}/{n_ver}");
+            }
+        }
+
+        // 2) Path A (`!strict_parity()`, `k_attn_verify_kivi_gqa_multi` + int8 `k_mv_q8_b`):
+        //    To isolate `SteinTok` indexing from fp32-vs-int8 GEMV noise, build exact same-kernel Path-A
+        //    per-token reference by running 2x1-token `verify_batch_multi(&[(0, p0+b, &[t_b]), (1, p0+b, &[t_b])])`
+        //    (where each token is `qb = 0` of its own span, using identical int8 GEMV + GQA verify kernels!).
+        inkling::engine::set_strict_parity(false);
+        assert!(!inkling::engine::strict_parity(), "Path A check must run with strict_parity() == false");
+        eng.loop_cd.set(0.0);
+        let mut patha_ref: Vec<Vec<f32>> = Vec::with_capacity(n_ver);
+        for b in 0..n_ver {
+            eng.reset();
+            let mut pref = prompt.clone();
+            pref.extend_from_slice(&fed[..b]);
+            let _ = Session::with_stream(&eng, &tk, 0).prefill(&pref);
+            let _ = Session::with_stream(&eng, &tk, 1).prefill(&pref);
+            let _ = eng.verify_batch_multi(&[(0, pref.len(), &fed[b..b + 1]), (1, pref.len(), &fed[b..b + 1])]);
+            patha_ref.push(eng.batch_logits(0));
+        }
+
+        // Path A single-span (`ntok = 4`): must match Path-A `qb=0` reference `< 2e-3` KL under `proto_only`!
+        eng.reset();
+        let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+        let _ = eng.verify_batch_on(0, prompt.len(), &fed);
+        let mut max_kl_a1 = 0.0f64;
+        let mut agree_a1 = 0usize;
+        for b in 0..n_ver {
+            let vl = eng.batch_logits(b);
+            let (kl, ok) = kld_argmax(&patha_ref[b], &vl, eng.softcap);
+            max_kl_a1 = max_kl_a1.max(kl);
+            if ok { agree_a1 += 1; }
+            eprintln!("[narrow-steintok {tag} PathA-1span] tok {b}: kl={kl:.3e}, ok={ok}");
+        }
+        if proto_only {
+            assert!(max_kl_a1 < 2e-3 && agree_a1 == n_ver,
+                "Bug 3 ({tag} PathA-1span): SteinTok leak! max_kl={max_kl_a1:.3e}, agree={agree_a1}/{n_ver}");
+        } else {
+            assert!(max_kl_a1 < 1.5e-1 && agree_a1 >= n_ver - 1,
+                "Bug 3 ({tag} PathA-1span): sparse drift! max_kl={max_kl_a1:.3e}, agree={agree_a1}/{n_ver}");
+        }
+
+        // Path A multi-span (`rel_s0 = 2 > 0`): verify `sb = rel_s0 + b` indexing!
+        eng.reset();
+        let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+        let mut p_plus2 = prompt.clone();
+        p_plus2.extend_from_slice(&fed[..2]);
+        let _ = Session::with_stream(&eng, &tk, 1).prefill(&p_plus2);
+        let _ = eng.verify_batch_multi(&[(0, prompt.len(), &fed[..2]), (1, p_plus2.len(), &fed[2..])]);
+        let mut max_kl_a2 = 0.0f64;
+        let mut agree_a2 = 0usize;
+        for b in 0..n_ver {
+            let vl = eng.batch_logits(b);
+            let (kl, ok) = kld_argmax(&patha_ref[b], &vl, eng.softcap);
+            max_kl_a2 = max_kl_a2.max(kl);
+            if ok { agree_a2 += 1; }
+        }
+        eprintln!("[narrow-steintok {tag} PathA-2span rel_s0=2] max_kl={max_kl_a2:.3e}, agree={agree_a2}/{n_ver}");
+        if proto_only {
+            assert!(max_kl_a2 < 2e-3 && agree_a2 == n_ver,
+                "Bug 3 ({tag} PathA-2span): multi-span SteinTok leak! max_kl={max_kl_a2:.3e}, agree={agree_a2}/{n_ver}");
+        } else {
+            assert!(max_kl_a2 < 1.5e-1 && agree_a2 >= n_ver - 1,
+                "Bug 3 ({tag} PathA-2span): sparse drift! max_kl={max_kl_a2:.3e}, agree={agree_a2}/{n_ver}");
+        }
+
+        // Path A + `dual_tail` (`loop_cd = 0.35`, exercising `early == true` & `slice_base > 0`):
+        // verify clean execution + multi-span parity against single-span `dual_tail`.
+        eng.loop_cd.set(inkling::engine::DEFAULT_LOOP_CD);
+        eng.reset();
+        let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+        let _ = eng.verify_batch_on(0, prompt.len(), &fed);
+        let dt_1span: Vec<Vec<f32>> = (0..n_ver).map(|b| eng.batch_logits(b)).collect();
+
+        eng.reset();
+        let _ = Session::with_stream(&eng, &tk, 0).prefill(&prompt);
+        let _ = Session::with_stream(&eng, &tk, 1).prefill(&p_plus2);
+        let _ = eng.verify_batch_multi(&[(0, prompt.len(), &fed[..2]), (1, p_plus2.len(), &fed[2..])]);
+        let mut max_kl_dt = 0.0f64;
+        let mut agree_dt = 0usize;
+        for b in 0..n_ver {
+            let vl = eng.batch_logits(b);
+            let (kl, ok) = kld_argmax(&dt_1span[b], &vl, eng.softcap);
+            max_kl_dt = max_kl_dt.max(kl);
+            if ok { agree_dt += 1; }
+        }
+        eprintln!("[narrow-steintok {tag} PathA-dual_tail cd=0.35 1span-vs-2span] max_kl={max_kl_dt:.3e}, agree={agree_dt}/{n_ver}");
+        if proto_only {
+            assert!(max_kl_dt < 2e-3 && agree_dt == n_ver,
+                "Bug 3 ({tag} PathA-dual_tail): early-span SteinTok leak! max_kl={max_kl_dt:.3e}, agree={agree_dt}/{n_ver}");
+        } else {
+            assert!(max_kl_dt < 1.5e-1 && agree_dt >= n_ver - 1,
+                "Bug 3 ({tag} PathA-dual_tail): early-span sparse drift! max_kl={max_kl_dt:.3e}, agree={agree_dt}/{n_ver}");
+        }
+    };
+
+    check_engine(true, "proto_only");
+    check_engine(false, "topk8");
+}

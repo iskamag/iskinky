@@ -660,11 +660,15 @@ struct PagedAttnBArgs {
     uint stein_base_lo, stein_base_hi, stein_list_stride, stein_pad;
 };
 
-__device__ __forceinline__ void paged_attn_b_stein(const PagedAttnBArgs & B, const AttnTok & T, PagedAttnArgs & pa) {
+__device__ __forceinline__ void paged_attn_b_stein(const PagedAttnBArgs & B, const AttnTok & T, uint tok, PagedAttnArgs & pa) {
     if (B.stein_list_stride != 0u && (T.sel_off & 0x80000000u) != 0u) {
         const ulong sbase = ((ulong) B.stein_base_lo) | (((ulong) B.stein_base_hi) << 32);
         if (sbase != 0ull) {
-            const uint lslot = (T.sel_off & 0x7FFFFFFFu) / B.stein_list_stride;
+            // When `B.stein_pad > 0` (narrow verify Path B), token `tok` owns slot `(stein_pad - 1) + tok`;
+            // otherwise each token's `sel_off` identifies its own `list_slot`.
+            const uint lslot = (B.stein_pad != 0u)
+                ? ((B.stein_pad - 1u) + tok)
+                : ((T.sel_off & 0x7FFFFFFFu) / B.stein_list_stride);
             const ulong sp = sbase + (ulong) lslot * NKV * sizeof(SteinTok);
             pa.stein_lo = (uint) sp;
             pa.stein_hi = (uint) (sp >> 32);
@@ -686,7 +690,7 @@ __device__ __forceinline__ float * paged_attn_b_setup(
     pa = B.pa;
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
-    paged_attn_b_stein(B, T, pa);
+    paged_attn_b_stein(B, T, tok, pa);
     if (((T.par >> 16) & 1u) != 0u) {
         pa.a.noown = 1u;
         pa.a.q_off    += T.slice * (NH * HD);
@@ -769,7 +773,7 @@ extern "C" __global__ void k_loopkv_attn_listed_b(void * __b0, void * __b1, void
     pa.a.pos = T.pos; pa.a.nkeys = T.nkeys; pa.a.first_pos = T.first_pos; pa.a.kps = T.kps;
     pa.a.nsplit = T.nsplit; pa.a.sp0 = T.sp0; pa.a.tau = T.tau;
     pa.a.ctr = B.pa.a.ctr + T.slice * MVB_CTR_STRIDE;
-    paged_attn_b_stein(B, T, pa);
+    paged_attn_b_stein(B, T, tok, pa);
     k_loopkv_attn_d_impl<true>(PB, A + (ulong) T.slice * B.tstride, KV, ptab + B.pt_base + (ulong) seq * B.pt_stride,
                         (const uint *) __b10, T.sel_off, (const uchar *) __b6, CS + (ulong) seq * B.cs_stride,
                         pa, CTR, mk_v2u(blockIdx.x, blockIdx.y), (ushort) threadIdx.x, (ushort) (threadIdx.x >> 5), (ushort) (threadIdx.x & 31));

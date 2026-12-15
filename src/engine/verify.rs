@@ -788,6 +788,9 @@ impl Engine {
             let cx: &mut Cx = if let Some(c) = cx_fused.as_mut() { c } else { cx_ver.as_mut().unwrap() };
 
             // 2c. Batched verify ALL `ntok` tokens starting at Pass 0 (L2t) or Pass 1 (L02/L0)!
+            // Invalidate Step 1 / Step 2a ballots (written by drafted/bonus future tokens `pos0+1..pos0+k_draft`)
+            // so Pass 0/1/2 verify layers never read future-token ballots before writing `pos0`'s own.
+            self.bump_ballot_gen();
             let e = &cx.e;
             self.bind_batch(e, d);
             self.done.set(slots_keep);
@@ -934,11 +937,12 @@ impl Engine {
         let (mut early, pinned) = (cur, [prelude, cur]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        self.in_cd_tail.set(true);
-        for ip in LOOP_END..N_PHYS {
-            early = self.layer_verify_multi(e, spans, None, total_ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
+        {
+            let _cd_guard = self.enter_cd_tail();
+            for ip in LOOP_END..N_PHYS {
+                early = self.layer_verify_multi(e, spans, None, total_ntok, seq_map, d, ip, ip, early, &mut st, None, &mut va, &pinned, false);
+            }
         }
-        self.in_cd_tail.set(false);
         self.output_mix_batch(e, early, &st, self.ar.fout2, d, total_ntok);
         for sp in spans { self.cs_bak(e, sp.seq, 1); }
     }
@@ -1086,13 +1090,14 @@ impl Engine {
         e.unbind(8);
         e.unbind(9);
 
-        // Each span's read is a page set, chosen on the host (`span_read`, docs/shared-kv.md §4.1).
+        // Each span's read is a page set, chosen on the host (docs/shared-kv.md §4.1).
         let stride = self.list_stride();
+        let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
+        let proto_only_bit = if self.sparse.borrow().as_ref().is_some_and(|st| st.proto_only) { 2u32 } else { 0u32 };
         if !strict_parity() && self.loop_kv.is_per_loop() && (spans.len() > 1 || spans[0].ntok >= 2) {
             let mut any_listed = false;
             // Rebase `slice0` into `0..8` when running `dual_early` spans (`slice0 >= ntok`)
             // so `vam.first_pos[8]` and `vam.tau[8]` stay strictly in-bounds for `T = 5..=8`.
-            let slice_base = spans.iter().map(|s| s.slice0).min().unwrap_or(0);
             let mut vam = VerifyAttnMultiArgs {
                 a: base, n_pages, slot: slot_i, pt_wrap, n_spans: spans.len() as u32,
                 tstride: d.stride as u32, pt_base, pt_stride, kivi_cfg,
@@ -1126,7 +1131,9 @@ impl Engine {
                         cand_end: None,
                         q_off: (sp.slice0 * d.stride) as u32 + ar.q,
                         q_len: 1,
-                        sink_off: (sp.slice0 * d.stride) as u32 + ar.sink,
+                        // Defer ProtoMem to per-verify-token `eval_proto_batch_gpu` below so
+                        // tokens `qb = 1..ntok-1` never fold token 0's `(q_0, tau_0, sink_0)`.
+                        sink_off: u32::MAX,
                         tau: vam.tau[rel_s0],
                         parity: sp.pos0 & 1,
                         emit_pf: false,
@@ -1136,10 +1143,30 @@ impl Engine {
             }
             let mut sparse_sets: [Option<(u32, u32)>; crate::specdec::SPEC_MAX_VERIFY] = [None; crate::specdec::SPEC_MAX_VERIFY];
             if !sparse_reqs.is_empty() {
-                let sel_res = self.sparse_select_batch_gpu(e, slot_i as usize, l.q_clip, &sparse_reqs);
-                for (i, (sel_off, n_sel)) in sparse_idx.into_iter().zip(sel_res) {
+                let sel_res = self.sparse_select_batch_gpu_ex(e, slot_i as usize, l.q_clip, &sparse_reqs);
+                let mut proto_toks: Vec<E8BatchReq> = Vec::new();
+                for (i, (sel_off, n_sel, n_cand, k_pick)) in sparse_idx.into_iter().zip(sel_res) {
                     sparse_sets[i] = Some((sel_off, n_sel as u32));
+                    let sp = spans[i];
+                    let rel_s0 = sp.slice0 - slice_base;
+                    let tcut_slot = self.span_set_slot(i, early) as u32;
+                    for b in 0..sp.ntok {
+                        let sb = rel_s0 + b;
+                        proto_toks.push(E8BatchReq {
+                            q_off: ((sp.slice0 + b) * d.stride) as u32 + ar.q,
+                            tau: vam.tau[sb],
+                            n_cand: n_cand as u32,
+                            top_k: k_pick as u32,
+                            seq: sp.seq as u32,
+                            list_slot: tcut_slot,
+                            sink_off: ((sp.slice0 + b) * d.stride) as u32 + ar.sink,
+                            cand_c0: self.span_set_slot(sb, early) as u32,
+                            proto_flags: proto_only_bit | 4u32 | (1u32 << 16),
+                            ..Default::default()
+                        });
+                    }
                 }
+                self.eval_proto_batch_gpu(e, slot_i as usize, l.q_clip, &proto_toks);
                 let (slo, shi) = self.stein_tok_ptr(self.span_set_slot(0, early));
                 vam.stein_lo = slo;
                 vam.stein_hi = shi;
@@ -1204,8 +1231,69 @@ impl Engine {
             }
             if slice_base > 0 { e.buf(&d.buf, 0, 2); }
         } else {
+            // Batch all Path-B sparse spans into ONE `sparse_select_batch_gpu_ex` + ONE per-token
+            // `eval_proto_batch_gpu` launch (avoids per-span `ballot_gen` double-bumps and gives
+            // every verify token `b` its own `(q_b, tau_b, sink_b)` SteinTok).
+            let mut sparse_reqs: Vec<QuestSelectReq> = Vec::new();
+            let mut sparse_idx: Vec<usize> = Vec::new();
             for (i, &sp) in spans.iter().enumerate() {
+                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
+                if !l.swa && !late_reader && self.sparse_can_select(sp.seq, hi + 1) {
+                    let tau0 = 1.0 + self.log_alpha * (((sp.pos0 + 1) as f32 / self.log_floor).max(1.0)).ln();
+                    sparse_reqs.push(QuestSelectReq {
+                        seq: sp.seq,
+                        list_slot: self.span_set_slot(i, early),
+                        total_pages: hi + 1,
+                        cand_end: None,
+                        q_off: (sp.slice0 * d.stride) as u32 + ar.q,
+                        q_len: 1,
+                        sink_off: u32::MAX,
+                        tau: tau0,
+                        parity: sp.pos0 & 1,
+                        emit_pf: false,
+                    });
+                    sparse_idx.push(i);
+                }
+            }
+            let mut sparse_sets: [Option<(u32, u32)>; crate::specdec::SPEC_MAX_VERIFY] = [None; crate::specdec::SPEC_MAX_VERIFY];
+            if !sparse_reqs.is_empty() {
+                let sel_res = self.sparse_select_batch_gpu_ex(e, slot_i as usize, l.q_clip, &sparse_reqs);
+                let mut proto_toks: Vec<E8BatchReq> = Vec::new();
+                for (i, (sel_off, n_sel, n_cand, k_pick)) in sparse_idx.into_iter().zip(sel_res) {
+                    sparse_sets[i] = Some((sel_off, n_sel as u32));
+                    let sp = spans[i];
+                    let rel_s0 = sp.slice0 - slice_base;
+                    let tcut_slot = self.span_set_slot(i, early) as u32;
+                    for b in 0..sp.ntok {
+                        let pos = sp.pos0 + b;
+                        let tau_b = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+                        proto_toks.push(E8BatchReq {
+                            q_off: ((sp.slice0 + b) * d.stride) as u32 + ar.q,
+                            tau: tau_b,
+                            n_cand: n_cand as u32,
+                            top_k: k_pick as u32,
+                            seq: sp.seq as u32,
+                            list_slot: tcut_slot,
+                            sink_off: ((sp.slice0 + b) * d.stride) as u32 + ar.sink,
+                            cand_c0: self.span_set_slot(rel_s0 + b, early) as u32,
+                            proto_flags: proto_only_bit | 4u32 | (1u32 << 16),
+                            ..Default::default()
+                        });
+                    }
+                }
+                self.eval_proto_batch_gpu(e, slot_i as usize, l.q_clip, &proto_toks);
+            }
+            for (i, &sp) in spans.iter().enumerate() {
+                let rel_s0 = sp.slice0 - slice_base;
                 let (stein_base_lo, stein_base_hi, stein_list_stride) = if !l.swa { self.stein_tok_base_ptr() } else { (0, 0, 0) };
+                let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
+                let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
+                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
+                let set = if let Some(s) = sparse_sets[i] {
+                    Some(s)
+                } else {
+                    self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i, ar.q, l.q_clip, None)
+                };
                 let mut ba = PagedAttnBArgs {
                     pa: PagedAttnArgs {
                         a: base, n_pages, slot: slot_i, pt_wrap, pad: 0,
@@ -1215,15 +1303,9 @@ impl Engine {
                     },
                     ntok: sp.ntok as u32, tstride: d.stride as u32, cs_stride: CS_SEQ as u32, pt_base, pt_stride,
                     tok: [AttnTok::default(); 8], tok_ptr_lo: 0, tok_ptr_hi: 0,
-                    stein_base_lo, stein_base_hi, stein_list_stride, stein_pad: 0,
+                    stein_base_lo, stein_base_hi, stein_list_stride,
+                    stein_pad: if sparse_sets[i].is_some() { (self.span_set_slot(rel_s0, early) + 1) as u32 } else { 0 },
                 };
-                let swa_floor = if l.swa { self.swa_min_kpos(sp.seq).min(sp.pos0) } else { 0 };
-                let lo = if l.swa { (sp.pos0 + 1).saturating_sub(self.swa_win).max(swa_floor) / crate::paged::KV_BLK } else { 0 };
-                let hi = (sp.pos0 + sp.ntok - 1) / crate::paged::KV_BLK;
-                let tau0 = if l.swa { 1.0 } else { 1.0 + self.log_alpha * (((sp.pos0 + 1) as f32 / self.log_floor).max(1.0)).ln() };
-                let select = (!l.swa).then(|| (tau0, sp.slice0, sp.pos0 & 1));
-                let set = self.span_read(e, d, sp.seq, kind, lo, hi, self.span_set_slot(i, early), slot_i,
-                                         ar.q, l.q_clip, select);
                 let mut maxsplit = 1usize;
                 for b in 0..sp.ntok {
                     let pos = sp.pos0 + b;
@@ -1378,7 +1460,10 @@ impl Engine {
 
         // ---- packed multi-span sequential 4-tap K/V conv + paged KV write + causal paged attention
         if let Some(early_spans) = dual_early {
-            self.run_verify_kv_attn(e, early_spans, true, d, slot, ip, false);
+            {
+                let _cd_guard = self.enter_cd_tail();
+                self.run_verify_kv_attn(e, early_spans, true, d, slot, ip, false);
+            }
             for sp in spans { self.cs_bak_slot_restore(e, sp.seq, slot, 0, (2 * NKV * HD * 3) as u32); }
         }
         self.run_verify_kv_attn(e, spans, false, d, slot, ip, save_hist);

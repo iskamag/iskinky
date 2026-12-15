@@ -2897,6 +2897,17 @@ impl Engine {
     pub(super) fn sparse_select_batch_gpu(
         &self, e: &Enc, slot_i: usize, qclip_w: u32, reqs: &[QuestSelectReq],
     ) -> Vec<(u32, usize)> {
+        self.sparse_select_batch_gpu_ex(e, slot_i, qclip_w, reqs)
+            .into_iter()
+            .map(|(sel_off, n_sel, _, _)| (sel_off, n_sel))
+            .collect()
+    }
+
+    /// Extended fused GPU selector returning `(sel_off, n_sel, n_cand, k_pick)` per request so
+    /// callers that decouple per-token `k_proto_eval_b` (narrow verify) reuse exact candidate counts.
+    pub(super) fn sparse_select_batch_gpu_ex(
+        &self, e: &Enc, slot_i: usize, qclip_w: u32, reqs: &[QuestSelectReq],
+    ) -> Vec<(u32, usize, usize, usize)> {
         if reqs.is_empty() { return Vec::new(); }
         let sref = self.sparse.borrow();
         let st = sref.as_ref().expect("sparse_select_batch_gpu without SparseState");
@@ -2911,19 +2922,34 @@ impl Engine {
 
         // Advance Cross-Layer Ballot generation ONCE at the first full slot of each step,
         // independently for decode/verify (`[0]`) and sparse prefill (`[1]`) so mixed Sarathi
-        // steps never double-bump or invalidate each other's slot-0 ballots.
+        // steps never double-bump or invalidate each other's slot-0 ballots. Never bump during
+        // `--loop-cd` contrast tails (`in_cd_tail`).
         let prefill_batch = reqs.iter().any(|r| r.cand_end.is_some());
+        let in_cd = self.in_cd_tail.get();
         let gi = prefill_batch as usize;
-        if slot_i == 0 && (!prefill_batch || self.sparse_ballot_prefill()) {
+        if slot_i == 0 && !in_cd && (!prefill_batch || self.sparse_ballot_prefill()) {
             let mut gens = st.ballot_gen.get();
             let nxt = gens[gi].wrapping_add(1);
             gens[gi] = if nxt == 0 { 1 } else { nxt };
             st.ballot_gen.set(gens);
         }
         let ballot_gen = st.ballot_gen.get()[gi].max(1);
+        // Key decode/verify ballots by `rq.seq` whenever every request in this launch owns a
+        // distinct stream (`!prefill_batch`): lets `dual_tail` Coda L23 (`span_set_slot`) read
+        // ballots published by L05..L17 (`page_set_slot`). Multi-subblock launches stay on `list_slot`.
+        let unique_seqs = !prefill_batch && reqs.iter().enumerate().all(|(i, r)| {
+            reqs[..i].iter().all(|o| o.seq != r.seq)
+        });
+        let ballot_seq_bit = if unique_seqs { 8u32 } else { 0u32 };
 
         let mut batch_reqs: Vec<E8BatchReq> = Vec::with_capacity(reqs.len());
         let mut subq_descs: Vec<SubQStreamDesc> = Vec::with_capacity(reqs.len());
+        // Stage Pass-2 remap vectors until after the loop so growing/wrapping `subq_remap_ring`
+        // cannot free or overwrite pinned memory pointed to by an earlier request in this batch.
+        let mut staged_remaps: Vec<(usize, Vec<u32>)> = Vec::new();
+        // Pool entries bound by an earlier request in this batch must not be LRU-evicted by a later
+        // request in the same batch before `k_e8_score_select_b` launches.
+        let mut batch_pinned_pool: Vec<usize> = Vec::new();
         let mut any_proto = false;
         let mut any_subq = false;
         let eff_top_k = if st.proto_only { 0 } else { st.cfg.top_k };
@@ -3110,21 +3136,8 @@ impl Engine {
                                 n_unidx += 1;
                             }
                         }
-                        let need_u32 = remap_vec.len();
-                        let mut rbuf_opt = st.subq_remap_ring.borrow_mut();
-                        let min_cap_u32 = (need_u32 * 8).max(65536);
-                        if rbuf_opt.as_ref().map_or(true, |b| b.length() < min_cap_u32 * 4) {
-                            *rbuf_opt = Some(self.gpu.buffer_host(min_cap_u32.next_power_of_two() * 4));
-                            st.subq_remap_cur.set(0);
-                        }
-                        let rbuf = rbuf_opt.as_ref().unwrap();
-                        let cap_u32 = rbuf.length() / 4;
-                        let mut rcur = st.subq_remap_cur.get();
-                        if rcur + need_u32 > cap_u32 { rcur = 0; }
-                        st.subq_remap_cur.set(rcur + need_u32);
-                        rbuf.write_range(rcur * 4, &remap_vec);
-                        let rptr = (rbuf.dev_ptr() as u64) + (rcur * 4) as u64;
-                        hit = Some((pi, rptr, n_unidx));
+                        staged_remaps.push((subq_descs.len(), remap_vec));
+                        hit = Some((pi, 0u64, n_unidx));
                     }
                 }
 
@@ -3133,24 +3146,36 @@ impl Engine {
                 // while decode reuses/builds `SubQ2` v2 across turns, shared prefixes, and `forget()`!
                 let allow_build = req.cand_end.is_none();
                 if hit.is_none() && allow_build {
+                    // Pick an invalid or LRU pool slot not already bound in this batch (or append
+                    // if below `max_pool`). If every pool slot is already pinned by earlier streams
+                    // in this same batch (`B > max_pool` unshared streams), skip SubQ2 for this
+                    // stream (flat E8 scan) rather than UAF-evicting an in-flight batch index.
+                    let slot_choice = if let Some(pi) = subq_pool.iter().enumerate()
+                        .position(|(pi, x)| x.idx_nc == 0 && !batch_pinned_pool.contains(&pi))
+                    {
+                        Some(Some(pi))
+                    } else if subq_pool.len() < max_pool {
+                        Some(None)
+                    } else {
+                        subq_pool.iter().enumerate()
+                            .filter(|(pi, _)| !batch_pinned_pool.contains(pi))
+                            .min_by_key(|(_, x)| x.last_used)
+                            .map(|(pi, _)| Some(pi))
+                    };
+                    if let Some(slot_idx) = slot_choice {
                     let cand_pgs: Vec<(u32, u64)> = keys_dst[..n_cand].iter().map(|&k| {
                         let g = if st.key_by_pid { p.full.pages.gen(k) } else { 0 };
                         (k, g)
                     }).collect();
                     let want_post = (n_cand * 2).next_power_of_two().max(4096);
                     let need_cb = crate::sparse::subq_cb_bytes_for(st.n_slots, want_k);
-                    let need_assign = st.n_slots * NKV * n_cand * 2 * 2;
+                    // Non-aliased layout in `as_sc`: `[ASSIGN: n_slots*NKV*nc*4 B | NORM: n_slots*NKV*nc*4 B]`
+                    // so `k_subq_assign_stream` records exact IVF quantization residual over 100% of pages
+                    // for Pass D's outlier skeleton without clobbering `ASSIGN` before Pass A/B/C!
+                    let assign_bytes = st.n_slots * NKV * n_cand * 2 * 2;
+                    let need_assign = assign_bytes * 2;
                     let mut cb_sc = st.subq_cb_scratch.borrow_mut();
                     let mut as_sc = st.subq_assign_scratch.borrow_mut();
-
-                    // Pick an invalid or LRU pool slot (or append if below `max_pool`).
-                    let slot_idx = if let Some(pi) = subq_pool.iter().position(|x| x.idx_nc == 0) {
-                        Some(pi)
-                    } else if subq_pool.len() < max_pool {
-                        None
-                    } else {
-                        subq_pool.iter().enumerate().min_by_key(|(_, x)| x.last_used).map(|(pi, _)| pi)
-                    };
 
                     let mut need_sync = false;
                     if cb_sc.as_ref().map_or(true, |b| b.length() < need_cb) { need_sync = true; }
@@ -3220,7 +3245,7 @@ impl Engine {
                         mu_var_ptr: ss.mu_var_buf.dev_ptr() as u64,
                         off_ptr: ss.off_buf.dev_ptr() as u64,
                         post_ptr: ss.post_buf.dev_ptr() as u64,
-                        norm_ptr: as_sc.as_ref().unwrap().dev_ptr() as u64,
+                        norm_ptr: (as_sc.as_ref().unwrap().dev_ptr() as u64) + (assign_bytes as u64),
                         skel_ptr: ss.skel_buf.dev_ptr() as u64,
                         norm_stride: n_cand as u32,
                         skel_m: ss.skel_m as u32,
@@ -3241,13 +3266,15 @@ impl Engine {
                     ss.last_used = tick;
                     st.subq_builds.set(st.subq_builds.get() + 1);
                     hit = Some((pi, 0u64, n_cand as u32));
+                    }
                 }
 
                 if let Some((pi, remap_ptr, tail_start)) = hit {
+                    if !batch_pinned_pool.contains(&pi) { batch_pinned_pool.push(pi); }
                     let ss = &mut subq_pool[pi];
                     ss.last_used = tick;
                     subq_bound[req.seq] = Some(ss.id);
-                    let probe_k = crate::sparse::subq_probe_for_k(st.subq_probe, ss.k, st.subq_probe_explicit);
+                    let probe_k = crate::sparse::subq_probe_for_k(st.subq_probe, ss.k, k_pick, st.subq_probe_explicit);
                     sd = SubQStreamDesc {
                         mu_var_ptr: ss.mu_var_buf.dev_ptr() as u64,
                         off_ptr: ss.off_buf.dev_ptr() as u64,
@@ -3286,12 +3313,39 @@ impl Engine {
                 sink_off: req.sink_off,
                 cand_c0: c0 as u32,
                 cand_c1: c1_lim as u32,
-                proto_flags: proto_flags | (req.q_len.max(1) << 16),
+                proto_flags: proto_flags | ballot_seq_bit | (req.q_len.max(1) << 16),
             });
-            out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent));
+            out.push((sel_off | crate::sparse::SEL_PER_GROUP_BIT, n_sinks + k_pick + n_recent, n_cand, k_pick));
         }
         drop(subq_bound);
         drop(subq_pool);
+
+        // Commit all Pass-2 remap tables into `subq_remap_ring` in one atomic batch reservation.
+        // Sync before realloc OR wrap-around so queued GPU kernels never read freed or overwritten
+        // pinned memory.
+        if !staged_remaps.is_empty() {
+            let total_remap_u32: usize = staged_remaps.iter().map(|(_, v)| v.len()).sum();
+            let mut rbuf_opt = st.subq_remap_ring.borrow_mut();
+            let min_cap_u32 = (total_remap_u32 * (st.n_slots + 2)).max(65536);
+            if rbuf_opt.as_ref().map_or(true, |b| b.length() < min_cap_u32 * 4) {
+                if rbuf_opt.is_some() { self.gpu.sync(); }
+                *rbuf_opt = Some(self.gpu.buffer_host(min_cap_u32.next_power_of_two() * 4));
+                st.subq_remap_cur.set(0);
+            }
+            let rbuf = rbuf_opt.as_ref().unwrap();
+            let cap_u32 = rbuf.length() / 4;
+            let mut rcur = st.subq_remap_cur.get();
+            if rcur + total_remap_u32 > cap_u32 {
+                self.gpu.sync();
+                rcur = 0;
+            }
+            for (di, remap_vec) in staged_remaps {
+                rbuf.write_range(rcur * 4, &remap_vec);
+                subq_descs[di].remap_ptr = (rbuf.dev_ptr() as u64) + (rcur * 4) as u64;
+                rcur += remap_vec.len();
+            }
+            st.subq_remap_cur.set(rcur);
+        }
 
         let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
         assert!(batch_reqs.len() <= ring_cap, "e8_req_ring capacity exceeded");
@@ -3315,11 +3369,9 @@ impl Engine {
         e.buf(&st.cand_keys_buf, 0, 10);
         e.buf(&st.mapped_pages_buf, 0, 11);
 
-        // The carry is keyed by `(list_slot, slot, g)`: prefill's sub-blocks share `seq` and `slot`
-        // but own distinct list slots, so their seats are independent and the publish/read order is
-        // deterministic (earlier slots of the same generation only). A request with `cand_end` is a
-        // prefill sub-block; those only carry when enabled (see `sparse_ballot_prefill`).
-        let ballot_ptr = if prefill_batch && !self.sparse_ballot_prefill() {
+        // Disable ballot reads/writes during `--loop-cd` contrast tails (`in_cd`) so Pass-0
+        // contrast L23 never stamps slot 3 before Passes 1–2 (and `dual_tail` early matches).
+        let ballot_ptr = if in_cd || (prefill_batch && !self.sparse_ballot_prefill()) {
             0
         } else {
             st.ballot_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64)
@@ -3376,6 +3428,64 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Advance decode/verify `ballot_gen[0]` without writing ballots so a subsequent verify pass
+    /// starting after `slot_i == 0` (e.g. `spec_loop_round_on` Step 2c after bonus-token Step 2a)
+    /// cannot read future drafted/bonus tokens' ballots.
+    pub(super) fn bump_ballot_gen(&self) {
+        if let Some(st) = self.sparse.borrow().as_ref() {
+            let mut gens = st.ballot_gen.get();
+            let nxt = gens[0].wrapping_add(1);
+            gens[0] = if nxt == 0 { 1 } else { nxt };
+            st.ballot_gen.set(gens);
+        }
+    }
+
+    /// Evaluate per-token `ProtoMem` (`k_proto_eval_b`) independently from `k_e8_score_select_b`
+    /// (used by narrow speculative verify so each verify token `qb` gets its own `(q_qb, tau_qb, sink_qb)`
+    /// `SteinTok` while reading its span's `T_cut` from `rq.list_slot`).
+    pub(super) fn eval_proto_batch_gpu(
+        &self, e: &Enc, slot_i: usize, qclip_w: u32, reqs: &[E8BatchReq],
+    ) {
+        if reqs.is_empty() { return; }
+        let sref = self.sparse.borrow();
+        let st = sref.as_ref().expect("eval_proto_batch_gpu without SparseState");
+        let Some(stb) = st.stein_tok_buf.as_ref() else { return; };
+        let mod_n = st.proto_mod_atoms.get();
+        let mod_ptr = if mod_n > 0 {
+            st.proto_mod_buf.borrow().as_ref().map_or(0, |b| b.dev_ptr() as u64)
+        } else { 0 };
+        let proto_ptr = st.stein_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64);
+        if proto_ptr == 0 && mod_ptr == 0 { return; }
+
+        let ring_cap = st.e8_req_ring.length() / std::mem::size_of::<E8BatchReq>();
+        assert!(reqs.len() <= ring_cap, "e8_req_ring capacity exceeded in eval_proto_batch_gpu");
+        let mut cur = st.e8_req_cur.get();
+        if cur + reqs.len() > ring_cap { cur = 0; }
+        st.e8_req_cur.set(cur + reqs.len());
+        let byte_off = cur * std::mem::size_of::<E8BatchReq>();
+        st.e8_req_ring.write_range(byte_off, reqs);
+        let reqs_ptr = (st.e8_req_ring.dev_ptr() as u64) + (byte_off as u64);
+
+        let pa = ProtoEvalBArgs {
+            slot: slot_i as u32,
+            n_slots: st.n_slots as u32,
+            qclip_w,
+            n_reqs: reqs.len() as u32,
+            mod_n_atoms: mod_n as u32,
+            pad1: 0,
+            pad2: 0,
+            mgf_c: st.proto_mgf_c,
+            reqs_ptr,
+            tcut_ptr: st.tcut_buf.dev_ptr() as u64,
+            proto_ptr,
+            atom_ptr: if Self::proto_atoms_on() { st.atom_buf.as_ref().map_or(0, |b| b.dev_ptr() as u64) } else { 0 },
+            mod_ptr,
+            out_ptr: stb.dev_ptr() as u64,
+        };
+        st.proto_eval_dispatches.set(st.proto_eval_dispatches.get() + 1);
+        self.go(e, C_ATTN, "k_proto_eval_b", &pa, (reqs.len(), NKV, 1), 128);
     }
 
     /// Single-stream wrapper over `sparse_select_batch_gpu` (used by `decode.rs`).

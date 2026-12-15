@@ -82,17 +82,23 @@ pub fn subq_tail_slack(idx_nc: usize) -> usize {
     (idx_nc / 4).clamp(SUBQ_TAIL_SLACK, 1024)
 }
 
-/// Per-head Hop-1 probe count scaled sublinearly with runtime `K` (unless overridden via `INK_SUBQ_PROBE`).
+/// Per-head Hop-1 probe count scaled sublinearly with runtime `K` and with `top_k > 64`
+/// (unless overridden via `INK_SUBQ_PROBE`). Caps at `32` (full Wave32 bitonic top-32 heap).
 #[inline]
-pub fn subq_probe_for_k(base_probe: u32, k: usize, explicit: bool) -> u32 {
+pub fn subq_probe_for_k(base_probe: u32, k: usize, top_k: usize, explicit: bool) -> u32 {
     if explicit || base_probe == 0 {
-        return base_probe.min(21);
+        return base_probe.min(32);
     }
-    match k {
+    let base = match k {
         0..=128 => 8,
-        129..=256 => base_probe.min(21),
+        129..=256 => base_probe.min(32),
         257..=512 => 16,
         _ => 20,
+    };
+    if top_k > 64 {
+        ((base as usize * top_k).div_ceil(64) as u32).min(32)
+    } else {
+        base.min(32)
     }
 }
 
@@ -600,5 +606,21 @@ mod tests {
         let dot_nat: f32 = (0..8).map(|k| a[k] * b[k]).sum();
         let dot_rot: f32 = (0..8).map(|k| ha[k] * hb[k]).sum();
         assert!((dot_nat - dot_rot).abs() < 1e-4, "WHT-8 not orthonormal: {dot_nat} vs {dot_rot}");
+    }
+
+    #[test]
+    fn subq_probe_scales_with_k_and_top_k() {
+        // Unchanged defaults for top_k <= 64
+        assert_eq!(subq_probe_for_k(12, 128, 32, false), 8);
+        assert_eq!(subq_probe_for_k(12, 256, 64, false), 12);
+        assert_eq!(subq_probe_for_k(12, 512, 64, false), 16);
+        assert_eq!(subq_probe_for_k(12, 1024, 64, false), 20);
+        // Scaling upward for top_k > 64 (fixes k=128 regression on K=1024)
+        assert_eq!(subq_probe_for_k(12, 1024, 96, false), 30);
+        assert_eq!(subq_probe_for_k(12, 1024, 128, false), 32);
+        assert_eq!(subq_probe_for_k(12, 512, 128, false), 32);
+        // Explicit override honored up to Wave32 top-32 cap
+        assert_eq!(subq_probe_for_k(28, 1024, 64, true), 28);
+        assert_eq!(subq_probe_for_k(40, 1024, 64, true), 32);
     }
 }
