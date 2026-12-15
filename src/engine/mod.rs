@@ -1869,6 +1869,14 @@ pub struct Engine {
     pub(crate) eps: f32, pub(crate) log_alpha: f32, pub(crate) log_floor: f32, pub situ_beta: f32, pub situ_lbeta: f32, pub(crate) wscale: f32, pub softcap: f32,
 }
 
+/// Panic-safe RAII guard for `Engine::in_cd_tail`.
+pub(super) struct CdTailGuard<'a>(&'a Engine, bool);
+impl Drop for CdTailGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_cd_tail.set(self.1);
+    }
+}
+
 /// `#define XQ_MAX 4096` in `src/hip_dec.hip`. `k_mv` stages a Q8_0 segment's activation vector as int8
 /// in one `__shared__ signed char xq[XQ_MAX]` per workgroup (`quant_x_i8`), so a Q8_0 segment longer than
 /// this writes past that array -- and nothing in the kernel checks. `xq_max_matches_the_kernel` keeps the
@@ -2982,7 +2990,7 @@ impl Engine {
                         .ok()
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(crate::sparse::SUBQ_DEFAULT_PROBE as u32)
-                        .clamp(1, 21),
+                        .clamp(1, 32),
                     subq_probe_explicit: std::env::var("INK_SUBQ_PROBE").ok().and_then(|v| v.parse::<u32>().ok()).is_some(),
                     subq_pool: RefCell::new(Vec::new()),
                     subq_bound: RefCell::new(vec![None; n_str]),
@@ -3155,6 +3163,32 @@ impl Engine {
                 + s.stein_tok_buf.as_ref().map_or(0, |b| b.length())
                 + s.ballot_buf.as_ref().map_or(0, |b| b.length())
         })
+    }
+    /// Count live Cross-Layer Ballot hits (matching current decode/verify `ballot_gen` with valid
+    /// `page != u32::MAX`) published in `ballot_buf` seat `seq` after a decode/verify step.
+    pub fn sparse_ballot_live_hits(&self, seq: usize) -> usize {
+        self.gpu.sync();
+        let sref = self.sparse.borrow();
+        let Some(st) = sref.as_ref() else { return 0; };
+        let Some(bb) = st.ballot_buf.as_ref() else { return 0; };
+        if seq >= st.ballot_slots { return 0; }
+        let gen = st.ballot_gen.get()[0];
+        if gen == 0 { return 0; }
+        let n_entries = st.n_slots * NKV;
+        let byte_off = seq * n_entries * crate::sparse::E8_BALLOT_SLOT_BYTES;
+        let words: Vec<u32> = bb.read_range(byte_off, n_entries * 4);
+        let mut hits = 0usize;
+        for c in words.chunks_exact(4) {
+            if c[0] == gen && c[1] != u32::MAX {
+                hits += 1;
+            }
+        }
+        hits
+    }
+    /// RAII guard setting `in_cd_tail = true` and restoring the prior value on drop (panic-safe).
+    pub(super) fn enter_cd_tail(&self) -> CdTailGuard<'_> {
+        let prev = self.in_cd_tail.replace(true);
+        CdTailGuard(self, prev)
     }
     /// VRAM hot-page cache bytes (`--kv-host --sparse-topk`; 0 when inactive)
     pub fn hot_cache_bytes(&self) -> usize {

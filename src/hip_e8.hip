@@ -26,7 +26,7 @@
 #define PROTO_MGF_C      2.0
 
 #define SUBQ_K_MAX       1024u
-#define SUBQ_MAX_PROBE_U 64u
+#define SUBQ_MAX_PROBE_U 96u
 #define SUBQ_SKEL_M      64u
 
 // 96-byte (16-byte aligned) 4 x sub-8 Platonic E8 + Haar descriptor per (page, slot, g).
@@ -139,7 +139,7 @@ struct E8BatchReq {
     uint  sink_off;     // float offset in A for sink[24] (0xFFFFFFFF = disable ProtoMem for this req)
     uint  cand_c0;      // reserved / candidate range lo
     uint  cand_c1;      // reserved / candidate range hi
-    uint  proto_flags;  // bit 1 = pure k=0 parametric mode; bits 16..31 = q_len (0/1 = single Q, >1 = mean of q_len contiguous Qs)
+    uint  proto_flags;  // bit 1 = pure k=0 parametric mode; bit 2 = SteinTok out_slot in cand_c0; bit 3 = key ballots by rq.seq; bits 16..31 = q_len (0/1 = single Q, >1 = mean of q_len contiguous Qs)
 };
 
 // Shared / per-stream GPU-resident 2-Hop Gaussian Splat index descriptor (`SubQ2` v2).
@@ -167,7 +167,7 @@ struct SubQBuildArgs {
     ulong mu_var_ptr;   // h16 * [n_slots][NKV][2][subq_k][HD] (also fp32 EMA sum scratch during fit!)
     ulong off_ptr;      // uint * [n_slots][NKV][subq_k + 1]
     ulong post_ptr;     // uint * [n_slots][NKV][post_stride]
-    ulong norm_ptr;     // float * [n_slots][NKV][norm_stride] scratch (aliases assign_ptr after Pass C)
+    ulong norm_ptr;     // float * [n_slots][NKV][norm_stride] IVF quantization residual written by k_subq_assign_stream
     ulong skel_ptr;     // uint * [n_slots][NKV][skel_m] large-deviation page ids
     uint  norm_stride;  // float stride per `(slot, g)` in `norm_ptr` (= nc)
     uint  skel_m;       // top-M page ids to keep per `(slot, g)`
@@ -1033,7 +1033,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
         threadgroup_barrier(0);
 
         if (tid == 0u) {
-            const uint per_h = min((sd_probe > 0u) ? sd_probe : a.subq_probe, 21u);
+            const uint per_h = min((sd_probe > 0u) ? sd_probe : a.subq_probe, 32u);
             uint ptr[3] = {0u, 0u, 0u};
             uint np = 0u;
             for (uint r_i = 0u; r_i < per_h && np < SUBQ_MAX_PROBE_U; r_i++) {
@@ -1389,13 +1389,13 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             ? fmaxf(E8_BALLOT_ZMIN, sqrtf(2.0f * logf(float(nc))) + 0.75f)
             : E8_BALLOT_ZMIN;
 
-        // Seats are keyed by `(list_slot, slot, g)`: one request/sub-block owns its own seat set, so
-        // blocks of the same launch never overwrite each other (prefill's `n_reqs` sub-blocks share
-        // `seq` and `slot`, not `list_slot`). Slots that have not executed this generation hold an
-        // older `gen` and are ignored, so the read order is a defined cross-layer order.
-        if (a.ballot_ptr != 0ull && a.slot > 0u && rq.list_slot < a.ballot_slots && cap_act >= 4u) {
+        // Decode/verify batches with unique streams set bit 3 (`proto_flags & 8u`) to key ballots by
+        // `rq.seq` so `dual_tail` Coda L23 (`span_set_slot`) reads the same seats as L05..L17
+        // (`page_set_slot`). Prefill sub-blocks share `seq` and stay keyed by `rq.list_slot`.
+        const uint bseat = (rq.proto_flags & 8u) ? rq.seq : rq.list_slot;
+        if (a.ballot_ptr != 0ull && a.slot > 0u && bseat < a.ballot_slots && cap_act >= 4u) {
             const E8BallotSlot * seq_ballots = ((const E8BallotSlot *) a.ballot_ptr)
-                + (ulong) rq.list_slot * (ulong) a.n_slots * NKV;
+                + (ulong) bseat * (ulong) a.n_slots * NKV;
             uint carry_pg[E8_BALLOT_CARRY];
             float carry_z[E8_BALLOT_CARRY];
             #pragma unroll
@@ -1437,7 +1437,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             }
         }
 
-        if (nc >= 8u && ((a.ballot_ptr != 0ull && rq.list_slot < a.ballot_slots) || cap_act >= 8u)) {
+        if (nc >= 8u && ((a.ballot_ptr != 0ull && bseat < a.ballot_slots) || cap_act >= 8u)) {
             // Compute Ballot Z-scores on the pure directional score (excluding query-independent
             // `bq * sp` spread) so high-spread distractors cannot hijack cross-layer ballot carry.
             float best_z = -1.0f;
@@ -1474,9 +1474,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) k_e8_score_select_b(
             const bool hi_z = (best_z >= z_min && best_ci < nc);
             const bool cont_z = (best_z >= (z_min - 0.5f) && best_ci < nc);
             const uint best_lp = cont_z ? (mapped_id ? (n_sinks + best_ci) : MAPPED[n_sinks + best_ci]) : 0xFFFFFFFFu;
-            if (a.ballot_ptr != 0ull && rq.list_slot < a.ballot_slots) {
+            if (a.ballot_ptr != 0ull && bseat < a.ballot_slots) {
                 E8BallotSlot * bs = ((E8BallotSlot *) a.ballot_ptr)
-                    + ((ulong) rq.list_slot * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
+                    + ((ulong) bseat * (ulong) a.n_slots + (ulong) a.slot) * NKV + g;
                 bs->gen = a.ballot_gen;
                 bs->page = hi_z ? best_lp : 0xFFFFFFFFu;
                 bs->z = hi_z ? best_z : 0.0f;
@@ -1944,7 +1944,8 @@ extern "C" __global__ void k_proto_eval_b(
     if (r >= a.n_reqs || g >= NKV) return;
 
     const E8BatchReq rq = ((const E8BatchReq *) a.reqs_ptr)[r];
-    SteinTok * out = ((SteinTok *) a.out_ptr) + (ulong) rq.list_slot * NKV + g;
+    const uint out_slot = (rq.proto_flags & 4u) ? rq.cand_c0 : rq.list_slot;
+    SteinTok * out = ((SteinTok *) a.out_ptr) + (ulong) out_slot * NKV + g;
 
     if (rq.sink_off == 0xFFFFFFFFu) {
         if (tid < 3u) out->l_bg[tid] = -INFINITY;
@@ -2457,6 +2458,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
     const ulong head_id = (ulong) slot * NKV + g;
     const h16 * CB = ((const h16 *) a.cb_ptr) + head_id * ((ulong) (K + 1u) * HD);
     ushort * ASSIGN = ((ushort *) a.assign_ptr) + head_id * ((ulong) a.nc * 2u);
+    float * NORM = (a.norm_ptr != 0ull) ? ((float *) a.norm_ptr + head_id * (ulong) a.norm_stride) : nullptr;
 
     __shared__ float c_norm2[SUBQ_K_MAX]; // 4,096 B
     __shared__ float xlo_sh[HD];          //   512 B
@@ -2488,6 +2490,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
 
         const v4f xl4 = *(const v4f *) &xlo_sh[d0];
         const v4f xh4 = *(const v4f *) &xhi_sh[d0];
+        const float x2_l = 0.5f * simd_sum(dot(xl4, xl4));
+        const float x2_h = 0.5f * simd_sum(dot(xh4, xh4));
         float best_l = 1e30f, best_h = 1e30f;
         uint bl = 0u, bh = 0u;
         for (uint c = sg; c < K; c += 4u) {
@@ -2513,6 +2517,12 @@ extern "C" __global__ void __launch_bounds__(128, 4) k_subq_assign_stream(
             }
             ASSIGN[ci * 2u + 0u] = (ushort) alo;
             ASSIGN[ci * 2u + 1u] = (ushort) ahi;
+            if (NORM != nullptr) {
+                // Exact squared IVF quantization residual: min_c ||x - c||^2 = 2 * (0.5*||x||^2 + min_c(0.5*||c||^2 - x.c))
+                const float d2_l = fmaxf(0.0f, 2.0f * (x2_l + vlo));
+                const float d2_h = fmaxf(0.0f, 2.0f * (x2_h + vhi));
+                NORM[ci] = fmaxf(d2_l, d2_h);
+            }
         }
         threadgroup_barrier(0);
     }
@@ -2618,50 +2628,31 @@ extern "C" __global__ void __launch_bounds__(256, 2) k_subq_build_csr(
         VAR_K[(ulong) b * HD + d] = h16((float) vk);
     }
 
-    // Pass D: page-level outlier skeleton.
+    // Pass D: page-level outlier skeleton ranked by exact IVF quantization residual
+    // (`min_c ||k_half - CB[c]||^2`, written across 100% of pages by `k_subq_assign_stream`).
     threadgroup_barrier(0);
-    h16 * CB = ((h16 *) a.cb_ptr) + head_id * ((ulong) (K + 1u) * HD);
-    float * NORM = (float *) a.norm_ptr + head_id * (ulong) a.norm_stride;
-    const uint warp = tid >> 5u;
-    const uint wlane = tid & 31u;
-    for (uint ci = warp; ci < a.nc; ci += 8u) {
-        const uint key = KEYS[ci];
-        const PageE8Desc desc = DESC_HEAD[key];
-        float sl = 0.0f, sh = 0.0f;
-        #pragma unroll
-        for (uint k = 0u; k < 4u; k++) {
-            const uint dd = wlane + k * 32u;
-            float klo, khi;
-            e8_decode_half_lane(desc, e8_cb_head, dd, wlane, klo, khi);
-            const float mu = float(CB[(ulong) K * HD + dd]);
-            const float cl = klo - mu, ch = khi - mu;
-            sl += cl * cl;
-            sh += ch * ch;
-        }
-        sl = simd_sum(sl);
-        sh = simd_sum(sh);
-        if (wlane == 0u) NORM[ci] = fmaxf(sl, sh);
-    }
-    threadgroup_barrier(0);
-    if (tid == 0u) {
-        const uint M = min(a.skel_m, a.nc);
+    if (tid == 0u && a.skel_ptr != 0ull && a.skel_m > 0u) {
+        const float * NORM = (const float *) a.norm_ptr + head_id * (ulong) a.norm_stride;
+        const uint M = min(min(a.skel_m, (uint) SUBQ_SKEL_M), a.nc);
         uint n = 0u;
-        for (uint ci = 0u; ci < a.nc; ci++) {
-            const float v = NORM[ci];
-            if (n < M || v > sk_v[n - 1u] || (v == sk_v[n - 1u] && ci < sk_ci[n - 1u])) {
-                uint pos = (n < M) ? n : (M - 1u);
-                while (pos > 0u && (v > sk_v[pos - 1u] || (v == sk_v[pos - 1u] && ci < sk_ci[pos - 1u]))) {
-                    sk_v[pos] = sk_v[pos - 1u];
-                    sk_ci[pos] = sk_ci[pos - 1u];
-                    pos--;
+        if (M > 0u && a.norm_ptr != 0ull) {
+            for (uint ci = 0u; ci < a.nc; ci++) {
+                const float v = NORM[ci];
+                if (n < M || v > sk_v[n - 1u] || (v == sk_v[n - 1u] && ci < sk_ci[n - 1u])) {
+                    uint pos = (n < M) ? n : (M - 1u);
+                    while (pos > 0u && (v > sk_v[pos - 1u] || (v == sk_v[pos - 1u] && ci < sk_ci[pos - 1u]))) {
+                        sk_v[pos] = sk_v[pos - 1u];
+                        sk_ci[pos] = sk_ci[pos - 1u];
+                        pos--;
+                    }
+                    sk_v[pos] = v;
+                    sk_ci[pos] = ci;
+                    if (n < M) n++;
                 }
-                sk_v[pos] = v;
-                sk_ci[pos] = ci;
-                if (n < M) n++;
             }
         }
         uint * SKEL = (uint *) a.skel_ptr + head_id * (ulong) a.skel_m;
-        for (uint i = 0u; i < a.skel_m; i++) SKEL[i] = (i < n) ? sk_ci[i] : 0u;
+        for (uint i = 0u; i < a.skel_m; i++) SKEL[i] = (i < n) ? sk_ci[i] : 0xFFFFFFFFu;
     }
 }
 
