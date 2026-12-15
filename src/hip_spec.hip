@@ -144,7 +144,7 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
         } else {
             y = Ab[a.in_off + row];
         }
-        if (a.save_hist) {
+        if ((a.save_hist & 1u) != 0u) {
             HIST[((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH + a.hist_ch_off + row] = y;
         }
         const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
@@ -154,7 +154,9 @@ extern "C" __global__ void k_verify_postconv(void * __b0, void * __b1, void * __
         Ab[a.out_off + row] = v;
     }
 
-    hp[0] = h0; hp[1] = h1; hp[2] = h2;
+    if ((a.save_hist & 2u) == 0u) {
+        hp[0] = h0; hp[1] = h1; hp[2] = h2;
+    }
 }
 
 struct SpecCsRestoreArgs {
@@ -906,7 +908,7 @@ extern "C" __global__ void k_verify_postconv_multi(void * __b0, void * __b1, voi
         } else {
             y = Ab[a.in_off + row];
         }
-        if (a.save_hist) {
+        if ((a.save_hist & 1u) != 0u) {
             HIST[((ulong) a.hist_slot * SPEC_MAX_T + sb) * SPEC_NCH + a.hist_ch_off + row] = y;
         }
         const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
@@ -916,7 +918,9 @@ extern "C" __global__ void k_verify_postconv_multi(void * __b0, void * __b1, voi
         Ab[a.out_off + row] = v;
     }
 
-    hp[0] = h0; hp[1] = h1; hp[2] = h2;
+    if ((a.save_hist & 2u) == 0u) {
+        hp[0] = h0; hp[1] = h1; hp[2] = h2;
+    }
 }
 
 struct VerifyAttnMultiArgs {

@@ -607,6 +607,60 @@ pub(crate) unsafe fn row_iq4xs_q8k(w: *const u8, nb: usize, xd: *const f32, xq: 
     hsum_f32(acc)
 }
 
+/// Two IQ4_XS rows (e.g. gate + up) against one FP32 activation (exact match to GPU `k_moe_gu`).
+/// Shares `x` L1d loads and dual FMA chains across both rows, eliminating 256-element Q8_K outlier crushing.
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+pub(crate) unsafe fn row_iq4xs_f32_2(w0: *const u8, w1: *const u8, nb: usize, x: *const f32) -> (f32, f32) {
+    let lut128 = _mm_loadu_si128(KV_IQ4NL.as_ptr() as *const __m128i);
+    let m4_128 = _mm_set1_epi8(0x0f);
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    for b in 0..nb {
+        let blk0 = w0.add(b * GU_IQ4XS_BLOCK);
+        let blk1 = w1.add(b * GU_IQ4XS_BLOCK);
+        let d0 = h2f(rd_u16(blk0));
+        let d1 = h2f(rd_u16(blk1));
+        let mut sh0 = rd_u16(blk0.add(2)) as u32;
+        let mut sh1 = rd_u16(blk1.add(2)) as u32;
+        let sl0 = rd_u32(blk0.add(4));
+        let sl1 = rd_u32(blk1.add(4));
+        let qs0 = blk0.add(8);
+        let qs1 = blk1.add(8);
+        let xbase = x.add(b * QK);
+        for ib in 0..8usize {
+            let ls0 = ((((sl0 >> (4 * ib)) & 0xFu32) | ((sh0 << 4) & 0x30u32)) as i32 - 32) as f32;
+            let ls1 = ((((sl1 >> (4 * ib)) & 0xFu32) | ((sh1 << 4) & 0x30u32)) as i32 - 32) as f32;
+            sh0 >>= 2;
+            sh1 >>= 2;
+            let xb = xbase.add(32 * ib);
+            let x0 = _mm256_loadu_ps(xb);
+            let x1 = _mm256_loadu_ps(xb.add(8));
+            let x2 = _mm256_loadu_ps(xb.add(16));
+            let x3 = _mm256_loadu_ps(xb.add(24));
+
+            let q0 = _mm_loadu_si128(qs0.add(16 * ib) as *const __m128i);
+            let v0lo = _mm_shuffle_epi8(lut128, _mm_and_si128(q0, m4_128));
+            let v0hi = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q0, 4), m4_128));
+            let a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0lo)), x0);
+            let b0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0lo, 8))), x1);
+            let a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0hi)), x2, a0);
+            let b0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0hi, 8))), x3, b0);
+            acc0 = _mm256_fmadd_ps(_mm256_add_ps(a0, b0), _mm256_set1_ps(d0 * ls0), acc0);
+
+            let q1 = _mm_loadu_si128(qs1.add(16 * ib) as *const __m128i);
+            let v1lo = _mm_shuffle_epi8(lut128, _mm_and_si128(q1, m4_128));
+            let v1hi = _mm_shuffle_epi8(lut128, _mm_and_si128(_mm_srli_epi16(q1, 4), m4_128));
+            let a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1lo)), x0);
+            let b1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v1lo, 8))), x1);
+            let a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1hi)), x2, a1);
+            let b1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v1hi, 8))), x3, b1);
+            acc1 = _mm256_fmadd_ps(_mm256_add_ps(a1, b1), _mm256_set1_ps(d1 * ls1), acc1);
+        }
+    }
+    (hsum_f32(acc0), hsum_f32(acc1))
+}
+
 /// One IQ4_XS row (136 B / 256 weights) against a Q8_K activation with precomputed `xu = |xq|`.
 /// Zero YMM register spills, single-uop `_mm256_madd_epi16(p16, ls)`, 2x sub-block unroll,
 /// and `hsum_f32` hoisted out of the block loop.
@@ -2454,6 +2508,35 @@ mod tests {
         let got = unsafe { row_iq4xs_q8k(w.as_ptr(), nb, xd.as_ptr(), xq.as_ptr()) };
         let e = (want - got).abs() / want.abs().max(1e-6);
         assert!(e < 1e-6, "iq4xs row: ref {want} simd {got} rel {e}");
+
+        // Verify exact fp32 dual-row dot `row_iq4xs_f32_2` against scalar double-precision dequant.
+        let w2 = iq4xs_row(nb, &mut seed);
+        let ref_f32 = |row: &[u8]| -> f64 {
+            let mut sum = 0.0f64;
+            for b in 0..nb {
+                let blk = &row[b * GU_IQ4XS_BLOCK..];
+                let d = f16_at(blk, 0) as f64;
+                let sh = u16::from_le_bytes([blk[2], blk[3]]) as u32;
+                let sl = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let qs = &blk[8..136];
+                for ib in 0..8usize {
+                    let ls = ((((sl >> (4 * ib)) & 0xFu32) | (((sh >> (2 * ib)) & 0x3u32) << 4)) as i32 - 32) as f64;
+                    let mut s = 0.0f64;
+                    for l in 0..16usize {
+                        let q = qs[16 * ib + l];
+                        s += KV_IQ4NL[(q & 0xF) as usize] as f64 * x[b * QK + 32 * ib + l] as f64;
+                        s += KV_IQ4NL[(q >> 4) as usize] as f64 * x[b * QK + 32 * ib + 16 + l] as f64;
+                    }
+                    sum += d * ls * s;
+                }
+            }
+            sum
+        };
+        let (f0, f1) = unsafe { row_iq4xs_f32_2(w.as_ptr(), w2.as_ptr(), nb, x.as_ptr()) };
+        for (idx, (got_v, want_v)) in [(f0 as f64, ref_f32(&w)), (f1 as f64, ref_f32(&w2))].into_iter().enumerate() {
+            let rel = (want_v - got_v).abs() / want_v.abs().max(1e-6);
+            assert!(rel < 1e-5, "iq4xs_f32_2[{idx}]: ref {want_v} simd {got_v} rel {rel}");
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod e8_desc;
 mod loop_kv;
 mod prefill_bitexact;
 mod prefill_page_set;
+mod soft_apc_loopcd;
 mod streams_snap_batch;
 
 /// Pin the reference kernel geometry for a bit-exact single-vs-batched comparison, restoring the

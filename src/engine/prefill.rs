@@ -18,6 +18,17 @@ type PackedMetaOffs = (
 /// Offsets into `packed_meta` for single-stream sparse prefill's 1-launch `k_attn_b_*_packed`.
 type SingleSparseMeta = (usize, usize, u32, u32, u32, u32, u32, u32, bool, bool);
 
+/// Layout returned by Gigadecode Lazy Soft-APC CB #1 (`encode_prefill_packed_lazy_p1`) so CB #2
+/// can scatter contrasted logits/topk back into `self.act`.
+pub(super) struct LazyPackedP1 {
+    pub logits_off: u32,
+    pub row_stride: usize,
+    pub amax_rel: u32,
+    pub fout_src_off: u32,
+    pub snap_nvec: usize,
+    pub want_tok_idxs: Vec<usize>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PfSparseSub {
     seq: usize,
@@ -638,10 +649,14 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(&e, C_OMIX, &[j]);
-            if cd {
+            let cd_mode = self.loop_cd_mode();
+            if cd && cd_mode == LoopCdMode::Legacy {
                 self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
             } else {
                 self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                if cd {
+                    self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
+                }
             }
             self.apply_qualia_logits(&e, ar.logits, 0, 1);
             if argmax {
@@ -1168,8 +1183,290 @@ impl Engine {
     /// of up to `self.chunk` total tokens across independent prefilling (`len > 1`) and decoding
     /// (`len == 1`) sequences in a single forward pass (shared tiled dense & MoE GEMMs, streamed outer
     /// weights, `k_attn_b_*_packed` for prefill tiles, `k_attn_paged_*_b` + Quest + VRAM hot-cache
+    /// True when `prefill_packed*` (including mixed Sarathi prefill+decode up to `B=64`) should
+    /// run Two-CB Compacted Lazy Read-Only Soft-APC LoopCD. Pure multi-stream prefill (`all len > 1`,
+    /// no decode tokens) stays on Single-CB `encode_prefill_packed_core` + 60-CU `apply_vhead_softapc`
+    /// to avoid per-segment CB sync bubbles.
+    #[inline]
+    fn can_lazy_prefill_packed(&self, segs: &[PackedSeg]) -> bool {
+        let want_count = segs.iter().filter(|s| s.want_logits).count();
+        want_count >= 1
+            && want_count <= MAX_BATCH
+            && self.lazy_loop_cd_on(true)
+            && !strict_parity()
+            && segs.iter().any(|s| s.want_logits && s.len == 1)
+    }
+
+    /// Two-CB Compacted Lazy Read-Only Soft-APC LoopCD for mixed prefill+decode (`prefill_packed*` /
+    /// Sarathi `step_unified`, up to `B=64` decode + prefill chunks in one pass).
+    /// - CB #1 runs all tokens through the 48 real layers + 1× batched LM-head + `k_vhead_check_b`
+    ///   (emitting `K_head <= 1` streams immediately).
+    /// - CB #2 compacts ONLY the `K_head > 1` `len == 1` decode tokens into ONE `BatchDec`
+    ///   Read-Only Contrast Coda on exact pre-real-tail `cs_bak` (plus `prefill_contrast` only for
+    ///   any `len > 1` / `skip_full` prefill segment whose last token has `K_head > 1`), then runs
+    ///   ONE `k_mv_vhead_b` + CB #2 sampling.
+    fn prefill_packed_lazy(
+        &self,
+        segs: &[PackedSeg],
+        skip_full: Option<&[bool]>,
+        do_sample: bool,
+        write_compact: bool,
+        mirror_single_ar_logits: bool,
+    ) -> (CmdBuf, LazyPackedP1) {
+        let total_t: usize = segs.iter().map(|s| s.len).sum();
+        if self.ba.get().cap < total_t {
+            self.gpu.sync();
+            self.ensure_batch(total_t);
+        }
+        let seg_skip_full = |si: usize| skip_full.map_or(false, |sf| sf[si]);
+        let mut want_segs: Vec<(usize, PackedSeg, bool)> = Vec::new(); // (wi, seg, is_ro_dec)
+        let mut want_items: Vec<(usize, usize)> = Vec::new();
+        let mut want_samps: Vec<BatchSample> = Vec::new();
+        for (si, &s) in segs.iter().enumerate() {
+            if !s.want_logits { continue; }
+            let wi = want_segs.len();
+            let is_ro_dec = s.len == 1 && !seg_skip_full(si);
+            want_segs.push((wi, s, is_ro_dec));
+            want_items.push((s.seq, s.p0 + s.len - 1));
+            want_samps.push(s.sample);
+        }
+        let want_count = want_segs.len();
+        let alpha = self.loop_cd.get();
+        let has_qlog = self.has_qualia_logits();
+        let all_greedy = want_samps.iter().all(|s| s.is_greedy());
+        let max_k_tk: u32 = want_samps.iter()
+            .map(|sp| if sp.is_greedy() { 64 } else { sp.top_k.clamp(1, 128).max(64) as u32 })
+            .max()
+            .unwrap_or(64);
+        let out_idxs: Vec<u32> = want_items.iter()
+            .map(|&(seq, pos)| (self.tok_base(seq) + pos + 1) as u32)
+            .collect();
+        let compact_opt = if write_compact { Some(self.compact_tok_off() as u32) } else { None };
+
+        // ---- CB #1: mixed prefill + decode real forward + batched LM-head + V_head check
+        let cb1 = self.gpu.cmd();
+        let p1 = self.encode_prefill_packed_core(&cb1, segs, false, do_sample, write_compact, None, skip_full, true)
+            .expect("lazy_cd_p1 metadata");
+        cb1.commit();
+        cb1.waitUntilCompleted();
+
+        let counts = self.read_vhead_counts(want_count);
+        let active: Vec<usize> = (0..want_count).filter(|&wi| counts[wi] > 1).collect();
+        self.lazy_cd_skips.set(self.lazy_cd_skips.get() + (want_count - active.len()) as u64);
+        self.lazy_cd_runs.set(self.lazy_cd_runs.get() + active.len() as u64);
+        let need_mirror = mirror_single_ar_logits && want_count == 1;
+
+        if active.is_empty() {
+            if !has_qlog && !need_mirror {
+                return (cb1, p1);
+            }
+            let cb2 = self.gpu.cmd();
+            let e2 = Enc::new(&cb2);
+            self.bind(&e2);
+            if has_qlog {
+                self.apply_qualia_logits(&e2, p1.logits_off, p1.row_stride as u32, want_count);
+                if do_sample {
+                    self.encode_batch_sample(
+                        &e2, &want_items, &want_samps,
+                        p1.row_stride as u32, p1.logits_off, p1.logits_off + p1.amax_rel, compact_opt,
+                    );
+                }
+            }
+            if need_mirror {
+                let act_b = self.act.borrow();
+                self.copy_f32(&e2, &act_b, p1.logits_off, &act_b, self.ar.logits, self.n_vocab as u32);
+                self.copy_f32(&e2, &act_b, p1.fout_src_off, &act_b, self.ar.fout, E as u32);
+            }
+            e2.end();
+            cb2.commit();
+            return (cb2, p1);
+        }
+
+        // ---- CB #2: partition active tokens into compacted Read-Only decode vs prefill contrast
+        let mut active_dec: Vec<usize> = Vec::new();
+        let mut active_pf: Vec<usize> = Vec::new();
+        for &wi in &active {
+            if want_segs[wi].2 { active_dec.push(wi); } else { active_pf.push(wi); }
+        }
+        let saved_qgates = self.read_qualia_gates();
+        let sk_off = self.ba.get().sk;
+
+        // 1. Compacted Read-Only Contrast Coda for active `len == 1` decode tokens (up to B=64!)
+        if !active_dec.is_empty() {
+            let md = active_dec.len();
+            let dec_items: Vec<(usize, usize)> = active_dec.iter().map(|&wi| want_items[wi]).collect();
+            let dec_seqs: Vec<usize> = dec_items.iter().map(|&(seq, _)| seq).collect();
+            let dec_tok_idxs: Vec<usize> = active_dec.iter().map(|&wi| p1.want_tok_idxs[wi]).collect();
+            self.batch_arena_ex(md, 1);
+            if self.has_think_only_qualia() {
+                let st_ptr = self.qualia_think_state.contents().as_ptr() as *const u32;
+                let bits: Vec<bool> = dec_items.iter().map(|&(seq, _)| unsafe { *st_ptr.add(seq) != 0 }).collect();
+                self.set_think_bits_from_vec(&bits);
+            }
+            if let Some(ref sg) = saved_qgates {
+                self.write_qualia_gates_compacted(sg, &dec_tok_idxs);
+            }
+            let shared_plan2 = self.prepare_shared_read_plan(&dec_items);
+            let bd = self.batched.borrow();
+            let d = bd.as_ref().unwrap();
+            let cb_d = self.gpu.cmd();
+            let e_d = Enc::new(&cb_d);
+            self.bind_batch(&e_d, d);
+            for vi in 0..p1.snap_nvec {
+                for (j, &wi) in active_dec.iter().enumerate() {
+                    self.copy_f32(&e_d, &self.cd_snap_buf, ((vi * want_count + wi) * E) as u32,
+                                  &d.buf, (j * d.stride) as u32 + Arena::vec(vi + 1), E as u32);
+                }
+            }
+            let mut st: Vec<usize> = (1..p1.snap_nvec).collect();
+            let mut early = p1.snap_nvec;
+            let mut va2 = VecAlloc { next: p1.snap_nvec + 1, n: N_VEC };
+            self.done.set(N_SLOT);
+            e_d.buf(&self.cs_bak, 0, 4);
+            self.wstream_begin_tail(md);
+            {
+                let _ro_guard = self.enter_ro_cd_tail();
+                for ip in LOOP_END..N_PHYS {
+                    early = self.layer_batch(&e_d, &dec_items, &dec_seqs, d, ip, ip, early, &mut st, None, &mut va2, &[], shared_plan2.as_ref());
+                }
+            }
+            e_d.buf(&self.cs, 0, 4);
+            self.wstream_end();
+            self.output_mix_batch(&e_d, early, &st, self.ar.fout2, d, md);
+            {
+                let act_b = self.act.borrow();
+                for j in 0..md {
+                    self.copy_f32(&e_d, &d.buf, (j * d.stride) as u32 + self.ar.fout2,
+                                  &act_b, sk_off + (j * E) as u32, E as u32);
+                }
+            }
+            // Fast path (99% of Sarathi mixed steps): no active prefill tail -> finish in this single CB #2!
+            if active_pf.is_empty() {
+                let mut vflags = 1u32;
+                if do_sample && !has_qlog {
+                    if all_greedy { vflags |= 4; } else { vflags |= 2; }
+                }
+                let active_out_idxs: Vec<u32> = active_dec.iter().map(|&wi| out_idxs[wi]).collect();
+                self.apply_vhead_softapc_ex(
+                    &e_d, md, max_k_tk, sk_off, E as u32,
+                    p1.logits_off, p1.row_stride as u32,
+                    p1.logits_off + p1.amax_rel, p1.row_stride as u32,
+                    alpha, vflags, Some(&active_dec),
+                    (vflags & 4 != 0).then_some(active_out_idxs.as_slice()),
+                    compact_opt,
+                );
+                if has_qlog {
+                    self.apply_qualia_logits(&e_d, p1.logits_off, p1.row_stride as u32, want_count);
+                    if do_sample {
+                        self.encode_batch_sample(
+                            &e_d, &want_items, &want_samps,
+                            p1.row_stride as u32, p1.logits_off, p1.logits_off + p1.amax_rel, compact_opt,
+                        );
+                    }
+                } else if do_sample && !all_greedy {
+                    self.encode_batch_sample_lazy_p2(
+                        &e_d, &want_items, &want_samps, &active_dec,
+                        p1.row_stride as u32, p1.logits_off + p1.amax_rel, compact_opt,
+                    );
+                }
+                if need_mirror {
+                    let act_b = self.act.borrow();
+                    self.copy_f32(&e_d, &act_b, p1.logits_off, &act_b, self.ar.logits, self.n_vocab as u32);
+                    self.copy_f32(&e_d, &act_b, p1.fout_src_off, &act_b, self.ar.fout, E as u32);
+                }
+                e_d.end();
+                cb_d.commit();
+                return (cb_d, p1);
+            }
+            e_d.end();
+            cb_d.commit();
+            if saved_qgates.is_some() {
+                // Ensure `active_dec` finished reading `vals_buf` before rewriting for `active_pf`.
+                cb_d.waitUntilCompleted();
+            }
+        }
+
+        // 2. Active `len > 1` / `skip_full` prefill segments (0 or 1 on chunk boundaries) + unified Soft-APC
+        let mut active_ordered: Vec<usize> = active_dec;
+        let md = active_ordered.len();
+        for (k, &wi) in active_pf.iter().enumerate() {
+            if let Some(ref sg) = saved_qgates {
+                self.write_qualia_gates_compacted(sg, &[p1.want_tok_idxs[wi]]);
+            }
+            let cb_p = self.gpu.cmd();
+            let mut cx = Cx { e: Enc::new(&cb_p), cb: None };
+            self.bind(&cx.e);
+            let mut dv = Vec::with_capacity(p1.snap_nvec);
+            {
+                let act_b = self.act.borrow();
+                for vi in 0..p1.snap_nvec {
+                    let v_slot = vi + 1;
+                    dv.push(v_slot);
+                    self.copy_f32(&cx.e, &self.cd_snap_buf, ((vi * want_count + wi) * E) as u32,
+                                  &act_b, Arena::vec(v_slot), E as u32);
+                }
+            }
+            let (_, seg, _) = want_segs[wi];
+            self.prefill_contrast(&mut cx, seg.seq, seg.p0 + seg.len - 1, &dv);
+            self.bind(&cx.e);
+            {
+                let act_b = self.act.borrow();
+                self.copy_f32(&cx.e, &act_b, self.ar.fout2, &act_b, sk_off + ((md + k) * E) as u32, E as u32);
+            }
+            cx.e.end();
+            cb_p.commit();
+            if saved_qgates.is_some() && k + 1 < active_pf.len() {
+                cb_p.waitUntilCompleted();
+            }
+            active_ordered.push(wi);
+        }
+
+        let m_tot = active_ordered.len();
+        let cb_fin = self.gpu.cmd();
+        let e_fin = Enc::new(&cb_fin);
+        self.bind(&e_fin);
+        let mut vflags = 1u32;
+        if do_sample && !has_qlog {
+            if all_greedy { vflags |= 4; } else { vflags |= 2; }
+        }
+        let active_out_idxs: Vec<u32> = active_ordered.iter().map(|&wi| out_idxs[wi]).collect();
+        self.apply_vhead_softapc_ex(
+            &e_fin, m_tot, max_k_tk, sk_off, E as u32,
+            p1.logits_off, p1.row_stride as u32,
+            p1.logits_off + p1.amax_rel, p1.row_stride as u32,
+            alpha, vflags, Some(&active_ordered),
+            (vflags & 4 != 0).then_some(active_out_idxs.as_slice()),
+            compact_opt,
+        );
+        if has_qlog {
+            self.apply_qualia_logits(&e_fin, p1.logits_off, p1.row_stride as u32, want_count);
+            if do_sample {
+                self.encode_batch_sample(
+                    &e_fin, &want_items, &want_samps,
+                    p1.row_stride as u32, p1.logits_off, p1.logits_off + p1.amax_rel, compact_opt,
+                );
+            }
+        } else if do_sample && !all_greedy {
+            self.encode_batch_sample_lazy_p2(
+                &e_fin, &want_items, &want_samps, &active_ordered,
+                p1.row_stride as u32, p1.logits_off + p1.amax_rel, compact_opt,
+            );
+        }
+        if need_mirror {
+            let act_b = self.act.borrow();
+            self.copy_f32(&e_fin, &act_b, p1.logits_off, &act_b, self.ar.logits, self.n_vocab as u32);
+            self.copy_f32(&e_fin, &act_b, p1.fout_src_off, &act_b, self.ar.fout, E as u32);
+        }
+        e_fin.end();
+        cb_fin.commit();
+        (cb_fin, p1)
+    }
+
     /// for decode tokens, and one batched `k_gemm_qx` LM head + GPU sampling).
     pub fn prefill_packed(&self, segs: &[PackedSeg]) -> CmdBuf {
+        if self.can_lazy_prefill_packed(segs) {
+            return self.prefill_packed_lazy(segs, None, true, false, true).0;
+        }
         let cb = self.gpu.cmd();
         self.encode_prefill_packed(&cb, segs);
         cb.commit();
@@ -1180,8 +1477,11 @@ impl Engine {
     /// over already-mounted NoPE full-attention pages).
     pub fn prefill_packed_ex(&self, segs: &[PackedSeg], skip_full: &[bool]) -> CmdBuf {
         assert_eq!(segs.len(), skip_full.len());
+        if self.can_lazy_prefill_packed(segs) {
+            return self.prefill_packed_lazy(segs, Some(skip_full), true, false, true).0;
+        }
         let cb = self.gpu.cmd();
-        self.encode_prefill_packed_core(&cb, segs, false, true, false, None, Some(skip_full));
+        self.encode_prefill_packed_core(&cb, segs, false, true, false, None, Some(skip_full), false);
         cb.commit();
         cb
     }
@@ -1200,9 +1500,26 @@ impl Engine {
         let mut out = vec![None; segs.len()];
         let want_count = segs.iter().filter(|s| s.want_logits).count();
         let any_cap = segs.iter().zip(capture).any(|(s, &c)| s.want_logits && c);
+        if self.can_lazy_prefill_packed(segs) {
+            let (cb, p1) = self.prefill_packed_lazy(segs, skip_full, true, want_count > 0, false);
+            cb.waitUntilCompleted();
+            if any_cap {
+                let act = self.act.borrow();
+                let mut wi = 0usize;
+                for (i, s) in segs.iter().enumerate() {
+                    if s.want_logits {
+                        if capture[i] {
+                            out[i] = Some(act.read_range::<f32>((p1.logits_off as usize + wi * p1.row_stride) * 4, self.n_vocab));
+                        }
+                        wi += 1;
+                    }
+                }
+            }
+            return out;
+        }
         if !any_cap {
             let cb = self.gpu.cmd();
-            self.encode_prefill_packed_core(&cb, segs, false, true, want_count > 0, None, skip_full);
+            self.encode_prefill_packed_core(&cb, segs, false, true, want_count > 0, None, skip_full, false);
             cb.commit();
             cb.waitUntilCompleted();
             return out;
@@ -1210,7 +1527,7 @@ impl Engine {
         let cd = self.loop_cd.get() != 0.0;
         if want_count <= 1 {
             let cb = self.gpu.cmd();
-            self.encode_prefill_packed_core(&cb, segs, false, true, want_count > 0, None, skip_full);
+            self.encode_prefill_packed_core(&cb, segs, false, true, want_count > 0, None, skip_full, false);
             cb.commit();
             cb.waitUntilCompleted();
             for (i, s) in segs.iter().enumerate() {
@@ -1229,7 +1546,7 @@ impl Engine {
         self.ensure_batch(total_t);
         self.ensure_batch_logits(total_t, want_count);
         let cb = self.gpu.cmd();
-        self.encode_prefill_packed_core(&cb, segs, false, true, true, None, skip_full);
+        self.encode_prefill_packed_core(&cb, segs, false, true, true, None, skip_full, false);
         cb.commit();
         cb.waitUntilCompleted();
         let b = self.ba.get();
@@ -1264,9 +1581,22 @@ impl Engine {
     fn prefill_packed_with_logits_opt(&self, segs: &[PackedSeg], skip_full: Option<&[bool]>) -> Vec<Option<Vec<f32>>> {
         let mut out = vec![None; segs.len()];
         let want_count = segs.iter().filter(|s| s.want_logits).count();
+        if self.can_lazy_prefill_packed(segs) {
+            let (cb, p1) = self.prefill_packed_lazy(segs, skip_full, true, false, false);
+            cb.waitUntilCompleted();
+            let act = self.act.borrow();
+            let mut wi = 0usize;
+            for (i, s) in segs.iter().enumerate() {
+                if s.want_logits {
+                    out[i] = Some(act.read_range::<f32>((p1.logits_off as usize + wi * p1.row_stride) * 4, self.n_vocab));
+                    wi += 1;
+                }
+            }
+            return out;
+        }
         if want_count <= 1 {
             let cb = self.gpu.cmd();
-            self.encode_prefill_packed_core(&cb, segs, false, true, false, None, skip_full);
+            self.encode_prefill_packed_core(&cb, segs, false, true, false, None, skip_full, false);
             cb.commit();
             cb.waitUntilCompleted();
             for (i, s) in segs.iter().enumerate() {
@@ -1277,7 +1607,7 @@ impl Engine {
         // Multiple segments wanting logits: capture each into a BatchDec slice during the pass.
         self.batch_arena(want_count.min(MVB_NT).max(want_count));
         let cb = self.gpu.cmd();
-        self.encode_prefill_packed_core(&cb, segs, true, true, false, None, skip_full);
+        self.encode_prefill_packed_core(&cb, segs, true, true, false, None, skip_full, false);
         cb.commit();
         cb.waitUntilCompleted();
         let mut wi = 0usize;
@@ -1355,7 +1685,18 @@ impl Engine {
         do_sample: bool,
         write_compact: bool,
     ) {
-        self.encode_prefill_packed_core(cb, segs, capture_multi_logits, do_sample, write_compact, None, None);
+        self.encode_prefill_packed_core(cb, segs, capture_multi_logits, do_sample, write_compact, None, None, false);
+    }
+
+    pub(super) fn encode_prefill_packed_lazy_p1(
+        &self,
+        cb: &CmdBuf,
+        segs: &[PackedSeg],
+        do_sample: bool,
+        write_compact: bool,
+    ) -> LazyPackedP1 {
+        self.encode_prefill_packed_core(cb, segs, false, do_sample, write_compact, None, None, true)
+            .expect("lazy_cd_p1 metadata")
     }
 
     pub(super) fn encode_prefill_packed_wide_verify(
@@ -1366,7 +1707,7 @@ impl Engine {
         need_logits: bool,
         wide_topk: Option<&[u32]>,
     ) {
-        self.encode_prefill_packed_core(cb, segs, false, true, true, Some((hist_stride, need_logits, wide_topk)), None);
+        self.encode_prefill_packed_core(cb, segs, false, true, true, Some((hist_stride, need_logits, wide_topk)), None, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1379,7 +1720,8 @@ impl Engine {
         write_compact: bool,
         wide_verify: Option<(usize, bool, Option<&[u32]>)>,
         skip_full: Option<&[bool]>,
-    ) {
+        lazy_cd_p1: bool,
+    ) -> Option<LazyPackedP1> {
         assert!(self.paged_mode, "packed prefill requires paged KV");
         assert!(!segs.is_empty(), "packed prefill needs at least one segment");
         if let Some(sf) = skip_full {
@@ -1415,12 +1757,12 @@ impl Engine {
         // Batched tiled-GEMM `--loop-cd` contrast tail: runs the 6-layer contrast tail once across
         // all `all_dec` or `wide_verify` tokens into `fout2` (`b.sk`), blends `(1+a)*fout - a*fout2`
         // before ONE tiled `k_gemm_qx` LM-head pass (saves 40x serial contrast tails & 2x LM-head reads!).
-        let cd_batched = cd && split_dec && (is_wide_verify || (want_count >= 2 && all_dec && want_count == total_t));
+        let cd_batched = cd && split_dec && (is_wide_verify || (!strict_parity() && want_count >= 2 && all_dec && want_count == total_t));
         if is_wide_verify {
             let logits_rows = if wide_need_logits && !use_topk { total_t } else { total_t.min(MAX_BATCH) };
             let topk_floats = if use_topk { total_t * 256 } else { 0 };
             self.ensure_batch_logits_cap_ex(total_t, total_t, logits_rows, topk_floats);
-        } else if want_count >= 2 && (!cd || cd_batched) {
+        } else if (want_count >= 2 && !strict_parity() && (!cd || cd_batched)) || (lazy_cd_p1 && want_count >= 1) {
             self.ensure_batch_logits(total_t, want_count);
         }
         if is_wide_verify || !all_dec || !self.has_think_only_qualia() {
@@ -1863,6 +2205,8 @@ impl Engine {
         self.apply_embd_overrides(&e, b.vec(0), &ovr_spans);
 
         let mut cd_snaps: Vec<(usize, usize, u32)> = Vec::new(); // (seg_idx, n_vecs, sk_off)
+        let mut lazy_snap_nvec = 0usize;
+        let mut lazy_out: Option<LazyPackedP1> = None;
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
@@ -1892,7 +2236,28 @@ impl Engine {
             if !bak_slots.is_empty() { self.packed_loopkv_bak(&e, 1, total_t, &bak_slots, &meta_offs); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
             if cd && pass == cd_pass {
-                if cd_batched {
+                if lazy_cd_p1 {
+                    let nvec = blocks.len() + 1;
+                    assert!(nvec <= 4, "lazy_cd_p1 expected <= 4 state vectors, got {nvec}");
+                    lazy_snap_nvec = nvec;
+                    let act_b = self.act.borrow();
+                    if all_dec && want_count == total_t {
+                        for (vi, &v) in blocks.iter().chain(std::iter::once(&cur)).enumerate() {
+                            self.copy_f32(&e, &act_b, b.vec(v), &self.cd_snap_buf, (vi * want_count * E) as u32, (total_t * E) as u32);
+                        }
+                    } else {
+                        for (vi, &v) in blocks.iter().chain(std::iter::once(&cur)).enumerate() {
+                            let mut wi = 0usize;
+                            for (si, s) in segs.iter().enumerate() {
+                                if !s.want_logits { continue; }
+                                let last = ((seg_t0[si] + s.len - 1) * E) as u32;
+                                self.copy_f32(&e, &act_b, b.vec(v) + last, &self.cd_snap_buf, ((vi * want_count + wi) * E) as u32, E as u32);
+                                wi += 1;
+                            }
+                        }
+                    }
+                    e.buf(&act_b, 0, 2);
+                } else if cd_batched {
                     assert!(b.sk + (total_t * E) as u32 <= b.phase_base, "cd_batched fout2 overflowed b.sk..phase_base");
                     for (bi, s) in segs.iter().enumerate() {
                         self.cs_bak_tok(&e, s.seq, bi, 0);
@@ -1901,11 +2266,12 @@ impl Engine {
                     let mut early_blocks = blocks.clone();
                     let mut early_va = VecAlloc { next: va.next, n: B_NVEC };
                     let early_pinned = [prelude, bank.0, bank.1];
-                    self.in_cd_tail.set(true);
-                    for ip in LOOP_END..N_PHYS {
-                        early_cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_subs, &sum_pages, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, early_cur, &mut early_blocks, None, &mut early_va, &early_pinned);
+                    {
+                        let _cd_guard = self.enter_cd_tail();
+                        for ip in LOOP_END..N_PHYS {
+                            early_cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_subs, &sum_pages, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, early_cur, &mut early_blocks, None, &mut early_va, &early_pinned);
+                        }
                     }
-                    self.in_cd_tail.set(false);
                     let mut st_e: Vec<u32> = early_blocks.iter().map(|&v| b.vec(v)).collect();
                     st_e.push(b.vec(early_cur));
                     let j_e = self.mix_job_off(&st_e, self.output_res_query as i32, 1, &[b.sk], &[self.output_norm as i32], E as u32);
@@ -1932,6 +2298,13 @@ impl Engine {
                 }
             }
         }
+        if lazy_cd_p1 {
+            for (si, s) in segs.iter().enumerate() {
+                if s.want_logits && s.len == 1 && !seg_skip_full(si) {
+                    self.cs_bak(&e, s.seq, 0);
+                }
+            }
+        }
         for ip in LOOP_END..N_PHYS {
             cur = self.layer_b_packed(&e, total_t, segs, &dec_segs, &pf_sparse_subs, &sum_pages, hist_stride_opt, meta_offs, &kivi_defer_tails, ip, ip, cur, &mut blocks, None, &mut va, &[]);
         }
@@ -1953,7 +2326,8 @@ impl Engine {
             st_all.push(b.vec(cur));
             let j_all = self.mix_job_off(&st_all, self.output_res_query as i32, 1, &[fout_all_off], &[self.output_norm as i32], E as u32);
             self.mix_t(&e, C_OMIX, &[j_all], total_t);
-            if cd_batched {
+            let cd_mode = self.loop_cd_mode();
+            if cd_batched && cd_mode == LoopCdMode::Legacy {
                 let n = (total_t * E) as u32;
                 let ba = BlendF32Args { dst_off: fout_all_off, src_off: b.sk, n, pad: 0, a: 1.0 + alpha, b: -alpha, pad2: [0.0; 2] };
                 self.go(&e, C_LOOPCD, "k_blend_f32", &ba, ((n as usize).div_ceil(256), 1, 1), 256);
@@ -1973,6 +2347,14 @@ impl Engine {
                 let mut lm_seg = Self::gseg(&self.output, fout_all_off + (c0 * E) as u32, chunk_logits_off);
                 lm_seg.ldo = row_stride as u32;
                 self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
+                if cd_batched && cd_mode != LoopCdMode::Legacy {
+                    self.apply_vhead_softapc(
+                        &e, cn, b.sk + (c0 * E) as u32, E as u32,
+                        chunk_logits_off, row_stride as u32,
+                        chunk_logits_off + amax_rel, row_stride as u32,
+                        alpha,
+                    );
+                }
                 self.apply_qualia_logits(&e, chunk_logits_off, row_stride as u32, cn);
                 let mut am = ArgmaxBatchArgs {
                     logits_off: chunk_logits_off,
@@ -2013,7 +2395,7 @@ impl Engine {
             } else if wide_need_logits {
                 self.wide_logits_view.set(Some((logits_off as usize, row_stride, total_t)));
             }
-        } else if want_count >= 2 && (!cd || cd_batched) {
+        } else if (want_count >= 2 && !strict_parity() && (!cd || cd_batched)) || (lazy_cd_p1 && want_count >= 1) {
             let mut want_tok_idxs: Vec<usize> = Vec::with_capacity(want_count);
             let mut want_items: Vec<(usize, usize)> = Vec::with_capacity(want_count);
             let mut want_samps: Vec<BatchSample> = Vec::with_capacity(want_count);
@@ -2045,7 +2427,8 @@ impl Engine {
                 }
                 compact_off
             };
-            if cd_batched {
+            let cd_mode = self.loop_cd_mode();
+            if cd_batched && !lazy_cd_p1 && cd_mode == LoopCdMode::Legacy {
                 // Linearity of lm_head: W @ ((1+alpha)*fout - alpha*fout2) == (1+alpha)*(W@fout) - alpha*(W@fout2).
                 let n = (want_count * E) as u32;
                 let ba = BlendF32Args { dst_off: fout_src_off, src_off: b.sk, n, pad: 0, a: 1.0 + alpha, b: -alpha, pad2: [0.0; 2] };
@@ -2056,11 +2439,57 @@ impl Engine {
             let vocab_pad = align64(self.ar.vocab_pad as usize);
             let row_stride = vocab_pad + 512;
             let amax_rel = vocab_pad as u32;
+            if lazy_cd_p1 {
+                assert!(want_count <= MAX_BATCH, "lazy_cd_p1 want_count {want_count} > {MAX_BATCH}");
+                if want_count == 1 {
+                    self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, fout_src_off, logits_off)]);
+                } else {
+                    let mut lm_seg = Self::gseg(&self.output, fout_src_off, logits_off);
+                    lm_seg.ldo = row_stride as u32;
+                    self.gemm(&e, C_LMHEAD, &[lm_seg], want_count);
+                }
+                let has_qlog = self.has_qualia_logits();
+                let all_greedy = want_samps.iter().all(|s| s.is_greedy());
+                let top_ks: Vec<u32> = want_samps.iter()
+                    .map(|sp| if sp.is_greedy() { 64 } else { sp.top_k.clamp(1, 128).max(64) as u32 })
+                    .collect();
+                let out_idxs: Vec<u32> = want_items.iter()
+                    .map(|&(seq, pos)| (self.tok_base(seq) + pos + 1) as u32)
+                    .collect();
+                let compact_opt = if write_compact { Some(self.compact_tok_off() as u32) } else { None };
+                let greedy_cb1 = do_sample && all_greedy && !has_qlog;
+                let need_full_topk = do_sample && !all_greedy && !has_qlog;
+                self.vhead_check_batch(
+                    &e, want_count, &top_ks,
+                    logits_off, row_stride as u32,
+                    logits_off + amax_rel, row_stride as u32,
+                    need_full_topk,
+                    greedy_cb1.then_some((out_idxs.as_slice(), compact_opt)),
+                );
+                if do_sample && !all_greedy && !has_qlog {
+                    self.encode_batch_sample_lazy_p1(
+                        &e, &want_items, &want_samps,
+                        row_stride as u32, logits_off + amax_rel, compact_opt,
+                    );
+                }
+                lazy_out = Some(LazyPackedP1 {
+                    logits_off, row_stride, amax_rel, fout_src_off, snap_nvec: lazy_snap_nvec, want_tok_idxs,
+                });
+            } else {
             for c0 in (0..want_count).step_by(MAX_BATCH) {
                 let cn = (want_count - c0).min(MAX_BATCH);
                 let mut lm_seg = Self::gseg(&self.output, fout_src_off + (c0 * E) as u32, logits_off);
                 lm_seg.ldo = row_stride as u32;
                 self.gemm(&e, C_LMHEAD, &[lm_seg], cn);
+                if cd_batched && cd_mode != LoopCdMode::Legacy {
+                    let e0 = b.sk + (c0 * E) as u32;
+                    self.apply_vhead_softapc(
+                        &e, cn, e0, E as u32,
+                        logits_off, row_stride as u32,
+                        logits_off + amax_rel, row_stride as u32,
+                        alpha,
+                    );
+                }
                 self.apply_qualia_logits(&e, logits_off, row_stride as u32, cn);
                 if capture_multi_logits {
                     let bd = self.batched.borrow();
@@ -2098,6 +2527,7 @@ impl Engine {
                     );
                 }
             }
+            }
         } else if want_count > 0 {
             // Single want_logits segment (or --loop-cd contrast): preserves exact `ar.fout`/`ar.logits` path.
             let mut wi = 0usize;
@@ -2125,10 +2555,14 @@ impl Engine {
                 st.push(b.vec(cur) + last);
                 let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
                 self.mix(&e, C_OMIX, &[j]);
-                if cd {
+                let cd_mode = self.loop_cd_mode();
+                if cd && cd_mode == LoopCdMode::Legacy {
                     self.mv_loopcd(&e, ar.fout, ar.fout2, ar.logits, alpha);
                 } else {
                     self.mv(&e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+                    if cd {
+                        self.apply_vhead_softapc(&e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
+                    }
                 }
                 self.apply_qualia_logits(&e, ar.logits, 0, 1);
                 if capture_multi_logits {
@@ -2153,6 +2587,7 @@ impl Engine {
         self.wstream_end();
         self.in_packed.set(prev_in_packed);
         e.end();
+        lazy_out
     }
 
     /// Dispatch batched decode attention (`k_attn_paged[_kivi][_listed]_b`, `packed_mode = 1`)

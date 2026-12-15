@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 #include <vector>
 #include <random>
 
@@ -190,6 +191,302 @@ int main() {
                 (void) stray;
             }
         }
+    }
+
+    // ---- 60-CU parallel V_head extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`)
+    //      and post-softcap LSE-conserving Soft-APC (`k_mv_vhead_b`)
+    {
+        const uint nv = 20003;                     // deliberately not a multiple of 64 or 256
+        const uint ntok = 4;
+        const uint stride = ((nv + 63) / 64) * 64 + 512;
+        const uint amax_rel = ((nv + 63) / 64) * 64;
+        const float softcap = 30.0f;
+        const float apc_thr = logf(10.0f);         // alpha_apc = 0.10
+        auto sc_d = [&](double x) { return softcap * tanh(x / softcap); };
+
+        std::vector<float> A(ntok * stride, 0.f);
+        std::uniform_real_distribution<float> Uv(-5.f, 5.f);
+        for (uint b = 0; b < ntok; b++) {
+            float * lg = A.data() + b * stride;
+            for (uint i = 0; i < nv; i++) lg[i] = Uv(rng);
+            // poison tk[0..256] with stale values to prove finalize clears stale slots!
+            for (uint j = 0; j < 256; j++) lg[amax_rel + j] = 999.f;
+        }
+        // Stream 0: single clear winner (|V_head| == 1)
+        A[0 * stride + 777] = 18.0f;
+        // Stream 1: 5 competing peaks inside apc_thr (all others <= 5.0)
+        A[1 * stride + 100] = 14.0f;
+        A[1 * stride + 5001] = 13.5f;
+        A[1 * stride + 12345] = 12.8f;
+        A[1 * stride + 19999] = 12.1f;
+        A[1 * stride + 42] = 11.9f;
+        // Stream 2: exact tie at top-1 (lowest ID must win)
+        A[2 * stride + 9000] = 16.0f;
+        A[2 * stride + 123] = 16.0f;
+        A[2 * stride + 15000] = 15.0f;
+        // Stream 3: near-saturated logits (tanh plateau compresses large raw gap 65 vs 46 -> 29.22 vs 27.32 <= apc_thr!)
+        A[3 * stride + 888] = 65.0f;
+        A[3 * stride + 889] = 46.0f;
+
+        float * dA2 = nullptr; hipMalloc(&dA2, A.size() * 4);
+        hipMemcpy(dA2, A.data(), A.size() * 4, hipMemcpyHostToDevice);
+        int * dToks = nullptr; hipMalloc(&dToks, 64 * 4);
+        std::vector<int> init_toks(64, -1);
+        hipMemcpy(dToks, init_toks.data(), 64 * 4, hipMemcpyHostToDevice);
+        uint * dCnt = nullptr; hipMalloc(&dCnt, 64 * 4);
+
+        VHeadExtArgs ve; memset(&ve, 0, sizeof(ve));
+        ve.logits_off = 0; ve.n_vocab = nv; ve.topk_off = amax_rel;
+        ve.l_stride = stride; ve.tk_stride = stride; ve.ntok = ntok;
+        ve.compact_off = 32; ve.write_tok_on_skip = 1;
+        ve.apc_thr = apc_thr; ve.softcap = softcap;
+        for (uint b = 0; b < ntok; b++) ve.out_idx[b] = b;
+
+        void * dVe = nullptr; hipMalloc(&dVe, sizeof(ve));
+        hipMemcpy(dVe, &ve, sizeof(ve), hipMemcpyHostToDevice);
+        hipFunction_t fmax, fcol, ffin;
+        hipGetFuncBySymbol(&fmax, (const void *) k_vhead_max_b);
+        hipGetFuncBySymbol(&fcol, (const void *) k_vhead_collect_b);
+        hipGetFuncBySymbol(&ffin, (const void *) k_vhead_finalize_b);
+        void * p6[6] = { &dS, &dS, &dA2, &dS, &dS, &dVe };
+        void * p9[9] = { &dS, &dS, &dA2, &dS, &dS, &dVe, &dToks, &dS, &dCnt };
+        hipModuleLaunchKernel(fmax, 64, ntok, 1, 256, 1, 1, 0, s, p6, nullptr);
+        hipModuleLaunchKernel(fcol, 64, ntok, 1, 256, 1, 1, 0, s, p6, nullptr);
+        hipModuleLaunchKernel(ffin, ntok, 1, 1, 128, 1, 1, 0, s, p9, nullptr);
+        if (hipDeviceSynchronize()) { printf("k_vhead_* failed\n"); return 1; }
+
+        std::vector<uint> got_cnt(ntok);
+        std::vector<int> got_toks(64);
+        std::vector<float> got_A(A.size());
+        hipMemcpy(got_cnt.data(), dCnt, ntok * 4, hipMemcpyDeviceToHost);
+        hipMemcpy(got_toks.data(), dToks, 64 * 4, hipMemcpyDeviceToHost);
+        hipMemcpy(got_A.data(), dA2, A.size() * 4, hipMemcpyDeviceToHost);
+
+        uint ext_err = 0;
+        for (uint b = 0; b < ntok; b++) {
+            const float * lg = A.data() + b * stride;
+            double mv = -1e30; uint mi = 0x7fffffffu;
+            for (uint i = 0; i < nv; i++) {
+                if (lg[i] > mv || (lg[i] == mv && i < mi)) { mv = lg[i]; mi = i; }
+            }
+            double top1_c = sc_d(mv);
+            std::vector<std::pair<float, uint>> ref;
+            for (uint i = 0; i < nv; i++) {
+                if (top1_c - sc_d(lg[i]) <= apc_thr + 1e-6) ref.push_back({lg[i], i});
+            }
+            std::sort(ref.begin(), ref.end(), [](auto & x, auto & y) {
+                return x.first > y.first || (x.first == y.first && x.second < y.second);
+            });
+            uint exp_k = (uint) std::min<size_t>(ref.size(), 64);
+            if (got_cnt[b] != exp_k) ext_err++;
+            const float * tk = got_A.data() + b * stride + amax_rel;
+            for (uint j = 0; j < exp_k; j++) {
+                uint gid; memcpy(&gid, &tk[128 + j], 4);
+                if (gid != ref[j].second || tk[j] != ref[j].first) ext_err++;
+            }
+            // verify stale entries past exp_k are cleared
+            for (uint j = exp_k; j < 64; j++) {
+                uint gid; memcpy(&gid, &tk[128 + j], 4);
+                if (gid != 0x7fffffffu) ext_err++;
+            }
+        }
+        // stream 0 (|V_head|==1) must write greedy argmax 777; streams 1..3 (>1) must leave toks untouched (-1)
+        if (got_toks[0] != 777 || got_toks[32 + 0] != 777) ext_err++;
+        for (uint b = 1; b < ntok; b++) if (got_toks[b] != -1 || got_toks[32 + b] != -1) ext_err++;
+        check("k_vhead_extract_b (4 streams)", (double) ext_err, 0.0);
+
+        // Verify k_mv_vhead_b identity preservation (alpha=1e-30) + compacted dst_b remap + greedy emit
+        const uint kdim = 64;                      // 2 Q8_0 blocks (68 bytes/row)
+        const uint rbytes = (kdim / 32) * 34;
+        std::vector<uchar> W(nv * rbytes, 0);
+        for (uint r = 0; r < nv; r++) {
+            for (uint blk = 0; blk < kdim / 32; blk++) {
+                uchar * bp = W.data() + r * rbytes + blk * 34;
+                // f16 scale = 0.0625 (0x2c00)
+                bp[0] = 0x00; bp[1] = 0x2c;
+                for (uint q = 0; q < 32; q++) bp[2 + q] = (uchar) (signed char) (((r + q) % 15) - 7);
+            }
+        }
+        // Append early0 vectors at end of A for 2 compacted active streams (streams 1 and 2)
+        const uint e0_off = (uint) got_A.size();
+        got_A.resize(e0_off + 2 * kdim, 0.f);
+        for (uint i = 0; i < 2 * kdim; i++) got_A[e0_off + i] = 0.5f;
+        uchar * dW = nullptr; hipMalloc(&dW, W.size());
+        hipMemcpy(dW, W.data(), W.size(), hipMemcpyHostToDevice);
+        hipFree(dA2);
+        hipMalloc(&dA2, got_A.size() * 4);
+        hipMemcpy(dA2, got_A.data(), got_A.size() * 4, hipMemcpyHostToDevice);
+
+        VHeadCdArgs va; memset(&va, 0, sizeof(va));
+        va.row_bytes = rbytes; va.wtype = 8; va.k_dim = kdim; va.n_vocab = nv;
+        va.ntok = 2; va.top_k = 64; va.early0_off = e0_off; va.h_stride = kdim;
+        va.logits_off = 0; va.l_stride = stride; va.topk_off = amax_rel; va.tk_stride = stride;
+        va.flags = 1u | 4u | 8u; va.compact_off = 32;
+        va.alpha = 1e-30f; va.apc_thr = apc_thr; va.softcap = softcap;
+        va.dst_b[0] = 1; va.dst_b[1] = 2;
+        va.out_idx[0] = 1; va.out_idx[1] = 2;
+        void * dVa = nullptr; hipMalloc(&dVa, sizeof(va));
+        hipMemcpy(dVa, &va, sizeof(va), hipMemcpyHostToDevice);
+        hipFunction_t fcd; hipGetFuncBySymbol(&fcd, (const void *) k_mv_vhead_b);
+        void * p7[7] = { &dW, &dS, &dA2, &dS, &dS, &dVa, &dToks };
+        hipModuleLaunchKernel(fcd, 2, 1, 1, 256, 1, 1, 0, s, p7, nullptr);
+        if (hipDeviceSynchronize()) { printf("k_mv_vhead_b failed\n"); return 1; }
+
+        std::vector<float> after(got_A.size());
+        hipMemcpy(after.data(), dA2, got_A.size() * 4, hipMemcpyDeviceToHost);
+        hipMemcpy(got_toks.data(), dToks, 64 * 4, hipMemcpyDeviceToHost);
+        uint id_err = 0;
+        for (uint b : {1u, 2u}) {
+            for (uint i = 0; i < nv; i++) {
+                uint u0, u1;
+                memcpy(&u0, &A[b * stride + i], 4);
+                memcpy(&u1, &after[b * stride + i], 4);
+                if (u0 != u1) id_err++;
+            }
+        }
+        if (got_toks[1] != 100 || got_toks[32 + 1] != 100) id_err++;
+        if (got_toks[2] != 123 || got_toks[32 + 2] != 123) id_err++;
+        check("k_mv_vhead_b 1e-30 + remap", (double) id_err, 0.0);
+
+        // Verify k_mv_vhead_b with real alpha=0.35 + flags=1|2|4|8 against double-precision CPU reference!
+        // Make early0 strongly prefer token 100 so contrast flips stream 1's argmax to 5001!
+        for (uint blk = 0; blk < kdim / 32; blk++) {
+            uchar * bp = W.data() + 100 * rbytes + blk * 34;
+            bp[0] = 0x00; bp[1] = 0x3c; // f16 1.0
+            for (uint q = 0; q < 32; q++) bp[2 + q] = (uchar) (signed char) 20;
+            uchar * bp2 = W.data() + 5001 * rbytes + blk * 34;
+            bp2[0] = 0x00; bp2[1] = 0x3c; // f16 1.0
+            for (uint q = 0; q < 32; q++) bp2[2 + q] = (uchar) (signed char) -20;
+        }
+        hipMemcpy(dW, W.data(), W.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dA2, got_A.data(), got_A.size() * 4, hipMemcpyHostToDevice);
+        va.alpha = 0.35f;
+        va.flags = 1u | 2u | 4u | 8u;
+        hipMemcpy(dVa, &va, sizeof(va), hipMemcpyHostToDevice);
+        hipModuleLaunchKernel(fcd, 2, 1, 1, 256, 1, 1, 0, s, p7, nullptr);
+        if (hipDeviceSynchronize()) { printf("k_mv_vhead_b alpha=0.35 failed\n"); return 1; }
+        hipMemcpy(after.data(), dA2, got_A.size() * 4, hipMemcpyDeviceToHost);
+        hipMemcpy(got_toks.data(), dToks, 64 * 4, hipMemcpyDeviceToHost);
+
+        auto dot_q8_ref = [&](uint row, const float * x) {
+            // match quant_x_i8 + dot_q8_0_w
+            double sum = 0.0;
+            for (uint blk = 0; blk < kdim / 32; blk++) {
+                float mx = 0.f;
+                for (uint q = 0; q < 32; q++) mx = fmaxf(mx, fabsf(x[blk * 32 + q]));
+                float xd = mx / 127.f;
+                float inv = xd > 0.f ? (1.f / xd) : 0.f;
+                const uchar * bp = W.data() + row * rbytes + blk * 34;
+                ushort h16 = (ushort) bp[0] | ((ushort) bp[1] << 8);
+                uint hs = (uint) (h16 >> 15) << 31, he = (h16 >> 10) & 31u, hm = h16 & 1023u;
+                uint hu = (he == 0u) ? (hs | (hm << 13)) : (hs | ((he + 112u) << 23) | (hm << 13));
+                float wd; memcpy(&wd, &hu, 4);
+                int isum = 0;
+                for (uint q = 0; q < 32; q++) {
+                    int xq = (int) rintf(x[blk * 32 + q] * inv);
+                    isum += (int) (signed char) bp[2 + q] * xq;
+                }
+                sum += (double) wd * (double) xd * (double) isum;
+            }
+            return sum;
+        };
+        double worst_cd = 0.0;
+        uint sort_err = 0, stray_cd = 0;
+        for (uint ci = 0; ci < 2; ci++) {
+            uint b = va.dst_b[ci];
+            const float * x0 = got_A.data() + e0_off + ci * kdim;
+            const float * tk0 = got_A.data() + b * stride + amax_rel;
+            uint kh = got_cnt[b];
+            std::vector<double> c2(kh), scd(kh);
+            std::vector<uint> ids(kh);
+            double me = sc_d(tk0[0]), mc = -1e30;
+            for (uint j = 0; j < kh; j++) {
+                memcpy(&ids[j], &tk0[128 + j], 4);
+                c2[j] = sc_d(tk0[j]);
+                double c0 = sc_d(dot_q8_ref(ids[j], x0));
+                scd[j] = (1.0 + 0.35) * c2[j] - 0.35 * c0;
+                if (scd[j] > mc) mc = scd[j];
+            }
+            double se = 0.0, sc = 0.0;
+            for (uint j = 0; j < kh; j++) { se += exp(c2[j] - me); sc += exp(scd[j] - mc); }
+            double shift = (me + log(se)) - (mc + log(sc));
+            std::vector<std::pair<float, uint>> exp_sorted;
+            std::vector<bool> in_vh(nv, false);
+            for (uint j = 0; j < kh; j++) {
+                double tc = scd[j] + shift;
+                double u = std::fmin(std::fmax(tc / softcap, -0.99999), 0.99999);
+                double zref = softcap * atanh(u);
+                worst_cd = std::fmax(worst_cd, fabs(zref - (double) after[b * stride + ids[j]]));
+                exp_sorted.push_back({after[b * stride + ids[j]], ids[j]});
+                in_vh[ids[j]] = true;
+            }
+            for (uint i = 0; i < nv; i++) {
+                if (!in_vh[i] && after[b * stride + i] != A[b * stride + i]) stray_cd++;
+            }
+            std::sort(exp_sorted.begin(), exp_sorted.end(), [](auto & x, auto & y) {
+                return x.first > y.first || (x.first == y.first && x.second < y.second);
+            });
+            const float * tk1 = after.data() + b * stride + amax_rel;
+            for (uint j = 0; j < kh; j++) {
+                uint gid; memcpy(&gid, &tk1[128 + j], 4);
+                if (gid != exp_sorted[j].second || tk1[j] != exp_sorted[j].first) sort_err++;
+            }
+            if (got_toks[b] != (int) exp_sorted[0].second || got_toks[32 + b] != (int) exp_sorted[0].second) sort_err++;
+        }
+        // Confirm stream 1 actually flipped argmax from 100 -> 5001 under alpha=0.35!
+        if (got_toks[1] != 5001) sort_err++;
+        check("k_mv_vhead_b alpha=0.35 math", worst_cd, 1e-3);
+        check("k_mv_vhead_b alpha=0.35 sort+flip", (double) (sort_err + stray_cd), 0.0);
+
+        // Verify |V_head_raw| > 128 deterministic radix fallback + rank-65 guard + all-NaN clamp!
+        {
+            const uint ntok2 = 2;
+            std::vector<float> Aov(ntok2 * stride, -10.0f);
+            // Stream 0: 200 tokens inside apc_thr (distinct descending values at known indices)
+            for (uint r = 0; r < 200; r++) {
+                uint idx = (r * 97 + 13) % nv;
+                Aov[0 * stride + idx] = 10.0f - 0.005f * (float) r;
+            }
+            // Stream 1: all-NaN logits -> must clamp pick to 0 (not 0x7fffffff)
+            for (uint i = 0; i < nv; i++) Aov[1 * stride + i] = NAN;
+            float * dAov = nullptr; hipMalloc(&dAov, Aov.size() * 4);
+            hipMemcpy(dAov, Aov.data(), Aov.size() * 4, hipMemcpyHostToDevice);
+            std::vector<int> t2(64, -1);
+            hipMemcpy(dToks, t2.data(), 64 * 4, hipMemcpyHostToDevice);
+            VHeadExtArgs ve2; memset(&ve2, 0, sizeof(ve2));
+            ve2.logits_off = 0; ve2.n_vocab = nv; ve2.topk_off = amax_rel;
+            ve2.l_stride = stride; ve2.tk_stride = stride; ve2.ntok = ntok2;
+            ve2.compact_off = 32; ve2.write_tok_on_skip = 1;
+            ve2.apc_thr = apc_thr; ve2.softcap = softcap;
+            ve2.out_idx[0] = 0; ve2.out_idx[1] = 1;
+            hipMemcpy(dVe, &ve2, sizeof(ve2), hipMemcpyHostToDevice);
+            void * p6b[6] = { &dS, &dS, &dAov, &dS, &dS, &dVe };
+            void * p9b[9] = { &dS, &dS, &dAov, &dS, &dS, &dVe, &dToks, &dS, &dCnt };
+            hipModuleLaunchKernel(fmax, 64, ntok2, 1, 256, 1, 1, 0, s, p6b, nullptr);
+            hipModuleLaunchKernel(fcol, 64, ntok2, 1, 256, 1, 1, 0, s, p6b, nullptr);
+            hipModuleLaunchKernel(ffin, ntok2, 1, 1, 128, 1, 1, 0, s, p9b, nullptr);
+            if (hipDeviceSynchronize()) { printf("k_vhead overflow+NaN failed\n"); return 1; }
+            std::vector<float> got_ov(Aov.size());
+            std::vector<uint> cnt2(ntok2);
+            hipMemcpy(got_ov.data(), dAov, Aov.size() * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(cnt2.data(), dCnt, ntok2 * 4, hipMemcpyDeviceToHost);
+            hipMemcpy(t2.data(), dToks, 64 * 4, hipMemcpyDeviceToHost);
+            uint ov_err = 0;
+            if (cnt2[0] != 64u) ov_err++;
+            const float * tk_ov = got_ov.data() + amax_rel;
+            for (uint r = 0; r < 64; r++) {
+                uint exp_id = (r * 97 + 13) % nv;
+                uint gid; memcpy(&gid, &tk_ov[128 + r], 4);
+                if (gid != exp_id) ov_err++;
+            }
+            uint r65_id; memcpy(&r65_id, &tk_ov[258], 4);
+            if (r65_id != ((64u * 97u + 13u) % nv)) ov_err++;
+            if (t2[1] != 0 || t2[33] != 0) ov_err++;
+            check("k_vhead >128 radix + r65 + NaN", (double) ov_err, 0.0);
+            hipFree(dAov);
+        }
+
+        hipFree(dW); hipFree(dVa); hipFree(dVe); hipFree(dCnt); hipFree(dToks); hipFree(dA2);
     }
 
     printf(fails ? "%d FAILED\n" : "all ok\n", fails);

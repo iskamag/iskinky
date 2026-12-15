@@ -4315,6 +4315,7 @@ impl<'a> PagedBatchEngine<'a> {
                 p.free_pages(0) >= need_s && p.free_pages(1) >= need_f
             };
             let can_pipe = !ldump
+                && !self.eng.lazy_loop_cd_on(true)
                 && self.queue.is_empty()
                 && self.active.len() == 1
                 && self.cpu_worker.is_none()
