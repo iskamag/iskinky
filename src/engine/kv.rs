@@ -1582,6 +1582,9 @@ impl Engine {
         if self.sparse_on() {
             return self.sparse_step_on(seq, pos, logits, argmax);
         }
+        if self.lazy_loop_cd_on(logits) {
+            return self.step_lazy_on(seq, pos, argmax);
+        }
         let cb = self.gpu.cmd();
         if !self.tier_on() { self.encode_step_on(seq, &cb, pos, logits, argmax); cb.commit(); return cb; }
         let t = self.tier.as_ref().unwrap();
@@ -3649,6 +3652,9 @@ impl Engine {
     pub(super) fn sparse_step_on(&self, seq: usize, pos: usize, logits: bool, argmax: bool) -> CmdBuf {
         if pos > 0 && pos % crate::paged::KV_BLK == 0 {
             self.summarize_full_pages(seq, pos / crate::paged::KV_BLK, pos);
+        }
+        if self.lazy_loop_cd_on(logits) {
+            return self.step_lazy_on(seq, pos, argmax);
         }
         let cb = self.gpu.cmd();
         let mut cx = Cx { e: Enc::new(&cb), cb: Some(cb) };

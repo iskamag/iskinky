@@ -543,7 +543,12 @@ extern "C" __global__ void k_sample_topk_b(
     const ushort tid = (ushort) threadIdx.x;
     const SampleStream & st = a.s[b];
     const uint K = min(max(st.top_k, 1u), SAMPLE_MAX_K);
-    const float * tk = A + (ulong) b * a.tstride + a.topk_off;
+    // `st.pad > 0` remaps compacted lazy-CD stream `b` to original row `db = st.pad - 1` in `topk` & `compact_off`.
+    const uint db = (st.pad != 0u) ? (st.pad - 1u) : b;
+    const float * tk = A + (ulong) db * a.tstride + a.topk_off;
+    // `a.pad0 & 1`: lazy LoopCD CB #1 — skip streams with `K_head > 1` (written at `tk[256]`) so RNG
+    // is NOT advanced until CB #2 finishes Soft-APC contrast on those streams!
+    if ((a.pad0 & 1u) != 0u && ((const uint *) tk)[256u] > 1u) return;
 
     __shared__ float p[SAMPLE_MAX_K];
     __shared__ uint id[SAMPLE_MAX_K];
@@ -591,7 +596,7 @@ extern "C" __global__ void k_sample_topk_b(
             }
         }
         toks[st.out_idx] = (int) pick;
-        if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + b] = (int) pick;
+        if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + db] = (int) pick;
     }
 }
 

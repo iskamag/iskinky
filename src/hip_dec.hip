@@ -35,6 +35,20 @@ __device__ __forceinline__ void deq16_any(const uchar * row, uint wtype, uint k0
     deq16(row, wtype, k0, out);
 }
 
+// Read-only-capable mv_epilogue wrapper: `S.epi == 3` computes the exact 4-tap post-conv + residual
+// without mutating `CS` (used by post-real-tail Read-Only Lazy Contrast Coda).
+__device__ __forceinline__ void mv_epilogue_ro(Seg & S, uint row, float y, float * A, float * CS, const uchar * PB) {
+    if (S.epi == 0) { A[S.out_off + row] = y; return; }
+    float * h = CS + S.cs_off + row * 3;
+    const float * w = (const float *) (PB + S.convw_off) + row * 4;
+    const float h0 = h[0], h1 = h[1], h2 = h[2];
+    const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+    if (S.epi != 3) { h[0] = h1; h[1] = h2; h[2] = y; }
+    float o = (y + conv) * 0.4472135954999579f;
+    if (S.res_off >= 0) o += A[S.res_off + row];
+    A[S.out_off + row] = o;
+}
+
 // ------------------------------------------------------------------------------------------------
 // Q4_K superblock = 144 B: d(f16) dmin(f16) scales[12] qs[128]  -> 256 weights.
 // `qs` is consumed in eight 32-byte groups; byte o of group g holds weight g*64+o in its low nibble
@@ -342,7 +356,7 @@ __device__ __forceinline__ void k_mv_body(void * __b0, void * __b1, void * __b2,
         } else {
             for (uint rr = 0; rr < nr; rr++) {
                 const float y = simd_sum(sumf[rr]);
-                if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
+                if (lane == 0 && row0 + rr < S.nrows) mv_epilogue_ro(S, row0 + rr, y, A, CS, PB);
             }
         }
     }
@@ -605,7 +619,7 @@ __device__ __forceinline__ void k_moe_down_body(const uchar * PB, float * A, flo
                 const float * w = (const float *)(PB + a.convw_off) + row * 4;
                 const float h0 = h[0], h1 = h[1], h2 = h[2];
                 const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
-                h[0] = h1; h[1] = h2; h[2] = y;
+                if (a.pad2 != 2u) { h[0] = h1; h[1] = h2; h[2] = y; }
                 A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
             }
         }
@@ -790,6 +804,572 @@ extern "C" __global__ void k_mv_loopcd(void * __b0, void * __b1, void * __b2, vo
         if (lane == 0 && row0 + rr < S.nrows) {
             const uint row = row0 + rr;
             A[S.out_off + row] = (row < a.n_vocab) ? (y0 * scale - y1 * a.alpha) : y0;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Lazy Soft-APC V_head cardinality check (`k_vhead_check_b`):
+// Given top-K descending `(raw_logit, bitcast_u32_id)` produced by `k_topk_logits_b` for `ntok`
+// streams, counts `K_head = |{v : softcap(z_e[v]) >= softcap(z_e[0]) - apc_thr}|` (capped at 64),
+// writes `K_head` to both pinned host buffer `cnt[b]` (`__b8`) and `((uint*)tk)[256]` (for
+// `k_sample_topk_b` lazy skip), and when `write_tok_on_skip != 0 && K_head <= 1` writes the
+// exact greedy argmax `id[0]` directly to `toks[out_idx[b]]` (and `compact_off + b`).
+// Grid = (ntok, 1, 1), block = 64. Slots: __b2 = A, __b5 = args, __b6 = TOKS, __b8 = vhead_cnt_buf.
+struct VHeadCheckArgs {
+    uint n_vocab, ntok, top_k, topk_off;
+    uint tk_stride, compact_off, write_tok_on_skip, pad0;
+    float apc_thr, softcap;
+    uint pad1, pad2;
+    uint out_idx[64];
+};
+
+__device__ __forceinline__ float vhead_softcap(float x, float cap) {
+    return (cap > 0.0f) ? (cap * tanhf(x / cap)) : x;
+}
+
+__device__ __forceinline__ float vhead_inv_softcap(float y, float cap) {
+    if (cap <= 0.0f) return y;
+    const float u = fminf(fmaxf(y / cap, -0.99999f), 0.99999f);
+    return cap * atanhf(u);
+}
+
+__device__ __forceinline__ uint vhead_f32_to_ord(float x) {
+    if (x != x) return 0u;
+    const uint u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// ------------------------------------------------------------------------------------------------
+// 60-CU Parallel V_head Extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`):
+// Replaces single-WG 6-pass `k_topk_logits_b` (~0.8-3.5 ms) for all greedy and Eager Soft-APC
+// callers with a 64-WG parallel L2-cached pass (~0.03 ms):
+//   tk[0..128]   = candidate logits (sorted top K_head after finalize, padded with -INFINITY)
+//   tk[128..256] = candidate token IDs (as uint bits, padded with 0x7fffffffu)
+//   ((uint*)tk)[256] = atomic count during collect -> final K_head <= 64 after finalize
+//   tk[260..324] = 64 partial max values from k_vhead_max_b
+//   tk[324..388] = 64 partial max IDs from k_vhead_max_b
+struct VHeadExtArgs {
+    uint logits_off, n_vocab, topk_off, l_stride;
+    uint tk_stride, ntok, compact_off, write_tok_on_skip;
+    float apc_thr, softcap;
+    uint pad0, pad1;
+    uint out_idx[64];
+};
+
+// Grid = (64, ntok, 1), block = 256. Slots: __b2 = A, __b5 = args.
+extern "C" __global__ void k_vhead_max_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
+{
+    float * A = (float *) __b2;
+    const VHeadExtArgs & a = *(const VHeadExtArgs *) __b5;
+    const uint p = blockIdx.x;
+    const uint b = blockIdx.y;
+    if (b >= a.ntok || p >= 64u) return;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+
+    const uint chunk = (a.n_vocab + 63u) >> 6u;
+    const uint i0 = p * chunk;
+    const uint i1 = min(a.n_vocab, i0 + chunk);
+
+    float mv = -INFINITY;
+    uint  mi = 0x7fffffffu;
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const float v = lg[i];
+        if (v > mv || (v == mv && i < mi)) { mv = v; mi = i; }
+    }
+    #pragma unroll
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        const float ov = __shfl_xor(mv, off, 32);
+        const uint  oi = __shfl_xor(mi, off, 32);
+        if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+    }
+    __shared__ float smv[8];
+    __shared__ uint  smi[8];
+    if (lane == 0u) { smv[sg] = mv; smi[sg] = mi; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = smv[0]; uint bi = smi[0];
+        #pragma unroll
+        for (uint w = 1u; w < 8u; w++) {
+            if (smv[w] > bv || (smv[w] == bv && smi[w] < bi)) { bv = smv[w]; bi = smi[w]; }
+        }
+        tk[260u + p] = bv;
+        tk[324u + p] = __uint_as_float(bi);
+        if (p == 0u) ((uint *) tk)[256u] = 1u;
+    }
+}
+
+// Grid = (64, ntok, 1), block = 256. Slots: __b2 = A, __b5 = args.
+extern "C" __global__ void k_vhead_collect_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5)
+{
+    float * A = (float *) __b2;
+    const VHeadExtArgs & a = *(const VHeadExtArgs *) __b5;
+    const uint p = blockIdx.x;
+    const uint b = blockIdx.y;
+    if (b >= a.ntok || p >= 64u) return;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+
+    __shared__ float smv[2];
+    __shared__ uint  smi[2];
+    __shared__ float s_top1_v;
+    __shared__ uint  s_top1_id;
+
+    if (tid < 64u) {
+        float mv = tk[260u + tid];
+        uint  mi = __float_as_uint(tk[324u + tid]);
+        #pragma unroll
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = __shfl_xor(mv, off, 32);
+            const uint  oi = __shfl_xor(mi, off, 32);
+            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
+        }
+        if (lane == 0u) { smv[sg] = mv; smi[sg] = mi; }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = smv[0]; uint bi = smi[0];
+        if (smv[1] > bv || (smv[1] == bv && smi[1] < bi)) { bv = smv[1]; bi = smi[1]; }
+        s_top1_v = bv;
+        s_top1_id = bi;
+        if (p == 0u) {
+            tk[0] = bv;
+            tk[128u] = __uint_as_float(bi);
+        }
+    }
+    __syncthreads();
+
+    const float top1_v = s_top1_v;
+    const uint  top1_id = s_top1_id;
+    const float top1_c = vhead_softcap(top1_v, a.softcap);
+    float z_lo;
+    if (a.softcap > 0.0f) {
+        const float thr_c = top1_c - a.apc_thr;
+        z_lo = (thr_c <= -a.softcap + 1e-2f) ? -INFINITY : vhead_inv_softcap(thr_c - 1e-3f, a.softcap);
+    } else {
+        z_lo = top1_v - a.apc_thr - 1e-3f;
+    }
+
+    const uint chunk = (a.n_vocab + 63u) >> 6u;
+    const uint i0 = p * chunk;
+    const uint i1 = min(a.n_vocab, i0 + chunk);
+    uint * cnt_ptr = &((uint *) tk)[256u];
+    for (uint i = i0 + tid; i < i1; i += 256u) {
+        const float v = lg[i];
+        if (v >= z_lo && i != top1_id) {
+            if ((top1_c - vhead_softcap(v, a.softcap)) <= a.apc_thr) {
+                const uint slot = atomicAdd(cnt_ptr, 1u);
+                if (slot < 128u) {
+                    tk[slot] = v;
+                    tk[128u + slot] = __uint_as_float(i);
+                }
+            }
+        }
+    }
+}
+
+// Grid = (ntok, 1, 1), block = 128. Slots: __b2 = A, __b5 = args, __b6 = TOKS, __b8 = vhead_cnt_buf.
+extern "C" __global__ void k_vhead_finalize_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+    float * A = (float *) __b2;
+    const VHeadExtArgs & a = *(const VHeadExtArgs *) __b5;
+    int * toks = (int *) __b6;
+    uint * cnt_out = (uint *) __b8;
+    const uint b = blockIdx.x;
+    if (b >= a.ntok) return;
+    const uint tid = threadIdx.x;
+    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+
+    const uint raw_n = ((uint *) tk)[256u];
+    const uint n = min(raw_n, 128u);
+    if (n <= 1u) {
+        if (tid >= 1u && tid < 64u) {
+            tk[tid] = -INFINITY;
+            tk[128u + tid] = __uint_as_float(0x7fffffffu);
+        }
+        if (tid == 0u) {
+            cnt_out[b] = n;
+            ((uint *) tk)[256u] = n;
+            tk[257u] = -INFINITY;
+            ((uint *) tk)[258u] = 0x7fffffffu;
+            if (a.write_tok_on_skip != 0u) {
+                const uint id0 = __float_as_uint(tk[128u]);
+                const int pick = (id0 < a.n_vocab) ? (int) id0 : 0;
+                toks[a.out_idx[b]] = pick;
+                if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + b] = pick;
+            }
+        }
+        return;
+    }
+
+    __shared__ float sv[128];
+    __shared__ uint  si[128];
+    __shared__ uint  rhist[256];
+    __shared__ uint  rpref, rrem, rncand;
+    uint sort_n = n;
+    if (raw_n > 128u) {
+        // Rare overflow fallback (`|V_head_raw| > 128`, e.g. flat/saturated logits or tiny `alpha_apc`):
+        // run deterministic 4-pass radix top-65 selection over `lg[0..n_vocab]` so rank 1..65 are
+        // exact and free of cross-WG `atomicAdd` race conditions.
+        const float * lg = A + (ulong) b * a.l_stride + a.logits_off;
+        const uint K_sel = min(65u, a.n_vocab);
+        if (tid == 0u) { rpref = 0u; rrem = K_sel; }
+        __syncthreads();
+        for (int pass = 0; pass < 4; pass++) {
+            const uint shift = (uint) (24 - pass * 8);
+            const uint pref = rpref;
+            rhist[tid] = 0u;
+            rhist[128u + tid] = 0u;
+            __syncthreads();
+            for (uint i = tid; i < a.n_vocab; i += 128u) {
+                const uint u = vhead_f32_to_ord(lg[i]);
+                if (pass == 0 || (u >> (shift + 8u)) == pref) {
+                    atomicAdd(&rhist[(u >> shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                uint acc = 0u, cb = 0u;
+                for (int bi = 255; bi >= 0; bi--) {
+                    const uint c = rhist[bi];
+                    if (acc + c >= rrem) { cb = (uint) bi; break; }
+                    acc += c;
+                }
+                rpref = (pref << 8u) | cb;
+                rrem -= acc;
+            }
+            __syncthreads();
+        }
+        const uint thresh32 = rpref;
+        if (tid == 0u) rncand = 0u;
+        __syncthreads();
+        for (uint i = tid; i < a.n_vocab; i += 128u) {
+            const float v = lg[i];
+            if (vhead_f32_to_ord(v) > thresh32) {
+                const uint p = atomicAdd(&rncand, 1u);
+                if (p < 128u) { sv[p] = v; si[p] = i; }
+            }
+        }
+        __syncthreads();
+        for (uint base = 0u; base < a.n_vocab; base += 128u) {
+            if (rncand >= 128u) break;
+            const uint i = base + tid;
+            if (i < a.n_vocab) {
+                const float v = lg[i];
+                if (vhead_f32_to_ord(v) == thresh32) {
+                    const uint p = atomicAdd(&rncand, 1u);
+                    if (p < 128u) { sv[p] = v; si[p] = i; }
+                }
+            }
+            __syncthreads();
+        }
+        sort_n = min(rncand, 128u);
+        if (tid >= sort_n) { sv[tid] = -INFINITY; si[tid] = 0x7fffffffu; }
+    } else if (tid < n) {
+        sv[tid] = tk[tid];
+        si[tid] = __float_as_uint(tk[128u + tid]);
+    } else {
+        sv[tid] = -INFINITY;
+        si[tid] = 0x7fffffffu;
+    }
+    __syncthreads();
+
+    for (uint k = 2u; k <= 128u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool asc = ((tid & k) == 0u);
+                const float va = sv[tid], vb = sv[ixj];
+                const uint  ia = si[tid], ib = si[ixj];
+                const bool a_better = (va > vb) || (va == vb && ia < ib);
+                if (asc ? !a_better : a_better) {
+                    sv[tid] = vb; si[tid] = ib;
+                    sv[ixj] = va; si[ixj] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const uint kh = min(sort_n, 64u);
+    if (tid < 64u) {
+        tk[tid] = (tid < kh) ? sv[tid] : -INFINITY;
+        tk[128u + tid] = __uint_as_float((tid < kh) ? si[tid] : 0x7fffffffu);
+    }
+    if (tid == 0u) {
+        cnt_out[b] = kh;
+        ((uint *) tk)[256u] = kh;
+        // Record rank-65 (highest untouched logit outside V_head) when |V_head_raw| > 64 so
+        // k_mv_vhead_b greedy argmax stays exact against full-vocab argmax.
+        if (sort_n > 64u && si[64] < a.n_vocab) {
+            tk[257u] = sv[64];
+            ((uint *) tk)[258u] = si[64];
+        } else {
+            tk[257u] = -INFINITY;
+            ((uint *) tk)[258u] = 0x7fffffffu;
+        }
+    }
+}
+
+extern "C" __global__ void k_vhead_check_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4,
+    void * __b5, void * __b6, void * __b7, void * __b8)
+{
+    float * A = (float *) __b2;
+    const VHeadCheckArgs & a = *(const VHeadCheckArgs *) __b5;
+    int * toks = (int *) __b6;
+    uint * cnt_out = (uint *) __b8;
+    const uint b = blockIdx.x;
+    if (b >= a.ntok) return;
+    const uint tid = threadIdx.x;
+    const uint K_full = min(max(a.top_k, 1u), 128u);
+    const uint K_tk = min(K_full, 64u);
+    float * tk = A + (ulong) b * a.tk_stride + a.topk_off;
+
+    __shared__ float sh_c2[64];
+    __shared__ uint  sh_id[64];
+    if (tid < K_tk) {
+        sh_c2[tid] = vhead_softcap(tk[tid], a.softcap);
+        sh_id[tid] = __float_as_uint(tk[128u + tid]);
+    } else if (tid < 64u) {
+        sh_c2[tid] = -INFINITY;
+        sh_id[tid] = 0x7fffffffu;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const float top1_c = sh_c2[0];
+        uint kh = 0u;
+        for (uint j = 0u; j < K_tk; j++) {
+            if (sh_id[j] < a.n_vocab && (top1_c - sh_c2[j]) <= a.apc_thr) {
+                kh = j + 1u;
+            } else {
+                break;
+            }
+        }
+        cnt_out[b] = kh;
+        ((uint *) tk)[256u] = kh;
+        if (kh == 64u && K_full > 64u) {
+            const uint id64 = __float_as_uint(tk[128u + 64u]);
+            tk[257u] = (id64 < a.n_vocab) ? tk[64u] : -INFINITY;
+            ((uint *) tk)[258u] = (id64 < a.n_vocab) ? id64 : 0x7fffffffu;
+        } else {
+            tk[257u] = -INFINITY;
+            ((uint *) tk)[258u] = 0x7fffffffu;
+        }
+        if (a.write_tok_on_skip != 0u && kh <= 1u) {
+            const int pick = (sh_id[0] < a.n_vocab) ? (int) sh_id[0] : 0;
+            toks[a.out_idx[b]] = pick;
+            if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + b] = pick;
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Post-softcap LSE-Conserving Soft-APC LoopCD over `V_head` (`k_mv_vhead_b`):
+// Given top-K descending `(raw_logit, bitcast_u32_id)` extracted by `k_topk_logits_b` from Pass-2
+// logits `z_e`, computes `V_head = {v : c_e(v) >= c_e(top1) - apc_thr}` (`|V_head| <= 64`, 100% of
+// real Inkling tokens). When `|V_head| <= 1` (or `alpha == 0`), exits immediately as a bit-exact
+// no-op. Otherwise dots ONLY the `K_head` rows of `output.weight` (~37 KiB vs 490 MiB) against
+// `early0`, applies LSE-conserving CFG contrast in post-softcap space
+// `s_tilde = s_cd + (LSE(c_e|V_head) - LSE(s_cd|V_head))`, preserves bit-exact logits when
+// `|s_tilde - c_e| < 1e-12` (identity self-checks `alpha=1e-30`, `pass=2`), and scatters
+// `inv_softcap(s_tilde)` back to `logits[id]` (and optionally re-sorts `topk` / writes argmax).
+//
+// `flags`: bit 0 = scatter `logits[id]`, bit 1 = re-sort `tk[0..top_k]`,
+//          bit 2 = write greedy argmax to `toks[out_idx[b]]` & `compact_off + db`,
+//          bit 3 = use `dst_b[b]` to index `logits`/`topk`/`compact` (compacted lazy CB #2).
+// Grid = (ntok, 1, 1), block = 256 (8 waves of 32 lanes). Slots: __b0 = W, __b2 = A, __b5 = args, __b6 = TOKS.
+struct VHeadCdArgs {
+    uint w_lo, w_hi, row_bytes, wtype;
+    uint k_dim, n_vocab, ntok, top_k;
+    uint early0_off, h_stride, logits_off, l_stride;
+    uint topk_off, tk_stride, flags, compact_off;
+    float alpha, apc_thr, softcap;
+    uint pad0;
+    uchar dst_b[64];
+    uint out_idx[64];
+};
+
+extern "C" __global__ void k_mv_vhead_b(
+    void * __b0, void * __b1, void * __b2, void * __b3, void * __b4, void * __b5, void * __b6)
+{
+    const uchar * W = (const uchar *) __b0;
+    float * A = (float *) __b2;
+    const VHeadCdArgs & a = *(const VHeadCdArgs *) __b5;
+    int * toks = (int *) __b6;
+    const uint b = blockIdx.x;
+    if (b >= a.ntok) return;
+    const uint db = ((a.flags & 8u) != 0u) ? (uint) a.dst_b[b] : b;
+    const uint tid = threadIdx.x;
+    const uint sg = tid >> 5u;
+    const uint lane = tid & 31u;
+    const uint K_tk = min(max(a.top_k, 1u), 128u);
+    float * tk = A + (ulong) db * a.tk_stride + a.topk_off;
+
+    __shared__ float sh_c2[128];
+    __shared__ float sh_c0[128];
+    __shared__ float sh_val[128];
+    __shared__ uint  sh_id[128];
+    __shared__ uint  sh_khead;
+    __shared__ signed char xq0[XQ_MAX];
+    __shared__ float       xd0[XQ_MAX / 32];
+
+    if (tid < 128u) {
+        if (tid < K_tk) {
+            const float raw = tk[tid];
+            sh_val[tid] = raw;
+            sh_c2[tid] = vhead_softcap(raw, a.softcap);
+            sh_id[tid] = __float_as_uint(tk[128u + tid]);
+        } else {
+            sh_val[tid] = -INFINITY;
+            sh_c2[tid] = -INFINITY;
+            sh_id[tid] = 0x7fffffffu;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const float top1_c = sh_c2[0];
+        uint kh = 0u;
+        const uint kcap = min(K_tk, 64u);
+        for (uint j = 0u; j < kcap; j++) {
+            if (sh_id[j] < a.n_vocab && (top1_c - sh_c2[j]) <= a.apc_thr) {
+                kh = j + 1u;
+            } else {
+                break;
+            }
+        }
+        sh_khead = kh;
+        if ((kh <= 1u || a.alpha == 0.0f) && (a.flags & 4u) != 0u) {
+            const int pick = (sh_id[0] < a.n_vocab) ? (int) sh_id[0] : 0;
+            toks[a.out_idx[b]] = pick;
+            if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + db] = pick;
+        }
+    }
+    __syncthreads();
+
+    const uint K_head = sh_khead;
+    if (K_head <= 1u || a.alpha == 0.0f) return;
+
+    const float * x0 = A + (ulong) b * a.h_stride + a.early0_off;
+    if (a.wtype == 8u) {
+        quant_x_i8(x0, a.k_dim, xq0, xd0, tid, blockDim.x);
+        __syncthreads();
+    }
+
+    const ulong wbase = (ulong(a.w_hi) << 32) | a.w_lo;
+    for (uint j = sg; j < K_head; j += 8u) {
+        const uint row_id = sh_id[j];
+        const uchar * wp[1] = { W + wbase + (ulong) row_id * a.row_bytes };
+        float acc0[1] = {0.0f};
+        if (a.wtype == 8u) {
+            dot_q8_0_w<1>(wp, a.k_dim / 32u, xq0, xd0, lane, acc0);
+        } else if (a.wtype == 14u) {
+            dot_q6k_w<1>(wp, a.k_dim / 256u, x0, lane, acc0);
+        } else if (a.wtype == 12u) {
+            dot_q4k_w<1>(wp, a.k_dim / 256u, x0, lane, acc0);
+        }
+        const float r0 = simd_sum(acc0[0]);
+        if (lane == 0u) {
+            sh_c0[j] = vhead_softcap(r0, a.softcap);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        const float s1 = 1.0f + a.alpha;
+        float scd[64];
+        float me = sh_c2[0], mc = -INFINITY;
+        for (uint j = 0u; j < K_head; j++) {
+            const float v = s1 * sh_c2[j] - a.alpha * sh_c0[j];
+            scd[j] = v;
+            if (v > mc) mc = v;
+        }
+        float se = 0.0f, sc = 0.0f;
+        for (uint j = 0u; j < K_head; j++) {
+            se += expf(sh_c2[j] - me);
+            sc += expf(scd[j] - mc);
+        }
+        const float shift = (me + logf(se)) - (mc + logf(sc));
+        float max_st = -INFINITY;
+        float max_delta = 0.0f;
+        for (uint j = 0u; j < K_head; j++) {
+            scd[j] += shift;
+            if (scd[j] > max_st) max_st = scd[j];
+            const float d = fabsf(scd[j] - sh_c2[j]);
+            if (d > max_delta) max_delta = d;
+        }
+        const float extra = (a.softcap > 0.0f && max_delta >= 1e-12f && max_st > (a.softcap - 0.01f))
+            ? (max_st - (a.softcap - 0.01f)) : 0.0f;
+        float * lg = A + (ulong) db * a.l_stride + a.logits_off;
+        float best_val = -INFINITY;
+        uint best_id = sh_id[0];
+        for (uint j = 0u; j < K_head; j++) {
+            const float target_c = scd[j] - extra;
+            // Bit-exact identity preservation for `alpha -> 0` (`1e-30`) and `cd_pass == 2` (`c0 == c2`):
+            // avoid `atanhf(tanhf(x))` 1-ULP round-trip when contrast delta is identically zero.
+            const float z_new = (fabsf(target_c - sh_c2[j]) < 1e-12f)
+                ? sh_val[j]
+                : vhead_inv_softcap(target_c, a.softcap);
+            sh_val[j] = z_new;
+            if ((a.flags & 1u) != 0u) {
+                lg[sh_id[j]] = z_new;
+            }
+            if (z_new > best_val || (z_new == best_val && sh_id[j] < best_id)) {
+                best_val = z_new;
+                best_id = sh_id[j];
+            }
+        }
+        if ((a.flags & 4u) != 0u) {
+            if (K_head == 64u) {
+                const uint r65_id = ((const uint *) tk)[258u];
+                if (r65_id < a.n_vocab) {
+                    const float r65_v = tk[257u];
+                    if (r65_v > best_val || (r65_v == best_val && r65_id < best_id)) {
+                        best_val = r65_v;
+                        best_id = r65_id;
+                    }
+                }
+            }
+            const int pick = (best_id < a.n_vocab) ? (int) best_id : 0;
+            toks[a.out_idx[b]] = pick;
+            if (a.compact_off != 0xFFFFFFFFu) toks[a.compact_off + db] = pick;
+        }
+    }
+    __syncthreads();
+
+    if ((a.flags & 2u) != 0u) {
+        for (uint k = 2u; k <= 128u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                if (tid < 128u) {
+                    const uint ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const bool asc = ((tid & k) == 0u);
+                        const float va = sh_val[tid], vb = sh_val[ixj];
+                        const uint ia = sh_id[tid], ib = sh_id[ixj];
+                        const bool a_better = (va > vb) || (va == vb && ia < ib);
+                        if (asc ? !a_better : a_better) {
+                            sh_val[tid] = vb; sh_id[tid] = ib;
+                            sh_val[ixj] = va; sh_id[ixj] = ia;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        if (tid < K_tk) {
+            tk[tid] = sh_val[tid];
+            tk[128u + tid] = __uint_as_float(sh_id[tid]);
         }
     }
 }
@@ -1103,7 +1683,7 @@ extern "C" __global__ void k_mv_b(void * __b0, void * __b1, void * __b2, void * 
             } else {
                 for (uint rr = 0; rr < nr; rr++) {
                     const float y = simd_sum(sumf[t][rr]);
-                    if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, At, CS + mvb_seq(B.pad, t) * B.cs_stride, PB);
+                    if (lane == 0 && row0 + rr < S.nrows) mv_epilogue_ro(S, row0 + rr, y, At, CS + mvb_seq(B.pad, t) * B.cs_stride, PB);
                 }
             }
         }
@@ -1323,7 +1903,7 @@ __device__ __forceinline__ void k_mv_q8_b_impl(void * __b0, void * __b1, void * 
                 float * At = A + (ulong)t * B.tstride;
                 const uint seq = seq_ptr ? seq_ptr[t] : mvb_seq8(B.pad, Q.pad0, t);
                 float * CSt = CS + (ulong)seq * B.cs_stride;
-                mv_epilogue(S, row, y, At, CSt, PB);
+                mv_epilogue_ro(S, row, y, At, CSt, PB);
             }
         }
     }

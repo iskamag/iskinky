@@ -670,14 +670,16 @@ pub fn weight_budget_with_kv(
         (n_swa * 2 * NKV * max_ctx.min(EXT) * HD * kvb) + (n_full * 2 * NKV * max_ctx * HD * kvb)
     };
     // pbuf (~76 MiB) + decode arena + conv state (~4.2 MiB/stream) + compact BatchDec
-    // (~1.3 MiB/slice + <=26 MiB shared logits chunk) + SpecScratch (~3.7 MiB/stream) + BArena/xq.
+    // (~3.0 MiB/slice + <=26 MiB shared logits chunk) + SpecScratch (~4.2 MiB/stream) + BArena/xq
+    // (+ 128 MiB ROCm/KFD allocator cushion in page-budgeted mode, matching Engine::load_with_opts).
     let bdec_slots = if streams <= MVB_MAX_NT {
         streams.max(crate::specdec::SPEC_MAX_VERIFY) * 2
     } else {
         streams
     };
-    let bdec_mib = (bdec_slots * 14 + 9) / 10 + 28;
-    let act = (112 + 8 * streams.max(1) + bdec_mib) << 20;
+    let bdec_mib = bdec_slots * 3 + 28;
+    let cushion_mib = if page_budget.is_some() { 128 } else { 0 };
+    let act = (112 + 9 * streams.max(1) + bdec_mib + cushion_mib) << 20;
     let batch = chunk * 424 * 1024;
     let reserve: usize = std::env::var("INK_VRAM_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 30);
     let budget = free.saturating_sub(kv + act + batch + reserve + extra_reserve_bytes);

@@ -293,7 +293,9 @@ impl Engine {
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
             // the contrast snapshot (the pass's hidden state and block list) has to be consumed here: the
             // next pass resets `blocks` and hands these arena vectors to the allocator again
-            if cd && pass == cd_pass { self.contrast_logits(cx, seq, pos, cur, &blocks, prelude); }
+            if cd && pass == cd_pass {
+                self.contrast_logits(cx, seq, pos, cur, &blocks, prelude);
+            }
         }
         for ip in LOOP_END..N_PHYS { cur = self.layer(cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         if self.any_kivi() && self.kivi_tail_pos0_override.get().is_none() && (pos + 1) % crate::paged::KV_BLK == 0 {
@@ -302,7 +304,8 @@ impl Engine {
 
         let e = &cx.e;
         if logits {
-            if cd {
+            let cd_mode = self.loop_cd_mode();
+            if cd && cd_mode == LoopCdMode::Legacy {
                 // Fused --loop-cd lm_head: output_mix into ar.fout, then read output.weight ONCE for
                 // both ar.fout (final) and ar.fout2 (deferred early contrast), folding in registers.
                 self.output_mix(e, cur, &blocks, ar.fout);
@@ -311,6 +314,9 @@ impl Engine {
             } else {
                 self.output_logits(e, cur, &blocks, ar.logits);
                 self.record_probe_tap(e, "head_in", 47, ar.fout, E);
+                if cd {
+                    self.apply_vhead_softapc(e, 1, ar.fout2, 0, ar.logits, 0, ar.amax, 0, alpha);
+                }
             }
             self.apply_qualia_logits(e, ar.logits, 0, 1);
         } else if self.probe_wants("head_in", 47) {
@@ -360,6 +366,393 @@ impl Engine {
         self.mv(e, C_LMHEAD, &[Self::seg(&self.output, ar.fout, dst)]);
     }
 
+    /// 60-CU parallel `V_head` extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`):
+    /// ~0.03 ms vs ~0.8-3.5 ms for single-WG `k_topk_logits_b` when full top-K (`T > 0`) is not needed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vhead_extract_fast_batch(
+        &self, e: &Enc, ntok: usize,
+        logits_off: u32, l_stride: u32,
+        topk_off: u32, tk_stride: u32,
+        greedy_out: Option<(&[u32], Option<u32>)>,
+    ) {
+        assert!(ntok >= 1 && ntok <= MAX_BATCH);
+        assert!(
+            matches!(self.output.ty, T_Q8_0 | T_Q6_K | T_Q4_K),
+            "k_mv_vhead_b unsupported output.weight type {}",
+            self.output.ty,
+        );
+        assert!(ntok == 1 || tk_stride >= 512, "vhead_extract_fast_batch requires >=512 floats/row scratch");
+        let mut ve = VHeadExtArgs {
+            logits_off,
+            n_vocab: self.n_vocab as u32,
+            topk_off,
+            l_stride,
+            tk_stride,
+            ntok: ntok as u32,
+            compact_off: greedy_out.and_then(|(_, co)| co).unwrap_or(u32::MAX),
+            write_tok_on_skip: greedy_out.is_some() as u32,
+            apc_thr: self.loop_cd_apc_thr(),
+            softcap: self.softcap,
+            pad0: 0,
+            pad1: 0,
+            out_idx: [0; 64],
+        };
+        if let Some((oi, _)) = greedy_out {
+            assert_eq!(oi.len(), ntok);
+            for (b, &idx) in oi.iter().enumerate() { ve.out_idx[b] = idx; }
+        }
+        self.go(e, C_LOOPCD, "k_vhead_max_b", &ve, (64, ntok, 1), 256);
+        self.go(e, C_LOOPCD, "k_vhead_collect_b", &ve, (64, ntok, 1), 256);
+        e.buf(&self.vhead_cnt_buf, 0, 8);
+        self.go(e, C_LOOPCD, "k_vhead_finalize_b", &ve, (ntok, 1, 1), 128);
+        e.unbind(8);
+    }
+
+    /// Extract `V_head` and count `|V_head|` per stream. When `need_full_topk` is false (all greedy
+    /// or `has_qlog`), uses 60-CU parallel `vhead_extract_fast_batch` (~0.03 ms); when `need_full_topk`
+    /// is true (`T > 0` sampling), uses `k_topk_logits_b` + `k_vhead_check_b` to retain top-`K`.
+    /// Writes `K_head` to pinned `vhead_cnt_buf[0..ntok]` and `((uint*)tk)[256]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn vhead_check_batch(
+        &self, e: &Enc, ntok: usize, top_ks: &[u32],
+        logits_off: u32, l_stride: u32,
+        topk_off: u32, tk_stride: u32,
+        need_full_topk: bool,
+        greedy_out: Option<(&[u32], Option<u32>)>,
+    ) {
+        assert!(ntok >= 1 && ntok <= MAX_BATCH && top_ks.len() == ntok);
+        assert!(ntok == 1 || tk_stride >= 512, "vhead_check_batch requires >=512 floats/row scratch");
+        if !need_full_topk {
+            self.vhead_extract_fast_batch(e, ntok, logits_off, l_stride, topk_off, tk_stride, greedy_out);
+            return;
+        }
+        let mut tk = TopkLogitsBArgs {
+            logits_off, n: self.n_vocab as u32, topk_off, tstride: l_stride,
+            ntok: ntok as u32, pad0: 0, pad1: 0, pad2: 0, top_k: [64; 64],
+        };
+        let max_k = top_ks.iter().copied().max().unwrap_or(64).clamp(64, 128);
+        for b in 0..ntok {
+            tk.top_k[b] = max_k;
+        }
+        self.go(e, C_LOOPCD, "k_topk_logits_b", &tk, (ntok, 1, 1), 256);
+        let mut vc = VHeadCheckArgs {
+            n_vocab: self.n_vocab as u32,
+            ntok: ntok as u32,
+            top_k: max_k,
+            topk_off,
+            tk_stride,
+            compact_off: greedy_out.and_then(|(_, co)| co).unwrap_or(u32::MAX),
+            write_tok_on_skip: greedy_out.is_some() as u32,
+            pad0: 0,
+            apc_thr: self.loop_cd_apc_thr(),
+            softcap: self.softcap,
+            pad1: 0,
+            pad2: 0,
+            out_idx: [0; 64],
+        };
+        if let Some((oi, _)) = greedy_out {
+            assert_eq!(oi.len(), ntok);
+            for (b, &idx) in oi.iter().enumerate() { vc.out_idx[b] = idx; }
+        }
+        e.buf(&self.vhead_cnt_buf, 0, 8);
+        self.go(e, C_LOOPCD, "k_vhead_check_b", &vc, (ntok, 1, 1), 64);
+        e.unbind(8);
+    }
+
+    /// Apply post-softcap LSE-conserving Soft-APC over `V_head` (`<= 64` rows of `output.weight`)
+    /// on pre-extracted `topk` rows via `k_mv_vhead_b`.
+    /// `flags`: bit 0 = scatter `logits[id]`, bit 1 = re-sort `topk[0..top_k]`,
+    ///          bit 2 = write greedy argmax to `TOKS[out_idx[b]]` & `compact_off + db`,
+    ///          bit 3 = remap via `dst_b` (compacted lazy CB #2).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_vhead_softapc_ex(
+        &self, e: &Enc, ntok: usize, top_k: u32,
+        early0_off: u32, h_stride: u32,
+        logits_off: u32, l_stride: u32,
+        topk_off: u32, tk_stride: u32,
+        alpha: f32, flags: u32,
+        dst_b: Option<&[usize]>,
+        out_idx: Option<&[u32]>,
+        compact_off: Option<u32>,
+    ) {
+        assert!(ntok >= 1 && ntok <= MAX_BATCH);
+        assert!(
+            matches!(self.output.ty, T_Q8_0 | T_Q6_K | T_Q4_K),
+            "k_mv_vhead_b unsupported output.weight type {}",
+            self.output.ty,
+        );
+        let mut va = VHeadCdArgs {
+            w_lo: self.output.off as u32,
+            w_hi: (self.output.off >> 32) as u32,
+            row_bytes: self.output.row_bytes,
+            wtype: self.output.ty,
+            k_dim: self.output.k,
+            n_vocab: self.n_vocab as u32,
+            ntok: ntok as u32,
+            top_k: top_k.clamp(64, 128),
+            early0_off,
+            h_stride,
+            logits_off,
+            l_stride,
+            topk_off,
+            tk_stride,
+            flags: flags | if dst_b.is_some() { 8 } else { 0 },
+            compact_off: compact_off.unwrap_or(u32::MAX),
+            alpha,
+            apc_thr: self.loop_cd_apc_thr(),
+            softcap: self.softcap,
+            pad0: 0,
+            dst_b: [0; 64],
+            out_idx: [0; 64],
+        };
+        if let Some(db) = dst_b {
+            assert_eq!(db.len(), ntok);
+            for (b, &idx) in db.iter().enumerate() { va.dst_b[b] = idx as u8; }
+        }
+        if let Some(oi) = out_idx {
+            assert_eq!(oi.len(), ntok);
+            for (b, &idx) in oi.iter().enumerate() { va.out_idx[b] = idx; }
+        }
+        self.go(e, C_LOOPCD, "k_mv_vhead_b", &va, (ntok, 1, 1), 256);
+    }
+
+    /// Eager Soft-APC: extract `V_head` via 60-CU parallel scan and apply post-softcap
+    /// LSE-conserving Soft-APC over `V_head` (`<= 64` rows of `output.weight`) in-place on `logits`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_vhead_softapc(
+        &self, e: &Enc, ntok: usize,
+        early0_off: u32, h_stride: u32,
+        logits_off: u32, l_stride: u32,
+        topk_off: u32, tk_stride: u32,
+        alpha: f32,
+    ) {
+        assert!(ntok >= 1 && ntok <= MAX_BATCH);
+        assert!(
+            matches!(self.output.ty, T_Q8_0 | T_Q6_K | T_Q4_K),
+            "k_mv_vhead_b unsupported output.weight type {}",
+            self.output.ty,
+        );
+        self.vhead_extract_fast_batch(e, ntok, logits_off, l_stride, topk_off, tk_stride, None);
+        self.apply_vhead_softapc_ex(
+            e, ntok, 64, early0_off, h_stride, logits_off, l_stride,
+            topk_off, tk_stride, alpha, 1, None, None, None,
+        );
+    }
+
+    /// Single-stream Lazy Read-Only Soft-APC LoopCD decode step (`step_on` / `sparse_step_on`).
+    pub(super) fn step_lazy_on(&self, seq: usize, pos: usize, argmax: bool) -> CmdBuf {
+        self.step_lazy_single_impl(seq, pos, None, argmax, false)
+    }
+
+    /// Single-stream sampled Lazy Read-Only Soft-APC LoopCD decode step (`step_single_sampled_opts`).
+    pub(super) fn step_lazy_sampled_on(&self, seq: usize, pos: usize, sample: BatchSample, stats: bool) -> CmdBuf {
+        self.step_lazy_single_impl(seq, pos, Some(sample), sample.is_greedy(), stats)
+    }
+
+    /// Two-CB single-stream Lazy Read-Only Soft-APC LoopCD:
+    /// - CB #1 runs the 48 real layers (saving `cd_pass`'s `<= 4` state vectors to `cd_snap_buf` and
+    ///   pre-real-tail tail conv state to `cs_bak`), `lm_head`, and `k_vhead_check_b` (plus greedy/
+    ///   lazy-sampled token emission when `|V_head| <= 1`).
+    /// - On `|V_head| <= 1` (~64% of tokens), skips the 6-layer contrast tail completely!
+    /// - On `|V_head| > 1`, CB #2 runs the 6-layer tail read-only against `cs_bak` (zero KV/CS writes),
+    ///   dots ONLY `|V_head|` rows of `output.weight` via `k_mv_vhead_b`, and emits the final token.
+    fn step_lazy_single_impl(&self, seq: usize, pos: usize, sample: Option<BatchSample>, argmax: bool, stats: bool) -> CmdBuf {
+        assert!(!self.paged_mode || self.paged_decode(),
+            "INK_PAGED_KV decodes from the page pool: run the prompt through Session::prefill first");
+        assert!(pos < self.kv_capacity(), "K/V capacity: call reserve() first");
+        let ar = self.ar;
+        let alpha = self.loop_cd.get();
+        let cd_pass = self.loop_cd_pass.get().min(N_PASS - 1);
+        let has_qlog = self.has_qualia_logits();
+        let want_tok = sample.is_some() || argmax;
+        let is_greedy = match sample { Some(sp) => sp.is_greedy(), None => argmax };
+        let out_idx = (self.tok_base(seq) + pos + 1) as u32;
+        let k_tk: u32 = match sample {
+            Some(sp) if !sp.is_greedy() => sp.top_k.clamp(1, 128).max(64) as u32,
+            _ => 64,
+        };
+
+        // ---- CB #1: real 48-layer forward + Pass-2 lm_head + V_head cardinality check
+        let cb1 = self.gpu.cmd();
+        let mut cx = Cx { e: Enc::new(&cb1), cb: None };
+        self.bind(&cx.e);
+        self.wstream_begin(1);
+        self.encode_qualia_think_gpu(&cx.e, &[(seq, pos)]);
+        self.paged_step_prepare(&cx.e, seq, pos);
+        let ea = EmbedArgs {
+            emb_lo: self.tok_embd.off as u32, emb_hi: (self.tok_embd.off >> 32) as u32,
+            row_bytes: self.tok_embd.row_bytes, norm_off: self.tok_norm,
+            out0: Arena::vec(0), out1: Arena::vec(0),
+            tok_index: (self.tok_base(seq) + pos) as u32, ty: self.tok_embd.ty, eps: self.eps,
+        };
+        self.go(&cx.e, C_EMBED, "k_embed", &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+        for ip in 0..LOOP_START {
+            cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        let mut snap_nvec = 0usize;
+        for pass in 0..N_PASS {
+            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
+            let bak_slots = self.loop_kv_late_bak_slots(pass);
+            if !bak_slots.is_empty() { self.loop_kv_row_bak(&cx.e, seq, pos, 0, &bak_slots, 0); }
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer(&mut cx, seq, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            if !bak_slots.is_empty() { self.loop_kv_row_bak(&cx.e, seq, pos, 1, &bak_slots, 0); }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+            if pass == cd_pass {
+                let nvec = blocks.len() + 1;
+                assert!(nvec <= 4, "lazy LoopCD expected <= 4 state vectors, got {nvec}");
+                snap_nvec = nvec;
+                let act_b = self.act.borrow();
+                for (vi, &v) in blocks.iter().chain(std::iter::once(&cur)).enumerate() {
+                    self.copy_f32(&cx.e, &act_b, Arena::vec(v), &self.cd_snap_buf, ((seq * 4 + vi) * E) as u32, E as u32);
+                }
+                cx.e.buf(&act_b, 0, 2);
+            }
+        }
+        // Save pre-real-tail conv state of tail slots 18..24 so CB #2 reads identical history.
+        self.cs_bak(&cx.e, seq, 0);
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer(&mut cx, seq, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        // Sealing with shift_rem=0 preserves tail_buf[0..31] intact, so CB #2 reads exact unsealed kv8 rows.
+        if self.any_kivi() && self.kivi_tail_pos0_override.get().is_none() && (pos + 1) % crate::paged::KV_BLK == 0 {
+            self.kivi_seal_tail_on(&cx.e, seq, pos / crate::paged::KV_BLK, 0, pos & 1);
+        }
+
+        self.output_logits(&cx.e, cur, &blocks, ar.logits);
+        self.record_probe_tap(&cx.e, "head_in", 47, ar.fout, E);
+        let greedy_cb1 = want_tok && is_greedy && !has_qlog;
+        let need_full_topk = want_tok && !is_greedy && !has_qlog;
+        self.vhead_check_batch(
+            &cx.e, 1, &[k_tk], ar.logits, 0, ar.amax, 0, need_full_topk,
+            greedy_cb1.then_some((&[out_idx][..], None)),
+        );
+        if want_tok && !is_greedy && !has_qlog {
+            let sp = sample.unwrap();
+            let mut sa = SampleBatchArgs {
+                topk_off: ar.amax, tstride: 0, ntok: 1, compact_off: u32::MAX,
+                softcap: self.softcap, pad0: 1, pad1: 0, pad2: 0, s: [SampleStream::default(); 32],
+            };
+            sa.s[0] = SampleStream {
+                temp: sp.temp, top_p: sp.top_p, top_k: sp.top_k.clamp(1, 128) as u32,
+                out_idx, rng_idx: seq as u32, pad: 0,
+            };
+            cx.e.buf(&self.rng, 0, 8);
+            self.go(&cx.e, C_ARGMAX, "k_sample_topk_b", &sa, (1, 1, 1), 128);
+            cx.e.unbind(8);
+        }
+        self.wstream_end();
+        cx.e.end();
+        cb1.commit();
+        cb1.waitUntilCompleted();
+
+        let kh = self.read_vhead_counts(1)[0];
+        if kh <= 1 {
+            self.lazy_cd_skips.set(self.lazy_cd_skips.get() + 1);
+            if !has_qlog && !stats {
+                return cb1;
+            }
+            let cb2 = self.gpu.cmd();
+            let e2 = Enc::new(&cb2);
+            self.bind(&e2);
+            if has_qlog {
+                self.apply_qualia_logits(&e2, ar.logits, 0, 1);
+                if want_tok {
+                    if is_greedy {
+                        let nparts = 128u32;
+                        let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: out_idx, pad: [0; 3] };
+                        self.go(&e2, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                        self.go(&e2, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                    } else {
+                        self.encode_batch_sample(&e2, &[(seq, pos)], &[sample.unwrap()], 0, ar.logits, ar.amax, None);
+                    }
+                }
+            }
+            if stats { self.encode_logit_stats(&e2, &self.act.borrow(), 1, 0, ar.logits, false); }
+            e2.end();
+            cb2.commit();
+            return cb2;
+        }
+
+        // ---- CB #2: Read-Only Contrast Coda (layers 18..24 on cs_bak, zero KV/CS writes) + k_mv_vhead_b
+        self.lazy_cd_runs.set(self.lazy_cd_runs.get() + 1);
+        let cb2 = self.gpu.cmd();
+        let mut cx2 = Cx { e: Enc::new(&cb2), cb: None };
+        self.bind(&cx2.e);
+        {
+            let act_b = self.act.borrow();
+            for vi in 0..snap_nvec {
+                self.copy_f32(&cx2.e, &self.cd_snap_buf, ((seq * 4 + vi) * E) as u32, &act_b, Arena::vec(vi + 1), E as u32);
+            }
+        }
+        let mut st: Vec<usize> = (1..snap_nvec).collect();
+        let mut early = snap_nvec;
+        let mut va2 = VecAlloc { next: snap_nvec + 1, n: N_VEC };
+        self.done.set(N_SLOT);
+        cx2.e.buf(&self.cs_bak, 0, 4);
+        self.wstream_begin_tail(1);
+        {
+            let _ro_guard = self.enter_ro_cd_tail();
+            for ip in LOOP_END..N_PHYS {
+                early = self.layer(&mut cx2, seq, pos, ip, ip, early, &mut st, None, &mut va2, &[]);
+            }
+        }
+        cx2.e.buf(&self.cs, 0, 4);
+        self.wstream_end();
+        self.output_mix(&cx2.e, early, &st, ar.fout2);
+        let mut vflags = 1u32;
+        if want_tok && !has_qlog {
+            if is_greedy { vflags |= 4; } else { vflags |= 2; }
+        }
+        self.apply_vhead_softapc_ex(
+            &cx2.e, 1, k_tk, ar.fout2, 0, ar.logits, 0, ar.amax, 0,
+            alpha, vflags, None,
+            (vflags & 4 != 0).then_some(&[out_idx][..]),
+            None,
+        );
+        if has_qlog {
+            self.apply_qualia_logits(&cx2.e, ar.logits, 0, 1);
+            if want_tok {
+                if is_greedy {
+                    let nparts = 128u32;
+                    let am = ArgmaxArgs { logits_off: ar.logits, n: self.n_vocab as u32, part_off: ar.amax, nparts, out_index: out_idx, pad: [0; 3] };
+                    self.go(&cx2.e, C_ARGMAX, "k_argmax1", &am, (nparts as usize, 1, 1), 1024);
+                    self.go(&cx2.e, C_ARGMAX, "k_argmax2", &am, (1, 1, 1), 32);
+                } else {
+                    self.encode_batch_sample(&cx2.e, &[(seq, pos)], &[sample.unwrap()], 0, ar.logits, ar.amax, None);
+                }
+            }
+        } else if want_tok && !is_greedy {
+            let sp = sample.unwrap();
+            let mut sa = SampleBatchArgs {
+                topk_off: ar.amax, tstride: 0, ntok: 1, compact_off: u32::MAX,
+                softcap: self.softcap, pad0: 0, pad1: 0, pad2: 0, s: [SampleStream::default(); 32],
+            };
+            sa.s[0] = SampleStream {
+                temp: sp.temp, top_p: sp.top_p, top_k: sp.top_k.clamp(1, 128) as u32,
+                out_idx, rng_idx: seq as u32, pad: 0,
+            };
+            cx2.e.buf(&self.rng, 0, 8);
+            self.go(&cx2.e, C_ARGMAX, "k_sample_topk_b", &sa, (1, 1, 1), 128);
+            cx2.e.unbind(8);
+        }
+        if stats { self.encode_logit_stats(&cx2.e, &self.act.borrow(), 1, 0, ar.logits, false); }
+        cx2.e.end();
+        cb2.commit();
+        cb2
+    }
+
     /// `--loop-cd`: the contrast pass's post-tail hidden vector into `ar.fout2` (deferring lm_head
     /// so `mv_loopcd` reads output.weight once for both passes).
     ///
@@ -377,9 +770,10 @@ impl Engine {
         let (mut early, pinned) = (cur, [prelude]);
         let mut st = blocks.to_vec();
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        self.in_cd_tail.set(true);
-        for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
-        self.in_cd_tail.set(false);
+        {
+            let _cd_guard = self.enter_cd_tail();
+            for ip in LOOP_END..N_PHYS { early = self.layer(cx, seq, pos, ip, ip, early, &mut st, None, &mut va, &pinned); }
+        }
         self.output_mix(&cx.e, early, &st, self.ar.fout2);
         self.cs_bak(&cx.e, seq, 1);
     }
@@ -595,7 +989,12 @@ impl Engine {
         let l = &self.layers[ip];
         let ar = self.ar;
         let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
-        let cs_slot = self.cs_off(seq, slot);
+        let ro_cd = self.ro_cd_tail.get();
+        let cs_slot = if ro_cd {
+            ((seq * (N_PHYS - LOOP_END) + (slot - LOOP_END)) * NCH * 3) as u32
+        } else {
+            self.cs_off(seq, slot)
+        };
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
         let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -655,7 +1054,7 @@ impl Engine {
             q_off: ar.q, k_off: ar.k, v_off: ar.v, r_off: ar.rel, sink_off: ar.sink,
             kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 }, vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 }, part_off: ar.part,
             kconv_w: l.k_conv, vconv_w: l.v_conv, qclip_w: l.q_clip, relclip_w: l.rel_clip, relbias_w: l.rel_bias, tau,
-            ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
+            ctr: 0, gate_off: ar.gate, out_off: ar.attn_g, noown: if ro_cd { 2 } else { 0 }, gstr: kcap * HD as u32, istr: HD as u32, ..Default::default()
         };
         let nsplit;
         if self.dense_tier_on() {
@@ -787,19 +1186,33 @@ impl Engine {
                     } else {
                         // Resident / Host-RAM sparse full-attention: zero-sync GPU Quest scoring + top-K selection
                         // + optional VRAM hot-page cache & async dual-topK prefetch (`--kv-host --sparse-topk`).
+                        // During contrast tails (`in_cd_tail`), keep hot-cache/prefetch state untouched.
                         let list_slot = self.page_set_slot(seq, 1, true);
-                        let (sel_off, n_sel) = self.sparse_select_gpu(&cx.e, seq, list_slot, slot_i, total_pages, ar.q, ar.sink, l.q_clip, tau, parity);
-                        let (stein_lo, stein_hi) = self.stein_tok_ptr(list_slot);
-                        let hot_req = HotReq {
-                            seq,
-                            sel_off,
-                            n_sel,
-                            sealed_lim: pos / crate::paged::KV_BLK,
-                            pf_off: (self.pf_list_slot(seq) * self.list_stride()) as u32,
-                            par: parity,
+                        let in_cd = self.in_cd_tail.get();
+                        let (sel_off, n_sel) = if in_cd {
+                            let req = QuestSelectReq {
+                                seq, list_slot, total_pages, cand_end: None,
+                                q_off: ar.q, q_len: 1, sink_off: ar.sink, tau, parity, emit_pf: false,
+                            };
+                            self.sparse_select_batch_gpu(&cx.e, slot_i, l.q_clip, &[req])[0]
+                        } else {
+                            self.sparse_select_gpu(&cx.e, seq, list_slot, slot_i, total_pages, ar.q, ar.sink, l.q_clip, tau, parity)
                         };
-                        self.hot_cache_sync_and_prefetch(slot_i, &[hot_req]);
-                        let (hot_desc_lo, hot_desc_hi) = self.hot_cache_desc_ptr();
+                        let (stein_lo, stein_hi) = self.stein_tok_ptr(list_slot);
+                        let (hot_desc_lo, hot_desc_hi) = if in_cd {
+                            (0u32, 0u32)
+                        } else {
+                            let hot_req = HotReq {
+                                seq,
+                                sel_off,
+                                n_sel,
+                                sealed_lim: pos / crate::paged::KV_BLK,
+                                pf_off: (self.pf_list_slot(seq) * self.list_stride()) as u32,
+                                par: parity,
+                            };
+                            self.hot_cache_sync_and_prefetch(slot_i, &[hot_req]);
+                            self.hot_cache_desc_ptr()
+                        };
                         let (pps, nsp) = crate::sparse::sparse_split_pages(n_sel, MAX_SPLIT);
                         nsplit_local = nsp;
                         let e = &cx.e;
@@ -956,7 +1369,7 @@ impl Engine {
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
-        so.epi = 1; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
+        so.epi = if ro_cd { 3 } else { 1 }; so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
         so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32; so.convw_off = l.attn_post_conv;
         self.mv(e, C_WO, &[so]);
         self.eval_qualia_res_probe(e, ip, slot, false, Arena::vec(mid), 0, 1);
@@ -1036,11 +1449,11 @@ impl Engine {
             // INK_STRICT_PARITY=1 keeps the exact dot, like the rest of that geometry.
             let dn_rw: u32 = if strict_parity() { 8 } else { 4 };
             let dn_exact: u32 = strict_parity() as u32;
-            let ma = MoeArgs { pad: [dn_rw, dn_exact, 0], ..ma };
+            let ma = MoeArgs { pad: [dn_rw, dn_exact, if ro_cd { 2 } else { 0 }], ..ma };
             self.go(e, C_DOWN, "k_moe_down", &ma, ((E as u32 / dn_rw / 4) as usize, 1, 1), 128);
         }
         if let Some((slot_idx, _, _)) = ws_acq {
-            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get());
+            self.wstream_release(e, ip, slot_idx, !self.in_cd_tail.get() || ro_cd);
         }
         self.eval_qualia_res_probe(e, ip, slot, true, Arena::vec(out), 0, 1);
         self.apply_qualia_bias(e, ip, slot, crate::qualia::BiasTarget::PostFfn, Arena::vec(out), 0, 1, 0);
@@ -1074,8 +1487,10 @@ impl Engine {
         }
         let cv = ConvBArgs { y_off: ar.act, ldy: E as u32, res_off: ma.res_off as u32, out_off: ma.out_off, cs_off: ma.cs_off, convw_off: ma.convw_off, has_res: 1, pad: 0 };
         self.go(e, C_DOWN, "k_postconv_b", &cv, (E / 256, 1, 1), 256);
-        let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off: ma.cs_off, nch: E as u32, t: 1, pad: [0; 3] };
-        self.go(e, C_DOWN, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        if !self.ro_cd_tail.get() {
+            let su = StateArgs { x_off: ar.act, ldx: E as u32, cs_off: ma.cs_off, nch: E as u32, t: 1, pad: [0; 3] };
+            self.go(e, C_DOWN, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        }
     }
 
     /// Host-tiered CPU expert FFN for batched decode (`B=1..4`) and packed multi-stream speculative

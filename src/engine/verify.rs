@@ -232,7 +232,8 @@ impl Engine {
             }
         }
 
-        // 5. Output mix + lm_head (fused --loop-cd if enabled) + greedy argmax into compact token slots.
+        // 5. Output mix + lm_head (`--loop-cd` Soft-APC or legacy) + greedy argmax into compact token slots.
+        let cd_mode = self.loop_cd_mode();
         if cd {
             if dual_tail {
                 self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok * 2);
@@ -246,7 +247,17 @@ impl Engine {
                 self.output_mix_batch(&e, cur, &cur_blocks, self.ar.fout, d, total_ntok);
                 if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
             }
-            self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, alpha, d, total_ntok);
+            if cd_mode == LoopCdMode::Legacy {
+                self.mv_loopcd_batch(&e, self.ar.fout, self.ar.fout2, alpha, d, total_ntok);
+            } else {
+                self.mv_lmhead_batch_chunk(&e, self.ar.fout, d, 0, total_ntok);
+                self.apply_vhead_softapc(
+                    &e, total_ntok, self.ar.fout2, d.stride as u32,
+                    d.logits_off, d.logits_stride as u32,
+                    d.logits_off + d.amax_rel, d.logits_stride as u32,
+                    alpha,
+                );
+            }
         } else {
             self.output_logits_batch(&e, cur, &cur_blocks, d, total_ntok);
             if tap_on { self.dspark_copy_tap(&cb, &d.buf, self.ar.fout, d.stride as u32, total_ntok, 3); }
@@ -824,11 +835,19 @@ impl Engine {
                 cur = self.layer_verify_batch(e, seq, pos0, ntok, seq_map, d, ip, ip, cur, &mut blocks, None, &mut v_va, &[], true);
             }
 
-            if cd {
+            if cd && self.loop_cd_mode() == LoopCdMode::Legacy {
                 self.output_mix_batch(e, cur, &blocks, self.ar.fout, d, ntok);
                 self.mv_loopcd_batch(e, self.ar.fout, self.ar.fout2, alpha, d, ntok);
             } else {
                 self.output_logits_batch(e, cur, &blocks, d, ntok);
+                if cd {
+                    self.apply_vhead_softapc(
+                        e, ntok, self.ar.fout2, d.stride as u32,
+                        d.logits_off, d.logits_stride as u32,
+                        d.logits_off + d.amax_rel, d.logits_stride as u32,
+                        alpha,
+                    );
+                }
             }
 
             let nparts = 128u32;
@@ -1380,16 +1399,22 @@ impl Engine {
         in_off: u32, out_off: u32, convw_off: u32, res_off: i32,
         hist_ch_off: u32, cs_ch_off: u32, pad0: u32, save_hist: bool,
     ) {
+        let ro_cd = self.ro_cd_tail.get();
         let mut pcm = VerifyPostConvMultiArgs {
             n_spans: spans.len() as u32, tstride: d.stride as u32,
             in_off, out_off, convw_off, res_off,
-            save_hist: save_hist as u32, hist_slot: slot as u32, hist_ch_off,
+            save_hist: if ro_cd { 2 } else { save_hist as u32 },
+            hist_slot: slot as u32, hist_ch_off,
             pad0, ..Default::default()
         };
         for (i, &sp) in spans.iter().enumerate() {
             pcm.ntok[i] = sp.ntok as u32;
             pcm.slice0[i] = sp.slice0 as u32;
-            pcm.cs_off[i] = self.cs_off(sp.seq, slot) + cs_ch_off;
+            pcm.cs_off[i] = if ro_cd {
+                ((sp.seq * (N_PHYS - LOOP_END) + (slot - LOOP_END)) * NCH * 3) as u32 + cs_ch_off
+            } else {
+                self.cs_off(sp.seq, slot) + cs_ch_off
+            };
         }
         let spec_b = self.spec.borrow();
         if save_hist {

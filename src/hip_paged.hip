@@ -172,7 +172,10 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
     if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
     const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
-    const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    // `noown == 2`: read-only contrast Coda (compute local `kc`/`vc` for self-attention at `a.pos`,
+    // skip all CS and KV pool writes so real state is untouched).
+    const bool owns = (j1 == a.nkeys) && (a.noown == 0u || a.noown == 2u);
+    const bool write_state = owns && (a.noown == 0u);
     // stage this split's page bases before the kernel's first barrier; every row the split reads (the
     // owned row at a.pos included) is in [first_pos + j0, first_pos + j1)
     const uint pg0 = (a.first_pos + j0) / KV_PAGE;
@@ -199,7 +202,7 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
             float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
             const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
             if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
-            hh[0] = h1; hh[1] = h2; hh[2] = x;
+            if (write_state) { hh[0] = h1; hh[1] = h2; hh[2] = x; }
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     }
@@ -238,16 +241,20 @@ __device__ __forceinline__ void k_attn_paged_d_impl(const uchar * PB, float * A,
         const float sk = kv_scale(ck), sv = kv_scale(cv);
         const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
         kc[tid] = qk * sk; vc[tid] = qv * sv;
-        KV[kb + tid] = (kv_t) (int) qk;
-        KV[vb + tid] = (kv_t) (int) qv;
+        if (write_state) {
+            KV[kb + tid] = (kv_t) (int) qk;
+            KV[vb + tid] = (kv_t) (int) qv;
+        }
 #else
         kc[tid] = k; vc[tid] = v;
         // The fp16 row must be byte-identical to k_attn_d's. That kernel's codegen contracts
         // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
         // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
         // f32*f32 is exact in double, so this is the same single rounding.
-        KV[kb + tid] = (h16) ((double) kx * (double) kf);
-        KV[vb + tid] = (h16) ((double) vx * (double) vf);
+        if (write_state) {
+            KV[kb + tid] = (h16) ((double) kx * (double) kf);
+            KV[vb + tid] = (h16) ((double) vx * (double) vf);
+        }
 #endif
     }
     float sink[3];
@@ -415,7 +422,10 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
     if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
     const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
-    const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    // `noown == 2`: read-only contrast Coda (compute local `kc`/`vc` for self-attention at `a.pos`,
+    // skip all CS and KV pool writes so real state is untouched).
+    const bool owns = (j1 == a.nkeys) && (a.noown == 0u || a.noown == 2u);
+    const bool write_state = owns && (a.noown == 0u);
     // stage this split's page bases before the kernel's first barrier; every row the split reads (the
     // owned row at a.pos included) is in [first_pos + j0, first_pos + j1)
     const uint pg0 = (a.first_pos + j0) / KV_PAGE;
@@ -442,7 +452,7 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
             float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
             const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
             if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
-            hh[0] = h1; hh[1] = h2; hh[2] = x;
+            if (write_state) { hh[0] = h1; hh[1] = h2; hh[2] = x; }
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     }
@@ -481,16 +491,20 @@ __device__ __forceinline__ void k_loopkv_attn_d_impl(const uchar * PB, float * A
         const float sk = kv_scale(ck), sv = kv_scale(cv);
         const float qk = kv_quant(k, sk, ck, tid), qv = kv_quant(v, sv, cv, tid);
         kc[tid] = qk * sk; vc[tid] = qv * sv;
-        KV[kb + tid] = (kv_t) (int) qk;
-        KV[vb + tid] = (kv_t) (int) qv;
+        if (write_state) {
+            KV[kb + tid] = (kv_t) (int) qk;
+            KV[vb + tid] = (kv_t) (int) qv;
+        }
 #else
         kc[tid] = k; vc[tid] = v;
         // The fp16 row must be byte-identical to k_attn_d's. That kernel's codegen contracts
         // h16(vx * vf) into v_fma_mixlo_f16 (the exact product rounded once); a source-level conversion
         // here can compile to v_mul_f32 + v_cvt_f16_f32 (two roundings) and differ by 1 ulp on a tie.
         // f32*f32 is exact in double, so this is the same single rounding.
-        KV[kb + tid] = (h16) ((double) kx * (double) kf);
-        KV[vb + tid] = (h16) ((double) vx * (double) vf);
+        if (write_state) {
+            KV[kb + tid] = (h16) ((double) kx * (double) kf);
+            KV[vb + tid] = (h16) ((double) vx * (double) vf);
+        }
 #endif
     }
     float sink[3];

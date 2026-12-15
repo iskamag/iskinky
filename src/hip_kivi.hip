@@ -994,7 +994,9 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
     if (LISTED) sel_off = sel_resolve_group(sel_off, a.nkeys, g);
     const SteinTok * stein_tok = LISTED ? pa_stein_tok(pa, g) : nullptr;
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
-    const bool owns = (j1 == a.nkeys) && a.noown == 0;
+    // `noown == 2`: read-only contrast Coda (compute local `kc`/`vc`, skip CS & KIVI tail writes).
+    const bool owns = (j1 == a.nkeys) && (a.noown == 0u || a.noown == 2u);
+    const bool write_state = owns && (a.noown == 0u);
     const float * qclip = (const float *) (PB + a.qclip_w);
 
     float q[3];
@@ -1011,7 +1013,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
             float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
             const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
             if (dyn >= 0) { const float * t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
-            hh[0] = h1; hh[1] = h2; hh[2] = x;
+            if (write_state) { hh[0] = h1; hh[1] = h2; hh[2] = x; }
             if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
         }
     }
@@ -1046,7 +1048,7 @@ __device__ __forceinline__ void k_attn_paged_kivi_core(
         const float qk = kivi_kv8_quant(k, sk, ck, tid), qv = kivi_kv8_quant(v, sv, cv, tid);
         kc[tid] = qk * sk;
         vc[tid] = qv * sv;
-        if (a.pos >= tail_pos0) {
+        if (write_state && a.pos >= tail_pos0) {
             const uint trow = a.pos - tail_pos0;
             kivi_tail_row_ptr(KV, n_slots, pa.n_pages, kivi_bits, seq, pa.slot, 0u, g, trow)[tid] = (signed char) (int) qk;
             kivi_tail_row_ptr(KV, n_slots, pa.n_pages, kivi_bits, seq, pa.slot, 1u, g, trow)[tid] = (signed char) (int) qv;

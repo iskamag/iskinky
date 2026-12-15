@@ -176,9 +176,10 @@ impl<'a> Session<'a> {
                 let mut inflight: VecDeque<(usize, CmdBuf)> = VecDeque::new();
                 let step = |pos: usize| (pos, eng.step_on(self.stream, pos, true, true));
                 eng.gen_reserve(self.n_past);
+                let pipeline_2deep = !ldump && !eng.lazy_loop_cd_on(true);
                 inflight.push_back(step(self.n_past));
                 loop {
-                    if inflight.len() < 2 {
+                    if pipeline_2deep && inflight.len() < 2 {
                         let pos = inflight.back().unwrap().0 + 1;
                         if pos >= eng.gen_capacity() {
                             // the K/V buffers must grow (or, with --kv-disk, be re-sized): nothing may be in flight meanwhile
@@ -204,6 +205,13 @@ impl<'a> Session<'a> {
                             None => self.pending = Some(tok),
                         }
                         break;
+                    }
+                    if !pipeline_2deep {
+                        let next_pos = self.n_past;
+                        if next_pos >= eng.gen_capacity() {
+                            eng.gen_reserve(next_pos);
+                        }
+                        inflight.push_back(step(next_pos));
                     }
                 }
             }

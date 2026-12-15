@@ -281,6 +281,13 @@ pub fn gu_geom_t(name: &str, t: usize, topk: usize) -> (usize, usize, usize) {
 ///
 static STRICT_PARITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+static LOOP_CD_LAZY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Runtime toggle for Lazy Read-Only Soft-APC LoopCD (used by 1-load parity tests).
+pub fn set_loop_cd_lazy(v: bool) {
+    LOOP_CD_LAZY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn strict_parity() -> bool {
     match STRICT_PARITY.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
@@ -1053,6 +1060,8 @@ pub const MVB_MAX_NT: usize = 8;
 pub const MAX_BATCH: usize = 64;
 /// conv-state floats per stream: `cs_off(seq, 0)` of stream `seq + 1` minus stream `seq`
 pub const CS_SEQ: usize = N_SLOT * NCH * 3;
+/// conv-state floats per stream in `cs_bak` (tail slots `LOOP_END..N_PHYS` only)
+pub const CS_TAIL_SEQ: usize = (N_PHYS - LOOP_END) * NCH * 3;
 /// segmented matvec over every stream (`k_mv_b`)
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct MvBArgs { a: MvArgs, ntok: u32, tstride: u32, cs_stride: u32, pad: u32 }
@@ -1212,6 +1221,72 @@ struct DevCopyArgs { src: u32, dst: u32, n: u32, pad: u32 }
 /// --loop-cd fused lm_head (`k_mv_loopcd` / `k_mv_loopcd_b`): reads output.weight once for both vectors
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct LoopCdMvArgs { seg: Seg, early_off: u32, n_vocab: u32, ntok: u32, tstride: u32, alpha: f32, pad: [u32; 3] }
+/// Lazy Soft-APC V_head cardinality check (`k_vhead_check_b` in `src/hip_dec.hip`)
+#[repr(C)] #[derive(Clone, Copy)]
+struct VHeadCheckArgs {
+    n_vocab: u32, ntok: u32, top_k: u32, topk_off: u32,
+    tk_stride: u32, compact_off: u32, write_tok_on_skip: u32, pad0: u32,
+    apc_thr: f32, softcap: f32,
+    pad1: u32, pad2: u32,
+    out_idx: [u32; 64],
+}
+impl Default for VHeadCheckArgs {
+    fn default() -> Self {
+        Self {
+            n_vocab: 0, ntok: 0, top_k: 64, topk_off: 0,
+            tk_stride: 0, compact_off: u32::MAX, write_tok_on_skip: 0, pad0: 0,
+            apc_thr: 0.0, softcap: 0.0, pad1: 0, pad2: 0, out_idx: [0; 64],
+        }
+    }
+}
+/// 60-CU parallel V_head extraction (`k_vhead_max_b` + `k_vhead_collect_b` + `k_vhead_finalize_b`)
+#[repr(C)] #[derive(Clone, Copy)]
+struct VHeadExtArgs {
+    logits_off: u32, n_vocab: u32, topk_off: u32, l_stride: u32,
+    tk_stride: u32, ntok: u32, compact_off: u32, write_tok_on_skip: u32,
+    apc_thr: f32, softcap: f32,
+    pad0: u32, pad1: u32,
+    out_idx: [u32; 64],
+}
+impl Default for VHeadExtArgs {
+    fn default() -> Self {
+        Self {
+            logits_off: 0, n_vocab: 0, topk_off: 0, l_stride: 0,
+            tk_stride: 0, ntok: 0, compact_off: u32::MAX, write_tok_on_skip: 0,
+            apc_thr: 0.0, softcap: 0.0, pad0: 0, pad1: 0, out_idx: [0; 64],
+        }
+    }
+}
+/// Post-softcap LSE-conserving Soft-APC over `V_head` (`k_mv_vhead_b` in `src/hip_dec.hip`)
+#[repr(C)] #[derive(Clone, Copy)]
+struct VHeadCdArgs {
+    w_lo: u32, w_hi: u32, row_bytes: u32, wtype: u32,
+    k_dim: u32, n_vocab: u32, ntok: u32, top_k: u32,
+    early0_off: u32, h_stride: u32, logits_off: u32, l_stride: u32,
+    topk_off: u32, tk_stride: u32, flags: u32, compact_off: u32,
+    alpha: f32, apc_thr: f32, softcap: f32,
+    pad0: u32,
+    dst_b: [u8; 64],
+    out_idx: [u32; 64],
+}
+impl Default for VHeadCdArgs {
+    fn default() -> Self {
+        Self {
+            w_lo: 0, w_hi: 0, row_bytes: 0, wtype: 0,
+            k_dim: 0, n_vocab: 0, ntok: 0, top_k: 64,
+            early0_off: 0, h_stride: 0, logits_off: 0, l_stride: 0,
+            topk_off: 0, tk_stride: 0, flags: 0, compact_off: u32::MAX,
+            alpha: 0.0, apc_thr: 0.0, softcap: 0.0, pad0: 0,
+            dst_b: [0; 64], out_idx: [0; 64],
+        }
+    }
+}
+/// LoopCD contrast formulation (default `SoftApc`; opt-out via `INK_LOOPCD_MODE=legacy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopCdMode {
+    SoftApc,
+    Legacy,
+}
 /// --loop-cd: the conv state of the tail slots, saved before the contrast tail and restored after it
 #[repr(C)] #[derive(Clone, Copy, Default)]
 struct CsBakArgs { off: u32, n: u32, dir: u32, pad: u32 }
@@ -1827,6 +1902,15 @@ pub struct Engine {
     pub loop_cd: std::cell::Cell<f32>, pub loop_cd_pass: std::cell::Cell<usize>,
     /// --loop-cd: the contrast tail's own copy of the tail slots' conv state (see `contrast_logits`)
     cs_bak: Buf,
+    /// Lazy Soft-APC LoopCD: per-stream saved early-pass hidden state `[streams][4][E]` f32 (`36 KiB/stream`)
+    cd_snap_buf: Buf,
+    /// Lazy Soft-APC LoopCD: host-pinned `[MAX_BATCH]` u32 `|V_head|` counts written by `k_vhead_check_b`
+    vhead_cnt_buf: Buf,
+    /// True while running a post-real-tail Read-Only Contrast Coda (reads `cs_bak`, skips KV & CS writes)
+    ro_cd_tail: std::cell::Cell<bool>,
+    /// Lazy Soft-APC telemetry: `(streams_skipped_khead_le_1, streams_ran_coda_khead_gt_1)`
+    lazy_cd_skips: std::cell::Cell<u64>,
+    lazy_cd_runs: std::cell::Cell<u64>,
     /// --loop-cd (prefill): the same for the tail slots' K/V row at the prefill's last position
     kv_bak: Buf,
     /// INK_LOOP_KV: owner rows a reader pass overwrites at the current position (decode only)
@@ -1874,6 +1958,15 @@ pub(super) struct CdTailGuard<'a>(&'a Engine, bool);
 impl Drop for CdTailGuard<'_> {
     fn drop(&mut self) {
         self.0.in_cd_tail.set(self.1);
+    }
+}
+
+/// Panic-safe RAII guard for Read-Only Contrast Coda (`in_cd_tail = true`, `ro_cd_tail = true`).
+pub(super) struct RoCdTailGuard<'a>(&'a Engine, bool, bool);
+impl Drop for RoCdTailGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_cd_tail.set(self.1);
+        self.0.ro_cd_tail.set(self.2);
     }
 }
 
@@ -2080,6 +2173,19 @@ impl Engine {
         if active {
             ws.begin_step(&self.gpu);
         }
+        active
+    }
+
+    /// Activate weight streaming for a tail-only pass (Read-Only Lazy Contrast Coda) without
+    /// priming stem layers `0..LOOP_START` (tail layers acquire/hit on demand and wrap cleanly).
+    pub(super) fn wstream_begin_tail(&self, ntok: usize) -> bool {
+        if self.weight_stream.is_none() {
+            self.wstream_active.set(false);
+            return false;
+        }
+        let force = env_flag("INK_WEIGHT_STREAM");
+        let active = !env_flag("INK_NO_WEIGHT_STREAM") && (force || ntok >= 4);
+        self.wstream_active.set(active);
         active
     }
 
@@ -2592,6 +2698,8 @@ impl Engine {
             Some(other) => panic!("invalid tokenizer.ggml.padding_token_id in GGUF: {other:?} (n_vocab={n_vocab})"),
             None => panic!("GGUF checkpoint is missing required tokenizer.ggml.padding_token_id"),
         };
+        let cd_snap_buf = gpu.buffer((streams * 4 * E * 4).max(64));
+        let vhead_cnt_buf = gpu.buffer_host((MAX_BATCH * 4).max(64));
         let eng = Engine {
             eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
             log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
@@ -2632,7 +2740,9 @@ impl Engine {
             pf_cheat: std::cell::Cell::new(false),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             loop_cd: std::cell::Cell::new(DEFAULT_LOOP_CD), loop_cd_pass: std::cell::Cell::new(0),
-            cs_bak, verify_loopkv_scratch,
+            cs_bak, cd_snap_buf, vhead_cnt_buf, ro_cd_tail: std::cell::Cell::new(false),
+            lazy_cd_skips: std::cell::Cell::new(0), lazy_cd_runs: std::cell::Cell::new(0),
+            verify_loopkv_scratch,
             packed_kv_bak: RefCell::new(None), packed_kv_bak_bytes: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
             max_ctx, streams, n_vocab, pad_tok, rope_dim,
@@ -3189,6 +3299,75 @@ impl Engine {
     pub(super) fn enter_cd_tail(&self) -> CdTailGuard<'_> {
         let prev = self.in_cd_tail.replace(true);
         CdTailGuard(self, prev)
+    }
+    /// RAII guard for post-real-tail Read-Only Contrast Coda (`in_cd_tail = true`, `ro_cd_tail = true`).
+    pub(super) fn enter_ro_cd_tail(&self) -> RoCdTailGuard<'_> {
+        let p_cd = self.in_cd_tail.replace(true);
+        let p_ro = self.ro_cd_tail.replace(true);
+        RoCdTailGuard(self, p_cd, p_ro)
+    }
+    /// Conv-state per-stream stride: `CS_TAIL_SEQ` when reading `cs_bak` in Read-Only Contrast Coda, else `CS_SEQ`.
+    #[inline]
+    pub(super) fn active_cs_stride(&self) -> u32 {
+        if self.ro_cd_tail.get() { CS_TAIL_SEQ as u32 } else { CS_SEQ as u32 }
+    }
+    /// Active LoopCD mode (default `SoftApc`; opt-out via `INK_LOOPCD_MODE=legacy`).
+    pub fn loop_cd_mode(&self) -> LoopCdMode {
+        static MODE: std::sync::OnceLock<LoopCdMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("INK_LOOPCD_MODE").ok().as_deref().map(str::trim) {
+            Some("legacy") => LoopCdMode::Legacy,
+            _ => LoopCdMode::SoftApc,
+        })
+    }
+    /// Whether Lazy Read-Only Contrast Coda is enabled (default `true`; `INK_LOOPCD_LAZY=0` forces eager).
+    pub fn loop_cd_lazy(&self) -> bool {
+        match LOOP_CD_LAZY.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let v = std::env::var("INK_LOOPCD_LAZY").ok().as_deref() != Some("0");
+                LOOP_CD_LAZY.store(if v { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                v
+            }
+        }
+    }
+    /// True when a paged in-memory decode step can run Lazy Read-Only Contrast Coda.
+    #[inline]
+    pub fn lazy_loop_cd_on(&self, logits: bool) -> bool {
+        logits
+            && self.loop_cd.get() != 0.0
+            && self.loop_cd_pass.get().min(N_PASS - 1) < N_PASS - 1
+            && self.paged_decode()
+            && !self.tier_on()
+            && self.stop.get() == usize::MAX
+            && self.loop_cd_mode() == LoopCdMode::SoftApc
+            && self.loop_cd_lazy()
+    }
+    /// True if any `.qualia` logit biases are currently loaded.
+    #[inline]
+    pub(super) fn has_qualia_logits(&self) -> bool {
+        !self.qualia_logits_src.borrow().is_empty()
+    }
+    /// Read `|V_head|` counts written by `k_vhead_check_b` into pinned `vhead_cnt_buf[0..n]` after CB #1 sync.
+    #[inline]
+    pub(super) fn read_vhead_counts(&self, n: usize) -> Vec<u32> {
+        let p = self.vhead_cnt_buf.contents().as_ptr() as *const u32;
+        unsafe { std::slice::from_raw_parts(p, n).to_vec() }
+    }
+    /// Lazy Soft-APC telemetry: `(skipped_khead_le_1, ran_coda_khead_gt_1)`.
+    pub fn loop_cd_lazy_stats(&self) -> (u64, u64) {
+        (self.lazy_cd_skips.get(), self.lazy_cd_runs.get())
+    }
+    /// APC cutoff threshold `ln(1 / alpha_apc)` (`INK_LOOPCD_APC`, default `0.10` -> `2.302585`).
+    pub fn loop_cd_apc_thr(&self) -> f32 {
+        static THR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *THR.get_or_init(|| {
+            let apc = std::env::var("INK_LOOPCD_APC").ok()
+                .and_then(|s| s.parse::<f32>().ok())
+                .unwrap_or(0.10)
+                .clamp(1e-4, 0.99);
+            (1.0 / apc).ln()
+        })
     }
     /// VRAM hot-page cache bytes (`--kv-host --sparse-topk`; 0 when inactive)
     pub fn hot_cache_bytes(&self) -> usize {

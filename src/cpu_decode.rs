@@ -19,7 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::cpu_moe::{
     precompute_abs_i8, quantize_q8_0, quantize_q8k, row_f16_f32, row_iq4nl_q8, row_iq4nl_q8_4,
-    row_iq4xs_q8k_preabs, row_q4k_q8k, row_q5_0_q8, row_q8_0_q8, row_q8_0_q8_2x2, row_q8_0_q8_4,
+    row_iq4xs_f32_2, row_q4k_q8k, row_q5_0_q8, row_q8_0_q8, row_q8_0_q8_2x2, row_q8_0_q8_4,
     sigm, situ_8_avx2, tanh_f32_avx2, DnTy, GuTy,
 };
 use crate::engine::{
@@ -637,9 +637,9 @@ enum TaskKind {
         gu_row: usize,
         gu_ty: GuTy,
         sel: [i32; TOPK],
+        xf: usize,
         xd: usize,
         xq: usize,
-        xu: usize,
         xb: usize,
         act: usize,
         actd: usize,
@@ -896,7 +896,7 @@ unsafe fn run_task(id: usize, nt: usize, task: TaskKind) {
                 }
             }
         }
-        TaskKind::MoeGu { gu, gu_row, gu_ty, sel, xd, xq, xu, xb, act, actd, actq, actu, beta, lbeta } => {
+        TaskKind::MoeGu { gu, gu_row, gu_ty, sel, xf, xd, xq, xb, act, actd, actq, actu, beta, lbeta } => {
             let nblk = TOPK * (FF / QK8);
             let per = nblk.div_ceil(nt);
             let b0 = (id * per).min(nblk);
@@ -904,7 +904,7 @@ unsafe fn run_task(id: usize, nt: usize, task: TaskKind) {
             let gu_p = gu as *const u8;
             let gu_exp = gu_row * 2 * FF;
             let nb = gu_row / gu_ty.block_bytes();
-            let (xdp, xqp, xup, xbp) = (xd as *const f32, xq as *const i8, xu as *const u8, xb as *const i16);
+            let (xfp, xdp, xqp, xbp) = (xf as *const f32, xd as *const f32, xq as *const i8, xb as *const i16);
             let actp = act as *mut f32;
             let mut g_tmp = [0.0f32; QK8];
             let mut u_tmp = [0.0f32; QK8];
@@ -919,8 +919,15 @@ unsafe fn run_task(id: usize, nt: usize, task: TaskKind) {
                         for l in 0..QK8 { u_tmp[l] = row_q4k_q8k(base.add((FF + i0 + l) * gu_row), nb, xdp, xqp, xbp); }
                     }
                     GuTy::Iq4Xs => {
-                        for l in 0..QK8 { g_tmp[l] = row_iq4xs_q8k_preabs(base.add((i0 + l) * gu_row), nb, xdp, xqp, xup); }
-                        for l in 0..QK8 { u_tmp[l] = row_iq4xs_q8k_preabs(base.add((FF + i0 + l) * gu_row), nb, xdp, xqp, xup); }
+                        for l in 0..QK8 {
+                            let (g, u) = row_iq4xs_f32_2(
+                                base.add((i0 + l) * gu_row),
+                                base.add((FF + i0 + l) * gu_row),
+                                nb, xfp,
+                            );
+                            g_tmp[l] = g;
+                            u_tmp[l] = u;
+                        }
                     }
                 }
                 let dst = actp.add(k * FF + i0);
@@ -1408,7 +1415,6 @@ pub struct CpuDecoder {
     q8_u2: Vec<u8>,
     q8k_d: Vec<f32>,
     q8k_q: Vec<i8>,
-    q8k_u: Vec<u8>,
     q8k_b: Vec<i16>,
     q_buf: Vec<f32>,
     gate_buf: Vec<f32>,
@@ -1459,7 +1465,6 @@ impl CpuDecoder {
             q8_u2: vec![0; E],
             q8k_d: vec![0.0; E / QK],
             q8k_q: vec![0; E],
-            q8k_u: vec![0; E],
             q8k_b: vec![0; E / 16],
             q_buf: vec![0.0; NH * HD],
             gate_buf: vec![0.0; NH * HD],
@@ -1971,25 +1976,26 @@ impl CpuDecoder {
             w_exp[k] = w_exp[k] / (wsum + 1e-20) * m.wscale;
         }
 
-        // ---- MoE gate+up (IQ4_XS / Q4_K) + SiTU + down (IQ4_NL / Q8_0 / Q5_0)
-        unsafe {
-            quantize_q8k(
-                x_ffn.as_ptr(),
-                E / QK,
-                self.q8k_d.as_mut_ptr(),
-                self.q8k_q.as_mut_ptr(),
-                self.q8k_b.as_mut_ptr(),
-            );
-            precompute_abs_i8(self.q8k_q.as_ptr(), self.q8k_u.as_mut_ptr(), E);
+        // ---- MoE gate+up (IQ4_XS fp32 matching GPU `k_moe_gu`, Q4_K via Q8_K) + SiTU + down
+        if l.gu_ty != GuTy::Iq4Xs {
+            unsafe {
+                quantize_q8k(
+                    x_ffn.as_ptr(),
+                    E / QK,
+                    self.q8k_d.as_mut_ptr(),
+                    self.q8k_q.as_mut_ptr(),
+                    self.q8k_b.as_mut_ptr(),
+                );
+            }
         }
         self.pool.run(TaskKind::MoeGu {
             gu: l.gu_ptr,
             gu_row: l.gu_row,
             gu_ty: l.gu_ty,
             sel,
+            xf: x_ffn.as_ptr() as usize,
             xd: self.q8k_d.as_ptr() as usize,
             xq: self.q8k_q.as_ptr() as usize,
-            xu: self.q8k_u.as_ptr() as usize,
             xb: self.q8k_b.as_ptr() as usize,
             act: self.moe_act.as_mut_ptr() as usize,
             actd: self.moe_actd.as_mut_ptr() as usize,
@@ -2063,7 +2069,12 @@ impl CpuDecoder {
 
         let cd = loop_cd != 0.0;
         let cd_pass = loop_cd_pass.min(N_PASS - 1);
+        static CD_LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cd_legacy = *CD_LEGACY.get_or_init(|| {
+            std::env::var("INK_LOOPCD_MODE").ok().as_deref().map(str::trim) == Some("legacy")
+        });
         let mut has_fout_early = false;
+        let mut early_snap: Option<(Vec<f32>, Vec<Vec<f32>>)> = None;
 
         for pass in 0..N_PASS {
             if pass > 0 {
@@ -2079,28 +2090,179 @@ impl CpuDecoder {
             bank = Some((b0, cur.clone()));
 
             if cd && pass == cd_pass {
-                // Save tail slots' conv state before contrast tail (KV writes are disabled during `in_cd_tail`).
-                let tail_cs_start = LOOP_END * NCH * 3;
-                let tail_cs_end = N_PHYS * NCH * 3;
-                self.cd_cs_bak.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
-                let mut early = cur.clone();
-                let mut early_next = vec![0.0f32; E];
-                let mut st_e = blocks.clone();
-                self.in_cd_tail = true;
-                for ip in LOOP_END..N_PHYS {
-                    self.run_layer(state, pos, ip, ip, &early, &mut st_e, None, &mut early_next);
-                    std::mem::swap(&mut early, &mut early_next);
+                if cd_legacy {
+                    // Legacy pre-softcap path: run contrast tail immediately before real tail.
+                    let tail_cs_start = LOOP_END * NCH * 3;
+                    let tail_cs_end = N_PHYS * NCH * 3;
+                    self.cd_cs_bak.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
+                    let mut early = cur.clone();
+                    let mut early_next = vec![0.0f32; E];
+                    let mut st_e = blocks.clone();
+                    self.in_cd_tail = true;
+                    for ip in LOOP_END..N_PHYS {
+                        self.run_layer(state, pos, ip, ip, &early, &mut st_e, None, &mut early_next);
+                        std::mem::swap(&mut early, &mut early_next);
+                    }
+                    self.in_cd_tail = false;
+                    Self::output_mix_into(&self.model, &early, &st_e, &mut self.fout_early_buf);
+                    has_fout_early = true;
+                    state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&self.cd_cs_bak);
+                } else if cd_pass < N_PASS - 1 {
+                    // Lazy Soft-APC: save only the pass snapshot (~36 KiB); skip contrast tail on |V_head| <= 1!
+                    early_snap = Some((cur.clone(), blocks.clone()));
                 }
-                self.in_cd_tail = false;
-                Self::output_mix_into(&self.model, &early, &st_e, &mut self.fout_early_buf);
-                has_fout_early = true;
-                state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&self.cd_cs_bak);
+            }
+        }
+        let tail_cs_start = LOOP_END * NCH * 3;
+        let tail_cs_end = N_PHYS * NCH * 3;
+        let mut pre_tail_gates: Option<Vec<f32>> = None;
+        if early_snap.is_some() {
+            self.cd_cs_bak.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
+            if !self.gate_vals.is_empty() {
+                pre_tail_gates = Some(self.gate_vals.clone());
             }
         }
         for ip in LOOP_END..N_PHYS {
             self.run_layer(state, pos, ip, ip, &cur, &mut blocks, None, &mut next);
             std::mem::swap(&mut cur, &mut next);
         }
+
+        // Compute Pass-2 full-vocab logits BEFORE sealing KIVI tail so any lazy contrast Coda reads
+        // the exact same unsealed kv8 tail rows as the real tail (matching GPU lazy KIVI deferral).
+        Self::output_mix_into(&self.model, &cur, &blocks, &mut self.fout_buf);
+        unsafe {
+            quantize_q8_0(self.fout_buf.as_ptr(), E / QK8, self.q8_d.as_mut_ptr(), self.q8_q.as_mut_ptr());
+            precompute_abs_i8(self.q8_q.as_ptr(), self.q8_u.as_mut_ptr(), E);
+        }
+        if has_fout_early {
+            unsafe {
+                quantize_q8_0(self.fout_early_buf.as_ptr(), E / QK8, self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr());
+                precompute_abs_i8(self.q8_q2.as_ptr(), self.q8_u2.as_mut_ptr(), E);
+            }
+        }
+        self.pool.run(TaskKind::LmHeadLoopCd {
+            mat: self.model.output,
+            n_vocab: self.model.n_vocab,
+            ad0: self.q8_d.as_ptr() as usize,
+            aq0: self.q8_q.as_ptr() as usize,
+            au0: self.q8_u.as_ptr() as usize,
+            ad1: self.q8_d2.as_ptr() as usize,
+            aq1: self.q8_q2.as_ptr() as usize,
+            au1: self.q8_u2.as_ptr() as usize,
+            alpha: if cd && cd_legacy { loop_cd } else { 0.0 },
+            out: self.logits.as_mut_ptr() as usize,
+        });
+
+        // Lazy Soft-APC on CPU: check |V_head| on Pass-2 logits; skip the entire 6-layer CPU contrast
+        // tail + W_u dot whenever |V_head| <= 1 (64-95% of tokens)!
+        if let Some((mut early, mut st_e)) = early_snap {
+            let cap = self.model.softcap;
+            let sc = |x: f32| if cap > 0.0 { cap * (x / cap).tanh() } else { x };
+            static APC_THR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+            let apc_thr = *APC_THR.get_or_init(|| {
+                let apc = std::env::var("INK_LOOPCD_APC").ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.10)
+                    .clamp(1e-4, 0.99);
+                (1.0f32 / apc).ln()
+            });
+            let mut max_raw = f32::NEG_INFINITY;
+            for &x in &self.logits {
+                if x > max_raw { max_raw = x; }
+            }
+            let top1_c = sc(max_raw);
+            let mut vhead: Vec<(f32, usize)> = Vec::with_capacity(64);
+            for (i, &x) in self.logits.iter().enumerate() {
+                if top1_c - sc(x) <= apc_thr {
+                    vhead.push((x, i));
+                }
+            }
+            vhead.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            vhead.truncate(64);
+            if vhead.len() > 1 {
+                // Swap real tail CS (and `.qualia` tail probes) out, run 6-layer contrast tail on
+                // saved pre-step CS (`in_cd_tail = true` skips KV writes), then swap real state back.
+                let mut real_cs = vec![0.0f32; tail_cs_end - tail_cs_start];
+                real_cs.copy_from_slice(&state.cs[tail_cs_start..tail_cs_end]);
+                state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&self.cd_cs_bak);
+                let real_gates = pre_tail_gates.as_ref().map(|pre| {
+                    let saved = self.gate_vals.clone();
+                    self.gate_vals.copy_from_slice(pre);
+                    saved
+                });
+                let mut early_next = vec![0.0f32; E];
+                self.in_cd_tail = true;
+                for ip in LOOP_END..N_PHYS {
+                    self.run_layer(state, pos, ip, ip, &early, &mut st_e, None, &mut early_next);
+                    std::mem::swap(&mut early, &mut early_next);
+                }
+                self.in_cd_tail = false;
+                state.cs[tail_cs_start..tail_cs_end].copy_from_slice(&real_cs);
+                if let Some(saved) = real_gates {
+                    self.gate_vals.copy_from_slice(&saved);
+                }
+                Self::output_mix_into(&self.model, &early, &st_e, &mut self.fout_early_buf);
+                unsafe {
+                    quantize_q8_0(
+                        self.fout_early_buf.as_ptr(), E / QK8,
+                        self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr(),
+                    );
+                }
+                let mat = self.model.output;
+                let nb = mat.k / QK8;
+                let w = mat.ptr as *const u8;
+                let mut c2 = [0.0f32; 64];
+                let mut scd = [0.0f32; 64];
+                let k = vhead.len();
+                let s1 = 1.0 + loop_cd;
+                let mut mc = f32::NEG_INFINITY;
+                for (j, &(raw2, id)) in vhead.iter().enumerate() {
+                    // Match GPU `k_mv_vhead_b` Q8_0 activation quantization on V_head (`k <= 64`).
+                    let r0 = unsafe {
+                        row_q8_0_q8(
+                            w.add(id * mat.row_bytes), nb,
+                            self.q8_d2.as_ptr(), self.q8_q2.as_ptr(),
+                        )
+                    };
+                    c2[j] = sc(raw2);
+                    let v = s1 * c2[j] - loop_cd * sc(r0);
+                    scd[j] = v;
+                    if v > mc { mc = v; }
+                }
+                let me = c2[0];
+                let (mut se, mut s_c) = (0.0f32, 0.0f32);
+                for j in 0..k {
+                    se += (c2[j] - me).exp();
+                    s_c += (scd[j] - mc).exp();
+                }
+                let shift = (me + se.ln()) - (mc + s_c.ln());
+                let mut max_st = f32::NEG_INFINITY;
+                let mut max_delta = 0.0f32;
+                for j in 0..k {
+                    scd[j] += shift;
+                    if scd[j] > max_st { max_st = scd[j]; }
+                    let d = (scd[j] - c2[j]).abs();
+                    if d > max_delta { max_delta = d; }
+                }
+                let extra = if cap > 0.0 && max_delta >= 1e-12 && max_st > (cap - 0.01) {
+                    max_st - (cap - 0.01)
+                } else {
+                    0.0
+                };
+                for (j, &(_, id)) in vhead.iter().enumerate() {
+                    let target_c = scd[j] - extra;
+                    if (target_c - c2[j]).abs() >= 1e-12 {
+                        let z_new = if cap > 0.0 {
+                            cap * (target_c / cap).clamp(-0.99999, 0.99999).atanh()
+                        } else {
+                            target_c
+                        };
+                        self.logits[id] = z_new;
+                    }
+                }
+            }
+        }
+
         // Seal KIVI tail into the completed 32-token page at page boundaries (exact match to GPU `k_kivi_seal_tail`).
         if (pos + 1) % KV_BLK == 0 {
             let seal_pg = pos / KV_BLK;
@@ -2138,30 +2300,6 @@ impl CpuDecoder {
                 }
             }
         }
-
-        Self::output_mix_into(&self.model, &cur, &blocks, &mut self.fout_buf);
-        unsafe {
-            quantize_q8_0(self.fout_buf.as_ptr(), E / QK8, self.q8_d.as_mut_ptr(), self.q8_q.as_mut_ptr());
-            precompute_abs_i8(self.q8_q.as_ptr(), self.q8_u.as_mut_ptr(), E);
-        }
-        if has_fout_early {
-            unsafe {
-                quantize_q8_0(self.fout_early_buf.as_ptr(), E / QK8, self.q8_d2.as_mut_ptr(), self.q8_q2.as_mut_ptr());
-                precompute_abs_i8(self.q8_q2.as_ptr(), self.q8_u2.as_mut_ptr(), E);
-            }
-        }
-        self.pool.run(TaskKind::LmHeadLoopCd {
-            mat: self.model.output,
-            n_vocab: self.model.n_vocab,
-            ad0: self.q8_d.as_ptr() as usize,
-            aq0: self.q8_q.as_ptr() as usize,
-            au0: self.q8_u.as_ptr() as usize,
-            ad1: self.q8_d2.as_ptr() as usize,
-            aq1: self.q8_q2.as_ptr() as usize,
-            au1: self.q8_u2.as_ptr() as usize,
-            alpha: if cd { loop_cd } else { 0.0 },
-            out: self.logits.as_mut_ptr() as usize,
-        });
         for lg in &self.model.qualia_logits {
             if (lg.tok as usize) < self.logits.len() {
                 self.logits[lg.tok as usize] += lg.delta;
