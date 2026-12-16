@@ -1,4 +1,4 @@
-# inkling
+# iskinky
 
 A Rust + ROCm/HIP inference engine for Thinking Machines' **Inkling 2 Mini**
 (`inkling2_loop`: 26.4B total / ~3.4B active looped MoE), reading GGUF weights directly
